@@ -4,7 +4,6 @@ use dekopon_broker::{
     AssetInvocationResult, Attestation, CredentialProblem, CredentialRole, CredentialWarning,
 };
 use dekopon_broker_host::{Streams, asset::AssetInputs};
-use dekopon_broker_protocol::GenerationOutcome;
 use dekopon_capability::InvocationOutcome;
 use dekopon_core::{AttestedSubject, SecretUseProposal, error_chain};
 use dekopon_policy::PolicyBuildError;
@@ -463,8 +462,8 @@ async fn assert_refused_reload_keeps_the_old_lists(edit: impl FnOnce(&mut Deploy
     deployment.write();
 
     assert_eq!(
-        crate::tests::digest_outcome(owner.prepare(&digest, crate::current_uid()).await),
-        (digest.clone(), GenerationOutcome::Refused)
+        crate::tests::reloaded(&owner).await,
+        (digest.clone(), crate::tests::Reload::Refused)
     );
 
     assert_eq!(owner.active().digest, digest);

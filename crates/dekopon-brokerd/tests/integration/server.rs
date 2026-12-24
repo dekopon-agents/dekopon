@@ -319,6 +319,7 @@ fn server_limits() -> ServerLimits {
         },
         max_connections: 4,
         shutdown_grace: Duration::from_secs(2),
+        call_allowance: Duration::from_millis(500),
     }
 }
 
@@ -2331,6 +2332,142 @@ async fn gateway_hangup_mid_upcall() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_broker_answers_a_call_still_waiting_on_its_script() {
+    for (trap, error) in [(false, "broker-stopping"), (true, "provider-trap")] {
+        let id = format!("invoke-stopping-upcall-{trap}");
+        let SpawnBroker {
+            socket,
+            shutdown,
+            server,
+            _directory,
+            _component,
+        } = SpawnBroker::start(&format!("broker-stopping-upcall-{trap}"), 4).await;
+        let client = BrokerClient::new(&socket, current_uid(), server_limits().frame).unwrap();
+        let mut invocation = request(&id);
+        invocation.input = json!({"trap": trap});
+        let mut broker = Some((shutdown, server));
+        let result = client
+            .invoke(
+                Some(session()),
+                invocation,
+                Default::default(),
+                async |upcall| {
+                    use std::io::Write as _;
+                    let (shutdown, server) = broker.take().expect("one upcall");
+                    let mut stdout = std::os::unix::net::UnixStream::from(upcall.streams.stdout);
+                    if trap {
+                        stdout.write_all(b"x").unwrap();
+                    }
+                    shutdown.send(()).unwrap();
+                    server
+                        .await
+                        .unwrap()
+                        .expect("the script does not hold the broker up");
+                    dekopon_broker_protocol::UpcallExit {
+                        status: 0,
+                        stderr: String::new(),
+                        usage: ChildUsage::default(),
+                    }
+                },
+            )
+            .await
+            .expect("the answer outlives the broker")
+            .result;
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.error.as_deref(), Some(error));
+        let records = audit_records(("invocation.id", &id));
+        assert_eq!(records.len(), 2, "one decision and one outcome");
+        assert_eq!(records[1].field("error"), Some(error));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_result_too_large_to_send_fails_without_waiting_for_an_answer() {
+    let broker = SpawnBroker::start("broker-oversized-exit", 4).await;
+    let client = BrokerClient::new(&broker.socket, current_uid(), server_limits().frame).unwrap();
+    let call = client.invoke(
+        Some(session()),
+        request("invoke-oversized-exit"),
+        Default::default(),
+        async |_| dekopon_broker_protocol::UpcallExit {
+            status: 0,
+            stderr: "x".repeat(server_limits().frame.max_frame_bytes),
+            usage: ChildUsage::default(),
+        },
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("a broker still waiting for the result has no answer to read");
+    assert!(matches!(
+        result,
+        Err(ClientError::Protocol {
+            source: dekopon_broker_protocol::ProtocolError::FrameTooLarge { .. },
+            ..
+        })
+    ));
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_broker_ends_a_command_line_that_never_finishes_parsing() {
+    use dekopon_broker_protocol::{InvokeAssets, RunOutcome, RunRequest, Streams};
+
+    let SpawnBroker {
+        socket,
+        shutdown,
+        server,
+        _directory,
+        _component,
+    } = SpawnBroker::serve(
+        "broker-stopping-parse",
+        4,
+        parked_component::component(),
+        BrokerHostLimits {
+            max_timeout: Duration::from_secs(60),
+            fuel: u64::MAX,
+            ..BrokerHostLimits::default()
+        },
+        probe_engine(POLICY, ["caller", "cpetersen"]),
+        probe_catalog(),
+    )
+    .await;
+    let client = BrokerClient::new(&socket, current_uid(), server_limits().frame).unwrap();
+    let (stdin, _feeder) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let call = client.run(
+        Some(session()),
+        RunRequest {
+            invocation: "stopping-parse".parse().unwrap(),
+            trace_parent: TRACE_PARENT.parse().unwrap(),
+            word: "probe".to_owned(),
+            argv: Vec::new(),
+        },
+        InvokeAssets {
+            streams: Some(Streams {
+                stdin: Some(stdin.into()),
+                stdout: stdout.into(),
+            }),
+            ..Default::default()
+        },
+        async |_| unreachable!(),
+    );
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shutdown.send(()).unwrap();
+    };
+    let (response, ()) = tokio::join!(call, stop);
+    let outcome = response.expect("the broker answers").outcome;
+    assert!(
+        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"),
+        "{outcome:?}"
+    );
+    server
+        .await
+        .unwrap()
+        .expect("the drain finishes inside the grace");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn capacity_exhausted_frame() {
     let broker = SpawnBroker::start("broker-capacity-frame", 1).await;
     let mut parent = broker.invoke("invoke-holds-the-permit", json!({})).await;
@@ -2455,6 +2592,7 @@ async fn a_connection_outliving_the_shutdown_deadline_fails_the_drain_at_that_de
         },
         max_connections: 4,
         shutdown_grace: Duration::from_millis(200),
+        call_allowance: Duration::MAX,
     };
     let deadline = ShutdownDeadline::default();
     let server = BrokerServer::new(broker, identities, limits)
@@ -3240,64 +3378,6 @@ fn published(root: &Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: FrameLimits) {
-    use dekopon_broker_protocol::{RunOutcome, StreamDescriptors};
-    use std::os::fd::AsFd as _;
-
-    for invalid_frame in [false, true] {
-        let mut stream = DescriptorStream::new(UnixStream::connect(socket).await.unwrap());
-        let (stdout, _read) = UnixStream::pair().unwrap();
-        let invocation: InvocationId = format!("abandon-held-{invalid_frame}").parse().unwrap();
-        let request = RequestEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::Run {
-                attestation: Some(claim.clone().bound_to(invocation.clone())),
-                trace_parent: TRACE_PARENT.parse().unwrap(),
-                invocation,
-                word: workspace_component::WORD.to_owned(),
-                argv: Vec::new(),
-                assets: Vec::new(),
-                sends_remaining: 0,
-                streams: StreamDescriptors { stdin: false },
-                hold_commit: true,
-            },
-        };
-        stream
-            .write_frame(&request, &[stdout.as_fd()], limits)
-            .await
-            .unwrap();
-        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
-        assert!(descriptors.is_empty());
-        let BrokerResponse::Ran {
-            outcome: RunOutcome::Held {
-                usage: Some(held), ..
-            },
-        } = reply.response
-        else {
-            panic!("expected a held write with its cost, received {reply:?}");
-        };
-        if invalid_frame {
-            stream
-                .write_frame(&RequestEnvelope::capabilities(None, None), &[], limits)
-                .await
-                .unwrap();
-        } else {
-            stream.shutdown().await.unwrap();
-        }
-        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
-        assert!(descriptors.is_empty());
-        let BrokerResponse::Ran {
-            outcome: RunOutcome::Invoked { result, .. },
-        } = reply.response
-        else {
-            panic!("expected a failed invocation, received {reply:?}");
-        };
-        assert_eq!(result.outcome, InvocationOutcome::Failed);
-        assert_eq!(result.error.as_deref(), Some("peer-disconnected"));
-        assert_eq!(result.usage, Some(held));
-    }
-}
-
 async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
     let seeded = client
         .invoke(
@@ -3305,7 +3385,7 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
             InvocationRequest {
                 capability: workspace_component::CAPABILITY.parse().unwrap(),
                 input: json!({"text": "old"}),
-                ..request("seed-held-workspace")
+                ..request("seed-workspace")
             },
             Default::default(),
             async |_| panic!("workspace writer does not upcall"),
@@ -3316,7 +3396,7 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
+async fn a_workspace_write_ending_a_pipeline_lands_when_an_earlier_command_fails() {
     use workspace_component::Writes;
     dekopon_broker_host::enable_test_component_memoization();
     for (writes, files) in [
@@ -3329,8 +3409,6 @@ async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_su
 
 struct WorkspaceServer {
     root: PathBuf,
-    socket: PathBuf,
-    limits: FrameLimits,
     claim: Attestation,
     client: BrokerClient,
     stop: oneshot::Sender<()>,
@@ -3421,7 +3499,7 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     install_capture();
     let broker = Broker::new(
         registry,
-        "broker-held-commit".parse().unwrap(),
+        "broker-workspace-commit".parse().unwrap(),
         PolicyEngine::new(&policy, &world).unwrap(),
         ConstraintCatalog::new([(CAPABILITY.parse().unwrap(), set)]).unwrap(),
         identities(),
@@ -3461,8 +3539,6 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     WorkspaceServer {
         root,
         client: BrokerClient::new(&socket, uid, limits.frame).unwrap(),
-        socket,
-        limits: limits.frame,
         claim,
         stop,
         task,
@@ -3471,19 +3547,14 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
 }
 
 async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize) {
-    use workspace_component::CAPABILITY;
     let WorkspaceServer {
         root,
-        socket,
-        limits,
         claim,
         client,
         stop,
         task,
         _directory,
     } = serve_workspace(writes, dekopon_capability::StorageInterface::Workspace).await;
-    abandon_workspace_write(&socket, &claim, limits).await;
-    assert!(published(&root).is_empty());
     seed_workspace_write(&client, &claim).await;
     let paths = published(&root);
     assert_eq!(paths.len(), files);
@@ -3493,7 +3564,11 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
         }
     };
     assert_contents(br#"{"text":"old"}"#);
-    let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
+    let leg = Arc::new(
+        BrokerLeg::connect(client.clone(), Some(claim.clone()))
+            .await
+            .unwrap(),
+    );
     let prompt = leg.system_instructions(None).unwrap();
     assert!(prompt.contains("including unpushed changes"));
     let run = |script| spawn_script(&leg, script);
@@ -3502,10 +3577,21 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
         run("set -o pipefail; : | { echo first; exit 7; } | put; echo ${PIPESTATUS[@]} $?")
             .await
             .unwrap();
-    assert_eq!(
-        failed.output,
-        format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n0 7 0 7")
-    );
+    assert_eq!(failed.output, "0 7 0 7");
+    assert_eq!(published(&root), paths);
+    assert_contents(br#"{"text":"new"}"#);
+
+    seed_workspace_write(&client, &claim).await;
+    assert_contents(br#"{"text":"old"}"#);
+
+    let limited = run("recurse() { recurse; }; { echo first; recurse; } | put")
+        .await
+        .unwrap();
+    assert_eq!(limited.exit_code, ExitCode::SYNTAX, "{}", limited.output);
+    assert_eq!(published(&root), paths);
+    assert_contents(br#"{"text":"new"}"#);
+
+    seed_workspace_write(&client, &claim).await;
     assert_contents(br#"{"text":"old"}"#);
 
     let succeeded = run("echo first | put; echo ${PIPESTATUS[@]}")

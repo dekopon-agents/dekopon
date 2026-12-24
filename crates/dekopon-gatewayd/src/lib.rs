@@ -86,7 +86,7 @@ use crate::{
         model_bearer_token,
     },
     transport::{
-        AssetFetcher, CancelRequest, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
+        AssetFetcher, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
         discord::{DiscordTransport, MessageContent},
         github::GithubTransport,
         local::LocalTransport,
@@ -510,7 +510,6 @@ where
         .await;
     readers.abort_all();
     owned_tasks.shutdown().await;
-    thread_owner.shutdown().await;
     configured.drain_credentials().await;
     assets.shutdown().await;
     while let Some(result) = readers.join_next().await {
@@ -744,7 +743,6 @@ async fn enqueue_boot(sender: &memory::engine::Sender, boot: memory::journal::re
         memory.slots.requeued = boot.requeued,
         memory.slots.enqueued = enqueued,
         memory.slots.overflowed = boot.overflowed,
-        memory.boot.crashed_files = boot.crashed_files,
         "gateway.memory.startup"
     );
 }
@@ -1304,9 +1302,10 @@ fn spawn_tick(
     });
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();
+    let run = jobs::ReadOnlyRun::begin(Arc::clone(&runner.jobs));
     let job_control = routes.route_for_anchor(tick.anchor()).map(|route| {
         jobs::JobContext::from_probe(
-            Arc::clone(&runner.jobs),
+            &run,
             tick.anchor().clone(),
             broker.clone(),
             runtime.clone(),
@@ -1323,6 +1322,7 @@ fn spawn_tick(
     let result = ticket
         .spawn(threads::Work::Tick, move || {
             let _admission = admission;
+            let _run = run;
             wake::run_tick(tick, &store, &broker, &runtime, shell, job_control)
         })
         .map_err(|error| {
@@ -1357,26 +1357,6 @@ fn spawn_tick(
         }
     });
     Ok(())
-}
-
-fn cancel_session(runner: &Arc<SessionRunner>, request: &CancelRequest) {
-    runner.jobs.cancel_owner(request);
-    match runner.gate.cancel(request).running.ignored_reason() {
-        None => tracing::info!(
-            event = "gateway_session_stop_requested",
-            transport = %request.transport,
-            via = via_label(request.via),
-            "gateway.session.stop.requested"
-        ),
-        // Ignored here since only the subject that started a session may stop it, and a session
-        // that already ended has nothing left to stop.
-        Some(reason) => tracing::debug!(
-            event = "gateway_session_stop_ignored",
-            transport = %request.transport,
-            reason,
-            "gateway.session.stop.ignored"
-        ),
-    }
 }
 
 const fn via_label(via: dekopon_agent::CancelVia) -> &'static str {

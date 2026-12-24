@@ -77,6 +77,31 @@ fn a_second_digest_is_typed_and_refused_across_threads_agents_and_transport_alia
 }
 
 #[test]
+fn a_jobs_end_and_a_subagents_question_are_a_channels_own_turns_but_not_a_persons() {
+    let job = dekopon_process::JobId::new(1);
+    let person =
+        Anchor::from_inbound(&owned_slack_message("start", false), &journal_route()).unwrap();
+    for (anchor, own) in [(space_anchor(), true), (person, false)] {
+        for message in [
+            anchor.job_inbound(job, "finished".into(), None),
+            anchor.question_inbound(
+                dekopon_process::SubagentId::new(job, 1),
+                "which release?".into(),
+                None,
+                dekopon_process::CancelSignal::never(),
+            ),
+        ] {
+            assert_eq!(
+                crate::wake::space_wake(&message),
+                own,
+                "{}",
+                message.message_id
+            );
+        }
+    }
+}
+
+#[test]
 fn only_digests_have_the_daily_interval_and_quiet_recurring_lifecycle() {
     let directory = temporary();
     let store = store(directory.path());
@@ -324,7 +349,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
         "<@U0123> <!channel> <!subteam^S0123> {}",
         "waiting on octocat 🐙 ".repeat(400)
     );
-    let models = ModelScript::new([answer(&text)]);
+    let models = ModelScript::new([script_call("true"), answer(&text)]);
     let running = runner(broker, models, 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
     let transport = slack_with(
@@ -341,6 +366,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
+    bound.limits.max_steps = 1;
     run_session(running, bound, message, transport.driver()).await;
     let calls = http.calls();
     assert_eq!(calls.len(), 1);
@@ -351,6 +377,10 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     assert!(!text.contains("<@") && !text.contains("<!"));
     assert!(text.len() <= 1900);
     assert!(text.contains("octocat"));
+    assert!(text.ends_with(&format!(
+        "[truncated]\n\n{}",
+        crate::session::MAX_STEPS_REPLY
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread")]

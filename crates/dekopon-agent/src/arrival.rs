@@ -1,8 +1,9 @@
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
-use dekopon_process::SubagentId;
+use dekopon_process::{JobId, SubagentId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    num::NonZeroU32,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -229,6 +230,28 @@ impl PreviousTurn {
     }
 }
 
+pub struct StoppedJob {
+    pub id: JobId,
+    pub script: Option<String>,
+}
+
+impl StoppedJob {
+    fn render(&self) -> String {
+        const SHOWN: usize = 120;
+        let Self { id, script } = self;
+        let Some(script) = script else {
+            return format!("job {id}");
+        };
+        let cut = if script.chars().nth(SHOWN).is_some() {
+            "…"
+        } else {
+            ""
+        };
+        let shown: String = script.chars().take(SHOWN).collect();
+        format!("job {id} ({shown:?}{cut})")
+    }
+}
+
 pub enum Opening {
     Time(String),
     Resumed {
@@ -241,9 +264,13 @@ pub enum Opening {
     },
     Switched(String),
     Previous(PreviousTurn),
+    JobsStopped(Vec<StoppedJob>),
     AssetSendFailed(Vec<String>),
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
+    MailWaiting {
+        unread: NonZeroU32,
+    },
 }
 
 impl Arrival for Opening {
@@ -284,6 +311,22 @@ impl Opening {
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
+            Self::JobsStopped(jobs) => {
+                const SHOWN: usize = 10;
+                let more = match jobs.len().saturating_sub(SHOWN) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let shown = jobs
+                    .iter()
+                    .take(SHOWN)
+                    .map(StoppedJob::render)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "[gateway: the person stopped {shown}{more}. A stopped job doesn't report back, and what it already did was not undone.]"
+                )
+            }
             Self::AssetSendFailed(files) => {
                 const SHOWN: usize = 10;
                 let more = match files.len().saturating_sub(SHOWN) {
@@ -297,6 +340,9 @@ impl Opening {
             }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
+            Self::MailWaiting { unread } => {
+                format!("[gateway: {unread} unread mail; see `mail list`]")
+            }
         }
     }
 }

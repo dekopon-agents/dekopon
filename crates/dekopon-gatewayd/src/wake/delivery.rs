@@ -58,6 +58,7 @@ pub(crate) struct TickEnd {
 
 pub(crate) enum TickResult {
     Rearmed,
+    Cut,
     Fired(Box<Delivery>),
     Gone,
     Panicked,

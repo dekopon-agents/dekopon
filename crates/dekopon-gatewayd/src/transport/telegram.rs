@@ -268,6 +268,7 @@ impl TelegramTransport {
                 .map(str::to_owned),
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Default::default(),
             asset_overflow: false,
             input_refusal: None,
@@ -366,7 +367,7 @@ impl TelegramTransport {
             ("audio", "audio"),
             ("video", "video"),
             ("animation", "animation"),
-            ("document", "attachment"),
+            ("document", crate::asset::UNNAMED_FILE),
         ]
         .into_iter()
         .find_map(|(field, default_name)| {

@@ -5,7 +5,7 @@ use dekopon_process::{
     TreeContext,
 };
 mod array;
-use array::Binding;
+use array::{Binding, TextAccess, TextIndex};
 mod case_pattern;
 mod ifs;
 use case_pattern::PatternChar;
@@ -400,6 +400,18 @@ impl Fed {
             ))),
         }
     }
+
+    fn abandon(self) {
+        match self {
+            Self::Unstarted(error) => dekopon_core::warn_event!(
+                event: "shell_stdin_feeder_unstarted",
+                class: error.kind(),
+                error: &error,
+                errno = error.raw_os_error()
+            ),
+            Self::Unpiped | Self::Joined(_) => {}
+        }
+    }
 }
 
 struct StageSetup {
@@ -511,6 +523,7 @@ struct StageOutcome {
     targets: BTreeMap<JobId, Started>,
     status: Result<ExitCode, FatalError>,
     diagnostics: CapturedBytes,
+    stopped_calls: Vec<String>,
     enclosing: Option<PipeReader<StageObservation>>,
 }
 
@@ -802,7 +815,7 @@ fn execute(
         last_status: ExitCode::SUCCESS,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs::default(),
-        tail: TailHold::Off,
+        stopped_calls: Vec::new(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&program)
@@ -887,7 +900,7 @@ fn evaluate_seed(
             local: scope.local,
             ..Default::default()
         },
-        tail: TailHold::Off,
+        stopped_calls: Vec::new(),
     };
     let (exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
         evaluator.adopt()?;
@@ -948,6 +961,9 @@ fn conclude(
                     let targets = std::mem::take(&mut evaluator.jobs.targets);
                     evaluator.collect_finished_jobs(targets);
                 }
+                evaluator
+                    .output
+                    .push_stopped(&std::mem::take(&mut evaluator.stopped_calls));
                 match (execution, limit) {
                     (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
                     (Execution::Root, _) | (Execution::Foreground(_), None) => {
@@ -1065,36 +1081,8 @@ struct Evaluator<'a> {
     last_status: ExitCode,
     last_substitution_status: ExitCode,
     jobs: ScriptJobs,
-    tail: TailHold<'a>,
-}
-
-fn dispatch<'a>(
-    invoker: &'a dyn CapabilityInvoker,
-    hold: bool,
-    call: crate::RunCall,
-    streams: crate::Streams,
-    tree: &TreeContext,
-) -> (crate::RunResult, Option<crate::HeldCommit<'a>>) {
-    if hold {
-        invoker.run_holding_commit(call, streams, tree)
-    } else {
-        (invoker.run(call, streams, tree), None)
-    }
-}
-
-#[derive(Default)]
-enum TailHold<'a> {
-    #[default]
-    Off,
-    Armed,
-    Held(Box<HeldTail<'a>>),
-}
-
-struct HeldTail<'a> {
-    capability: String,
-    commit: crate::HeldCommit<'a>,
-    stderr: Sink,
-    span: tracing::Span,
+    // Reported beside the fatal message: a redirect must not hide a write that may have happened.
+    stopped_calls: Vec<String>,
 }
 
 pub(crate) struct JobScope {
@@ -1929,18 +1917,6 @@ impl<'a> Evaluator<'a> {
         let Some((last, producers)) = pipeline.commands.split_last() else {
             return Ok((ExitCode::SUCCESS, None));
         };
-        let outer = std::mem::take(&mut self.tail);
-        let executed = self.execute_stages(pipeline, last, producers);
-        self.tail = outer;
-        executed
-    }
-
-    fn execute_stages(
-        &mut self,
-        pipeline: &Pipeline,
-        last: &Command,
-        producers: &[Command],
-    ) -> Result<(ExitCode, Option<Flow>), FatalError> {
         let permits = self
             .budget
             .tree()
@@ -1998,10 +1974,6 @@ impl<'a> Evaluator<'a> {
                 telemetry::record_compound_stage(span);
             }
             let _entered_compound = compound_span.as_ref().map(tracing::Span::enter);
-            self.tail = match (producers.is_empty(), last) {
-                (false, Command::Simple(_)) => TailHold::Armed,
-                (true, _) | (false, Command::Compound { .. }) => TailHold::Off,
-            };
             let executed = self.tested(pipeline.negated, |evaluator| {
                 evaluator.execute_command(last, input)
             });
@@ -2013,11 +1985,10 @@ impl<'a> Evaluator<'a> {
                 .flatten()
                 .map(StderrCapture::finish)
                 .unwrap_or_default();
-            let outcomes = running.into_iter().map(Stage::join).collect::<Vec<_>>();
+            let outcomes = self.join_stages(running);
             (outcomes, diagnostics, executed, last_trace)
         });
         self.shared_charges.clear();
-        let tail = std::mem::take(&mut self.tail);
         let deferred =
             parent_join.and_then(|parent| std::mem::replace(&mut self.jobs.at_join, parent));
 
@@ -2059,22 +2030,10 @@ impl<'a> Evaluator<'a> {
             self.collect_waited(ready, executed.as_ref().err())?;
         }
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
-        let executed = executed.inspect_err(|error| {
-            // A fatal stage abandons the write without sending a settlement frame.
-            if let TailHold::Held(held) = &tail {
-                let status = telemetry::fatal_exit_code(error);
-                held.span.record("shell.command.exit_code", status.get());
-                held.span.record("outcome", telemetry::fatal_outcome(error));
-                self.counters.record_status(status);
-            }
-        })?;
-        let mut last = match executed {
+        let last = match executed? {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
             Executed::Result(result) => result,
         };
-        if let TailHold::Held(held) = tail {
-            self.settle_tail(*held, &stages, &mut last)?;
-        }
         stages.push(last.status);
 
         let mut status = last.status;
@@ -2094,6 +2053,14 @@ impl<'a> Evaluator<'a> {
         self.emit(last)?;
         drop(last_trace);
         Ok((status, None))
+    }
+
+    fn join_stages(&mut self, running: Vec<Stage<'_>>) -> Vec<Result<StageOutcome, StageFailure>> {
+        let mut outcomes = running.into_iter().map(Stage::join).collect::<Vec<_>>();
+        for outcome in outcomes.iter_mut().flatten() {
+            self.stopped_calls.append(&mut outcome.stopped_calls);
+        }
+        outcomes
     }
 
     fn spawn_stage<'scope, 'env>(
@@ -2194,6 +2161,7 @@ impl<'a> Evaluator<'a> {
                     targets,
                     status,
                     diagnostics,
+                    stopped_calls: stage.stopped_calls,
                     enclosing,
                 }
             })
@@ -2291,7 +2259,7 @@ impl<'a> Evaluator<'a> {
                 forwarded: Some(Vec::new()),
                 ..Default::default()
             },
-            tail: TailHold::Off,
+            stopped_calls: Vec::new(),
         })
     }
 
@@ -2344,19 +2312,6 @@ impl<'a> Evaluator<'a> {
     fn start_job(&mut self, background: &Background) -> Result<ExitCode, FatalError> {
         let local = Arc::clone(&self.jobs.local);
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
-        if control.requires_authorization()
-            && !crate::authorize_host_action(
-                self.invoker,
-                control.start_capability(),
-                serde_json::json!({}),
-                self.budget.tree(),
-            )
-        {
-            self.write_line(
-                "Starting background jobs is not authorized. Run the command without `&`.",
-            );
-            return Ok(ExitCode::FAILURE);
-        }
         let files = Arc::default();
         let completion = crate::JobCompletion::default();
         let started = control
@@ -2843,9 +2798,6 @@ impl<'a> Evaluator<'a> {
             self.active_buffer = Some((name.clone(), self.captures.len()));
         }
         let executed = self.run_argv(&mut argv, input, literal_help, &stdout);
-        if let TailHold::Held(held) = &mut self.tail {
-            held.stderr = stderr.clone();
-        }
         if stdout != Sink::Value {
             self.active_buffer = active_buffer;
         }
@@ -3119,14 +3071,9 @@ impl<'a> Evaluator<'a> {
                 telemetry::fatal_outcome(fatal),
             ),
         };
-        if let TailHold::Held(held) = &mut self.tail {
-            // The stage owns the command's terminal status until the broker replies.
-            held.span = span.clone();
-        } else {
-            span.record("shell.command.exit_code", status.get());
-            span.record("outcome", outcome);
-            self.counters.record_status(status);
-        }
+        span.record("shell.command.exit_code", status.get());
+        span.record("outcome", outcome);
+        self.counters.record_status(status);
         if traced && let Ok(Executed::Result(result)) = &executed {
             telemetry::record_output(&span, &result.value);
         }
@@ -3370,8 +3317,6 @@ impl<'a> Evaluator<'a> {
         literal_help: bool,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
-        // The pipeline's hold belongs to this dispatch, before a builtin or function can run nested commands.
-        let hold = self.take_armed();
         let Some(resolution) = resolution else {
             if let Some(executed) = self.run_control_word(command, arguments, input)? {
                 return Ok(executed);
@@ -3409,7 +3354,7 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                let outcome = self.run_provider(call, input, stdout_sink, hold);
+                let outcome = self.run_provider(call, input, stdout_sink);
                 self.completed(outcome)
             }
             Resolution::NotFound => {
@@ -3417,7 +3362,7 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                match self.run_provider(call, input, stdout_sink, hold) {
+                match self.run_provider(call, input, stdout_sink) {
                     Err(CommandFailure::Fatal(FatalError::Limit(
                         error @ LimitExceeded::ShellThreads { .. },
                     ))) => {
@@ -3436,7 +3381,6 @@ impl<'a> Evaluator<'a> {
         call: crate::RunCall,
         input: StageInput,
         sink: &Sink,
-        hold: bool,
     ) -> Result<CommandResult, CommandFailure> {
         self.budget.check_deadline()?;
         let mut capability = call.word.clone();
@@ -3493,7 +3437,7 @@ impl<'a> Evaluator<'a> {
         let joined = thread::scope(|scope| {
             let call = call_permit.spawn(scope, CALL_THREAD, || {
                 tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| dispatch(invoker, hold, call, streams, &tree))
+                    span.in_scope(|| invoker.run(call, streams, &tree))
                 })
             })?;
             let feeder = feed.map(|((mut reader, socket, inherited), permit)| {
@@ -3525,7 +3469,10 @@ impl<'a> Evaluator<'a> {
                 )));
             }
         };
-        let (result, held) = result;
+        let stopped = self.budget.check_deadline().err();
+        if stopped.is_some() {
+            self.stopped_calls.push(stopped_call(&capability, &result));
+        }
         let result = match result {
             crate::RunResult::Invoked {
                 capability: reported,
@@ -3541,10 +3488,13 @@ impl<'a> Evaluator<'a> {
                 result
             }
         };
+        if let Some(limit) = stopped {
+            fed.abandon();
+            return Err(limit.into());
+        }
         if let (Some(slot), Some(reader)) = (self.stdin.last_mut(), fed.settle(&capability)?) {
             *slot = reader;
         }
-        self.budget.check_deadline()?;
         let mut copied = copied?;
         let status = ExitCode::from(&result);
         match result {
@@ -3574,89 +3524,8 @@ impl<'a> Evaluator<'a> {
                 });
             }
         }
-        self.hold_tail(capability, held);
         copied.status = status;
         Ok(copied)
-    }
-
-    fn hold_tail(&mut self, capability: String, held: Option<crate::HeldCommit<'a>>) {
-        if let Some(commit) = held {
-            self.tail = TailHold::Held(Box::new(HeldTail {
-                capability,
-                commit,
-                stderr: Sink::Diagnostics,
-                span: tracing::Span::none(),
-            }));
-        }
-    }
-
-    fn take_armed(&mut self) -> bool {
-        match std::mem::take(&mut self.tail) {
-            TailHold::Armed => true,
-            TailHold::Off => false,
-            held @ TailHold::Held(_) => {
-                self.tail = held;
-                false
-            }
-        }
-    }
-
-    fn settle_tail(
-        &mut self,
-        held: HeldTail<'_>,
-        producers: &[ExitCode],
-        last: &mut CommandResult,
-    ) -> Result<(), FatalError> {
-        let HeldTail {
-            capability,
-            commit,
-            stderr,
-            span,
-        } = held;
-        let upstream = producers.iter().all(|stage| *stage == ExitCode::SUCCESS);
-        let result = commit.settle(if upstream {
-            crate::Settle::Commit
-        } else {
-            crate::Settle::Discard
-        });
-        last.status = ExitCode::from(&result);
-        span.record("shell.command.exit_code", last.status.get());
-        span.record("outcome", telemetry::outcome_label(last.status));
-        self.counters.record_status(last.status);
-
-        // Resolve and open redirects once, at command start. Only the late diagnostics
-        // arrive here, after the producers have joined and the broker has replied.
-        let mut capture = self.capture_stderr(&stderr);
-        if !upstream {
-            capture.push(&format!(
-                "{capability}: write discarded: an earlier stage of the pipeline failed"
-            ));
-        }
-        match result {
-            CapabilityCallResult::Succeeded => {}
-            CapabilityCallResult::SucceededWithStderr(stderr)
-            | CapabilityCallResult::Exited { stderr, .. } => {
-                for line in stderr.lines() {
-                    capture.push(line);
-                }
-            }
-            CapabilityCallResult::Denied { reason } => {
-                capture.push(&denied(&capability, &reason));
-            }
-            CapabilityCallResult::Failed { error, detail } => {
-                capture.push(&call_failed(&capability, &error, detail.as_ref()));
-            }
-            CapabilityCallResult::NotFound => {
-                capture.push(&call_not_found(&capability));
-            }
-        }
-        let diagnostics = capture.finish();
-        if stderr == Sink::Value {
-            merge_diagnostics(last, diagnostics);
-            Ok(())
-        } else {
-            self.route_diagnostics(diagnostics, &stderr)
-        }
     }
 
     fn call_permits<F>(
@@ -5293,7 +5162,7 @@ impl<'a> Evaluator<'a> {
                     Some(Binding::Indexed(array)) => array.items.len(),
                     Some(Binding::Scalar(_)) | None => 0,
                 };
-                let position = self.subscript(name, word)?;
+                let position = self.subscript(name, word, Some(TextAccess::Read))?;
                 array::resolve(name, position, length)?
             }
             Some(Index::All | Index::AllJoined) | None => 0,
@@ -5433,19 +5302,31 @@ impl<'a> Evaluator<'a> {
         Ok(RetainedText { text, retained })
     }
 
-    fn arithmetic_name(&self, name: &str) -> Result<&str, CommandFailure> {
+    fn arithmetic_name(
+        &self,
+        name: &str,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<&str, CommandFailure> {
         match self.binding(name) {
             Some(binding) => Ok(binding.element(0).unwrap_or_default()),
             None if self.options.nounset => Err(unbound(name)),
-            None => Ok(""),
+            None => text_index.map_or(Ok(""), |index| Err(index.refusal(name))),
         }
+    }
+
+    fn evaluate_arithmetic(&mut self, expression: &ArithExpr) -> Result<Number, CommandFailure> {
+        self.evaluate_arithmetic_with(expression, None)
     }
 
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    fn evaluate_arithmetic(&mut self, expression: &ArithExpr) -> Result<Number, CommandFailure> {
+    fn evaluate_arithmetic_with(
+        &mut self,
+        expression: &ArithExpr,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<Number, CommandFailure> {
         self.budget.charge_step()?;
         Ok(match expression.node() {
             crate::ast::ArithNode::Integer(value) => Number::Integer(*value),
@@ -5456,7 +5337,7 @@ impl<'a> Evaluator<'a> {
                         let value = self.parameter_value(&Parameter::Positional(position))?;
                         to_number(name, &into_text(value))?
                     }
-                    Err(_) => to_number(name, self.arithmetic_name(name)?)?,
+                    Err(_) => to_number(name, self.arithmetic_name(name, text_index)?)?,
                 };
                 let mut hops = 0;
                 loop {
@@ -5469,13 +5350,13 @@ impl<'a> Evaluator<'a> {
                                     "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
                                 )));
                             }
-                            operand = to_number(&next, self.arithmetic_name(&next)?)?;
+                            operand = to_number(&next, self.arithmetic_name(&next, text_index)?)?;
                         }
                     }
                 }
             }
             crate::ast::ArithNode::Unary(operator, operand) => {
-                let operand = self.evaluate_arithmetic(operand)?;
+                let operand = self.evaluate_arithmetic_with(operand, text_index)?;
                 match operator {
                     ArithUnaryOp::Negate => match operand {
                         Number::Integer(value) => Number::Integer(value.wrapping_neg()),
@@ -5487,26 +5368,26 @@ impl<'a> Evaluator<'a> {
             crate::ast::ArithNode::Binary(operator, left, right) => {
                 match operator {
                     ArithBinaryOp::And => {
-                        let left = self.evaluate_arithmetic(left)?;
+                        let left = self.evaluate_arithmetic_with(left, text_index)?;
                         if !left.is_truthy() {
                             return Ok(Number::Integer(0));
                         }
-                        let right = self.evaluate_arithmetic(right)?;
+                        let right = self.evaluate_arithmetic_with(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     ArithBinaryOp::Or => {
-                        let left = self.evaluate_arithmetic(left)?;
+                        let left = self.evaluate_arithmetic_with(left, text_index)?;
                         if left.is_truthy() {
                             return Ok(Number::Integer(1));
                         }
-                        let right = self.evaluate_arithmetic(right)?;
+                        let right = self.evaluate_arithmetic_with(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     _ => {}
                 }
 
-                let left = self.evaluate_arithmetic(left)?;
-                let right = self.evaluate_arithmetic(right)?;
+                let left = self.evaluate_arithmetic_with(left, text_index)?;
+                let right = self.evaluate_arithmetic_with(right, text_index)?;
                 arithmetic(*operator, left, right)?
             }
         })
@@ -5885,6 +5766,37 @@ fn unopened(capability: &str, error: &std::io::Error) -> CommandFailure {
 
 fn denied(capability: &str, reason: &str) -> String {
     format!("{capability}: denied: {reason}")
+}
+
+fn stopped_call(word: &str, result: &crate::RunResult) -> String {
+    use crate::RunResult;
+    match result {
+        RunResult::Returned(CapabilityCallResult::Denied { reason }) => {
+            format!("{word}: did not run: {reason}")
+        }
+        RunResult::Uncertain(CapabilityCallResult::Denied { reason }) => {
+            format!("{word}: {reason}")
+        }
+        RunResult::Invoked {
+            capability, result, ..
+        } => ended_call(capability, result),
+        RunResult::Returned(result) | RunResult::Uncertain(result) => ended_call(word, result),
+    }
+}
+
+fn ended_call(name: &str, result: &CapabilityCallResult) -> String {
+    match result {
+        CapabilityCallResult::Succeeded => format!("{name}: completed"),
+        CapabilityCallResult::SucceededWithStderr(stderr) => {
+            format!("{name}: completed: {}", stderr.trim_end())
+        }
+        CapabilityCallResult::Exited { status, stderr } => {
+            format!("{name}: exited {status}: {}", stderr.trim_end())
+        }
+        CapabilityCallResult::Denied { reason } => denied(name, reason),
+        CapabilityCallResult::Failed { error, detail } => call_failed(name, error, detail.as_ref()),
+        CapabilityCallResult::NotFound => call_not_found(name),
+    }
 }
 
 fn call_failed(

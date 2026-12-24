@@ -107,7 +107,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     for (index, version) in ["next", "newer"].into_iter().enumerate() {
         document["models"][0]["model"] = json!(version);
         write_config(root.path(), &document);
-        reconcile_to_prepare(&mut gateway, &mut broker).await;
+        reconcile_to_observe(&mut gateway, &mut broker).await;
         let selected = gateway.route_for_test(&message("after")).unwrap();
         assert!(!Arc::ptr_eq(&selected.model, &old_model));
         runner
@@ -218,21 +218,21 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     let old = Arc::downgrade(&first);
     document["models"][0]["model"] = json!("second");
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
     document["routes"][0]["steering"] = json!("boundary");
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
     document["models"][0]["authFile"] = json!(next_path);
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let next = configured.chatgpt_credential(Some(&next_path)).unwrap();
     assert!(!Arc::ptr_eq(&first, &next));
     drop(first);
@@ -241,8 +241,8 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     assert_eq!(configured.credential_owners_for_test(), 1);
 }
 
-fn is_prepare(request: &RequestEnvelope) -> bool {
-    matches!(request.request, BrokerRequest::PrepareGeneration { .. })
+fn is_observe(request: &RequestEnvelope) -> bool {
+    matches!(request.request, BrokerRequest::ObserveGeneration)
 }
 
 // The paused clock advances by itself when the runtime idles, so the bound is on the wall clock.
@@ -282,9 +282,9 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
         document["broker"]["serverUid"] = json!(crate::current_uid());
         let path = write_config(root.path(), &document);
         let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
-        // The reload loop prepares again on every tick, so replies follow the request, not its turn.
+        // The reload loop observes again on every tick, so replies follow the request, not its turn.
         let mut broker = BrokerFixture::scripted(root.path(), |request, _| {
-            let response = if is_prepare(request) {
+            let response = if is_observe(request) {
                 ResponseEnvelope {
                     api_version: ProtocolVersion::V1Alpha2,
                     response: BrokerResponse::Generation(broker_generation(
@@ -348,7 +348,7 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(matches!(
             broker.request().await.request,
-            BrokerRequest::PrepareGeneration { .. }
+            BrokerRequest::ObserveGeneration
         ));
         let seen = |fields: &[(&str, &str)]| capture.events_where("dekopon_gatewayd", fields).len();
         let applied = [("event", "gateway_reload_applied")];
@@ -358,7 +358,7 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
         if scenario == "reordered" {
             let mut session = None;
             yield_until("the session reaches the broker", || {
-                session = broker.recorded().into_iter().find(|seen| !is_prepare(seen));
+                session = broker.recorded().into_iter().find(|seen| !is_observe(seen));
                 session.is_some()
             })
             .await;
@@ -373,7 +373,7 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
             ];
             yield_until("both messages lose their route", || seen(&lost) >= 2).await;
             assert!(
-                broker.recorded().iter().all(is_prepare),
+                broker.recorded().iter().all(is_observe),
                 "no broker session on the replacement route"
             );
             assert_eq!(model.requests(), 0);
