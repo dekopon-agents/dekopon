@@ -5959,6 +5959,7 @@ fn call_failed(
     detail: Option<&crate::ProviderFailureDetail>,
 ) -> String {
     match detail {
+        Some(detail) if detail.code == error => format!("{capability}: failed: {detail}"),
         Some(detail) => format!("{capability}: failed: {error}: {detail}"),
         None => format!("{capability}: failed: {error}"),
     }

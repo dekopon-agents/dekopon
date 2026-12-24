@@ -95,6 +95,7 @@ impl Fixture {
             ["denied"] => proposal("policy.denied", json!({})),
             ["broken"] => proposal("provider.broken", json!({})),
             ["refused"] => proposal("provider.refused", json!({})),
+            ["starved"] => proposal("provider.starved", json!({})),
             ["ungranted"] => proposal("nothing.granted", json!({})),
             ["decline"] => Err(CommandRun::Failed {
                 message: "probe: declined".to_owned(),
@@ -128,6 +129,7 @@ impl CapabilityInvoker for Fixture {
             "policy.denied".to_owned(),
             "provider.broken".to_owned(),
             "provider.refused".to_owned(),
+            "provider.starved".to_owned(),
         ]
     }
 
@@ -258,6 +260,13 @@ impl CapabilityInvoker for Fixture {
                 detail: Some(dekopon_core::ProviderFailureDetail::new(
                     "upstream-rejected",
                     "the image route refused the request with HTTP 400 (moderation_blocked)",
+                )),
+            },
+            "provider.starved" => CapabilityCallResult::Failed {
+                error: "host-memory-budget".to_owned(),
+                detail: Some(dekopon_core::ProviderFailureDetail::new(
+                    "host-memory-budget",
+                    "The broker ran out of memory for this call.",
                 )),
             },
             "http-probe.fetch" => streams.reply(&json!({
@@ -2053,6 +2062,18 @@ fn a_typed_provider_failure_renders_its_code_and_message_after_the_classificatio
         outcome.output,
         "provider.refused: failed: provider-failure: upstream-rejected: the image route refused \
          the request with HTTP 400 (moderation_blocked)"
+    );
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE);
+}
+
+#[test]
+fn a_failure_detail_with_the_classifications_own_code_prints_the_code_once() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads())
+        .run("probe starved", &Fixture::default());
+
+    assert_eq!(
+        outcome.output,
+        "provider.starved: failed: host-memory-budget: The broker ran out of memory for this call."
     );
     assert_eq!(outcome.exit_code, ExitCode::FAILURE);
 }
@@ -3932,7 +3953,7 @@ cap --list | jq length";
     assert!(outcome.output.contains("3-2"), "{}", outcome.output);
     assert!(outcome.output.contains("10"), "{}", outcome.output);
     assert!(
-        outcome.output.trim_end().ends_with('8'),
+        outcome.output.trim_end().ends_with('9'),
         "{}",
         outcome.output
     );
