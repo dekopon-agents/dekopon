@@ -567,10 +567,12 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
     wake.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
+        owed: crate::wake::Owed::Turn,
         origin: crate::wake::WakeOrigin::Scheduled,
     };
     let mut job = message_in("job", "");
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route(model_config()), &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),

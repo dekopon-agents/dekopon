@@ -49,6 +49,7 @@ RUST_ROOT_INPUTS = {
     "rust-toolchain.toml",
     "rustfmt.toml",
     "ci/fetch-external-provider-components.sh",
+    "ci/toolchain.env",
     "scripts/profile-tests.py",
     "scripts/shard-tests.py",
     "scripts/shard-weights.json",
@@ -97,7 +98,7 @@ CRATE_INPUT = re.compile(
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )
 PROVIDER_INPUT = re.compile(
-    r"^examples/providers/[^/]+/(Cargo\.lock|Cargo\.toml|build\.rs|"
+    r"^examples/providers/[^/]+/(Cargo\.lock|Cargo\.toml|build\.rs|build\.sh|"
     r"(?:src|tests|examples|benches|wit)/.+|"
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )

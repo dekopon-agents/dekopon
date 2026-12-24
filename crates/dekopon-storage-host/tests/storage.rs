@@ -14,12 +14,13 @@ use std::{
     thread,
 };
 
+mod common;
+
+use common::{save, size};
 use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 use dekopon_core::error_chain;
 use dekopon_storage_host::{
-    ContinuityCheck, ContinuityPolicy, Durability, GrantContinuity, LegacyContinuity,
-    MemoryContinuity, OpenOptions, StorageGrantRequest, StorageHost, StorageHostError,
-    StorageLimits, UnprovenDisposition,
+    Durability, OpenOptions, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
 };
 use dekopon_test_support::{CaptureLayer, snapshot_tree};
 use tempfile::TempDir;
@@ -64,66 +65,28 @@ fn fixture() -> (TempDir, std::path::PathBuf) {
     (temporary, root)
 }
 
-fn vfs_request(invocation: &str, access: StorageAccess) -> StorageGrantRequest {
+fn scoped_request(
+    invocation: &str,
+    access: StorageAccess,
+    conversation: &str,
+) -> StorageGrantRequest {
     StorageGrantRequest::new(
         invocation.parse().expect("invocation"),
         "probe.vfs".parse().expect("capability"),
         "storage-probe".parse().expect("provider"),
         StorageInterface::DurableFiles,
         access,
-        StorageScope::PrivateConversation,
+        StorageScope::SharedConversation,
         "reviewer".parse().expect("agent"),
-        "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
         "slack",
         "scientist-slack",
         "c0123abc",
-        "c0123abc:1712345678.000100",
-        GrantContinuity::Relaxed,
+        conversation,
     )
 }
 
-fn scoped_request(
-    surface: &[u8],
-    continuity: ContinuityPolicy,
-    invocation: &str,
-    access: StorageAccess,
-    subject: &str,
-) -> StorageGrantRequest {
-    StorageGrantRequest::new(
-        invocation.parse().expect("invocation"),
-        "memory.chat.record".parse().expect("capability"),
-        "memory-chat".parse().expect("provider"),
-        StorageInterface::Jsonl,
-        access,
-        StorageScope::PrivateConversation,
-        "reviewer".parse().expect("agent"),
-        subject.parse().expect("subject"),
-        "slack",
-        "scientist-slack",
-        "c0123abc",
-        "c0123abc:1712345678.000100",
-        match continuity {
-            ContinuityPolicy::Relaxed => GrantContinuity::Relaxed,
-            ContinuityPolicy::Paranoid => GrantContinuity::Paranoid {
-                surface: surface.to_vec(),
-            },
-        },
-    )
-}
-
-fn request(
-    surface: &[u8],
-    continuity: ContinuityPolicy,
-    invocation: &str,
-    access: StorageAccess,
-) -> StorageGrantRequest {
-    scoped_request(
-        surface,
-        continuity,
-        invocation,
-        access,
-        "drn:slack:user:t0123abc:u9xyz",
-    )
+fn request(invocation: &str, access: StorageAccess) -> StorageGrantRequest {
+    scoped_request(invocation, access, "c0123abc:1712345678.000100")
 }
 
 fn agent_request(
@@ -159,12 +122,10 @@ fn durable_request(
         access,
         scope,
         agent.parse().expect("agent"),
-        "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
         "slack",
         "scientist-slack",
         "c0123abc",
         "c0123abc:1712345678.000100",
-        GrantContinuity::Relaxed,
     )
     .with_shared_namespace(namespace.map(|name| name.parse().expect("namespace")))
 }
@@ -363,88 +324,6 @@ fn two_providers_share_one_named_agent_namespace_and_no_other_agent_reaches_it()
 }
 
 #[test]
-fn authority_bound_never_reopens_an_epoch_after_continuity_changes() {
-    for (surface, continuity, limits) in [
-        (b"a".as_slice(), ContinuityPolicy::Relaxed, None),
-        (b"b".as_slice(), ContinuityPolicy::Paranoid, None),
-        (
-            b"b".as_slice(),
-            ContinuityPolicy::Paranoid,
-            Some(StorageLimits {
-                max_namespace_bytes: 20 * 1024,
-                max_file_bytes: 1,
-                ..StorageLimits::default()
-            }),
-        ),
-    ] {
-        let (_temporary, root) = fixture();
-        let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-
-        let mut first = host
-            .begin(
-                host.grant(request(
-                    b"a",
-                    ContinuityPolicy::Paranoid,
-                    "authority-before-change",
-                    StorageAccess::ReadWrite,
-                ))
-                .expect("first authority grant"),
-            )
-            .expect("first authority transaction");
-        first
-            .jsonl_append("turns.jsonl", 0, br#"{"oldAuthority":true}"#)
-            .expect("first append");
-        first.commit().expect("first commit");
-        let host = match limits {
-            Some(limits) => {
-                drop(host);
-                StorageHost::open(&root, limits).expect("historical quota is not corruption")
-            }
-            None => host,
-        };
-        let mut middle = host
-            .begin(
-                host.grant(request(
-                    surface,
-                    continuity,
-                    "between-authorities",
-                    StorageAccess::ReadOnly,
-                ))
-                .expect("middle grant"),
-            )
-            .expect("middle transaction");
-        assert!(matches!(
-            middle.jsonl_size("turns.jsonl"),
-            Err(StorageHostError::NotFound)
-        ));
-        middle.finish_read().expect("finish middle");
-
-        let mut after = host
-            .begin(
-                host.grant(request(
-                    b"a",
-                    ContinuityPolicy::Paranoid,
-                    "authority-after-change",
-                    StorageAccess::ReadOnly,
-                ))
-                .expect("second authority grant"),
-            )
-            .expect("second authority transaction");
-        assert!(matches!(
-            after.jsonl_size("turns.jsonl"),
-            Err(StorageHostError::NotFound)
-        ));
-        after.finish_read().expect("finish second authority");
-
-        assert_eq!(
-            generations(&only_base(&root)).len(),
-            3,
-            "returning to the original authority must use three generations"
-        );
-    }
-}
-
-#[test]
 fn a_second_writer_fails_closed() {
     let (_temporary, root) = fixture();
     let host = StorageHost::open(&root, StorageLimits::default()).expect("first host");
@@ -460,9 +339,7 @@ fn a_second_writer_fails_closed() {
 fn namespace_tokens_are_stable_across_processes() {
     let (_temporary, root) = fixture();
     let (_elsewhere, other_root) = fixture();
-    let scope = |invocation: &str, access| {
-        request(b"authority", ContinuityPolicy::Paranoid, invocation, access)
-    };
+    let scope = |invocation: &str, access| request(invocation, access);
 
     let first = StorageHost::open(&root, StorageLimits::default()).expect("first host");
     let preparation = first
@@ -472,12 +349,7 @@ fn namespace_tokens_are_stable_across_processes() {
     let mut writer = first
         .begin(preparation.materialize().expect("grant"))
         .expect("transaction");
-    assert_eq!(
-        writer
-            .jsonl_append("turns.jsonl", 0, br#"{"turn":1}"#)
-            .expect("append"),
-        11
-    );
+    save(&mut writer, "shared.db", 0, b"stable").expect("write");
     writer.commit().expect("commit");
     drop(first);
     assert_eq!(
@@ -493,30 +365,26 @@ fn namespace_tokens_are_stable_across_processes() {
         .prepare_grant(scope("stable-token-read", StorageAccess::ReadOnly))
         .expect("preparation");
     assert_eq!(preparation.namespace(), token);
-    let mut reader = second
-        .begin(preparation.materialize().expect("grant"))
-        .expect("transaction");
-    assert_eq!(reader.jsonl_size("turns.jsonl").expect("retained"), 11);
+    drop(preparation);
     assert_eq!(
-        reader
-            .jsonl_read_chunk("turns.jsonl", 0, 64)
-            .expect("read")
-            .bytes,
-        b"{\"turn\":1}\n"
+        read_shared(
+            &second,
+            scope("stable-token-reread", StorageAccess::ReadOnly)
+        )
+        .as_deref(),
+        Some(b"stable".as_slice())
     );
-    reader.finish_read().expect("finish");
     let tree = snapshot_tree(&root)
         .into_iter()
         .map(|entry| entry.relative.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(" ");
     for sentinel in [
-        "memory-chat",
+        "storage-probe",
         "reviewer",
-        "drn:slack:user:t0123abc:u9xyz",
         "scientist-slack",
         "c0123abc",
-        "turns.jsonl",
+        "shared.db",
     ] {
         assert!(!tree.contains(sentinel), "raw sentinel leaked: {sentinel}");
     }
@@ -570,33 +438,24 @@ fn every_trusted_scope_dimension_isolated_from_the_others() {
     let (_temporary, root) = fixture();
     let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
     let grant = host
-        .grant(request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
-            "writer",
-            StorageAccess::ReadWrite,
-        ))
+        .grant(request("writer", StorageAccess::ReadWrite))
         .expect("writer grant");
     let mut transaction = host.begin(grant).expect("writer transaction");
-    transaction
-        .jsonl_append("turns.jsonl", 0, br#"{"private":true}"#)
-        .expect("append");
+    save(&mut transaction, "shared.db", 0, b"private").expect("write");
     transaction.commit().expect("commit");
 
     let cases: &[&[(usize, &str)]] = &[
         &[(0, "other-provider")],
         &[(1, "other-agent")],
-        &[(2, "drn:slack:user:t0123abc:uother")],
-        &[(3, "local")],
-        &[(4, "other-transport")],
-        &[(5, "c999999"), (6, "c999999:1712345678.000100")],
-        &[(6, "c0123abc:1712345678.000200")],
+        &[(2, "local")],
+        &[(3, "other-transport")],
+        &[(4, "c999999"), (5, "c999999:1712345678.000100")],
+        &[(5, "c0123abc:1712345678.000200")],
     ];
     for (index, replacements) in cases.iter().enumerate() {
         let mut scope = [
-            "memory-chat",
+            "storage-probe",
             "reviewer",
-            "drn:slack:user:t0123abc:u9xyz",
             "slack",
             "scientist-slack",
             "c0123abc",
@@ -605,38 +464,21 @@ fn every_trusted_scope_dimension_isolated_from_the_others() {
         for &(dimension, value) in *replacements {
             scope[dimension] = value;
         }
-        let [
-            provider,
-            agent,
-            subject,
+        let [provider, agent, kind, transport, channel, conversation] = scope;
+        let reader = StorageGrantRequest::new(
+            format!("reader-{index}").parse().expect("invocation"),
+            "probe.vfs".parse().expect("capability"),
+            provider.parse().expect("provider"),
+            StorageInterface::DurableFiles,
+            StorageAccess::ReadOnly,
+            StorageScope::SharedConversation,
+            agent.parse().expect("agent"),
             kind,
             transport,
             channel,
             conversation,
-        ] = scope;
-        let grant = host
-            .grant(StorageGrantRequest::new(
-                format!("reader-{index}").parse().expect("invocation"),
-                "memory.chat.recent".parse().expect("capability"),
-                provider.parse().expect("provider"),
-                StorageInterface::Jsonl,
-                StorageAccess::ReadOnly,
-                StorageScope::PrivateConversation,
-                agent.parse().expect("agent"),
-                subject.parse().expect("subject"),
-                kind,
-                transport,
-                channel,
-                conversation,
-                GrantContinuity::Relaxed,
-            ))
-            .expect("reader grant");
-        let mut transaction = host.begin(grant).expect("reader transaction");
-        assert!(matches!(
-            transaction.jsonl_size("turns.jsonl"),
-            Err(StorageHostError::NotFound)
-        ));
-        transaction.finish_read().expect("finish read");
+        );
+        assert_eq!(read_shared(&host, reader), None, "{replacements:?}");
     }
 }
 
@@ -649,52 +491,27 @@ fn exact_file_quota_succeeds_and_one_byte_overflow_mutates_nothing() {
     };
     let host = StorageHost::open(&root, limits).expect("host");
     let grant = host
-        .grant(request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
-            "quota-write",
-            StorageAccess::ReadWrite,
-        ))
+        .grant(request("quota-write", StorageAccess::ReadWrite))
         .expect("grant");
     let mut transaction = host.begin(grant).expect("transaction");
-    assert_eq!(
-        transaction
-            .jsonl_append("turns.jsonl", 0, br#"{"turn":1}"#)
-            .expect("exact bound"),
-        11
-    );
+    save(&mut transaction, "shared.db", 0, b"exact bound").expect("exact bound");
     transaction.commit().expect("commit exact bound");
 
     let grant = host
-        .grant(request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
-            "quota-deny",
-            StorageAccess::ReadWrite,
-        ))
+        .grant(request("quota-deny", StorageAccess::ReadWrite))
         .expect("grant");
     let mut transaction = host.begin(grant).expect("transaction");
     assert!(matches!(
-        transaction.jsonl_append("turns.jsonl", 11, b"0"),
+        save(&mut transaction, "shared.db", 11, b"0"),
         Err(StorageHostError::QuotaExceeded)
     ));
     transaction.abort();
 
     let grant = host
-        .grant(request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
-            "quota-read",
-            StorageAccess::ReadOnly,
-        ))
+        .grant(request("quota-read", StorageAccess::ReadOnly))
         .expect("grant");
     let mut transaction = host.begin(grant).expect("transaction");
-    assert_eq!(
-        transaction
-            .jsonl_size("turns.jsonl")
-            .expect("old file remains"),
-        11
-    );
+    assert_eq!(size(&mut transaction, "shared.db"), Some(11));
     transaction.finish_read().expect("finish");
 }
 
@@ -731,8 +548,6 @@ fn namespace_housekeeping_quota_denial_precedes_every_mutation() {
     let before = tree_snapshot(&root);
     let (result, events) = captured(|| {
         host.grant(request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
             "namespace-housekeeping-denied",
             StorageAccess::ReadOnly,
         ))
@@ -761,7 +576,7 @@ fn read_only_vfs_rejects_every_write_bearing_open_before_a_handle_exists() {
     let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
     let mut writer = host
         .begin(
-            host.grant(vfs_request("vfs-seed", StorageAccess::ReadWrite))
+            host.grant(request("vfs-seed", StorageAccess::ReadWrite))
                 .expect("grant"),
         )
         .expect("transaction");
@@ -798,7 +613,7 @@ fn read_only_vfs_rejects_every_write_bearing_open_before_a_handle_exists() {
     {
         let mut reader = host
             .begin(
-                host.grant(vfs_request(
+                host.grant(request(
                     &format!("vfs-read-only-{index}"),
                     StorageAccess::ReadOnly,
                 ))
@@ -820,23 +635,18 @@ fn logical_names_reject_traversal_and_separators_without_creating_data_entries()
     let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
     let mut transaction = host
         .begin(
-            host.grant(request(
-                b"authority",
-                ContinuityPolicy::Relaxed,
-                "invalid-logical-names",
-                StorageAccess::ReadWrite,
-            ))
-            .expect("grant"),
+            host.grant(request("invalid-logical-names", StorageAccess::ReadWrite))
+                .expect("grant"),
         )
         .expect("transaction");
     for name in [
-        "../turns.jsonl",
-        "/turns.jsonl",
-        "nested/turns.jsonl",
-        "nested\\turns",
+        "../shared.db",
+        "/shared.db",
+        "nested/shared.db",
+        "nested\\shared",
     ] {
         assert!(matches!(
-            transaction.jsonl_append(name, 0, br#"{"turn":1}"#),
+            save(&mut transaction, name, 0, b"seed"),
             Err(StorageHostError::InvalidName)
         ));
     }
@@ -876,18 +686,11 @@ fn a_hard_linked_logical_file_fails_its_own_grant_and_not_the_broker() {
     let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
     let mut writer = host
         .begin(
-            host.grant(request(
-                b"authority",
-                ContinuityPolicy::Relaxed,
-                "hard-link-seed",
-                StorageAccess::ReadWrite,
-            ))
-            .expect("grant"),
+            host.grant(request("hard-link-seed", StorageAccess::ReadWrite))
+                .expect("grant"),
         )
         .expect("transaction");
-    writer
-        .jsonl_append("turns.jsonl", 0, br#"{"turn":1}"#)
-        .expect("append");
+    save(&mut writer, "shared.db", 0, b"seed").expect("write");
     writer.commit().expect("commit");
     drop(host);
 
@@ -916,12 +719,7 @@ fn a_hard_linked_logical_file_fails_its_own_grant_and_not_the_broker() {
     );
 
     let before = tree_snapshot(&root);
-    let refused = host.grant(request(
-        b"authority",
-        ContinuityPolicy::Relaxed,
-        "hard-link-read",
-        StorageAccess::ReadOnly,
-    ));
+    let refused = host.grant(request("hard-link-read", StorageAccess::ReadOnly));
     let Err(
         error @ StorageHostError::Corrupt {
             scope: "private-file",
@@ -965,7 +763,7 @@ fn a_database_larger_than_the_read_budget_is_extended_and_read_back_in_short_rea
 
     let mut creating = host
         .begin(
-            host.grant(vfs_request("sqlite-create", StorageAccess::ReadWrite))
+            host.grant(request("sqlite-create", StorageAccess::ReadWrite))
                 .expect("grant"),
         )
         .expect("transaction");
@@ -1005,7 +803,7 @@ fn a_database_larger_than_the_read_budget_is_extended_and_read_back_in_short_rea
 
     let mut extending = host
         .begin(
-            host.grant(vfs_request("sqlite-extend", StorageAccess::ReadWrite))
+            host.grant(request("sqlite-extend", StorageAccess::ReadWrite))
                 .expect("grant"),
         )
         .expect("transaction");
@@ -1074,7 +872,7 @@ fn a_database_larger_than_the_read_budget_is_extended_and_read_back_in_short_rea
 
     let mut shrinking = host
         .begin(
-            host.grant(vfs_request("sqlite-truncate", StorageAccess::ReadWrite))
+            host.grant(request("sqlite-truncate", StorageAccess::ReadWrite))
                 .expect("grant"),
         )
         .expect("transaction");
@@ -1112,7 +910,7 @@ fn counted_resource_drop_cannot_mask_an_exhausted_host_call_budget() {
     let host = StorageHost::open(&root, limits).expect("host");
     let mut transaction = host
         .begin(
-            host.grant(vfs_request("drop-budget", StorageAccess::ReadWrite))
+            host.grant(request("drop-budget", StorageAccess::ReadWrite))
                 .expect("grant"),
         )
         .expect("transaction");
@@ -1135,7 +933,7 @@ fn counted_resource_drop_cannot_mask_an_exhausted_host_call_budget() {
 
     let mut invalid = host
         .begin(
-            host.grant(vfs_request("invalid-drop-budget", StorageAccess::ReadOnly))
+            host.grant(request("invalid-drop-budget", StorageAccess::ReadOnly))
                 .expect("grant"),
         )
         .expect("transaction");
@@ -1158,7 +956,7 @@ fn rename_then_recreate_assigns_a_fresh_live_identity() {
     let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
     let mut transaction = host
         .begin(
-            host.grant(vfs_request("vfs-incarnation", StorageAccess::ReadWrite))
+            host.grant(request("vfs-incarnation", StorageAccess::ReadWrite))
                 .expect("grant"),
         )
         .expect("transaction");
@@ -1196,68 +994,14 @@ fn rename_then_recreate_assigns_a_fresh_live_identity() {
 }
 
 #[test]
-fn barrier_concurrent_first_grants_publish_one_epoch_and_authority_changes_publish_two() {
-    for (surfaces, expected_generations) in [
-        (vec![b"same".as_slice(); 8], 1),
-        (
-            vec![b"authority-a".as_slice(), b"authority-b".as_slice()],
-            2,
-        ),
-    ] {
-        let (_temporary, root) = fixture();
-        let host = Arc::new(StorageHost::open(&root, StorageLimits::default()).expect("host"));
-        let barrier = Arc::new(Barrier::new(surfaces.len() + 1));
-        let workers = surfaces
-            .into_iter()
-            .enumerate()
-            .map(|(index, surface)| {
-                let host = Arc::clone(&host);
-                let barrier = Arc::clone(&barrier);
-                let surface = surface.to_vec();
-                thread::spawn(move || {
-                    barrier.wait();
-                    let grant = host.grant(request(
-                        &surface,
-                        ContinuityPolicy::Paranoid,
-                        &format!("first-grant-{index}"),
-                        StorageAccess::ReadOnly,
-                    ))?;
-                    host.begin(grant)?.finish_read().map(|_| ())
-                })
-            })
-            .collect::<Vec<_>>();
-        barrier.wait();
-        for worker in workers {
-            worker.join().expect("worker").expect("concurrent grant");
-        }
-        let base = fs::read_dir(root.join("namespaces"))
-            .expect("namespace")
-            .next()
-            .expect("one namespace")
-            .expect("entry")
-            .path();
-        assert_eq!(
-            fs::read_dir(base)
-                .expect("base entries")
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .count(),
-            expected_generations
-        );
-    }
-}
-
-#[test]
 fn same_namespace_serializes_while_a_distinct_namespace_can_overlap() {
     let (_temporary, root) = fixture();
     let host = Arc::new(StorageHost::open(&root, StorageLimits::default()).expect("host"));
     let held = host
         .grant(scoped_request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
             "lease-held",
             StorageAccess::ReadOnly,
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
         .expect("held grant");
     let held = host.begin(held).expect("held transaction");
@@ -1267,11 +1011,9 @@ fn same_namespace_serializes_while_a_distinct_namespace_can_overlap() {
     let same = thread::spawn(move || {
         let result = same_host
             .grant(scoped_request(
-                b"authority",
-                ContinuityPolicy::Relaxed,
                 "lease-same",
                 StorageAccess::ReadOnly,
-                "drn:slack:user:t0123abc:uone",
+                "c0123abc:1712345678.000100",
             ))
             .and_then(|grant| same_host.begin(grant))
             .and_then(|transaction| transaction.finish_read());
@@ -1289,11 +1031,9 @@ fn same_namespace_serializes_while_a_distinct_namespace_can_overlap() {
     let other = thread::spawn(move || {
         let result = other_host
             .grant(scoped_request(
-                b"authority",
-                ContinuityPolicy::Relaxed,
                 "lease-distinct",
                 StorageAccess::ReadOnly,
-                "drn:slack:user:t0123abc:utwo",
+                "c0123abc:1712345678.000200",
             ))
             .and_then(|grant| other_host.begin(grant))
             .and_then(|transaction| transaction.finish_read());
@@ -1322,11 +1062,9 @@ fn slot_refusal_reports_present_plus_pending_and_byte_refusals_do_not() {
     };
     let seed = StorageHost::open(&root, limits.clone()).expect("seed host");
     seed.grant(scoped_request(
-        b"authority",
-        ContinuityPolicy::Relaxed,
         "seed",
         StorageAccess::ReadOnly,
-        "drn:slack:user:t0123abc:uone",
+        "c0123abc:1712345678.000100",
     ))
     .expect("one namespace fits");
     drop(seed);
@@ -1340,11 +1078,9 @@ fn slot_refusal_reports_present_plus_pending_and_byte_refusals_do_not() {
     assert_eq!(events[0].field("storage.namespace.count"), Some("1"));
     let (result, refusal) = captured(|| {
         host.grant(scoped_request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
             "second",
             StorageAccess::ReadOnly,
-            "drn:slack:user:t0123abc:utwo",
+            "c0123abc:1712345678.000200",
         ))
     });
     assert!(matches!(result, Err(StorageHostError::QuotaExceeded)));
@@ -1355,7 +1091,7 @@ fn slot_refusal_reports_present_plus_pending_and_byte_refusals_do_not() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].field("storage.namespace.count"), Some("1"));
     let logged = refusal.events_text();
-    assert!(!logged.contains("drn:slack:*:t0123abc:*"), "{logged}");
+    assert!(!logged.contains("c0123abc"), "{logged}");
 }
 
 #[test]
@@ -1370,11 +1106,9 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
     let seed = StorageHost::open(&seed_root, seed_limits.clone()).expect("seed host");
     let seed_grant = seed
         .grant(scoped_request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
             "root-cap-seed",
             StorageAccess::ReadOnly,
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
         .expect("one namespace fits");
     drop(seed_grant);
@@ -1396,23 +1130,18 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
         let host = Arc::new(StorageHost::open(&root, limits).expect("exact-cap host"));
         let barrier = Arc::new(Barrier::new(3));
         let mut workers = Vec::new();
-        for (index, subject) in [
-            "drn:slack:user:t0123abc:uone",
-            "drn:slack:user:t0123abc:utwo",
-        ]
-        .into_iter()
-        .enumerate()
+        for (index, conversation) in ["c0123abc:1712345678.000100", "c0123abc:1712345678.000200"]
+            .into_iter()
+            .enumerate()
         {
             let host = Arc::clone(&host);
             let barrier = Arc::clone(&barrier);
             workers.push(thread::spawn(move || {
                 barrier.wait();
                 host.grant(scoped_request(
-                    b"authority",
-                    ContinuityPolicy::Relaxed,
                     &format!("root-cap-race-{index}"),
                     StorageAccess::ReadOnly,
-                    subject,
+                    conversation,
                 ))
                 .and_then(|grant| host.begin(grant))
                 .and_then(|transaction| transaction.finish_read())
@@ -1443,11 +1172,9 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
         let before = tree_snapshot(&root);
         assert!(matches!(
             host.grant(scoped_request(
-                b"authority",
-                ContinuityPolicy::Relaxed,
                 "root-cap-plus-one",
                 StorageAccess::ReadOnly,
-                "drn:slack:user:t0123abc:uthree",
+                "c0123abc:1712345678.000300",
             )),
             Err(StorageHostError::QuotaExceeded)
         ));
@@ -1457,242 +1184,217 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
 }
 
 #[test]
-fn relaxed_provider_reactivation_survives_restart() {
+fn write_budgets_refuse_before_any_byte_changes() {
     let (_temporary, root) = fixture();
     let limits = StorageLimits {
+        max_write_bytes_per_call: 4,
+        max_write_bytes_per_invocation: 6,
         ..StorageLimits::default()
     };
-    let host = StorageHost::open(&root, limits.clone()).expect("host");
-    let stable = host
-        .grant(request(
-            b"authority-a",
-            ContinuityPolicy::Relaxed,
-            "stable-reactivation-write",
-            StorageAccess::ReadWrite,
-        ))
-        .expect("stable grant");
-    let mut stable = host.begin(stable).expect("stable transaction");
-    stable
-        .jsonl_append("turns.jsonl", 0, br#"{"stable":true}"#)
-        .expect("stable append");
-    stable.commit().expect("stable commit");
-
-    drop(
-        host.grant(request(
-            b"authority-b",
-            ContinuityPolicy::Paranoid,
-            "stable-reactivation-bound",
-            StorageAccess::ReadOnly,
-        ))
-        .expect("paranoid generation"),
+    let host = StorageHost::open(&root, limits).expect("host");
+    let mut writer = host
+        .begin(
+            host.grant(request("write-budget", StorageAccess::ReadWrite))
+                .expect("grant"),
+        )
+        .expect("writer");
+    save(&mut writer, "shared.db", 0, b"0123").expect("write at the call limit");
+    let before = tree_snapshot(&root);
+    for refused in [b"45678".as_slice(), b"456"] {
+        assert!(matches!(
+            save(&mut writer, "shared.db", 4, refused),
+            Err(StorageHostError::QuotaExceeded)
+        ));
+        assert_eq!(tree_snapshot(&root), before);
+    }
+    save(&mut writer, "shared.db", 4, b"45").expect("write at the invocation limit");
+    writer.commit().expect("commit");
+    assert_eq!(
+        read_shared(&host, request("budget-read", StorageAccess::ReadOnly)).as_deref(),
+        Some(b"012345".as_slice())
     );
-    let reactivated = host
-        .grant(request(
-            b"authority-c",
-            ContinuityPolicy::Relaxed,
-            "stable-reactivation-return",
-            StorageAccess::ReadOnly,
-        ))
-        .expect("stable reactivation");
-    host.begin(reactivated)
-        .expect("reactivated transaction")
-        .finish_read()
-        .expect("reactivated read");
-
-    thread::sleep(std::time::Duration::from_millis(5));
-    let reader = host
-        .grant(request(
-            b"authority-d",
-            ContinuityPolicy::Relaxed,
-            "stable-reactivation-read",
-            StorageAccess::ReadOnly,
-        ))
-        .expect("stable survived GC");
-    let mut reader = host.begin(reader).expect("reader");
-    assert_eq!(reader.jsonl_size("turns.jsonl").expect("stable data"), 16);
-    reader.finish_read().expect("finish reader");
-    drop(host);
-
-    let host = StorageHost::open(&root, limits).expect("restart");
-    let reader = host
-        .grant(request(
-            b"authority-e",
-            ContinuityPolicy::Relaxed,
-            "stable-reactivation-restart",
-            StorageAccess::ReadOnly,
-        ))
-        .expect("stable survived restart");
-    let mut reader = host.begin(reader).expect("restart reader");
-    assert_eq!(reader.jsonl_size("turns.jsonl").expect("stable data"), 16);
-    reader.finish_read().expect("finish restart reader");
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "one long test scenario")]
-fn corrupt_namespaces_reset_once_without_losing_the_previous_generation_or_neighbour() {
-    for continuity in [ContinuityPolicy::Paranoid, ContinuityPolicy::Relaxed] {
-        let (_temporary, root) = fixture();
-        let first_scope = |invocation: &str, access| {
-            scoped_request(
-                b"authority",
-                continuity,
-                invocation,
-                access,
-                "drn:slack:user:t0123abc:uone",
-            )
-        };
-        let second_scope = |invocation: &str, access| {
-            scoped_request(
-                b"authority",
-                continuity,
-                invocation,
-                access,
-                "drn:slack:user:t0123abc:utwo",
-            )
-        };
-        let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-        let mut first = host
-            .begin(
-                host.grant(first_scope("corrupt-first", StorageAccess::ReadWrite))
-                    .expect("first grant"),
-            )
-            .expect("first transaction");
-        first
-            .jsonl_append("turns.jsonl", 0, br#"{"scope":"first"}"#)
-            .expect("first append");
-        first.commit().expect("first commit");
-        let first_base = only_base(&root);
-        let mut second = host
-            .begin(
-                host.grant(second_scope("corrupt-second", StorageAccess::ReadWrite))
-                    .expect("second grant"),
-            )
-            .expect("second transaction");
-        second
-            .jsonl_append("turns.jsonl", 0, br#"{"scope":"second"}"#)
-            .expect("second append");
-        second.commit().expect("second commit");
-        let token = first_base
-            .file_name()
-            .expect("base token")
-            .to_string_lossy()
-            .into_owned();
-        let [previous] = <[String; 1]>::try_from(generations(&first_base)).expect("one generation");
-        let (host, damaged, expected_scope) = match continuity {
-            ContinuityPolicy::Paranoid => {
-                drop(host);
-                let pointer = first_base.join("current");
-                let mut document: serde_json::Value =
-                    serde_json::from_slice(&fs::read(&pointer).expect("pointer"))
-                        .expect("pointer document");
-                document["authority"] = serde_json::Value::from("not-a-token");
-                fs::write(&pointer, serde_json::to_vec(&document).expect("encode"))
-                    .expect("corrupt pointer");
-                (
-                    StorageHost::open(&root, StorageLimits::default())
-                        .expect("a corrupt namespace does not stop the broker"),
-                    pointer,
-                    "authority-pointer",
-                )
-            }
-            ContinuityPolicy::Relaxed => {
-                let stray = first_base.join(&previous).join("data").join("not-a-token");
-                fs::write(&stray, b"stray").expect("stray logical entry");
-                fs::set_permissions(&stray, fs::Permissions::from_mode(0o600)).expect("stray mode");
-                (host, stray, "logical-token")
-            }
-        };
+fn concurrent_first_grants_publish_one_generation() {
+    let (_temporary, root) = fixture();
+    let host = Arc::new(StorageHost::open(&root, StorageLimits::default()).expect("host"));
+    let barrier = Arc::new(Barrier::new(9));
+    let workers = (0..8)
+        .map(|index| {
+            let host = Arc::clone(&host);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                let grant = host.grant(request(
+                    &format!("first-grant-{index}"),
+                    StorageAccess::ReadOnly,
+                ))?;
+                host.begin(grant)?.finish_read().map(|_| ())
+            })
+        })
+        .collect::<Vec<_>>();
+    barrier.wait();
+    for worker in workers {
+        worker.join().expect("worker").expect("concurrent grant");
+    }
+    assert_eq!(generations(&only_base(&root)).len(), 1);
+}
 
-        let (refused, log) =
-            captured(|| host.grant(first_scope("corrupt-reset", StorageAccess::ReadOnly)));
-        let error = refused.expect_err("the invocation that finds the corruption fails");
-        assert!(error.namespace_reset(), "{error}");
-        let StorageHostError::Corrupt {
-            scope,
-            site: Some(site),
-        } = &error
-        else {
-            panic!("expected a reset namespace corruption, got {error:?}");
-        };
-        assert_eq!(*scope, expected_scope);
-        assert_eq!(site.namespace.as_deref(), Some(token.as_str()));
-        assert_eq!(site.generation.as_deref(), Some(previous.as_str()));
-        assert_eq!(site.path.as_deref(), Some(damaged.as_path()));
-        let fresh = site.reset.as_ref().expect("the fresh generation is named");
-        match continuity {
-            ContinuityPolicy::Paranoid => assert_ne!(*fresh, previous),
-            ContinuityPolicy::Relaxed => {
-                assert_eq!(*fresh, previous);
-                let kept = generations(&first_base);
-                assert_eq!(kept.len(), 2, "{kept:?}");
-                let aside = kept
-                    .iter()
-                    .find(|name| **name != previous)
-                    .expect("the set-aside generation");
-                assert!(
-                    first_base
-                        .join(aside)
-                        .join("data")
-                        .join("not-a-token")
-                        .exists()
-                );
-            }
-        }
-        let events = log.events_where(
+#[test]
+fn a_corrupt_namespace_resets_once_without_losing_its_generation_or_neighbour() {
+    let (_temporary, root) = fixture();
+    let first_scope =
+        |invocation: &str, access| scoped_request(invocation, access, "c0123abc:1712345678.000100");
+    let second_scope =
+        |invocation: &str, access| scoped_request(invocation, access, "c0123abc:1712345678.000200");
+    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
+    let mut first = host
+        .begin(
+            host.grant(first_scope("corrupt-first", StorageAccess::ReadWrite))
+                .expect("first grant"),
+        )
+        .expect("first transaction");
+    save(&mut first, "shared.db", 0, b"first").expect("first write");
+    first.commit().expect("first commit");
+    let first_base = only_base(&root);
+    let mut second = host
+        .begin(
+            host.grant(second_scope("corrupt-second", StorageAccess::ReadWrite))
+                .expect("second grant"),
+        )
+        .expect("second transaction");
+    save(&mut second, "shared.db", 0, b"second").expect("second write");
+    second.commit().expect("second commit");
+    let token = first_base
+        .file_name()
+        .expect("base token")
+        .to_string_lossy()
+        .into_owned();
+    let [previous] = <[String; 1]>::try_from(generations(&first_base)).expect("one generation");
+    let damaged = first_base.join(&previous).join("data").join("not-a-token");
+    fs::write(&damaged, b"stray").expect("stray logical entry");
+    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o600)).expect("stray mode");
+
+    let (refused, log) =
+        captured(|| host.grant(first_scope("corrupt-reset", StorageAccess::ReadOnly)));
+    let error = refused.expect_err("the invocation that finds the corruption fails");
+    assert!(error.namespace_reset(), "{error}");
+    let StorageHostError::Corrupt {
+        scope: "logical-token",
+        site: Some(site),
+    } = &error
+    else {
+        panic!("expected a reset namespace corruption, got {error:?}");
+    };
+    assert_eq!(site.namespace.as_deref(), Some(token.as_str()));
+    assert_eq!(site.generation.as_deref(), Some(previous.as_str()));
+    assert_eq!(site.path.as_deref(), Some(damaged.as_path()));
+    assert_eq!(site.reset.as_deref(), Some(previous.as_str()));
+    let kept = generations(&first_base);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    let aside = kept
+        .iter()
+        .find(|name| **name != previous)
+        .expect("the set-aside generation");
+    assert!(
+        first_base
+            .join(aside)
+            .join("data")
+            .join("not-a-token")
+            .exists()
+    );
+    let events = log.events_where(
+        "dekopon_storage_host",
+        &[("event", "storage_namespace_reset")],
+    );
+    assert_eq!(events.len(), 1, "{events:?}");
+    for (field, value) in [
+        ("storage.namespace", token.as_str()),
+        ("storage.previous_generation", previous.as_str()),
+        ("storage.generation", previous.as_str()),
+        ("error.type", "logical-token"),
+    ] {
+        assert_eq!(events[0].field(field), Some(value), "{field}: {events:?}");
+    }
+    let rendered = error_chain(&error);
+    assert!(rendered.contains(&token), "{rendered}");
+    assert!(rendered.contains("logical-token"), "{rendered}");
+
+    let (retried, log) =
+        captured(|| read_shared(&host, first_scope("corrupt-retry", StorageAccess::ReadOnly)));
+    assert_eq!(retried, None);
+    assert!(
+        log.events_where(
             "dekopon_storage_host",
-            &[("event", "storage_namespace_reset")],
-        );
-        assert_eq!(events.len(), 1, "{events:?}");
-        for (field, value) in [
-            ("storage.namespace", token.as_str()),
-            ("storage.previous_generation", previous.as_str()),
-            ("storage.generation", fresh.as_str()),
-            ("error.type", expected_scope),
+            &[("event", "storage_namespace_reset")]
+        )
+        .is_empty(),
+        "the reset repeated"
+    );
+    assert_eq!(generations(&first_base), kept);
+    assert_eq!(
+        read_shared(
+            &host,
+            second_scope("neighbour-read", StorageAccess::ReadOnly)
+        )
+        .as_deref(),
+        Some(b"second".as_slice())
+    );
+}
+
+#[test]
+fn space_storage_separates_channels_and_shares_threads() {
+    for transport in ["slack", "discord"] {
+        let (_temporary, root) = fixture();
+        let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
+        let scoped = |channel: &str, thread: &str| {
+            StorageGrantRequest::new(
+                "space-storage".parse().expect("invocation"),
+                "storage-probe.run".parse().expect("capability"),
+                "storage-probe".parse().expect("provider"),
+                StorageInterface::DurableFiles,
+                StorageAccess::ReadWrite,
+                StorageScope::Space,
+                "reviewer".parse().expect("agent"),
+                transport,
+                transport,
+                channel,
+                thread,
+            )
+            .with_space_key(Some(dekopon_core::SpaceKey {
+                agent: "reviewer".parse().expect("agent"),
+                transport: transport.to_owned().into(),
+                workspace: Some("workspace".to_owned().into()),
+                channel: channel.to_owned().into(),
+            }))
+        };
+        let first = host
+            .prepare_grant(scoped("channel-a", "thread-1"))
+            .expect("first");
+        let namespace = first.namespace().to_owned();
+        let mut writer = host
+            .begin(first.materialize().expect("grant"))
+            .expect("writer");
+        save(&mut writer, "shared.db", 0, b"space").expect("write");
+        writer.commit().expect("commit");
+        for (channel, thread, same) in [
+            ("channel-a", "", true),
+            ("channel-a", "thread-2", true),
+            ("channel-b", "thread-1", false),
         ] {
-            assert_eq!(events[0].field(field), Some(value), "{field}: {events:?}");
+            let next = host.prepare_grant(scoped(channel, thread)).expect("second");
+            assert_eq!(next.namespace() == namespace, same);
+            assert_eq!(
+                read_shared(&host, scoped(channel, thread)).is_some(),
+                same,
+                "{channel} {thread}"
+            );
         }
-        let rendered = error_chain(&error);
-        assert!(rendered.contains(&token), "{rendered}");
-        assert!(rendered.contains(expected_scope), "{rendered}");
-
-        let (retried, log) = captured(|| {
-            let mut retried = host
-                .begin(
-                    host.grant(first_scope("corrupt-retry", StorageAccess::ReadOnly))
-                        .expect("the retry is granted"),
-                )
-                .expect("retry transaction");
-            let size = retried.jsonl_size("turns.jsonl");
-            retried.finish_read().expect("finish retry");
-            size
-        });
-        assert!(
-            matches!(retried, Err(StorageHostError::NotFound)),
-            "{retried:?}"
-        );
-        assert!(
-            log.events_where(
-                "dekopon_storage_host",
-                &[("event", "storage_namespace_reset")]
-            )
-            .is_empty(),
-            "the reset repeated"
-        );
-        let kept = generations(&first_base);
-        assert_eq!(kept.len(), 2, "{kept:?}");
-        assert!(kept.contains(&previous) && kept.contains(fresh), "{kept:?}");
-
-        let mut neighbour = host
-            .begin(
-                host.grant(second_scope("neighbour-read", StorageAccess::ReadOnly))
-                    .expect("neighbour grant"),
-            )
-            .expect("neighbour transaction");
         assert_eq!(
-            neighbour.jsonl_size("turns.jsonl").expect("neighbour data"),
-            19
+            generations(&root.join("namespaces").join(&namespace)).len(),
+            1
         );
-        neighbour.finish_read().expect("finish neighbour");
     }
 }
 
@@ -1704,17 +1406,13 @@ fn symlink_substitution_is_never_followed_at_any_namespace_tree_level() {
         let mut transaction = host
             .begin(
                 host.grant(request(
-                    b"authority",
-                    ContinuityPolicy::Relaxed,
                     &format!("substitution-{level}"),
                     StorageAccess::ReadWrite,
                 ))
                 .expect("grant"),
             )
             .expect("transaction");
-        transaction
-            .jsonl_append("turns.jsonl", 0, br#"{"turn":1}"#)
-            .expect("append");
+        save(&mut transaction, "shared.db", 0, b"seed").expect("write");
         transaction.commit().expect("commit");
         drop(host);
 
@@ -1756,8 +1454,6 @@ fn symlink_substitution_is_never_followed_at_any_namespace_tree_level() {
         let host = StorageHost::open(&root, StorageLimits::default())
             .unwrap_or_else(|error| panic!("level {level} stopped the broker: {error}"));
         let refused = host.grant(request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
             &format!("substitution-{level}-read"),
             StorageAccess::ReadOnly,
         ));
@@ -1976,7 +1672,7 @@ fn empty_positional_growth_matches_live_reads_stat_and_reopen() {
     let host = StorageHost::open(&root, limits).expect("host");
     let mut writer = host
         .begin(
-            host.grant(vfs_request("empty-growth", StorageAccess::ReadWrite))
+            host.grant(request("empty-growth", StorageAccess::ReadWrite))
                 .expect("grant"),
         )
         .expect("writer");
@@ -2016,7 +1712,7 @@ fn empty_positional_growth_matches_live_reads_stat_and_reopen() {
     writer.abort();
     let mut reader = host
         .begin(
-            host.grant(vfs_request("empty-reopen", StorageAccess::ReadOnly))
+            host.grant(request("empty-reopen", StorageAccess::ReadOnly))
                 .expect("grant"),
         )
         .expect("reader");
@@ -2047,116 +1743,6 @@ fn empty_positional_growth_matches_live_reads_stat_and_reopen() {
 }
 
 #[test]
-fn b1_original_load_budget_and_write_growth_are_independent() {
-    let (_temporary, root) = fixture();
-    let storage = StorageHost::open(&root, StorageLimits::default()).expect("seed host");
-    let grant = storage
-        .grant(request(
-            b"b1",
-            ContinuityPolicy::Relaxed,
-            "b1-seed",
-            StorageAccess::ReadWrite,
-        ))
-        .expect("grant");
-    let mut handle = storage.begin(grant).expect("handle");
-    for name in ["a.jsonl", "b.jsonl", "c.jsonl"] {
-        handle.jsonl_replace(name, 0, b"0\n").expect("seed");
-    }
-    handle.commit().expect("finish");
-    drop(storage);
-    let limits = StorageLimits {
-        max_read_bytes_per_call: 4,
-        max_read_bytes_per_invocation: 4,
-        max_write_bytes_per_call: 4,
-        max_write_bytes_per_invocation: 12,
-        ..StorageLimits::default()
-    };
-    let storage = StorageHost::open(&root, limits).expect("bounded host");
-    let grant = storage
-        .grant(request(
-            b"b1",
-            ContinuityPolicy::Relaxed,
-            "b1-write",
-            StorageAccess::ReadWrite,
-        ))
-        .expect("grant");
-    let mut handle = storage.begin(grant).expect("handle");
-    assert_eq!(
-        handle
-            .jsonl_append("a.jsonl", 2, b"100")
-            .expect("write at call limit"),
-        6
-    );
-    assert_eq!(
-        handle
-            .jsonl_append("b.jsonl", 2, b"0")
-            .expect("original loads exactly at ceiling"),
-        4
-    );
-    assert_eq!(
-        handle
-            .jsonl_append("a.jsonl", 6, b"0")
-            .expect("load only once"),
-        8
-    );
-    let before = tree_snapshot(&root);
-    assert!(matches!(
-        handle.jsonl_append("c.jsonl", 2, b"0"),
-        Err(StorageHostError::QuotaExceeded)
-    ));
-    assert_eq!(
-        tree_snapshot(&root),
-        before,
-        "load ceiling refuses before mutation"
-    );
-    assert!(matches!(
-        handle.jsonl_append("a.jsonl", 8, b"1000"),
-        Err(StorageHostError::QuotaExceeded)
-    ));
-    assert_eq!(
-        tree_snapshot(&root),
-        before,
-        "per-call write ceiling refuses before mutation"
-    );
-    assert_eq!(
-        handle
-            .jsonl_append("a.jsonl", 8, b"0")
-            .expect("write exactly at invocation ceiling including denied load charge"),
-        10
-    );
-    let before = tree_snapshot(&root);
-    assert!(matches!(
-        handle.jsonl_append("a.jsonl", 10, b"0"),
-        Err(StorageHostError::QuotaExceeded)
-    ));
-    assert_eq!(
-        tree_snapshot(&root),
-        before,
-        "invocation write ceiling refuses before mutation"
-    );
-    assert_eq!(
-        handle
-            .jsonl_read_chunk("b.jsonl", 0, 4)
-            .expect("independent read request")
-            .bytes,
-        b"0\n0\n"
-    );
-    assert!(matches!(
-        handle.jsonl_read_chunk("c.jsonl", 0, 1),
-        Err(StorageHostError::QuotaExceeded)
-    ));
-    assert_eq!(
-        tree_snapshot(&root),
-        before,
-        "read ceiling preserves exact tree"
-    );
-    assert!(before.iter().any(|(_, bytes)| bytes == b"0\n100\n0\n0\n"));
-    assert!(before.iter().any(|(_, bytes)| bytes == b"0\n0\n"));
-    assert!(before.iter().any(|(_, bytes)| bytes == b"0\n"));
-    handle.commit().expect("finish");
-}
-
-#[test]
 fn a_generation_lease_timeout_releases_the_base_for_retry() {
     use std::time::{Duration, Instant};
 
@@ -2168,7 +1754,7 @@ fn a_generation_lease_timeout_releases_the_base_for_retry() {
     let timeout = Duration::from_millis(limits.lock_timeout_ms);
     let host = StorageHost::open(&root, limits).unwrap();
     let grant = || {
-        host.grant(vfs_request("lease", StorageAccess::ReadOnly))
+        host.grant(request("lease", StorageAccess::ReadOnly))
             .unwrap()
     };
     let first = grant();
@@ -2207,11 +1793,9 @@ fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
     );
     let held = host
         .grant(scoped_request(
-            b"authority",
-            ContinuityPolicy::Relaxed,
             "lease-held",
             StorageAccess::ReadOnly,
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
         .expect("held grant");
     let held = host.begin(held).expect("held transaction");
@@ -2226,11 +1810,9 @@ fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
                 barrier.wait();
                 let started = std::time::Instant::now();
                 let result = host.grant(scoped_request(
-                    b"authority",
-                    ContinuityPolicy::Relaxed,
                     &format!("lease-contender-{index}"),
                     StorageAccess::ReadOnly,
-                    "drn:slack:user:t0123abc:uone",
+                    "c0123abc:1712345678.000100",
                 ));
                 (result.map(|_| ()), started.elapsed())
             })
@@ -2249,411 +1831,6 @@ fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
         );
     }
     held.finish_read().expect("held transaction finishes");
-}
-
-#[test]
-fn space_storage_separates_channels_and_shares_threads_across_speakers() {
-    for interface in [StorageInterface::Jsonl, StorageInterface::DurableFiles] {
-        for transport in ["slack", "discord"] {
-            let (_temporary, root) = fixture();
-            let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-            let scoped = |channel: &str, thread: &str, subject: &str| {
-                StorageGrantRequest::new(
-                    "space-storage".parse().expect("invocation"),
-                    "storage-probe.run".parse().expect("capability"),
-                    "storage-probe".parse().expect("provider"),
-                    interface,
-                    StorageAccess::ReadWrite,
-                    StorageScope::Space,
-                    "reviewer".parse().expect("agent"),
-                    subject.parse().expect("subject"),
-                    transport,
-                    transport,
-                    channel,
-                    thread,
-                    GrantContinuity::Relaxed,
-                )
-                .with_space_key(Some(dekopon_core::SpaceKey {
-                    agent: "reviewer".parse().expect("agent"),
-                    transport: transport.to_owned().into(),
-                    workspace: Some("workspace".to_owned().into()),
-                    channel: channel.to_owned().into(),
-                }))
-            };
-            let subjects = if transport == "slack" {
-                [
-                    "drn:slack:user:t0123abc:u9xyz",
-                    "drn:slack:user:t0123abc:u8xyz",
-                ]
-            } else {
-                ["drn:discord:user::123", "drn:discord:user::124"]
-            };
-            let first = host
-                .prepare_grant(scoped("channel-a", "thread-1", subjects[0]))
-                .expect("first");
-            let namespace = first.namespace().to_owned();
-            let mut writer = host
-                .begin(first.materialize().expect("grant"))
-                .expect("writer");
-            match interface {
-                StorageInterface::Jsonl => {
-                    writer
-                        .jsonl_append("rows.jsonl", 0, br#"{"space":true}"#)
-                        .expect("append");
-                }
-                StorageInterface::DurableFiles => {
-                    let handle = writer
-                        .vfs_open(
-                            "shared.db",
-                            OpenOptions {
-                                read: true,
-                                write: true,
-                                create: true,
-                                ..OpenOptions::default()
-                            },
-                        )
-                        .expect("open");
-                    writer.vfs_write_at(handle, 0, b"space").expect("write");
-                    writer.vfs_close(handle).expect("close");
-                }
-                StorageInterface::Workspace => unreachable!("not a namespace interface"),
-            }
-            writer.commit().expect("commit");
-            for (channel, thread, same) in [
-                ("channel-a", "", true),
-                ("channel-a", "thread-2", true),
-                ("channel-b", "thread-1", false),
-            ] {
-                let next = host
-                    .prepare_grant(scoped(channel, thread, subjects[1]))
-                    .expect("second");
-                assert_eq!(next.namespace() == namespace, same);
-                let mut reader = host
-                    .begin(next.materialize().expect("grant"))
-                    .expect("reader");
-                match interface {
-                    StorageInterface::Jsonl => {
-                        let contents = reader.jsonl_read_chunk("rows.jsonl", 0, 64);
-                        if same {
-                            assert_eq!(contents.expect("shared row").bytes, b"{\"space\":true}\n");
-                        } else {
-                            assert!(matches!(contents, Err(StorageHostError::NotFound)));
-                        }
-                    }
-                    StorageInterface::DurableFiles => {
-                        assert_eq!(reader.vfs_stat("shared.db").expect("stat").is_some(), same);
-                    }
-                    StorageInterface::Workspace => unreachable!("not a namespace interface"),
-                }
-                reader.finish_read().expect("finish");
-            }
-            assert_eq!(
-                generations(&root.join("namespaces").join(&namespace)).len(),
-                1
-            );
-        }
-    }
-}
-
-fn continuity_events(capture: &CaptureLayer, event: &str) -> Vec<dekopon_test_support::Record> {
-    capture.events_where("dekopon_storage_host", &[("event", event)])
-}
-
-fn memory_request(
-    invocation: &str,
-    access: StorageAccess,
-    continuity: MemoryContinuity,
-) -> StorageGrantRequest {
-    StorageGrantRequest::new(
-        invocation.parse().expect("invocation"),
-        "memory.chat.record".parse().expect("capability"),
-        "memory-chat".parse().expect("provider"),
-        StorageInterface::Jsonl,
-        access,
-        StorageScope::PrivateConversation,
-        "reviewer".parse().expect("agent"),
-        "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
-        "slack",
-        "scientist-slack",
-        "c0123abc",
-        "c0123abc:1712345678.000100",
-        GrantContinuity::Memory(continuity),
-    )
-}
-
-fn paranoid(
-    surface: &[u8],
-    legacy: LegacyContinuity,
-    on_unproven: UnprovenDisposition,
-) -> MemoryContinuity {
-    MemoryContinuity::Paranoid {
-        surface: surface.to_vec(),
-        legacy,
-        on_unproven,
-    }
-}
-
-fn append_turn(host: &StorageHost, request: StorageGrantRequest, line: &[u8]) {
-    let mut handle = host
-        .begin(host.grant(request).expect("write grant"))
-        .expect("writer");
-    let offset = handle.jsonl_size("turns.jsonl").unwrap_or(0);
-    handle
-        .jsonl_append("turns.jsonl", offset, line)
-        .expect("append turn");
-    handle.commit().expect("commit turn");
-}
-
-fn turn_bytes(host: &StorageHost, request: StorageGrantRequest) -> Result<u64, StorageHostError> {
-    let mut handle = host.begin(host.grant(request)?).expect("reader");
-    let size = handle.jsonl_size("turns.jsonl").unwrap_or(0);
-    handle.finish_read().expect("finish read");
-    Ok(size)
-}
-
-fn pointer_version(base: &Path) -> String {
-    let pointer: serde_json::Value =
-        serde_json::from_slice(&fs::read(base.join("current")).expect("pointer")).expect("json");
-    pointer["apiVersion"].as_str().expect("version").to_owned()
-}
-
-#[test]
-fn a_legacy_pointer_migrates_in_place_when_a_candidate_reproduces_it() {
-    let (_temporary, root) = fixture();
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-    append_turn(
-        &host,
-        request(
-            b"v1-surface",
-            ContinuityPolicy::Paranoid,
-            "legacy-write",
-            StorageAccess::ReadWrite,
-        ),
-        br#"{"turn":1}"#,
-    );
-    let base = only_base(&root);
-    let legacy_generations = generations(&base);
-    assert!(pointer_version(&base).ends_with("/v1alpha1"));
-
-    let migrate = |invocation: &str| {
-        memory_request(
-            invocation,
-            StorageAccess::ReadOnly,
-            paranoid(
-                b"v2-surface",
-                LegacyContinuity::Candidates(vec![b"other".to_vec(), b"v1-surface".to_vec()]),
-                UnprovenDisposition::Refuse,
-            ),
-        )
-    };
-    let (migrated, capture) = captured(|| turn_bytes(&host, migrate("migrate")));
-    assert_eq!(migrated.expect("migrated read"), 11);
-    assert_eq!(
-        continuity_events(&capture, "storage_continuity_migrated").len(),
-        1
-    );
-    assert!(pointer_version(&base).ends_with("/v1alpha2"));
-    assert_eq!(generations(&base), legacy_generations);
-    drop(host);
-
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("restart");
-    let (again, capture) = captured(|| turn_bytes(&host, migrate("after-restart")));
-    assert_eq!(again.expect("idempotent read"), 11);
-    assert!(continuity_events(&capture, "storage_continuity_migrated").is_empty());
-}
-
-#[test]
-fn an_interrupted_migration_is_retried_from_the_legacy_pointer() {
-    let (_temporary, root) = fixture();
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-    append_turn(
-        &host,
-        request(
-            b"v1-surface",
-            ContinuityPolicy::Paranoid,
-            "legacy-write",
-            StorageAccess::ReadWrite,
-        ),
-        br#"{"turn":1}"#,
-    );
-    let base = only_base(&root);
-    let legacy_pointer = fs::read(base.join("current")).expect("legacy pointer");
-    let migrate = |invocation: &str| {
-        memory_request(
-            invocation,
-            StorageAccess::ReadOnly,
-            paranoid(
-                b"v2-surface",
-                LegacyContinuity::Candidates(vec![b"v1-surface".to_vec()]),
-                UnprovenDisposition::Refuse,
-            ),
-        )
-    };
-    assert_eq!(turn_bytes(&host, migrate("first")).expect("first"), 11);
-    drop(host);
-    // A crash before the atomic rename leaves the legacy pointer in place.
-    fs::write(base.join("current"), &legacy_pointer).expect("restore legacy pointer");
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("restart");
-    assert_eq!(turn_bytes(&host, migrate("retry")).expect("retry"), 11);
-    assert!(pointer_version(&base).ends_with("/v1alpha2"));
-}
-
-#[test]
-fn an_unproven_legacy_pointer_is_refused_and_left_byte_identical() {
-    let (_temporary, root) = fixture();
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-    append_turn(
-        &host,
-        request(
-            b"v1-surface",
-            ContinuityPolicy::Paranoid,
-            "legacy-write",
-            StorageAccess::ReadWrite,
-        ),
-        br#"{"turn":1}"#,
-    );
-    let base = only_base(&root);
-    let before = snapshot_tree(&root);
-    for (legacy, expected) in [
-        (
-            LegacyContinuity::Candidates(vec![b"changed-authority".to_vec()]),
-            ContinuityCheck::NoCandidate,
-        ),
-        (
-            LegacyContinuity::Unproven(ContinuityCheck::DigestMismatch),
-            ContinuityCheck::DigestMismatch,
-        ),
-    ] {
-        let (refused, capture) = captured(|| {
-            host.grant(memory_request(
-                "unproven",
-                StorageAccess::ReadOnly,
-                paranoid(b"v2-surface", legacy, UnprovenDisposition::Refuse),
-            ))
-        });
-        assert!(
-            matches!(refused, Err(StorageHostError::ContinuityUnproven { check }) if check == expected)
-        );
-        assert_eq!(
-            continuity_events(&capture, "storage_continuity_unproven").len(),
-            1
-        );
-        assert!(continuity_events(&capture, "storage_namespace_reset").is_empty());
-    }
-    assert_eq!(snapshot_tree(&root), before);
-    assert!(pointer_version(&base).ends_with("/v1alpha1"));
-}
-
-#[test]
-fn a_fresh_epoch_disposition_starts_empty_and_keeps_the_old_generation() {
-    let (_temporary, root) = fixture();
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-    append_turn(
-        &host,
-        request(
-            b"v1-surface",
-            ContinuityPolicy::Paranoid,
-            "legacy-write",
-            StorageAccess::ReadWrite,
-        ),
-        br#"{"turn":1}"#,
-    );
-    let base = only_base(&root);
-    let legacy_generations = generations(&base);
-    let (fresh, capture) = captured(|| {
-        turn_bytes(
-            &host,
-            memory_request(
-                "fresh",
-                StorageAccess::ReadOnly,
-                paranoid(
-                    b"v2-surface",
-                    LegacyContinuity::Unproven(ContinuityCheck::Absent),
-                    UnprovenDisposition::FreshEpoch,
-                ),
-            ),
-        )
-    });
-    assert_eq!(fresh.expect("fresh read"), 0);
-    assert_eq!(
-        continuity_events(&capture, "storage_continuity_fresh_epoch").len(),
-        1
-    );
-    let after = generations(&base);
-    assert_eq!(after.len(), legacy_generations.len() + 1);
-    assert!(legacy_generations.iter().all(|old| after.contains(old)));
-    assert!(pointer_version(&base).ends_with("/v1alpha2"));
-}
-
-#[test]
-fn paranoid_memory_never_reuses_an_epoch_across_an_authority_round_trip() {
-    let (_temporary, root) = fixture();
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-    let grant = |surface: &[u8], invocation: &str, access| {
-        memory_request(
-            invocation,
-            access,
-            paranoid(
-                surface,
-                LegacyContinuity::Unproven(ContinuityCheck::Absent),
-                UnprovenDisposition::Refuse,
-            ),
-        )
-    };
-    append_turn(
-        &host,
-        grant(b"a", "a-write", StorageAccess::ReadWrite),
-        br#"{"turn":1}"#,
-    );
-    assert_eq!(
-        turn_bytes(&host, grant(b"a", "a-read", StorageAccess::ReadOnly)).unwrap(),
-        11
-    );
-    assert_eq!(
-        turn_bytes(&host, grant(b"b", "b-read", StorageAccess::ReadOnly)).unwrap(),
-        0
-    );
-    assert_eq!(
-        turn_bytes(&host, grant(b"a", "a-again", StorageAccess::ReadOnly)).unwrap(),
-        0
-    );
-}
-
-#[test]
-fn entering_relaxed_memory_after_paranoid_never_reopens_an_earlier_relaxed_generation() {
-    let (_temporary, root) = fixture();
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-    let relaxed =
-        |invocation: &str, access| memory_request(invocation, access, MemoryContinuity::Relaxed);
-    append_turn(
-        &host,
-        relaxed("relaxed-write", StorageAccess::ReadWrite),
-        br#"{"turn":1}"#,
-    );
-    drop(host);
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("restart");
-    assert_eq!(
-        turn_bytes(&host, relaxed("relaxed-restart", StorageAccess::ReadOnly)).unwrap(),
-        11,
-        "a relaxed deployment keeps its generation"
-    );
-    drop(
-        host.grant(memory_request(
-            "paranoid",
-            StorageAccess::ReadOnly,
-            paranoid(
-                b"a",
-                LegacyContinuity::Unproven(ContinuityCheck::Absent),
-                UnprovenDisposition::Refuse,
-            ),
-        ))
-        .expect("paranoid generation"),
-    );
-    assert_eq!(
-        turn_bytes(&host, relaxed("relaxed-return", StorageAccess::ReadOnly)).unwrap(),
-        0
-    );
-    assert!(!only_base(&root).join("current").exists());
 }
 
 fn layout_version(root: &Path) -> String {
@@ -2706,39 +1883,4 @@ fn an_interrupted_layout_upgrade_temporary_is_removed_by_the_writer_only() {
         ));
         fs::remove_file(root.join(&name)).expect("cleanup");
     }
-}
-
-#[test]
-fn moving_the_current_pointer_out_while_stopped_resets_one_paranoid_conversation() {
-    let (temporary, root) = fixture();
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
-    let grant = |invocation: &str, access| {
-        memory_request(
-            invocation,
-            access,
-            paranoid(
-                b"surface",
-                LegacyContinuity::Unproven(ContinuityCheck::Absent),
-                UnprovenDisposition::Refuse,
-            ),
-        )
-    };
-    append_turn(
-        &host,
-        grant("write", StorageAccess::ReadWrite),
-        br#"{"turn":1}"#,
-    );
-    drop(host);
-    let base = only_base(&root);
-    let retained = generations(&base);
-    fs::rename(base.join("current"), temporary.path().join("current.moved")).expect("move");
-
-    let host = StorageHost::open(&root, StorageLimits::default()).expect("restart");
-    assert_eq!(
-        turn_bytes(&host, grant("read", StorageAccess::ReadOnly)).unwrap(),
-        0
-    );
-    let after = generations(&base);
-    assert!(retained.iter().all(|generation| after.contains(generation)));
-    assert_eq!(after.len(), retained.len() + 1);
 }

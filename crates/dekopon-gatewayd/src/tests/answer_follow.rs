@@ -53,7 +53,6 @@ fn listing_all(granted: &[&str]) -> ResponseEnvelope {
         granted.iter().map(|id| capability(id)).collect(),
         vec!["follow".to_owned()],
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     )
 }
@@ -918,7 +917,7 @@ async fn a_stop_word_with_nothing_to_stop_starts_no_follow() {
         let directory = temporary();
         let mut frames = vec![place.post(ALICE, ASKED, None, &format!("<@u0botbot> {word}"))];
         let mut turns = 1;
-        if place != Place::Group {
+        if place != Place::Group && word == "mute" {
             frames.push(place.reply(ALICE, SECOND, word));
             turns += 1;
         }

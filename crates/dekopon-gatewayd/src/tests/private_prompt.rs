@@ -112,11 +112,13 @@ fn as_wake(message: &mut InboundMessage) {
         id: dekopon_agent::wake::WakeId(1),
         notice: "scheduled".into(),
         origin: crate::wake::WakeOrigin::Scheduled,
+        owed: crate::wake::Owed::Turn,
     };
 }
 
 fn as_job(message: &mut InboundMessage) {
     message.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&journal_route(), message),
         receipt: None,
         id: dekopon_process::JobId::new(1),

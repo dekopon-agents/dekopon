@@ -24,11 +24,9 @@ pub use dekopon_capability::{
     StorageConstraints, StorageInterface, StorageScope,
 };
 pub use dekopon_core::{
-    Actor, AgentId, CapabilityId, IdentifierError, InvocationId, ProviderId, Subject, SubjectError,
-    TraceId,
+    Actor, AgentId, CapabilityId, IdentifierError, InvocationId, ProviderId, TraceId,
 };
-use dekopon_storage_host::GrantContinuity;
-pub use dekopon_storage_host::{ContinuityPolicy, StorageHost, StorageHostError, StorageLimits};
+pub use dekopon_storage_host::{StorageHost, StorageHostError, StorageLimits};
 
 pub struct Stdout(std::thread::JoinHandle<Vec<u8>>);
 
@@ -73,8 +71,6 @@ pub enum FixtureHostError {
     ComponentMissing { path: PathBuf },
     #[error("invalid identifier: {0}")]
     Identifier(#[from] IdentifierError),
-    #[error("invalid external subject: {0}")]
-    Subject(#[from] SubjectError),
     #[error("preparing the temporary storage root failed: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -107,7 +103,6 @@ impl FixtureHostError {
 #[derive(Clone, Debug)]
 struct Scope {
     agent: String,
-    subject: String,
     transport_kind: String,
     transport: String,
     channel: String,
@@ -118,7 +113,6 @@ impl Default for Scope {
     fn default() -> Self {
         Self {
             agent: "testkit-agent".to_owned(),
-            subject: "drn:slack:user:t0123abc:u9xyz".to_owned(),
             transport_kind: "slack".to_owned(),
             transport: "testkit-transport".to_owned(),
             channel: "c0123abc".to_owned(),
@@ -127,7 +121,7 @@ impl Default for Scope {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FixtureHostBuilder {
     component: Option<PathBuf>,
     provider: Option<String>,
@@ -135,30 +129,9 @@ pub struct FixtureHostBuilder {
     storage_limits: StorageLimits,
     host_limits: BrokerHostLimits,
     host_options: BrokerHostOptions,
-    continuity: ContinuityPolicy,
     scope: Scope,
+    // Unset derives it from the host limits in force; a default here could drift from them.
     timeout_ms: Option<u64>,
-}
-
-impl Default for FixtureHostBuilder {
-    fn default() -> Self {
-        Self {
-            component: None,
-            provider: None,
-            storage: None,
-            storage_limits: StorageLimits::default(),
-            host_limits: BrokerHostLimits::default(),
-            host_options: BrokerHostOptions::default(),
-            // Defaults to Stable, not the crate's own AuthorityBound default, because this harness
-            // holds authority fixed, so Stable is the policy that keeps addressing one namespace if
-            // that ever varies.
-            continuity: ContinuityPolicy::Relaxed,
-            scope: Scope::default(),
-            // Left unset so build derives them from the host limits in force; a hardcoded default
-            // here would duplicate a number this crate does not own and could drift out of sync.
-            timeout_ms: None,
-        }
-    }
 }
 
 impl FixtureHostBuilder {
@@ -193,20 +166,8 @@ impl FixtureHostBuilder {
     }
 
     #[must_use]
-    pub fn continuity(mut self, continuity: ContinuityPolicy) -> Self {
-        self.continuity = continuity;
-        self
-    }
-
-    #[must_use]
     pub fn agent(mut self, agent: impl Into<String>) -> Self {
         self.scope.agent = agent.into();
-        self
-    }
-
-    #[must_use]
-    pub fn subject(mut self, subject: impl Into<String>) -> Self {
-        self.scope.subject = subject.into();
         self
     }
 
@@ -249,12 +210,10 @@ impl FixtureHostBuilder {
             storage_grant: self.storage,
             provider,
             agent: self.scope.agent.parse()?,
-            subject: self.scope.subject.parse()?,
             transport_kind: self.scope.transport_kind,
             transport: self.scope.transport,
             channel: self.scope.channel,
             conversation: self.scope.conversation,
-            continuity: self.continuity,
             timeout_ms: self.timeout_ms.unwrap_or_else(|| {
                 host_limits
                     .max_timeout
@@ -276,12 +235,10 @@ pub struct FixtureHost {
     storage_grant: Option<(StorageInterface, StorageAccess)>,
     provider: ProviderId,
     agent: AgentId,
-    subject: Subject,
     transport_kind: String,
     transport: String,
     channel: String,
     conversation: String,
-    continuity: ContinuityPolicy,
     timeout_ms: u64,
     invocations: AtomicU64,
 }
@@ -318,19 +275,12 @@ impl FixtureHost {
                     self.provider.clone(),
                     interface,
                     access,
-                    StorageScope::PrivateConversation,
+                    StorageScope::SharedConversation,
                     self.agent.clone(),
-                    self.subject.clone(),
                     self.transport_kind.clone(),
                     self.transport.clone(),
                     self.channel.clone(),
                     self.conversation.clone(),
-                    match self.continuity {
-                        ContinuityPolicy::Relaxed => GrantContinuity::Relaxed,
-                        ContinuityPolicy::Paranoid => GrantContinuity::Paranoid {
-                            surface: b"testkit-authority".to_vec(),
-                        },
-                    },
                 ))?)
             }
             _ => None,
@@ -392,7 +342,7 @@ impl FixtureHost {
                     isolation: Default::default(),
                     interface,
                     access,
-                    scope: StorageScope::PrivateConversation,
+                    scope: StorageScope::SharedConversation,
                     retention: Default::default(),
                     namespace: None,
                 }),

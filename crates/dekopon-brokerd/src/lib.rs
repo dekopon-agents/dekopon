@@ -60,8 +60,8 @@ use thiserror::Error;
 pub use config::{
     AgentBindingConfig, AssetsConfig, BrokerChanges, BrokerdConfig, CONFIG_API_VERSION,
     ConfigApiVersion, ConfigError, HostLimitsConfig, ManagedProviderSetConfig, PeerIdentity,
-    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredCredentialKey, ServerLimitsConfig,
-    StorageConfig, TelemetryConfig,
+    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredKey, RetiredRemedy,
+    ServerLimitsConfig, StorageConfig, TelemetryConfig,
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
@@ -357,7 +357,6 @@ pub struct CheckReport {
     pub warnings: Vec<StartupWarning>,
     pub policy_digest: Option<String>,
     pub identity_digest: Option<String>,
-    pub continuity: Option<dekopon_broker::ContinuityReport>,
     pub access: Option<AccessComparison>,
     pub credential_access: Option<CredentialAccess>,
     private_sources: Vec<PathBuf>,
@@ -1918,16 +1917,7 @@ async fn prepare(
                 BrokerdError::Broker(error)
             }]
         })?;
-    let broker = match config.chat_memory {
-        Some(memory) => broker
-            .with_chat_memory(memory)
-            .map_err(|error| vec![BrokerdError::Broker(error)])?,
-        None => broker,
-    };
-    report.continuity = broker
-        .continuity_report()
-        .filter(|_| !secrets_unchecked)
-        .cloned();
+    let broker = broker.with_chat_memory(config.chat_memory);
     let mut identities = BTreeMap::new();
     for identity in config.identities {
         identities.insert(
@@ -2204,10 +2194,9 @@ fn validate_capability_responses(
         capabilities,
         command_words,
         command_word_help,
-        broker.chat_memory_ceiling(),
         broker.principal_ceiling(),
     )
-    .with_continuity_policy(broker.chat_memory().continuity_policy())
+    .with_continuity_policy(broker.chat_memory().continuity_policy)
     .with_github_login(
         github_logins
             .values()

@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     progress::ProgressText,
-    wake::WakeOrigin,
+    wake::{Owed, WakeOrigin},
 };
 use futures_util::future::BoxFuture;
 use thiserror::Error;
@@ -124,6 +124,17 @@ impl InboundMessage {
                 == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
     }
 
+    pub(crate) fn opens_slack_thread(&self) -> bool {
+        self.transport_kind == ChatTransportKind::Slack
+            && matches!(&self.message_id, MessageId::Native(id)
+                if self.conversation.thread.as_ref() == Some(id))
+            && match self.conversation.kind {
+                ConversationKind::DirectMessage => true,
+                ConversationKind::Channel => self.addressed == Some(true),
+                ConversationKind::Thread | ConversationKind::GroupDirectMessage => false,
+            }
+    }
+
     pub(crate) fn is_slack_room(&self) -> bool {
         self.is_slack_group_dm() || self.slack_private_follow
     }
@@ -198,12 +209,14 @@ pub(crate) enum MessageId {
         id: WakeId,
         notice: String,
         origin: WakeOrigin,
+        owed: Owed,
     },
     Job {
         origin: crate::session::JobOrigin,
         receipt: Option<crate::jobs::JobNotice>,
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
+        withdrawn: dekopon_process::CancelSignal,
     },
     Subagent {
         origin: crate::session::JobOrigin,
@@ -218,12 +231,12 @@ impl MessageId {
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
+            Self::Job { withdrawn, .. } => withdrawn.is_cancelled(),
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
-            | Self::Wake { .. }
-            | Self::Job { .. } => false,
+            | Self::Wake { .. } => false,
         }
     }
 
@@ -270,6 +283,55 @@ impl MessageId {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } | Self::Subagent { .. } => None,
+        }
+    }
+
+    pub(crate) fn reminder(&self) -> Option<&str> {
+        match self {
+            Self::Wake {
+                notice,
+                origin: WakeOrigin::Scheduled,
+                ..
+            } => Some(notice),
+            Self::Wake {
+                origin: WakeOrigin::Repeat | WakeOrigin::Subscription(_) | WakeOrigin::Digest(_),
+                ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
+        }
+    }
+
+    pub(crate) const fn is_reoffered(&self) -> bool {
+        match self {
+            Self::Wake { .. } | Self::Job { .. } => true,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. } => false,
+        }
+    }
+
+    pub(crate) fn owed_post(&self) -> Option<&str> {
+        match self {
+            Self::Wake {
+                owed: Owed::Post(text),
+                ..
+            } => Some(text),
+            Self::Wake {
+                owed: Owed::Turn, ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
         }
     }
 
@@ -419,20 +481,22 @@ pub(crate) enum StopPlace {
     Conversation(Conversation),
     // A chat service's own control names only the key, which that service never gives twice.
     Key(String),
+    DirectMessages {
+        container: Option<String>,
+        id: String,
+    },
 }
 
 impl StopPlace {
-    pub(crate) fn key(&self) -> String {
-        match self {
-            Self::Conversation(conversation) => conversation.key(),
-            Self::Key(key) => key.clone(),
-        }
-    }
-
     pub(crate) fn is(&self, conversation: &Conversation) -> bool {
         match self {
             Self::Conversation(place) => same_conversation(place, conversation),
             Self::Key(key) => *key == conversation.key(),
+            Self::DirectMessages { container, id } => {
+                conversation.kind == ConversationKind::DirectMessage
+                    && *container == conversation.container
+                    && *id == conversation.id
+            }
         }
     }
 }

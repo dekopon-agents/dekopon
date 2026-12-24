@@ -24,10 +24,10 @@ use tracing_subscriber::prelude::*;
 
 use crate::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits,
-    CapabilityRoute, ConstraintCatalog, ConstraintSet, CookieSet, EgressError, EgressProfile,
-    EgressProfileMaterial, EgressPush, EgressReturn, IdentityDirectory, InvocationRequest,
-    PolicyEngine, PolicyWorld, PushedToken, SecretCatalog, SecretMaterial, SecretResolutionError,
-    SecretResolver, SecretUseBinding, TokenTarget,
+    ConstraintCatalog, ConstraintSet, CookieSet, EgressError, EgressProfile, EgressProfileMaterial,
+    EgressPush, EgressReturn, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
+    PushedToken, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding, TokenTarget,
 };
 
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
@@ -151,7 +151,6 @@ fn vm_set(authority: &str) -> ConstraintSet {
         egress_profile: Some(EgressProfile {
             drn: PROFILE.parse().expect("profile DRN"),
         }),
-        route: CapabilityRoute::Generic,
         provider: "http-probe".parse().expect("provider"),
         effect: EffectKind::ReadOnly,
         risk: RiskLevel::Low,

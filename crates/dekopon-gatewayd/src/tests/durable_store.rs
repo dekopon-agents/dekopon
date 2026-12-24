@@ -141,6 +141,14 @@ fn job(anchor: &Anchor, id: u64, deadline_ms: u64) -> JobRow {
         anchor: anchor.row(),
         script_head: "sleep 600".to_owned(),
         deadline_ms,
+        phase: crate::store::JobPhase::Running,
+    }
+}
+
+fn restored_row(notice: &crate::wake::JobNotice) -> &JobRow {
+    match &notice.report {
+        crate::wake::JobReport::Restored(job) => &job.row,
+        crate::wake::JobReport::Finished(job) => panic!("job {} finished in this boot", job.id()),
     }
 }
 
@@ -955,8 +963,8 @@ fn an_interrupted_job_is_reported_with_its_deadline_within_one_boot() {
     let acquired = acquire(&path);
     let (store, replay) = restored(&acquired, now);
     assert_eq!(replay.jobs.len(), 1);
-    assert_eq!(replay.jobs[0].row.id, JobId::new(4));
-    assert_eq!(replay.jobs[0].row.deadline_ms, deadline_ms);
+    assert_eq!(restored_row(&replay.jobs[0]).id, JobId::new(4));
+    assert_eq!(restored_row(&replay.jobs[0]).deadline_ms, deadline_ms);
     assert_eq!(store.reserved_job_ids(), Some(JobId::new(4)));
 }
 
@@ -2039,11 +2047,11 @@ fn a_second_ticketed_job_notice_queues_and_replays_until_its_own_turn_settles() 
             panic!("the running turn is admitted");
         };
         let mut notices = replay.jobs;
-        notices.sort_by_key(|notice| notice.row.id.get());
+        notices.sort_by_key(|notice| restored_row(notice).id.get());
         for notice in notices {
-            let message = Anchor::restored(notice.row.anchor.clone())
+            let message = Anchor::restored(restored_row(&notice).anchor.clone())
                 .unwrap()
-                .job_inbound(notice.row.id, "interrupted".to_owned(), None);
+                .job_inbound(restored_row(&notice).id, "interrupted".to_owned(), None);
             assert!(matches!(
                 gate.admit(
                     &route,
@@ -2069,7 +2077,7 @@ fn a_second_ticketed_job_notice_queues_and_replays_until_its_own_turn_settles() 
     let replayed: Vec<u64> = replay
         .jobs
         .iter()
-        .map(|notice| notice.row.id.get())
+        .map(|notice| restored_row(notice).id.get())
         .collect();
     assert_eq!(replayed, [22]);
 }
