@@ -7,6 +7,64 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.130.0] - 2026-12-24
+
+### Added
+
+- `context.request.mail.to` lets a Cedar policy name who a mail is for when it goes to a JMAP mail server, with an example policy in `examples/mail-server`.
+- `check --materialized`, boot and reload name each secret whose local source is missing or that its sink would refuse, with the reason and never the value.
+- `agentMail.notices: command` opens each turn that may use `mail.list` with the unread count from `mail list --count`, for mail the gateway doesn't keep.
+- A secret-map binding can use `sink: httpHeader` with `header: <name>` to send its key in the header a service asks for, such as `X-Api-Key`, instead of `Authorization`.
+- `dekopon-gatewayd chat` sends a message and files to a running gateway from a terminal and prints the answer, as text or JSON, with exit codes for failed, refused, full, stopped and timed-out turns.
+- `grep`, `cat`, `head`, `tail`, `wc` and `jq` in the agent shell read any number of files in order, name one that can't be read and go on with the rest.
+- `grep -l` prints the names of the files that match.
+
+### Changed
+
+- `wake list` shows the reminders of the chat it's asked in.
+- **Breaking:** `&`, `jobs`, `wait` and `kill` work for every agent with no permission to grant. The deploy that takes this release and its `gateway-actions` provider must also remove `gateway-actions.start-job`, `start-read-only-probe-job`, `list-jobs`, `wait-jobs` and `cancel-job` and their Cedar rules, or the broker won't start.
+- **Breaking:** an unset name as an index into a variable that holds text, such as `${x[isDraft]}` or `x[isDraft]=v`, stops the script and names the `jq` command to use, where it used to give or replace the whole text.
+- The broker reloads its own policy, secret map and configuration within seconds of an edit, with or without a gateway, and the gateway reloads only its own files. An edit that one of them refuses no longer holds back the other's, so the two may run different versions until the refused file is fixed.
+- The gateway no longer tells agents their step, call and time limits in every prompt. They hear of a limit when they reach it.
+- A failed login tells the agent whether to wait, try once more or leave it to the operator, and the broker's secret failure events carry the secret's DRN.
+- A table in a Slack answer or edited message wraps its text, so every column fits in the thread. If Slack refuses the table, the answer is sent as before.
+- A piped `fs put` now overwrites the file as Bash does, even when an earlier command in the pipe failed.
+- A web request refused by host names the host and the hosts the grant allows. The `accounting.http.request` event no longer carries the method and host of ordinary requests; read them on the `http.request` span.
+- The local socket ends every message with an `outcome` line, puts `traceId` on every line, accepts files, and answers blank, malformed, misnamed, oversized and unrouted requests with the reason.
+- `chat slack import` takes any file in the message, where it used to take only pictures. When it finds nothing, it says to check the message's timestamp.
+- A sent file with a chat number is named after it on every chat service, such as `asset-1007.csv`, so two files sent in one chat no longer share a name.
+- The example in `wake --help` checks every 10 minutes, and the help says a chat may set a shortest interval.
+- A path with `*` that can't be read says file names aren't expanded, and, like `grep -r`, points to `rg` where the agent has it.
+
+### Removed
+
+- The `holdCommit` field, the `settle` request and the `held` reply between the gateway and the broker, and the requests with which the gateway prepared, committed and aborted the broker's reloads. Upgrade the gateway, broker and console together.
+
+### Fixed
+
+- A watch's check no longer sees, waits for or kills the person's jobs, and jobs it leaves running stop when it ends and start no turn.
+- A background job started in a digest can only read, like the digest itself.
+- Background jobs run in a channel's own reminders, and one that outlives the reply comes back in a turn that can run commands.
+- Where a chat doesn't show an answer as it is written, such as Slack, an answer cut off by a dropped model connection is asked for again and then goes to the next failover model, instead of ending the turn with an error.
+- A subagent with no instructions or skills now works on OpenRouter's `anthropic/` models, instead of failing before the request was sent.
+- A key file that ends in a newline works for HTTP credentials, as it already did for VM logins.
+- Files that anyone posts in a group direct message or a followed private thread stay usable by their chat number after a quiet spell or a restart.
+- When somebody without access mentions the agent, messages already waiting in that chat still get their turn.
+- A renewed ChatGPT or Claude login that could not be written to disk is saved on its next use, so a restart no longer loses it.
+- A gateway killed while it was starting no longer deletes the memory of the chat it was reading at the next start.
+- The trace shows the method, host and address of web requests that were refused or failed, and the JSON console no longer prints the `http.request` span that carried successful ones.
+- When Slack throttles two calls of the same kind at once, the gateway waits out the longer of the two waits instead of the latest one.
+- A Slack question whose post Slack never confirmed keeps working buttons: the first press carries on the task instead of saying the question has lapsed.
+- A local socket client that closes its sending side still receives its answer.
+- The first check of a new watch, repeat or digest continues the turn's call numbers, so the audit no longer mixes its requests with another command's.
+
+## [dekopon-chart-0.99.19] - 2026-12-24
+
+### Changed
+
+- Chart 0.99.19 targets core v0.130.0 and renders the `v0.130.0` image tag.
+- An edit to an inline broker configuration no longer rolls the pod when the gateway is disabled, because the broker reloads it by itself.
+
 ## [0.129.0] - 2026-12-23
 
 ### Added
@@ -23,13 +81,18 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Changed
 
-- A shell variable that holds JSON is plain text, as in Bash. Use `echo "$x" | jq -r .name` where a script used `${x[name]}`, and `echo "$x" | jq -c '.[]' | while IFS= read -r item; do ...; done` where it looped over `"${x[@]}"`.
+- **Breaking:** `$(command)` keeps the text a command printed, as in Bash, where it used to keep parsed JSON. Scripts that relied on the old value change without an error:
+  - `[ -z "$x" ]` and `${x:-none}` no longer treat `[]` or `{}` as empty, and `${#x}` counts characters. Use `echo "$x" | jq length`.
+  - `for i in $x` and `"${x[@]}"` no longer run once per item of a JSON list. Use `echo "$x" | jq -r '.[]'`, or `echo "$x" | jq -rc '.[]' | while IFS= read -r item; do ...; done` when items hold spaces or objects.
+  - `${x[name]}` returns the whole JSON, so `[ "${x[isDraft]}" = true ]` never passes. Use `echo "$x" | jq -r .name`.
+  - In a function, `local x=$(... | jq -r .id)` keeps `null` where it used to become empty. Use `jq -r '.id // empty'`.
+  - `$PIPESTATUS` gives only the first command's result, where it used to give all of them. Use `"${PIPESTATUS[@]}"`.
 - `grep` refuses more than 65,536 patterns and `cut` more than 65,536 positions, and says so.
 - Agents see the `wake` and `ask` help pages in the shell tool's text where they hold the grants, and the tool shows a more useful example, names `awk` and explains exit code 126 better.
 - `dekopon --help` ends with worked examples for settings, listing models and starting a subagent, and `wake --help` covers time zones and repeating checks.
 - The agent's next turn names the files a previous reply could not attach, including in conversations it follows.
 - Idle workspaces are now reclaimed by default once workspaces reach 25 GiB (or `maxTotalBytes` if smaller), unpushed changes included; set `storage.fs.reclaimBudgetBytes` to another size, or to `0` to turn it off.
-- **Breaking:** the gateway store moves to schema 5, and earlier versions refuse to start on it. The gateway saves `<store>.schema-4.bak` beside the store before it upgrades. To go back, stop the gateway, move the store and its `-wal` and `-shm` files aside, and put that copy in their place; what the store saved since is lost.
+- **Breaking:** the gateway store moves to schema 5, and earlier versions refuse to start on it. The gateway saves `<store>.schema-4.bak` beside the store before it upgrades. To go back, stop the gateway, move the store and its `-wal` and `-shm` files aside, and put that copy in their place; what the store saved since is lost. Copy the `sessions.memory.path` folder before you upgrade and put it back too: 0.128.0 deletes any conversation history that holds a field added in 0.129.0.
 - Upgrade brokerd, gatewayd and the console together. A 0.128.0 gateway or console rejects this broker's reply for a session whose workspace was reclaimed.
 
 ### Fixed

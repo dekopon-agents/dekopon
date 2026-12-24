@@ -114,6 +114,7 @@ class ClassifyCiChangesTests(unittest.TestCase):
     def test_load_bearing_examples_and_provider_helper_run_rust(self) -> None:
         for path in (
             "examples/conditional-write/broker.yaml",
+            "examples/mail-server/policies.cedar",
             "examples/providers/gateway-actions/broker.yaml",
             "examples/providers/gateway-actions/progress.cedar",
             "examples/slack/follow.cedar",

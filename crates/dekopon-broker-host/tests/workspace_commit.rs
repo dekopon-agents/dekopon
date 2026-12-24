@@ -6,27 +6,25 @@
 )]
 
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerInvocationFailure,
-    BrokerInvocationOutput, BrokerProviderRegistry, CommitHold, StorageRejection,
-    asset::AssetInputs,
+    BrokerInvocationOutput, BrokerProviderRegistry, StorageRejection, asset::AssetInputs,
 };
-use dekopon_broker_protocol::HeldWrite;
 use dekopon_capability::{
     ConversationLevel, ExecutionConstraints, ProposedInvocation, StorageAccess, StorageConstraints,
     StorageInterface, StorageIsolation, StorageScope, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, CallUsage, InvocationId, TraceId};
+use dekopon_core::{Actor, InvocationId, TraceId};
 use dekopon_storage_host::{
     GrantContinuity, StorageFailureClass, StorageGrant, StorageGrantRequest, StorageHost,
     StorageLimits,
 };
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing_subscriber::prelude::*;
 
 #[path = "fixture/workspace_component.rs"]
@@ -83,7 +81,7 @@ impl Host {
 
     fn grant(&self) -> (InvocationId, StorageGrant) {
         let sequence = self.invocations.fetch_add(1, Ordering::Relaxed);
-        let invocation: InvocationId = format!("held-{sequence}").parse().unwrap();
+        let invocation: InvocationId = format!("commit-{sequence}").parse().unwrap();
         let request = StorageGrantRequest::new(
             invocation.clone(),
             CAPABILITY.parse().unwrap(),
@@ -111,13 +109,13 @@ impl Host {
         &self,
         text: &str,
         timeout_ms: u64,
-        hold: Option<CommitHold>,
+        cancel: Option<watch::Receiver<bool>>,
     ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
         self.invoke(
             text,
             timeout_ms,
             AssetInputs {
-                hold,
+                cancel,
                 ..Default::default()
             },
         )
@@ -139,13 +137,10 @@ impl Host {
                     Actor::Agent {
                         agent: "ergo".parse().unwrap(),
                     },
-                    TraceId::new(*b"held-commit-test").unwrap(),
+                    TraceId::new(*b"wrkspc-commit-ts").unwrap(),
                     json!({ "text": text }),
                 ),
                 PROVIDER.parse().unwrap(),
-                "held-decision".to_owned(),
-                "held-broker".parse().unwrap(),
-                "a".repeat(64),
                 ExecutionConstraints {
                     asset: None,
                     timeout_ms,
@@ -190,15 +185,24 @@ struct DelayWorker {
     ready: parking_lot::Mutex<Option<oneshot::Sender<mpsc::SyncSender<()>>>>,
 }
 
+impl DelayWorker {
+    fn watches(
+        &self,
+        id: &tracing::span::Id,
+        ctx: &tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) -> bool {
+        std::thread::current().id() != self.caller
+            && ctx.metadata(id).unwrap().name() == "provider.invoke"
+    }
+}
+
 impl tracing_subscriber::Layer<tracing_subscriber::Registry> for DelayWorker {
     fn on_exit(
         &self,
         id: &tracing::span::Id,
         ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
     ) {
-        if std::thread::current().id() == self.caller
-            || ctx.metadata(id).unwrap().name() != "provider.invoke"
-        {
+        if !self.watches(id, &ctx) {
             return;
         }
         let Some(ready) = self.ready.lock().take() else {
@@ -270,113 +274,50 @@ async fn a_workspace_worker_outliving_its_caller_preserves_timeout_and_disconnec
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-fn hold() -> (
-    CommitHold,
-    oneshot::Receiver<Option<CallUsage>>,
-    oneshot::Sender<HeldWrite>,
-) {
-    let (held, signal) = oneshot::channel();
-    let (write, decision) = oneshot::channel();
-    (
-        CommitHold {
-            held,
-            write: decision,
-        },
-        signal,
-        write,
-    )
+struct DelayAfter {
+    calls: AtomicUsize,
+    worker: DelayWorker,
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_held_write_publishes_on_commit_and_not_before() {
-    let host = Host::new(Writes::Staged).await;
-    host.put("old", 30_000, None).await.unwrap();
-    let (hold, signal, write) = hold();
-    let (put, held) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
-        let held = signal.await.unwrap();
-        assert_eq!(host.read(), written("old"));
-        write.send(HeldWrite::Commit).unwrap();
-        held
-    });
-    let put = put.unwrap();
-    assert!(held.is_some_and(|usage| usage.fuel > 0 && usage.peak_memory_bytes > 0));
-    assert_eq!(put.usage, held);
-    assert_eq!(put.storage.map(|evidence| evidence.syncs), Some(0));
-    assert_eq!(host.read(), written("new"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_waiting_commit_releases_guest_memory_and_uncommitted_files() {
-    let host = Host::new(Writes::Staged).await;
-    let (hold, signal, write) = hold();
-    let (consumer, (files, producer)) =
-        tokio::join!(host.put("consumer", 30_000, Some(hold)), async {
-            signal.await.unwrap();
-            let files = host.workspace().pool().usage().files;
-            let producer = host.put("producer", 30_000, None).await;
-            write.send(HeldWrite::Discard).unwrap();
-            (files, producer)
-        });
-    assert_eq!(
-        files, 1,
-        "only the file committed by the guest stays staged"
-    );
-    producer.expect("a producer can use all the Wasm memory while the consumer waits");
-    consumer.unwrap();
-    assert_eq!(host.read(), written("producer"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_discarded_or_abandoned_hold_keeps_the_old_file() {
-    let host = Host::new(Writes::Staged).await;
-    host.put("old", 30_000, None).await.unwrap();
-    for discard in [true, false] {
-        let (hold, signal, write) = hold();
-        let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
-            signal.await.unwrap();
-            if discard {
-                write.send(HeldWrite::Discard).unwrap();
-            } else {
-                drop(write);
-            }
-        });
-        let storage = if discard {
-            put.unwrap().storage
-        } else {
-            let failure = put.unwrap_err();
-            assert!(matches!(*failure.error, BrokerHostError::PeerDisconnected));
-            failure.storage
-        };
-        assert_eq!(storage.map(|evidence| evidence.syncs), Some(0));
-        assert_eq!(host.read(), written("old"), "discard: {discard}");
+impl tracing_subscriber::Layer<tracing_subscriber::Registry> for DelayAfter {
+    fn on_exit(
+        &self,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if self.worker.watches(id, &ctx) && self.calls.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.worker.on_exit(id, ctx);
+        }
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unanswered_hold_is_discarded_when_the_invocation_deadline_passes() {
-    let host = Host::new(Writes::Staged).await;
-    host.put("old", 30_000, None).await.unwrap();
-    let (hold, signal, write) = hold();
-    let (put, ()) = tokio::join!(host.put("new", 1_000, Some(hold)), async {
-        signal.await.unwrap();
-    });
-    let failure = put.unwrap_err();
-    assert!(
-        matches!(*failure.error, BrokerHostError::Timeout { .. }),
-        "{failure}"
-    );
-    assert!(write.is_closed());
-    assert_eq!(host.read(), written("old"));
+fn pause_after(
+    calls: usize,
+) -> (
+    tracing::subscriber::DefaultGuard,
+    oneshot::Receiver<mpsc::SyncSender<()>>,
+) {
+    let (ready, waiting) = oneshot::channel();
+    let guard = tracing_subscriber::registry()
+        .with(DelayAfter {
+            calls: AtomicUsize::new(calls),
+            worker: DelayWorker {
+                caller: std::thread::current().id(),
+                ready: parking_lot::Mutex::new(Some(ready)),
+            },
+        })
+        .set_default();
+    (guard, waiting)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_that_cannot_publish_fails_the_invocation() {
     let host = Host::new(Writes::Staged).await;
-    let (hold, signal, write) = hold();
-    let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
-        signal.await.unwrap();
+    let (_guard, waiting) = pause_after(4);
+    let (put, ()) = tokio::join!(host.put("new", 30_000, None), async {
+        let release = waiting.await.unwrap();
         host.workspace().pool().create_directory(PATH).unwrap();
-        write.send(HeldWrite::Commit).unwrap();
+        release.send(()).unwrap();
     });
     let failure = put.unwrap_err();
     assert!(
@@ -389,22 +330,33 @@ async fn a_commit_that_cannot_publish_fails_the_invocation() {
 async fn a_component_commits_two_files_in_one_host_call_and_publishes_them_only_on_commit() {
     let host = Host::new(Writes::Queue(workspace_component::BATCH_INVOKE)).await;
     let put = host.put("old", 30_000, None).await.unwrap();
-    let evidence = put.storage.unwrap();
-    assert_eq!(evidence.operations, 1);
-    for (decision, expected) in [(HeldWrite::Discard, "old"), (HeldWrite::Commit, "new")] {
-        let (hold, signal, write) = hold();
-        let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
-            signal.await.unwrap();
-            assert_eq!(host.read_at(SECOND_PATH), written("old"));
-            write.send(decision).unwrap();
-        });
-        assert_eq!(
-            put.unwrap().storage.map(|evidence| evidence.operations),
-            Some(1)
-        );
-        assert_eq!(host.read_at(PATH), written(expected));
-        assert_eq!(host.read_at(SECOND_PATH), written(expected));
-    }
+    assert_eq!(put.storage.unwrap().operations, 1);
+    let assert_both = |text| {
+        assert_eq!(host.read_at(PATH), written(text));
+        assert_eq!(host.read_at(SECOND_PATH), written(text));
+    };
+
+    let (cancel, signal) = watch::channel(false);
+    let (guard, waiting) = pause_after(1);
+    let (put, release) = tokio::join!(host.put("new", 30_000, Some(signal)), async {
+        let release = waiting.await.unwrap();
+        cancel.send(true).unwrap();
+        release
+    });
+    let failure = put.unwrap_err();
+    release.send(()).unwrap();
+    drop(guard);
+    assert!(matches!(*failure.error, BrokerHostError::PeerDisconnected));
+    assert_both("old");
+
+    let (_guard, waiting) = pause_after(1);
+    let (put, ()) = tokio::join!(host.put("new", 30_000, None), async {
+        let release = waiting.await.unwrap();
+        assert_both("old");
+        release.send(()).unwrap();
+    });
+    assert_eq!(put.unwrap().storage.unwrap().operations, 1);
+    assert_both("new");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -436,12 +388,12 @@ async fn a_batch_entry_quota_denial_reaches_the_guest_but_a_write_limit_rejects_
 async fn a_component_reads_its_private_file_before_the_directory_lands() {
     let host = Host::new(Writes::Queue(QUEUE_INVOKE)).await;
     let observer = host.workspace();
-    let (hold, signal, write) = hold();
-    let (put, ()) = tokio::join!(host.put("private", 30_000, Some(hold)), async {
-        signal.await.unwrap();
+    let (_guard, waiting) = pause_after(3);
+    let (put, ()) = tokio::join!(host.put("private", 30_000, None), async {
+        let release = waiting.await.unwrap();
         assert_eq!(observer.stat(PATH).unwrap(), None);
         assert_eq!(observer.stat("out/x").unwrap(), None);
-        write.send(HeldWrite::Commit).unwrap();
+        release.send(()).unwrap();
     });
     assert_eq!(put.unwrap().storage.unwrap().operations, 3);
     let listing = observer.list(PATH, None, 10).unwrap();
@@ -465,11 +417,11 @@ async fn a_component_condition_refused_at_finish_names_the_changed_path() {
         file.publish().unwrap();
     };
     replace();
-    let (hold, signal, write) = hold();
-    let (put, ()) = tokio::join!(host.put("conditional", 30_000, Some(hold)), async {
-        signal.await.unwrap();
+    let (_guard, waiting) = pause_after(2);
+    let (put, ()) = tokio::join!(host.put("conditional", 30_000, None), async {
+        let release = waiting.await.unwrap();
         replace();
-        write.send(HeldWrite::Commit).unwrap();
+        release.send(()).unwrap();
     });
     let failure = put.unwrap_err();
     assert_eq!(

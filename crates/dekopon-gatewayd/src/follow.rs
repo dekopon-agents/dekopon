@@ -51,13 +51,22 @@ struct Pending {
     latest: tokio::time::Instant,
 }
 
+impl Pending {
+    fn into_message(self) -> InboundMessage {
+        let mut message = self.message;
+        if let MessageId::Native(id) = message.message_id {
+            message.message_id = MessageId::Follow(id, self.invitation);
+        }
+        message
+    }
+}
+
 fn carry(from: &mut InboundMessage, to: &mut InboundMessage) -> bool {
     let Some(line) = companion(Overheard(from)) else {
         return false;
     };
     to.earlier = std::mem::take(&mut from.earlier);
     to.earlier.push(line);
-    to.tracking.absorb(std::mem::take(&mut from.tracking));
     true
 }
 
@@ -88,6 +97,9 @@ impl Debounce {
             if !carry(&mut pending.message, &mut message) {
                 return false;
             }
+            message
+                .tracking
+                .absorb(std::mem::take(&mut pending.message.tracking));
             pending.message = message;
             pending.latest = now;
             return true;
@@ -113,17 +125,20 @@ impl Debounce {
         ticket: FollowTicket,
         mention: &mut InboundMessage,
     ) {
-        let Some(mut pending) = self.pending.remove(key) else {
+        let Some(pending) = self.pending.remove(key) else {
             return;
         };
         // An agent that leaves by its own command suspends the ticket without clearing this entry.
         if ticket.invitation() != Some(pending.invitation) {
             return;
         }
-        if pending.message.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
-            pending.message.earlier.remove(0);
+        let waiting = pending.into_message();
+        let mut copy = waiting.clone();
+        if copy.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
+            copy.earlier.remove(0);
         }
-        carry(&mut pending.message, mention);
+        carry(&mut copy, mention);
+        mention.waiting = Some(Box::new(waiting));
     }
 
     pub(crate) fn remove(&mut self, key: &str) {
@@ -146,12 +161,7 @@ impl Debounce {
             .collect();
         keys.into_iter()
             .filter_map(|key| self.pending.remove(&key))
-            .map(|mut pending| {
-                if let MessageId::Native(id) = pending.message.message_id {
-                    pending.message.message_id = MessageId::Follow(id, pending.invitation);
-                }
-                pending.message
-            })
+            .map(Pending::into_message)
             .collect()
     }
 }
@@ -841,55 +851,6 @@ impl<I> FollowInvoker<I> {
     }
 }
 
-impl<I: CapabilityInvoker> FollowInvoker<I> {
-    fn run_marked<'s>(
-        &'s self,
-        call: dekopon_shell::RunCall,
-        run: impl FnOnce(
-            dekopon_shell::RunCall,
-        ) -> (
-            dekopon_shell::RunResult,
-            Option<dekopon_shell::HeldCommit<'s>>,
-        ),
-    ) -> (
-        dekopon_shell::RunResult,
-        Option<dekopon_shell::HeldCommit<'s>>,
-    ) {
-        use dekopon_shell::RunResult;
-        if call.word == "follow" && self.ticket.is_none() && self.inner.has_command_word(&call.word)
-        {
-            return (
-                RunResult::Returned(CapabilityCallResult::Failed {
-                    error: "follow is not enabled on this route".to_owned(),
-                    detail: None,
-                }),
-                None,
-            );
-        }
-        let target = self.leave_target();
-        let (outcome, held) = run(call);
-        let outcome = match outcome {
-            RunResult::Invoked {
-                capability,
-                input,
-                secret_use,
-                result,
-            } => {
-                let result = self.mark(target, &capability, &input, secret_use.as_ref(), result);
-                RunResult::Invoked {
-                    capability,
-                    input,
-                    secret_use,
-                    result,
-                }
-            }
-            RunResult::Returned(result) => RunResult::Returned(result),
-            RunResult::Uncertain(result) => RunResult::Uncertain(result),
-        };
-        (outcome, held)
-    }
-}
-
 impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
     fn participant_handle(&self) -> Option<&str> {
         self.inner.participant_handle()
@@ -919,22 +880,33 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
         streams: Streams,
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
-        self.run_marked(call, |call| (self.inner.run(call, streams, tree), None))
-            .0
-    }
-
-    fn run_holding_commit(
-        &self,
-        call: dekopon_shell::RunCall,
-        streams: Streams,
-        tree: &TreeContext,
-    ) -> (
-        dekopon_shell::RunResult,
-        Option<dekopon_shell::HeldCommit<'_>>,
-    ) {
-        self.run_marked(call, |call| {
-            self.inner.run_holding_commit(call, streams, tree)
-        })
+        use dekopon_shell::RunResult;
+        if call.word == "follow" && self.ticket.is_none() && self.inner.has_command_word(&call.word)
+        {
+            return RunResult::Returned(CapabilityCallResult::Failed {
+                error: "follow is not enabled on this route".to_owned(),
+                detail: None,
+            });
+        }
+        let target = self.leave_target();
+        match self.inner.run(call, streams, tree) {
+            RunResult::Invoked {
+                capability,
+                input,
+                secret_use,
+                result,
+            } => {
+                let result = self.mark(target, &capability, &input, secret_use.as_ref(), result);
+                RunResult::Invoked {
+                    capability,
+                    input,
+                    secret_use,
+                    result,
+                }
+            }
+            RunResult::Returned(result) => RunResult::Returned(result),
+            RunResult::Uncertain(result) => RunResult::Uncertain(result),
+        }
     }
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {

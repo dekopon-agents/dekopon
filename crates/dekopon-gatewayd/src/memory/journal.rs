@@ -390,8 +390,10 @@ impl Journal {
         journal.agent_bytes = limits.agent_bytes;
         journal.max_bytes_per_agent = limits.max_bytes_per_agent;
         journal.reset_legacy_files()?;
-        let mut boot = journal.recover_crashed_load()?;
-        boot.reset = boot.reset.saturating_add(journal.expire(now)?);
+        let mut boot = Boot {
+            reset: journal.expire(now)?,
+            ..Boot::default()
+        };
         journal.enforce_caps()?;
         journal.load_files(queue, &mut boot)?;
         Ok((journal, boot))

@@ -711,13 +711,29 @@ impl fmt::Debug for AssistantTurn {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Spending {
+    #[default]
+    WithinBudget,
+    PastLimit,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LiveText {
+    #[default]
+    Shown,
+    Hidden,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompletionOptions {
     pub effort: Option<dekopon_core::Effort>,
+    live_text: LiveText,
     prompt_cache_key: Option<String>,
     stable_prefix: Option<usize>,
     stable_system: Option<usize>,
     instruction_prefix: Option<usize>,
+    pub(crate) spending: Spending,
     pub(crate) session: Option<CompletionSession>,
 }
 
@@ -743,11 +759,31 @@ impl CompletionOptions {
     }
 
     #[must_use]
+    pub const fn with_live_text(mut self, live_text: LiveText) -> Self {
+        self.live_text = live_text;
+        self
+    }
+
+    #[must_use]
+    pub const fn shows_live_text(&self) -> bool {
+        match self.live_text {
+            LiveText::Shown => true,
+            LiveText::Hidden => false,
+        }
+    }
+
+    #[must_use]
     pub fn with_session(mut self, agent: AgentId, conversation: SessionConversation) -> Self {
         self.session = Some(CompletionSession {
             agent,
             conversation,
         });
+        self
+    }
+
+    #[must_use]
+    pub const fn with_spending(mut self, spending: Spending) -> Self {
+        self.spending = spending;
         self
     }
 

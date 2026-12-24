@@ -52,6 +52,21 @@ pub use egress::{
     EgressPush, EgressReturn, PushedToken, TokenTarget,
 };
 
+pub fn check_secret(
+    sink: SecretSinkKind,
+    secret: &[u8],
+) -> Result<(), dekopon_broker_host::HttpConfigurationError> {
+    match sink {
+        SecretSinkKind::HttpBearer | SecretSinkKind::HttpBot | SecretSinkKind::HttpHeader => {
+            dekopon_broker_host::check_token_secret(secret).map(drop)
+        }
+        SecretSinkKind::HttpBasic => dekopon_broker_host::check_basic_secret(secret),
+        SecretSinkKind::VmEgressProfile => egress::check_egress_token(secret).map(drop),
+        // Only a signed JWT source binds here, and it issues its own token.
+        SecretSinkKind::VmPrecondition => Ok(()),
+    }
+}
+
 use async_trait::async_trait;
 use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HttpCallEvidence,
@@ -65,16 +80,16 @@ pub use dekopon_broker_protocol::{
     InvocationRequest, RouteKind, Trigger,
 };
 use dekopon_capability::{
-    AuthorizationError, ChatSlot, ChatSlotValues, DecisionReference, EffectKind, Evidence,
-    ExecutionConstraints, HttpConstraints, HttpConstraintsError, InvocationOutcome,
-    InvocationResult, ProposedInvocation, SecretUseGrant, StorageAccess, StorageConstraints,
-    StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
+    AuthorizationError, ChatSlot, ChatSlotValues, EffectKind, ExecutionConstraints,
+    HttpConstraints, HttpConstraintsError, InvocationOutcome, InvocationResult, ProposedInvocation,
+    SecretUseGrant, StorageAccess, StorageConstraints, StorageInterface, StorageIsolation,
+    StorageRetention, StorageScope, broker::AuthorizationGate,
 };
 use dekopon_concurrency::offload;
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
     ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
-    SecretUseProposal, Subject, SubjectKind, SubjectScope, TraceId,
+    SecretUseProposal, Subject, SubjectKind, SubjectScope,
 };
 pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
 use dekopon_policy::{
@@ -96,10 +111,6 @@ use tracing::Instrument as _;
 const MAX_POLICY_SCOPE_ENTRIES: usize = 64;
 const POLICY_STACK_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SECRET_BINDINGS: usize = 1024;
-const EVIDENCE_HASH_DOMAIN: &[u8] = b"dekopon-evidence-v1\0";
-const POLICY_EVIDENCE_MEDIA_TYPE: &str = "application/vnd.dekopon.policy-decision+json";
-const HTTP_EVIDENCE_MEDIA_TYPE: &str = "application/vnd.dekopon.http-evidence+json";
-const STORAGE_EVIDENCE_MEDIA_TYPE: &str = "application/vnd.dekopon.storage-evidence+json";
 
 const UNROUTED_RECORD_CAPABILITY: &str = "memory.chat.record";
 const MEMORY_MIN_TURN_LINE_BYTES: u64 = 241;
@@ -840,6 +851,7 @@ pub struct SecretUseBinding {
     pub capabilities: BTreeSet<CapabilityId>,
     pub sink: SecretSinkKind,
     pub basic_username: Option<String>,
+    pub header: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub allowed_methods: Vec<String>,
     pub allowed_paths: Vec<dekopon_capability::HttpPathRule>,
@@ -857,6 +869,7 @@ impl SecretUseBinding {
             secret: self.secret.clone(),
             sink: self.sink,
             basic_username: self.basic_username.clone(),
+            header: self.header.clone(),
             allowed_hosts: self.allowed_hosts.clone(),
             allowed_methods: self.allowed_methods.clone(),
             allowed_paths: self.allowed_paths.clone(),
@@ -876,6 +889,7 @@ impl SecretUseBinding {
                 username: self.basic_username.clone()?,
             }),
             SecretSinkKind::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
+            SecretSinkKind::HttpHeader => Some(SecretUseProposal::HttpHeader { secret }),
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => None,
         }
     }
@@ -949,9 +963,7 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
         &self,
         _profile: &SecretDrn,
     ) -> Result<EgressProfileMaterial, SecretResolutionError> {
-        Err(SecretResolutionError {
-            category: "missing",
-        })
+        Err(SecretResolutionError::permanent("missing"))
     }
 }
 
@@ -959,6 +971,35 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
 #[error("secret source resolution failed ({category})")]
 pub struct SecretResolutionError {
     pub category: &'static str,
+    pub failure: LoginFailure,
+}
+
+impl SecretResolutionError {
+    #[must_use]
+    pub const fn permanent(category: &'static str) -> Self {
+        Self {
+            category,
+            failure: LoginFailure::Permanent,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum LoginFailure {
+    #[error("The login service didn't answer. Try again in a few minutes.")]
+    Unanswered,
+    #[error(
+        "The login service refused. Try once more; if it refuses again, the operator has to look."
+    )]
+    Refused,
+    #[error("This login needs the operator. Trying again won't help.")]
+    Permanent,
+}
+
+impl LoginFailure {
+    fn detail(self) -> ProviderFailureDetail {
+        ProviderFailureDetail::new("login", &self.to_string())
+    }
 }
 
 #[derive(Debug)]
@@ -967,9 +1008,7 @@ struct EmptySecretResolver;
 #[async_trait]
 impl SecretResolver for EmptySecretResolver {
     async fn resolve(&self, _secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
-        Err(SecretResolutionError {
-            category: "missing",
-        })
+        Err(SecretResolutionError::permanent("missing"))
     }
 }
 
@@ -1119,6 +1158,7 @@ impl SecretCatalog {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
+                    | SecretSinkKind::HttpHeader
                     | SecretSinkKind::VmPrecondition => true,
                     // The runner sends these requests; the capability itself never reaches the host.
                     SecretSinkKind::VmEgressProfile => false,
@@ -2059,12 +2099,6 @@ impl Broker {
         self.continuity =
             Some(self.continuity_state(&current, config.continuity_migration.as_ref()));
         Ok(self)
-    }
-
-    fn capability_uses_storage(&self, capability: &CapabilityId) -> bool {
-        self.constraints
-            .get(capability)
-            .is_some_and(|set| set.constraints.storage.is_some() || set.route.is_chat_memory())
     }
 
     pub fn authorize_invocation(
@@ -3256,7 +3290,11 @@ impl Broker {
         };
         if self.identities.principal_kind(principal) == PrincipalKind::Space
             && !claim.scope.as_ref().is_some_and(|scope| {
-                matches!(scope.trigger, Trigger::Wake | Trigger::Probe)
+                let started_by_the_channel = match scope.trigger {
+                    Trigger::Wake | Trigger::Probe | Trigger::Job => true,
+                    Trigger::Message => false,
+                };
+                started_by_the_channel
                     && scope.participant.is_none()
                     && scope.github.is_none()
                     && scope.delivery.is_none()
@@ -3534,6 +3572,7 @@ impl Broker {
                             SecretSinkKind::HttpBearer
                             | SecretSinkKind::HttpBasic
                             | SecretSinkKind::HttpBot
+                            | SecretSinkKind::HttpHeader
                             | SecretSinkKind::VmPrecondition => self
                                 .select_binding(context.actor(), capability, binding)
                                 .is_some_and(|selected| {
@@ -3633,6 +3672,7 @@ impl Broker {
             encoded.text("secretCapability", capability.as_str());
             encoded.text("secretSink", &binding.sink.to_string());
             encoded.optional_text("secretBasicUsername", binding.basic_username.as_deref());
+            encode_secret_header(&mut encoded, binding);
             let mut hosts = binding.allowed_hosts.clone();
             hosts.sort();
             hosts.dedup();
@@ -3870,9 +3910,7 @@ impl Broker {
         let authorized = authorize.in_scope(|| {
             if let Some(refusal) = refusal {
                 authorize.record("outcome", refusal.reason);
-                return self
-                    .deny(context, &request, refusal)
-                    .map(ControlFlow::Break);
+                return ControlFlow::Break(self.deny(context, &request, refusal));
             }
             // Before the decision: a denial still records the defaulted secret it refused.
             request.secret_use = self.secret_use_or_default(
@@ -3909,9 +3947,7 @@ impl Broker {
                         }
                     }
                     authorize.record("outcome", refusal.reason);
-                    return self
-                        .deny(context, &request, refusal)
-                        .map(ControlFlow::Break);
+                    return ControlFlow::Break(self.deny(context, &request, refusal));
                 }
             };
             let bound = self.bind_secret_use(
@@ -3935,13 +3971,11 @@ impl Broker {
                         policy.target = "secret"
                     );
                 }
-                return self
-                    .deny(context, &request, refusal)
-                    .map(ControlFlow::Break);
+                return ControlFlow::Break(self.deny(context, &request, refusal));
             }
             authorize.record("outcome", "allowed");
-            Ok(ControlFlow::Continue(decision))
-        })?;
+            ControlFlow::Continue(decision)
+        });
         let decision = match authorized {
             ControlFlow::Break(denied) => return Ok(denied),
             ControlFlow::Continue(allowed) => allowed,
@@ -3981,7 +4015,7 @@ impl Broker {
         context: &AuthenticatedContext,
         request: &InvocationRequest,
         refusal: Refusal,
-    ) -> Result<InvocationResult, BrokerError> {
+    ) -> InvocationResult {
         let Refusal {
             reason,
             wire,
@@ -4000,40 +4034,6 @@ impl Broker {
         authority.github_denial = evaluation
             .as_ref()
             .and_then(|evaluation| evaluation.github_denial.clone());
-        let decision_id = format!("deny-{}", request.id);
-        let decision = self.decision_reference(&decision_id);
-        let trace = request.trace_parent.trace();
-        let material = DecisionMaterial {
-            invocation: &request.id,
-            trace,
-            principal: context.principal(),
-            actor: context.actor(),
-            via: context.via(),
-            attested_subject: context.attested_subject(),
-            capability: &request.capability,
-            secret_use: request.secret_use.as_ref(),
-            provider: None,
-            authorized_by: &self.broker_principal,
-            policy_ids: &policy_ids,
-            policy_digest: &self.policy_digest,
-            constraints: None,
-            allowed: false,
-            reason: Some(reason),
-            space: authority.space.as_ref(),
-        };
-        let storage_host = self.registry.storage_host();
-        let storage_backed =
-            storage_host.is_some() && self.capability_uses_storage(&request.capability);
-        let digest = if storage_backed {
-            let bytes = serde_json::to_vec(&material)
-                .map_err(|source| BrokerError::DecisionEvidence { source })?;
-            storage_host
-                .as_ref()
-                .expect("storage_backed proves a configured host")
-                .evidence_commitment("policy-decision", &bytes)
-        } else {
-            decision_evidence_digest("policy-decision", &material)?
-        };
         emit_audit_event(&AuditEvent::Decision {
             authority,
             invocation: request.id.clone(),
@@ -4049,7 +4049,7 @@ impl Broker {
             secret_sink: request.secret_use.as_ref().map(SecretUseProposal::sink),
             provider: None,
             authorized_by: Some(self.broker_principal.clone()),
-            decision_id: decision_id.clone(),
+            decision_id: format!("deny-{}", request.id),
             policy_ids,
             policy_error_ids: Vec::new(),
             policy_errors_present: evaluation
@@ -4062,21 +4062,14 @@ impl Broker {
             storage_scope_commitment: None,
             storage: None,
         });
-        Ok(InvocationResult {
+        InvocationResult {
             invocation: request.id.clone(),
-            decision,
             outcome: InvocationOutcome::Denied,
             exit_status: None,
             error: Some(wire.to_owned()),
             detail: detail.map(|value| *value),
-            evidence: vec![Evidence {
-                kind: "policy-decision".to_owned(),
-                digest,
-                media_type: POLICY_EVIDENCE_MEDIA_TYPE.to_owned(),
-                uri: None,
-            }],
             usage: None,
-        })
+        }
     }
 
     fn control_scope(
@@ -4126,15 +4119,22 @@ impl Broker {
         let grant = grant.ok_or(CredentialFailure::Binding)?;
         if let SecretUseProposal::VmPreconditions { preconditions, .. } = proposal {
             return self
-                .resolve_preconditions(capability, grant, preconditions)
+                .resolve_preconditions(invocation, capability, grant, preconditions)
                 .await
                 .map(Some);
         }
+        let secret = proposal.secret();
         let SecretMaterial {
             bytes,
             chatgpt_account,
             control,
-        } = self.secrets.resolver.resolve(proposal.secret()).await?;
+        } = self
+            .secrets
+            .resolver
+            .resolve(secret)
+            .await
+            .map_err(|source| CredentialFailure::resolution(secret, source))?;
+        let unusable = |source| CredentialFailure::material(secret, source);
         if let Some(ControlSigning { key, operations }) = control {
             let (operation, scope) = self
                 .control_scope(context, invocation, capability, grant, &operations)
@@ -4152,21 +4152,27 @@ impl Broker {
                     }
                 }
             });
-            return Ok(Some(BoundCredential::attested_bearer(grant, issue)?));
+            return BoundCredential::attested_bearer(grant, issue)
+                .map(Some)
+                .map_err(unusable);
         }
         let credential = match proposal.sink() {
-            SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant)?,
-            SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant)?,
-            SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant)?,
+            SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant),
+            SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant),
+            SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant),
+            SecretSinkKind::HttpHeader => BoundCredential::secret_header(bytes, grant),
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => {
                 return Err(CredentialFailure::Binding);
             }
         };
-        let credential = match chatgpt_account {
-            Some(account) => credential.with_chatgpt_account(account.expose())?,
+        match chatgpt_account {
+            Some(account) => {
+                credential.and_then(|credential| credential.with_chatgpt_account(account.expose()))
+            }
             None => credential,
-        };
-        Ok(Some(credential))
+        }
+        .map(Some)
+        .map_err(unusable)
     }
 
     #[allow(
@@ -4180,10 +4186,8 @@ impl Broker {
         invocation: &InvocationId,
         capability: &CapabilityId,
         decision_id: &str,
-        decision: DecisionReference,
         set: &ConstraintSet,
         policy_ids: &[String],
-        policy_evidence: Evidence,
         reason: &'static str,
         detail: Option<ProviderFailureDetail>,
     ) -> InvocationResult {
@@ -4217,12 +4221,10 @@ impl Broker {
         emit_audit_event(&event);
         InvocationResult {
             invocation: invocation.clone(),
-            decision,
             outcome: InvocationOutcome::Failed,
             exit_status: None,
             error: Some(reason.to_owned()),
             detail,
-            evidence: vec![policy_evidence],
             usage: None,
         }
     }
@@ -4315,7 +4317,6 @@ impl Broker {
             });
         }
         let decision_id = format!("allow-{}", request.id);
-        let decision = self.decision_reference(&decision_id);
         let invocation_id = request.id.clone();
         let trace = request.trace_parent.trace();
         let capability = request.capability.clone();
@@ -4342,12 +4343,32 @@ impl Broker {
             let authority = authority.clone();
             let sequence = std::sync::atomic::AtomicUsize::new(0);
             Arc::new(move |facts: dekopon_broker_host::HttpRequestFacts| {
+                let facts = policy_facts(facts);
+                let ordinal = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let decision_id = format!("http-{invocation}-{ordinal}");
+                if let Some(mail) = facts.mail() {
+                    let span = tracing::Span::current();
+                    span.record("agent.message.route", "mail");
+                    span.record("agent.message.to", mail.to());
+                    span.record("agent.message.bytes", mail.bytes());
+                    if let Some(opaque) = mail.opaque() {
+                        dekopon_core::warn_event!(
+                            target: "dekopon_broker::audit",
+                            {
+                                audit.event = "policy.request.mail_opaque",
+                                invocation.id = %invocation,
+                                capability.id = %capability,
+                                decision.id = decision_id.as_str(),
+                                request.mail.reason = opaque.label(),
+                            },
+                            "policy.request.mail_opaque"
+                        );
+                    }
+                }
                 let result = policy.decide(facts);
                 let mut authority = authority.clone();
                 authority.space = result.space.clone();
                 authority.github_denial = result.github_denial.clone();
-                let ordinal = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let decision_id = format!("http-{invocation}-{ordinal}");
                 if result.errors_present
                     && let Some(opaque) = result.opaque_body
                 {
@@ -4392,61 +4413,10 @@ impl Broker {
                 verdict
             }) as dekopon_broker_host::RequestAuthorizer
         });
-        let (authorized, digest) =
-            tracing::info_span!("broker.decision_evidence").in_scope(|| {
-                let authorized = self
-                    .gate
-                    .authorize(
-                        proposal,
-                        set.provider.clone(),
-                        decision_id.clone(),
-                        self.broker_principal.clone(),
-                        self.policy_hex_digest().to_owned(),
-                        set.constraints.clone(),
-                    )
-                    .map_err(|source| BrokerError::Authorization { source })?;
-                let digest = if authority.space.is_some() {
-                    let material = DecisionMaterial {
-                        invocation: &invocation_id,
-                        trace,
-                        principal: context.principal(),
-                        actor: context.actor(),
-                        via: context.via(),
-                        attested_subject: context.attested_subject(),
-                        capability: &capability,
-                        secret_use: authorized.proposal().secret_use.as_ref(),
-                        provider: Some(&set.provider),
-                        authorized_by: &self.broker_principal,
-                        policy_ids: &policy_ids,
-                        policy_digest: &self.policy_digest,
-                        constraints: Some(&set.constraints),
-                        allowed: true,
-                        reason: None,
-                        space: authority.space.as_ref(),
-                    };
-                    let material = (&authorized, material);
-                    if let Some(preparation) = storage_preparation.as_ref() {
-                        let bytes = serde_json::to_vec(&material)
-                            .map_err(|source| BrokerError::DecisionEvidence { source })?;
-                        preparation.evidence_commitment("policy-decision", &bytes)
-                    } else {
-                        decision_evidence_digest("policy-decision", &material)?
-                    }
-                } else if let Some(preparation) = storage_preparation.as_ref() {
-                    let bytes = serde_json::to_vec(&authorized)
-                        .map_err(|source| BrokerError::DecisionEvidence { source })?;
-                    preparation.evidence_commitment("authorized-invocation", &bytes)
-                } else {
-                    decision_evidence_digest("authorized-invocation", &authorized)?
-                };
-                Ok::<_, BrokerError>((authorized, digest))
-            })?;
-        let policy_evidence = Evidence {
-            kind: "policy-decision".to_owned(),
-            digest,
-            media_type: POLICY_EVIDENCE_MEDIA_TYPE.to_owned(),
-            uri: None,
-        };
+        let authorized = self
+            .gate
+            .authorize(proposal, set.provider.clone(), set.constraints.clone())
+            .map_err(|source| BrokerError::Authorization { source })?;
 
         emit_audit_event(&AuditEvent::Decision {
             authority,
@@ -4489,10 +4459,8 @@ impl Broker {
                     &invocation_id,
                     &capability,
                     &decision_id,
-                    decision,
                     &set,
                     &egress.decision.determining_policy_ids,
-                    policy_evidence,
                     egress.denial(),
                     Some(ProviderFailureDetail::new(
                         egress.denial(),
@@ -4553,27 +4521,23 @@ impl Broker {
             Err(error) => {
                 let refused = matches!(error, CredentialFailure::Binding);
                 let (code, detail) = match error {
-                    CredentialFailure::Resolution(source) => {
+                    CredentialFailure::Resolution { secret, source } => {
                         dekopon_core::warn_event!(
                             event: "broker_secret_resolution_failed",
                             class: source.category,
                             error: &source,
+                            secret = %secret,
                             invocation = %invocation_id
                         );
-                        ("secret-resolution", None)
+                        ("secret-resolution", Some(source.failure.detail()))
                     }
                     CredentialFailure::Binding => ("secret-authorization", None),
                     CredentialFailure::Preconditions(detail) => {
                         ("vm-precondition-failed", Some(detail))
                     }
-                    CredentialFailure::Material(source) => {
-                        dekopon_core::warn_event!(
-                            event: "broker_secret_credential_failed",
-                            class: "invalid-material",
-                            error: &source,
-                            invocation = %invocation_id
-                        );
-                        ("secret-credential", None)
+                    CredentialFailure::Material { secret, source } => {
+                        warn_unusable_secret(&secret, &source, &invocation_id);
+                        ("secret-credential", Some(LoginFailure::Permanent.detail()))
                     }
                     CredentialFailure::Egress(source) => {
                         dekopon_core::warn_event!(
@@ -4583,13 +4547,12 @@ impl Broker {
                             invocation = %invocation_id,
                             profile = source.profile().map(SecretDrn::as_str)
                         );
-                        (
-                            source.category(),
-                            Some(ProviderFailureDetail::new(
-                                source.category(),
-                                &source.to_string(),
-                            )),
-                        )
+                        let detail = if source.profile().is_some() {
+                            LoginFailure::Permanent.detail()
+                        } else {
+                            ProviderFailureDetail::new(source.category(), &source.to_string())
+                        };
+                        (source.category(), Some(detail))
                     }
                 };
                 if !refused {
@@ -4600,10 +4563,8 @@ impl Broker {
                     &invocation_id,
                     &capability,
                     &decision_id,
-                    decision,
                     &set,
                     &policy_ids,
-                    policy_evidence,
                     code,
                     detail,
                 ));
@@ -4633,23 +4594,6 @@ impl Broker {
         let (result, audit_event) = match invocation {
             Ok(output) => {
                 *outputs = output.assets;
-                let mut evidence = vec![policy_evidence];
-                if let Some(storage) = &output.storage {
-                    evidence.push(Evidence {
-                        kind: "storage".to_owned(),
-                        digest: storage.evidence_commitment.clone(),
-                        media_type: STORAGE_EVIDENCE_MEDIA_TYPE.to_owned(),
-                        uri: None,
-                    });
-                }
-                if !output.http_calls.is_empty() {
-                    evidence.push(Evidence {
-                        kind: "http-calls".to_owned(),
-                        digest: http_calls_digest(&output.http_calls),
-                        media_type: HTTP_EVIDENCE_MEDIA_TYPE.to_owned(),
-                        uri: None,
-                    });
-                }
                 let event = execution_event(
                     context,
                     &invocation_id,
@@ -4672,13 +4616,11 @@ impl Broker {
                 (
                     InvocationResult {
                         invocation: invocation_id.clone(),
-                        decision: decision.clone(),
                         outcome: InvocationOutcome::Succeeded,
                         exit_status: None,
                         error: None,
                         detail: (!output.stderr.is_empty())
                             .then(|| ProviderFailureDetail::new("provider-stderr", &output.stderr)),
-                        evidence,
                         usage: output.usage,
                     },
                     event,
@@ -4708,23 +4650,6 @@ impl Broker {
                         provider_failure_detail(&failure.error),
                     )
                 };
-                let mut evidence = vec![policy_evidence];
-                if let Some(storage) = &failure.storage {
-                    evidence.push(Evidence {
-                        kind: "storage".to_owned(),
-                        digest: storage.evidence_commitment.clone(),
-                        media_type: STORAGE_EVIDENCE_MEDIA_TYPE.to_owned(),
-                        uri: None,
-                    });
-                }
-                if !failure.http_calls.is_empty() {
-                    evidence.push(Evidence {
-                        kind: "http-calls".to_owned(),
-                        digest: http_calls_digest(&failure.http_calls),
-                        media_type: HTTP_EVIDENCE_MEDIA_TYPE.to_owned(),
-                        uri: None,
-                    });
-                }
                 let event = execution_event(
                     context,
                     &invocation_id,
@@ -4747,12 +4672,10 @@ impl Broker {
                 (
                     InvocationResult {
                         invocation: invocation_id.clone(),
-                        decision,
                         outcome,
                         exit_status: provider_exit_status(&failure.error),
                         error: Some(invocation_error(&failure.error)),
                         detail,
-                        evidence,
                         usage: failure.usage,
                     },
                     event,
@@ -4775,20 +4698,6 @@ impl Broker {
 
         emit_audit_event(&audit_event);
         Ok(result)
-    }
-
-    fn policy_hex_digest(&self) -> &str {
-        self.policy_digest
-            .strip_prefix("sha256:")
-            .unwrap_or(&self.policy_digest)
-    }
-
-    fn decision_reference(&self, decision_id: &str) -> DecisionReference {
-        DecisionReference {
-            decision_id: decision_id.to_owned(),
-            authorized_by: self.broker_principal.clone(),
-            policy_digest: self.policy_hex_digest().to_owned(),
-        }
     }
 }
 
@@ -4855,6 +4764,13 @@ fn risk_tag(value: RiskLevel) -> u8 {
         RiskLevel::Medium => 1,
         RiskLevel::High => 2,
         RiskLevel::Critical => 3,
+    }
+}
+
+// Absence encodes nothing, so a binding without a header keeps the digest its stored history carries.
+fn encode_secret_header(encoded: &mut AuthorityEncoder, binding: &SecretUseBinding) {
+    if let Some(header) = &binding.header {
+        encoded.text("secretHeader", header);
     }
 }
 
@@ -5337,19 +5253,7 @@ struct RequestPolicy {
 }
 
 impl RequestPolicy {
-    fn decide(&self, facts: dekopon_broker_host::HttpRequestFacts) -> EvaluatedDecision {
-        let facts = dekopon_policy::HttpRequestFacts {
-            method: facts.method,
-            host: facts.host,
-            path: facts.path,
-            query: facts.query,
-            headers: facts.headers,
-            body: facts.body.map_or(
-                dekopon_policy::RequestBody::Streamed,
-                dekopon_policy::RequestBody::Buffered,
-            ),
-            content_type: facts.content_type,
-        };
+    fn decide(&self, facts: dekopon_policy::HttpRequestFacts) -> EvaluatedDecision {
         // Cedar measures its recursion reserve against stacker's thread bounds, which a
         // Wasmtime fiber stack falls outside, so it evaluates on a segment stacker tracks.
         stacker::grow(POLICY_STACK_BYTES, || {
@@ -5361,6 +5265,21 @@ impl RequestPolicy {
                 self.github.as_ref(),
             )
         })
+    }
+}
+
+fn policy_facts(facts: dekopon_broker_host::HttpRequestFacts) -> dekopon_policy::HttpRequestFacts {
+    dekopon_policy::HttpRequestFacts {
+        method: facts.method,
+        host: facts.host,
+        path: facts.path,
+        query: facts.query,
+        headers: facts.headers,
+        body: facts.body.map_or(
+            dekopon_policy::RequestBody::Streamed,
+            dekopon_policy::RequestBody::Buffered,
+        ),
+        content_type: facts.content_type,
     }
 }
 
@@ -5426,7 +5345,7 @@ pub struct Refusal {
     pub session: dekopon_broker_protocol::SessionRefusal,
     pub reason: &'static str,
     wire: &'static str,
-    detail: Option<Box<ProviderFailureDetail>>,
+    pub detail: Option<Box<ProviderFailureDetail>>,
     pub policy_ids: Vec<String>,
     evaluation: Option<Box<PolicyEvaluation>>,
 }
@@ -5443,13 +5362,51 @@ enum CredentialFailure {
     #[error("VM preconditions failed")]
     Preconditions(ProviderFailureDetail),
     #[error("secret material resolution failed")]
-    Resolution(#[from] SecretResolutionError),
+    Resolution {
+        secret: SecretDrn,
+        #[source]
+        source: SecretResolutionError,
+    },
     #[error("secret material is missing its authorization binding")]
     Binding,
     #[error("secret material could not be bound")]
-    Material(#[from] dekopon_broker_host::HttpConfigurationError),
+    Material {
+        secret: SecretDrn,
+        #[source]
+        source: dekopon_broker_host::HttpConfigurationError,
+    },
     #[error("the egress profile could not be pushed")]
     Egress(#[from] EgressError),
+}
+
+impl CredentialFailure {
+    fn resolution(secret: &SecretDrn, source: SecretResolutionError) -> Self {
+        Self::Resolution {
+            secret: secret.clone(),
+            source,
+        }
+    }
+
+    fn material(secret: &SecretDrn, source: dekopon_broker_host::HttpConfigurationError) -> Self {
+        Self::Material {
+            secret: secret.clone(),
+            source,
+        }
+    }
+}
+
+fn warn_unusable_secret(
+    secret: &SecretDrn,
+    source: &dekopon_broker_host::HttpConfigurationError,
+    invocation: &InvocationId,
+) {
+    dekopon_core::warn_event!(
+        event: "broker_secret_credential_failed",
+        class: "invalid-material",
+        error: source,
+        secret = %secret,
+        invocation = %invocation
+    );
 }
 
 pub struct CapabilityDecision {
@@ -6065,54 +6022,6 @@ fn provider_exit_status(error: &BrokerHostError) -> Option<std::num::NonZeroU8> 
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DecisionMaterial<'a> {
-    invocation: &'a InvocationId,
-    trace: TraceId,
-    principal: &'a PrincipalId,
-    actor: &'a Actor,
-    via: Option<&'a PrincipalId>,
-    attested_subject: Option<&'a Subject>,
-    capability: &'a CapabilityId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    secret_use: Option<&'a SecretUseProposal>,
-    provider: Option<&'a ProviderId>,
-    authorized_by: &'a PrincipalId,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    policy_ids: &'a [String],
-    policy_digest: &'a str,
-    constraints: Option<&'a ExecutionConstraints>,
-    allowed: bool,
-    reason: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    space: Option<&'a SpaceDecision>,
-}
-
-fn decision_evidence_digest(label: &str, value: &impl Serialize) -> Result<String, BrokerError> {
-    evidence_digest(label, value).map_err(|source| BrokerError::DecisionEvidence { source })
-}
-
-fn http_calls_digest(calls: &[HttpCallEvidence]) -> String {
-    evidence_digest("http-calls", &calls).expect("HTTP call evidence serializes")
-}
-
-fn evidence_digest(label: &str, value: &impl Serialize) -> Result<String, serde_json::Error> {
-    Ok(digest_parts(
-        EVIDENCE_HASH_DOMAIN,
-        &[label.as_bytes(), &[0], &serde_json::to_vec(value)?],
-    ))
-}
-
-fn digest_parts(domain: &[u8], parts: &[&[u8]]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(domain);
-    for part in parts {
-        hasher.update(part);
-    }
-    format!("sha256:{}", hex_bytes(&hasher.finalize()))
-}
-
 fn is_record_id(id: &str) -> bool {
     id.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64
@@ -6348,11 +6257,6 @@ pub enum BrokerError {
     Authorization {
         #[source]
         source: AuthorizationError,
-    },
-    #[error("broker could not serialize bounded decision evidence")]
-    DecisionEvidence {
-        #[source]
-        source: serde_json::Error,
     },
 }
 

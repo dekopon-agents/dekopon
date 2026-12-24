@@ -10,8 +10,8 @@ use std::{
 
 use dekopon_process::{CancelHandle, CancelSignal, ExitCode, Limits, TreeContext};
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, CommandProposal, HeldCommit, Interpreter, Kept,
-    RunCall, RunResult, Settle, Streams,
+    CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, Kept, RunCall,
+    RunResult, Streams,
 };
 use dekopon_test_support::shell_threads;
 use parking_lot::Mutex;
@@ -20,7 +20,6 @@ struct StopDuringCall {
     stop: CancelHandle,
     signal: CancelSignal,
     calls: Mutex<Vec<String>>,
-    settled: Mutex<Vec<Settle>>,
     arrived: AtomicU32,
 }
 
@@ -31,7 +30,6 @@ impl StopDuringCall {
             stop,
             signal,
             calls: Mutex::default(),
-            settled: Mutex::default(),
             arrived: AtomicU32::new(0),
         }
     }
@@ -89,43 +87,13 @@ impl CapabilityInvoker for StopDuringCall {
             "warned" => CapabilityCallResult::SucceededWithStderr("rate limit near\n".to_owned()),
             _ => CapabilityCallResult::Succeeded,
         };
-        match verb.as_str() {
-            "commit-cut" | "commit-done" | "held-first" => {}
-            _ => self.stop.cancel(),
-        }
+        self.stop.cancel();
         RunResult::Invoked {
             capability: "gh.issues.comment".to_owned(),
             input: serde_json::json!({}),
             secret_use: None,
             result,
         }
-    }
-
-    fn run_holding_commit(
-        &self,
-        call: RunCall,
-        streams: Streams,
-        tree: &TreeContext,
-    ) -> (RunResult, Option<HeldCommit<'_>>) {
-        let verb = call.argv[0].to_string();
-        let held = matches!(
-            verb.as_str(),
-            "held" | "held-first" | "commit-cut" | "commit-done"
-        )
-        .then(|| {
-            HeldCommit::new(move |settle| {
-                self.settled.lock().push(settle);
-                self.stop.cancel();
-                if verb == "commit-cut" {
-                    CapabilityCallResult::Denied {
-                        reason: "it may have saved".to_owned(),
-                    }
-                } else {
-                    CapabilityCallResult::Succeeded
-                }
-            })
-        });
-        (self.run(call, streams, tree), held)
     }
 
     fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
@@ -144,10 +112,6 @@ fn a_call_that_ends_as_the_script_is_stopped_says_how_it_ended() {
         ("gh warned", "gh.issues.comment: completed: rate limit near"),
         ("gh post", "gh.issues.comment: completed"),
         (
-            "echo note | gh held",
-            "gh.issues.comment: stopped before its file was saved",
-        ),
-        (
             "gh both | gh both",
             "gh: it may have completed\ngh: it may have completed",
         ),
@@ -164,7 +128,6 @@ fn a_call_that_ends_as_the_script_is_stopped_says_how_it_ended() {
             "{script}"
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED, "{script}");
-        assert!(invoker.settled.lock().is_empty(), "{script}");
     }
 }
 
@@ -188,46 +151,6 @@ fn nothing_after_the_stopped_call_runs_and_no_redirect_hides_it() {
         );
         assert_eq!(*invoker.calls.lock(), ["cut"], "{script}");
     }
-}
-
-#[test]
-fn a_stop_during_a_piped_writes_commit_reports_it_past_a_redirect_and_ends_the_script() {
-    for (verb, said) in [
-        ("commit-cut", "gh.issues.comment: it may have saved"),
-        ("commit-done", "gh.issues.comment: completed"),
-    ] {
-        for script in [
-            format!("echo note | gh {verb} 2>/dev/null; gh later"),
-            format!("{{ echo note | gh {verb}; gh later; }} >/dev/null 2>&1 || gh later"),
-        ] {
-            let invoker = StopDuringCall::new();
-            let outcome =
-                Interpreter::new(Limits::default(), shell_threads()).run(&script, &invoker);
-            assert_eq!(
-                outcome.output,
-                format!("{said}\ndekopon-shell: script cancelled"),
-                "{script}"
-            );
-            assert_eq!(*invoker.settled.lock(), [Settle::Commit], "{script}");
-            assert_eq!(*invoker.calls.lock(), [verb], "{script}");
-        }
-    }
-}
-
-#[test]
-fn a_held_write_whose_producer_runs_out_of_time_is_reported_unsaved() {
-    let invoker = StopDuringCall::new();
-    let limits = Limits {
-        timeout: Duration::from_secs(1),
-        ..Limits::default()
-    };
-    let outcome = Interpreter::new(limits, shell_threads())
-        .run("sleep 300 | gh held-first 2>/dev/null", &invoker);
-    assert_eq!(
-        outcome.output,
-        "gh.issues.comment: stopped before its file was saved\ndekopon-shell: script exceeded its 1000ms deadline"
-    );
-    assert!(invoker.settled.lock().is_empty());
 }
 
 #[test]

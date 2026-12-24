@@ -968,7 +968,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
     .unwrap();
     let pending = private_conversation_key("dev", "pending", SUBJECT).journal_stem();
     let unloadable = private_conversation_key("dev", "unloadable", SUBJECT).journal_stem();
-    let crashed = private_conversation_key("dev", "crashed", SUBJECT).journal_stem();
+    let marked = private_conversation_key("dev", "marked", SUBJECT).journal_stem();
     let record = journal
         .append(
             &pending,
@@ -1001,9 +1001,9 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
         .unwrap();
     append_captured(
         &journal,
-        &crashed,
+        &marked,
         &["cli-probe.upper"],
-        &captured("crashed", None),
+        &captured("marked", None),
     );
     drop(journal);
     fs::write(
@@ -1011,7 +1011,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
         b"{\"b\":[]}\n{broken\n",
     )
     .unwrap();
-    fs::write(directory.path().join("loading.marker"), &crashed).unwrap();
+    fs::write(directory.path().join("loading.marker"), &marked).unwrap();
     let (capture, _guard) = capture_spans();
     let (journal, boot) = crate::journal::Journal::boot(
         directory.path(),
@@ -1023,7 +1023,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
     )
     .unwrap();
     assert!(!journal_path(directory.path(), &unloadable).exists());
-    assert!(!journal_path(directory.path(), &crashed).exists());
+    assert!(journal_path(directory.path(), &marked).exists());
     assert_eq!(
         record_slots(&journal, &pending),
         [[Slot::Queued, Slot::Queued]]
@@ -1039,14 +1039,14 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
     let startup = capture.events_where("dekopon_gatewayd", &[("event", "gateway_memory_startup")]);
     assert_eq!(startup.len(), 1);
     for (field, value) in [
-        ("memory.journals.reset", "2"),
+        ("memory.journals.reset", "1"),
         ("memory.slots.requeued", "1"),
         ("memory.slots.enqueued", "1"),
         ("memory.slots.overflowed", "0"),
-        ("memory.boot.crashed_files", "1"),
     ] {
         assert_eq!(startup[0].field(field), Some(value), "{field}");
     }
+    assert_eq!(startup[0].field("memory.boot.crashed_files"), None);
     assert_eq!(sender.counts.enqueued.load(Ordering::Relaxed), 1);
 }
 
