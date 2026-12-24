@@ -532,6 +532,17 @@ mod tests {
 
         assert!(refused.to_string().contains("--expose-credential"));
 
+        let quiet = [
+            "auth",
+            "chatgpt",
+            "export",
+            "--expose-credential",
+            "--quiet",
+        ];
+        let refused = Cli::try_parse_from(["dekopon-gatewayd"].into_iter().chain(quiet))
+            .expect_err("a quiet export would print nothing");
+        assert!(refused.to_string().contains("--quiet"));
+
         let cli = Cli::try_parse_from([
             "dekopon-gatewayd",
             "auth",
@@ -567,6 +578,20 @@ mod tests {
         assert!(dns_subdomain("Upper").is_err());
         assert!(dns_subdomain("double..dot").is_err());
         assert!(dns_subdomain(&"a".repeat(254)).is_err());
+
+        let export = ["auth", "chatgpt", "export", "--expose-credential"];
+        let named = |name| {
+            Cli::try_parse_from(
+                ["dekopon-gatewayd"]
+                    .into_iter()
+                    .chain(export)
+                    .chain(["--secret-name", name]),
+            )
+        };
+        assert!(named("a-b.c9.d").is_ok());
+        for name in ["Not_A_Name", "a.-b.c", "a-.b"] {
+            assert!(named(name).is_err(), "{name}");
+        }
 
         assert!(dns_label("dekopon").is_ok());
         assert!(dns_label("dekopon.agents").is_err());

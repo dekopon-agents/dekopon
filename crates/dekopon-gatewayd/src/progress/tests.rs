@@ -343,6 +343,7 @@ impl ProgressMessage for Surfaces {
             return Err(TransportError::Undelivered {
                 confirmed: 0,
                 fate: crate::transport::PostFate::Unconfirmed,
+                files: crate::transport::PostFate::Refused,
                 source: Box::new(TransportError::Response),
             });
         }
@@ -3958,6 +3959,7 @@ async fn a_failure_line_slack_refuses_is_not_reported_as_an_undelivered_answer()
     *recorder.refuse_reply.lock() = Some(TransportError::Undelivered {
         confirmed: 0,
         fate: crate::transport::PostFate::Refused,
+        files: crate::transport::PostFate::Refused,
         source: Box::new(TransportError::Service {
             code: "msg_too_long".into(),
         }),

@@ -1707,30 +1707,6 @@ async fn a_restored_delivery_without_a_route_is_settled_silently() {
 }
 
 #[test]
-fn a_subscription_synchronize_while_pending_keeps_the_pending_delivery() {
-    let directory = temporary();
-    let now = SystemTime::now();
-    let acquired = acquire(&directory.path().join("state.sqlite"));
-    let (store, _replay) = restored(&acquired, now);
-    let anchor = subscriptions::subscription_anchor();
-    let target = subscriptions::subscription_target("acme/widget", 17);
-    store.subscribe(anchor.clone(), target, now).unwrap();
-    let event = subscriptions::synchronize_event("acme/widget", 17);
-    let first = store
-        .deliver_subscriptions(anchor.agent(), &event, now)
-        .unwrap();
-    assert_eq!(first.fired.len(), 1);
-    let second = store
-        .deliver_subscriptions(anchor.agent(), &event, now)
-        .unwrap();
-    assert!(second.matched);
-    assert!(second.fired.is_empty());
-    let snapshot = acquired.store.snapshot_for_test(&anchor.key()).unwrap();
-    assert!(snapshot.wakes[0].pending.is_some());
-    drop(first);
-}
-
-#[test]
 fn an_interrupted_job_notice_replays_after_a_crash_before_its_acknowledgement() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");

@@ -688,12 +688,15 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
         (anchor(), std::time::Instant::now()),
         IdSequence::for_session(),
         Arc::clone(&store),
-        ResolvedBroker {
-            socket_path: directory.path().join("absent.sock"),
-            server_uid: crate::current_uid(),
-            frame: FrameLimits::default(),
-            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-        },
+        (
+            ResolvedBroker {
+                socket_path: directory.path().join("absent.sock"),
+                server_uid: crate::current_uid(),
+                frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+            },
+            Arc::default(),
+        ),
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
             dekopon_test_support::shell_threads(),
@@ -2257,6 +2260,40 @@ async fn a_repeat_goes_with_one_message_only_when_its_person_or_channel_lost_acc
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_follow_goes_with_one_message_when_its_person_or_channel_lost_access() {
+    for anchor in [anchor(), subscriptions::subscription_anchor()] {
+        let directory = temporary();
+        let refused = ResponseEnvelope::session_refused(
+            &dekopon_broker_protocol::SessionRefusal::UnmappedSubject,
+        );
+        let (broker, _observed) = stub_broker(directory.path(), vec![refused]).await;
+        let store = wake_store(directory.path());
+        let now = SystemTime::now();
+        let id = subscriptions::follow(&store, anchor, now).id;
+        store.hear(&subscriptions::finished(1, 1), now).unwrap();
+        let delivery = store.take_due(now).unwrap().fired.pop().unwrap();
+        let driver = Arc::new(RecordingDriver::default());
+        crate::session::run_session_resolving(
+            runner_with_wakes(broker, ModelScript::forbidden(), &store),
+            journal_route(),
+            delivery.fired.into_inbound(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, Some(delivery.ticket)),
+            |_, _| None,
+        )
+        .await;
+        assert_eq!(
+            driver.replies(),
+            [format!(
+                "I removed subscription {id}, because the person or channel it ran for no longer has access here."
+            )]
+        );
+        drop(store);
+        assert!(stored_wakes(&wake_store(directory.path())).is_empty());
+    }
+}
+
 #[test]
 fn a_repeat_cancelled_before_its_refusal_settles_has_nothing_to_report() {
     let directory = temporary();
@@ -2607,6 +2644,7 @@ async fn each_ungranted_wake_names_its_own_capability() {
         ("digest true --every 1d --for 2d report", "schedule-digest"),
         ("list", "list-wakes"),
         ("cancel 1", "cancel-wake"),
+        ("pr acme/widget#1 note", "subscribe"),
         ("subscriptions", "list-subscriptions"),
         ("subscriptions cancel 1", "cancel-subscription"),
     ];

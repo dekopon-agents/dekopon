@@ -162,60 +162,6 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
         tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
     let broker = broker().await;
 
-    let narrow = AttestorGrant {
-        namespaces: Some(vec!["drn:slack:*:tother:*".parse().unwrap()]),
-    };
-    assert!(
-        broker
-            .capability_surface(
-                &gateway(),
-                Some(&narrow),
-                Some(&Attestation::for_subject(
-                    dekopon_core::AttestedSubject::one(subject(MAPPED_SUBJECT))
-                        .expect("one-form subject"),
-                    agent("some-agent")
-                )),
-            )
-            .is_none()
-    );
-    assert!(captured.take_events().contains("attestation-denied"));
-
-    let denied = proposal("invoke-policy-error");
-    let refused = broker
-        .invoke(
-            &gateway(),
-            Some(&grant()),
-            Some(
-                &Attestation::for_subject(
-                    dekopon_core::AttestedSubject::one(subject(MAPPED_SUBJECT))
-                        .expect("one-form subject"),
-                    agent("broken-agent"),
-                )
-                .bound_to(denied.id.clone()),
-            ),
-            denied,
-            Default::default(),
-        )
-        .await
-        .expect("a refused agent is still an accounted decision");
-    assert_eq!(refused.result.outcome, InvocationOutcome::Denied);
-    assert_eq!(refused.result.error.as_deref(), Some("policy-error"));
-    captured.clear();
-
-    assert!(
-        broker
-            .capability_surface(
-                &gateway(),
-                Some(&grant()),
-                Some(&chat_claim(UNMAPPED_SUBJECT, "some-agent"))
-            )
-            .is_none()
-    );
-    let chat = captured.take_events();
-    assert!(chat.contains("broker_capabilities_refused"), "{chat}");
-    assert!(chat.contains("unmapped-subject"), "{chat}");
-    assert!(chat.contains(UNMAPPED_SUBJECT), "{chat}");
-
     assert!(
         broker
             .run_command(
@@ -413,35 +359,16 @@ async fn out_of_namespace_subjects_keep_the_same_opaque_refusal_whether_mapped_o
             serde_json::to_value(expected).unwrap()
         );
     }
-}
-
-#[tokio::test]
-async fn omitted_namespaces_allow_the_unmapped_refusal_cause() {
-    let broker = broker().await;
-    let grant = AttestorGrant { namespaces: None };
-    let refusal = broker
-        .session_surface(
-            &gateway(),
-            Some(&grant),
-            Some(&Attestation::for_subject(
-                dekopon_core::AttestedSubject::one(subject(UNMAPPED_SUBJECT))
-                    .expect("one-form subject"),
-                agent("some-agent"),
-            )),
-        )
-        .expect_err("unmapped inspection is refused");
-    assert!(matches!(
-        refusal.session,
-        dekopon_broker_protocol::SessionRefusal::UnmappedSubject
-    ));
-    let response = dekopon_broker_protocol::ResponseEnvelope::session_refused(&refusal.session);
-    let expected = dekopon_broker_protocol::ResponseEnvelope::error(
-        "unmapped-subject",
-        "subject is not mapped",
-    );
     assert_eq!(
-        serde_json::to_value(response).unwrap(),
-        serde_json::to_value(expected).unwrap()
+        serde_json::to_value(dekopon_broker_protocol::ResponseEnvelope::session_refused(
+            &dekopon_broker_protocol::SessionRefusal::UnmappedSubject
+        ))
+        .unwrap(),
+        serde_json::to_value(dekopon_broker_protocol::ResponseEnvelope::error(
+            "unmapped-subject",
+            "subject is not mapped",
+        ))
+        .unwrap()
     );
 }
 

@@ -751,7 +751,6 @@ pub(crate) struct FollowInvoker<I> {
     admission: Option<u64>,
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
-    subscriptions: Option<crate::wake::ReviewSubscriptions>,
 }
 
 impl<I> FollowInvoker<I> {
@@ -765,16 +764,7 @@ impl<I> FollowInvoker<I> {
             admission: None,
             leave: Arc::new(Mutex::new("follow.leave", None)),
             pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
-            subscriptions: None,
         }
-    }
-
-    pub(crate) fn with_subscriptions(
-        mut self,
-        subscriptions: Option<crate::wake::ReviewSubscriptions>,
-    ) -> Self {
-        self.subscriptions = subscriptions;
-        self
     }
 
     pub(crate) fn with_admission(mut self, invitation: Option<u64>) -> Self {
@@ -926,10 +916,6 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
         secret_use: Option<&dekopon_core::SecretUseProposal>,
         result: CapabilityCallResult,
     ) -> CapabilityCallResult {
-        let result = match &self.subscriptions {
-            Some(subscriptions) => subscriptions.reviewed(capability, input, result),
-            None => result,
-        };
         let stay = capability == "dekopon-provider-follow.stay"
             && secret_use.is_none()
             && input.as_object().is_some_and(serde_json::Map::is_empty);

@@ -174,7 +174,7 @@ impl GeneratedAssetStore for ConsoleAssets {
         Err(BlobError::Disabled)
     }
 
-    fn delivery_failed(&self, _: Vec<String>) {}
+    fn delivery_failed(&self, _: dekopon_agent::arrival::UndeliveredFiles) {}
 }
 
 #[cfg(test)]

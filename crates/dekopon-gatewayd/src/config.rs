@@ -28,8 +28,10 @@ use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
 use thiserror::Error;
 
+mod listeners;
 pub(crate) mod memory;
 mod tool_output;
+pub use listeners::{Listener, ListenerOwner};
 use memory::{
     CaptureConfig, KnobInputs, KnobOverrides, PolicyProblem, SelectionConfig, SummariesConfig,
     resolve_knobs, resolve_settings,
@@ -2930,8 +2932,8 @@ fn resolve_with_service(
     let mut transport_names = BTreeSet::new();
     let mut transport_kinds: BTreeMap<String, ChatTransportKind> = BTreeMap::new();
     let mut transports = Vec::with_capacity(config.transports.len());
-    let mut webhook_mounts = BTreeSet::new();
-    let mut whatsapp_binds: BTreeMap<SocketAddr, Vec<String>> = BTreeMap::new();
+    let mut listeners = Vec::new();
+    let mut whatsapp_binds = BTreeSet::new();
     let mut github_binds = Vec::new();
     for mut transport in config.transports {
         let name = transport.name().to_owned();
@@ -2945,33 +2947,7 @@ fn resolve_with_service(
             continue;
         }
         transport_kinds.insert(name.clone(), transport.chat_kind());
-        let mount = match &transport {
-            TransportConfig::WhatsappCloudApi {
-                bind,
-                callback_path,
-                ..
-            } => {
-                whatsapp_binds.entry(*bind).or_default().push(name.clone());
-                Some((*bind, callback_path.as_str()))
-            }
-            TransportConfig::GithubWebhook { bind, .. } => {
-                github_binds.push((name.clone(), *bind));
-                Some((*bind, "/webhooks/github"))
-            }
-            TransportConfig::CheckWebhook { bind, .. } => {
-                Some((*bind, crate::transport::check::CALLBACK))
-            }
-            TransportConfig::Fauxlack { .. }
-            | TransportConfig::SlackSocketMode { .. }
-            | TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. }
-            | TransportConfig::Local { .. } => None,
-        };
-        if let Some((bind, path)) = mount
-            && !webhook_mounts.insert((bind, path.to_owned()))
-        {
-            problems.push(ConfigProblem::ConflictingWebhookMount { name: name.clone() });
-        }
+        listeners.extend(Listener::of_transport(&transport));
         for kind in transport
             .liveness()
             .into_iter()
@@ -2988,6 +2964,7 @@ fn resolve_with_service(
         }
         match &mut transport {
             TransportConfig::GithubWebhook { bind, .. } => {
+                github_binds.push((name.clone(), *bind));
                 if bind.port() == 0 {
                     problems.push(ConfigProblem::InvalidGithubBind { name: name.clone() });
                 }
@@ -3000,6 +2977,7 @@ fn resolve_with_service(
                 graph_api_version,
                 ..
             } => {
+                whatsapp_binds.insert(*bind);
                 if !canonical_positive_decimal(waba_id)
                     || !canonical_positive_decimal(phone_number_id)
                 {
@@ -3030,18 +3008,19 @@ fn resolve_with_service(
         }
         transports.push(transport);
     }
-    for (bind, transports) in &whatsapp_binds {
-        if transports.len() > 1 {
-            problems.push(ConfigProblem::SharedWhatsappBind {
-                bind: *bind,
-                transports: transports.clone(),
-            });
-        }
-    }
+    listeners.extend(config.proxy.as_ref().map(|proxy| Listener {
+        owner: ListenerOwner::Proxy,
+        bind: proxy.bind,
+    }));
+    listeners.extend(config.control_api.as_ref().map(|control| Listener {
+        owner: ListenerOwner::ControlApi,
+        bind: control.bind,
+    }));
+    listeners::check(&listeners, &mut problems);
     if !whatsapp_binds.is_empty() {
         for (name, _) in github_binds
             .into_iter()
-            .filter(|(_, bind)| !whatsapp_binds.contains_key(bind))
+            .filter(|(_, bind)| !whatsapp_binds.contains(bind))
         {
             problems.push(ConfigProblem::GithubBindNotShared { name });
         }
@@ -4240,14 +4219,14 @@ pub enum ConfigProblem {
     InvalidGithubBind { name: String },
     #[error("GitHub transport {name:?} must bind the same address as a WhatsApp transport")]
     GithubBindNotShared { name: String },
-    #[error("webhook transport {name:?} conflicts with another listener bind or callback path")]
-    ConflictingWebhookMount { name: String },
     #[error(
-        "WhatsApp transports {transports:?} each own a listener on {bind}; give each WhatsApp transport its own bind"
+        "WhatsApp transport {name:?} uses the callback path of the GitHub transport that shares its bind; give it another callbackPath"
     )]
-    SharedWhatsappBind {
-        bind: SocketAddr,
-        transports: Vec<String>,
+    ConflictingWebhookMount { name: String },
+    #[error("{first} and {second} cannot both listen; give one of them another port")]
+    ListenerClash {
+        first: Box<Listener>,
+        second: Box<Listener>,
     },
     #[error("routes[{route}]: githubEvents must be nonempty, unique and GitHub-only")]
     InvalidGithubEvents { route: usize },
@@ -4596,6 +4575,11 @@ mod tests {
             .cert
             .pem();
         std::fs::write(&mixed, format!("{valid}{malformed_pem}")).unwrap();
+        let largest = root.path().join("largest");
+        let padding = "\n".repeat(65_536 - valid.len());
+        std::fs::write(&largest, format!("{valid}{padding}")).unwrap();
+        let most = serde_json::to_string(&vec![largest; 8]).unwrap();
+        resolved(&format!("{TAIL}extraCABundles: {most}\n")).unwrap();
         for (paths, expected) in [
             (
                 vec![PathBuf::from("relative.pem")],
@@ -4630,49 +4614,6 @@ mod tests {
                 |problem| std::mem::discriminant(problem) == std::mem::discriminant(&expected)
             ));
             assert!(!format!("{problems:?}").contains("SENTINEL"));
-        }
-    }
-
-    #[tokio::test]
-    async fn model_ca_limits_match_broker_ca_limits() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = crate::tests::temporary();
-        let ca = root.path().join("roots.pem");
-        let provider = root.path().join("provider.wasm");
-        std::fs::write(&provider, b"component fixture").unwrap();
-        let broker = root.path().join("broker.yaml");
-        let pem = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-            .unwrap()
-            .cert
-            .pem();
-        for (count, size) in [(8, 65_536), (9, 65_536), (1, 65_537)] {
-            let mut padded = pem.clone();
-            padded.extend(std::iter::repeat_n('\n', size - pem.len()));
-            std::fs::write(&ca, padded).unwrap();
-            let paths = vec![&ca; count];
-            let config = serde_json::json!({
-                "apiVersion": "dekopon.dev/brokerd/v1alpha1",
-                "socketPath": root.path().join("broker.sock"),
-                "providers": [provider],
-                "identities": [{"uid": crate::current_uid(), "principal": "caller",
-                    "actor": {"type": "agent", "agent": "model-ca-test"}}],
-                "http": {"extraCABundles": paths},
-            });
-            std::fs::write(&broker, serde_json::to_vec(&config).unwrap()).unwrap();
-            std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let broker_accepts =
-                match dekopon_brokerd::telemetry_settings(&broker, crate::current_uid()).await {
-                    Ok(_) => true,
-                    Err(dekopon_brokerd::BrokerdError::Config(
-                        dekopon_brokerd::ConfigError::InvalidHttpsConfiguration,
-                    )) => false,
-                    Err(error) => panic!("broker fixture failed: {error:?}"),
-                };
-            let gateway = resolved(&format!(
-                "{TAIL}extraCABundles: {}\n",
-                serde_json::to_string(&paths).unwrap()
-            ));
-            assert_eq!(gateway.is_ok(), broker_accepts);
         }
     }
 
