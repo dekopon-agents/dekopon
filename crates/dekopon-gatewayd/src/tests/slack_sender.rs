@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    collection::Collector,
     follow::{FollowHome, FollowTable},
     gateway::{CurrentGeneration, Gateway},
 };
@@ -86,9 +85,12 @@ async fn start_broker(
            permit(principal, action == Dekopon::Action::"agent.prompt",
                   resource == Dekopon::Agent::"reviewer");"#,
     );
-    policy.push_str(r#"@id("alice-leave")
-        permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"dekopon-provider-follow.leave",
-               resource == Dekopon::Provider::"dekopon-provider-follow");"#);
+    policy.push_str(
+        r#"@id("leave")
+        permit(principal, action == Dekopon::Action::"dekopon-provider-follow.leave", resource);
+        @id("no-leave")
+        forbid(principal, action == Dekopon::Action::"dekopon-provider-follow.leave", resource);"#,
+    );
     let secrets = [ALICE, BOB].map(|sender| {
         let secret = sender.secret();
         let credential = directory.join(sender.service);
@@ -177,6 +179,7 @@ async fn start_broker(
             socket_path,
             server_uid: uid,
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         task,
     )
@@ -260,12 +263,7 @@ async fn replay(
     drop(send);
     let outcome = tokio::time::timeout(
         Duration::from_secs(15),
-        gateway.serve(
-            receive,
-            std::future::pending(),
-            Duration::from_secs(10),
-            Collector::new(&[], 4),
-        ),
+        gateway.serve(receive, std::future::pending(), Duration::from_secs(10)),
     )
     .await
     .expect("gateway drains the two back-to-back deliveries");
@@ -341,7 +339,6 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
     let mut sessions = tokio::task::JoinSet::new();
     gateway.dispatch(
         &mut sessions,
-        &mut Collector::new(&[], 1),
         &mut crate::follow::Debounce::default(),
         original,
     );
@@ -474,7 +471,7 @@ async fn followed_slack_group_messages_use_each_senders_own_credential_in_arriva
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn authorized_stop_blocks_only_follow_admitted_provider_calls_after_reinvitation() {
+async fn a_stop_blocks_only_follow_admitted_provider_calls_even_where_leaving_is_forbidden() {
     for explicit in [false, true] {
         let directory = temporary();
         let (entered, first_call) = std::sync::mpsc::sync_channel(1);
@@ -540,12 +537,8 @@ async fn authorized_stop_blocks_only_follow_admitted_provider_calls_after_reinvi
             )])),
         );
         let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 8);
-        let gateway_task = tokio::spawn(gateway.serve(
-            receiver,
-            std::future::pending(),
-            Duration::from_secs(10),
-            Collector::new(&[], 4),
-        ));
+        let gateway_task =
+            tokio::spawn(gateway.serve(receiver, std::future::pending(), Duration::from_secs(10)));
         let lead = next_message(&mut slack).await;
         assert_eq!(lead.addressed, Some(explicit));
         sender
@@ -574,7 +567,7 @@ async fn authorized_stop_blocks_only_follow_admitted_provider_calls_after_reinvi
             }
         })
         .await
-        .expect("authorized stop ends the invitation");
+        .expect("the stop ends the invitation");
         follow.wait_for_group_stop(&key).await;
         follow
             .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
@@ -602,6 +595,50 @@ async fn authorized_stop_blocks_only_follow_admitted_provider_calls_after_reinvi
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_forbidden_to_leave_stays_in_the_chat() {
+    let directory = temporary();
+    let (stop_broker, stopped) = tokio::sync::oneshot::channel();
+    let (broker, broker_task) = start_broker(directory.path(), "127.0.0.1:9", stopped).await;
+    let room = temporary();
+    let models = ModelScript::new([script_call("follow leave"), answer("Still here.")]);
+    let (generation, follow, key) = invited_group(room.path()).await;
+    let old = follow.ticket(&key, SystemTime::now()).invitation();
+    let mut running = Arc::into_inner(runner(broker, Arc::clone(&models), 1)).unwrap();
+    running.follow = Some(Arc::clone(&follow));
+    let mut message = message("Please leave.");
+    message.transport = TRANSPORT.to_owned();
+    message.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
+    message.subject = dekopon_core::AttestedSubject::one(BOB.subject().parse().unwrap()).unwrap();
+    message.conversation = Conversation {
+        kind: ConversationKind::GroupDirectMessage,
+        container: Some(TEAM.into()),
+        id: ROOM.into(),
+        thread: Some(ROOT.into()),
+    };
+    message.message_id = MessageId::Follow(ROOT.into(), old.unwrap());
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        Arc::new(running),
+        generation.load().routes.routes()[0].clone(),
+        message,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let refusal = tool_message(&models, 1);
+    assert!(
+        refusal.contains("nothing in follow is granted in this chat"),
+        "{refusal}"
+    );
+    assert_eq!(driver.replies(), ["Still here."]);
+    assert_eq!(follow.ticket(&key, SystemTime::now()).invitation(), old);
+    stop_broker.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), broker_task)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

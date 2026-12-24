@@ -423,8 +423,11 @@ pub enum SecretSinkKind {
     HttpBearer,
     HttpBasic,
     HttpBot,
+    HttpHeader,
     VmPrecondition,
     VmEgressProfile,
+    #[serde(rename = "none")]
+    Nothing,
 }
 
 impl fmt::Display for SecretSinkKind {
@@ -433,8 +436,10 @@ impl fmt::Display for SecretSinkKind {
             Self::HttpBearer => "httpBearer",
             Self::HttpBasic => "httpBasic",
             Self::HttpBot => "httpBot",
+            Self::HttpHeader => "httpHeader",
             Self::VmPrecondition => "vmPrecondition",
             Self::VmEgressProfile => "vmEgressProfile",
+            Self::Nothing => "none",
         })
     }
 }
@@ -451,6 +456,9 @@ pub enum SecretUseProposal {
         username: String,
     },
     HttpBot {
+        secret: SecretDrn,
+    },
+    HttpHeader {
         secret: SecretDrn,
     },
     VmPreconditions {
@@ -473,6 +481,7 @@ impl SecretUseProposal {
             Self::HttpBearer { secret }
             | Self::HttpBasic { secret, .. }
             | Self::HttpBot { secret }
+            | Self::HttpHeader { secret }
             | Self::VmPreconditions { secret, .. } => secret,
         }
     }
@@ -483,6 +492,7 @@ impl SecretUseProposal {
             Self::HttpBearer { .. } | Self::VmPreconditions { .. } => SecretSinkKind::HttpBearer,
             Self::HttpBasic { .. } => SecretSinkKind::HttpBasic,
             Self::HttpBot { .. } => SecretSinkKind::HttpBot,
+            Self::HttpHeader { .. } => SecretSinkKind::HttpHeader,
         }
     }
 
@@ -490,7 +500,10 @@ impl SecretUseProposal {
     pub fn username(&self) -> Option<&str> {
         match self {
             Self::HttpBasic { username, .. } => Some(username),
-            Self::HttpBearer { .. } | Self::HttpBot { .. } | Self::VmPreconditions { .. } => None,
+            Self::HttpBearer { .. }
+            | Self::HttpBot { .. }
+            | Self::HttpHeader { .. }
+            | Self::VmPreconditions { .. } => None,
         }
     }
 }

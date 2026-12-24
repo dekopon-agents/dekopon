@@ -325,7 +325,8 @@ async fn a_slack_envelope_is_acknowledged_before_its_session_posts_a_markdown_an
         .expect("the answer was posted to chat");
     let body = serde_json::from_str::<Value>(&posted.1).expect("post body is JSON");
     assert_eq!(body["blocks"][0]["type"], "markdown");
-    assert_eq!(body["blocks"][0]["text"], answer_text);
+    assert_eq!(body["blocks"][0]["text"], "**Puñeta** is *vulgar*.\n\n");
+    assert_eq!(body["blocks"][1]["type"], "table");
     assert_eq!(body["text"], answer_text);
     assert_eq!(body["channel"], "d0123abc");
     assert!(body.get("thread_ts").is_none(), "{body}");

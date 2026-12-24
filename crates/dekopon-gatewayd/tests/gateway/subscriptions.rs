@@ -325,7 +325,7 @@ async fn an_unmapped_repository_or_one_outside_route_ids_fires_no_subscription()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_delivery_removes_the_subscription_including_a_merged_pr() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let root = chat
         .server("acme")
@@ -344,7 +344,7 @@ async fn a_closed_delivery_removes_the_subscription_including_a_merged_pr() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_but_a_dm_cannot() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let server = chat.server("acme");
     let root = server

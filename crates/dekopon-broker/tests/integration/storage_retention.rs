@@ -3,9 +3,8 @@
 
 use dekopon_broker::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits,
-    CapabilityRoute, ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet,
-    Conversation, ConversationKind, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, Trigger,
+    ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation,
+    ConversationKind, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, Trigger,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{
@@ -84,7 +83,6 @@ when { context.via == "gateway" && context.agent == "reviewer" };
             capability,
             ConstraintSet {
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 provider,
                 effect: EffectKind::LocalWrite,
                 risk: dekopon_core::RiskLevel::Medium,
@@ -239,9 +237,7 @@ async fn storage_scope_is_filtered_and_refused_on_every_frame_outside_its_audien
             let allowed = match scope {
                 StorageScope::Agent | StorageScope::Instance => !mapped,
                 StorageScope::Space => mapped,
-                StorageScope::PrivateConversation | StorageScope::SharedConversation => {
-                    unreachable!()
-                }
+                StorageScope::SharedConversation => unreachable!(),
             };
             let surface = broker
                 .session_surface(&gateway, Some(&grant), Some(&claim))
