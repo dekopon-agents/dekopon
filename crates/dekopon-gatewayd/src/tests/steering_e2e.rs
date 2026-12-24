@@ -523,7 +523,7 @@ async fn a_user_stop_discards_a_boundary_steer_without_starting_a_followup() {
     .await;
     let stopped = runner.gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
     assert_eq!(stopped.running, CancelOutcome::Cancelled);
-    assert!(stopped.dropped);
+    assert!(!stopped.dropped.is_empty());
     finish_run(held).await;
     assert_eq!(driver.replies(), [STOPPED_REPLY]);
     assert_eq!(models.requests(), 1);

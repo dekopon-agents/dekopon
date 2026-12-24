@@ -120,17 +120,27 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
     let jobs = Arc::new(crate::jobs::Jobs::new(3, crate::threads::Owner::new(16)));
     let anchor = crate::wake::Anchor::for_job(&followed, route).unwrap();
     let threads = dekopon_test_support::shell_threads();
+    let tree = dekopon_process::TreeContext::new(
+        dekopon_process::Limits::default(),
+        dekopon_process::CallBudget::new(1),
+        threads.clone(),
+    );
+    let starter = || crate::jobs::Starter {
+        trace: None,
+        tree: &tree,
+        job: None,
+        invitation: Some(&scope),
+        history: None,
+    };
     let child = jobs
-        .admit_with_invitation(
+        .admit_from(
+            starter(),
             (
                 crate::jobs::JobOwner::of(&followed),
                 followed.received_at.into_std(),
             ),
             anchor.clone(),
-            None,
             (Arc::from("follow child"), Default::default()),
-            &threads,
-            Some(&scope),
         )
         .unwrap();
     let explicit = jobs
@@ -148,16 +158,14 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
     assert!(child.signal.is_cancelled());
     assert!(!explicit.signal.is_cancelled());
     assert!(matches!(
-        jobs.admit_with_invitation(
+        jobs.admit_from(
+            starter(),
             (
                 crate::jobs::JobOwner::of(&followed),
                 followed.received_at.into_std()
             ),
             anchor,
-            None,
             (Arc::from("late child"), Default::default()),
-            &threads,
-            Some(&scope),
         ),
         Err(dekopon_shell::JobRefusal::Limit(
             dekopon_process::LimitExceeded::Cancelled

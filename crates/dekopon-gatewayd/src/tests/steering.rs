@@ -44,7 +44,7 @@ fn same_conversation_steers_even_when_every_permit_is_taken() {
             Admit::Steered
         ));
         let stopped = gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
-        assert!(stopped.dropped);
+        assert!(!stopped.dropped.is_empty());
         assert_eq!(stopped.running, CancelOutcome::Cancelled);
         assert!(gate.take_steers(&key).is_empty());
         assert!(*model.borrow(), "draining never clears a stop");
@@ -137,7 +137,7 @@ fn stopping_a_queued_subject_preserves_the_holder_and_other_subjects() {
         Admit::Queued
     ));
     let stopped = gate.cancel(&cancel("drn:tel:number::999", CancelVia::StopReply));
-    assert!(stopped.dropped);
+    assert!(!stopped.dropped.is_empty());
     assert_eq!(stopped.running, CancelOutcome::OtherSubject);
     assert!(!admission.cancellation().is_cancelled());
     let (admission, followup) = admission.next_or_release().expect("other sender survives");
@@ -711,7 +711,7 @@ fn stop_takes_back_only_the_stoppers_posts() {
         ));
     }
     let stop = gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
-    assert!(stop.dropped);
+    assert!(!stop.dropped.is_empty());
     assert_eq!(stop.running, CancelOutcome::Cancelled);
     let (active, next) = active.next_or_release().unwrap();
     assert_eq!(next.message.message_id, notice.message_id);
@@ -830,7 +830,7 @@ fn a_stop_takes_back_only_the_stoppers_questions() {
         ));
     }
     let stop = gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
-    assert!(stop.dropped);
+    assert!(!stop.dropped.is_empty());
     let (active, next) = active.next_or_release().unwrap();
     assert!(matches!(
         &next.message.message_id,
