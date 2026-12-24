@@ -172,10 +172,20 @@ async fn deliver(
     let name = to.as_seen_by(&from.principal);
     let sender = from.to_string();
     let recipient = to.to_string();
-    // Storing and announcing share one closure, so a caller that hangs up can't separate them.
-    let delivery = match stored(move || state.mail.send(&from, &to, &body)).await {
-        Ok(delivery) => delivery,
-        Err(response) => return response,
+    let configured = state
+        .generation
+        .load()
+        .routes
+        .description(&to.agent)
+        .is_some();
+    let delivery = if configured {
+        // Storing and announcing share one closure, so a caller that hangs up can't separate them.
+        match stored(move || state.mail.send(&from, &to, &body)).await {
+            Ok(delivery) => delivery,
+            Err(response) => return response,
+        }
+    } else {
+        Delivery::NoReader
     };
     let (status, line, outcome, id) = match delivery {
         Delivery::Stored(id) => (
