@@ -70,10 +70,10 @@ fn nests_calls_under_the_script_that_dispatched_them() {
     assert_eq!(turn.scripts[0].calls[0].capability, "gh.issue.list");
     assert_eq!(turn.scripts[1].calls[0].capability, "gh.issue.comment");
     assert_eq!(turn.capability_calls(), 2);
+    assert_eq!(turn.scripts[0].calls[0].outcome, CallOutcome::Succeeded);
     assert_eq!(
-        turn.denied_calls(),
-        1,
-        "a denial is a policy question and is counted apart from a failure"
+        turn.scripts[1].calls[0].outcome,
+        CallOutcome::Denied("unconstrained-capability".to_owned())
     );
     assert_eq!(turn.status, TurnStatus::Answered("two issues".to_owned()));
     assert!(!turn.status.is_running());

@@ -92,15 +92,6 @@ impl Turn {
         self.scripts.iter().map(|script| script.calls.len()).sum()
     }
 
-    #[must_use]
-    pub fn denied_calls(&self) -> usize {
-        self.scripts
-            .iter()
-            .flat_map(|script| &script.calls)
-            .filter(|call| matches!(call.outcome, crate::record::CallOutcome::Denied(_)))
-            .count()
-    }
-
     pub fn absorb(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::ScriptStarted { sequence, script } => {

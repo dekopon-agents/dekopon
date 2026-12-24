@@ -28,7 +28,6 @@ mod descriptor;
 mod left_work;
 pub use left_work::{LeftWork, WorkLogin, WorkPhase, WorkSink};
 pub mod gateway_control;
-mod grant;
 #[cfg(unix)]
 pub use descriptor::DescriptorStream;
 #[cfg(unix)]
@@ -48,7 +47,6 @@ use dekopon_core::{
 };
 use dekopon_provider_sdk::ProviderCapability;
 pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse};
-pub use grant::{Grant, GrantId, PlanReading, Tally, UsageClasses};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
@@ -1030,7 +1028,6 @@ pub const MAX_ASSET_ROWS: usize = MAX_ASSET_DESCRIPTORS;
 pub const MAX_ASSET_DESCRIPTORS: usize = 5;
 pub const MAX_DECODED_INPUT_BYTES: usize =
     MAX_ASSET_DESCRIPTORS * dekopon_core::asset::MAX_DECODED_DOCUMENT_BYTES;
-pub const MAX_STREAM_DESCRIPTORS: usize = 2;
 pub const MAX_DESCRIPTORS_PER_FRAME: usize = 8;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

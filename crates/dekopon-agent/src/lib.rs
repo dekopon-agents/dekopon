@@ -52,7 +52,6 @@ use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
 pub mod arrival;
 pub mod attachment;
-pub mod grant;
 pub mod improvement;
 pub mod memory;
 pub mod memory_tools;
@@ -387,7 +386,6 @@ pub struct BrokerLeg {
     notes: AtomicU32,
     calls: CallBudget,
     jobs: Option<Arc<dyn JobControl>>,
-    grants: Option<Arc<grant::SessionGrants>>,
     watch: Option<Arc<dyn CallWatch>>,
 }
 
@@ -440,7 +438,6 @@ impl BrokerLeg {
             notes: AtomicU32::new(0),
             calls: CallBudget::new(0),
             jobs: None,
-            grants: None,
             watch: None,
         })
     }
@@ -534,17 +531,6 @@ impl BrokerLeg {
     pub fn with_progress_notes(mut self) -> Self {
         self.notes_enabled = true;
         self
-    }
-
-    #[must_use]
-    pub fn with_grants(mut self, grants: Arc<grant::SessionGrants>) -> Self {
-        self.grants = Some(grants);
-        self
-    }
-
-    #[must_use]
-    pub fn grants(&self) -> Option<&grant::SessionGrants> {
-        self.grants.as_deref()
     }
 
     fn work_started(&self) {
@@ -2849,7 +2835,6 @@ mod tests {
                 notes: AtomicU32::new(0),
                 calls: dekopon_process::CallBudget::new(0),
                 jobs: None,
-                grants: None,
                 watch: None,
             }
         }

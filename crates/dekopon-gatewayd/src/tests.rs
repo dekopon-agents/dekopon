@@ -116,8 +116,6 @@ mod github_http_invocation;
 #[path = "tests/github_invocation.rs"]
 mod github_invocation;
 mod github_webhook;
-#[path = "tests/grant_holds.rs"]
-mod grant_holds;
 mod group_turns;
 mod help;
 mod history_replay;
