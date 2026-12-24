@@ -1890,7 +1890,11 @@ async fn a_question_no_turn_can_take_is_let_go() {
             .map(|admitted| admitted.run)
             .expect("job admitted");
         let id = runner.jobs.list(&owner)[0].id;
-        let answer = runner.jobs.ask(id, "which release?".to_owned(), None);
+        let (asker, _subagent) =
+            crate::children::tests::attached(&runner.jobs, crate::calls::Caller::Job(id));
+        let answer = runner
+            .jobs
+            .ask(asker.subagent().unwrap(), "which release?".to_owned(), None);
         match why {
             Unanswerable::JobKilled => runner.jobs.kill(&owner, id).unwrap(),
             Unanswerable::NoRoute | Unanswerable::InvitationLapsed => {}

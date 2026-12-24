@@ -1,5 +1,5 @@
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
-use dekopon_process::JobId;
+use dekopon_process::{JobId, SubagentId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -48,7 +48,7 @@ pub enum AnswerBy {
 #[derive(Eq, PartialEq)]
 pub enum Speaker {
     ParentAgent(AnswerBy),
-    Subagent(JobId),
+    Subagent(SubagentId),
     Person(Subject),
     PreviewOf(Subject),
 }
@@ -68,8 +68,9 @@ impl Speaker {
             Self::ParentAgent(AnswerBy::FinalAnswer) => {
                 format!("[message from your parent agent]\n{text}")
             }
-            Self::Subagent(job) => format!(
-                "[message from your subagent in job {job}; answer with `dekopon agent message {job} \"...\"`]\n{text}"
+            Self::Subagent(id) => format!(
+                "[message from your subagent in job {}; answer with `dekopon agent message {id} \"...\"`]\n{text}",
+                id.job()
             ),
             Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
             Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
@@ -182,7 +183,7 @@ impl UnreadMail {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub enum PreviousTurn {
     TimedOut,
     Stopped { reason: String },

@@ -12,6 +12,7 @@ use crate::session::{
 };
 
 mod adapter;
+mod card;
 mod footer;
 mod line;
 mod policy;
@@ -28,9 +29,9 @@ pub(crate) use footer::Footer;
 pub(crate) use line::{FooterFields, TurnTiming};
 pub(crate) use policy::{
     CallFailure, Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, active_stream,
-    bounded, session_status_renewal,
+    bounded, session_status_renewal, shows_card,
 };
-pub(crate) use text::{ProgressDetail, ProgressText, Templates};
+pub(crate) use text::{ProgressDetail, ProgressText, Templates, retry_line};
 
 pub(crate) fn switch(to: &str, from: &str) -> String {
     format!("{to} (switched from {from})")

@@ -1,5 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    hash::{BuildHasher as _, RandomState},
+    ops::Range,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -17,7 +19,7 @@ use dekopon_core::{
 };
 use dekopon_process::{
     CallBudget, CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
-    Limits as ShellLimits, TreeContext,
+    Limits as ShellLimits, SubagentId, TreeContext,
 };
 use dekopon_shell::{
     FINISHED_JOBS, Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult,
@@ -27,7 +29,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     asset::{AssetAccess, SessionAssets},
-    calls::TurnCalls,
+    calls::{Caller, TurnCalls},
     children::{Refused, Subagent},
     config::ResolvedBroker,
     conversation::ConversationKey,
@@ -101,6 +103,7 @@ impl MayAsk {
 }
 
 struct Attached {
+    id: Option<SubagentId>,
     child: Weak<Subagent>,
     may_ask: MayAsk,
 }
@@ -181,7 +184,7 @@ struct Row {
     ended_by_invitation: bool,
     unstopped_work: Option<Arc<WorkScope>>,
     cancel: Option<CancelHandle>,
-    stopped: CancelSignal,
+    numbered: Range<u64>,
     stop: Option<Stop>,
     stopped_by_owner: bool,
     waiters: usize,
@@ -216,14 +219,14 @@ impl Row {
         }
     }
 
-    fn attached(&self) -> impl Iterator<Item = (Arc<Subagent>, &MayAsk)> {
+    fn attached(&self) -> impl Iterator<Item = (Arc<Subagent>, &Attached)> {
         let children = match &self.state {
             RowState::Running { subagents, .. } => subagents.as_slice(),
             RowState::Finished { .. } => &[],
         };
         children
             .iter()
-            .filter_map(|entry| Some((entry.child.upgrade()?, &entry.may_ask)))
+            .filter_map(|entry| Some((entry.child.upgrade()?, entry)))
     }
 
     fn live(&self) -> impl Iterator<Item = Arc<Subagent>> {
@@ -281,6 +284,7 @@ impl Row {
 struct Table {
     rows: VecDeque<Row>,
     next: u64,
+    first_subagent: u64,
     runs: BTreeSet<RunId>,
     next_run: u64,
     sealed: bool,
@@ -311,7 +315,7 @@ impl Table {
             ended_by_invitation: false,
             unstopped_work: None,
             cancel: None,
-            stopped: CancelSignal::never(),
+            numbered: self.first_subagent..self.first_subagent,
             stop: None,
             stopped_by_owner: false,
             waiters: 0,
@@ -418,6 +422,8 @@ impl Jobs {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
                 next: 1,
+                // Job numbers can start over at a restart, so a random start keeps an old answer from a new subagent.
+                first_subagent: 100_000 + RandomState::new().hash_one(()) % 900_000,
                 runs: BTreeSet::new(),
                 next_run: 0,
                 sealed: false,
@@ -561,7 +567,6 @@ impl Jobs {
         row.history = history;
         row.invitation = invitation.cloned();
         row.cancel = Some(handle);
-        row.stopped = signal.clone();
         let id = row.id;
         drop(table);
         Ok(Admitted {
@@ -979,7 +984,23 @@ impl Jobs {
         Ok(())
     }
 
-    pub(crate) fn attach(&self, id: JobId, child: &Arc<Subagent>, may_ask: &MayAsk) -> AnswerBy {
+    pub(crate) fn number_subagent(&self, job: JobId) -> Option<SubagentId> {
+        let mut table = self.table.lock();
+        let row = table.rows.iter_mut().find(|row| row.id == job)?;
+        let number = row.numbered.end;
+        row.numbered.end += 1;
+        Some(SubagentId::new(job, number))
+    }
+
+    pub(crate) fn attach(
+        &self,
+        caller: Caller,
+        child: &Arc<Subagent>,
+        may_ask: &MayAsk,
+    ) -> AnswerBy {
+        let Some(id) = caller.job() else {
+            return AnswerBy::FinalAnswer;
+        };
         let mut table = self.table.lock();
         let Some(row) = table.rows.iter_mut().find(|row| row.id == id) else {
             child.stop();
@@ -993,6 +1014,7 @@ impl Jobs {
             } => {
                 subagents.retain(|entry| entry.child.strong_count() != 0);
                 subagents.push(Attached {
+                    id: caller.subagent(),
                     child: Arc::downgrade(child),
                     may_ask: may_ask.clone(),
                 });
@@ -1013,14 +1035,15 @@ impl Jobs {
 
     pub(crate) fn ask(
         &self,
-        id: JobId,
+        asker: SubagentId,
         text: String,
         asked_in: Option<TraceParent>,
     ) -> Result<oneshot::Receiver<Landed>, MessageRefusal> {
         if text.trim().is_empty() {
             return Err(MessageRefusal::MissingText);
         }
-        let (anchor, stopped) = {
+        let id = asker.job();
+        let (anchor, ended) = {
             let table = self.table.lock();
             let row = table
                 .rows
@@ -1028,11 +1051,15 @@ impl Jobs {
                 .find(|row| row.id == id)
                 .ok_or(MessageRefusal::ParentBusy)?;
             row.takes_questions()?;
-            (row.anchor.clone(), row.stopped.clone())
+            let (child, _) = row
+                .attached()
+                .find(|(_, entry)| entry.id == Some(asker))
+                .ok_or(MessageRefusal::ParentBusy)?;
+            (row.anchor.clone(), child.ended())
         };
         let (landed, answer) = oneshot::channel();
         let question = Question {
-            message: anchor.question_inbound(id, text, asked_in, stopped),
+            message: anchor.question_inbound(asker, text, asked_in, ended),
             landed,
         };
         self.notices
@@ -1047,13 +1074,14 @@ impl Jobs {
     pub(crate) fn message(
         &self,
         scope: &dekopon_broker_protocol::gateway_control::Scope,
-        id: JobId,
+        to: To,
         text: &str,
         when: crate::session::When,
     ) -> Result<Reached, MessageRefusal> {
         if text.trim().is_empty() {
             return Err(MessageRefusal::MissingText);
         }
+        let id = to.job();
         let owner = JobOwner {
             transport: scope.transport.to_string(),
             conversation: scope.conversation.key(),
@@ -1082,6 +1110,11 @@ impl Jobs {
                 };
                 return Err(MessageRefusal::NotYours(id, hint));
             };
+            if let To::One(one) = to
+                && !row.numbered.contains(&one.number())
+            {
+                return Err(MessageRefusal::NoSubagent(one));
+            }
             match &row.state {
                 RowState::Finished { .. } => return Err(MessageRefusal::JobEnded(id)),
                 RowState::Running { subagents, .. } if subagents.is_empty() => {
@@ -1089,7 +1122,11 @@ impl Jobs {
                 }
                 RowState::Running { .. } => row
                     .attached()
-                    .map(|(child, may_ask)| (child, row.answers(may_ask)))
+                    .filter(|(_, entry)| match to {
+                        To::All(_) => true,
+                        To::One(one) => entry.id == Some(one),
+                    })
+                    .map(|(child, entry)| (child, row.answers(&entry.may_ask)))
                     .collect(),
             }
         };
@@ -1119,9 +1156,33 @@ impl Jobs {
             }
         }
         match (accepted, full) {
-            (0, 0) => Err(MessageRefusal::SubagentEnded(id)),
-            (0, _) => Err(MessageRefusal::Full(id)),
+            (0, 0) => Err(MessageRefusal::SubagentEnded(to)),
+            (0, _) => Err(MessageRefusal::Full(to)),
             _ => Ok(Reached { accepted, full }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum To {
+    All(JobId),
+    One(SubagentId),
+}
+
+impl To {
+    const fn job(self) -> JobId {
+        match self {
+            Self::All(job) => job,
+            Self::One(id) => id.job(),
+        }
+    }
+}
+
+impl std::fmt::Display for To {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::All(job) => write!(formatter, "the subagent in job {job}"),
+            Self::One(id) => write!(formatter, "subagent {id}"),
         }
     }
 }
@@ -1139,12 +1200,12 @@ pub(crate) enum MessageRefusal {
     JobEnded(JobId),
     #[error("job {0} has not started a subagent yet; send this again in a moment")]
     NotStarted(JobId),
-    #[error(
-        "the subagent in job {0} has finished or is writing its last reply; job {0} is still running"
-    )]
-    SubagentEnded(JobId),
-    #[error("the subagent in job {0} has too many messages waiting; send this again in a moment")]
-    Full(JobId),
+    #[error("job {job} has no subagent {0}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now", job = .0.job())]
+    NoSubagent(SubagentId),
+    #[error("{0} has finished or is writing its last reply; job {job} is still running", job = .0.job())]
+    SubagentEnded(To),
+    #[error("{0} has too many messages waiting; send this again in a moment")]
+    Full(To),
     #[error("the message is empty; include text after the job number")]
     MissingText,
     #[error("no agent started you, so 0 reaches nobody; use a job number from jobs")]
@@ -2373,7 +2434,10 @@ pub(crate) mod tests {
         job.fixture.script.entered().await;
         let id = job.jobs.list(&job.owner)[0].id;
         let steer = crate::session::When::Interrupt;
-        let reached = job.jobs.message(&scope, id, "redirect", steer).unwrap();
+        let reached = job
+            .jobs
+            .message(&scope, To::All(id), "redirect", steer)
+            .unwrap();
         assert_eq!(reached.accepted, 1);
         assert!(settled(|| job.fixture.script.stopped()).await);
         job.jobs.kill(&job.owner, id).unwrap();

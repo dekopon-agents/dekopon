@@ -729,7 +729,7 @@ fn question(from: &InboundMessage, job: u64) -> InboundMessage {
 fn question_until(from: &InboundMessage, job: u64, stopped: CancelSignal) -> InboundMessage {
     let anchor = crate::wake::Anchor::for_job(from, &journal_route()).unwrap();
     anchor.question_inbound(
-        dekopon_process::JobId::new(job),
+        dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
         "which release?".to_owned(),
         None,
         stopped,
@@ -751,7 +751,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     assert_eq!(gate.take_steers(&key).len(), 1);
     assert!(active.next_or_release().is_none());
 
-    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3 \"...\"`]\nwhich release?";
+    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3.1 \"...\"`]\nwhich release?";
     let mut check = message("scheduled");
     check.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
@@ -771,6 +771,33 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
         panic!("question admitted")
     };
     assert_eq!(started.text, opened);
+    assert!(active.next_or_release().is_none());
+}
+
+#[test]
+fn a_withdrawn_question_starts_no_turn_and_the_message_behind_it_does() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let mut check = message("scheduled");
+    check.message_id = MessageId::Wake {
+        id: dekopon_agent::wake::WakeId(1),
+        notice: String::new(),
+        origin: crate::wake::WakeOrigin::Repeat,
+        owed: crate::wake::Owed::Turn,
+    };
+    let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
+        panic!("check admitted")
+    };
+    let (end, ended) = CancelSignal::pair();
+    for entry in [
+        question_until(&message(""), 3, ended),
+        message_from("drn:tel:number::999", "mine"),
+    ] {
+        assert!(matches!(admit(&gate, &route, entry), Admit::Queued));
+    }
+    end.cancel();
+    let (active, next) = active.next_or_release().unwrap();
+    assert_eq!(next.message.text, "mine");
     assert!(active.next_or_release().is_none());
 }
 
@@ -837,7 +864,7 @@ fn a_stop_takes_back_only_the_stoppers_questions() {
     let (active, next) = active.next_or_release().unwrap();
     assert!(matches!(
         &next.message.message_id,
-        MessageId::Subagent { job, .. } if job.get() == 2
+        MessageId::Subagent { asker, .. } if asker.job().get() == 2
     ));
     assert!(active.next_or_release().is_none());
 }
