@@ -6488,7 +6488,7 @@ fn chat_claim_for(
         .transport
         .parse()
         .map_err(SessionError::TransportId)?;
-    let mut claim = Attestation::for_chat(
+    Ok(Attestation::for_chat(
         subject,
         route.agent.clone(),
         ChatScopeClaim {
@@ -6499,16 +6499,12 @@ fn chat_claim_for(
             conversation: message.conversation.clone(),
             delivery: match &message.message_id {
                 MessageId::Github(batch) => {
-                    Some(dekopon_broker_protocol::DeliveryIdentity::Github {
-                        delivery: batch.lead().delivery.to_string(),
-                    })
+                    Some(DeliveryIdentity::new(batch.lead().delivery.as_str()))
                 }
-                MessageId::Native(_)
-                | MessageId::QuestionAnswer(_)
-                | MessageId::Subagent { .. }
-                | MessageId::Follow(..)
-                | MessageId::Wake { .. }
-                | MessageId::Job { .. } => None,
+                MessageId::Native(id)
+                | MessageId::QuestionAnswer(id)
+                | MessageId::Follow(id, _) => Some(DeliveryIdentity::new(id)),
+                MessageId::Subagent { .. } | MessageId::Wake { .. } | MessageId::Job { .. } => None,
             },
             github: match &message.message_id {
                 MessageId::Github(batch) => Some((**batch).clone()),
@@ -6521,70 +6517,7 @@ fn chat_claim_for(
             },
             trigger: message.message_id.trigger(),
         },
-    );
-    if let Some(id) = message.message_id.native_id() {
-        let delivery = delivery_identity(message, id, &claim);
-        if let Some(scope) = &mut claim.scope {
-            scope.delivery = delivery;
-        }
-    }
-    Ok(claim)
-}
-
-pub(crate) fn delivery_identity(
-    message: &InboundMessage,
-    message_id: &str,
-    claim: &Attestation,
-) -> Option<DeliveryIdentity> {
-    let scope = claim.scope.as_ref()?;
-    let conversation = &scope.conversation;
-    match message.transport_kind {
-        dekopon_broker_protocol::ChatTransportKind::Fauxlack => Some(DeliveryIdentity::Fauxlack {
-            channel: conversation.id.clone(),
-            message: message_id.to_owned(),
-        }),
-        dekopon_broker_protocol::ChatTransportKind::Slack => Some(DeliveryIdentity::Slack {
-            channel: conversation.id.clone(),
-            timestamp: message_id.to_owned(),
-        }),
-        dekopon_broker_protocol::ChatTransportKind::Discord => Some(DeliveryIdentity::Discord {
-            channel: conversation
-                .api_channel(dekopon_broker_protocol::ChatTransportKind::Discord)
-                .to_owned(),
-            message: message_id.to_owned(),
-        }),
-        dekopon_broker_protocol::ChatTransportKind::Telegram => Some(DeliveryIdentity::Telegram {
-            chat: conversation.id.clone(),
-            topic: conversation.thread.clone(),
-            message: message_id.to_owned(),
-        }),
-        dekopon_broker_protocol::ChatTransportKind::Whatsapp => {
-            let container = conversation.container.as_deref()?;
-            let (waba, phone_number) = container.split_once(':')?;
-            if phone_number.contains(':') {
-                return None;
-            }
-            Some(DeliveryIdentity::Whatsapp {
-                waba: waba.to_owned(),
-                phone_number: phone_number.to_owned(),
-                message: message_id.to_owned(),
-            })
-        }
-        dekopon_broker_protocol::ChatTransportKind::Github => None,
-        dekopon_broker_protocol::ChatTransportKind::Local => {
-            let mut fields = message_id.rsplitn(3, '-');
-            let sequence = fields.next()?.parse().ok()?;
-            let connection = fields.next()?.parse().ok()?;
-            let boot_nonce = fields.next()?.to_owned();
-            Some(DeliveryIdentity::Local {
-                transport: scope.transport.clone(),
-                conversation: conversation.key(),
-                boot_nonce,
-                connection,
-                sequence,
-            })
-        }
-    }
+    ))
 }
 
 pub(crate) async fn answer_outside_session(

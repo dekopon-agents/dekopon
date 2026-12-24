@@ -2653,13 +2653,6 @@ impl Broker {
                 {
                     return (refused(), Some(unevaluated_refusal("attestation-denied")));
                 }
-                if scope
-                    .delivery
-                    .as_ref()
-                    .is_some_and(|delivery| !delivery.is_canonical_for(&scope))
-                {
-                    return (refused(), Some(unevaluated_refusal("attestation-denied")));
-                }
                 if let Some(batch) = &scope.github {
                     let subject = match (claim.subjects.name().tenant(), claim.subjects.name().id())
                     {
@@ -2668,7 +2661,8 @@ impl Broker {
                     };
                     if scope.kind != ChatTransportKind::Github
                         || scope.trigger != Trigger::Message
-                        || !matches!(&scope.delivery,Some(DeliveryIdentity::Github{delivery}) if delivery==batch.lead().delivery.as_str())
+                        || scope.delivery.as_ref().map(DeliveryIdentity::as_str)
+                            != Some(batch.lead().delivery.as_str())
                         || batch.events().iter().any(|event| {
                             event.repository.full_name.as_str() != subject
                                 || scope.conversation.thread.as_deref()
@@ -4194,8 +4188,8 @@ fn emit_audit_event_record(event: &AuditEvent) {
                 conversation.id = authority.chat.as_ref().map(|chat| chat.conversation.id.as_str()),
                 conversation.thread = authority.chat.as_ref().and_then(|chat| chat.conversation.thread.as_deref()),
                 participant.handle = authority.chat.as_ref().and_then(|chat| chat.participant.as_deref()),
-                delivery.kind = authority.chat.as_ref().and_then(|chat| chat.delivery.as_ref().map(delivery_kind)),
-                delivery.id = authority.chat.as_ref().and_then(|chat| chat.delivery.as_ref().map(delivery_id)),
+                delivery.kind = authority.chat.as_ref().and_then(|chat| chat.delivery.as_ref().map(|_| chat.kind.to_string())),
+                delivery.id = authority.chat.as_ref().and_then(|chat| chat.delivery.as_ref().map(DeliveryIdentity::as_str)),
                 invocation.id = %invocation,
                 capability.id = %capability,
                 decision.id = decision_id.as_str(),
@@ -4300,35 +4294,6 @@ fn emit_audit_event_record(event: &AuditEvent) {
                 "broker.execution"
             );
         }
-    }
-}
-
-fn delivery_kind(delivery: &DeliveryIdentity) -> &'static str {
-    match delivery {
-        DeliveryIdentity::Fauxlack { .. } => "fauxlack",
-        DeliveryIdentity::Slack { .. } => "slack",
-        DeliveryIdentity::Discord { .. } => "discord",
-        DeliveryIdentity::Telegram { .. } => "telegram",
-        DeliveryIdentity::Whatsapp { .. } => "whatsapp",
-        DeliveryIdentity::Local { .. } => "local",
-        DeliveryIdentity::Github { .. } => "github",
-    }
-}
-
-fn delivery_id(delivery: &DeliveryIdentity) -> String {
-    match delivery {
-        DeliveryIdentity::Slack { timestamp, .. } => timestamp.clone(),
-        DeliveryIdentity::Fauxlack { message, .. }
-        | DeliveryIdentity::Discord { message, .. }
-        | DeliveryIdentity::Telegram { message, .. }
-        | DeliveryIdentity::Whatsapp { message, .. } => message.clone(),
-        DeliveryIdentity::Github { delivery } => delivery.clone(),
-        DeliveryIdentity::Local {
-            boot_nonce,
-            connection,
-            sequence,
-            ..
-        } => format!("{boot_nonce}-{connection}-{sequence}"),
     }
 }
 
