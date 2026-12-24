@@ -676,6 +676,100 @@ async fn ca_bundles_refuse_malformed_der_at_boot_and_reload() {
 }
 
 #[tokio::test]
+async fn a_refused_non_public_https_entry_is_named() {
+    let uid = current_uid();
+    let directory = tempfile::tempdir().expect("create configuration fixture");
+    let path = directory.path().join("broker.yaml");
+    let mut listed = provider_config(uid, json!(["cli-probe.wasm"]));
+    listed["policiesPath"] = json!("policies.cedar");
+    listed["capabilities"] = probe_capabilities();
+    fs::write(
+        directory.path().join("cli-probe.wasm"),
+        b"component fixture",
+    )
+    .expect("write provider path fixture");
+    write_owner_only(
+        &directory.path().join("policies.cedar"),
+        POLICIES.as_bytes(),
+    );
+
+    listed["http"] =
+        json!({"nonPublicHttps": ["mail.internal.example:443", "mail.internal.example:8443"]});
+    write_config(&path, &listed);
+    let resolved = config::load(&path, uid)
+        .await
+        .expect("one host may be listed on two ports, 443 among them");
+    assert_eq!(resolved.host_options.non_public_https.len(), 2);
+
+    for (entry, label) in [
+        ("files.internal.example", "`files.internal.example`"),
+        (
+            "files.internal.example:https",
+            "`files.internal.example:https`",
+        ),
+        ("10.43.0.1:443", "`10.43.0.1:443`"),
+        (
+            "https://files.internal.example:443",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "alice:hunter2@files.internal.example:443",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "https://alice:hunter2@files.internal.example:443/",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "files.internal.example:443/hunter2?token=hunter2#hunter2",
+            "number 2, for host `files.internal.example`,",
+        ),
+        ("hunter2/x@files.internal.example:443", "number 2"),
+        ("alice:hunter2/x@files.internal.example:443", "number 2"),
+        ("alice:hunter2%40files.internal.example:443", "number 2"),
+    ] {
+        listed["http"]["nonPublicHttps"][1] = json!(entry);
+        write_config(&path, &listed);
+        let error = config::load(&path, uid)
+            .await
+            .expect_err("a malformed entry must refuse startup");
+        let reason = dekopon_broker_host::NonPublicHttpsAuthority::new(entry)
+            .expect_err("the entry is malformed");
+        assert_eq!(
+            error.to_string(),
+            format!("http.nonPublicHttps entry {label} is invalid: {reason}")
+        );
+        assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
+    }
+
+    listed["http"]["nonPublicHttps"][1] = json!("MAIL.internal.example:443");
+    write_config(&path, &listed);
+    let error = config::load(&path, uid)
+        .await
+        .expect_err("a repeated entry must refuse startup");
+    assert!(
+        matches!(&error, config::ConfigError::DuplicateNonPublicHttps { entry }
+            if entry == "MAIL.internal.example:443"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .ends_with("`MAIL.internal.example:443` is a duplicate"),
+        "{error}"
+    );
+
+    listed["http"]["nonPublicHttps"] = (1..=9)
+        .map(|port| json!(format!("mail.internal.example:{port}")))
+        .collect();
+    write_config(&path, &listed);
+    assert!(matches!(
+        config::load(&path, uid).await,
+        Err(config::ConfigError::TooManyNonPublicHttps { maximum: 8 })
+    ));
+}
+
+#[tokio::test]
 async fn plaintext_hosts_are_validated_at_startup() {
     let uid = current_uid();
     let directory = tempfile::tempdir().expect("create configuration fixture");
@@ -754,15 +848,6 @@ async fn plaintext_hosts_are_validated_at_startup() {
         Err(config::ConfigError::InvalidProviderSettings)
     ));
     private["providerSettings"]["openobserve"] = json!({"url": "https://openobserve-tls.openobserve.svc.cluster.local:5443/openobserve", "org": "default", "stream": "dekopon"});
-    private["http"]["nonPublicHttps"][0] =
-        json!("openobserve-tls.openobserve.svc.cluster.local:5443/path");
-    write_config(&path, &private);
-    assert!(matches!(
-        config::load(&path, uid).await,
-        Err(config::ConfigError::InvalidHttpsConfiguration)
-    ));
-    private["http"]["nonPublicHttps"][0] =
-        json!("openobserve-tls.openobserve.svc.cluster.local:5443");
     fs::write(&ca_file, b"not pem").expect("replace public test root");
     write_config(&path, &private);
     assert!(matches!(
