@@ -20,6 +20,7 @@ pub(crate) struct Pending {
     pub received: std::time::Instant,
     pub conversation: Conversation,
     pub subject: Subject,
+    pub user_id: Option<String>,
     pub room: bool,
     pub private_follow: bool,
 }
@@ -167,6 +168,7 @@ impl SlackReplier {
         else {
             return Err(TransportError::Response);
         };
+        let user = task.user_id.as_deref().unwrap_or(initiator_user_id);
         let mut content = blocks(&task.question);
         let buttons = task
             .question
@@ -177,7 +179,7 @@ impl SlackReplier {
                 json!({
                     "type":"button", "action_id":format!("{ACTION}{index}"),
                     "text":{"type":"plain_text","text":label,"emoji":false},
-                    "value":format!("{initiator_user_id}:{message_ts}")
+                    "value":format!("{user}:{message_ts}")
                 })
             })
             .collect::<Vec<_>>();

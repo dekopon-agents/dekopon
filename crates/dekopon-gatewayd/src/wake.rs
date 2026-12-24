@@ -582,6 +582,7 @@ impl From<ScriptOutcome> for Verdict {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SessionWakes {
     anchor: Anchor,
     turn_received_at: std::time::Instant,
@@ -621,6 +622,20 @@ impl SessionWakes {
             space_access: false,
             invitation: None,
             calls: None,
+        }
+    }
+
+    pub(crate) fn for_participant(
+        &self,
+        (anchor, turn_received_at): (Anchor, std::time::Instant),
+        space_access: bool,
+    ) -> Self {
+        Self {
+            anchor,
+            turn_received_at,
+            started: SystemTime::now(),
+            space_access,
+            ..self.clone()
         }
     }
 

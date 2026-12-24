@@ -99,7 +99,7 @@ mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
 mod question;
-pub use question::{Question, Questions};
+pub use question::{Asked, Question, Questions};
 pub mod value;
 pub mod wake;
 

@@ -5905,6 +5905,7 @@ mod driver_tests {
             received: std::time::Instant::now(),
             conversation: thread_conversation(),
             subject: SUBJECT.parse().unwrap(),
+            user_id: None,
             room: false,
             private_follow: false,
         };
@@ -5934,6 +5935,7 @@ mod driver_tests {
             received: std::time::Instant::now(),
             conversation: thread_conversation(),
             subject: SUBJECT.parse().unwrap(),
+            user_id: None,
             room: false,
             private_follow: false,
         })
