@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -111,6 +111,7 @@ struct Row {
     stopped_by_owner: bool,
     waiters: usize,
     waited: bool,
+    answers: u32,
 }
 
 impl Row {
@@ -233,6 +234,7 @@ impl Table {
             stopped_by_owner: false,
             waiters: 0,
             waited: false,
+            answers: 0,
         })
     }
 
@@ -870,7 +872,89 @@ impl Jobs {
         match (accepted, full) {
             (0, 0) => Err(MessageRefusal::SubagentEnded(id)),
             (0, _) => Err(MessageRefusal::Full(id)),
-            _ => Ok(Reached { accepted, full }),
+            _ => {
+                if let Ok(row) = self.table.lock().owned(&owner, id) {
+                    row.answers = row.answers.saturating_add(1);
+                }
+                Ok(Reached { accepted, full })
+            }
+        }
+    }
+
+    fn answers(&self, id: JobId) -> u32 {
+        let table = self.table.lock();
+        let row = table.rows.iter().find(|row| row.id == id);
+        row.map_or(0, |row| row.answers)
+    }
+
+    fn unanswered(&self, id: JobId, answers: u32) {
+        let (who, askers) = {
+            let table = self.table.lock();
+            let Some(row) = table
+                .rows
+                .iter()
+                .find(|row| row.id == id && row.answers == answers)
+            else {
+                return;
+            };
+            let who = RunsAs {
+                person: row.anchor.subject().clone(),
+                agent: row.anchor.agent().clone(),
+                cause: Cause::Asked,
+            };
+            let askers: Vec<_> = row
+                .attached()
+                .filter_map(|(child, may_ask)| match may_ask {
+                    MayAsk::Granted(_) => Some(child),
+                    MayAsk::Ungranted => None,
+                })
+                .collect();
+            (who, askers)
+        };
+        let fact = crate::session::Unanswered { who };
+        let lands = fact.lands();
+        let Some(shown) = fact.words().at_arrival().map(Shown::new) else {
+            return;
+        };
+        let (mut told, mut full) = (0, 0);
+        for child in askers {
+            match child.arrive(&lands, &shown) {
+                Ok(()) => told += 1,
+                Err(Refused::Full) => full += 1,
+                Err(Refused::Finished) => {}
+            }
+        }
+        tracing::info!(name: "job.question.unanswered", target: "job", {
+            job.id = %id,
+            job.question.told = told,
+            job.question.full = full,
+        }, "job.question.unanswered");
+    }
+}
+
+pub(crate) struct TurnQuestions {
+    jobs: Arc<Jobs>,
+    read: Mutex<BTreeMap<JobId, u32>>,
+}
+
+impl TurnQuestions {
+    pub(crate) fn new(jobs: Arc<Jobs>) -> Self {
+        Self {
+            jobs,
+            read: Mutex::new("turn.questions", BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn read(&self, message: &InboundMessage) {
+        if let MessageId::Subagent { job, .. } = &message.message_id {
+            let answers = self.jobs.answers(*job);
+            self.read.lock().insert(*job, answers);
+        }
+    }
+
+    pub(crate) fn unanswered(&self) {
+        for (job, answers) in std::mem::take(&mut *self.read.lock()) {
+            self.jobs.unanswered(job, answers);
         }
     }
 }
