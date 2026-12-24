@@ -18,8 +18,9 @@ earlier turns. Each message is a real, paid model turn. `dekopon-gatewayd chat -
 files, stopping and exit codes.
 
 Stderr begins `trace <id>`. Follow it with
-`grep -F -- '<id>' logs/gatewayd.log logs/brokerd.log`, even on failure. A local list refusal
-stops at the gateway. Keep logs private.
+`grep -F -- '<id>' logs/gatewayd.log logs/brokerd.log`, even on failure. A daemon started
+without `--log-file` logs to its terminal instead. A local list refusal stops at the gateway.
+Keep logs private.
 
 Make the requested edit in `catalog.yaml` or `gatewayd.yaml`. Run
 `dekopon-brokerd check broker.yaml && dekopon-gatewayd check gatewayd.yaml`.

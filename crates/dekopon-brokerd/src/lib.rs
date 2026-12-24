@@ -60,8 +60,8 @@ use thiserror::Error;
 pub use config::{
     AgentBindingConfig, AssetsConfig, BrokerChanges, BrokerdConfig, CONFIG_API_VERSION,
     ConfigApiVersion, ConfigError, HostLimitsConfig, ManagedProviderSetConfig, PeerIdentity,
-    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredCredentialKey, ServerLimitsConfig,
-    StorageConfig, TelemetryConfig,
+    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredKey, RetiredRemedy,
+    ServerLimitsConfig, StorageConfig, TelemetryConfig,
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
@@ -235,6 +235,7 @@ where
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
     let open_connections = server.open_connections();
+    let allowance = server.call_allowance();
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
     coordination.active().ready.policy_loaded();
     tracing::info!(event = "broker_started", "broker.started");
@@ -252,6 +253,7 @@ where
                 &mut reload,
                 open_connections,
                 limits.shutdown_grace,
+                &allowance,
             ) => reload_stop = ended,
         }
         deadline.start(limits.shutdown_grace);
@@ -355,7 +357,6 @@ pub struct CheckReport {
     pub warnings: Vec<StartupWarning>,
     pub policy_digest: Option<String>,
     pub identity_digest: Option<String>,
-    pub continuity: Option<dekopon_broker::ContinuityReport>,
     pub access: Option<AccessComparison>,
     pub credential_access: Option<CredentialAccess>,
     private_sources: Vec<PathBuf>,
@@ -595,6 +596,7 @@ enum Loaded {
 
 struct Coordination {
     config_path: PathBuf,
+    rotations: tokio::sync::watch::Sender<()>,
     state: dekopon_concurrency::Mutex<GenerationState>,
 }
 
@@ -634,8 +636,11 @@ impl GenerationState {
 impl Coordination {
     fn new(config_path: PathBuf, active: Candidate) -> Self {
         active.ready.scheduled.log_chatgpt_loads(None);
+        let rotations = tokio::sync::watch::Sender::new(());
+        active.ready.scheduled.count_rotations(&rotations);
         Self {
             config_path,
+            rotations,
             state: dekopon_concurrency::Mutex::new(
                 "broker.generation",
                 GenerationState {
@@ -664,6 +669,8 @@ impl Coordination {
         for credential in credentials {
             credential.drain().await;
         }
+        // An endpoint may already have spent the old token, so the new one is saved before exit.
+        self.rotations.closed().await;
     }
 
     fn active(&self) -> Arc<Candidate> {
@@ -753,6 +760,7 @@ impl Coordination {
         next.ready
             .scheduled
             .inherit_record_markers(&active.ready.scheduled);
+        next.ready.scheduled.count_rotations(&self.rotations);
         next.ready
             .scheduled
             .inspect_records(Some(&next.digest))
@@ -1060,6 +1068,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         frame: frame_limits,
         max_connections: config.server_limits.max_connections,
         shutdown_grace: config.server_limits.shutdown_grace(),
+        call_allowance: config.call_allowance,
     };
     let socket_path = std::mem::take(&mut config.socket_path);
     let provider_lock = config.provider_lock.take();
@@ -1908,16 +1917,7 @@ async fn prepare(
                 BrokerdError::Broker(error)
             }]
         })?;
-    let broker = match config.chat_memory {
-        Some(memory) => broker
-            .with_chat_memory(memory)
-            .map_err(|error| vec![BrokerdError::Broker(error)])?,
-        None => broker,
-    };
-    report.continuity = broker
-        .continuity_report()
-        .filter(|_| !secrets_unchecked)
-        .cloned();
+    let broker = broker.with_chat_memory(config.chat_memory);
     let mut identities = BTreeMap::new();
     for identity in config.identities {
         identities.insert(
@@ -2194,10 +2194,9 @@ fn validate_capability_responses(
         capabilities,
         command_words,
         command_word_help,
-        broker.chat_memory_ceiling(),
         broker.principal_ceiling(),
     )
-    .with_continuity_policy(broker.chat_memory().continuity_policy())
+    .with_continuity_policy(broker.chat_memory().continuity_policy)
     .with_github_login(
         github_logins
             .values()
@@ -2367,48 +2366,19 @@ impl BrokerdError {
 
 #[must_use]
 pub fn policy_cause(error: &PolicyBuildError) -> String {
-    let cause = match error {
-        PolicyBuildError::Parse { offsets, .. } if !offsets.is_empty() => {
-            let offsets = offsets
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!("policy source could not be parsed (byte offsets {offsets})");
-        }
-        PolicyBuildError::Parse { .. } => "policy source could not be parsed",
-        PolicyBuildError::Schema { .. } => "policy schema could not be generated",
-        PolicyBuildError::Validation { .. } => "policy set failed strict validation",
-        PolicyBuildError::InvalidRequestShapes { .. } => "invalid request policy shape",
-        PolicyBuildError::UnknownPrincipal { .. } => "policy names an undeclared principal",
-        PolicyBuildError::MalformedPrincipal { .. } => "policy names a malformed principal",
-        PolicyBuildError::UnknownSecret { .. } => "policy names an undeclared secret",
-        PolicyBuildError::MalformedSecret { .. } => "policy names a malformed secret DRN",
-        PolicyBuildError::UnknownGroup { .. } => "policy names a group with no principal members",
-        PolicyBuildError::MalformedGroup { .. } => "policy names a malformed group",
-        PolicyBuildError::UnknownProvider { .. } => "policy names an undeclared provider",
-        PolicyBuildError::UnknownAction { .. } => "policy names an undeclared action",
-        PolicyBuildError::NonCanonicalDrn { .. } => "policy compares a non-canonical DRN",
-        PolicyBuildError::NonCanonicalPattern { .. } => "policy uses a non-canonical DRN pattern",
-        PolicyBuildError::NonCanonicalSecret { .. } => "policy names a non-canonical secret",
-        PolicyBuildError::IdFormSubject { .. } => {
-            "policy compares context.subject with the id form"
-        }
-        PolicyBuildError::ReservedPolicyId { .. } => "policy identifier uses a reserved prefix",
-        PolicyBuildError::UnknownEntityType { .. } => "policy names an unknown entity type",
-        PolicyBuildError::InvalidPolicyId { .. } => "policy has an invalid @id annotation",
-        PolicyBuildError::MissingPolicyId { .. } => "policy is missing an @id annotation",
-        PolicyBuildError::DuplicatePolicyId { .. } => "policy identifier is duplicated",
-        PolicyBuildError::WorldConflicts { .. } => {
-            "policy world has conflicting actions or capabilities"
-        }
-        PolicyBuildError::Entities { .. } => "policy entity store could not be built",
-        PolicyBuildError::Digest { .. } => "policy could not be canonicalized",
-        PolicyBuildError::PolicyTooLarge { .. }
-        | PolicyBuildError::TooManyPolicies { .. }
-        | PolicyBuildError::TemplateUnsupported => return error.to_string(),
+    // Cedar's parse messages quote the policy text, so a parse failure shows only positions.
+    let PolicyBuildError::Parse { offsets, .. } = error else {
+        return error_chain(error);
     };
-    cause.to_owned()
+    if offsets.is_empty() {
+        return "policy source could not be parsed".to_owned();
+    }
+    let offsets = offsets
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("policy source could not be parsed (byte offsets {offsets})")
 }
 
 fn reload_entries(problem: &BrokerdError) -> Vec<String> {
@@ -2426,6 +2396,8 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
         problems.iter().map(ToString::to_string).collect()
     } else if let BrokerdError::Policy { source, .. } = problem {
         vec![policy_cause(source)]
+    } else if let BrokerdError::Broker(_) = problem {
+        vec![error_chain(problem)]
     } else if let BrokerdError::Config(error) = problem {
         vec![format!("{problem}: {error}")]
     } else if let BrokerdError::Secrets(error) = problem {
@@ -2449,6 +2421,8 @@ mod control_reload_tests;
 mod credential_tests;
 #[cfg(test)]
 mod reload_tests;
+#[cfg(test)]
+mod stopping_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

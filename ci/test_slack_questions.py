@@ -60,7 +60,10 @@ class Questions(unittest.TestCase):
                                                      (fixture.MODEL_KEY,)))
         shutil.copyfile(REPO / "examples/providers/http-probe-provider.wasm", root / "provider.wasm")
         fixture.configure(root, slack.endpoint, server.server_port)
-        shutil.copyfile(REPO / "examples/providers/gateway-actions-provider.wasm", root / "actions.wasm")
+        actions = REPO / "examples/providers/gateway-actions-provider.wasm"
+        self.assertTrue(actions.is_file(), f"{actions} is missing; run "
+                        "ci/fetch-external-provider-components.sh examples/providers first")
+        shutil.copyfile(actions, root / "actions.wasm")
         broker_path = root / "broker.yaml"
         broker_config = json.loads(broker_path.read_text())
         broker_config["providers"].append("actions.wasm")

@@ -3,10 +3,10 @@ use dekopon_core::AgentId;
 use dekopon_process::{CancelHandle, CancelSignal};
 
 use super::{
-    AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
-    LivenessTarget, MessageId, PostFailure, PostFate, ReplyTarget, SlackReplier, SlackTransport,
-    Span, Subject, TransportError, Value, bound_inbound, canonical_timestamp, json,
-    record_conversation,
+    Arrival, AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
+    LivenessTarget, MessageId, Ordering, PostFailure, PostFate, ReplyTarget, SlackReplier,
+    SlackTransport, Span, Subject, TransportError, Value, arrival, bound_inbound,
+    canonical_timestamp, json, record_conversation,
 };
 
 const ACTION: &str = "dekopon-answer-";
@@ -44,6 +44,7 @@ pub(super) enum State {
 pub(crate) struct Press {
     pub transport: String,
     pub received: Span,
+    arrival: Option<Arrival>,
     key: String,
     subject: AttestedSubject,
     channel: String,
@@ -96,6 +97,7 @@ impl SlackTransport {
         let Some((owner, source)) = value.split_once(':') else {
             return Ok(None);
         };
+        let message_ts = source.split_once(':').map_or(source, |(ts, _)| ts);
         let Some(index) = id
             .strip_prefix(ACTION)
             .and_then(|s| s.parse::<usize>().ok())
@@ -108,7 +110,7 @@ impl SlackTransport {
             || message["user"].as_str() != self.identity.user_id.as_deref()
             || owner != user
             || !canonical_timestamp(ts)
-            || !canonical_timestamp(source)
+            || !canonical_timestamp(message_ts)
             || !canonical_timestamp(action_ts)
         {
             return Ok(None);
@@ -119,6 +121,7 @@ impl SlackTransport {
         Ok(Some(Press {
             transport: self.name.clone(),
             received: received.clone(),
+            arrival: arrival(action_ts, tokio::time::Instant::now()),
             key: format!("{channel}:{source}"),
             subject: AttestedSubject::one(subject).map_err(TransportError::Subject)?,
             channel: channel.to_owned(),
@@ -169,6 +172,11 @@ impl SlackReplier {
             return Err(TransportError::Response);
         };
         let user = task.user_id.as_deref().unwrap_or(initiator_user_id);
+        // A turn and the jobs it started can each ask about the same message.
+        let source = format!(
+            "{message_ts}:{}",
+            self.questions_asked.fetch_add(1, Ordering::Relaxed)
+        );
         let mut content = blocks(&task.question);
         let buttons = task
             .question
@@ -179,7 +187,7 @@ impl SlackReplier {
                 json!({
                     "type":"button", "action_id":format!("{ACTION}{index}"),
                     "text":{"type":"plain_text","text":label,"emoji":false},
-                    "value":format!("{user}:{message_ts}")
+                    "value":format!("{user}:{source}")
                 })
             })
             .collect::<Vec<_>>();
@@ -189,7 +197,7 @@ impl SlackReplier {
         if let Some(thread) = &task.conversation.thread {
             body["thread_ts"] = json!(thread);
         }
-        let key = format!("{channel_id}:{message_ts}");
+        let key = format!("{channel_id}:{source}");
         let (stop, stopped) = CancelSignal::pair();
         self.questions
             .lock()
@@ -242,8 +250,9 @@ impl SlackReplier {
         &self,
         request: &CancelRequest,
         scope: crate::transport::OwnerStop,
-    ) -> Option<Vec<Value>> {
-        let mut edits = None;
+    ) -> (usize, Vec<Value>) {
+        let mut closed_now = 0;
+        let mut edits = Vec::new();
         for (_, state) in &mut self.questions.lock().entries {
             let task = match state {
                 State::Posting { task, .. }
@@ -256,7 +265,7 @@ impl SlackReplier {
             {
                 continue;
             }
-            let edits = edits.get_or_insert_with(Vec::new);
+            closed_now += 1;
             *state = match state {
                 State::Open { timestamp, task } => {
                     edits.push(closed(
@@ -274,7 +283,7 @@ impl SlackReplier {
                 State::Stopped | State::Closed => continue,
             };
         }
-        edits
+        (closed_now, edits)
     }
 
     pub(crate) fn answer_question(
@@ -368,8 +377,7 @@ impl SlackReplier {
             },
             receive_span: press.received,
             received_at: tokio::time::Instant::now(),
-            native_group: None,
-            constituents: Vec::new(),
+            arrival: press.arrival,
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),

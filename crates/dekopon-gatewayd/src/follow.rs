@@ -9,6 +9,7 @@ use std::{
 use dekopon_agent::arrival::{Arrival, Lands, Speaker, Words, companion};
 use dekopon_broker_protocol::{SendDecision, SendGate};
 use dekopon_concurrency::{AsyncRwLock, Backpressure, Mutex};
+use dekopon_core::asset::AssetKind;
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
@@ -18,6 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::{
+    asset::{AssetSourceRef, PendingAsset, UNNAMED_FILE},
     journal::FollowMarker,
     store::{Change, ConversationKey, DurableStore, FollowRow, StoreFailed},
     transport::{InboundMessage, MessageId},
@@ -37,11 +39,35 @@ impl Arrival for Overheard<'_> {
     }
 
     fn words(self) -> Words {
+        let post = self.0;
+        // The files come first because a long post is cut at its end.
+        let mut lines: Vec<_> = post
+            .assets
+            .iter()
+            .map(|file| posted(file, &post.message_id))
+            .collect();
+        if lines.is_empty() || !post.text.is_empty() {
+            lines.push(std::mem::take(&mut post.text));
+        }
         Words::Said {
-            by: Speaker::Person(self.0.subject.name().clone()),
-            text: std::mem::take(&mut self.0.text),
+            by: Speaker::Person(post.subject.name().clone()),
+            text: lines.join("\n"),
         }
     }
+}
+
+fn posted(file: &PendingAsset, message: &MessageId) -> String {
+    // A line break in a file's name would let it pass for another person's message.
+    let mut name: String = file.name.chars().filter(|c| !c.is_control()).collect();
+    if name.is_empty() || name == UNNAMED_FILE {
+        name = format!("unnamed ({})", AssetKind::of(&file.mime).label());
+    }
+    if let Some(AssetSourceRef::Slack { file_id, .. }) = &file.source
+        && let Some(ts) = message.native_id()
+    {
+        return format!("[posted a file: {name}; Slack message {ts}, file {file_id}]");
+    }
+    format!("[posted a file: {name}]")
 }
 
 struct Pending {

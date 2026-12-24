@@ -182,6 +182,10 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
         self.spool.is_granted("asset.cat") && self.spool.has_command_word("asset")
     }
 
+    fn fs_put_available(&self) -> bool {
+        self.asker.fs_put_available()
+    }
+
     fn keep_output(
         &self,
         whole: &dekopon_shell::WholeOutput,
@@ -275,7 +279,7 @@ impl SessionGate {
         mapped: bool,
     ) {
         let mut entries = self.in_flight.lock();
-        if let Some(Holder::Session(mailbox)) = entries.get_mut(key)
+        if let Some(Holder::Session(mailbox)) = entries.holders.get_mut(key)
             && let Some(running) = mailbox
                 .active
                 .iter_mut()
@@ -300,7 +304,7 @@ pub(super) enum Authorized {
     },
     Preview(InboundMessage, Subject),
     Speech(InboundMessage),
-    Notice(InboundMessage),
+    Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Mail,
 }
 
@@ -393,6 +397,7 @@ pub(super) struct Inputs {
     pub route: BoundRoute,
     pub gate: SessionGate,
     pub key: AdmissionKey,
+    pub conversation: ConversationKey,
     pub cancellation: SessionCancellation,
     pub asker: Subject,
     pub table: Option<Arc<Mutex<Table>>>,
@@ -481,7 +486,7 @@ async fn authorize(
     let taken = loop {
         let (message, handle) = {
             let mut entries = inputs.gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&inputs.key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&inputs.key) else {
                 return Batch::Sealed(Seal::Stopped);
             };
             let Some(turn) = mailbox
@@ -525,7 +530,7 @@ async fn authorize(
             }
         };
         let mut entries = inputs.gate.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = entries.get_mut(&inputs.key) else {
+        let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&inputs.key) else {
             return Batch::Sealed(Seal::Stopped);
         };
         let waiting = mailbox.line.iter().any(|entry| {
@@ -559,8 +564,8 @@ async fn authorize(
     for queued in taken {
         let message = match queued {
             Queued::Request(message) => message,
-            Queued::Notice(notice) => {
-                messages.push(Authorized::Notice(notice));
+            Queued::Notice(notice, deliveries) => {
+                messages.push(Authorized::Notice(notice, deliveries));
                 continue;
             }
             Queued::Mail => {
@@ -659,6 +664,10 @@ fn with_jobs(
                 inputs.broker.clone(),
                 inputs.route.job_limits(),
             )
+            .with_history(crate::jobs::History {
+                key: inputs.conversation.of_speaker(message.subject.name()),
+                access: inputs.assets.access().clone(),
+            })
             .with_assets(
                 Arc::clone(&inputs.assets),
                 inputs.thread_asset_import.clone(),
@@ -751,12 +760,11 @@ mod tests {
         let route = route(&routes, "writer");
         let (_, message) = asked(PARTICIPANT);
         let identifiers = IdSequence::for_session();
+        let conversation =
+            ConversationKey::private(&route.agent, "dev", "second", message.subject.name());
         let assets = Arc::new(SessionAssets::new(
             Arc::new(AssetStore::new(8, crate::ONE_SHOT_ASSET_IDLE)),
-            AssetAccess::one_shot(
-                ConversationKey::private(&route.agent, "dev", "second", message.subject.name()),
-                "grant".to_owned(),
-            ),
+            AssetAccess::one_shot(conversation.clone(), "grant".to_owned()),
             None,
             tokio::runtime::Handle::current(),
             crate::asset::NativeInputs::ALL,
@@ -766,6 +774,7 @@ mod tests {
             route: route.clone(),
             gate: SessionGate::new(1),
             key: ("dev".to_owned(), "second".to_owned()),
+            conversation,
             cancellation: SessionCancellation::new(),
             asker: SUBJECT.parse().unwrap(),
             table: None,

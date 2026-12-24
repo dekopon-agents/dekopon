@@ -372,6 +372,65 @@ async fn five_images_are_one_slack_share_with_the_answer() {
     assert!(dispatched(&capture, "false").is_empty());
 }
 
+fn posted_texts(slack: &SlackStandIn) -> Vec<String> {
+    slack
+        .calls_to("/api/chat.postMessage")
+        .iter()
+        .map(|body| {
+            let body: Value = serde_json::from_str(body).expect("post JSON");
+            body["text"].as_str().expect("post text").to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_slack_answer_with_files_posts_the_same_text_as_one_without() {
+    let long = format!("{}end.", "word ".repeat(2_600));
+    let mut table = "| a | b | c | d | e |\n| --- | --- | --- | --- | --- |\n".to_owned();
+    for row in 0..101 {
+        table.push_str(&format!("| row {row} {} |\n", "| a longer cell ".repeat(5)));
+    }
+    let wide = format!("Every row:\n\n{table}\nThat is all.");
+    for text in [&long, &wide] {
+        assert!(text.len() > MAX_OUTBOUND_TEXT_BYTES);
+        let alone = SlackStandIn::start(None);
+        let directory = temporary();
+        let (broker, _) =
+            stub_broker_assets(directory.path(), vec![plain_response(probe_listing())]).await;
+        run_session(
+            runner(broker, ModelScript::new([answer(text)]), 4),
+            route(model_config()),
+            slack_inbound(),
+            crate::tests::slack(&alone.mock.base).driver(),
+        )
+        .await;
+
+        let (capture, _guard) = capture_spans();
+        let slack = SlackStandIn::start(None);
+        run_five_images(&slack, five_image_models(Some(text)), slack_inbound()).await;
+
+        let posts = posted_texts(&slack);
+        assert_eq!(posts, posted_texts(&alone));
+        if *text == long {
+            assert_eq!(posts.concat(), long);
+        } else {
+            let posted = posts.concat();
+            assert!((0..101).all(|row| posted.contains(&format!("| row {row} "))));
+        }
+        let completions = slack.completions();
+        let [share] = completions.as_slice() else {
+            panic!("one share: {completions:?}")
+        };
+        assert_eq!(
+            share["files"].as_array().map(Vec::len),
+            Some(IMAGES as usize)
+        );
+        assert!(share.get("initial_comment").is_none(), "{share}");
+        assert!(share.get("blocks").is_none(), "{share}");
+        assert_eq!(dispatched(&capture, "true"), ids(1..=IMAGES));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slack_image_answer_edits_its_progress_post_and_threads_the_images_under_it() {
     let (capture, _guard) = capture_spans();
@@ -584,7 +643,10 @@ fn three_image_models(answer_text: &str) -> Arc<ModelScript> {
     ])
 }
 
-async fn run_three_images_on_telegram(accepted_photos: usize, answer_text: &str) -> CaptureLayer {
+async fn run_three_images_on_telegram(
+    accepted_photos: usize,
+    answer_text: &str,
+) -> (CaptureLayer, HttpMock) {
     let (capture, _guard) = capture_spans();
     let photos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let http = spawn_http_mock(move |path, _body| {
@@ -613,19 +675,31 @@ async fn run_three_images_on_telegram(accepted_photos: usize, answer_text: &str)
     )
     .await
     .expect("session finishes");
-    capture
+    (capture, http)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_failure_after_every_photo_still_records_each_photo_dispatched() {
-    let capture = run_three_images_on_telegram(3, &"x".repeat(1_100)).await;
+    let (capture, _) = run_three_images_on_telegram(3, &"x".repeat(1_100)).await;
     assert_eq!(dispatched(&capture, "true"), ids(1..=3));
     assert!(dispatched(&capture, "false").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_long_telegram_answer_with_photos_keeps_the_gateway_bound() {
+    let (_, http) = run_three_images_on_telegram(3, &"é".repeat(4_500)).await;
+    let calls = http.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(_, body)| body.contains("truncated by the gateway")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_photo_failure_after_an_earlier_photo_records_only_the_delivered_one() {
-    let capture = run_three_images_on_telegram(1, "Three kittens.").await;
+    let (capture, _) = run_three_images_on_telegram(1, "Three kittens.").await;
     assert_eq!(dispatched(&capture, "true"), ids([1]));
     assert_eq!(dispatched(&capture, "false"), ids([2, 3]));
 }
@@ -1185,6 +1259,143 @@ async fn a_stop_before_the_share_keeps_an_answers_files_out_of_slack_and_a_later
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stop_between_an_answers_text_and_its_files_keeps_the_text_and_shares_no_file() {
+    let long = format!("{}end.", "word ".repeat(2_600));
+    let short = "Three kittens.".to_owned();
+    for (text, stop_at_post, shares, whole) in [
+        (&short, Some(1), 1, true),
+        (&long, Some(1), 0, false),
+        (&long, Some(2), 0, true),
+        (&long, None, 1, true),
+    ] {
+        let case = format!("{} bytes, stop at post {stop_at_post:?}", text.len());
+        let (capture, _guard) = capture_spans();
+        let (directory, journal) = (temporary(), temporary());
+        let mut replies = three_image_broker_replies();
+        replies.push(plain_response(probe_listing()));
+        let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+        let models = ModelScript::new([
+            script_call("probe upper --text a; probe upper --text b; probe upper --text c"),
+            script_call("probe upper --text send"),
+            answer(text),
+            answer("next"),
+        ]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let pressed = Arc::new(Mutex::new(Vec::new()));
+        let press = {
+            let (gate, pressed) = (runner.gate.clone(), Arc::clone(&pressed));
+            move || {
+                let stop = cancel(SUBJECT, CancelVia::NativeStop);
+                pressed.lock().push(gate.cancel(&stop).running);
+            }
+        };
+        let base = Arc::new(Mutex::new(String::new()));
+        let upload_base = Arc::clone(&base);
+        let posted = AtomicUsize::new(0);
+        let mock = spawn_http_mock(move |path, body| match path {
+            "/api/files.getUploadURLExternal" => json!({
+                "ok": true,
+                "upload_url": format!("{}/upload", upload_base.lock()),
+                "file_id": "f-1",
+            }),
+            "/upload" => json!({"uploaded": true}),
+            "/api/files.completeUploadExternal" => {
+                let request: Value = serde_json::from_str(body).expect("completion JSON");
+                if request.get("blocks").is_some() {
+                    return json!({"ok": false, "error": "invalid_blocks"});
+                }
+                if stop_at_post.is_none() {
+                    press();
+                }
+                json!({"ok": true, "files": request["files"]})
+            }
+            path if path.starts_with("/api/files.info") => json!({"ok": true, "file": {
+                "shares": {"private": {"d0123abc": [
+                    {"ts": SHARE_TS, "thread_ts": "1712345678.000100"}
+                ]}}
+            }}),
+            "/api/chat.postMessage" => {
+                if Some(posted.fetch_add(1, Ordering::SeqCst) + 1) == stop_at_post {
+                    press();
+                }
+                json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"})
+            }
+            _ => json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"}),
+        });
+        *base.lock() = mock.base.clone();
+        let route = persistent_route(model_config(), window());
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            slack_inbound(),
+            slack(&mock.base).driver(),
+        )
+        .await;
+
+        let stopped = stop_at_post.is_some();
+        assert_eq!(
+            *pressed.lock() == [CancelOutcome::Cancelled],
+            stopped,
+            "{case}"
+        );
+        let calls = mock.calls();
+        let shared = calls
+            .iter()
+            .filter(|(path, _)| path == "/api/files.completeUploadExternal")
+            .count();
+        assert_eq!(shared, shares, "{case}");
+        let mut posts: Vec<String> = calls
+            .iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| {
+                let body: Value = serde_json::from_str(body).unwrap();
+                body["text"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        if stopped {
+            assert_eq!(
+                posts.pop().as_deref(),
+                Some(crate::session::STOPPED_REPLY),
+                "{case}"
+            );
+        }
+        let seen = posts.concat();
+        assert!(!seen.is_empty() && text.starts_with(&seen), "{case}");
+        assert_eq!(seen == *text, whole, "{case}");
+        let outcome = if stopped { "cancelled" } else { "answered" };
+        assert!(
+            capture.text().contains(&format!("outcome=\"{outcome}\"")),
+            "{case}"
+        );
+        assert_eq!(
+            dispatched(&capture, "true"),
+            if stopped { vec![] } else { ids(1..=3) },
+            "{case}"
+        );
+
+        let mut next = slack_inbound();
+        next.message_id = MessageId::Native("next".into());
+        run_session(runner, route, next, Arc::new(RecordingDriver::default())).await;
+        let prompt = models.prompt(3);
+        assert!(
+            prompt
+                .iter()
+                .any(|(_, kept)| kept.contains(seen.trim_end())),
+            "{case}: the landed text is remembered"
+        );
+        assert_eq!(
+            prompt
+                .last()
+                .unwrap()
+                .1
+                .contains("your previous answer was stopped partway"),
+            stopped,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer() {
     for (service, notice, sent, missing) in [
         (
@@ -1226,6 +1437,45 @@ async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer
         assert_eq!(dispatched(&capture, "true"), sent);
         assert_eq!(dispatched(&capture, "false"), missing);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_queued_for_a_post_that_is_too_long_goes_with_the_next_post() {
+    let (capture, _guard) = capture_spans();
+    let service = SlackStandIn::start(None);
+    let directory = temporary();
+    let mut replies = three_image_broker_replies();
+    replies[0] = plain_response(post_listing());
+    for text in ["x".repeat(MAX_OUTBOUND_TEXT_BYTES + 1), "short".to_owned()] {
+        replies.push(plain_response(post_proposal(&text)));
+        replies.push(queued_response_of(vec![]));
+    }
+    let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+    let model = ModelScript::new([
+        script_call("probe upper --text a; probe upper --text b; probe upper --text c"),
+        script_call(
+            "probe upper --text send; chat slack message post long; chat slack message post short",
+        ),
+        answer("done"),
+    ]);
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route(model_config()),
+        slack_inbound(),
+        slack(&service.mock.base).driver(),
+    )
+    .await;
+    let tool = tool_message(&model, 2);
+    assert!(
+        tool.contains("the post is too long for one message"),
+        "{tool}"
+    );
+    let shares = service.completions();
+    assert_eq!(shares.len(), 1, "{tool}");
+    assert_eq!(shares[0]["initial_comment"], "short");
+    assert_eq!(shares[0]["files"].as_array().unwrap().len(), 3);
+    assert_eq!(dispatched(&capture, "true"), ids(1..=3));
+    assert!(dispatched(&capture, "false").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

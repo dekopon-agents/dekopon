@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    collection::Collector,
     follow::{FollowHome, FollowTable, FollowTicket, LEAVE},
     gateway::{CurrentGeneration, Gateway},
 };
@@ -121,17 +120,27 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
     let jobs = Arc::new(crate::jobs::Jobs::new(3, crate::threads::Owner::new(16)));
     let anchor = crate::wake::Anchor::for_job(&followed, route).unwrap();
     let threads = dekopon_test_support::shell_threads();
+    let tree = dekopon_process::TreeContext::new(
+        dekopon_process::Limits::default(),
+        dekopon_process::CallBudget::new(1),
+        threads.clone(),
+    );
+    let starter = || crate::jobs::Starter {
+        trace: None,
+        tree: &tree,
+        job: None,
+        invitation: Some(&scope),
+        history: None,
+    };
     let child = jobs
-        .admit_with_invitation(
+        .admit_from(
+            starter(),
             (
                 crate::jobs::JobOwner::of(&followed),
                 followed.received_at.into_std(),
             ),
             anchor.clone(),
-            None,
             (Arc::from("follow child"), Default::default()),
-            &threads,
-            Some(&scope),
         )
         .unwrap();
     let explicit = jobs
@@ -149,16 +158,14 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
     assert!(child.signal.is_cancelled());
     assert!(!explicit.signal.is_cancelled());
     assert!(matches!(
-        jobs.admit_with_invitation(
+        jobs.admit_from(
+            starter(),
             (
                 crate::jobs::JobOwner::of(&followed),
                 followed.received_at.into_std()
             ),
             anchor,
-            None,
             (Arc::from("late child"), Default::default()),
-            &threads,
-            Some(&scope),
         ),
         Err(dekopon_shell::JobRefusal::Limit(
             dekopon_process::LimitExceeded::Cancelled
@@ -212,7 +219,6 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
@@ -330,7 +336,6 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
                     vec![capability(LEAVE)],
                     vec!["follow".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ),
                 ResponseEnvelope::command_run(
@@ -427,7 +432,6 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
@@ -438,7 +442,6 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
                     vec![capability("cli-probe.upper")],
                     vec!["probe".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ))
                 .await;
@@ -797,12 +800,7 @@ fn start_gateway(
         Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), driver)])),
     );
     let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
-    let task = tokio::spawn(gateway.serve(
-        receiver,
-        std::future::pending(),
-        TIMEOUT,
-        Collector::new(&[], 4),
-    ));
+    let task = tokio::spawn(gateway.serve(receiver, std::future::pending(), TIMEOUT));
     (sender, task)
 }
 
@@ -846,7 +844,6 @@ fn listing(who: &str, capabilities: Vec<AvailableCapability>) -> ResponseEnvelop
         capabilities,
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(who.parse().unwrap()),
     )
 }
@@ -916,7 +913,7 @@ async fn pending_room_stop(stop: Stop) {
     table.stay_and_write(&key, FollowHome::Memory, now).unwrap();
     let old = invitation(&table, &key);
     running.follow = Some(Arc::clone(&table));
-    let _refusals_full = running.gate.refusal().unwrap();
+    let _refusals_full: Vec<_> = std::iter::from_fn(|| running.gate.refusal()).collect();
     let generation = CurrentGeneration::boot(routes, Arc::new(vec!["stop".to_owned()]));
     let (sender, task) = start_gateway(
         Arc::new(running),
@@ -1405,7 +1402,6 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
                 vec![capability(stay)],
                 vec!["follow".to_owned()],
                 BTreeMap::new(),
-                None,
                 Some("alice".parse().unwrap()),
             ),
             ResponseEnvelope::command_run(
@@ -1451,7 +1447,6 @@ async fn answer_stay(listener: &UnixListener) {
         vec![capability(stay)],
         vec!["follow".into()],
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     ))
     .await;

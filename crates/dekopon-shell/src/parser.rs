@@ -1920,7 +1920,7 @@ mod tests {
             .as_ref()
             .and_then(crate::ast::HereDocument::body)
             .expect("a here-document");
-        assert_eq!(body.as_literal(), Some("{\"a\": 1}"));
+        assert_eq!(body.as_literal(), Some("{\"a\": 1}\n"));
     }
 
     #[test]
