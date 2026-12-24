@@ -23,11 +23,10 @@ use dekopon_capability::{
     StorageScope,
 };
 use dekopon_storage_host::{
-    Carried, EntryKind, Expect, Failure, FsConfig, GrantContinuity, MAX_LIST_ENTRIES, Op,
-    OverrideMatch, Pool, PoolCarry, PoolIsolation, PoolLimits, PoolOverride, QueueError,
-    QuotaLimit, QuotaRefusal, RetentionPolicies, RetiredWorkspace, StageFrom, StorageConfigError,
-    StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, WorkspaceError,
-    WorkspaceSession,
+    Carried, EntryKind, Expect, Failure, FsConfig, MAX_LIST_ENTRIES, Op, OverrideMatch, Pool,
+    PoolCarry, PoolIsolation, PoolLimits, PoolOverride, QueueError, QuotaLimit, QuotaRefusal,
+    RetentionPolicies, RetiredWorkspace, StageFrom, StorageConfigError, StorageGrantRequest,
+    StorageHost, StorageHostError, StorageLimits, WorkspaceError, WorkspaceSession,
 };
 use dekopon_test_support::{CaptureLayer, Record};
 use tracing_subscriber::prelude::*;
@@ -114,12 +113,10 @@ fn named_session(host: &StorageHost, at: At<'_>, invocation: &str) -> WorkspaceS
         at.access,
         StorageScope::SharedConversation,
         at.agent.parse().unwrap(),
-        "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
         at.kind,
         TRANSPORT,
         at.channel,
         "unused",
-        GrantContinuity::Relaxed,
     )
     .with_workspace(at.level, at.isolation, at.thread.map(str::to_owned));
     host.begin_workspace(host.grant(request).unwrap()).unwrap()

@@ -3,7 +3,9 @@ use std::{sync::Arc, time::Duration};
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     arrival::AnswerBy,
-    prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
+    prompt::{
+        PromptError, PromptLimits, PromptOutcome, SessionInputs, line_under, run_prompt_session,
+    },
 };
 use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_core::{Effort, RemoteText};
@@ -19,7 +21,7 @@ use crate::{
     calls::{Caller, LiveCalls, Origin, Parent, ParentCall, Watch},
     config::{ModelConfig, ResolvedBroker},
     jobs::MayAsk,
-    metering::ChatProviderGovernor,
+    metering::{ChatProviderGovernor, Reports},
     session::{ModelCache, session_conversation},
     threads::{Owner, Ticket, Work},
 };
@@ -188,7 +190,11 @@ impl Children {
             client.set_work_sink(work.clone());
         }
         let calls = parent.tree.calls().clone();
-        let caller = parent.origin.caller.child();
+        let caller = parent
+            .origin
+            .caller
+            .child(|job| self.jobs.number_subagent(job))
+            .ok_or(ChildRefusal::Cancelled)?;
         let leg = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
@@ -240,6 +246,7 @@ impl Children {
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
         }
+        let reports = parent.origin.progress.clone().map(Reports::Helping);
         let jobs = Arc::clone(&self.jobs);
         let child = Arc::clone(&running.child);
         let (answer, upstream) = ticket
@@ -248,11 +255,10 @@ impl Children {
                     let model = models
                         .client_bound(&config, model_runtime, child.model_watch())
                         .map_err(failed)?;
-                    let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
+                    let model =
+                        ChatProviderGovernor::wrap(model, &metering, &agent, &config, reports);
                     let upstream = model.model_key().upstream().to_owned();
-                    let answers = caller.job().map_or(AnswerBy::FinalAnswer, |id| {
-                        jobs.attach(id, &child, &may_ask)
-                    });
+                    let answers = jobs.attach(caller, &child, &may_ask);
                     let prompt = prompt(task, answers);
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
@@ -263,7 +269,7 @@ impl Children {
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     outcome
-                        .map(|outcome| (bounded(outcome.answer), upstream))
+                        .map(|outcome| (reported(outcome), upstream))
                         .map_err(|error| refusal(error, options.effort))
                 })
             })
@@ -288,7 +294,9 @@ fn failed(error: impl std::fmt::Display) -> ChildRefusal {
 }
 
 fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
-    if let PromptError::Model(InferenceError::OverBudget(refusal)) = error {
+    if let PromptError::Model(InferenceError::OverBudget(refusal))
+    | PromptError::OutOfTokens(refusal) = error
+    {
         ChildRefusal::OverBudget(refusal)
     } else if matches!(
         error,
@@ -329,9 +337,20 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     )
 }
 
-fn bounded(mut answer: String) -> String {
-    if answer.len() > ANSWER_LIMIT {
-        answer.truncate(answer.floor_char_boundary(ANSWER_LIMIT - ANSWER_CUT.len()));
+fn reported(outcome: PromptOutcome) -> String {
+    match outcome.limit {
+        Some(limit) => {
+            let line = limit.to_string();
+            let room = ANSWER_LIMIT.saturating_sub(line.len() + "\n\n".len());
+            line_under(&bounded(outcome.answer, room), &line)
+        }
+        None => bounded(outcome.answer, ANSWER_LIMIT),
+    }
+}
+
+fn bounded(mut answer: String, limit: usize) -> String {
+    if answer.len() > limit {
+        answer.truncate(answer.floor_char_boundary(limit.saturating_sub(ANSWER_CUT.len())));
         answer.push_str(ANSWER_CUT);
     }
     answer
@@ -348,7 +367,7 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
+    use dekopon_agent::{CallStart, CallWatch as _, IdSequence, prompt::Limit};
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
@@ -605,7 +624,6 @@ pub(crate) mod tests {
                                         vec!["probe".to_owned()]
                                     },
                                     BTreeMap::new(),
-                                    None,
                                     Some("alice".parse().unwrap()),
                                 )
                             } else if hold {
@@ -685,7 +703,6 @@ pub(crate) mod tests {
                     } => Some((attestation.clone(), invocation.clone(), *trace_parent)),
                     BrokerRequest::Capabilities { .. }
                     | BrokerRequest::Invoke { .. }
-                    | BrokerRequest::RecordDeliveredTurn { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::ObserveGeneration
                     | BrokerRequest::CarryWorkspace { .. }
@@ -834,6 +851,7 @@ pub(crate) mod tests {
                     socket_path: broker.socket.clone(),
                     server_uid: crate::current_uid(),
                     frame: FrameLimits::default(),
+                    connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
                 },
                 models: Arc::new(ModelCache::new(Arc::new(Arc::clone(&script)))),
                 metering: Arc::clone(&metering),
@@ -935,8 +953,9 @@ pub(crate) mod tests {
 
         pub(crate) fn subagent_of(&self, parent: &Scope) -> Parent {
             let call = self.live.parent(parent).unwrap();
+            let (caller, running) = attached(&self.children.jobs, call.origin.caller);
             let origin = Origin {
-                caller: call.origin.caller.child(),
+                caller,
                 ..(*call.origin).clone()
             };
             let identifiers = origin.identifiers.clone();
@@ -961,7 +980,7 @@ pub(crate) mod tests {
                 },
                 invocation,
                 identifiers,
-                _registered: registered,
+                _registered: Box::new((registered, running)),
             }
         }
 
@@ -978,6 +997,16 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn attached(
+        jobs: &crate::jobs::Jobs,
+        parent: Caller,
+    ) -> (Caller, impl Send + use<>) {
+        let caller = parent.child(|job| jobs.number_subagent(job)).unwrap();
+        let running = Subagent::start("local-qwen", std::time::Instant::now() + WAIT);
+        jobs.attach(caller, &running.child, &MayAsk::Ungranted);
+        (caller, running)
+    }
+
     pub(crate) fn idle() -> (Arc<LiveCalls>, Arc<Children>) {
         let live = Arc::new(LiveCalls::default());
         let children = Arc::new(Children {
@@ -987,6 +1016,7 @@ pub(crate) mod tests {
                 socket_path: PathBuf::from("/nonexistent/broker.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             models: Arc::new(ModelCache::new(Arc::new(Arc::new(Script::default())))),
             metering: Arc::new(Metering::new(Vec::new(), Metering::system_clock())),
@@ -1047,6 +1077,62 @@ pub(crate) mod tests {
 
         assert_eq!(answer, "child answer");
         assert_eq!(used(), dekopon_model_token_governor::Tokens(1234));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_runs_out_of_tokens_hands_its_parent_the_findings() {
+        let spends = |turn: AssistantTurn| {
+            let usage = Some(ModelUsage {
+                input_tokens: Some(1_000),
+                output_tokens: Some(989_000),
+                ..ModelUsage::default()
+            });
+            AssistantTurn::new(turn.content.clone(), turn.tool_calls.clone(), usage)
+        };
+        let budget = Budget::new(
+            "writer".parse().unwrap(),
+            None,
+            &[dekopon_model_token_governor::MeterSpec::Session {
+                limit: dekopon_model_token_governor::Tokens(1_000_000),
+                length: Duration::from_secs(3600),
+            }],
+            (Metering::system_clock())(),
+        );
+        let mut fixture = Fixture::new(false, vec![budget], 1).await;
+        let model = crate::tests::ModelScript::new([
+            spends(crate::tests::script_call("true")),
+            crate::tests::answer("two files read"),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+
+        let answer = fixture
+            .writer(Duration::from_secs(60), task("count the files"))
+            .await
+            .unwrap();
+
+        assert!(
+            answer.starts_with("two files read\n\nI'm at 99% of my token budget"),
+            "{answer}"
+        );
+        assert_eq!(model.requests(), 2);
+    }
+
+    #[test]
+    fn an_oversized_answer_is_cut_above_its_limit_line() {
+        let answer = reported(PromptOutcome {
+            answer: "€".repeat(30_000),
+            limit: Some(Limit::Steps { maximum: 8 }),
+            disposition: dekopon_agent::prompt::ReplyDisposition::Send,
+            model_turns: 9,
+            script_calls: 8,
+            capability_invocations: 8,
+            suggestions: Vec::new(),
+        });
+        assert!(answer.len() <= ANSWER_LIMIT);
+        assert!(answer.ends_with(&format!(
+            "{ANSWER_CUT}\n\nStopped at the limit of 8 steps before finishing."
+        )));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -10,7 +10,7 @@ use dekopon_core::ProviderId;
 use crate::{
     PoolIsolation, StorageHost, StorageHostError,
     layout::{Directory, EntryKind, scan_usage, usage_with_directory_entry},
-    namespace::{is_token, marker_time, read_identity},
+    namespace::{StoredScope, is_token, marker_time, read_identity},
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -120,14 +120,8 @@ impl StorageHost {
             usage_with_directory_entry(scan_usage(&base, self.inner.limits.startup_max_entries)?)?;
         let mut remaining = self.inner.limits.startup_max_entries;
         let deletion = (|| {
-            // The current pointer must survive a failed data removal, or the next grant can
-            // silently select a new authority generation without the reset refusal.
             for name in base.entries_bounded(remaining)? {
-                if name != "base.lock"
-                    && name != "identity"
-                    && name != "last-used"
-                    && name != "current"
-                {
+                if name != "base.lock" && name != "identity" && name != "last-used" {
                     remove_entry(&base, &name, &mut remaining)?;
                 }
             }
@@ -137,7 +131,6 @@ impl StorageHost {
         // unlink of the namespace pathname and the matching ledger/slot update.
         let _observation = self.inner.namespace_observation_lock.lock();
         let deletion = deletion.and_then(|()| {
-            base.remove_file_if_exists("current")?;
             base.remove_file("last-used")?;
             base.remove_file("identity")?;
             base.remove_file("base.lock")?;
@@ -182,8 +175,10 @@ fn eligible(
     if crate::namespace_token(&values) != token {
         return Err(base.corrupt("identity", "storage-resource-identity"));
     }
+    let StoredScope::Granted(scope) = scope else {
+        return Ok(false);
+    };
     let provider = match scope {
-        StorageScope::PrivateConversation if values.len() == 7 => &values[0],
         StorageScope::SharedConversation
             if values.len() == 7 && values[0] == "shared-conversation-v1" =>
         {

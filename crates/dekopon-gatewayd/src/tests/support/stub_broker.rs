@@ -14,33 +14,11 @@ pub(crate) fn capability(id: &str) -> AvailableCapability {
     .expect("capability fixture decodes")
 }
 
-pub(crate) fn memory_surface_response() -> ResponseEnvelope {
-    ResponseEnvelope::chat_capabilities(
-        vec![
-            capability("memory.chat.recent"),
-            capability("memory.chat.search"),
-        ],
-        vec!["memory".to_owned()],
-        BTreeMap::new(),
-        Some(ChatMemorySurface {
-            max_lookback_turns: 200,
-            prompt_note: "Durable memory is available only on demand.".to_owned(),
-        }),
-        None,
-    )
-}
-
 pub(crate) fn record_result(outcome: InvocationOutcome, error: Option<&str>) -> InvocationResult {
     serde_json::from_value(json!({
         "invocation": "record-result-fixture",
-        "decision": {
-            "decisionId": "record-result-decision",
-            "authorizedBy": "broker",
-            "policyDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        },
         "outcome": outcome,
-        "error": error,
-        "evidence": []
+        "error": error
     }))
     .expect("record result fixture decodes")
 }
@@ -217,6 +195,7 @@ pub(crate) async fn scripted_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         receiver,
     )
@@ -296,7 +275,6 @@ pub(crate) fn principal_listing(principal: &str) -> ResponseEnvelope {
         vec![capability("cli-probe.upper")],
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(principal.parse().expect("valid principal fixture")),
     )
 }
@@ -363,6 +341,7 @@ pub(crate) async fn parked_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         reached,
         release,
@@ -424,6 +403,7 @@ pub(crate) async fn serve_chat_broker(
         socket_path: socket,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     (broker, broker_task)
 }
@@ -468,7 +448,6 @@ pub(crate) async fn naming_broker(
                     vec![capability("cli-probe.upper")],
                     Vec::new(),
                     BTreeMap::new(),
-                    None,
                     Some(principal.parse().expect("valid principal fixture")),
                 ),
                 None => ResponseEnvelope::error(
@@ -486,6 +465,7 @@ pub(crate) async fn naming_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         asked,
     )

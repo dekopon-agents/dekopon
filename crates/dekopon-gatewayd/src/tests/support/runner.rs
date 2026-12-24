@@ -125,6 +125,7 @@ pub(crate) fn runner_tracking(
         thread_ownership: HashMap::new(),
         wakes: None,
         durable: None,
+        footer_templates: Arc::new(crate::progress::FooterTemplates::new(max_conversations)),
         mail: Arc::new(crate::store::MailStore::at_boot(None).expect("mail in memory")),
         jobs: Arc::new(crate::jobs::Jobs::new(
             crate::config::DEFAULT_MAX_JOBS,
@@ -148,13 +149,12 @@ pub(crate) async fn native_join<F: std::future::Future>(join: F) -> F::Output {
     if tokio::time::Instant::now() != clock {
         return join.await;
     }
-    tokio::pin!(join);
-    // A paused Tokio clock must not auto-advance while native threads are still registering timers.
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut join => return result,
-            () = tokio::task::yield_now() => {},
-        }
-    }
+    // A blocking task holds a paused clock; yielding does not, because a thread paused between
+    // marking this task woken and queueing it leaves the runtime idle.
+    let (joined, held) = std::sync::mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || held.recv());
+    let output = join.await;
+    drop(joined);
+    drop(hold.await);
+    output
 }

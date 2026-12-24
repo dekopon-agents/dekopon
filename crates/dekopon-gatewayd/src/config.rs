@@ -50,6 +50,7 @@ pub const DEFAULT_MAX_CAPABILITY_CALLS: u32 = 256;
 pub const DEFAULT_SCRIPT_TIMEOUT_MS: u64 = 330_000;
 const DEFAULT_MAX_DURATION: Duration = Duration::from_millis(1_800_000);
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_CONNECT_WINDOW: Duration = Duration::from_secs(30);
 pub const DEFAULT_CONVERSATION_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_CONVERSATION_MAX_TURNS: usize = 12;
 pub const DEFAULT_CONVERSATION_MAX_BYTES: usize = 64 * 1024;
@@ -132,6 +133,7 @@ pub enum ProgressSurface {
     Auto,
     Off,
     Message,
+    Card,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -451,6 +453,8 @@ pub struct BrokerConfig {
     pub max_frame_bytes: Option<usize>,
     #[serde(default)]
     pub io_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub connect_window_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -499,16 +503,6 @@ pub enum TransportConfig {
         waba_id: String,
         phone_number_id: String,
         graph_api_version: String,
-        #[serde(
-            default = "default_whatsapp_debounce_ms",
-            deserialize_with = "deserialize_timer_millis"
-        )]
-        debounce_ms: u32,
-        #[serde(
-            default = "default_whatsapp_debounce_max_wait_ms",
-            deserialize_with = "deserialize_timer_millis"
-        )]
-        debounce_max_wait_ms: u32,
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
         liveness: LivenessConfig,
         #[serde(default)]
@@ -547,14 +541,6 @@ pub enum TransportConfig {
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
         liveness: LivenessConfig,
     },
-}
-
-const fn default_whatsapp_debounce_ms() -> u32 {
-    5000
-}
-
-const fn default_whatsapp_debounce_max_wait_ms() -> u32 {
-    15000
 }
 
 const fn default_check_limit_ms() -> u32 {
@@ -671,8 +657,6 @@ impl TransportConfig {
                 waba_id: _,
                 phone_number_id: _,
                 graph_api_version: _,
-                debounce_ms: _,
-                debounce_max_wait_ms: _,
                 liveness: _,
                 graph_endpoint: _,
             } => vec![app_secret_env, verify_token_env, access_token_env],
@@ -1568,13 +1552,14 @@ pub struct ResolvedBroker {
     pub socket_path: PathBuf,
     pub server_uid: u32,
     pub frame: FrameLimits,
+    pub connect_window: Duration,
 }
 
 impl ResolvedBroker {
     pub fn leg_client(&self) -> Result<BrokerClient, ClientError> {
         Ok(
             BrokerClient::new(&self.socket_path, self.server_uid, self.frame)?
-                .with_connect_window(self.frame.io_timeout),
+                .with_connect_window(self.connect_window),
         )
     }
 }
@@ -3013,13 +2998,8 @@ fn resolve_with_service(
                 waba_id,
                 phone_number_id,
                 graph_api_version,
-                debounce_ms,
-                debounce_max_wait_ms,
                 ..
             } => {
-                if *debounce_ms > 0 && *debounce_max_wait_ms < *debounce_ms {
-                    problems.push(ConfigProblem::InvalidWhatsappDebounce { name: name.clone() });
-                }
                 if !canonical_positive_decimal(waba_id)
                     || !canonical_positive_decimal(phone_number_id)
                 {
@@ -3660,6 +3640,13 @@ fn resolve_with_service(
             None
         }
     };
+    let connect_window = config
+        .broker
+        .connect_window_ms
+        .map_or(DEFAULT_CONNECT_WINDOW, Duration::from_millis);
+    if connect_window.is_zero() {
+        problems.push(ConfigProblem::ZeroConnectWindow);
+    }
     let socket_path = match config.broker.socket_path {
         Some(path) => Some(resolve_path(path)),
         None => match discovery.resolve().map(ResolvedBrokerSocket::into_path) {
@@ -3709,6 +3696,7 @@ fn resolve_with_service(
                     socket_path,
                     server_uid: config.broker.server_uid.unwrap_or(current_uid),
                     frame,
+                    connect_window,
                 },
                 transports,
                 models: config.models,
@@ -3849,6 +3837,17 @@ fn resolve_liveness(
         }
         if settings.status_text && settings.progress == ProgressSurface::Message {
             unsupported("statusText", "statusText replaces the progress message");
+        }
+        if settings.progress == ProgressSurface::Card {
+            if !matches!(transport, TransportConfig::SlackSocketMode { .. }) {
+                unsupported(
+                    "progress",
+                    "only Slack can draw the card; set auto, message or off",
+                );
+            }
+            if settings.status_text {
+                unsupported("statusText", "progress: card already shows the step");
+            }
         }
     }
     ResolvedLiveness {
@@ -4251,10 +4250,6 @@ pub enum ConfigProblem {
     InvalidWhatsappCallback { name: String },
     #[error("WhatsApp transport {name:?} must pin a Graph API version such as v23.0")]
     InvalidWhatsappGraphVersion { name: String },
-    #[error(
-        "WhatsApp transport {name} requires debounceMaxWaitMs >= debounceMs when collection is enabled"
-    )]
-    InvalidWhatsappDebounce { name: String },
     #[error("routes[{route}] names an unknown transport")]
     UnknownRouteTransport { route: usize },
     #[error("routes[{route}] names an unknown model")]
@@ -4376,6 +4371,11 @@ pub enum ConfigProblem {
         #[source]
         source: ProtocolError,
     },
+    #[error(
+        "broker.connectWindowMs must be greater than zero; omit it to wait {} ms for an absent broker",
+        DEFAULT_CONNECT_WINDOW.as_millis()
+    )]
+    ZeroConnectWindow,
     #[error(
         "could not determine the broker socket path; set broker.socketPath or DEKOPON_BROKER_SOCKET"
     )]
@@ -5514,8 +5514,6 @@ routes:
     wabaId: waba
     phoneNumberId: '2'
     graphApiVersion: v23
-    debounceMs: 10
-    debounceMaxWaitMs: 5
     graphEndpoint: https://evil.test
 routes:
   - transport: dev
@@ -5534,7 +5532,6 @@ routes:
                     ConfigProblem::InvalidEnvironmentName,
                     ConfigProblem::InvalidEnvironmentName,
                     ConfigProblem::InvalidEnvironmentName,
-                    ConfigProblem::InvalidWhatsappDebounce { .. },
                     ConfigProblem::InvalidWhatsappScope { .. },
                     ConfigProblem::InvalidWhatsappBind { .. },
                     ConfigProblem::InvalidWhatsappCallback { .. },
@@ -5711,6 +5708,51 @@ routes:
                 }
             )));
         }
+    }
+
+    #[test]
+    fn only_slack_draws_the_progress_card_and_never_beside_status_text() {
+        use dekopon_broker_protocol::ConversationKind;
+        let refused = |transport: &str, indicators: &str| {
+            let config = format!(
+                "transports:\n  - name: chat\n{transport}    indicators: {{ mode: native, {indicators} }}\nroutes:\n  - transport: chat\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n"
+            );
+            match resolved(&config) {
+                Ok(config) => {
+                    let indicators = &config.routes[0].indicators[&ConversationKind::DirectMessage];
+                    assert_eq!(indicators.settings.progress, ProgressSurface::Card);
+                    Vec::new()
+                }
+                Err(ConfigError::Invalid { problems, .. }) => problems
+                    .iter()
+                    .filter_map(|problem| {
+                        if let super::ConfigProblem::UnsupportedRouteIndicator { surface, .. } =
+                            problem
+                        {
+                            Some(*surface)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                Err(error) => panic!("expected a semantic refusal: {error}"),
+            }
+        };
+        let slack = "    kind: slackSocketMode\n    appTokenEnv: A\n    botTokenEnv: B\n";
+        let telegram = "    kind: telegramLongPoll\n    botTokenEnv: A\n";
+        let discord = "    kind: discordGateway\n    botTokenEnv: A\n";
+        let local = "    kind: local\n    socketPath: dev.sock\n";
+        let card = "progress: card";
+        assert!(refused(slack, card).is_empty());
+        for transport in [telegram, discord, local] {
+            assert_eq!(refused(transport, card), ["progress"], "{transport}");
+        }
+        let both = "progress: card, statusText: true";
+        assert_eq!(refused(slack, both), ["statusText"]);
+        assert_eq!(
+            refused(local, both),
+            ["statusText", "progress", "statusText"]
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, path::Path};
 
-use dekopon_broker::{CapabilityRoute, ConstraintSet};
+use dekopon_broker::ConstraintSet;
 use dekopon_capability::{EffectKind, ExecutionConstraints};
 use dekopon_core::{ProviderId, RiskLevel};
 use serde_json::json;
@@ -1521,13 +1521,12 @@ async fn a_journal_only_policy_reaches_the_session_without_granting_durable_memo
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(session.continuity_policy, ContinuityPolicy::Relaxed);
-    assert!(session.chat_memory.is_none());
 }
 
 #[tokio::test]
-async fn chat_memory_rejects_a_host_fuel_ceiling_that_cannot_reach_compaction() {
+async fn each_retired_chat_memory_setting_is_refused_at_boot_by_name() {
     let uid = current_uid();
-    let directory = tempfile::tempdir().expect("configuration fixture");
+    let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("broker.yaml");
     write_owner_only(
         &directory.path().join("policies.cedar"),
@@ -1537,42 +1536,63 @@ async fn chat_memory_rejects_a_host_fuel_ceiling_that_cannot_reach_compaction() 
         &directory.path().join("cli-probe.wasm"),
         b"component fixture",
     );
-    fs::create_dir(directory.path().join("provider-storage")).expect("storage root");
-
-    let mut document = attested_document(uid);
-    let mut storage = serde_json::to_value(dekopon_storage_host::StorageLimits::default())
-        .expect("storage limits serialize");
-    storage
-        .as_object_mut()
-        .expect("storage object")
-        .extend([("rootPath".to_owned(), json!("provider-storage"))]);
-    document["storage"] = storage;
-    document["chatMemory"] = serde_json::to_value(dekopon_broker::ChatMemoryConfig {
-        continuity_policy: dekopon_storage_host::ContinuityPolicy::Paranoid,
-        enabled_agents: vec!["reviewer".parse().expect("agent")],
-        max_lookback_turns: 200,
-        max_recent_turns: 20,
-        max_search_results: 20,
-        max_query_bytes: 256,
-        max_result_bytes: 65_536,
-        max_turn_bytes: 32_768,
-        compaction_target_bytes: 8_388_608,
-        compaction_threshold_bytes: 12_582_912,
-        continuity_migration: None,
-    })
-    .expect("memory config serializes");
-    document["hostLimits"] = host_limits_document(None);
+    let document = attested_document(uid);
     write_config(&path, &document);
-    config::load(&path, uid)
-        .await
-        .expect("documented defaults compose before component loading");
+    config::load(&path, uid).await.unwrap();
 
-    document["hostLimits"]["fuel"] = json!(10_000_000);
-    write_config(&path, &document);
-    assert!(matches!(
-        config::load(&path, uid).await,
-        Err(config::ConfigError::InvalidChatMemory)
-    ));
+    let capability = "capabilities.cli-probe.capabilities.cli-probe.upper";
+    let storage = |interface: &str, scope: &str| {
+        json!({"constraints": {"storage": {
+            "interface": interface, "access": "read-write", "scope": scope
+        }}})
+    };
+    let retired = [
+        (
+            "/chatMemory",
+            json!({"enabledAgents": ["chat-agent"]}),
+            "chatMemory.enabledAgents".to_owned(),
+        ),
+        (
+            "/chatMemory",
+            json!({"continuityMigration": {"undeterminedPointer": "refuse"}}),
+            "chatMemory.continuityMigration".to_owned(),
+        ),
+        (
+            "/capabilities/cli-probe/capabilities/cli-probe.upper",
+            json!({"route": "chatMemoryRecent"}),
+            format!("{capability}.route"),
+        ),
+        (
+            "/capabilities/cli-probe/capabilities/cli-probe.upper",
+            storage("durable-files", "private-conversation"),
+            format!("{capability}.constraints.storage.scope: private-conversation"),
+        ),
+        (
+            "/capabilities/cli-probe/capabilities/cli-probe.upper",
+            storage("jsonl", "agent"),
+            format!("{capability}.constraints.storage.interface: jsonl"),
+        ),
+    ];
+    for (pointer, value, expected) in retired {
+        let mut document = document.clone();
+        document["chatMemory"] = json!({});
+        *document.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            serde_json::from_value::<config::BrokerdConfig>(document.clone()).is_err(),
+            "{expected}"
+        );
+        write_config(&path, &document);
+        let refused = config::load(&path, uid).await.unwrap_err();
+        let config::ConfigError::RetiredKeys { keys } = &refused else {
+            panic!("{expected}: {refused:?}");
+        };
+        assert_eq!(
+            keys.iter().map(|key| key.key.as_str()).collect::<Vec<_>>(),
+            [expected.as_str()]
+        );
+        let message = dekopon_core::error_chain(&refused);
+        assert!(message.contains(&expected), "{message}");
+    }
 }
 
 #[test]
@@ -1712,7 +1732,6 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
         capability,
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider: "cli-probe".parse().expect("valid provider fixture"),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
@@ -1778,7 +1797,7 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
     let attestor = dekopon_broker::AttestorGrant {
         namespaces: Some(vec!["drn:slack:*:t0123abc:*".parse().unwrap()]),
     };
-    let (actual, actual_words, actual_help, memory) = broker
+    let (actual, actual_words, actual_help) = broker
         .session_surface(&gateway, Some(&attestor), Some(&claim))
         .unwrap_or_else(|_| panic!("mapped channel surface"));
     assert_eq!(actual.len(), capabilities.len());
@@ -1793,16 +1812,11 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
     let login = dekopon_core::github::GithubLogin::new("alice-dev").unwrap();
     let principal = broker.display_principal(&claim.subjects).unwrap();
     let logins = BTreeMap::from([(principal.clone(), login.clone())]);
-    let actual_response = ResponseEnvelope::chat_capabilities(
-        actual,
-        actual_words,
-        actual_help,
-        memory,
-        Some(principal),
-    )
-    .with_github_login(Some(login.clone()))
-    .with_space(Some(actual_space))
-    .with_retired_workspaces(probe_retired());
+    let actual_response =
+        ResponseEnvelope::chat_capabilities(actual, actual_words, actual_help, Some(principal))
+            .with_github_login(Some(login.clone()))
+            .with_space(Some(actual_space))
+            .with_retired_workspaces(probe_retired());
     let actual_bytes = super::encoded_capability_response(&actual_response).unwrap();
 
     let ceiling_bytes = serde_json::to_vec(
@@ -1810,7 +1824,6 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
             capabilities,
             words,
             command_word_help,
-            broker.chat_memory_ceiling(),
             broker.principal_ceiling(),
         )
         .with_github_login(Some(login))
@@ -2201,7 +2214,7 @@ fn broker_categories_refuse_resident_changes_and_allow_authority_references() {
             "assets",
         ),
         ("storage", "{rootPath: different}", "storage"),
-        ("chatMemory", "{enabled: true}", "chatMemory"),
+        ("chatMemory", "{continuityPolicy: relaxed}", "chatMemory"),
     ] {
         let mut edited = original.clone();
         edited.insert(
@@ -3004,7 +3017,7 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
     use dekopon_broker_protocol::GenerationOutcome;
     use dekopon_broker_protocol::{BrokerClient, FrameLimits};
     use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
-    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest};
+    use dekopon_storage_host::StorageGrantRequest;
 
     let fixture = ResidentFixture::boot_with(|root, document| {
         write_owner_only(
@@ -3036,12 +3049,10 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
         StorageAccess::ReadWrite,
         StorageScope::Agent,
         "chat-agent".parse().unwrap(),
-        dekopon_core::Subject::slack_user("T123", "U123").unwrap(),
         "slack",
         "work",
         "c123",
         "c123:123.456",
-        GrantContinuity::Relaxed,
     );
     drop(host.grant(request).unwrap());
     let namespace = fixture.root.path().join("provider-storage/namespaces");
@@ -3067,6 +3078,7 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
     } = fixture;
     drop(active);
     let broker = ManagedBroker {
+        provider: "cli-probe",
         directory: root,
         component_digest: String::new(),
         component_bytes: 0,
@@ -3366,7 +3378,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
             "..invalid-policy",
             "bad.cedar",
             "permit(principal, action, resource);",
-            "policy is missing an @id annotation",
+            "policy policy0 has no @id annotation; every statement needs one so audit records name it stably",
         ),
         (
             "..broken",
@@ -3391,6 +3403,118 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
     stop.send(()).unwrap();
     stopped_within(task).await.unwrap();
     READ_ONLY_MOUNT.set(None);
+}
+
+#[tokio::test]
+async fn a_refused_live_edit_names_what_boot_names_and_the_old_settings_keep_serving() {
+    use dekopon_broker_protocol::{Attestation, BrokerClient, FrameLimits};
+    use tracing_subscriber::prelude::*;
+
+    let broker = ManagedBroker::gateway();
+    broker.publish_lock('1');
+    let token = broker.directory.path().join("token");
+    write_owner_only(&token, b"fixture-token");
+    let policy_path = broker.directory.path().join("policies.cedar");
+    let map_path = broker.directory.path().join("secret-map.yaml");
+    let policy = |secret: &str| {
+        format!(
+            r#"@id("support-may-pick-audit")
+            permit(principal, action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{secret}");"#
+        )
+    };
+    let map = |capability: &str| {
+        format!(
+            "apiVersion: dekopon.dev/secret-map/v1alpha1\nmapRevision: test\nsecrets:\n  - drn: drn:secret:tracker/audit\n    source: {{ kind: secureFile, path: {} }}\n    destinations: [api.example.test]\n    bindings:\n      - id: tracker-support\n        capabilities: [{capability}]\n        sink: httpBearer\n        allowedHosts: [api.example.test]\n        allowedMethods: [GET]\n        allowedPaths: [{{ match: exact, path: /v1/thing }}]\n",
+            token.display()
+        )
+    };
+    let good_policy = format!(
+        "{}\n{}",
+        fs::read_to_string(&policy_path).unwrap(),
+        policy("drn:secret:tracker/audit")
+    );
+    let good_map = map("cli-probe.upper");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(broker.config()).unwrap()).unwrap();
+    document["secretMapPath"] = json!("secret-map.yaml");
+    document["capabilities"]["cli-probe"]["constraints"]["http"] = json!({
+        "allowedHosts": ["api.example.test"],
+        "allowedMethods": ["GET"], "maxRequests": 1,
+        "maxRequestBytes": 1024, "maxResponseBytes": 1024
+    });
+    write_config(&broker.config(), &document);
+    write_owner_only(&policy_path, good_policy.as_bytes());
+    write_owner_only(&map_path, good_map.as_bytes());
+
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = broker.serve(async { stopped.await.unwrap() });
+    broker.ready(&task).await;
+    let client = BrokerClient::new(broker.socket(), current_uid(), FrameLimits::default()).unwrap();
+    let active = client.observe_generation().await.unwrap().digest;
+    let refused_for = |reason: &str| {
+        capture
+            .events_where("dekopon_brokerd", &[("event", "broker_reload_refused")])
+            .iter()
+            .any(|event| event.field("error") == Some(reason))
+    };
+
+    let misspelled_login = policy("drn:secret:tracker/adit");
+    let misspelled_capability = map("curl.fetch");
+    for (bad_policy, bad_map, reason) in [
+        (
+            misspelled_login.as_str(),
+            good_map.as_str(),
+            r#"policy support-may-pick-audit names undeclared secret "drn:secret:tracker/adit""#,
+        ),
+        (
+            good_policy.as_str(),
+            misspelled_capability.as_str(),
+            r#"broker policy could not start: secret binding "tracker-support" names capability curl.fetch with no constraint set"#,
+        ),
+    ] {
+        write_owner_only(&policy_path, bad_policy.as_bytes());
+        write_owner_only(&map_path, bad_map.as_bytes());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !refused_for(reason) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the broker refuses its own edit: {reason}"));
+        assert_eq!(client.observe_generation().await.unwrap().digest, active);
+        let (_, boot) = candidate_or_refusal(&broker.config(), super::Mode::Boot).await;
+        assert!(
+            matches!(boot.problems.as_slice(), [problem]
+                if dekopon_core::error_chain(problem).ends_with(reason)),
+            "{boot:?}"
+        );
+        let claim = Attestation::for_subject(slack_subjects(), "chat-agent".parse().unwrap());
+        let surface = client.session_surface(Some(claim)).await.unwrap();
+        assert!(
+            surface
+                .capabilities
+                .iter()
+                .any(|item| item.capability.id.as_str() == "cli-probe.upper")
+        );
+    }
+    stop.send(()).unwrap();
+    stopped_within(task).await.unwrap();
+}
+
+#[test]
+fn a_reload_shows_only_the_position_of_policy_text_cedar_cannot_parse() {
+    let sentinel = "private_policy_sentinel";
+    let source = dekopon_broker::PolicyBuildError::Parse {
+        messages: vec![format!("unexpected token `{sentinel}`")],
+        offsets: vec![7],
+    };
+    assert_eq!(
+        super::reload_entries(&super::BrokerdError::Policy { path: None, source }),
+        ["policy source could not be parsed (byte offsets 7)"]
+    );
 }
 
 #[tokio::test]
@@ -4401,12 +4525,17 @@ async fn check_binds_no_socket_and_reports_the_digests_boot_serves() {
 
 pub(super) struct ManagedBroker {
     pub(super) directory: tempfile::TempDir,
+    provider: &'static str,
     component_digest: String,
     component_bytes: usize,
 }
 
 impl ManagedBroker {
     pub(super) fn new() -> Self {
+        Self::of("cli-probe")
+    }
+
+    pub(super) fn of(provider: &'static str) -> Self {
         let uid = current_uid();
         let directory = tempfile::tempdir().expect("create managed broker fixture");
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
@@ -4415,8 +4544,10 @@ impl ManagedBroker {
             &directory.path().join("policies.cedar"),
             POLICIES.as_bytes(),
         );
-        let component = fs::read(example_path("examples/providers/cli-probe-provider.wasm"))
-            .expect("checked cli-probe component");
+        let component = fs::read(example_path(&format!(
+            "examples/providers/{provider}-provider.wasm"
+        )))
+        .expect("checked provider component");
         let component_digest =
             Sha256::digest(&component)
                 .iter()
@@ -4450,6 +4581,7 @@ impl ManagedBroker {
         write_config(&directory.path().join("broker.yaml"), &document);
         Self {
             directory,
+            provider,
             component_digest,
             component_bytes: component.len(),
         }
@@ -4486,16 +4618,17 @@ impl ManagedBroker {
         self.directory.path().join("providers.lock.yaml")
     }
 
-    fn socket(&self) -> std::path::PathBuf {
+    pub(super) fn socket(&self) -> std::path::PathBuf {
         self.directory.path().join("broker.sock")
     }
 
     pub(super) fn publish_lock(&self, revision: char) {
+        let provider = self.provider;
         let staged = self.directory.path().join("providers.lock.yaml.staged");
         write_owner_only(
             &staged,
             format!(
-                "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: ghcr.io/example/cli-probe:1.0.0\n    resolvedVersion: 1.0.0\n    manifestDigest: sha256:{}\n    componentDigest: sha256:{}\n    componentBytes: {}\n    providerId: cli-probe\n",
+                "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: ghcr.io/example/{provider}:1.0.0\n    resolvedVersion: 1.0.0\n    manifestDigest: sha256:{}\n    componentDigest: sha256:{}\n    componentBytes: {}\n    providerId: {provider}\n",
                 revision.to_string().repeat(64),
                 self.component_digest,
                 self.component_bytes
@@ -4718,13 +4851,13 @@ pub(super) async fn stopped_within(
         .expect("broker task")
 }
 
-async fn connect(broker: &ManagedBroker) -> tokio::net::UnixStream {
+pub(super) async fn connect(broker: &ManagedBroker) -> tokio::net::UnixStream {
     tokio::net::UnixStream::connect(broker.socket())
         .await
         .expect("the broker accepts connections")
 }
 
-async fn answered(mut call: tokio::net::UnixStream) {
+pub(super) async fn answered(mut call: tokio::net::UnixStream) {
     use dekopon_broker_protocol::{
         BrokerResponse, FrameLimits, RequestEnvelope, ResponseEnvelope, read_frame, write_frame,
     };
@@ -4750,7 +4883,7 @@ async fn answered(mut call: tokio::net::UnixStream) {
     ));
 }
 
-async fn logged(
+pub(super) async fn logged(
     capture: &dekopon_test_support::CaptureLayer,
     event: &str,
 ) -> dekopon_test_support::Record {
@@ -4931,7 +5064,7 @@ async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_
     ));
 }
 
-const WORKFLOW_POLICIES: &str = r#"
+pub(super) const WORKFLOW_POLICIES: &str = r#"
 @id("fetch-for-chat-agent")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"http-probe.fetch",
@@ -4984,6 +5117,64 @@ impl WorkflowFixture {
             config,
             workflows,
         }
+    }
+
+    fn log_in(&self, credentials: &serde_json::Value, bound_to: &str, policy: &str) {
+        let root = self._root.path();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&self.config).expect("read fixture config"))
+                .expect("fixture config is JSON");
+        document["secretMapPath"] = json!("secret-map.yaml");
+        document["agents"] = json!({"chat-agent": {"credentials": {"http-probe": credentials}}});
+        document["capabilities"]["http-probe"]["capabilities"]["http-probe.conditional-write"] =
+            json!({});
+        write_config(&self.config, &document);
+        write_config(
+            &root.join("secret-map.yaml"),
+            &json!({
+                "apiVersion": super::SECRET_MAP_API_VERSION,
+                "mapRevision": "fixture",
+                "secrets": [{
+                    "drn": WORKFLOW_LOGIN,
+                    "source": {"kind": "secureFile", "path": root.join("token")},
+                    "destinations": ["example.test"],
+                    "bindings": [{
+                        "id": "login", "capabilities": [bound_to], "sink": "httpBearer",
+                        "allowedHosts": ["example.test"], "allowedMethods": ["GET"],
+                        "allowedPaths": [{"match": "segmentPrefix", "path": "/"}]
+                    }]
+                }]
+            }),
+        );
+        write_owner_only(
+            &root.join("policies.cedar"),
+            format!("{POLICIES}{WORKFLOW_POLICIES}{policy}").as_bytes(),
+        );
+    }
+
+    async fn assert_login_refused(&self, matched: &str) {
+        use super::workflows::{GrantRefusal, Refused};
+
+        let refusals = self.refusals().await;
+        let [refusal] = refusals.as_slice() else {
+            panic!("expected one refusal: {refusals:?}");
+        };
+        assert!(
+            matches!(
+                &refusal.refused,
+                Refused::Grant(GrantRefusal::Login { login, reason: "secret-denied", .. })
+                    if login.as_str() == WORKFLOW_LOGIN
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "approve: fetch: grant: secret-denied: login {WORKFLOW_LOGIN}; the secret map must \
+                 bind it to this call, and the agent's credentials and the policies must allow it \
+                 (policies that matched: {matched})"
+            )
+        );
     }
 
     fn write(&self, subject: &str, steps: &str) {
@@ -5263,6 +5454,106 @@ async fn a_step_whose_capability_the_policy_does_not_permit_is_refused_as_grant(
         ),
         "{refusals:?}"
     );
+}
+
+const WORKFLOW_LOGIN: &str = "drn:secret:example/login";
+const LOGIN_FORBIDDEN: &str = r#"
+@id("no-login")
+forbid(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"secret.use",
+       resource == Dekopon::Secret::"drn:secret:example/login");
+"#;
+const FETCH_WITH_LOGIN: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\", --bearer, \"drn:secret:example/login\"], capability: http-probe.fetch}\n";
+const FETCH: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch}\n";
+
+#[tokio::test]
+async fn a_step_naming_a_login_the_secret_map_does_not_bind_to_its_call_is_refused() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
+    fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.conditional-write", "");
+    fixture.assert_login_refused("fetch-for-chat-agent").await;
+
+    fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
+    let pick = json!([WORKFLOW_LOGIN]);
+    fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
+    fixture
+        .assert_login_refused("fetch-for-chat-agent, no-login")
+        .await;
+
+    fixture.log_in(&pick, "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_naming_no_login_is_refused_when_the_policy_forbids_its_default() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    let default = json!({"default": [WORKFLOW_LOGIN]});
+    fixture.log_in(&default, "http-probe.fetch", LOGIN_FORBIDDEN);
+    fixture
+        .assert_login_refused("fetch-for-chat-agent, no-login")
+        .await;
+
+    fixture.log_in(&default, "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_that_uses_no_login_passes_whatever_the_policy_says_of_logins() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    fixture.log_in(
+        &json!({"pick": [WORKFLOW_LOGIN]}),
+        "http-probe.fetch",
+        LOGIN_FORBIDDEN,
+    );
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[test]
+fn a_refused_vm_login_prints_which_one_failed() {
+    use super::workflows::{GrantRefusal, Refused};
+
+    let refused = Refused::Grant(GrantRefusal::Login {
+        login: WORKFLOW_LOGIN.parse().expect("DRN"),
+        reason: "secret-denied",
+        policy_ids: vec!["fetch-for-chat-agent".to_owned()],
+        detail: Some(Box::new(dekopon_core::ProviderFailureDetail::new(
+            "vm-precondition-failed",
+            "runner bearer: secret-denied",
+        ))),
+    });
+    assert!(refused.to_string().starts_with(&format!(
+        "secret-denied: login {WORKFLOW_LOGIN}: vm-precondition-failed: runner bearer: secret-denied;"
+    )));
+}
+
+#[tokio::test]
+async fn an_unreadable_secret_map_leaves_step_logins_unchecked_and_says_so_once() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, &format!("{FETCH_WITH_LOGIN}{FETCH}"));
+    for credentials in [json!([WORKFLOW_LOGIN]), json!([])] {
+        fixture.log_in(&credentials, "http-probe.fetch", LOGIN_FORBIDDEN);
+        fs::remove_file(fixture._root.path().join("secret-map.yaml")).expect("remove map");
+        let report = super::check(&fixture.config, None, Some(&fixture.workflows)).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .filter(|warning| matches!(warning, super::StartupWarning::CredentialsUnchecked))
+                .count(),
+            1,
+            "{report:?}"
+        );
+    }
 }
 
 #[tokio::test]

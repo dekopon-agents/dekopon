@@ -182,7 +182,9 @@ fn read_failure(
             "" => format!("{path}: `{WORD} cat` exited with status {status}"),
             stderr => stderr.to_owned(),
         },
-        CapabilityCallResult::Denied { reason } => denied(capability, reason),
+        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
+            denied(capability, reason)
+        }
         CapabilityCallResult::Failed { error, detail } => {
             call_failed(capability, error, detail.as_ref())
         }

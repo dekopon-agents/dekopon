@@ -20,8 +20,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{Actor, InvocationId, TraceId};
 use dekopon_storage_host::{
-    GrantContinuity, StorageFailureClass, StorageGrant, StorageGrantRequest, StorageHost,
-    StorageLimits,
+    StorageFailureClass, StorageGrant, StorageGrantRequest, StorageHost, StorageLimits,
 };
 use serde_json::json;
 use tokio::sync::{oneshot, watch};
@@ -90,12 +89,10 @@ impl Host {
             StorageAccess::ReadWrite,
             StorageScope::SharedConversation,
             "ergo".parse().unwrap(),
-            "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
             "slack",
             "scientist-slack",
             "c0cdh8pfhkk",
             "unused",
-            GrantContinuity::Relaxed,
         )
         .with_workspace(
             ConversationLevel::Thread,
@@ -141,9 +138,6 @@ impl Host {
                     json!({ "text": text }),
                 ),
                 PROVIDER.parse().unwrap(),
-                "commit-decision".to_owned(),
-                "commit-broker".parse().unwrap(),
-                "a".repeat(64),
                 ExecutionConstraints {
                     asset: None,
                     timeout_ms,

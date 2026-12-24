@@ -13,8 +13,10 @@ use crate::{
     children::Children,
     control::{
         openapi, router,
-        tests::{AUDIENCE, routes, scope, signing_fixture},
+        tests::{AUDIENCE, routes, scope, signing_fixture, stores},
     },
+    gateway::CurrentGeneration,
+    routes::RoutingTable,
     session::MailRoom,
     store::{DurableSettings, DurableStore, LegacyInputs, MailStore, SyncMode},
 };
@@ -28,6 +30,7 @@ struct Post {
     router: Router,
     signer: ConfirmedKey,
     room: MailRoom,
+    generation: CurrentGeneration,
     _keys: tempfile::TempDir,
 }
 
@@ -40,11 +43,19 @@ impl Post {
         let directory = tempfile::tempdir().unwrap();
         let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
         let room = MailRoom::over(store);
-        let router = router(routes().await, verifier, None, room.clone(), calls);
+        let generation = routes().await;
+        let router = router(
+            generation.clone(),
+            verifier,
+            stores(None),
+            room.clone(),
+            calls,
+        );
         Self {
             router,
             signer,
             room,
+            generation,
             _keys: directory,
         }
     }
@@ -127,7 +138,7 @@ impl Post {
     }
 }
 
-const PLANNER: (&str, &str) = ("planner", "alice");
+const WRITER: (&str, &str) = ("writer", "alice");
 const REVIEWER: (&str, &str) = ("reviewer", "alice");
 const BOBS: (&str, &str) = ("reviewer", "bob");
 
@@ -136,7 +147,7 @@ fn stored_for(name: &str) -> (u16, String) {
 }
 
 async fn conforms(post: &Post) {
-    for reader in [PLANNER, REVIEWER, BOBS] {
+    for reader in [WRITER, REVIEWER, BOBS] {
         post.open(reader);
         assert!(post.list(reader).await.is_empty());
     }
@@ -147,19 +158,19 @@ async fn conforms(post: &Post) {
     ];
     for body in &bodies {
         assert_eq!(
-            post.send(PLANNER, "reviewer", body).await,
+            post.send(WRITER, "reviewer", body).await,
             stored_for("reviewer")
         );
     }
     let unread = post.list(REVIEWER).await;
     assert_eq!(unread.len(), bodies.len());
-    assert_eq!(unread[0]["from"], "planner");
+    assert_eq!(unread[0]["from"], "writer");
     assert_eq!(unread[0]["subject"], "Which release?");
     assert_eq!(unread[1]["subject"], "From now on: été ✓");
     assert_eq!(unread[2]["subject"].as_str().unwrap().len(), 120);
 
     let id = |mail: &Value| mail["id"].as_str().unwrap().to_owned();
-    for other in [BOBS, PLANNER] {
+    for other in [BOBS, WRITER] {
         assert!(post.list(other).await.is_empty());
         assert_eq!(
             post.read(other, &id(&unread[0])).await,
@@ -174,30 +185,30 @@ async fn conforms(post: &Post) {
         let message: Value = serde_json::from_str(&first.1).unwrap();
         assert_eq!(
             message,
-            json!({"from": "planner", "sent": unread[index]["sent"], "text": body})
+            json!({"from": "writer", "sent": unread[index]["sent"], "text": body})
         );
         assert_eq!(post.list(REVIEWER).await, unread[index + 1..]);
         assert_eq!(post.read(REVIEWER, &id(&unread[index])).await, first);
     }
 
     assert_eq!(
-        post.send(PLANNER, "nobody", "hello").await,
+        post.send(WRITER, "nobody", "hello").await,
         (
             404,
             "nobody reads mail at nobody, so nothing was stored; check the name, or have that agent run once where it may read mail".to_owned()
         )
     );
     assert_eq!(
-        post.send(PLANNER, "reviewer@bob", "Across.").await,
+        post.send(WRITER, "reviewer@bob", "Across.").await,
         stored_for("reviewer@bob")
     );
     let across = post.list(BOBS).await;
-    assert_eq!(across[0]["from"], "planner@alice");
+    assert_eq!(across[0]["from"], "writer@alice");
     assert_eq!(
-        post.send(BOBS, "planner@alice", "Back.").await,
-        stored_for("planner@alice")
+        post.send(BOBS, "writer@alice", "Back.").await,
+        stored_for("writer@alice")
     );
-    assert_eq!(post.list(PLANNER).await[0]["from"], "reviewer@bob");
+    assert_eq!(post.list(WRITER).await[0]["from"], "reviewer@bob");
     for unknown in ["9999", "0", "01", "+1", "%31", "x", "99999999999999999999"] {
         assert_eq!(
             post.read(REVIEWER, unknown).await,
@@ -207,10 +218,10 @@ async fn conforms(post: &Post) {
     }
 
     for _ in 0..100 {
-        assert_eq!(post.send(PLANNER, "reviewer", "more").await.0, 200);
+        assert_eq!(post.send(WRITER, "reviewer", "more").await.0, 200);
     }
     assert_eq!(
-        post.send(PLANNER, "reviewer", "one too many").await,
+        post.send(WRITER, "reviewer", "one too many").await,
         (
             409,
             "the mailbox of reviewer is full of unread mail, so nothing was stored; send this again after some is read".to_owned()
@@ -243,7 +254,7 @@ async fn a_send_names_its_recipient_only_in_the_path_its_operation_covers() {
     let send = |operation, path: String, body| {
         let post = &post;
         async move {
-            post.call(PLANNER, operation, (Method::POST, &path), body)
+            post.call(WRITER, operation, (Method::POST, &path), body)
                 .await
         }
     };
@@ -306,7 +317,7 @@ async fn a_send_names_its_recipient_only_in_the_path_its_operation_covers() {
     }
     let over = "\"".repeat(MailText::MAX_JSON_BYTES / 2 - 1) + "a";
     assert_eq!(
-        post.send(PLANNER, "reviewer", &over).await,
+        post.send(WRITER, "reviewer", &over).await,
         (
             400,
             "the mail is over 8192 bytes as JSON; shorten it".to_owned()
@@ -314,6 +325,43 @@ async fn a_send_names_its_recipient_only_in_the_path_its_operation_covers() {
     );
     for reader in [REVIEWER, BOBS] {
         assert!(post.list(reader).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_agent_taken_out_of_the_configuration_gets_no_mail_until_it_is_back() {
+    let post = Post::over(MailStore::at_boot(None).unwrap()).await;
+    let configured = Arc::clone(&post.generation.load().routes);
+    let sends = [("reviewer", REVIEWER), ("reviewer@bob", BOBS)];
+    for (to, reader) in sends {
+        post.open(reader);
+        assert_eq!(post.send(WRITER, to, "before").await, stored_for(to));
+    }
+
+    post.generation
+        .replace_routes_for_test(Arc::new(RoutingTable::default()));
+    for (to, _) in sends {
+        assert_eq!(
+            post.send(WRITER, to, "while it is gone").await,
+            (
+                404,
+                format!(
+                    "nobody reads mail at {to}, so nothing was stored; check the name, or have that agent run once where it may read mail"
+                )
+            )
+        );
+    }
+
+    post.generation.replace_routes_for_test(configured);
+    for (to, reader) in sends {
+        assert_eq!(post.send(WRITER, to, "after").await, stored_for(to));
+        let subjects = post
+            .list(reader)
+            .await
+            .iter()
+            .map(|mail| mail["subject"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(subjects, ["before", "after"]);
     }
 }
 
@@ -402,7 +450,7 @@ async fn who_answers_only_a_live_call_and_never_guesses() {
     };
     let good = sends("hello").to_string();
 
-    post.open(("writer", "alice"));
+    post.open(WRITER);
     assert_eq!(
         ask(live.clone(), good.clone()).await,
         (200, "[]".to_owned())

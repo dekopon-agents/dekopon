@@ -87,7 +87,9 @@ impl AnthropicClient {
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
             .body(reqwest::Body::wrap(
-                SliceBody::new(&chunks).map_err(TransportFailure::Body)?,
+                SliceBody::new(&chunks)
+                    .map_err(TransportFailure::Body)?
+                    .marking(&progress.request),
             ));
         let response = self
             .http

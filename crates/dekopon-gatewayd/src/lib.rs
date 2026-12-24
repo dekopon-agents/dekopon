@@ -86,7 +86,7 @@ use crate::{
         model_bearer_token,
     },
     transport::{
-        AssetFetcher, CancelRequest, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
+        AssetFetcher, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
         discord::{DiscordTransport, MessageContent},
         github::GithubTransport,
         local::LocalTransport,
@@ -323,25 +323,19 @@ where
             memory::generation::report_policy(route);
         }
     }
-    let bounds = match (config.wakes.as_ref(), &durable) {
-        (Some(wakes), _) => Some(wakes.bounds),
-        (None, Some(_)) => Some(config::WakeBounds::default()),
-        (None, None) => None,
-    };
-    let (wakes, replay) = match bounds {
-        Some(bounds) => {
-            let (store, replay) = wake::WakeStore::restored(
-                durable.as_ref(),
-                restored.wakes,
-                restored.reserved,
-                restored.jobs,
-                bounds,
-            );
-            (Some(store), Some(replay))
-        }
-        None => (None, None),
-    };
-    let reserved_jobs = wakes.as_ref().and_then(|store| store.reserved_job_ids());
+    let (offers, replay) = wake::WakeStore::restored(
+        durable.as_ref(),
+        restored.wakes,
+        restored.reserved,
+        restored.jobs,
+        config
+            .wakes
+            .as_ref()
+            .map_or_else(config::WakeBounds::default, |wakes| wakes.bounds),
+    );
+    let reserved_jobs = offers.reserved_job_ids();
+    // Without either, the store only holds finished jobs, and no turn gets the `wake` command.
+    let wakes = (config.wakes.is_some() || durable.is_some()).then(|| Arc::clone(&offers));
     let configured = Arc::new(ConfiguredModels::default());
     let metering = Arc::new(metering::build(
         &config.metering,
@@ -418,10 +412,14 @@ where
         thread_ownership,
         wakes,
         durable: durable.clone(),
+        footer_templates: Arc::new(progress::FooterTemplates::new(
+            config.sessions.max_conversations,
+        )),
         mail,
         jobs: Arc::new(
             jobs::Jobs::new(config.sessions.max_jobs, Arc::clone(&thread_owner))
-                .with_durable(durable.clone(), reserved_jobs),
+                .with_durable(durable.clone(), reserved_jobs)
+                .with_ended_jobs(offers),
         ),
         metering: Arc::clone(&metering),
         shell_threads: ShellThreads::new(shell_threads, tokio::runtime::Handle::current()),
@@ -449,10 +447,12 @@ where
         readers.abort_all();
     };
     let shutdown_grace = config.shutdown_grace;
-    let collector = collection::Collector::new(&config.transports, config.sessions.max_concurrent);
     let proxy_listener = config.proxy.clone();
     let control_listener = config.control_api.clone();
-    let control_store = durable.clone();
+    let control_stores = control::Stores {
+        durable: durable.clone(),
+        templates: Arc::clone(&runner.footer_templates),
+    };
     let mail_room = session::MailRoom::of(&runner);
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
@@ -465,7 +465,7 @@ where
         Arc::new(BTreeMap::new()),
         Arc::new(drivers),
     )
-    .with_durable(durable, store_fatal, replay)
+    .with_durable(durable, store_fatal, Some(replay))
     .with_live_calls(Arc::clone(&live_calls))
     .with_reload_owners(
         config_path.to_path_buf(),
@@ -485,7 +485,7 @@ where
         control
             .listen(
                 generation.clone(),
-                control_store,
+                control_stores,
                 mail_room,
                 (live_calls, children),
                 &mut owned_tasks,
@@ -505,12 +505,9 @@ where
             enqueue_boot(&sender, boot).await;
         }
     }
-    let outcome = gateway
-        .serve(receiver, stopped, shutdown_grace, collector)
-        .await;
+    let outcome = gateway.serve(receiver, stopped, shutdown_grace).await;
     readers.abort_all();
     owned_tasks.shutdown().await;
-    thread_owner.shutdown().await;
     configured.drain_credentials().await;
     assets.shutdown().await;
     while let Some(result) = readers.join_next().await {
@@ -1268,28 +1265,25 @@ fn spawn_tick(
         .gate
         .admit_probe(("wake".to_owned(), tick.id().to_string()))
     else {
-        tracing::info!(
-            event = "gateway_wake_tick_skipped",
-            wake.id = %tick.id(),
-            reason = "busy",
-            "gateway.wake.tick.skipped"
-        );
+        wake::record_skipped_tick(wake, "busy", "every place is taken");
+        ticks.spawn(put_back_tick(store, wake));
         return Ok(());
     };
-    let ticket = runner
-        .thread_owner
-        .reserve(&runner.shell_threads)
-        .map_err(|limit| {
+    let ticket = match runner.thread_owner.reserve(&runner.shell_threads) {
+        Ok(ticket) => ticket,
+        Err(limit) => {
             tracing::info!(
                 event = "gateway_wake_tick_skipped",
-                wake.id = %tick.id(),
+                wake.id = %wake,
                 reason = "shell-threads",
                 limit.maximum = runner.thread_owner.maximum,
-                error = ?limit,
+                cause = ?limit,
                 "gateway.wake.tick.skipped"
             );
-            threads::Failure::Limit(limit)
-        })?;
+            ticks.spawn(put_back_tick(store, wake));
+            return Err(threads::Failure::Limit(limit));
+        }
+    };
     let shell = routes.route_for_anchor(tick.anchor()).map(|route| {
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits {
@@ -1320,20 +1314,19 @@ fn spawn_tick(
             )
         }))
     });
-    let result = ticket
-        .spawn(threads::Work::Tick, move || {
-            let _admission = admission;
-            let _run = run;
-            wake::run_tick(tick, &store, &broker, &runtime, shell, job_control)
-        })
-        .map_err(|error| {
-            dekopon_core::error_event!(
-                event: "gateway_wake_task_failed",
-                class: error.kind(),
-                error: &error
-            );
-            threads::Failure::Spawn { kind: error.kind() }
-        })?;
+    let ticking = Arc::clone(&store);
+    let result = match ticket.spawn(threads::Work::Tick, move || {
+        let _admission = admission;
+        let _run = run;
+        wake::run_tick(tick, &ticking, &broker, &runtime, shell, job_control)
+    }) {
+        Ok(result) => result,
+        Err(error) => {
+            wake::record_skipped_tick(wake, "spawn", &error.to_string());
+            ticks.spawn(put_back_tick(store, wake));
+            return Err(threads::Failure::Spawn { kind: error.kind() });
+        }
+    };
     ticks.spawn(async move {
         match result.await {
             Ok(Ok(end)) => end,
@@ -1360,23 +1353,24 @@ fn spawn_tick(
     Ok(())
 }
 
-fn cancel_session(runner: &Arc<SessionRunner>, request: &CancelRequest) {
-    runner.jobs.cancel_owner(request);
-    match runner.gate.cancel(request).running.ignored_reason() {
-        None => tracing::info!(
-            event = "gateway_session_stop_requested",
-            transport = %request.transport,
-            via = via_label(request.via),
-            "gateway.session.stop.requested"
-        ),
-        // Ignored here since only the subject that started a session may stop it, and a session
-        // that already ended has nothing left to stop.
-        Some(reason) => tracing::debug!(
-            event = "gateway_session_stop_ignored",
-            transport = %request.transport,
-            reason,
-            "gateway.session.stop.ignored"
-        ),
+async fn put_back_tick(
+    store: Arc<wake::WakeStore>,
+    wake: dekopon_agent::wake::WakeId,
+) -> wake::TickEnd {
+    let again = SystemTime::now() + store.reoffer_after();
+    match offload(move || wake::skipped_tick(&store, wake, again)).await {
+        Ok(end) => end,
+        Err(error) => {
+            dekopon_core::error_event!(
+                event: "gateway_wake_task_failed",
+                class: dekopon_core::TaskOutcome::from(error).category(),
+                wake.id = %wake
+            );
+            wake::TickEnd {
+                wake,
+                result: wake::TickResult::Gone,
+            }
+        }
     }
 }
 
@@ -1385,6 +1379,7 @@ const fn via_label(via: dekopon_agent::CancelVia) -> &'static str {
         dekopon_agent::CancelVia::NativeStop => "native-stop",
         dekopon_agent::CancelVia::Button => "button",
         dekopon_agent::CancelVia::StopReply => "stop-reply",
+        dekopon_agent::CancelVia::MainBox => "main-box",
     }
 }
 
@@ -1797,7 +1792,9 @@ pub enum GatewaydError {
     Route(#[from] RouteError),
     #[error("{}", render_problems(.problems))]
     Startup { problems: Vec<StartupProblem> },
-    #[error("broker is not reachable; start dekopon-brokerd before the gateway")]
+    #[error(
+        "broker is not reachable; start dekopon-brokerd before the gateway and from the same release"
+    )]
     BrokerProbe(#[source] dekopon_broker_protocol::ClientError),
     #[error("broker generation was not active")]
     BrokerGeneration,

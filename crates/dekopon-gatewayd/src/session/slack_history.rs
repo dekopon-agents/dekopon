@@ -12,18 +12,6 @@ fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &D
         && route.stores_memory()
 }
 
-pub(super) fn room_thread<'a>(route: &BoundRoute, message: &'a InboundMessage) -> Option<&'a str> {
-    let pooled = message.is_slack_group_dm()
-        && matches!(
-            route.memory,
-            MemoryPolicy::Persistent(MemoryWindow {
-                level: MemoryLevel::Channel,
-                ..
-            })
-        );
-    message.conversation.thread.as_deref().filter(|_| !pooled)
-}
-
 pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
     let message_id = message.message_id.room_id()?;
     Some(RoomMessage {
@@ -222,7 +210,9 @@ async fn record_message(
         None if message.message_id.native_id().is_none() => return,
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
-    let stem = key.slack_room(room_thread(route, message)).journal_stem();
+    let stem = key
+        .slack_room(route.session_thread(&message.conversation))
+        .journal_stem();
     let cap = capture_cap(route);
     let model = route_model_key(&route.model);
     let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];

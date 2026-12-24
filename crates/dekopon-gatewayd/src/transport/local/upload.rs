@@ -221,7 +221,7 @@ fn shown_name(name: &str) -> String {
     let base = name.rsplit('/').next().unwrap_or_default();
     let shown: String = base.chars().filter(|c| !c.is_control()).collect();
     if shown.is_empty() {
-        return "attachment".to_owned();
+        return crate::asset::UNNAMED_FILE.to_owned();
     }
     shown[..floor_boundary(&shown, MAX_NAME_BYTES)].to_owned()
 }
