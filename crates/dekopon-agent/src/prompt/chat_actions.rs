@@ -73,9 +73,7 @@ impl WakeRegistrar for Chat {
             }
         };
         let mut pending = self.pending.lock();
-        if pending.is_some() {
-            return Err(WakeRefusal::Full { maximum: 1 });
-        }
+        assert!(pending.is_none(), "this stand-in holds one reminder");
         let summary = WakeSummary {
             id: WakeId(1),
             note,
