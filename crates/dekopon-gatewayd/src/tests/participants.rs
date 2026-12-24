@@ -1,3 +1,4 @@
+use super::jobs_e2e::{StopBy, job_routes, until};
 use super::*;
 use crate::session::{Admit, CancelOutcome};
 use crate::{collection::Dispositions, routes::BoundRoute, transport::CancelRequest};
@@ -10,7 +11,6 @@ fn listing(principal: &str, mapped: bool) -> ResponseEnvelope {
         vec![capability("cli-probe.upper")],
         vec!["probe".to_owned()],
         BTreeMap::new(),
-        None,
         Some(principal.parse().expect("principal")),
     )
     .with_space(mapped.then(|| vec!["cli-probe.upper".parse().expect("capability")]))
@@ -114,6 +114,72 @@ async fn slack_previews_follow_intervening_people_and_identify_their_posts() {
     ));
     assert!(first_preview.contains("first title"));
     assert!(!first_preview.contains("sent while you were working"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_participants_question_waits_for_their_own_turn() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            listing("alice", true),
+            listing("bob", true),
+            listing("bob", true),
+        ],
+    )
+    .await;
+    let models = InterruptibleModel::new([answer("draft"), answer("final"), answer("told it")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let driver = Arc::new(RecordingDriver::default());
+    let route = shared_route();
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let asked = |by: &InboundMessage, job, text: &str| {
+        crate::wake::Anchor::for_job(by, &route)
+            .unwrap()
+            .question_inbound(
+                dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
+                text.to_owned(),
+                None,
+                CancelSignal::never(),
+            )
+    };
+    let (first, second) = (speaker(1, "alice's request"), speaker(2, "bob's request"));
+    let task = tokio::spawn(run(first.clone()));
+    models.wait_until_entered().await;
+    run(second.clone()).await;
+    run(asked(&second, 2, "for bob?")).await;
+    run(asked(&first, 1, "for alice?")).await;
+    models.release();
+    finish(task).await;
+
+    assert_eq!(models.requests(), 3);
+    let users = |request| {
+        models
+            .prompt(request)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "user").then_some(text))
+            .collect::<Vec<_>>()
+    };
+    let leading = users(1);
+    assert!(leading.iter().any(|text| text.contains("bob's request")));
+    assert!(leading.iter().any(|text| text.contains("for alice?")));
+    assert!(!leading.iter().any(|text| text.contains("for bob?")));
+    let own = users(2).pop().unwrap();
+    assert!(
+        own.starts_with("[gateway: authenticated participant: bob, handle p1]\n"),
+        "{own}"
+    );
+    assert!(
+        own.contains("`dekopon agent message 2.1 \"...\"`]\nfor bob?"),
+        "{own}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -262,7 +328,6 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
             Vec::new(),
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("ana".parse().unwrap()),
         ),
     ] {
@@ -623,7 +688,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             status: 0,
         })
     };
-    let (broker, mut observed) = host_action_responses(
+    let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
             listing("asker", true),
@@ -635,7 +700,6 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             listing("ana", true),
             rendered(),
         ],
-        FIXTURE_JOB_ACTIONS,
     )
     .await;
     let mut selected = script_call("probe first; probe second");
@@ -762,6 +826,78 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
     assert_eq!(handles.len(), 6);
     assert_eq!(handles.iter().filter(|h| **h == Some("p2")).count(), 4);
     assert_eq!(handles.iter().filter(|h| **h == Some("p1")).count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_hears_which_jobs_a_joined_participant_stopped() {
+    let nested = "{ sleep 3600 & sleep 3600; } &";
+    let remembered = r#"job 1 ("{ sleep 3600 & sleep 3600; }"), job 2 ("sleep 3600")"#;
+    for (by, remembers, named) in [
+        (StopBy::Button, true, remembered),
+        (StopBy::Word, true, remembered),
+        (StopBy::Word, false, "job 1, job 2"),
+    ] {
+        let directory = temporary();
+        let mut replies = vec![listing("asker", true)];
+        replies.extend((0..4).map(|_| listing("ana", true)));
+        let (broker, _observed) = stub_broker(directory.path(), replies).await;
+        let mut start = script_call(nested);
+        start.tool_calls[0].function.arguments =
+            json!({ "command": nested, "as": "p2" }).to_string();
+        let models = InterruptibleModel::new([
+            answer("draft"),
+            start,
+            answer("I'll tell you when it's done."),
+            answer("on it"),
+        ]);
+        let mut runner = Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 1))
+            .expect("a fresh runner has one owner");
+        runner.jobs = Arc::new(crate::jobs::Jobs::new(2, Arc::clone(&runner.thread_owner)));
+        let runner = Arc::new(runner);
+        let memory = if remembers {
+            shared_route()
+        } else {
+            route(model_config())
+        };
+        let route = BoundRoute {
+            transport: "scientist-slack".to_owned(),
+            background_job_max_runtime: Duration::from_secs(3600),
+            ..memory
+        };
+        let say = |inbound| {
+            tokio::spawn(run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+            ))
+        };
+        let turn = say(speaker(9, "asker request"));
+        models.wait_until_entered().await;
+        finish(say(speaker(8, "Ana asks for a job"))).await;
+        models.release();
+        finish(turn).await;
+        let owner = crate::jobs::JobOwner::of(&speaker(8, ""));
+        until(Duration::from_secs(10), || {
+            runner.jobs.list(&owner).len() == 2
+        })
+        .await;
+
+        let routes = job_routes(directory.path(), None).await;
+        let mut dispatcher = Dispatcher::new(&runner, &routes);
+        match by {
+            StopBy::Button => dispatcher.press_stop(&CancelRequest::of(&speaker(8, ""))),
+            StopBy::Word => dispatcher.dispatch(&["stop".to_owned()], speaker(8, "stop")),
+        }
+        until(Duration::from_secs(5), || runner.jobs.free_permits() == 2).await;
+
+        finish(say(speaker(8, "go on"))).await;
+        let heard = models.prompt(3).pop().unwrap().1;
+        assert!(
+            heard.contains(&format!("[gateway: the person stopped {named}.")),
+            "{by:?}, memory {remembers}: {heard}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1014,9 +1150,8 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
                 ],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
-            )
+)
             .with_space(Some(vec![
                 "cli-probe.upper".parse().unwrap(),
                 "cli-probe.reverse".parse().unwrap(),
@@ -1243,7 +1378,7 @@ async fn a_post_withdrawn_during_broker_lookup_never_enters_the_step() {
     });
     release.notify_one();
     finish(task).await;
-    assert!(stop.dropped);
+    assert!(!stop.dropped.is_empty());
     assert_eq!(stop.running, CancelOutcome::OtherSubject);
     assert_eq!(models.requests(), 1);
     assert_eq!(driver.replies(), ["finished"]);

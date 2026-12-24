@@ -73,12 +73,22 @@ fn store(budget: usize) -> Arc<AssetStore> {
 }
 
 fn register(store: &AssetStore, access: &AssetAccess, size: Option<u64>) -> u64 {
+    register_as(store, access, "input.png", "image/png", size)
+}
+
+fn register_as(
+    store: &AssetStore,
+    access: &AssetAccess,
+    name: &str,
+    mime: &str,
+    size: Option<u64>,
+) -> u64 {
     store
         .assets_for_access(
             access,
             vec![PendingAsset {
-                name: "input.png".into(),
-                mime: "image/png".into(),
+                name: name.into(),
+                mime: mime.into(),
                 size,
                 source: Some(AssetSourceRef::Telegram {
                     file_id: "file".into(),
@@ -1528,7 +1538,7 @@ async fn a_larger_history_refill_counts_retained_text_against_the_same_byte_budg
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn documents_fetch_up_to_one_hundred_mib_while_images_keep_their_limit() {
+async fn documents_and_pictures_fetch_up_to_one_hundred_mib() {
     use dekopon_agent::attachment::{ChatAssetRefusal, ChatAssetSource as _};
     struct Limits(parking_lot::Mutex<Vec<u64>>);
     impl AssetFetcher for Limits {
@@ -1575,6 +1585,7 @@ async fn documents_fetch_up_to_one_hundred_mib_while_images_keep_their_limit() {
                 pending("fits.pdf", "application/pdf", DOCUMENT),
                 pending("over.pdf", "application/pdf", DOCUMENT + 1),
                 pending("photo.png", "image/png", 8),
+                pending("over.png", "image/png", DOCUMENT + 1),
             ],
             Instant::now(),
         )
@@ -1583,8 +1594,8 @@ async fn documents_fetch_up_to_one_hundred_mib_while_images_keep_their_limit() {
         .map(|asset| asset.id)
         .collect();
     ids.sort_unstable();
-    let [fits, over, photo] = ids[..] else {
-        panic!("three registered assets");
+    let [fits, over, photo, over_photo] = ids[..] else {
+        panic!("four registered assets");
     };
     assert!(session.resolve_input(fits).await.is_ok());
     assert!(matches!(
@@ -1592,18 +1603,105 @@ async fn documents_fetch_up_to_one_hundred_mib_while_images_keep_their_limit() {
         Err(ChatAssetRefusal::AssetTooLarge { asset, size, limit: DOCUMENT }) if asset == over && size == DOCUMENT + 1
     ));
     drop(session.resolve_input(photo).await);
+    let refused = session.resolve_input(over_photo).await.err().unwrap();
     assert_eq!(
-        *fetcher.0.lock(),
-        [
-            DOCUMENT,
-            dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64
-        ]
+        refused.note(),
+        format!(
+            "The gateway cannot read chat-asset:{over_photo}. It is at least 104857601 bytes, over the 104857600 byte limit. Ask for a smaller copy or an extract from the original."
+        )
     );
+    let looked = tokio::task::spawn_blocking(move || session.fetch(over_photo).unwrap_err())
+        .await
+        .unwrap();
+    assert_eq!(looked, refused.note());
+    assert_eq!(*fetcher.0.lock(), [DOCUMENT, DOCUMENT]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_too_large_to_look_at_still_reaches_a_command() {
+    const BIG: usize = 15 * 1024 * 1024;
+    const REFUSED: &str = "cannot be opened: a picture over 8.0 MB is too large to look at. Have a command make a smaller copy or a crop, then open that.";
+    for reported in [Some(BIG as u64), None] {
+        let store = store(1 << 30);
+        let access = access("large-picture");
+        let id = register(&store, &access, reported);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(BIG, 0);
+        let gate = Gate::open(Box::leak(png.into_boxed_slice()));
+        let session = Arc::new(session(&store, &access, &gate));
+        let viewer = Arc::clone(&session);
+        let refusal = tokio::task::spawn_blocking(move || viewer.fetch(id).unwrap_err())
+            .await
+            .unwrap();
+        assert_eq!(refusal, format!("chat-asset:{id} {REFUSED}"));
+        assert_eq!(gate.fetches(), usize::from(reported.is_none()));
+        let input = session.resolve_input(id).await.unwrap();
+        assert_eq!(input.blob.read().unwrap().len(), BIG);
+        assert_eq!(gate.fetches(), 1);
+        assert_eq!(
+            session.list(TextReader::Absent).collect::<Vec<_>>(),
+            [format!(
+                "chat-asset:{id} — input.png (image/png, 15.0 MB) — too large to look at (over 8.0 MB); a command can take it as chat-asset:{id}"
+            )]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gif_is_refused_for_looking_before_any_download_and_still_reaches_a_command() {
+    const GIF: &[u8] = include_bytes!("../../tests/fixtures/media/cat-gallop-animated.gif");
+    let document = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
+    for (reported, size) in [
+        (Some(GIF.len() as u64), kibibytes(GIF.len() as u64)),
+        (Some(MAX_VIEWED_IMAGE_BYTES + 1), "8.0 MB".to_owned()),
+        (None, "size unknown".to_owned()),
+    ] {
+        let store = store(1 << 30);
+        let access = access("gif");
+        let id = register_as(&store, &access, "input.gif", "image/gif", reported);
+        let gate = Gate::open(GIF);
+        let session = Arc::new(session(&store, &access, &gate));
+        let look = || {
+            let viewer = Arc::clone(&session);
+            tokio::task::spawn_blocking(move || viewer.fetch(id).unwrap_err())
+        };
+        let refused = format!(
+            "chat-asset:{id} cannot be opened: a GIF can't be looked at while it moves. Have a command make a still of its frames, then open that."
+        );
+        assert_eq!(look().await.unwrap(), refused);
+        assert_eq!(gate.fetches(), 0);
+        assert_eq!(
+            session.list(TextReader::Absent).collect::<Vec<_>>(),
+            [format!(
+                "chat-asset:{id} — input.gif (image/gif, {size}) — a GIF can't be looked at while it moves; a command can take it as chat-asset:{id}"
+            )]
+        );
+        let input = session.resolve_input(id).await.unwrap();
+        assert_eq!(input.blob.read().unwrap(), GIF);
+        assert_eq!(gate.fetches(), 1);
+        assert_eq!(look().await.unwrap(), refused);
+    }
+    let store = store(1 << 30);
+    let access = access("gif-no-command-can-take");
+    let id = register_as(
+        &store,
+        &access,
+        "input.gif",
+        "image/gif",
+        Some(document + 1),
+    );
+    let gate = Gate::open(GIF);
+    let session = session(&store, &access, &gate);
+    let input = session.resolve_input(id).await.err().unwrap().note();
+    let looked = tokio::task::spawn_blocking(move || session.fetch(id).unwrap_err())
+        .await
+        .unwrap();
+    assert_eq!(looked, input);
+    assert_eq!(gate.fetches(), 0);
 }
 
 #[test]
-fn every_image_type_keeps_the_image_ceiling_and_other_media_get_the_document_ceiling() {
-    let image = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
+fn a_command_can_take_any_picture_or_document_up_to_the_document_ceiling() {
     let document = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
     for mime in [
         "image/png",
@@ -1612,10 +1710,6 @@ fn every_image_type_keeps_the_image_ceiling_and_other_media_get_the_document_cei
         "image/svg+xml",
         "Image/JPEG; quality=high",
         " image/webp",
-    ] {
-        assert_eq!(byte_limit(mime, None), image, "{mime}");
-    }
-    for mime in [
         "application/pdf",
         "text/plain; charset=utf-8",
         "video/mp4",

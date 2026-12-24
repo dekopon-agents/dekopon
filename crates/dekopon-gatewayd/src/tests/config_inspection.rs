@@ -32,7 +32,6 @@ async fn agent_config_inspection_shows_the_instructions_the_turn_received() {
                     ],
                     Vec::new(),
                     BTreeMap::new(),
-                    None,
                     Some("alice".parse().unwrap()),
                 ),
                 ResponseEnvelope::invocation(

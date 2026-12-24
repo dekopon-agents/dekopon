@@ -19,18 +19,21 @@ Summary calls are metered outside the agent's token budget.
 ## The ladder
 
 Hot records replay as originals. Older records descend through summaries to metadata.
-Summary and metadata rungs are text in one leading `[gateway: earlier conversation]` message, never
-executable tool calls.
+Summary and metadata rungs are text that opens the history under `[gateway: earlier conversation]`,
+never executable tool calls. A picture or file shown natively splits that text into several messages.
 
 Older records start at their pin, decider choice, fullest summary or original, in that order.
-Only repacks, leaving the hot window and pin changes move them.
+Only repacks, leaving the hot window, pin changes and a new `sessions.memory.journalProjection`
+move them. Changing the projection starts every record afresh. Under `nativeOnly` every record is
+hot, so none becomes a summary.
 
 A repack starts with the newest `maxTurns` records. If they exceed their shared byte budget,
 the gateway steps down attachments, then older records, aiming to leave a quarter free.
 Hot records can use the full budget. The gateway drops them oldest first until they fit.
 If the newest record alone is too large, it trims tool results before dropping that record.
 
-Between repacks, older records stay byte-identical for caching. Late summaries wait.
+Between repacks, older records stay byte-identical for caching, except that removing a later record
+renumbers them, and the number is in their text. Late summaries wait.
 Outside Slack rooms, opening notes follow history. Journaled memory notices repeat only
 when they change or leave replay.
 
@@ -59,7 +62,7 @@ enforce expiry and the same [audience](#who-the-history-replays-to) as replay.
 
 `forgetting: on` in a route's `memory` block lets the model remove records it judges about a topic,
 with summaries and pins, for every thread sharing the journal. Records withhold search results, and
-reads from a turn that forgets. Slack, the trace, durable memory and replies quoting a record keep
+reads from a turn that forgets. Slack, the trace and replies quoting a record keep
 copies. Anyone the route answers, or injected text, can trigger it.
 
 ## The decider
@@ -96,23 +99,6 @@ thread share retained turns, including tool results and record reads, across gra
 Tool-step reasoning replays only with matching grants. Private threads stay separate. Group DMs
 share by thread unless `memory.level: channel` pools them. Only the current file list identifies
 usable files.
-
-## Durable memory
-
-For memory that outlives retention, the broker hosts a storage provider on three chat-memory
-routes. When Cedar grants all three to the sender, the gateway records each turn the chat service
-accepted; the model never records. Stored turns never enter a prompt on their own. Recording does
-not deduplicate; nothing is exported or encrypted at rest. A fourth route, granted separately,
-deletes given turns from the sender's durable memory.
-
-[`paranoid`](#who-the-history-replays-to) rotates the durable generation when effective
-authority changes, including GitHub facts or triggers a policy reads. Message and probe
-turns share one. `relaxed` never rotates.
-
-| `paranoid` [rotates](../crates/dekopon-broker/src/continuity.rs) on | Neither rotates on |
-|---|---|
-| capabilities, providers, storage access, HTTP authority, CA bytes | limits, timeouts, artifact digests, binding names, map revision |
-| applicable request policy, secret references, sinks | inapplicable policy, labels |
 
 ## Big script results
 

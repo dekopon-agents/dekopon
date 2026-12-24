@@ -1,7 +1,10 @@
 use super::{
     BufferedHttpClient, ErrorCode, Header, HttpCallEvidence, HttpError, Request, Response,
 };
-use crate::asset::{AssetDirectory, AssetFile};
+use crate::{
+    asset::{AssetDirectory, AssetFile},
+    body::{BodyReserve, BufferedBody},
+};
 use dekopon_capability::{HttpConstraints, SignedDownload};
 use reqwest::{Method, Url};
 use tokio::time::timeout_at;
@@ -404,21 +407,7 @@ impl BufferedHttpClient {
     }
 
     async fn signed_api_request(&mut self, request: &mut Request) -> Result<Response, HttpError> {
-        let span = tracing::info_span!(
-            "http.request",
-            "url.full" = request.uri,
-            "http.request.method" = "GET",
-            "server.address" = tracing::field::Empty,
-            "http.response.status_code" = tracing::field::Empty,
-            "dekopon.http.request.accounted_bytes" = tracing::field::Empty,
-            "dekopon.http.response.accounted_bytes" = tracing::field::Empty,
-            "error.code" = tracing::field::Empty,
-            "error.message" = tracing::field::Empty,
-            "dekopon.http.byte_limit.key" = tracing::field::Empty,
-            "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty
-        );
+        let span = self.open_request_span(request);
         let index = self.evidence.len();
         let mut in_flight = super::InFlight::armed(&span);
         let api = self
@@ -820,12 +809,15 @@ impl BufferedHttpClient {
 
 pub(super) struct ApiRedactor {
     matcher: aho_corasick::AhoCorasick,
-    pending: Vec<u8>,
+    pending: BufferedBody,
     overlap: usize,
 }
 
 impl ApiRedactor {
-    pub(super) fn new(headers: &mut [Header]) -> Result<Self, HttpError> {
+    pub(super) fn new(
+        headers: &mut [Header],
+        reserve: Option<BodyReserve>,
+    ) -> Result<Self, HttpError> {
         let mut secrets = Vec::new();
         for header in headers
             .iter()
@@ -875,7 +867,7 @@ impl ApiRedactor {
         }
         Ok(Self {
             matcher,
-            pending: Vec::new(),
+            pending: BufferedBody::new((overlap + 2 * super::stream::CHUNK_BYTES) as u64, reserve),
             overlap,
         })
     }
@@ -883,40 +875,36 @@ impl ApiRedactor {
     pub(super) fn push(
         &mut self,
         bytes: &[u8],
-        output: &mut Vec<u8>,
-        maximum: u64,
+        output: &mut BufferedBody,
     ) -> Result<(), HttpError> {
-        self.pending.extend_from_slice(bytes);
-        if self.pending.len() < self.overlap + super::stream::CHUNK_BYTES {
+        self.pending.append(bytes)?;
+        let held = self.pending.as_slice().len();
+        if held < self.overlap + super::stream::CHUNK_BYTES {
             return Ok(());
         }
-        self.render(self.pending.len() - self.overlap, output, maximum)
+        self.render(held - self.overlap, output)
     }
 
-    pub(super) fn finish(&mut self, output: &mut Vec<u8>, maximum: u64) -> Result<(), HttpError> {
-        self.render(self.pending.len(), output, maximum)
+    pub(super) fn finish(&mut self, output: &mut BufferedBody) -> Result<(), HttpError> {
+        self.render(self.pending.as_slice().len(), output)
     }
 
-    fn render(
-        &mut self,
-        ready: usize,
-        output: &mut Vec<u8>,
-        maximum: u64,
-    ) -> Result<(), HttpError> {
+    fn render(&mut self, ready: usize, output: &mut BufferedBody) -> Result<(), HttpError> {
+        let pending = self.pending.as_slice();
         let mut consumed = 0;
-        for found in self.matcher.find_iter(&self.pending) {
+        for found in self.matcher.find_iter(pending) {
             if found.start() >= ready {
                 break;
             }
-            append_redacted(output, &self.pending[consumed..found.start()], maximum)?;
-            append_redacted(output, b"[redacted]", maximum)?;
+            append_redacted(output, &pending[consumed..found.start()])?;
+            append_redacted(output, b"[redacted]")?;
             consumed = found.end();
         }
         if consumed < ready {
-            append_redacted(output, &self.pending[consumed..ready], maximum)?;
+            append_redacted(output, &pending[consumed..ready])?;
             consumed = ready;
         }
-        self.pending.drain(..consumed);
+        self.pending.discard_front(consumed);
         Ok(())
     }
 }
@@ -928,15 +916,14 @@ fn split_secret_part(bytes: &[u8], separator: u8) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-fn append_redacted(output: &mut Vec<u8>, bytes: &[u8], maximum: u64) -> Result<(), HttpError> {
-    if (output.len() as u64).saturating_add(bytes.len() as u64) > maximum {
+fn append_redacted(output: &mut BufferedBody, bytes: &[u8]) -> Result<(), HttpError> {
+    if !output.fits(bytes.len()) {
         return Err(super::http_error(
             ErrorCode::ResponseTooLarge,
             "redacted response exceeds the authorized byte limit",
         ));
     }
-    output.extend_from_slice(bytes);
-    Ok(())
+    output.append(bytes)
 }
 
 pub(super) fn redact_api_locations(headers: &mut [Header]) {
@@ -1107,10 +1094,10 @@ fn content_range(response: &reqwest::Response) -> Result<Coverage, DownloadError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BoundCredential, HttpHostCeilings};
+    use crate::{BoundCredential, HttpHostCeilings, body::tests::budgeted};
     use dekopon_core::Redacted;
     use dekopon_test_support::LoopbackServer;
-    use std::time::Duration;
+    use std::{sync::atomic::Ordering, time::Duration};
 
     fn grant(authority: &str) -> HttpConstraints {
         HttpConstraints {
@@ -1733,21 +1720,17 @@ mod tests {
                 name: "location".to_owned(),
                 value: b"https://storage.test/log?sig=private-query&other=private-query-long#private-fragment".to_vec(),
             }];
-            let mut redactor = ApiRedactor::new(&mut headers).unwrap();
-            let mut output = Vec::new();
+            let mut redactor = ApiRedactor::new(&mut headers, None).unwrap();
+            let mut output = BufferedBody::new(131072, None);
             let prefix = vec![b'.'; super::super::stream::CHUNK_BYTES - split];
-            redactor.push(&prefix, &mut output, 131072).unwrap();
-            redactor
-                .push(&source[..split], &mut output, 131072)
-                .unwrap();
-            redactor
-                .push(&source[split..], &mut output, 131072)
-                .unwrap();
-            redactor.finish(&mut output, 131072).unwrap();
+            redactor.push(&prefix, &mut output).unwrap();
+            redactor.push(&source[..split], &mut output).unwrap();
+            redactor.push(&source[split..], &mut output).unwrap();
+            redactor.finish(&mut output).unwrap();
             let mut expected = prefix;
             expected.extend_from_slice(b"before [redacted] [redacted] [redacted] after");
-            assert_eq!(output, expected);
-            assert!(redactor.pending.is_empty());
+            assert_eq!(output.into_bytes(), expected);
+            assert!(redactor.pending.as_slice().is_empty());
         }
     }
 
@@ -1757,14 +1740,56 @@ mod tests {
             name: "location".to_owned(),
             value: b"https://storage.test/log?sig=x".to_vec(),
         }];
-        let mut redactor = ApiRedactor::new(&mut headers).unwrap();
-        let mut output = Vec::new();
-        redactor.push(b"xxxx", &mut output, 16).unwrap();
+        let mut redactor = ApiRedactor::new(&mut headers, None).unwrap();
+        let mut output = BufferedBody::new(16, None);
+        redactor.push(b"xxxx", &mut output).unwrap();
         assert_eq!(
-            redactor.finish(&mut output, 16).unwrap_err().code,
+            redactor.finish(&mut output).unwrap_err().code,
             ErrorCode::ResponseTooLarge
         );
-        assert!(output.len() <= 16);
+        assert!(output.into_bytes().len() <= 16);
+    }
+
+    #[test]
+    fn a_redacted_answer_reserves_the_bytes_it_scans_and_the_bytes_it_returns() {
+        let chunk = [b'x'; super::super::stream::CHUNK_BYTES];
+        let (reserve, reserved) = budgeted(usize::MAX);
+        let mut redactor = ApiRedactor::new(&mut [], Some(BodyReserve::clone(&reserve))).unwrap();
+        let mut output = BufferedBody::new(1 << 20, Some(reserve));
+        redactor.push(&chunk[..100], &mut output).unwrap();
+        assert_eq!(reserved.load(Ordering::Relaxed), 100);
+        for _ in 0..4 {
+            redactor.push(&chunk, &mut output).unwrap();
+        }
+        redactor.finish(&mut output).unwrap();
+        let returned = output.into_bytes();
+        assert_eq!(returned.len(), 100 + 4 * chunk.len());
+        assert_eq!(
+            reserved.load(Ordering::Relaxed),
+            redactor.pending.into_bytes().capacity() + returned.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_api_answer_past_the_budget_is_refused_before_the_rest_arrives() {
+        const BUDGET: usize = 8 * 1024;
+        // The answer stops halfway, so waiting for its end would report storage instead.
+        let mut wire = b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\n\r\n".to_vec();
+        wire.extend_from_slice(&[b'x'; 2 * BUDGET]);
+        let (uri, ceilings, _server) = tls_api(wire).await;
+        let mut parent = authenticated_api(&uri, ceilings);
+        let (reserve, reserved) = budgeted(BUDGET);
+        parent.set_body_reserve(reserve);
+        let root = tempfile::tempdir().unwrap();
+        let result = parent
+            .signed_download(
+                uri,
+                Window::Tail(64),
+                &AssetDirectory::new(root.path().to_owned(), 131072),
+            )
+            .await;
+        assert!(matches!(result, Err(DownloadError::Internal)));
+        assert!(reserved.load(Ordering::Relaxed) <= BUDGET);
     }
 
     async fn reflected_api(status: u16) -> (Response, Vec<HttpCallEvidence>) {
@@ -2049,6 +2074,7 @@ mod tests {
         );
         for storage_over in [false, true] {
             let capture = CaptureLayer::workspace();
+            let mut api = String::new();
             let result = async {
                 let (destination, _storage) = fake_storage(vec![b'x'; 70000], 2).await;
                 let response = if storage_over {
@@ -2060,6 +2086,7 @@ mod tests {
                     api_over.clone()
                 };
                 let (uri, ceilings, _api) = tls_api(response.into_bytes()).await;
+                api.clone_from(&uri);
                 let mut parent = authenticated_api(&uri, ceilings);
                 parent.grant.as_mut().unwrap().max_response_bytes = 4096;
                 parent.signed_download_destination = Some(destination);
@@ -2095,6 +2122,12 @@ mod tests {
                 "maxResponseBytes"
             ));
             assert!(span_field("dekopon.http.byte_limit.bytes", "4096"));
+            assert!(span_field("url.full", api.as_str()));
+            assert!(span_field(
+                "server.address",
+                Url::parse(&api).unwrap().authority()
+            ));
+            assert_eq!(capture.spans_text().matches("url.full=").count(), 1);
             assert_eq!(
                 capture
                     .events_where(

@@ -7,7 +7,7 @@ use tracing_subscriber::prelude::*;
 const POSTED: &str = "1700000000.000100";
 const BOT_TOKEN: &str = "xoxb-test-bot-token";
 
-fn exporting() -> (
+pub(super) fn exporting() -> (
     SdkTracerProvider,
     SpanSink,
     tracing::subscriber::DefaultGuard,
@@ -26,7 +26,7 @@ fn field(attributes: &[opentelemetry::KeyValue], name: &str) -> Option<String> {
         .map(|attribute| attribute.value.to_string())
 }
 
-fn requests(exported: &SpanSink) -> Vec<SpanData> {
+pub(super) fn requests(exported: &SpanSink) -> Vec<SpanData> {
     exported
         .0
         .lock()
@@ -174,7 +174,7 @@ fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
     let (provider, exported, _guard) = exporting();
     let runtime = tracing::dispatcher::get_default(message_traces::dispatched_runtime);
     runtime.block_on(async {
-        let driver = agent(&paused_slack()).driver();
+        let driver = agent(&paused_slack("agents.sessions.setStatus")).driver();
         for channel in ["d0123abc", "d0456def"] {
             let mut inbound = message("question");
             inbound.conversation.id = channel.to_owned();
@@ -266,8 +266,8 @@ fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
         .collect::<Vec<_>>();
     assert_eq!(
         skipped,
-        [3, 4],
-        "both turns make four progress calls, and only the first turn's opening status was sent"
+        [2, 3],
+        "both turns make three status calls, and only the first turn's opening status was sent"
     );
     assert!(
         !spans
@@ -626,17 +626,19 @@ async fn a_stopped_call_is_cancelled_however_close_it_was_to_its_limit() {
     }
 }
 
-fn paused_slack() -> String {
-    serve_http(|path, _, body| match path {
-        "/api/agents.sessions.setStatus" => {
-            response("429 Too Many Requests", "Retry-After: 7\r\n", b"")
-        }
-        "/api/chat.postMessage" => {
-            let post: Value = serde_json::from_str(body).expect("a post is JSON");
-            slack_answer(&json!({"ok": true, "channel": post["channel"], "ts": POSTED}))
-        }
-        other => panic!("the cooldown holds back every other call: {other}"),
-    })
+fn paused_slack(paused: &'static str) -> String {
+    serve_http(
+        move |path, _, body| match path.trim_start_matches("/api/") {
+            method if method == paused => {
+                response("429 Too Many Requests", "Retry-After: 7\r\n", b"")
+            }
+            "chat.postMessage" => {
+                let post: Value = serde_json::from_str(body).expect("a post is JSON");
+                slack_answer(&json!({"ok": true, "channel": post["channel"], "ts": POSTED}))
+            }
+            _ => slack_answer(&json!({"ok": true})),
+        },
+    )
 }
 
 #[test]
@@ -644,7 +646,7 @@ fn a_steer_acknowledgement_held_back_by_a_cooldown_is_counted_on_its_own_message
     let (provider, exported, _guard) = exporting();
     let runtime = tracing::dispatcher::get_default(message_traces::dispatched_runtime);
     runtime.block_on(async {
-        let driver = agent(&paused_slack()).driver();
+        let driver = slack(&paused_slack("reactions.add")).driver();
         let directory = temporary();
         let (broker, _observed) =
             stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
@@ -666,12 +668,12 @@ fn a_steer_acknowledgement_held_back_by_a_cooldown_is_counted_on_its_own_message
         ));
         model.wait_until_entered().await;
         tokio::time::timeout(Duration::from_secs(5), async {
-            while requests(&exported).is_empty() {
+            while ending(&exported, "reactions.add").is_none() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
-        .expect("the held turn's status starts the cooldown");
+        .expect("the held turn's reaction starts the cooldown");
         run_session(runner, route, inbound("next"), Arc::clone(&driver)).await;
         provider.force_flush().unwrap();
         let steered = exported
@@ -698,14 +700,20 @@ fn a_steer_acknowledgement_held_back_by_a_cooldown_is_counted_on_its_own_message
 
 #[tokio::test]
 async fn a_message_edit_held_back_by_a_cooldown_still_tells_the_model_it_was_ratelimited() {
-    let driver = agent(&paused_slack()).driver();
+    let (provider, exported, _guard) = exporting();
+    let driver = agent(&paused_slack("chat.update")).driver();
     driver
         .reply(&thread(), OutboundReply::text("hello"))
         .await
         .expect("the post is taken");
-    let status = driver.status().expect("the agent experience has a status");
-    status
-        .set(&target(), Status::Working)
+    let progress = crate::transport::MessageRef {
+        target: target(),
+        id: POSTED.to_owned(),
+    };
+    driver
+        .progress()
+        .expect("Slack edits its progress")
+        .finalize(&progress, &OutboundReply::text("answered"))
         .await
         .expect_err("Slack asks for a pause");
     let edited = driver
@@ -726,6 +734,13 @@ async fn a_message_edit_held_back_by_a_cooldown_still_tells_the_model_it_was_rat
         ),
         "{edited:?}"
     );
+    provider.force_flush().unwrap();
+    let edits = outcomes(&exported)
+        .into_iter()
+        .filter(|(method, _)| method == "chat.update")
+        .count();
+    assert_eq!(edits, 1, "the second edit was held back, not refused");
+    provider.shutdown().unwrap();
 }
 
 struct Stall {
@@ -799,7 +814,6 @@ async fn a_stalled_history_read_ends_as_a_timeout_at_the_turns_own_deadline() {
         vec![capability("cli-probe.upper")],
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     );
     let (broker, _observed) = stub_broker(directory.path(), vec![registered]).await;

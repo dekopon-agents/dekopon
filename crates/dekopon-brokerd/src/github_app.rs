@@ -4,6 +4,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use dekopon_broker::LoginFailure;
 use dekopon_core::Redacted;
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use reqwest::{
@@ -225,6 +226,7 @@ impl GithubAppCredential {
                 self.failed("signing", None);
                 RefreshError::Unavailable {
                     category: "signing",
+                    failure: LoginFailure::Permanent,
                 }
             })?;
         Ok(Redacted::new(format!(
@@ -236,7 +238,7 @@ impl GithubAppCredential {
     async fn mint(&self, now: OffsetDateTime) -> Result<CachedToken, RefreshError> {
         let jwt = self.jwt(now)?;
         let mut authorization = HeaderValue::try_from(format!("Bearer {}", jwt.expose()))
-            .map_err(|_invalid| self.unavailable("signing"))?;
+            .map_err(|_invalid| self.unavailable("signing", LoginFailure::Permanent))?;
         authorization.set_sensitive(true);
         let mut request = self
             .client
@@ -266,10 +268,10 @@ impl GithubAppCredential {
             return Err(RefreshError::ReauthorizationRequired);
         }
         if status.is_server_error() {
-            return Err(self.unavailable("token-endpoint-unavailable"));
+            return Err(self.unavailable("token-endpoint-unavailable", LoginFailure::Unanswered));
         }
         if !status.is_success() {
-            return Err(self.unavailable("token-endpoint-rejected"));
+            return Err(self.unavailable("token-endpoint-rejected", LoginFailure::Refused));
         }
         let mut body = Vec::with_capacity(4096);
         while let Some(chunk) = response
@@ -278,29 +280,32 @@ impl GithubAppCredential {
             .map_err(|error| self.transport(&error))?
         {
             if body.len() + chunk.len() > MAX_TOKEN_RESPONSE_BYTES {
-                return Err(self.unavailable("token-endpoint-protocol"));
+                return Err(self.unavailable("token-endpoint-protocol", LoginFailure::Permanent));
             }
             body.extend_from_slice(&chunk);
         }
-        let minted = serde_json::from_slice::<AccessTokenResponse>(&body)
-            .map_err(|_decode| self.unavailable("token-endpoint-protocol"))?;
-        let expires_at = OffsetDateTime::parse(&minted.expires_at, &Rfc3339)
-            .map_err(|_parse| self.unavailable("token-endpoint-protocol"))?;
+        let minted = serde_json::from_slice::<AccessTokenResponse>(&body).map_err(|_decode| {
+            self.unavailable("token-endpoint-protocol", LoginFailure::Permanent)
+        })?;
+        let expires_at = OffsetDateTime::parse(&minted.expires_at, &Rfc3339).map_err(|_parse| {
+            self.unavailable("token-endpoint-protocol", LoginFailure::Permanent)
+        })?;
         Ok(CachedToken {
             token: minted.token,
             renew_at: expires_at - RENEW_BEFORE_EXPIRY,
         })
     }
 
-    fn unavailable(&self, category: &'static str) -> RefreshError {
+    fn unavailable(&self, category: &'static str, failure: LoginFailure) -> RefreshError {
         self.failed(category, None);
-        RefreshError::Unavailable { category }
+        RefreshError::Unavailable { category, failure }
     }
 
     fn transport(&self, error: &reqwest::Error) -> RefreshError {
         self.failed("transport", Some(error));
         RefreshError::Unavailable {
             category: "transport",
+            failure: LoginFailure::Unanswered,
         }
     }
 
@@ -353,6 +358,7 @@ mod tests {
 
     use crate::secrets::RefreshError;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use dekopon_broker::LoginFailure;
     use dekopon_test_support::{CaptureLayer, LoopbackServer, Record};
     use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -663,14 +669,16 @@ mod tests {
 
     #[tokio::test]
     async fn github_app_mint_failures_other_than_401_are_transient() {
-        for (response, category) in [
+        for (response, category, failure) in [
             (
                 status_response("503 Service Unavailable", "{}"),
                 "token-endpoint-unavailable",
+                LoginFailure::Unanswered,
             ),
             (
                 status_response("201 Created", r#"{"token":"#),
                 "token-endpoint-protocol",
+                LoginFailure::Permanent,
             ),
             (
                 status_response(
@@ -678,6 +686,7 @@ mod tests {
                     &serde_json::json!({"token": TOKEN, "expires_at": "soon"}).to_string(),
                 ),
                 "token-endpoint-protocol",
+                LoginFailure::Permanent,
             ),
         ] {
             let server = LoopbackServer::once(&response);
@@ -685,7 +694,7 @@ mod tests {
                 .resolve()
                 .await
                 .expect_err("the mint fails");
-            assert_eq!(error, RefreshError::Unavailable { category });
+            assert_eq!(error, RefreshError::Unavailable { category, failure });
             server.join();
         }
     }
@@ -708,7 +717,8 @@ mod tests {
             assert!(matches!(
                 error,
                 RefreshError::Unavailable {
-                    category: "token-endpoint-rejected"
+                    category: "token-endpoint-rejected",
+                    failure: LoginFailure::Refused,
                 }
             ));
             let events = capture.events_where("dekopon_brokerd::github_app", &[]);

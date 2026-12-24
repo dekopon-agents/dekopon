@@ -71,8 +71,9 @@ sessions:
 shutdownGraceMs: 120000
 
 # Optional token budget. A model call that would exceed it is refused before it is sent, and the
-# reply says why and when to try again. Budgets live in memory: without `metering.restore` (which
-# needs `telemetry`) every restart starts the window empty.
+# reply says why and when to try again. A job refused partway gets one last call past the budget to
+# answer with what it has. Budgets live in memory: without `metering.restore` (which needs
+# `telemetry`) every restart starts the window empty.
 metering:
   budgets:
     conditional-writer:

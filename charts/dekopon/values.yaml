@@ -132,19 +132,18 @@ broker:
             type: service
             principal: dekopon-pod
       serverLimits:
-        # A present section requires every field. These are the daemon's own defaults.
+        # The daemon's own defaults.
         maxFrameBytes: 2097152
         ioTimeoutMs: 30000
         maxConnections: 64
         shutdownGraceMs: 120000
       hostLimits:
-        # Unlike serverLimits, hostLimits defaults field by field: everything omitted here keeps
-        # the daemon's own value.
         # maxMemoryBytes bounds one invocation's store (64 MiB by default). maxTotalMemoryBytes
         # bounds all of them together: each store is charged as its guest memory grows, up to its
-        # high-water mark, and released when the store drops. A grow past the remaining budget is
-        # refused and the invocation fails with host-memory-budget instead of OOM-killing the pod.
-        # 256 MiB leaves the rest of the limit below to the broker process and Cranelift.
+        # high-water mark, and released when the store drops. A buffered HTTP response body is
+        # charged too, until the component's next host call. A grow or a body past the remaining
+        # budget is refused and the invocation fails with host-memory-budget instead of OOM-killing
+        # the pod. 256 MiB leaves the rest of the limit below to the broker process and Cranelift.
         maxTotalMemoryBytes: 268435456
     existingSecret: ""
     # Key containing the complete broker.yaml document. Store bare tokens under separate keys.
@@ -194,10 +193,9 @@ broker:
     existingSecret: ""
     existingSecretKey: chatgpt-auth.json
     # File name inside the credential directory, and therefore the leaf your secret map entry's
-    # authFile must name. `save_credentials` derives its temporary sibling by REPLACING this
-    # extension — chatgpt-auth.json becomes chatgpt-auth.tmp-<pid> — and renames over the target, so
-    # the broker needs write access to the directory, not just the file. dekopon-brokerd refuses to
-    # start when that directory is not owner-only and writable.
+    # authFile must name. The broker writes a temporary sibling, chatgpt-auth.json.tmp-private-…, and
+    # renames it over the target, so it needs write access to the directory, not just the file.
+    # dekopon-brokerd refuses to start when that directory is not owner-only and writable.
     fileName: chatgpt-auth.json
     # Single path segment, joined onto paths.stateDir. It is not a free path on purpose: the
     # credential must live on the claim, and a full path could be pointed at an emptyDir. It must
@@ -413,8 +411,7 @@ gateway:
   #
   # `dekopon-gatewayd auth chatgpt login` is a device-authorization flow: it prints a URL and waits for a
   # human with a browser. Nothing in a pod can do that, so a `kind: chatgptSubscription` model has
-  # to be handed a credential exported from a local login — `dekopon-gatewayd auth chatgpt export`, which
-  # lands with the auth-export change.
+  # to be handed a credential exported from a local login — `dekopon-gatewayd auth chatgpt export`.
   #
   # This is the one file the chart writes that the daemon then OWNS. The refresh token rotates on
   # every refresh and the rotated record is written back atomically, so the copy in your vault is a
@@ -435,9 +432,9 @@ gateway:
     inline: ""
     existingSecret: ""
     existingSecretKey: chatgpt-auth.json
-    # File name inside the credential directory. `save_credentials` derives its temporary sibling
-    # by REPLACING this extension — chatgpt-auth.json becomes chatgpt-auth.tmp-<pid> — and renames
-    # over the target, so the daemon needs write access to the directory, not just the file.
+    # File name inside the credential directory. The gateway writes a temporary sibling,
+    # chatgpt-auth.json.tmp-private-…, and renames it over the target, so it needs write access to
+    # the directory, not just the file.
     fileName: chatgpt-auth.json
     # Single path segment, joined onto paths.stateDir. It is not a free path on purpose: the
     # credential must land on the claim, and a full path could be pointed at an emptyDir.
@@ -452,8 +449,8 @@ gateway:
     # container's arguments.
     reseed: false
 
-  # The gateway's conversation journal (dekopon-gatewayd `sessions.journal`), a directory on the state
-  # claim so windows survive a reschedule. Point `sessions.journal.path` at mountPath.
+  # The gateway's conversation journal (dekopon-gatewayd `sessions.memory`), a directory on the state
+  # claim so windows survive a reschedule. Point `sessions.memory.path` at mountPath.
   journal:
     enabled: false
     subdir: gateway-journal
@@ -466,9 +463,10 @@ gateway:
     subdir: gateway-assets
     mountPath: /var/lib/dekopon-gatewayd/assets
 
-  # The gateway's wake store (dekopon-gatewayd `sessions.wakes.path`), a directory on the state claim
+  # The gateway's wake store (dekopon-gatewayd `sessions.durable`), a directory on the state claim
   # beside the journal and never inside it: the journal adopts every *.jsonl in its directory.
-  # Point `sessions.wakes.path` at a file under mountPath, such as <mountPath>/wakes.jsonl.
+  # Point `sessions.durable.path` at <mountPath>/state.sqlite, a SQLite file the gateway creates.
+  # Never name it wakes.jsonl: the gateway imports a file of that name as an old wake log.
   wakes:
     enabled: false
     subdir: gateway-wakes
@@ -525,9 +523,9 @@ gateway:
 # fails the hook and the old pod keeps serving. The candidate ConfigMaps must already hold the
 # files about to be applied when the hook runs: under Argo CD that means a second set of
 # ConfigMaps synced ahead of the Job, since the live ones change only after it. `check` with
-# `--probe` sends one short completion to the vendor of every API-key model that is absent from or
-# different in `gateway.againstConfigMap`, reading its apiKeyEnv from `env`; subscription and
-# proxy-only models are reported as not probed. Off by default.
+# `--probe` sends one short completion to each OpenRouter model, reading its apiKeyEnv from `env`,
+# and reports a model of any other kind as not probed. With `gateway.againstConfigMap` it skips a
+# model whose request settings and routes that configuration already has. Off by default.
 configCheck:
   enabled: false
   broker:
@@ -549,7 +547,7 @@ configCheck:
     # Candidate skills, the same shape as gateway.skills, mounted at paths.skillsDir/<skill>.
     # Required when an agent in the catalog mounts skills: the catalog check reads them.
     skills: {}
-    # Live gatewayd.d passed as --against. Empty probes every API-key model.
+    # Live gatewayd.d passed as --against. Empty probes every OpenRouter model.
     againstConfigMap: ""
   # Environment for the gateway check: the apiKeyEnv variable of each model it probes.
   env: []

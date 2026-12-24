@@ -3,7 +3,7 @@ use crate::{
     error::AuthError,
     http::Progress,
     mock::{MockResponse, MockServer, ModelCall},
-    model::{ModelKey, assistant_message},
+    model::{LiveText, ModelKey, assistant_message},
     stream::ModelText,
 };
 use serde_json::json;
@@ -267,6 +267,54 @@ async fn a_stream_failure_after_observed_text_ends_the_call() {
         Err(InferenceError::Protocol(ProtocolFailure::MissingTerminal))
     ));
     assert_eq!(call.text, ["partial"]);
+    assert_eq!(server.connections(), 2);
+}
+
+fn hidden_call() -> ModelCall {
+    ModelCall {
+        live_text: LiveText::Hidden,
+        ..ModelCall::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_failure_after_hidden_text_repeats_the_same_request() {
+    for broken in [
+        MockResponse::sse(PARTIAL),
+        MockResponse::sse(&format!("{PARTIAL}{ANSWER}")).interrupted_at(PARTIAL.len()),
+    ] {
+        let server = MockServer::start(vec![broken, MockResponse::sse(ANSWER)]);
+        let mut call = hidden_call();
+        let turn = call
+            .run(&compatible(&server), &control(30), &[2])
+            .await
+            .unwrap();
+        assert_eq!(turn.content.as_deref(), Some("done"));
+        assert_eq!(call.text, ["partial", "done"]);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hidden_text_lost_past_the_retry_limit_ends_the_call_without_announcing_a_retry() {
+    let body = format!("{PARTIAL}{PARTIAL}");
+    let (answer, _ready, release) = MockResponse::sse(&body).stalled_after(PARTIAL.len());
+    let server = MockServer::start(vec![failure(503), answer, MockResponse::sse(ANSWER)]);
+    let client = compatible(&server);
+    let control = control(600);
+    let mut call = hidden_call();
+    let trace = call.trace.clone();
+    let (result, ()) = tokio::join!(call.run(&client, &control, &[2]), async {
+        while trace.field("timing.first_event_ms").is_none() {
+            tokio::task::yield_now().await;
+        }
+        time::advance(RETRY_BUDGET).await;
+        release.send(()).unwrap();
+    });
+    assert!(result.unwrap_err().allows_failover());
+    assert_eq!(call.retries.len(), 1);
     assert_eq!(server.connections(), 2);
 }
 
@@ -650,5 +698,43 @@ async fn only_unframed_truncation_retries_with_the_stream_delay() {
             ))
         ));
         assert_eq!(server.connections(), 1);
+    }
+}
+
+#[tokio::test]
+async fn blank_reasoning_details_are_not_first_content() {
+    for (delta, content) in [
+        (serde_json::json!({"role":"assistant","content":""}), false),
+        (
+            serde_json::json!({"reasoning":"","reasoning_details":[{"type":"reasoning.text","text":""}]}),
+            false,
+        ),
+        (
+            serde_json::json!({"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"}]}),
+            false,
+        ),
+        (
+            serde_json::json!({"reasoning_details":[{"type":"reasoning.summary","summary":"First"}]}),
+            true,
+        ),
+        (serde_json::json!({"reasoning_content":"First"}), true),
+        (
+            serde_json::json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"run","arguments":""}}]}),
+            true,
+        ),
+    ] {
+        let chunk = serde_json::json!({"model":"vendor/model","choices":[{"delta":delta}]});
+        let server = MockServer::start(vec![MockResponse::sse(&format!(
+            "data: {chunk}\n\ndata: malformed\n\n"
+        ))]);
+        let mut call = crate::mock::ModelCall::default();
+        call.generate(&compatible(&server), &control(20))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            call.trace.field("timing.first_content_ms").is_some(),
+            content,
+            "{chunk}"
+        );
     }
 }

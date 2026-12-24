@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths:
       - ".cargo/**"
+      - ".github/scripts/optimized_lock.py"
       - ".github/workflows/wasmtime-optimization.yml"
       - "Cargo.lock"
       - "Cargo.toml"
@@ -47,7 +48,9 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - name: Select the optimized dependency lock
-        run: cp .cargo/wasmtime-optimization.lock Cargo.lock
+        run: |
+          python3 -B .github/scripts/optimized_lock.py
+          cp .cargo/wasmtime-optimization.lock Cargo.lock
       - name: Cache optimized dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -60,7 +63,7 @@ jobs:
           set -euo pipefail
           spec=$(python3 -c 'import tomllib; p = tomllib.load(open(".cargo/wasmtime-optimization.toml", "rb"))["patch"]["crates-io"]["wasmtime"]; print("git+" + p["git"] + "?rev=" + p["rev"] + "#wasmtime")')
           cargo --config .cargo/wasmtime-optimization.toml tree --locked -p "$spec"
-      - name: Fetch exact standalone-provider test fixtures
+      - name: Fetch released provider fixtures and build the gateway's two
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Test optimized broker and component host
         run: cargo --config .cargo/wasmtime-optimization.toml test --locked -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd --all-features

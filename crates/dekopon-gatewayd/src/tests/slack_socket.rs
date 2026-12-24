@@ -325,7 +325,8 @@ async fn a_slack_envelope_is_acknowledged_before_its_session_posts_a_markdown_an
         .expect("the answer was posted to chat");
     let body = serde_json::from_str::<Value>(&posted.1).expect("post body is JSON");
     assert_eq!(body["blocks"][0]["type"], "markdown");
-    assert_eq!(body["blocks"][0]["text"], answer_text);
+    assert_eq!(body["blocks"][0]["text"], "**Puñeta** is *vulgar*.\n\n");
+    assert_eq!(body["blocks"][1]["type"], "table");
     assert_eq!(body["text"], answer_text);
     assert_eq!(body["channel"], "d0123abc");
     assert!(body.get("thread_ts").is_none(), "{body}");
@@ -388,6 +389,64 @@ async fn a_disconnected_or_silent_slack_socket_is_replaced_by_a_fresh_one() {
                 .count(),
             2,
             "{case}: the first socket must be replaced rather than held"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_reconnect_stops_when_the_bot_token_was_revoked() {
+    let first = spawn_socket_mock(vec![
+        json!({"type": "disconnect", "reason": "refresh_requested"}),
+    ]);
+    let healthy = slack_handler(vec![first.url.clone()]);
+    let logins = std::sync::atomic::AtomicUsize::new(0);
+    let http = spawn_http_mock(move |path, body| {
+        if path == "/api/auth.test" && logins.fetch_add(1, Ordering::SeqCst) > 0 {
+            return json!({"ok": false, "error": "account_inactive"});
+        }
+        healthy(path, body)
+    });
+    let mut transport =
+        crate::transport::recovery::RecoveringTransport::new(Box::new(slack(&http.base)));
+    transport.connect().await.expect("slack transport connects");
+
+    let error = tokio::time::timeout(Duration::from_secs(10), transport.next())
+        .await
+        .expect("a revoked bot token is not retried")
+        .expect_err("the app token alone does not make a connection");
+    assert!(
+        matches!(&error, TransportError::Service { code } if code == "account_inactive"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn only_a_refused_token_is_final() {
+    let slack = slack("http://127.0.0.1:9");
+    let telegram = telegram("http://127.0.0.1:9");
+    let cases: [(&dyn ChatTransport, &str, bool); 14] = [
+        (&slack, "account_inactive", false),
+        (&slack, "invalid_auth", false),
+        (&slack, "not_allowed_token_type", false),
+        (&slack, "not_authed", false),
+        (&slack, "token_expired", false),
+        (&slack, "token_revoked", false),
+        (&slack, "ratelimited", true),
+        (&slack, "internal_error", true),
+        (&slack, "http-503", true),
+        (&telegram, "http-401", false),
+        (&telegram, "http-404", false),
+        (&telegram, "http-409", true),
+        (&telegram, "http-429", true),
+        (&telegram, "http-502", true),
+    ];
+    for (transport, code, retryable) in cases {
+        let error = TransportError::Service { code: code.into() };
+        assert_eq!(
+            transport.retryable(&error),
+            retryable,
+            "{}: {code}",
+            transport.name()
         );
     }
 }

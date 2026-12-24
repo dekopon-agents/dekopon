@@ -391,7 +391,10 @@ def build(root, args):
     target_dir, helpers, loader_dirs, dynamic, package_env = cargo_runtime(root, metadata, messages,
                                                                         binaries.values())
     fixture_env, fixtures = fixture_paths(root, broker, bool(args.binary))
-    fixtures.update(files_from_git(root, "examples/providers/*.wasm"))
+    fixtures.update(files_from_git(root, "examples/providers/*.wasm"), profile.BUILT_FIXTURES)
+    missing = sorted(name for name in profile.BUILT_FIXTURES if not (root / name).is_file())
+    if missing:
+        raise Error(f"missing {', '.join(missing)}; run {profile.FETCH_COMMAND}")
     manifest = {"version": VERSION, "identity": identity(root), "checkout": str(root),
                 "venue": venue(root), "selection": list(profile.SELECTION), "partial": bool(args.binary),
                 "target_dir": target_dir, "rust_lib": rustc_output(root, "--print", "target-libdir"),

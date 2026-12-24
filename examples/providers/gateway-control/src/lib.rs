@@ -36,12 +36,12 @@ struct Command {
 
 #[derive(Subcommand)]
 enum Resource {
-    /// Inspect the agent, delegate a task or message a running subagent. `dekopon agent models` lists names in one gateway request
+    /// Inspect the agent, delegate a task or message a running subagent or the agent that started you. `dekopon agent models` lists names in one gateway request
     Agent {
         #[command(subcommand)]
         operation: AgentOperation,
     },
-    /// Read and update personal settings
+    /// Set a template for the line under your answers in this conversation, or change personal settings
     Settings {
         #[command(subcommand)]
         operation: SettingsOperation,
@@ -59,21 +59,24 @@ enum AgentOperation {
     Models,
     /// Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = format!(
-        "Start it with & to message it while it runs. Use jobs to find its job number.\n\nExample: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\n{MODELS_HINT}"
+        "Start it with & to message it while it runs. Use jobs to find its job number.\nEnd your script, and it can ask you a question. A script that waits for it has the answer sooner, but can't be asked anything.\n\nExample: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
-    /// Send a message to a running subagent
+    /// Send a message to a running subagent, or to the agent that started you
     #[command(
-        after_help = "It reads the message at its next step. A script it is running finishes first.\nA message costs less than a new subagent, which would start without what this one has learned.\n\nExample: dekopon agent message 3 \"wrap it up\""
+        after_help = "It reads the message at its next step. A script it is running finishes first.\nA message costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\""
     )]
     Message(MessageInput),
 }
 
 #[derive(Subcommand)]
 enum SettingsOperation {
-    /// Show the effective settings, defaults and field schema
+    /// Show the line template, its variables and a sample. In a Slack direct message, also show personal settings
     Show,
-    /// Set or reset settings using the table schema
+    /// Set or reset the line template for this conversation. In a Slack direct message, also personal settings
+    #[command(
+        after_help = "footerTemplate is the line under your answers in this conversation. It lasts until the gateway restarts and wins over a saved footer. dekopon settings show lists its variables.\n\nSet it:\n  dekopon settings patch --json '{\"set\":{\"footerTemplate\":\"{{ total|int }} s{% if first_token > 5 %} 🐌 slow start{% endif %}\"}}'\nClear it:\n  dekopon settings patch --json '{\"reset\":[\"footerTemplate\"]}'\nAdd \"preview\":true beside set to see a sample without setting it."
+    )]
     Patch {
         /// JSON object containing set and reset members
         #[arg(long)]
@@ -84,8 +87,7 @@ enum SettingsOperation {
 impl Provider for Control {
     const ID: &'static str = "gateway-control";
     const COMMAND_WORDS: &'static [&'static str] = &["dekopon"];
-    const DESCRIPTION: &'static str =
-        "Inspect the agent, delegate tasks, message subagents and manage personal settings";
+    const DESCRIPTION: &'static str = "Inspect the agent, delegate tasks, message subagents, set the line under answers and manage personal settings";
     type Args = Command;
     type Capabilities = (
         Inspect,
@@ -179,7 +181,7 @@ struct ReadSettings;
 impl Capability for ReadSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.read";
-    const DESCRIPTION: &'static str = "Read the described schema and the user's effective settings";
+    const DESCRIPTION: &'static str = "Read the conversation's answer line template and, in a Slack direct message, the user's effective settings";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;
@@ -208,7 +210,7 @@ struct PatchSettings;
 impl Capability for PatchSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.patch";
-    const DESCRIPTION: &'static str = "Set or reset fields on the user's personal settings table";
+    const DESCRIPTION: &'static str = "Set or reset the conversation's answer line template or, in a Slack direct message, the user's personal settings";
     const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = PatchInput;
@@ -282,6 +284,7 @@ enum Reply {
     Json,
     Answer,
     Message,
+    Question,
     Models,
 }
 
@@ -296,14 +299,27 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
                 | HttpErrorCode::ResponseTooLarge
                 | HttpErrorCode::Internal),
             ) => ControlError::Uncertain(code),
+            (
+                Reply::Question,
+                code @ (HttpErrorCode::Timeout
+                | HttpErrorCode::Protocol
+                | HttpErrorCode::ResponseTooLarge
+                | HttpErrorCode::Internal),
+            ) => ControlError::UncertainQuestion(code),
             (Reply::Answer, HttpErrorCode::Denied) => ControlError::SpawnDenied,
-            (Reply::Message, HttpErrorCode::Denied) => ControlError::MessageDenied,
+            (Reply::Message | Reply::Question, HttpErrorCode::Denied) => {
+                ControlError::MessageDenied
+            }
             (_, code) => ControlError::Request(code),
         })?;
     if response.status != 200 {
-        return Err(match reply {
-            Reply::Json | Reply::Route | Reply::Config => ControlError::Refused(response.status),
-            Reply::Answer | Reply::Message | Reply::Models => spawn::refusal(response),
+        return Err(match (reply, response.status) {
+            (Reply::Route | Reply::Config, status) | (Reply::Json, status @ 503) => {
+                ControlError::Refused(status)
+            }
+            (Reply::Json | Reply::Answer | Reply::Message | Reply::Question | Reply::Models, _) => {
+                spawn::refusal(response)
+            }
         });
     }
     render(reply, &response.body, out)
@@ -333,7 +349,9 @@ fn render(reply: Reply, body: &[u8], out: &mut impl io::Write) -> Result<(), Con
                 serde_json::from_slice::<models::Listing>(body).map_err(ControlError::Listing)?;
             return write!(out, "{listing}").map_err(output);
         }
-        Reply::Json | Reply::Message | Reply::Answer => out.write_all(body).map_err(output)?,
+        Reply::Json | Reply::Message | Reply::Question | Reply::Answer => {
+            out.write_all(body).map_err(output)?
+        }
     }
     out.write_all(b"\n").map_err(output)
 }
@@ -354,6 +372,7 @@ enum ControlError {
     EmptyMessage,
     LongMessage,
     Uncertain(HttpErrorCode),
+    UncertainQuestion(HttpErrorCode),
     Inspection(serde_json::Error),
     OperationRefused(u16, String),
     Output(io::ErrorKind),
@@ -369,9 +388,9 @@ impl fmt::Display for ControlError {
                 "the broker could not send the gateway control request: {code}"
             ),
             Self::SpawnDenied => f.write_str(MODELS_HINT),
-            Self::MessageDenied => {
-                f.write_str("use jobs to check progress while you wait for the answer")
-            }
+            Self::MessageDenied => f.write_str(
+                "check a subagent with jobs, or put a question for the agent that started you in your final answer",
+            ),
             Self::Listing(error) => write!(f, "could not read the gateway model list: {error}"),
             Self::InvalidModel => {
                 f.write_str("model must match [a-z0-9][a-z0-9._-]* and be at most 64 bytes")
@@ -388,6 +407,10 @@ impl fmt::Display for ControlError {
             Self::Uncertain(code) => write!(
                 f,
                 "the message may or may not have been sent: {code}; check jobs before sending again"
+            ),
+            Self::UncertainQuestion(code) => write!(
+                f,
+                "the question may or may not have been sent: {code}; carry on, and put it in your final answer if no answer comes"
             ),
             Self::Inspection(error) => write!(
                 f,
@@ -408,9 +431,11 @@ impl Failure for ControlError {
     fn code(&self) -> Code {
         Code::new(match self {
             Self::Endpoint(_) | Self::Build(_) => "invalid-endpoint",
-            Self::Uncertain(_) | Self::Request(_) | Self::SpawnDenied | Self::MessageDenied => {
-                "http-failed"
-            }
+            Self::Uncertain(_)
+            | Self::UncertainQuestion(_)
+            | Self::Request(_)
+            | Self::SpawnDenied
+            | Self::MessageDenied => "http-failed",
             Self::Listing(_) => "invalid-response",
             Self::InvalidModel
             | Self::Input(_)

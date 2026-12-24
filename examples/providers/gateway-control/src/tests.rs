@@ -123,16 +123,19 @@ impl Port for Gateway {
     }
 
     fn send(&mut self, request: Request) -> Result<Response, HttpError> {
-        if request.method == "GET" {
+        if request.uri.ends_with("/v1/settings") {
+            assert_eq!(request.method, "PATCH");
+            assert_eq!(request.body, b"{}");
+        } else if request.method == "GET" {
             assert_eq!(request.uri, "https://gateway.example/control/v1/subagents");
             assert!(request.headers.is_empty());
             assert!(request.body.is_empty());
-        } else if request.uri.ends_with("/message/3") {
+        } else if let Some(job) = request
+            .uri
+            .strip_prefix("https://gateway.example/control/v1/arrivals/message/")
+        {
             assert_eq!(request.method, "POST");
-            assert_eq!(
-                request.uri,
-                "https://gateway.example/control/v1/arrivals/message/3"
-            );
+            assert!(matches!(job, "0" | "3" | "3.482913"), "{job}");
             assert_eq!(
                 request.headers,
                 [Header::text("content-type", "application/json").unwrap()]
@@ -220,6 +223,76 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
         });
         assert_eq!(result.status, exit);
         assert_eq!(result.stderr, format!("{}\n", expected.unwrap_or(reason)));
+    }
+}
+
+#[test]
+fn a_refused_settings_patch_prints_the_gateways_reason() {
+    for (status, reason, exit, expected) in [
+        (
+            400,
+            "unknown variable frist_token; use model",
+            2,
+            "unknown variable frist_token; use model",
+        ),
+        (
+            403,
+            "only footerTemplate here",
+            1,
+            "only footerTemplate here",
+        ),
+        (
+            413,
+            "the patch is over 4096 bytes",
+            1,
+            "the patch is over 4096 bytes",
+        ),
+        (404, "", 1, "gateway request failed with HTTP status 404"),
+        (503, "", 1, "gateway request failed with HTTP status 503"),
+    ] {
+        let result = provider::with_port(Gateway { status, reason }, || {
+            provider::invoke_native::<Control>(
+                "gateway-control.settings.patch",
+                r#"{"json":"{}"}"#,
+                NativeStdio {
+                    stdin: None,
+                    stdout: Box::new(io::sink()),
+                },
+            )
+        });
+        assert_eq!(result.status, exit);
+        assert_eq!(result.stderr, format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn settings_help_shows_how_to_set_clear_and_preview_a_line_template() {
+    for (args, phrases) in [
+        (
+            &["settings", "--help"][..],
+            &["the line under your answers in this conversation"][..],
+        ),
+        (&["settings", "show", "--help"], &["variables", "sample"]),
+        (
+            &["settings", "patch", "--help"],
+            &[
+                "until the gateway restarts",
+                r#"'{"set":{"footerTemplate":"#,
+                r#"'{"reset":["footerTemplate"]}'"#,
+                r#""preview":true"#,
+            ],
+        ),
+    ] {
+        let CommandRunOutcome::Rendered {
+            stdout, status: 0, ..
+        } = propose(args, false)
+        else {
+            panic!("expected settings help");
+        };
+        print!("{stdout}");
+        for phrase in phrases {
+            assert!(stdout.contains(phrase), "{stdout}");
+        }
     }
 }
 
@@ -375,10 +448,27 @@ fn native_models_passes_on_the_gateway_hint_outside_a_turn_or_job() {
 fn message_help_explains_the_cost_and_its_example_queues_by_default() {
     for (args, wanted) in [
         (&["--help"][..], "message a running subagent"),
+        (&["--help"], "or the agent that started you"),
         (&["agent", "spawn", "--help"], "Start it with &"),
+        (
+            &["agent", "spawn", "--help"],
+            "A script that waits for it has the answer sooner, but can't be asked anything.",
+        ),
         (
             &["agent", "message", "--help"],
             "that reply's tokens are lost",
+        ),
+        (
+            &["agent", "message", "--help"],
+            "0 is the agent that started you",
+        ),
+        (
+            &["agent", "message", "--help"],
+            "3.482913 is only the one whose question shows 3.482913",
+        ),
+        (
+            &["agent", "message", "--help"],
+            "While the script waits for a subagent, that one can't ask, and a question from any other waits too.",
         ),
     ] {
         let CommandRunOutcome::Rendered {
@@ -389,6 +479,12 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         };
         println!("{stdout}");
         assert!(stdout.contains(wanted), "{stdout}");
+    }
+    for to in ["3", "3.10"] {
+        assert!(matches!(
+            propose(&["agent", "message", to, "r-7313"], false),
+            CommandRunOutcome::Proposed { input, .. } if input["job"] == to
+        ));
     }
     let mut args = vec!["agent", "message", "3", "wrap it up"];
     for steer in [false, true] {
@@ -404,31 +500,54 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
             panic!("no message proposal")
         };
         assert_eq!(capability.as_str(), "gateway-control.agent.message");
-        assert_eq!(input, json!({"job":3,"text":"wrap it up","steer":steer}));
+        assert_eq!(input, json!({"job":"3","text":"wrap it up","steer":steer}));
         assert!(secret_use.is_none());
     }
-    for job in ["0", "-1", "3/a", "3?"] {
-        assert!(matches!(
-            propose(&["agent", "message", job, "hi"], false),
-            CommandRunOutcome::Rendered { status: 2, .. }
-        ));
+    let question = propose(&["agent", "message", "0", "which release?"], false);
+    assert!(matches!(
+        question,
+        CommandRunOutcome::Proposed { input, .. }
+            if input == json!({"job":"0","text":"which release?","steer":false})
+    ));
+    for job in [
+        "-1", "+1", "00", "01", "3/a", "3?", "3.", "3./a", ".1", "0.1", "1.0", "1.01", "1.+1",
+        "3.1.1",
+    ] {
+        let CommandRunOutcome::Rendered {
+            stderr, status: 2, ..
+        } = propose(&["agent", "message", job, "hi"], false)
+        else {
+            panic!("{job} is not an address")
+        };
+        assert!(
+            job == "-1" || stderr.contains("copy the number as shown, such as 3, 3.482913 or 0"),
+            "{stderr}"
+        );
     }
 }
 
 #[test]
 fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
     let reason = "job 3 has finished; read it with jobs --result 3";
-    for (status, expected) in [
-        (409, reason),
+    for (job, status, expected) in [
+        ("3", 409, reason),
+        ("3.482913", 409, reason),
         (
+            "3",
             0,
             "the message may or may not have been sent: timeout; check jobs before sending again",
+        ),
+        ("0", 409, reason),
+        (
+            "0",
+            0,
+            "the question may or may not have been sent: timeout; carry on, and put it in your final answer if no answer comes",
         ),
     ] {
         let result = provider::with_port(Gateway { status, reason }, || {
             provider::invoke_native::<Control>(
                 "gateway-control.agent.message",
-                r#"{"job":3,"text":"wrap it up"}"#,
+                &json!({"job":job,"text":"wrap it up"}).to_string(),
                 NativeStdio {
                     stdin: None,
                     stdout: Box::new(io::sink()),

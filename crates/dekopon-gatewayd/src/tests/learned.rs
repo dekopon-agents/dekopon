@@ -59,7 +59,6 @@ fn listing(name: &str, grants: &[&str]) -> ResponseEnvelope {
         grants.iter().map(|id| capability(id)).collect(),
         vec!["turso".to_owned()],
         BTreeMap::new(),
-        None,
         Some(name.parse().unwrap()),
     )
 }
@@ -161,6 +160,7 @@ fn endpoint(broker: &BrokerFixture) -> ResolvedBroker {
         socket_path: broker.socket().to_owned(),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     }
 }
 

@@ -107,7 +107,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     for (index, version) in ["next", "newer"].into_iter().enumerate() {
         document["models"][0]["model"] = json!(version);
         write_config(root.path(), &document);
-        reconcile_to_prepare(&mut gateway, &mut broker).await;
+        reconcile_to_observe(&mut gateway, &mut broker).await;
         let selected = gateway.route_for_test(&message("after")).unwrap();
         assert!(!Arc::ptr_eq(&selected.model, &old_model));
         runner
@@ -218,21 +218,21 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     let old = Arc::downgrade(&first);
     document["models"][0]["model"] = json!("second");
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
     document["routes"][0]["steering"] = json!("boundary");
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
     document["models"][0]["authFile"] = json!(next_path);
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let next = configured.chatgpt_credential(Some(&next_path)).unwrap();
     assert!(!Arc::ptr_eq(&first, &next));
     drop(first);
@@ -241,149 +241,45 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     assert_eq!(configured.credential_owners_for_test(), 1);
 }
 
-fn is_prepare(request: &RequestEnvelope) -> bool {
-    matches!(request.request, BrokerRequest::PrepareGeneration { .. })
-}
-
-// The paused clock advances by itself when the runtime idles, so the bound is on the wall clock.
-async fn yield_until(what: &str, mut reached: impl FnMut() -> bool) {
-    let bound = std::time::Instant::now() + Duration::from_secs(60);
-    while !reached() {
-        assert!(
-            std::time::Instant::now() < bound,
-            "gave up waiting until {what}"
-        );
-        tokio::task::yield_now().await;
+#[tokio::test]
+async fn a_message_waiting_when_its_route_is_removed_never_runs() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let config = resolved(directory.path(), &document(directory.path())).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let (broker, mut observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = InterruptibleModel::new([answer("first answer")]);
+    let driver = Arc::new(RecordingDriver::default());
+    let generation =
+        crate::gateway::CurrentGeneration::boot(Arc::clone(&routes), Arc::new(Vec::new()));
+    let gateway = crate::gateway::Gateway::serving(
+        runner_with(broker, Arc::new(Arc::clone(&models)), 4),
+        generation.clone(),
+        Arc::default(),
+        Arc::new(BTreeMap::from([(
+            "dev".to_owned(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )])),
+    );
+    let mut sessions = tokio::task::JoinSet::new();
+    let mut follow_pending = crate::follow::Debounce::default();
+    gateway.dispatch(&mut sessions, &mut follow_pending, message("first"));
+    models.wait_until_entered().await;
+    let mut waiting = message_from("drn:tel:number::999", "");
+    waiting.assets = vec![pending("photo.png", "image/png", 12)];
+    gateway.dispatch(&mut sessions, &mut follow_pending, waiting);
+    generation.replace_routes_for_test(Arc::new(RoutingTable::default()));
+    models.release();
+    while let Some(result) = sessions.join_next().await {
+        result.unwrap();
     }
-}
-
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn collected_media_never_crosses_a_removed_or_replaced_route() {
-    use dekopon_broker_protocol::{
-        BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
-    };
-    use dekopon_test_support::BrokerFixture;
-    for scenario in ["removed", "replaced", "reordered"] {
-        let root = temporary();
-        let catalog = root.path().join("catalog");
-        fs::create_dir(&catalog).unwrap();
-        fs::write(
-            catalog.join("reviewer.yaml"),
-            catalog_text(true, Some("reasoning")),
-        )
-        .unwrap();
-        fs::write(
-            catalog.join("other.yaml"),
-            catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: other"),
-        )
-        .unwrap();
-        let mut document = document(root.path());
-        document["catalogPath"] = json!(catalog);
-        document["broker"]["serverUid"] = json!(crate::current_uid());
-        let path = write_config(root.path(), &document);
-        let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
-        // The reload loop prepares again on every tick, so replies follow the request, not its turn.
-        let mut broker = BrokerFixture::scripted(root.path(), |request, _| {
-            let response = if is_prepare(request) {
-                ResponseEnvelope {
-                    api_version: ProtocolVersion::V1Alpha2,
-                    response: BrokerResponse::Generation(broker_generation(
-                        GenerationOutcome::Active,
-                    )),
-                }
-            } else {
-                ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new())
-            };
-            Some((response, Vec::new()))
-        });
-        let model = ModelScript::forbidden();
-        let runner = runner(candidate.config.broker.clone(), Arc::clone(&model), 4);
-        let driver = Arc::new(RecordingDriver::default());
-        let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
-        drivers.insert("dev".into(), Arc::clone(&driver) as Arc<dyn ChatDriver>);
-        let gateway = reloading_gateway(runner, path.clone(), candidate, drivers);
-        let (capture, _guard) = capture_spans();
-        let (tx, rx) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let serving = tokio::spawn(gateway.serve(
-            rx,
-            async move {
-                stopped.await.expect("shutdown sender stays alive");
-            },
-            Duration::from_secs(1),
-            crate::collection::Collector::new(&[], 4),
-        ));
-        for (index, text) in ["first", "second"].into_iter().enumerate() {
-            let mut inbound = message(text);
-            inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Telegram;
-            inbound.subject =
-                dekopon_core::AttestedSubject::one(Subject::telegram_user("123").unwrap())
-                    .expect("one-form subject");
-            inbound.conversation.id = "123".into();
-            inbound.message_id = MessageId::Native((index + 1).to_string());
-            inbound.native_group = Some("group".into());
-            tx.send(TransportEvent::Message(Box::new(inbound)))
-                .await
-                .unwrap();
-        }
-        tokio::task::yield_now().await;
-        let mut new_route = document["routes"][0].clone();
-        new_route["agent"] = json!("other");
-        match scenario {
-            "replaced" => document["routes"][0] = new_route,
-            "removed" => {
-                document["routes"].as_array_mut().unwrap().remove(0);
-                document["routes"].as_array_mut().unwrap().push(new_route);
-            }
-            "reordered" => {
-                new_route["conversation"]["ids"] = json!(["other"]);
-                document["routes"]
-                    .as_array_mut()
-                    .unwrap()
-                    .insert(0, new_route);
-            }
-            _ => unreachable!(),
-        }
-        write_config(root.path(), &document);
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert!(matches!(
-            broker.request().await.request,
-            BrokerRequest::PrepareGeneration { .. }
-        ));
-        let seen = |fields: &[(&str, &str)]| capture.events_where("dekopon_gatewayd", fields).len();
-        let applied = [("event", "gateway_reload_applied")];
-        yield_until("the reload is applied", || seen(&applied) > 0).await;
-        assert_eq!(seen(&applied), 1);
-        tokio::time::advance(Duration::from_secs(2)).await;
-        if scenario == "reordered" {
-            let mut session = None;
-            yield_until("the session reaches the broker", || {
-                session = broker.recorded().into_iter().find(|seen| !is_prepare(seen));
-                session.is_some()
-            })
-            .await;
-            assert!(matches!(
-                session.unwrap().request,
-                BrokerRequest::Capabilities { .. }
-            ));
-        } else {
-            let lost = [
-                ("event", "gateway_input_disposition"),
-                ("outcome", "route-lost"),
-            ];
-            yield_until("both messages lose their route", || seen(&lost) >= 2).await;
-            assert!(
-                broker.recorded().iter().all(is_prepare),
-                "no broker session on the replacement route"
-            );
-            assert_eq!(model.requests(), 0);
-            assert!(driver.replies().is_empty());
-            assert_eq!(seen(&lost), 2);
-        }
-        stop.send(()).unwrap();
-        assert!(matches!(
-            serving.await.unwrap(),
-            crate::ServeOutcome::Shutdown
-        ));
-    }
+    assert_eq!(driver.replies(), ["first answer"]);
+    assert_eq!(models.requests(), 1);
+    assert_eq!(capability_listings(&mut observed), 1);
+    let lost = [
+        ("event", "gateway_input_disposition"),
+        ("outcome", "route-lost"),
+    ];
+    assert_eq!(capture.events_where("dekopon_gatewayd", &lost).len(), 1);
 }

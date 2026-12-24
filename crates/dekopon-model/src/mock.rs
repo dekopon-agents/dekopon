@@ -8,6 +8,7 @@ pub(crate) use server::{MockResponse, MockServer, generated_refresh_issuer};
 
 #[derive(Default)]
 pub(crate) struct ModelCall {
+    pub(crate) live_text: crate::model::LiveText,
     pub(crate) text: Vec<String>,
     pub(crate) answered_retries: usize,
     pub(crate) retries: Vec<tokio::time::Instant>,
@@ -55,7 +56,9 @@ impl ModelCall {
                 GenerateRequest {
                     messages: &[ModelMessage::user("hello")],
                     tools: &[],
-                    options: &CompletionOptions::default().with_prompt_cache_key("conversation"),
+                    options: &CompletionOptions::default()
+                        .with_prompt_cache_key("conversation")
+                        .with_live_text(self.live_text),
                 },
                 &mut |event| {
                     match event {

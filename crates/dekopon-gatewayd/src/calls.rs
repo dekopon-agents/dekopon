@@ -4,7 +4,7 @@ use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
 use dekopon_broker_protocol::{Attestation, SendGate, WorkSink, gateway_control::Scope};
 use dekopon_concurrency::Mutex;
 use dekopon_core::{InvocationId, PrincipalId};
-use dekopon_process::{JobId, TreeContext};
+use dekopon_process::{JobId, SubagentId, TreeContext};
 
 use crate::{
     config::ModelConfig,
@@ -38,7 +38,13 @@ impl LiveCalls {
 pub(crate) enum Caller {
     Turn,
     Job(JobId),
-    Subagent(Option<JobId>),
+    Subagent(Parent),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Parent {
+    Free(SubagentId),
+    Blocked(Option<JobId>),
 }
 
 impl Caller {
@@ -46,8 +52,24 @@ impl Caller {
         match self {
             Self::Turn => None,
             Self::Job(id) => Some(id),
-            Self::Subagent(job) => job,
+            Self::Subagent(Parent::Free(id)) => Some(id.job()),
+            Self::Subagent(Parent::Blocked(job)) => job,
         }
+    }
+
+    pub(crate) const fn subagent(self) -> Option<SubagentId> {
+        match self {
+            Self::Subagent(Parent::Free(id)) => Some(id),
+            Self::Turn | Self::Job(_) | Self::Subagent(Parent::Blocked(_)) => None,
+        }
+    }
+
+    // A subagent cannot start jobs, so its own spawn blocks it, as a turn's does.
+    pub(crate) fn child(self, number: impl FnOnce(JobId) -> Option<SubagentId>) -> Option<Self> {
+        Some(Self::Subagent(match self {
+            Self::Job(id) => Parent::Free(number(id)?),
+            Self::Turn | Self::Subagent(_) => Parent::Blocked(self.job()),
+        }))
     }
 }
 
@@ -277,7 +299,6 @@ mod tests {
                     Vec::new(),
                     vec!["probe".to_owned()],
                     std::collections::BTreeMap::new(),
-                    None,
                     Some("speaker".parse().unwrap()),
                 ),
                 Vec::new(),

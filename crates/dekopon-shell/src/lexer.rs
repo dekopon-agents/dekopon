@@ -213,7 +213,7 @@ pub(crate) enum LexError {
     },
     BracketArithmetic,
     EmptyParameter,
-    IndexAfterAll {
+    SecondIndex {
         name: String,
     },
     UnterminatedParameter,
@@ -269,7 +269,7 @@ impl std::fmt::Display for LexError {
             Self::PositionalModifier { name } => write!(formatter, "modifiers on positional and special parameters such as `${{{name}...}}` are not supported; copy the value into a name first, as in `a=${{{name}}}` and then `${{a:-x}}`, or use `shift` to drop leading arguments"),
             Self::BracketArithmetic => formatter.write_str("the old arithmetic form `$[ ... ]` is not supported; use `$(( ... ))`"),
             Self::EmptyParameter => formatter.write_str("empty ${} parameter reference"),
-            Self::IndexAfterAll { name } => write!(formatter, "${{{name}[@]}} selects every element, so it cannot be indexed further"),
+            Self::SecondIndex { name } => write!(formatter, "${{{name}[...][...]}} has two indexes, and an array has one; read a field of JSON text with `jq`, as in `echo \"${name}\" | jq -r .a.b`"),
             Self::UnterminatedParameter => formatter.write_str("unterminated ${} parameter reference"),
             Self::LengthWithTransformation { name, first } => write!(formatter, "${{#{name}{first}...}} combines a length with a transformation; ask for one or the other"),
             Self::ColonInPattern { name, operator } => write!(formatter, "`${{{name}:{operator}...}}` is not a parameter expansion; drop the colon"),
@@ -990,11 +990,7 @@ impl<'a> Lexer<'a> {
         let pending = std::mem::take(&mut self.pending_here_docs);
         for specification in pending {
             let body_line = self.line;
-            let mut body = self.read_here_doc_body(&specification)?;
-            // Values in this shell are not newline-terminated, so the last body line's newline is
-            // dropped; keeping it would print an extra trailing blank line bash's heredoc does not
-            // produce.
-            body.pop();
+            let body = self.read_here_doc_body(&specification)?;
             let parts = if specification.expand {
                 Self::interpolate_here_doc_body(&body, body_line, specification.depth)?
             } else if body.is_empty() {
@@ -1012,15 +1008,20 @@ impl<'a> Lexer<'a> {
         loop {
             let mut line = String::new();
             let mut terminated = false;
+            let mut escaped = false;
             for (_, character) in self.chars.by_ref() {
                 if character == '\n' {
+                    self.line += 1;
+                    if escaped {
+                        line.pop();
+                        escaped = false;
+                        continue;
+                    }
                     terminated = true;
                     break;
                 }
+                escaped = specification.expand && character == '\\' && !escaped;
                 line.push(character);
-            }
-            if terminated {
-                self.line += 1;
             }
 
             // The <<- form strips leading tabs only, never spaces, from both body lines and the
@@ -1156,7 +1157,7 @@ impl<'a> Lexer<'a> {
                 let name = self.read_name();
                 Ok(Some(WordPart::Parameter(Parameter::Named {
                     name,
-                    indices: Vec::new(),
+                    index: None,
                     modifier: Modifier::None,
                     length: false,
                 })))
@@ -1334,22 +1335,22 @@ impl<'a> Lexer<'a> {
             );
         }
 
-        let mut indices = Vec::new();
+        let mut index = None;
         while self.chars.peek().map(|(_, character)| *character) == Some('[') {
-            if matches!(indices.last(), Some(Index::All | Index::AllJoined)) {
+            if index.is_some() {
                 self.refusals.refuse(ParseError::lexical(
                     line,
-                    LexError::IndexAfterAll { name: name.clone() },
+                    LexError::SecondIndex { name: name.clone() },
                 ))?;
             }
             self.chars.next();
-            indices.push(self.read_index(line)?);
+            index = Some(self.read_index(line)?);
         }
 
         let modifier = self.read_modifier(line, &name, length, enclosure)?;
         Ok(WordPart::Parameter(Parameter::Named {
             name,
-            indices,
+            index,
             modifier,
             length,
         }))
@@ -2060,7 +2061,7 @@ mod tests {
     fn a_here_document_body_is_literal_text() {
         assert_eq!(
             here_doc_body("cat <<EOF\nchat-asset:3\nEOF\n").parts,
-            [WordPart::Literal("chat-asset:3".to_owned())]
+            [WordPart::Literal("chat-asset:3\n".to_owned())]
         );
     }
 
@@ -2175,7 +2176,7 @@ mod tests {
                 WordPart::Literal("a ".to_owned()),
                 WordPart::Parameter(Parameter::Named {
                     name: "NAME".to_owned(),
-                    indices: Vec::new(),
+                    index: None,
                     modifier: Modifier::None,
                     length: false,
                 }),
@@ -2218,22 +2219,22 @@ mod tests {
     #[test]
     fn indexed_parameters_capture_their_index_word() {
         let parts = single_word("${obj[key]}");
-        let WordPart::Parameter(Parameter::Named { name, indices, .. }) = &parts[0] else {
+        let WordPart::Parameter(Parameter::Named { name, index, .. }) = &parts[0] else {
             panic!("expected an indexed parameter, found {parts:?}");
         };
         assert_eq!(name, "obj");
         assert_eq!(
-            indices.as_slice(),
-            [Index::At(Word {
+            *index,
+            Some(Index::At(Word {
                 parts: vec![WordPart::Literal("key".to_owned())]
-            })]
+            }))
         );
 
         let parts = single_word("${list[@]}");
-        let WordPart::Parameter(Parameter::Named { indices, .. }) = &parts[0] else {
+        let WordPart::Parameter(Parameter::Named { index, .. }) = &parts[0] else {
             panic!("expected an indexed parameter, found {parts:?}");
         };
-        assert_eq!(indices.as_slice(), [Index::All]);
+        assert_eq!(*index, Some(Index::All));
     }
 
     #[test]
@@ -2241,8 +2242,14 @@ mod tests {
         for (source, expected) in [
             (
                 "echo ${arr[@][0]}",
-                LexError::IndexAfterAll {
+                LexError::SecondIndex {
                     name: "arr".to_owned(),
+                },
+            ),
+            (
+                "echo ${obj[a][b]}",
+                LexError::SecondIndex {
+                    name: "obj".to_owned(),
                 },
             ),
             (
@@ -2455,10 +2462,14 @@ mod tests {
         let body = here_doc_body("cat <<EOF\n$'a\\tb' $\"hello\"\nEOF\n");
         assert_eq!(
             body.parts,
-            vec![WordPart::Literal(r#"$'a\tb' $"hello""#.to_owned())]
+            vec![WordPart::Literal("$'a\\tb' $\"hello\"\n".to_owned())]
         );
         let body = here_doc_body("cat <<EOF\n${z:-$'a'}\nEOF\n");
-        let [WordPart::Parameter(Parameter::Named { modifier, .. })] = body.parts.as_slice() else {
+        let [
+            WordPart::Parameter(Parameter::Named { modifier, .. }),
+            WordPart::Literal(_),
+        ] = body.parts.as_slice()
+        else {
             panic!("expected one parameter, found {:?}", body.parts);
         };
         assert_eq!(
@@ -2620,7 +2631,7 @@ mod tests {
         let body = here_doc_body("cat <<EOF\nhello\nthere\nEOF\n");
         assert_eq!(
             body.parts,
-            vec![WordPart::Literal("hello\nthere".to_owned())]
+            vec![WordPart::Literal("hello\nthere\n".to_owned())]
         );
     }
 
@@ -2633,10 +2644,11 @@ mod tests {
                 WordPart::Literal("id=".to_owned()),
                 WordPart::Parameter(Parameter::Named {
                     name: "id".to_owned(),
-                    indices: Vec::new(),
+                    index: None,
                     modifier: Modifier::None,
                     length: false,
                 }),
+                WordPart::Literal("\n".to_owned()),
             ]
         );
 
@@ -2648,7 +2660,7 @@ mod tests {
             let literal = here_doc_body(source);
             assert_eq!(
                 literal.parts,
-                vec![WordPart::Literal("id=$id".to_owned())],
+                vec![WordPart::Literal("id=$id\n".to_owned())],
                 "{source}"
             );
         }
@@ -2659,14 +2671,14 @@ mod tests {
         let body = here_doc_body("cat <<EOF\n{\"a\": \"\\\"x\\\"\"}\nEOF\n");
         assert_eq!(
             body.parts,
-            vec![WordPart::Literal("{\"a\": \"\\\"x\\\"\"}".to_owned())]
+            vec![WordPart::Literal("{\"a\": \"\\\"x\\\"\"}\n".to_owned())]
         );
     }
 
     #[test]
     fn a_dash_here_document_strips_leading_tabs_from_body_and_terminator() {
         let body = here_doc_body("cat <<-EOF\n\t\tindented\n\tEOF\n");
-        assert_eq!(body.parts, vec![WordPart::Literal("indented".to_owned())]);
+        assert_eq!(body.parts, vec![WordPart::Literal("indented\n".to_owned())]);
 
         assert!(tokenize("cat <<-EOF\nbody\n    EOF\n").is_err());
     }
@@ -2695,8 +2707,8 @@ mod tests {
         assert_eq!(
             bodies,
             vec![
-                vec![WordPart::Literal("first".to_owned())],
-                vec![WordPart::Literal("second".to_owned())],
+                vec![WordPart::Literal("first\n".to_owned())],
+                vec![WordPart::Literal("second\n".to_owned())],
             ]
         );
     }
@@ -2821,7 +2833,7 @@ mod tests {
                 subscript: Word {
                     parts: vec![WordPart::Parameter(Parameter::Named {
                         name: "i".to_owned(),
-                        indices: Vec::new(),
+                        index: None,
                         modifier: Modifier::None,
                         length: false,
                     })],

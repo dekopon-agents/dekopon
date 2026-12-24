@@ -41,6 +41,7 @@ BROAD_CI_INPUTS = {
 
 RUST_ROOT_INPUTS = {
     ".clippy.toml",
+    ".github/scripts/optimized_lock.py",
     ".rustfmt.toml",
     "Cargo.lock",
     "Cargo.toml",
@@ -48,6 +49,7 @@ RUST_ROOT_INPUTS = {
     "rust-toolchain.toml",
     "rustfmt.toml",
     "ci/fetch-external-provider-components.sh",
+    "ci/toolchain.env",
     "scripts/profile-tests.py",
     "scripts/shard-tests.py",
     "scripts/shard-weights.json",
@@ -58,9 +60,19 @@ RUST_ROOT_INPUTS = {
     "wit/storage/storage.wit",
 }
 
+COPIED_CONFIG_INPUTS = {
+    "charts/dekopon/values-pr-summarizer-linter.yaml",
+    "charts/dekopon/values.yaml",
+    "examples/providers/gateway-actions/broker.yaml",
+    "examples/providers/gateway-actions/progress.cedar",
+    "examples/slack/follow.cedar",
+}
+
 PACKAGE_ROOT_INPUTS = {
     ".github/release-crates.txt",
+    ".github/scripts/optimized_lock.py",
     ".github/scripts/prepare-package-cache.sh",
+    ".github/scripts/test_optimized_lock.py",
     ".github/scripts/test_verify_release_metadata.py",
     ".github/scripts/verify-release-metadata.py",
     "Cargo.lock",
@@ -86,7 +98,7 @@ CRATE_INPUT = re.compile(
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )
 PROVIDER_INPUT = re.compile(
-    r"^examples/providers/[^/]+/(Cargo\.lock|Cargo\.toml|build\.rs|"
+    r"^examples/providers/[^/]+/(Cargo\.lock|Cargo\.toml|build\.rs|build\.sh|"
     r"(?:src|tests|examples|benches|wit)/.+|"
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )
@@ -116,11 +128,14 @@ def _classify_path(path: str) -> dict[str, bool]:
     if (
         path.startswith("examples/conditional-write/")
         or re.fullmatch(r"examples/slack/[^/]+\.yaml", path)
+        or path.startswith("examples/mail-server/")
         or path.startswith("examples/standalone-gateways/")
+        or path.startswith("examples/thread-reader/")
         or path.startswith("examples/vm-login/")
         or path.startswith("examples/whatsapp/")
         or path == "examples/native-readonly/catalog.yaml"
         or path == "examples/providers/build-component.sh"
+        or path in COPIED_CONFIG_INPUTS
     ):
         flags["run_rust"] = True
 
@@ -133,9 +148,9 @@ def _classify_path(path: str) -> dict[str, bool]:
     if path in PACKAGE_ROOT_INPUTS or PACKAGE_INPUT.fullmatch(path):
         flags["run_package"] = True
 
-    if path in {"Cargo.lock", "Cargo.toml", "deny.toml", "rust-toolchain.toml"} or path.startswith(
-        ".cargo/"
-    ):
+    if path in {
+        ".github/scripts/optimized_lock.py", "Cargo.lock", "Cargo.toml", "deny.toml", "rust-toolchain.toml",
+    } or path.startswith(".cargo/"):
         flags["run_dependencies"] = True
 
     if crate and crate.group(2) in {"Cargo.toml", "build.rs"}:

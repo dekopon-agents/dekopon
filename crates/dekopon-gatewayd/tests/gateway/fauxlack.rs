@@ -228,7 +228,7 @@ async fn sequential_turns_in_a_mapped_thread_each_run_as_their_asker_intersected
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unauthorized_participant_is_refused_before_the_observed_control_calls_the_model() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let fixture = boot_fauxlack(&chat, vec![final_answer("control")], &["acme"]).await;
     let server = chat.server("acme");
@@ -257,7 +257,7 @@ async fn an_unauthorized_participant_is_refused_before_the_observed_control_call
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bot_authors_and_nonmember_delivery_are_suppressed_before_observed_controls() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let fixture = boot_fauxlack(
         &chat,
@@ -371,7 +371,7 @@ async fn two_servers_keep_identical_ids_in_separate_authority_scopes_and_transcr
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manifest_files_reach_the_model_and_an_authorized_image_reaches_the_completed_answer() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let fixture = boot_fauxlack(
         &chat,
@@ -396,7 +396,7 @@ async fn manifest_files_reach_the_model_and_an_authorized_image_reaches_the_comp
         "tool result: {}",
         fixture.tool_result("send-image")
     );
-    assert_eq!(answer.files[0].name, "asset-1.png");
+    assert_eq!(answer.files[0].name, "asset-2.png");
     assert_eq!(answer.files[0].mime, "image/png");
     assert_eq!(
         answer.files[0].bytes,
@@ -415,7 +415,7 @@ async fn manifest_files_reach_the_model_and_an_authorized_image_reaches_the_comp
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_send_reports_an_omission_only_on_a_later_reply() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let send = "httpprobe asset-send chat-asset:1";
     let fixture = boot_fauxlack(
@@ -459,7 +459,7 @@ async fn a_repeated_send_reports_an_omission_only_on_a_later_reply() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_send_grant_explains_why_the_png_was_left_out() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let fixture = boot_with(
         temporary(),
@@ -501,7 +501,7 @@ async fn a_missing_send_grant_explains_why_the_png_was_left_out() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exhausted_send_leaves_the_png_for_the_next_reply() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let fill = (1..=10)
         .map(|id| format!("httpprobe asset-send chat-asset:{id}"))
@@ -694,7 +694,7 @@ async fn a_resident_fauxlack_attachment_answers_after_an_observed_route_reload()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ungranted_provider_word_is_refused_in_a_fauxlack_turn() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let commands = [
         "httpprobe --help",
@@ -749,7 +749,7 @@ async fn an_ungranted_provider_word_is_refused_in_a_fauxlack_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_names_its_models_and_the_next_prompt_has_no_footer() {
-    let _audit = Audit::exclusive().await;
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let fixture = boot_with(
         temporary(),
