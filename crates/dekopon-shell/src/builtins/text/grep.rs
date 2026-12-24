@@ -343,6 +343,12 @@ mod tests {
                 "grep: `[0-9]{9}.` takes the patterns with an operator such as `.` or `*` past 1024 bytes together, which is the limit; use `grep -F` for plain text"
             )
         );
+        let half = ".".repeat(600);
+        assert!(run_test(Builtin::Grep, &["-e", &half], json!("x")).is_ok());
+        assert!(
+            run_test(Builtin::Grep, &["-e", &half, "-e", &half], json!("x")).is_err(),
+            "each expression fits and the two together do not"
+        );
     }
 
     #[test]
