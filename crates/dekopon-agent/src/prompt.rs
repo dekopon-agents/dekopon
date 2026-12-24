@@ -188,6 +188,10 @@ pub trait CancellationProbe: Send + Sync {
     fn cancel_source(&self) -> Option<CancelSource> {
         None
     }
+
+    fn out_of_time(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub use crate::arrival::Shown;
@@ -210,7 +214,7 @@ pub trait ArrivalSource: Send + Sync {
 
     fn seal_or_take(&self) -> Handoff;
 
-    fn begin_last_call(&self);
+    fn begin_last_call(&self) -> Vec<Shown>;
 
     fn seal(&self) -> Seal;
 }
@@ -285,11 +289,18 @@ impl<'a> MailboxLease<'a> {
         }
     }
 
-    fn begin_last_call(&self) {
-        match self.mailbox {
+    fn begin_last_call(
+        &mut self,
+        messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
+        progress: Option<&dyn ProgressSink>,
+        model_turns: u32,
+    ) {
+        let steers = match self.mailbox {
             Mailbox::Open(mailbox) => mailbox.begin_last_call(),
-            Mailbox::Absent | Mailbox::Closed(_) => {}
-        }
+            Mailbox::Absent | Mailbox::Closed(_) => Vec::new(),
+        };
+        self.stage(steers, messages, record, progress, model_turns);
     }
 
     fn seal(&mut self) -> Seal {
@@ -920,7 +931,10 @@ fn report_end(
     let Some(sink) = progress else {
         return;
     };
-    if let PromptError::Model(InferenceError::OverBudget(_)) | PromptError::OutOfTokens(_) = error {
+    if let PromptError::Model(InferenceError::OverBudget(_))
+    | PromptError::OutOfTokens(_)
+    | PromptError::OutOfTime { .. } = error
+    {
         return;
     }
     sink.emit(match FailureClass::of(error) {
@@ -1076,22 +1090,28 @@ where
         if let Some(progress) = progress {
             progress.tools_done();
         }
-        if closing.is_none() && reached.is_none() && completed_turns == limits.max_steps {
-            reached = Some(Closing::at(Limit::Steps {
-                maximum: limits.max_steps,
-            }));
+        if closing.is_none() && reached.is_none() {
+            if completed_turns == limits.max_steps {
+                reached = Some(Closing::at(Limit::Steps {
+                    maximum: limits.max_steps,
+                }));
+            } else if completed_turns > 0
+                && let Some(allowed) = cancellation.and_then(CancellationProbe::out_of_time)
+            {
+                reached = Some(Closing::at(Limit::Time { allowed }));
+            }
         }
+        let model_turns = completed_turns + 1;
         if let Some(now) = reached.take() {
             match at_limit {
                 AtLimit::Stop => return Err(now.unanswered),
                 AtLimit::Answer => {}
             }
-            lease.begin_last_call();
+            lease.begin_last_call(&mut messages, record, progress, model_turns);
             let may_decline = decline_offered && reply_mode.permits_decline(ran(removals));
             messages.push(ModelMessage::user(now.limit.closing_note(may_decline)));
             closing = Some(now);
         }
-        let model_turns = completed_turns + 1;
         check_cancelled(cancellation)?;
         // What arrives now runs as its own turn, because this one can no longer act on it.
         if closing.is_none() {
@@ -2705,6 +2725,8 @@ pub enum PromptError {
     OutOfTokens(dekopon_model_token_governor::Refusal),
     #[error("model did not produce a final answer within {maximum} turns")]
     MaxSteps { maximum: u32 },
+    #[error("model did not produce a final answer within {} seconds", allowed.as_secs())]
+    OutOfTime { allowed: Duration },
 }
 
 impl PromptError {
@@ -2734,6 +2756,7 @@ impl PromptError {
             Self::EmptyAnswer => "empty-answer",
             Self::OutOfTokens(_) => "over-budget",
             Self::MaxSteps { .. } => "max-steps",
+            Self::OutOfTime { .. } => "out-of-time",
         }
     }
 }
@@ -3321,7 +3344,9 @@ mod tests {
             }
         }
 
-        fn begin_last_call(&self) {}
+        fn begin_last_call(&self) -> Vec<Shown> {
+            Vec::new()
+        }
 
         fn seal(&self) -> Seal {
             Seal::Sealed {
@@ -3473,7 +3498,9 @@ mod tests {
                 }
             }
 
-            fn begin_last_call(&self) {}
+            fn begin_last_call(&self) -> Vec<Shown> {
+                Vec::new()
+            }
 
             fn seal(&self) -> Seal {
                 Seal::Sealed {

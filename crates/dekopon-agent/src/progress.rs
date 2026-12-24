@@ -280,7 +280,8 @@ impl FailureClass {
         match error {
             PromptError::Cancelled
             | PromptError::Model(InferenceError::Cancelled | InferenceError::OverBudget(_))
-            | PromptError::OutOfTokens(_) => None,
+            | PromptError::OutOfTokens(_)
+            | PromptError::OutOfTime { .. } => None,
             PromptError::MaxSteps { .. } => Some(Self::StepBudget),
             PromptError::ZeroSteps | PromptError::Model(InferenceError::Unsaved(_)) => {
                 Some(Self::Internal)
