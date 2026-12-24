@@ -77,7 +77,8 @@ impl GeneratedImage {
             other if other.starts_with("text/") => "txt",
             _ => "bin",
         };
-        format!("asset-{}.{extension}", index + 1)
+        let number = self.chat_asset.unwrap_or(index as u64 + 1);
+        format!("asset-{number}.{extension}")
     }
     pub fn bytes(&self) -> Result<Vec<u8>, BlobError> {
         match self.encoding {
@@ -501,9 +502,9 @@ impl ReplyAttachments {
                 queued.bytes = size;
             }
         }
+        image.chat_asset = Some(id);
         let name = image.filename(queued.files.len());
         queued.files.push(QueuedFile { id, name });
-        image.chat_asset = Some(id);
         queued.images.push(image);
         Ok(SendOutcome::Queued(queued.files.len()))
     }
@@ -1131,7 +1132,7 @@ mod tests {
             assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 0);
             queue.receive([], vec![], vec![7], ("", ""), None);
             let images = queue.take();
-            assert_eq!(images[0].filename(0), "asset-1.mp4");
+            assert_eq!(images[0].filename(0), "asset-7.mp4");
             assert_eq!(images[0].media_type(), "video/mp4");
             assert_eq!(images[0].bytes().unwrap(), b"mp4\0frames");
             queue.finish(AssetDeliveryDisposition::Delivered);

@@ -49,6 +49,7 @@ pub(crate) struct BoundRoute {
     pub indicators: std::collections::BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
     pub follow: bool,
     pub wake_on_thumbs_up: bool,
+    pub mail_notices: crate::config::MailNotices,
     pub trigger: Option<crate::config::MessageTrigger>,
 }
 
@@ -289,6 +290,7 @@ impl RoutingTable {
                 indicators: route.indicators.clone(),
                 follow: route.follow,
                 wake_on_thumbs_up: route.wake_on_thumbs_up,
+                mail_notices: config.agent_mail.notices,
                 trigger: route.trigger.clone(),
             });
         }

@@ -6777,10 +6777,12 @@ pub(crate) mod retention_tests {
             let store = store(1024);
             let access = access("one");
             let session = session(Arc::clone(&store), access.clone());
+            register(&store, &access);
             let (fd, metadata) = received(b"abc", "text/plain", AssetEncoding::Identity);
             let id = session
                 .register(fd, &metadata, "asset.attach", "invocation")
                 .unwrap();
+            assert_eq!(id, 2);
             let slot = ReplyAttachments::new(
                 AttachmentLimit::new(4, Holding::OneAtATime),
                 session,
@@ -6815,7 +6817,7 @@ pub(crate) mod retention_tests {
             assert_eq!(
                 store.take_delivery_notice(&access),
                 (disposition != AssetDeliveryDisposition::Delivered).then(|| format!(
-                    "[gateway: a previous asset send did not complete: asset-1.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
+                    "[gateway: a previous asset send did not complete: asset-{id}.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
                 ))
             );
             assert!(store.take_delivery_notice(&access).is_none());

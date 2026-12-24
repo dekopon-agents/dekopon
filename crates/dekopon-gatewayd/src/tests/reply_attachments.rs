@@ -293,6 +293,58 @@ async fn files_sent_without_words_at_the_step_limit_leave_the_next_turn_a_notice
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn files_sent_in_two_turns_of_one_chat_arrive_under_their_own_numbers() {
+    let slack = SlackStandIn::start(None);
+    let directory = temporary();
+    let sent = |id: u64, bytes: &[u8]| {
+        [
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("make")),
+            asset_response(bytes, "text/csv"),
+            plain_response(upper_proposal("send")),
+            queued_response_of(vec![id]),
+        ]
+    };
+    let (broker, _) = stub_broker_assets(
+        directory.path(),
+        sent(1, b"draft")
+            .into_iter()
+            .chain(sent(2, b"final"))
+            .collect(),
+    )
+    .await;
+    let turn = || {
+        [
+            script_call("probe upper --text make"),
+            script_call("probe upper --text send"),
+            answer("Your budget."),
+        ]
+    };
+    let runner = runner(
+        broker,
+        ModelScript::new(turn().into_iter().chain(turn())),
+        4,
+    );
+    for id in ["1712345678.000100", "1712345678.000200"] {
+        let mut inbound = slack_inbound();
+        inbound.message_id = MessageId::Native(id.to_owned());
+        run_session(
+            Arc::clone(&runner),
+            persistent_route(model_config(), window()),
+            inbound,
+            crate::tests::slack(&slack.mock.base).driver(),
+        )
+        .await;
+    }
+    let names: Vec<_> = slack
+        .completions()
+        .iter()
+        .map(|share| share["files"][0]["title"].clone())
+        .collect();
+    assert_eq!(names, ["asset-1.csv", "asset-2.csv"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn five_images_are_one_slack_share_with_the_answer() {
     let (capture, _guard) = capture_spans();
     let slack = SlackStandIn::start(None);

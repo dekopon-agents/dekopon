@@ -46,8 +46,8 @@ use crate::{
     calls::TurnCalls,
     collection::Dispositions,
     config::{
-        MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker, SeenReaction,
-        Steering, StrangerReply, memory::JournalProjection,
+        MailNotices, MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker,
+        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
@@ -1504,6 +1504,26 @@ impl SessionAdmission {
         self.lease.cancellation.clone()
     }
 
+    fn give_back(&self, route: &BoundRoute, mut message: InboundMessage) {
+        message
+            .receive_span
+            .in_scope(|| crate::collection::record_received(&message));
+        let receipts = Dispositions::new(message.constituents.clone());
+        let plan = Plan::request(route, &mut message, &receipts);
+        if let Some(Holder::Session(mailbox)) =
+            self.lease.gate.in_flight.lock().get_mut(&self.lease.key)
+        {
+            mailbox.line.push_front(FollowUp {
+                admitted_at: tokio::time::Instant::now(),
+                plan,
+                scope: JoinScope::Owner,
+                route: route.clone(),
+                message,
+                receipts,
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn next_or_release(self) -> Option<(Self, FollowUp)> {
         self.next_or_release_resolving(|_, queued| Some(queued.clone()))
@@ -2476,6 +2496,14 @@ async fn run_admitted(
     .instrument(session_span)
     .await;
     let span = tracing::Span::current();
+    let given_back = match message.waiting.take() {
+        Some(waiting) if outcome == MessageOutcome::Unauthorized => Some(waiting),
+        Some(waiting) => {
+            message.tracking.absorb(waiting.tracking);
+            None
+        }
+        None => None,
+    };
     message.tracking.finished(TurnEnd {
         outcome,
         failure,
@@ -2489,6 +2517,9 @@ async fn run_admitted(
     receipts.settle(delivery).await;
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
+    if let Some(waiting) = given_back {
+        admission.give_back(route, *waiting);
+    }
     admission
 }
 
@@ -2719,6 +2750,9 @@ impl SessionSteers {
             | MessageId::Wake { .. } => String::new(),
         };
         self.tracking.absorb(steer.tracking);
+        if let Some(waiting) = steer.waiting {
+            self.tracking.absorb(waiting.tracking);
+        }
         let seconds = steer
             .received_at
             .saturating_duration_since(self.received_at)
@@ -3264,6 +3298,9 @@ async fn session_turn(
         }
         return MessageOutcome::Unauthorized.into();
     }
+    if let Some(waiting) = &message.waiting {
+        message.tracking.absorb(waiting.tracking.clone());
+    }
     let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
@@ -3647,13 +3684,25 @@ async fn session_turn(
     }
     // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
     let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
-    let mail = mail::TurnMail::of(runner, route, &leg);
-    if let Some(mail) = &mail
-        && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
-    {
-        text.push_str("\n\n");
-        text.push_str(&notice);
-    }
+    let mailbox = mail::TurnMail::of(runner, route, &leg);
+    let mail = match route.mail_notices {
+        MailNotices::Gateway => {
+            if let Some(mail) = &mailbox
+                && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
+            {
+                text.push_str("\n\n");
+                text.push_str(&notice);
+            }
+            mailbox
+        }
+        MailNotices::Command => {
+            // `mail who` finds the agents that read mail by their mailboxes, whichever store keeps the mail.
+            if let Some(mailbox) = mailbox {
+                mailbox.open_mailbox().await;
+            }
+            None
+        }
+    };
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled
         && room_message
@@ -3884,9 +3933,7 @@ async fn session_turn(
         Arc::clone(&runner.metering),
         route.agent.clone(),
     ));
-    let mut leg = leg
-        .with_progress(Arc::clone(&progress_sink), calls.clone())
-        .with_grants(Arc::clone(&grants));
+    let mut leg = leg.with_grants(Arc::clone(&grants));
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let running = if chain.is_some() {
@@ -3989,7 +4036,41 @@ async fn session_turn(
     } else {
         leg
     };
-    let leg = Arc::new(leg);
+    let opening_limits = ShellLimits {
+        timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
+            route
+                .max_duration
+                .map_or(Duration::MAX, |duration| duration / 4),
+        ),
+        max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
+        ..shell
+    };
+    let counts_mail = match route.mail_notices {
+        MailNotices::Gateway => false,
+        MailNotices::Command => mail::may_count(&leg),
+    };
+    // Progress joins the leg after the count, or a followed thread would show work for a message the agent declines.
+    let leg = if counts_mail {
+        let leg = Arc::new(leg);
+        let runtime = ShellRuntime {
+            invoker: Arc::clone(&leg),
+            limits: opening_limits,
+            calls: calls.clone(),
+            threads: runner.shell_threads.clone(),
+        };
+        if let Some(notice) = mail::count(runner, runtime).await {
+            text.push_str("\n\n");
+            text.push_str(&notice);
+        }
+        // Only a gateway that is shutting down leaves the count holding the leg.
+        let Some(leg) = Arc::into_inner(leg) else {
+            return Ended::failed("mail-count-task");
+        };
+        leg
+    } else {
+        leg
+    };
+    let leg = Arc::new(leg.with_progress(Arc::clone(&progress_sink), calls.clone()));
     let spool_leg = Arc::clone(&leg);
     let live = Arc::clone(&deferred.spools);
     let tool_output = Arc::clone(&route.tool_output);
@@ -4003,15 +4084,7 @@ async fn session_turn(
             arrivals::runs_as(route, message),
             ShellRuntime {
                 invoker: Arc::clone(&leg),
-                limits: ShellLimits {
-                    timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
-                        route
-                            .max_duration
-                            .map_or(Duration::MAX, |duration| duration / 4),
-                    ),
-                    max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
-                    ..shell
-                },
+                limits: opening_limits,
                 calls: calls.clone(),
                 threads: runner.shell_threads.clone(),
             },
