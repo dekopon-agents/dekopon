@@ -68,7 +68,6 @@ impl Gateway {
     pub(super) fn gather(
         &self,
         sessions: &mut JoinSet<()>,
-        collector: &mut collection::Collector,
         follow_pending: &mut follow::Debounce,
         missed: &mut Missed,
         message: InboundMessage,
@@ -78,7 +77,6 @@ impl Gateway {
             self.stop_word(&generation, &message).is_some() && missed.withdraw(&message);
         let Some(message) = self.screen(
             sessions,
-            collector,
             follow_pending,
             &generation,
             (message, Came::Missed),
@@ -87,8 +85,8 @@ impl Gateway {
         };
         if withdrawn {
             message.tracking.finished(MessageOutcome::Cancelled);
-        } else if message.asset_overflow {
-            self.collect(sessions, collector, follow_pending, &generation, message);
+        } else if message.refusal().is_some() {
+            self.start(sessions, follow_pending, &generation, message);
         } else {
             missed.push(message);
         }

@@ -250,7 +250,7 @@ impl Native {
         mut excess: u64,
         strategy: &dekopon_core::tool_output::Strategy,
     ) -> Result<(), JournalError> {
-        for message in self.messages.iter_mut().rev() {
+        for message in self.messages.iter_mut() {
             if excess == 0 {
                 break;
             }
