@@ -21,7 +21,9 @@ use dekopon_capability::{
     EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
     InvocationResult,
 };
-use dekopon_core::{Actor, AttestedSubject, CapabilityId, RiskLevel, SecretDrn, SecretSinkKind};
+use dekopon_core::{
+    Actor, AttestedSubject, CapabilityId, PrincipalId, RiskLevel, SecretDrn, SecretSinkKind,
+};
 use dekopon_http_host::LoopbackHttpsPin;
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use serde_json::{Value, json};

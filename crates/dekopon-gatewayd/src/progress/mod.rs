@@ -30,9 +30,9 @@ pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
-    AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, Shown as ShownSign,
-    SignInputs, Terminal, Visibility, WaitingSign, active_stream, bounded, session_status_renewal,
-    shows_card,
+    AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ProgressShown,
+    Shown as ShownSign, SignInputs, Terminal, Visibility, WaitingSign, active_stream, bounded,
+    session_status_renewal, shows_card,
 };
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
