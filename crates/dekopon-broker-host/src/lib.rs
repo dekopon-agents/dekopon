@@ -1221,7 +1221,9 @@ impl BrokerWasmProvider {
                 path: self.source.clone(),
             });
         }
-        let output = output??;
+        let output = output
+            .flatten()
+            .map_err(|error| invocation_budget_failure(error, store.data().limits.refusal()))?;
         if store.data().http.attempted()
             || store.data().storage.attempted()
             || store.data().assets.attempted()

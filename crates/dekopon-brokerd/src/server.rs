@@ -798,6 +798,21 @@ async fn handle(
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(&mut stream, limits, RunOutcome::NotFound).await;
                 }
+                Err(error @ dekopon_broker_host::BrokerHostError::MemoryBudgetExhausted { .. }) => {
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
+                    return answer_run(
+                        &mut stream,
+                        limits,
+                        RunOutcome::Refused {
+                            error: dekopon_broker_protocol::ComponentFailure {
+                                code: "host-memory-budget".to_owned(),
+                                // The agent is shown the message and never the code.
+                                message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
+                            },
+                        },
+                    )
+                    .await;
+                }
                 Err(error) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(
