@@ -451,6 +451,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
+        ended: SystemTime::now(),
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     assert_eq!(gate.take_steers(&key)[0].message().text, "finished");
@@ -654,6 +655,7 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
+        ended: SystemTime::now(),
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     let stopped = gate.stop_for_shutdown();
@@ -758,6 +760,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Repeat,
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
         panic!("check admitted")
@@ -784,6 +787,7 @@ fn a_withdrawn_question_starts_no_turn_and_the_message_behind_it_does() {
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Repeat,
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
         panic!("check admitted")
@@ -882,6 +886,7 @@ fn a_check_shares_its_turn_with_nothing() {
             notice: String::new(),
             origin: crate::wake::WakeOrigin::Repeat,
             owed: crate::wake::Owed::Turn,
+            turn: crate::wake::WakeTurn::default(),
         };
         assert!(matches!(admit(&gate, &route, check), Admit::Queued));
     }

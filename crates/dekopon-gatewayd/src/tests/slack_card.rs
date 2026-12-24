@@ -78,6 +78,7 @@ impl Job {
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility,
+            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         });
         sink.emit(ProgressEvent::Started {
@@ -212,6 +213,30 @@ async fn a_job_leaves_one_card_of_ticked_steps_above_a_separate_answer() {
     let drawn = block_ids.len();
     block_ids.dedup();
     assert_eq!(block_ids.len(), drawn, "each edit carries a new block_id");
+}
+
+#[tokio::test]
+async fn two_turns_on_one_message_draw_cards_with_different_ids() {
+    let slack = taken();
+    let driver = driver(&slack.base);
+    for _ in 0..2 {
+        let job = Job::on(&driver, CHANNEL);
+        job.begin("Reading").await;
+        settle().await;
+        job.end(StepOutcome::Finished);
+        job.answer().await;
+    }
+    let mut block_ids: Vec<_> = ["chat.postMessage", "chat.update"]
+        .into_iter()
+        .flat_map(|method| slack.of(method))
+        .filter(|body| body["blocks"][0]["type"] == "plan")
+        .map(|body| plan(&body)["block_id"].to_string())
+        .collect();
+    let drawn = block_ids.len();
+    assert_eq!(drawn, 4, "{block_ids:?}");
+    block_ids.sort();
+    block_ids.dedup();
+    assert_eq!(block_ids.len(), drawn, "{block_ids:?}");
 }
 
 #[tokio::test]

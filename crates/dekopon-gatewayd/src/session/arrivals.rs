@@ -216,6 +216,7 @@ pub(super) struct Plan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum JobOrigin {
     Live {
+        asked_at: tokio::time::Instant,
         cause: Cause,
         participation: TurnParticipation,
     },
@@ -225,6 +226,7 @@ pub(crate) enum JobOrigin {
 impl JobOrigin {
     pub(crate) fn live(route: &BoundRoute, message: &InboundMessage) -> Self {
         Self::Live {
+            asked_at: message.asked_at(),
             cause: cause(route, message),
             participation: TurnParticipation::of(message),
         }
@@ -319,9 +321,7 @@ impl Plan {
             MessageId::Github(_) => Self::of(Delivery { who }, &mut message.text),
             MessageId::Job { agent, origin, .. } => {
                 who.agent = agent.clone();
-                if let JobOrigin::Live { .. } = origin
-                    && !message.slack_private_follow
-                {
+                if let JobOrigin::Live { .. } = origin {
                     Self::of(JobFinished { who, text }, &mut message.text)
                 } else {
                     Self::of(Separate { who, text }, &mut message.text)
@@ -605,6 +605,7 @@ mod tests {
                 receipt: None,
                 id: dekopon_process::JobId::new(id),
                 agent: route.agent.clone(),
+                ended: SystemTime::now(),
             };
             assert!(matches!(admit(receipt), Admit::Steered));
         }

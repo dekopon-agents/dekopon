@@ -3524,7 +3524,7 @@ impl Broker {
                 } else {
                     (
                         InvocationOutcome::Failed,
-                        provider_failure_detail(&failure.error),
+                        provider_failure_detail(&failure.error, &failure.http_calls),
                     )
                 };
                 let event = execution_event(
@@ -4317,8 +4317,26 @@ pub fn broker_stopping() -> ProviderFailureDetail {
     clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
 )]
-fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDetail> {
+fn provider_failure_detail(
+    error: &BrokerHostError,
+    http_calls: &[HttpCallEvidence],
+) -> Option<ProviderFailureDetail> {
     match error {
+        BrokerHostError::MemoryBudgetExhausted { .. } => {
+            let mut message = "The broker ran out of memory for this call.".to_owned();
+            if http_calls.is_empty() {
+                message.push_str(" This command sent no request itself.");
+            } else if let Some(writes) = answered_writes(http_calls) {
+                message.push(' ');
+                message.push_str(&writes);
+            }
+            Some(ProviderFailureDetail::new(
+                public_host_error(error),
+                &message,
+            ))
+        }
+        BrokerHostError::Timeout { .. } => answered_writes(http_calls)
+            .map(|writes| ProviderFailureDetail::new(public_host_error(error), &writes)),
         BrokerHostError::Storage { .. } => error.workspace_failure_detail(),
         BrokerHostError::ProviderFailure { stderr, .. } => {
             Some(ProviderFailureDetail::new("provider-exit", stderr))
@@ -4360,6 +4378,31 @@ fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDet
             &exceeded.to_string(),
         )),
         _ => None,
+    }
+}
+
+fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {
+    let writes = http_calls
+        .iter()
+        .filter(|call| call.status.is_some() && !matches!(call.method.as_str(), "GET" | "HEAD"))
+        .map(|call| {
+            let host = call
+                .authority
+                .strip_suffix(":443")
+                .unwrap_or(&call.authority);
+            format!("{} to {host}", call.method)
+        })
+        .collect::<Vec<_>>();
+    match writes.as_slice() {
+        [] => None,
+        [write] => Some(format!(
+            "The {write} was sent and answered, so it may have gone through. Check before trying again."
+        )),
+        // The advice comes before the list, because a long detail is cut at its end.
+        writes => Some(format!(
+            "These were sent and answered, so they may have gone through. Check before trying again: {}.",
+            writes.join(", ")
+        )),
     }
 }
 

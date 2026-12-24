@@ -472,6 +472,41 @@ async fn a_durable_wake_and_an_interrupted_job_held_through_shutdown_replay_and_
     }
 }
 
+#[tokio::test]
+async fn an_interrupted_jobs_notice_says_it_may_have_run_and_keeps_its_deadline_and_script() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let row = job(&anchor(), 2, 1_700_000_000_000);
+    acquire(&path)
+        .store
+        .commit(vec![(anchor().key(), Change::JobStarted(row))])
+        .unwrap();
+    let acquired = acquire(&path);
+    let (store, replay) = restored(
+        &acquired,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    );
+    let driver = Arc::new(RecordingDriver::default());
+    let models = ModelScript::new([answer("checking first")]);
+    let serving = Serving::start(
+        directory.path(),
+        Arc::new(Arc::clone(&models)),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        store,
+        replay,
+    )
+    .await;
+    wait_until(|| !driver.replies().is_empty()).await;
+    serving.stop().await;
+    let (_, prompt) = models.prompt(0).pop().unwrap();
+    assert!(
+        prompt.contains(
+            "[gateway: job 2 was running when the gateway restarted. Some or all of it may have happened; check before running it again. Its deadline was 2023-11-14T22:13:20Z.]\nsleep 600"
+        ),
+        "{prompt}"
+    );
+}
+
 const HELD_CHECK: &str = "probe upper --text ready";
 
 fn due_watch(acquired: &Acquired, script: &str) -> (Arc<WakeStore>, Replay, SystemTime) {
@@ -620,9 +655,8 @@ async fn a_check_that_fired_as_the_gateway_stopped_is_delivered_once_after_the_r
         // Serving polls its stop before it joins a check, so the stop always arrives first.
         let watched = Arc::clone(&store);
         let fired = std::future::poll_fn(move |_| {
-            if watched
-                .list(anchor().subject(), SystemTime::now())
-                .is_empty()
+            if let [ListedWake::WaitingItsTurn { .. }] =
+                watched.list(anchor().subject(), SystemTime::now())[..]
             {
                 std::task::Poll::Ready(())
             } else {
@@ -1332,6 +1366,7 @@ async fn a_channel_reminder_whose_work_went_unreported_says_so_under_its_note() 
         "standup".to_owned(),
         ("standup".to_owned(), crate::wake::Owed::Turn),
         crate::wake::WakeOrigin::Scheduled,
+        crate::wake::WakeTurn::default(),
     );
     run_session(
         runner(broker, models, 4),

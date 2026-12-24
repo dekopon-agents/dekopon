@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
 use dekopon_model::error::{InferenceError, InferenceErrorKind, TransportFailure};
+use dekopon_model_auth::chatgpt::ChatGptError;
 
 use crate::transport::PostFate;
 
@@ -29,8 +30,9 @@ pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
-    CallFailure, Delivery, ProgressInputs, ProgressPolicy, Shown as ShownSign, SignInputs,
-    Terminal, Visibility, WaitingSign, active_stream, bounded, session_status_renewal, shows_card,
+    AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, Shown as ShownSign,
+    SignInputs, Terminal, Visibility, WaitingSign, active_stream, bounded, session_status_renewal,
+    shows_card,
 };
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
@@ -177,9 +179,10 @@ impl StopCause {
                 ModelReply::Failed(FAILURE_REPLY)
             }
             InferenceError::Provider(_)
-            | InferenceError::Transport(TransportFailure::Http { .. }) => {
-                ModelReply::Failed(MODEL_PROVIDER_REPLY)
-            }
+            | InferenceError::Transport(
+                TransportFailure::Http { .. }
+                | TransportFailure::Credential(ChatGptError::Request(_)),
+            ) => ModelReply::Failed(MODEL_PROVIDER_REPLY),
             InferenceError::InvalidRequest(_)
             | InferenceError::Transport(
                 TransportFailure::Body(_)
@@ -190,7 +193,8 @@ impl StopCause {
             | InferenceError::Protocol(_)
             | InferenceError::Attachment(_)
             | InferenceError::Cancelled
-            | InferenceError::OverBudget(_) => ModelReply::Failed(FAILURE_REPLY),
+            | InferenceError::OverBudget(_)
+            | InferenceError::Unsaved(_) => ModelReply::Failed(FAILURE_REPLY),
         };
         Self::Model(kind, reply)
     }

@@ -125,7 +125,7 @@ impl Evaluator<'_> {
         })?;
         if !self.reader_gone {
             let (_, mut target) = WriteTarget::split(self);
-            output.write(&mut target, columns.row(total, "total").as_bytes())?;
+            output.write(&mut target, columns.row(total, Some("total")).as_bytes())?;
         }
         Ok(status_of(failed))
     }

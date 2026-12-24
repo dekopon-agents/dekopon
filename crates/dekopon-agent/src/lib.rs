@@ -343,7 +343,6 @@ pub struct CallStart<'a> {
     pub tree: &'a TreeContext,
     pub claim: Option<&'a Attestation>,
     pub principal: Option<&'a PrincipalId>,
-    pub gate: Option<&'a dekopon_broker_protocol::SendGate>,
     pub work: Option<&'a dekopon_broker_protocol::WorkSink>,
 }
 
@@ -485,11 +484,6 @@ impl BrokerLeg {
 
     pub fn with_cancel_signal(mut self, signal: CancelSignal) -> Self {
         self.cancel = signal;
-        self
-    }
-
-    pub fn with_send_gate(mut self, gate: dekopon_broker_protocol::SendGate) -> Self {
-        self.client.set_send_gate(gate);
         self
     }
 
@@ -1004,11 +998,11 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
     use dekopon_shell::RunResult;
     if let Some(failed) = storage_never_opened(&error) {
         RunResult::Returned(failed)
-    } else if matches!(error, ClientError::AdmissionEnded) {
-        RunResult::Returned(CapabilityCallResult::Denied {
-            reason: "session-cancelled".to_owned(),
-        })
-    } else if matches!(error, ClientError::Remote { .. }) || error.may_have_executed() {
+    // A broker over its connection limit refuses before it reads the request.
+    } else if error.may_have_executed()
+        || matches!(&error, ClientError::Remote { code, .. }
+            if code != dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED)
+    {
         RunResult::Uncertain(CapabilityCallResult::Denied {
             reason: format!(
                 "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
@@ -1061,7 +1055,6 @@ impl BrokerLeg {
                 tree,
                 claim: self.attestation.as_ref(),
                 principal: self.participant().map(|speaker| &speaker.principal),
-                gate: self.client.send_gate(),
                 work: self.client.work_sink(),
             })
         })
@@ -1617,9 +1610,6 @@ impl BrokerLeg {
                 };
                 self.receive_outcome(outcome, capability, &invocation, tree, receipt)
             }
-            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Unanswered {
-                reason: "session-cancelled".to_owned(),
-            },
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
             {
@@ -2586,6 +2576,24 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
+        async fn a_run_a_full_broker_refuses_says_only_that_it_did_not_run() {
+            let directory = private_broker_directory();
+            let calls = dekopon_process::CallBudget::new(1);
+            let refusal = ResponseEnvelope::error(
+                dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+                "the broker is full; this call did not run",
+            );
+            let leg = stub_leg(directory.path(), vec![refusal]).await;
+            let outcome = run_probe(leg, calls.clone()).await.unwrap();
+            assert_eq!(outcome.exit_code, ExitCode::FAILURE);
+            assert_eq!(
+                outcome.output,
+                "probe: failed: broker returned capacity-exhausted: the broker is full; this call did not run"
+            );
+            assert_eq!(calls.used(), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
         async fn a_broker_lost_in_the_middle_of_a_command_may_have_taken_effect() {
             let directory = private_broker_directory();
             let calls = dekopon_process::CallBudget::new(1);
@@ -2990,10 +2998,10 @@ mod tests {
             let (posts, messages) = (Arc::clone(&acted), Arc::clone(&acted));
             let slot = Arc::new(
                 ReplyAttachments::new(AttachmentLimit::NONE, Arc::new(NoAssets), "slack".into())
-                    .with_post(Box::new(move |_, _, _| {
+                    .with_post(8, move |_, _, _| {
                         posts.fetch_add(1, Ordering::Relaxed);
                         PostError::Unavailable.into()
-                    }))
+                    })
                     .with_messages(Box::new(move |_, _| {
                         messages.fetch_add(1, Ordering::Relaxed);
                         Err(MessageError::Unavailable)

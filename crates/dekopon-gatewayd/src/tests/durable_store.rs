@@ -5,7 +5,7 @@ use std::{
     time::SystemTime,
 };
 
-use dekopon_agent::wake::WakeId;
+use dekopon_agent::wake::{ListedWake, WakeId};
 use dekopon_process::JobId;
 
 use super::*;
@@ -266,7 +266,7 @@ fn a_record_with_nothing_pending_is_deleted_and_a_wait_expires_after_thirty_days
     let (store, _replay) = restored(&acquired, now);
     let id = once(&store, anchor(), "short", now);
     assert_eq!(acquired.store.records_for_test().len(), 1);
-    store.cancel(anchor().subject(), id).unwrap();
+    store.cancel_for(&anchor(), None, id).unwrap();
     assert!(acquired.store.records_for_test().is_empty());
 
     let old = now - Duration::from_secs(31 * 24 * 60 * 60);
@@ -1827,7 +1827,7 @@ fn a_tick_result_keeps_its_wake_id_on_every_outcome() {
     let ended = crate::wake::run_tick(tick, &store, &broker, runtime.handle(), None, None);
     assert_eq!(ended.wake, id);
     assert!(matches!(ended.result, crate::wake::TickResult::Fired(_)));
-    store.cancel(anchor().subject(), id).unwrap();
+    store.cancel_for(&anchor(), None, id).unwrap();
     let gone = crate::wake::run_tick(
         crate::wake::Tick::for_test(id, anchor()),
         &store,

@@ -127,9 +127,27 @@ def parse_trailers(*messages):
     return entries
 
 
-def commit_messages(commit_range, *paths):
-    log = git("log", "-z", "--format=%B", commit_range, "--", *paths)
-    return [message for message in log.split("\0") if message.strip()]
+def read_commits(commit_range, *paths):
+    """Return the author name and message of each commit, newest first."""
+    log = git("log", "-z", "--format=%an%n%B", commit_range, "--", *paths)
+    return [tuple(commit.split("\n", 1)) for commit in log.split("\0") if commit]
+
+
+def dependency_updates(commits):
+    """Return the Changed entry for a range that holds only Dependabot commits, else nothing."""
+    if any(author != "dependabot[bot]" for author, _ in commits):
+        return []
+    updates = []
+    for _, message in reversed(commits):
+        subject = message.partition("\n")[0]
+        # Some one-package group titles leave the versions out, so the body comes first.
+        found = re.findall(r"(?m)^Updates `([^`\n]+)` from (\S+) to (\S+)$", message) or re.findall(
+            r"\bbump (\S+) from (\S+) to (\S+)", subject,
+        )
+        if not found:
+            raise ValueError(f"no package versions in the Dependabot commit {subject!r}")
+        updates += [f"`{name}` from {old} to {new}" for name, old, new in found]
+    return [f"Dependency updates: {', '.join(dict.fromkeys(updates))}."] if updates else []
 
 
 def release_section(changelog, anchor, name, release_date, entries):
@@ -158,7 +176,7 @@ def release_section(changelog, anchor, name, release_date, entries):
 
 
 def chart_entries(commit_range, version, chart_version):
-    entries = parse_trailers(*commit_messages(commit_range, str(CHART.parent)))
+    entries = parse_trailers(*(message for _, message in read_commits(commit_range, str(CHART.parent))))
     entries["Changed"].insert(
         0, f"Chart {chart_version} targets core v{version} and renders the `v{version}` image tag.",
     )
@@ -205,7 +223,10 @@ def prepare_changelog(version, chart_version, head, *, release_date=None, correc
     if re.search(rf"(?m)^version:[ \t]*{re.escape(chart_version)}(?=[ \t]*(?:#|$))", previous_chart):
         raise ValueError(f"chart version {chart_version} matches the chart at {previous}. Supply a new chart version.")
     commit_range = f"{base}..{head}"
-    entries = parse_trailers(*commit_messages(commit_range))
+    commits = read_commits(commit_range)
+    entries = parse_trailers(*(message for _, message in commits))
+    if not any(entries.values()):
+        entries["Changed"] = dependency_updates(commits)
     changelog = CHANGELOG.read_text(encoding="utf-8")
     if tagged != base and f"## [{previous[1:]}] - " not in changelog:
         if changelog != git("show", f"{base}:{CHANGELOG}"):

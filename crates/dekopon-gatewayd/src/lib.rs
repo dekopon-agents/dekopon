@@ -26,7 +26,6 @@ mod left_work;
 mod memory;
 use memory::journal;
 mod message_status;
-mod meter_restore;
 mod metering;
 pub use message_status::{LookupError, lookup as message_status};
 mod probe;
@@ -337,10 +336,18 @@ where
     // Without either, the store only holds finished jobs, and no turn gets the `wake` command.
     let wakes = (config.wakes.is_some() || durable.is_some()).then(|| Arc::clone(&offers));
     let configured = Arc::new(ConfiguredModels::default());
-    let metering = Arc::new(metering::build(
-        &config.metering,
-        dekopon_model_token_governor::Metering::system_clock(),
-    ));
+    let budgets = config.metering.clone();
+    let spend = durable.clone();
+    let metering = offload(move || {
+        metering::at_boot(
+            &budgets,
+            dekopon_model_token_governor::Metering::system_clock(),
+            spend,
+        )
+    })
+    .await
+    .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??;
+    let metering = Arc::new(metering);
     let assets_path = config.assets.clone();
     let conversations = config.sessions.max_conversations;
     let budget = config.sessions.asset_retention_bytes;
@@ -425,8 +432,8 @@ where
         shell_threads: ShellThreads::new(shell_threads, tokio::runtime::Handle::current()),
         thread_owner: Arc::clone(&thread_owner),
     });
-    let (mut owned_tasks, boot_proxy) =
-        start_metering_tasks(config, &candidate.routes, &configured, &metering)?;
+    let mut owned_tasks = JoinSet::new();
+    let boot_proxy = boot_proxy(config, &candidate.routes, &configured, &metering)?;
 
     owned_tasks.spawn(spools::run(
         broker_client,
@@ -818,13 +825,12 @@ fn follow_table(
     })
 }
 
-fn start_metering_tasks(
+fn boot_proxy(
     config: &ResolvedConfig,
     routes: &RoutingTable,
     configured: &ConfiguredModels,
     metering: &Arc<dekopon_model_token_governor::Metering>,
-) -> Result<(JoinSet<()>, Option<Arc<dekopon_model_proxy::ModelProxy>>), GatewaydError> {
-    let mut owned_tasks = JoinSet::new();
+) -> Result<Option<Arc<dekopon_model_proxy::ModelProxy>>, GatewaydError> {
     for subject in proxy::listed_guests(config.proxy.as_ref()) {
         dekopon_core::warn_event!(
             event: "gateway_proxy_guest_models_deprecated",
@@ -832,22 +838,12 @@ fn start_metering_tasks(
             vm.subject = subject
         );
     }
-    let boot_proxy = config
+    config
         .proxy
         .as_ref()
         .map(|_| proxy::build(routes.guests(), &config.models, configured, metering))
         .transpose()
-        .map_err(GatewaydError::Proxy)?;
-    meter_restore::spawn(
-        metering,
-        config.metering.restore.clone(),
-        config
-            .telemetry
-            .as_ref()
-            .and_then(|telemetry| telemetry.settings.ca_certificate().map(<[u8]>::to_vec)),
-        &mut owned_tasks,
-    );
-    Ok((owned_tasks, boot_proxy))
+        .map_err(GatewaydError::Proxy)
 }
 
 fn guest_model_warnings(config: &ResolvedConfig) -> impl Iterator<Item = CheckWarning> + '_ {
@@ -878,6 +874,10 @@ pub enum CheckWarning {
         "sessions.memory.path is unset. History expires on idle or restart and memory tools are unavailable"
     )]
     MemoryWithoutJournal,
+    #[error(
+        "sessions.durable is unset. Token budgets are counted in memory, so a restart gives every agent its whole budget back. Set sessions.durable.path to keep the count"
+    )]
+    BudgetsWithoutStore,
     #[error(
         "proxy guest {subject:?} lists models, which is deprecated: drop the key to run it on its agent's model"
     )]
@@ -1100,6 +1100,9 @@ async fn load_candidate_with_service(
             }
             if mode == config::LoadMode::Check {
                 report.warnings.extend(guest_model_warnings(config));
+                if config.durable.is_none() && !config.metering.budgets.is_empty() {
+                    report.warnings.push(CheckWarning::BudgetsWithoutStore);
+                }
             }
             if active.is_none() {
                 credentials(config, routes, mode, &mut report)

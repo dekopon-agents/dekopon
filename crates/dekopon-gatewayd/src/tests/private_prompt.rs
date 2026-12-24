@@ -113,6 +113,7 @@ fn as_wake(message: &mut InboundMessage) {
         notice: "scheduled".into(),
         origin: crate::wake::WakeOrigin::Scheduled,
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
 }
 
@@ -123,6 +124,7 @@ fn as_job(message: &mut InboundMessage) {
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),
+        ended: SystemTime::now(),
     };
 }
 

@@ -1419,6 +1419,165 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
     server.join();
 }
 
+const MIB: usize = 1024 * 1024;
+
+async fn broker_with_total_memory(bytes: usize, authority: &str) -> Broker {
+    dekopon_broker_host::enable_test_component_memoization();
+    let limits = BrokerHostLimits {
+        max_memory_bytes: bytes,
+        max_http_response_bytes: 16 * MIB as u64,
+        ..BrokerHostLimits::default()
+    };
+    let options = dekopon_broker_host::BrokerHostOptions {
+        max_total_memory_bytes: Some(bytes),
+        ..Default::default()
+    };
+    let registry = BrokerProviderRegistry::load_with_options(
+        [provider_fixture("http-probe-provider.wasm")],
+        limits,
+        None,
+        &options,
+    )
+    .await
+    .expect("HTTP provider fixture loads");
+    let mut constraints = loopback_constraints(authority);
+    constraints.timeout_ms = 30_000;
+    let http = constraints.http.as_mut().expect("HTTP grant");
+    http.allowed_methods.push("POST".to_owned());
+    http.max_requests = 2;
+    http.max_response_bytes = 16 * MIB as u64;
+    TestBroker::new(
+        "broker-memory-budget",
+        registry,
+        http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
+        catalog([("http-probe.fetch", set("http-probe", constraints))]),
+    )
+    .build()
+    .expect("HTTP constraints match the provider and host ceilings")
+}
+
+async fn accept_request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, Vec<u8>) {
+    use tokio::io::AsyncReadExt as _;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"note-body") {
+            assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+        }
+        (stream, request)
+    })
+    .await
+    .expect("the call sends its request")
+}
+
+fn note(id: &str, method: &str, authority: &str) -> InvocationRequest {
+    request(
+        id,
+        "http-probe.fetch",
+        json!({
+            "uri": format!("http://{authority}/private-path?token=query-secret"),
+            "method": method,
+            "body": "note-body"
+        }),
+    )
+}
+
+fn ran_out_of_memory(result: &AssetInvocationResult) -> &str {
+    assert_eq!(result.result.error.as_deref(), Some("host-memory-budget"));
+    let detail = result.result.detail.as_ref().expect("what ran out");
+    assert_eq!(detail.code, "host-memory-budget");
+    &detail.message
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let broker = broker_with_total_memory(8 * MIB, &authority).await;
+    for (method, expected) in [
+        (
+            "POST",
+            format!(
+                "The broker ran out of memory for this call. The POST to {authority} was sent and \
+                 answered, so it may have gone through. Check before trying again."
+            ),
+        ),
+        (
+            "GET",
+            "The broker ran out of memory for this call.".to_owned(),
+        ),
+    ] {
+        let serve = async {
+            let (mut stream, request) = accept_request(&listener).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 12 * MIB);
+            stream.write_all(head.as_bytes()).await.unwrap();
+            // A refused call hangs up before the whole body is sent.
+            stream.write_all(&vec![b'x'; 12 * MIB]).await.ok();
+            request
+        };
+        let (result, sent) = tokio::join!(
+            invoke_as(
+                &broker,
+                "caller",
+                "provider-test",
+                note(
+                    &format!("invoke-{}", method.to_lowercase()),
+                    method,
+                    &authority,
+                ),
+            ),
+            serve
+        );
+        assert!(sent.starts_with(format!("{method} /private-path").as_bytes()));
+        assert_eq!(ran_out_of_memory(&result.unwrap()), expected);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the {method} is sent once"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let broker = broker_with_total_memory(3 * MIB, &authority).await;
+    let call = |id| {
+        invoke_as(
+            &broker,
+            "caller",
+            "provider-test",
+            note(id, "POST", &authority),
+        )
+    };
+    // Each running component holds over 1 MiB, so a third doesn't fit beside two waiting ones.
+    let third = async {
+        let held = [
+            accept_request(&listener).await,
+            accept_request(&listener).await,
+        ];
+        let refused = call("invoke-refused").await.unwrap();
+        drop(held);
+        refused
+    };
+    let (_, _, refused) = tokio::join!(call("invoke-first"), call("invoke-second"), third);
+    assert_eq!(
+        ran_out_of_memory(&refused),
+        "The broker ran out of memory for this call. This command sent no request itself."
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "the refused call reaches no server"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
     let registry = BrokerProviderRegistry::load(

@@ -114,6 +114,34 @@ impl InboundMessage {
         }
     }
 
+    // A job's report arrives when the job ends, but a stop goes by when its work was asked for.
+    pub(crate) fn asked_at(&self) -> tokio::time::Instant {
+        use crate::session::JobOrigin;
+        match &self.message_id {
+            MessageId::Job {
+                origin: JobOrigin::Live { asked_at, .. },
+                ..
+            }
+            | MessageId::Subagent {
+                origin: JobOrigin::Live { asked_at, .. },
+                ..
+            } => *asked_at,
+            MessageId::Job {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | MessageId::Subagent {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Github(_)
+            | MessageId::Follow(..)
+            | MessageId::Wake { .. } => self.received_at,
+        }
+    }
+
     pub(crate) fn slack_authored(&self) -> Option<&str> {
         self.slack_room_text.as_ref().map(SlackRoomText::authored)
     }
@@ -210,12 +238,14 @@ pub(crate) enum MessageId {
         notice: String,
         origin: WakeOrigin,
         owed: Owed,
+        turn: crate::wake::WakeTurn,
     },
     Job {
         origin: crate::session::JobOrigin,
         receipt: Option<crate::jobs::JobNotice>,
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
+        ended: std::time::SystemTime,
         withdrawn: dekopon_process::CancelSignal,
     },
     Subagent {
@@ -227,11 +257,37 @@ pub(crate) enum MessageId {
     },
 }
 
+// A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
+fn job_room_id(job: dekopon_process::JobId, at: std::time::SystemTime) -> String {
+    let at = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}.{:06}-job-{job}", at.as_secs(), at.subsec_micros())
+}
+
 impl MessageId {
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
             Self::Job { withdrawn, .. } => withdrawn.is_cancelled(),
+            Self::Wake { turn, .. } => turn.is_cancelled(),
+            Self::Native(_) | Self::QuestionAnswer(_) | Self::Github(_) | Self::Follow(..) => false,
+        }
+    }
+
+    pub(crate) fn starts_its_turn(&self) -> bool {
+        match self {
+            Self::Wake { turn, .. } => turn.starts(),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Job { .. }
+            | Self::Subagent { .. } => !self.withdrawn(),
+        }
+    }
+
+    pub(crate) const fn is_from_job(&self) -> bool {
+        match self {
+            Self::Job { .. } | Self::Subagent { .. } => true,
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
@@ -240,14 +296,22 @@ impl MessageId {
         }
     }
 
-    pub(crate) fn asked_under(&self) -> Option<(&str, u64)> {
+    pub(crate) fn job_invitation(&self) -> Option<(&str, u64)> {
         use crate::session::JobOrigin;
         match self {
-            Self::Subagent {
+            Self::Job {
+                origin: JobOrigin::Live { cause, .. },
+                ..
+            }
+            | Self::Subagent {
                 origin: JobOrigin::Live { cause, .. },
                 ..
             } => cause.invitation(),
-            Self::Subagent {
+            Self::Job {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | Self::Subagent {
                 origin: JobOrigin::Restored,
                 ..
             }
@@ -255,27 +319,16 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
-            | Self::Wake { .. }
-            | Self::Job { .. } => None,
+            | Self::Wake { .. } => None,
         }
     }
 
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id.clone()),
-            Self::Subagent { asker, asked, .. } => {
-                // A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
-                let at = asked
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                Some(format!(
-                    "{}.{:06}-job-{}",
-                    at.as_secs(),
-                    at.subsec_micros(),
-                    asker.job()
-                ))
-            }
-            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+            Self::Subagent { asker, asked, .. } => Some(job_room_id(asker.job(), *asked)),
+            Self::Job { id, ended, .. } => Some(job_room_id(*id, *ended)),
+            Self::Github(_) | Self::Wake { .. } => None,
         }
     }
 
@@ -444,7 +497,6 @@ pub(crate) enum TransportEvent {
         transport: String,
         conversation: Conversation,
         invitation: u64,
-        private_thread: bool,
         received: tracing::Span,
     },
 }
@@ -452,14 +504,16 @@ pub(crate) enum TransportEvent {
 #[derive(Clone, Copy)]
 pub(crate) enum OwnerStop {
     All,
+    Through(std::time::Instant),
     ExplicitThrough(std::time::Instant),
 }
 
 impl OwnerStop {
-    pub(crate) fn includes(self, received: std::time::Instant, followed: bool) -> bool {
+    pub(crate) fn includes(self, asked: std::time::Instant, followed: bool) -> bool {
         match self {
             Self::All => true,
-            Self::ExplicitThrough(cutoff) => !followed && received <= cutoff,
+            Self::Through(cutoff) => asked <= cutoff,
+            Self::ExplicitThrough(cutoff) => !followed && asked <= cutoff,
         }
     }
 }

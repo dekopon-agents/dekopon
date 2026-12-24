@@ -83,6 +83,7 @@ impl Shown {
                 cancellation: SessionCancellation::new(),
                 max_duration: None,
                 visibility: Visibility::Normal,
+                answer: AnswerPlace::Progress,
                 sign: None,
             },
             Arc::default(),

@@ -568,6 +568,7 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
         origin: crate::wake::WakeOrigin::Scheduled,
     };
     let mut job = message_in("job", "");
@@ -577,6 +578,7 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route(model_config()).agent,
+        ended: SystemTime::now(),
     };
     let mut follow = message_in("follow", "");
     follow.message_id = MessageId::Follow("native-id".into(), 0);

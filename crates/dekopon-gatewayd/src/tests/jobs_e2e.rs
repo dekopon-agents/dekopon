@@ -873,6 +873,7 @@ async fn a_busy_notice_is_offered_again_without_a_busy_reply() {
         panic!("the job announces its end");
     };
     assert!(store.next_at().is_none());
+    let room_id = notice.message_id.room_id();
     crate::session::run_session_resolving(
         Arc::clone(&runner),
         job_route(Duration::from_secs(10), Duration::from_secs(10)),
@@ -883,7 +884,12 @@ async fn a_busy_notice_is_offered_again_without_a_busy_reply() {
     )
     .await;
     assert!(driver.replies().is_empty());
-    assert!(store.next_at().is_some());
+    let again = store.next_at().expect("the notice is offered again");
+    let mut offered = store.take_due(again).unwrap().jobs;
+    let crate::wake::JobReport::Finished(job) = offered.pop().unwrap().report else {
+        panic!("the job ended in this process");
+    };
+    assert_eq!(job.message().message_id.room_id(), room_id);
     let records = capture.events_where(
         "job",
         &[
@@ -2442,15 +2448,21 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
 }
 
 fn last_check(store: &crate::wake::WakeStore) -> String {
+    use dekopon_agent::wake::{ListedWake, WakeSummary, WatchSummary};
     let watched = super::wakes::slack_message("watch it");
     let anchor = crate::wake::Anchor::for_job(&watched, &journal_route()).unwrap();
     let [watch] = store
         .list_for(&anchor, None, SystemTime::now())
         .try_into()
         .expect("one watch");
-    match watch.watch {
-        Some(dekopon_agent::wake::WatchSummary::Bounded { last_output, .. }) => last_output,
-        other => panic!("not a watch: {other:?}"),
+    match watch {
+        ListedWake::Ahead(WakeSummary {
+            watch: Some(WatchSummary::Bounded { last_output, .. }),
+            ..
+        }) => last_output,
+        other @ (ListedWake::Ahead(_) | ListedWake::WaitingItsTurn { .. }) => {
+            panic!("not a watch: {other:?}")
+        }
     }
 }
 
@@ -2636,6 +2648,7 @@ async fn a_digests_job_reads_only_lasts_across_its_steps_and_ends_with_its_turn(
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     let route = job_route(Duration::from_secs(10), Duration::from_secs(60));
     tool_output_of(&runner, &models, route, inbound).await;
@@ -3544,7 +3557,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
         jobs.tell_agent(&stopped);
-        assert_eq!(jobs.take_untold_stops(&key).is_none(), read_only);
+        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), read_only);
     }
 }
 
