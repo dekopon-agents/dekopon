@@ -41,7 +41,7 @@ enum Resource {
         #[command(subcommand)]
         operation: AgentOperation,
     },
-    /// Read and update personal settings
+    /// Set a template for the line under your answers in this conversation, or change personal settings
     Settings {
         #[command(subcommand)]
         operation: SettingsOperation,
@@ -71,9 +71,12 @@ enum AgentOperation {
 
 #[derive(Subcommand)]
 enum SettingsOperation {
-    /// Show the effective settings, defaults and field schema
+    /// Show the line template, its variables and a sample. In a Slack direct message, also show personal settings
     Show,
-    /// Set or reset settings using the table schema
+    /// Set or reset the line template for this conversation. In a Slack direct message, also personal settings
+    #[command(
+        after_help = "footerTemplate is the line under your answers in this conversation. It lasts until the gateway restarts and wins over a saved footer. dekopon settings show lists its variables.\n\nSet it:\n  dekopon settings patch --json '{\"set\":{\"footerTemplate\":\"{{ total|int }} s{% if first_token > 5 %} 🐌 slow start{% endif %}\"}}'\nClear it:\n  dekopon settings patch --json '{\"reset\":[\"footerTemplate\"]}'\nAdd \"preview\":true beside set to see a sample without setting it."
+    )]
     Patch {
         /// JSON object containing set and reset members
         #[arg(long)]
@@ -84,8 +87,7 @@ enum SettingsOperation {
 impl Provider for Control {
     const ID: &'static str = "gateway-control";
     const COMMAND_WORDS: &'static [&'static str] = &["dekopon"];
-    const DESCRIPTION: &'static str =
-        "Inspect the agent, delegate tasks, message subagents and manage personal settings";
+    const DESCRIPTION: &'static str = "Inspect the agent, delegate tasks, message subagents, set the line under answers and manage personal settings";
     type Args = Command;
     type Capabilities = (
         Inspect,
@@ -179,7 +181,7 @@ struct ReadSettings;
 impl Capability for ReadSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.read";
-    const DESCRIPTION: &'static str = "Read the described schema and the user's effective settings";
+    const DESCRIPTION: &'static str = "Read the conversation's answer line template and, in a Slack direct message, the user's effective settings";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;
@@ -208,7 +210,7 @@ struct PatchSettings;
 impl Capability for PatchSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.patch";
-    const DESCRIPTION: &'static str = "Set or reset fields on the user's personal settings table";
+    const DESCRIPTION: &'static str = "Set or reset the conversation's answer line template or, in a Slack direct message, the user's personal settings";
     const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = PatchInput;
@@ -311,9 +313,11 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
             (_, code) => ControlError::Request(code),
         })?;
     if response.status != 200 {
-        return Err(match reply {
-            Reply::Json | Reply::Route | Reply::Config => ControlError::Refused(response.status),
-            Reply::Answer | Reply::Message | Reply::Question | Reply::Models => {
+        return Err(match (reply, response.status) {
+            (Reply::Route | Reply::Config, status) | (Reply::Json, status @ 503) => {
+                ControlError::Refused(status)
+            }
+            (Reply::Json | Reply::Answer | Reply::Message | Reply::Question | Reply::Models, _) => {
                 spawn::refusal(response)
             }
         });
