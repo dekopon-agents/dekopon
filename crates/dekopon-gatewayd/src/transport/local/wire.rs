@@ -27,6 +27,16 @@ pub(crate) struct Request {
     pub(crate) listen: bool,
 }
 
+impl Request {
+    pub(crate) fn asks(&self) -> bool {
+        !self.files.is_empty()
+            || self
+                .text
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileHeader {

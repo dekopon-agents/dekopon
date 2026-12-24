@@ -265,7 +265,7 @@ async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
     }
     let (reader, mut writer) = connect(args.socket.as_deref()).await?.into_split();
     let request = request(args, text, &attachments);
-    let asks = request.text.is_some() || !request.files.is_empty();
+    let asks = request.asks();
     let (wait, waiting) = watch::channel(if args.listen {
         Wait::NothingOwed
     } else {

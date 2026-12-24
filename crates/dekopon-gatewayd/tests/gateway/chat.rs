@@ -912,10 +912,15 @@ async fn ctrl_c_ends_the_background_job_only_of_a_listener_that_sent_a_message()
         .expect("the chat starts");
     let seen = read_until(&mut asked, |line| line["outcome"].is_string());
     assert_eq!(endings(&seen), ["answered"]);
-    let mut listening = command(&fixture.socket(), MAPPED_SUBJECT, "review");
-    let listening = listening.arg("--listen").spawn().expect("a listener");
+    let listeners = [None, Some("-"), Some(" ")].map(|blank| {
+        let mut listening = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+        listening.arg("--listen").args(blank);
+        listening.spawn().expect("a listener")
+    });
     tokio::time::sleep(Duration::from_millis(500)).await;
-    interrupt(&listening);
+    for listening in &listeners {
+        interrupt(listening);
+    }
     tokio::time::sleep(Duration::from_millis(500)).await;
     let ended = asked.try_wait().expect("the chat is a child");
     assert!(ended.is_none(), "the job still runs: {ended:?}");
@@ -930,10 +935,12 @@ async fn ctrl_c_ends_the_background_job_only_of_a_listener_that_sent_a_message()
         "{lines:?}"
     );
     // A shell's background job ignores Ctrl-C, and so does what it starts.
-    assert!(matches!(
-        wait(listening).await.status.code(),
-        None | Some(0)
-    ));
+    for listening in listeners {
+        assert!(matches!(
+            wait(listening).await.status.code(),
+            None | Some(0)
+        ));
+    }
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }

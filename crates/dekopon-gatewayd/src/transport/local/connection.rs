@@ -247,6 +247,7 @@ impl Connection {
             return Err(Refusal::Blank);
         }
         let request: Request = serde_json::from_str(std::str::from_utf8(line)?)?;
+        let asks = request.asks();
         let subject = self.person(request.subject)?;
         let mut problems = Vec::new();
         if !request
@@ -259,8 +260,7 @@ impl Connection {
         if request.stop && !(text.is_empty() && request.files.is_empty() && !request.listen) {
             problems.push(Problem::StopWithMessage);
         }
-        let empty = text.trim().is_empty() && request.files.is_empty();
-        if empty && !request.stop && !request.listen {
+        if !asks && !request.stop && !request.listen {
             problems.push(Problem::Empty);
         }
         if text.len() > MAX_TEXT_BYTES {
@@ -287,7 +287,7 @@ impl Connection {
             }));
         }
         let place = self.driver.place(subject.name(), &request.conversation);
-        if empty {
+        if !asks {
             return Ok(Opened::Listen(place));
         }
         let held = self.turns.try_acquire().map_err(|error| {
