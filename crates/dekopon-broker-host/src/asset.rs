@@ -500,11 +500,20 @@ impl Failure {
     }
 }
 
-#[derive(Default)]
 struct ReadTrace {
-    hash: Sha256,
+    hash: Option<Sha256>,
     hashed: u64,
     failure: Option<Failure>,
+}
+
+impl Default for ReadTrace {
+    fn default() -> Self {
+        Self {
+            hash: Some(Sha256::new()),
+            hashed: 0,
+            failure: None,
+        }
+    }
 }
 
 impl Drop for HandleResource {
@@ -513,17 +522,20 @@ impl Drop for HandleResource {
             return;
         };
         let Source::File { len, .. } = self.source;
-        let complete = reads.hashed == len && reads.failure.is_none();
-        let outcome = match reads.failure {
-            Some(_) => "failed",
-            None if complete => "complete",
-            None => "partial",
+        let hash = reads
+            .hash
+            .clone()
+            .filter(|_| reads.hashed == len && reads.failure.is_none());
+        let outcome = match (reads.failure, &hash) {
+            (Some(_), _) => "failed",
+            (None, Some(_)) => "complete",
+            (None, None) => "partial",
         };
         tracing::info!(
             "asset.id" = self.info.id,
             "asset.content_type" = self.info.content_type,
             "asset.stored_bytes" = self.info.stored_bytes,
-            "asset.sha256" = complete.then(|| hex(reads.hash.clone())),
+            "asset.sha256" = hash.map(hex),
             "error.code" = reads
                 .failure
                 .map(|failure| tracing::field::debug(failure.code)),
@@ -585,7 +597,10 @@ impl HandleResource {
             return Ok(Vec::new());
         }
         let representation = representation(self.info.encoding);
-        let hash = (offset == reads.hashed).then(|| reads.hash.clone());
+        if offset != reads.hashed {
+            reads.hash = None;
+        }
+        let hash = reads.hash.clone();
         let (bytes, hash) = fd
             .read(move |file| {
                 let bytes = read_decoded(file, representation, offset, count)?;
@@ -594,10 +609,8 @@ impl HandleResource {
             })
             .await
             .map_err(|cause| Failure::io(&mut reads.failure, offset, cause))?;
-        if let Some(hash) = hash {
-            reads.hash = hash;
-            reads.hashed += bytes.len() as u64;
-        }
+        reads.hash = hash;
+        reads.hashed += bytes.len() as u64;
         Ok(bytes)
     }
 
@@ -1850,10 +1863,13 @@ mod tests {
         inputs.rows[0].encoding = AssetEncoding::Base64;
         let mut state = state(None, AssetConstraints::default(), inputs, vec![1]).await;
         for (offsets, outcome) in [
-            ([0, 3], "complete"),
-            ([0, 0], "partial"),
-            ([0, 2], "partial"),
-            ([3, 0], "partial"),
+            (&[0, 3][..], "complete"),
+            (&[0, 0], "partial"),
+            (&[0, 2], "partial"),
+            (&[3, 0], "partial"),
+            (&[3, 0, 3], "partial"),
+            (&[0, 0, 3], "partial"),
+            (&[0, 3, 0], "partial"),
         ] {
             let handle = state
                 .open("chat-asset:1".to_owned())
@@ -1863,7 +1879,7 @@ mod tests {
             let (capture, _guard) = trace_assets();
             for offset in offsets {
                 state
-                    .read_at(Resource::new_borrow(handle.rep()), offset, 3)
+                    .read_at(Resource::new_borrow(handle.rep()), *offset, 3)
                     .await
                     .unwrap()
                     .unwrap();
@@ -1874,7 +1890,7 @@ mod tests {
             let read = &records[0];
             assert_eq!(read.field("message"), Some("asset.consumed"));
             assert_eq!(read.field("asset.stored_bytes"), Some("8"));
-            assert_eq!(read.field("outcome"), Some(outcome));
+            assert_eq!(read.field("outcome"), Some(outcome), "{offsets:?}");
             let digest = hex(Sha256::new_with_prefix(b"abcdef"));
             assert_eq!(
                 read.field("asset.sha256"),
