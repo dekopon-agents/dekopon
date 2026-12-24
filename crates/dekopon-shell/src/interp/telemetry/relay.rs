@@ -1,0 +1,248 @@
+use std::{collections::BTreeMap, fmt};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tracing::{
+    Metadata, Subscriber,
+    field::{Field, Visit},
+    span::{Attributes, Id, Record},
+};
+use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
+
+use super::{COMMAND_SPAN, SCRIPT_SPAN, labelled_command_span, record_job_finished, script_span};
+
+const OUTCOME: &str = "outcome";
+const CLOSE_REASON: &str = "shell.command.close_reason";
+const JOB_FINISHED: &str = "job.finished";
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct Fields(Map<String, Value>);
+
+impl Fields {
+    fn text(&self, name: &str) -> &str {
+        self.0.get(name).and_then(Value::as_str).unwrap_or_default()
+    }
+
+    fn number(&self, name: &str) -> u64 {
+        self.0.get(name).and_then(Value::as_u64).unwrap_or_default()
+    }
+
+    fn record_on(&self, span: &tracing::Span) {
+        for (name, value) in &self.0 {
+            let name = name.as_str();
+            match value {
+                Value::Bool(value) => span.record(name, *value),
+                Value::String(value) => span.record(name, value.as_str()),
+                Value::Number(value) => match (value.as_u64(), value.as_i64()) {
+                    (Some(value), _) => span.record(name, value),
+                    (None, Some(value)) => span.record(name, value),
+                    (None, None) => span,
+                },
+                Value::Null | Value::Array(_) | Value::Object(_) => span,
+            };
+        }
+    }
+
+    fn insert(&mut self, field: &Field, value: impl Into<Value>) {
+        self.0.insert(field.name().to_owned(), value.into());
+    }
+}
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.insert(
+            field,
+            dekopon_core::bounded_attribute(&format!("{value:?}")).into_owned(),
+        );
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.insert(field, dekopon_core::bounded_attribute(value).into_owned());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.insert(field, value);
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.insert(field, value);
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.insert(field, value);
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) enum Kind {
+    Script,
+    Command,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) enum TraceEvent {
+    Open {
+        id: u64,
+        parent: Option<u64>,
+        kind: Kind,
+        fields: Fields,
+    },
+    Record {
+        id: u64,
+        fields: Fields,
+    },
+    Close {
+        id: u64,
+    },
+    Log {
+        span: Option<u64>,
+        warning: bool,
+        name: String,
+        fields: Fields,
+    },
+}
+
+pub(crate) struct RelayLayer<F>(pub(crate) F);
+
+impl<S, F> Layer<S> for RelayLayer<F>
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+    F: Fn(TraceEvent) + 'static,
+{
+    fn enabled(&self, metadata: &Metadata<'_>, _: Context<'_, S>) -> bool {
+        let ours =
+            metadata.target().starts_with("dekopon_shell") || metadata.name() == JOB_FINISHED;
+        ours && *metadata.level() <= tracing::Level::DEBUG
+    }
+
+    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, context: Context<'_, S>) {
+        let kind = match attributes.metadata().name() {
+            SCRIPT_SPAN => Kind::Script,
+            COMMAND_SPAN => Kind::Command,
+            _ => return,
+        };
+        let mut fields = Fields::default();
+        attributes.record(&mut fields);
+        (self.0)(TraceEvent::Open {
+            id: id.into_u64(),
+            parent: context.current_span().id().map(Id::into_u64),
+            kind,
+            fields,
+        });
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
+        let mut fields = Fields::default();
+        values.record(&mut fields);
+        (self.0)(TraceEvent::Record {
+            id: id.into_u64(),
+            fields,
+        });
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        (self.0)(TraceEvent::Log {
+            span: context.current_span().id().map(Id::into_u64),
+            warning: *event.metadata().level() <= tracing::Level::WARN,
+            name: event.metadata().name().to_owned(),
+            fields,
+        });
+    }
+
+    fn on_close(&self, id: Id, _: Context<'_, S>) {
+        (self.0)(TraceEvent::Close { id: id.into_u64() });
+    }
+}
+
+struct OpenSpan {
+    span: tracing::Span,
+    unsettled: Vec<&'static str>,
+}
+
+#[derive(Default)]
+pub(crate) struct Replay(BTreeMap<u64, OpenSpan>);
+
+impl Replay {
+    pub(crate) fn span(&self, id: Option<u64>) -> tracing::Span {
+        id.and_then(|id| self.0.get(&id))
+            .map_or_else(tracing::Span::current, |open| open.span.clone())
+    }
+
+    pub(crate) fn apply(&mut self, event: TraceEvent) {
+        match event {
+            TraceEvent::Open {
+                id,
+                parent,
+                kind,
+                fields,
+            } => {
+                let open = self.span(parent).in_scope(|| match kind {
+                    Kind::Script => OpenSpan {
+                        span: script_span(),
+                        unsettled: vec![OUTCOME],
+                    },
+                    Kind::Command => OpenSpan {
+                        span: labelled_command_span(
+                            fields.text("shell.command.name"),
+                            fields.text("shell.command.kind"),
+                            fields.number("shell.command.argument_count"),
+                            fields.0.get("participant.handle").and_then(Value::as_str),
+                        ),
+                        unsettled: vec![OUTCOME, CLOSE_REASON],
+                    },
+                });
+                self.0.insert(id, open);
+            }
+            TraceEvent::Record { id, fields } => {
+                if let Some(open) = self.0.get_mut(&id) {
+                    open.unsettled.retain(|name| !fields.0.contains_key(*name));
+                    fields.record_on(&open.span);
+                }
+            }
+            TraceEvent::Close { id } => {
+                self.0.remove(&id);
+            }
+            TraceEvent::Log {
+                span,
+                warning,
+                name,
+                fields,
+            } => self.span(span).in_scope(|| log(warning, &name, &fields)),
+        }
+    }
+
+    pub(crate) fn close_all(&mut self, reason: &str) {
+        for open in std::mem::take(&mut self.0).into_values().rev() {
+            for field in open.unsettled {
+                open.span.record(field, reason);
+            }
+        }
+    }
+}
+
+fn log(warning: bool, name: &str, fields: &Fields) {
+    if name == JOB_FINISHED {
+        record_job_finished(
+            fields.text("job.id"),
+            fields.text("job.outcome"),
+            fields.number("job.exit_code"),
+            fields.number("duration_ms"),
+        );
+    } else if warning {
+        dekopon_core::warn_event!(
+            event: "shell_script_process_warning",
+            class: fields.text("class"),
+            shell.event = fields.text("event"),
+            error = fields.text("error")
+        );
+    } else {
+        tracing::debug!(
+            shell.event = name,
+            error = fields.text("error"),
+            "shell.script_process.debug"
+        );
+    }
+}

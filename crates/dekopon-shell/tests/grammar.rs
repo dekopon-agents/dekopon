@@ -305,9 +305,8 @@ fn object_from_flags(flags: &[&str]) -> Option<Value> {
 }
 
 fn worker() {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
 }
 
 fn run(script: &str) -> ScriptOutcome {

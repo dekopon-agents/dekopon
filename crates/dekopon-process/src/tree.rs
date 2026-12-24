@@ -27,6 +27,14 @@ impl CallBudget {
     }
 
     #[must_use]
+    pub fn resume(used: u32, maximum: u32) -> Self {
+        Self {
+            used: Arc::new(AtomicU32::new(used)),
+            maximum,
+        }
+    }
+
+    #[must_use]
     pub fn used(&self) -> u32 {
         self.used.load(Ordering::Relaxed)
     }
@@ -153,6 +161,10 @@ impl TreeContext {
             job_assets: None,
             tool_output: None,
         }
+    }
+
+    pub fn add_steps(&self, steps: u64) {
+        self.steps.fetch_add(steps, Ordering::Relaxed);
     }
 
     #[must_use]
