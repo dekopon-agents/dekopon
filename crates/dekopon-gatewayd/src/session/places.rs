@@ -21,6 +21,7 @@ impl Floor {
                 thread.owns(&entry.message)
                     && takes_a_waiting_place(&entry.message)
                     && entry.plan.starts().is_some()
+                    && !entry.message.message_id.withdrawn()
             }),
             Some(Holder::Probe) | None => false,
         }

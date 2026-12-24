@@ -746,18 +746,24 @@ async fn a_message_in_a_saving_thread_holds_the_only_waiting_place_from_its_arri
 }
 
 fn asked(from: &InboundMessage) -> InboundMessage {
+    asked_until(from, CancelSignal::never())
+}
+
+fn asked_until(from: &InboundMessage, ended: CancelSignal) -> InboundMessage {
     crate::wake::Anchor::for_job(from, &journal_route())
         .unwrap()
         .question_inbound(
-            dekopon_process::JobId::new(1),
+            dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
             "which release?".to_owned(),
             None,
-            CancelSignal::never(),
+            ended,
         )
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_subagents_question_sent_during_its_threads_save_runs_when_a_place_frees() {
+async fn wait_with_a_question(
+    question: InboundMessage,
+    while_waiting: impl FnOnce(),
+) -> (Vec<String>, Arc<ModelScript>) {
     let directory = temporary();
     let journal = temporary();
     let (broker, _observed) =
@@ -773,7 +779,6 @@ async fn a_subagents_question_sent_during_its_threads_save_runs_when_a_place_fre
     let held = fill(&runner);
 
     let (landed, place) = tokio::sync::oneshot::channel();
-    let question = asked(&sent("a", ""));
     tokio::spawn(
         crate::session::run_session_serving(
             Arc::clone(&runner),
@@ -803,9 +808,16 @@ async fn a_subagents_question_sent_during_its_threads_save_runs_when_a_place_fre
     .await;
     assert!(!first.is_finished());
     assert_eq!(models.requests(), 1);
+    while_waiting();
     drop(held);
     finished(first).await;
-    assert_eq!(driver.replies(), ["one", "the May one"]);
+    (driver.replies(), models)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagents_question_sent_during_its_threads_save_runs_when_a_place_frees() {
+    let (replies, models) = wait_with_a_question(asked(&sent("a", "")), || {}).await;
+    assert_eq!(replies, ["one", "the May one"]);
     assert!(
         models
             .prompt(1)
@@ -814,6 +826,17 @@ async fn a_subagents_question_sent_during_its_threads_save_runs_when_a_place_fre
             .1
             .contains("which release?")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_whose_subagent_ends_while_it_waits_starts_no_turn() {
+    let (capture, _subscriber) = capture_spans();
+    let (end, ended) = CancelSignal::pair();
+    let question = asked_until(&sent("a", ""), ended);
+    let (replies, models) = wait_with_a_question(question, || end.cancel()).await;
+    assert_eq!(replies, ["one"]);
+    assert_eq!(models.requests(), 1);
+    assert_eq!(waits(&capture).last().unwrap().0, "stopped");
 }
 
 #[test]
