@@ -73,6 +73,7 @@ wat = "=1.262.0"
 aws-smithy-eventstream = "0.61.6"
 aws-smithy-types = "1.10.0"
 dekopon-model = { workspace = true, features = ["test-support"] }
+dekopon-model-auth = { workspace = true, features = ["test-support"] }
 tower-service = "0.3.3"
 dekopon-broker.workspace = true
 dekopon-broker-host.workspace = true

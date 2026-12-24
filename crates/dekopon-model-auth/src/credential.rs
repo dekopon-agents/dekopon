@@ -14,6 +14,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::oneshot, task::JoinSet};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
+use crate::diagnostic::DiagnosticSecrets;
+
 mod memory;
 mod store;
 #[cfg(test)]
@@ -107,6 +109,25 @@ pub struct TokenRefusal {
     pub(crate) detail: RemoteText,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RequestFailure {
+    #[error("{0}")]
+    NeverConnected(String),
+    #[error("{0}")]
+    Dropped(String),
+}
+
+impl RequestFailure {
+    pub(crate) fn new(error: &reqwest::Error, secrets: DiagnosticSecrets<'_>) -> Self {
+        let problem = secrets.sanitize(&error.to_string());
+        if error.is_connect() {
+            Self::NeverConnected(problem)
+        } else {
+            Self::Dropped(problem)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Failure {
     Configuration(String),
@@ -140,7 +161,7 @@ pub enum Failure {
         source: io::Error,
     },
     Task(io::Error),
-    Request(String),
+    Request(RequestFailure),
     Protocol(String),
     Refused(TokenRefusal),
 }
