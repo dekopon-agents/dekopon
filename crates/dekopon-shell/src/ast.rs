@@ -215,6 +215,11 @@ pub enum Parameter {
         length: bool,
     },
     Positional(usize),
+    PositionalDefault {
+        position: usize,
+        colon: bool,
+        word: Word,
+    },
     AllPositional,
     AllPositionalJoined,
     PositionalCount,

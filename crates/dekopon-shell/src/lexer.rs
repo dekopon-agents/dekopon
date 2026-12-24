@@ -13,6 +13,7 @@ pub struct Token {
     pub kind: TokenKind,
     pub line: usize,
     pub offset: usize,
+    pub end: usize,
 }
 
 #[cfg(test)]
@@ -211,6 +212,9 @@ pub(crate) enum LexError {
     PositionalModifier {
         name: String,
     },
+    ArgumentModifier {
+        digits: String,
+    },
     BracketArithmetic,
     EmptyParameter,
     SecondIndex {
@@ -265,8 +269,9 @@ impl std::fmt::Display for LexError {
             Self::SplitHereDelimiter => formatter.write_str("a here-document delimiter cannot be split across lines; write it on the same line as `<<`"),
             Self::ExpectedHereDelimiter => formatter.write_str("expected a here-document delimiter after `<<`, as in `cat <<EOF`"),
             Self::PositionalOutOfRange { digits } => write!(formatter, "positional parameter ${digits} is out of range"),
-            Self::PositionalLength { digits } => write!(formatter, "the length of a positional parameter `${{#{digits}}}` is not supported; copy it into a name first, as in `a=${{{digits}}}; echo ${{#a}}`"),
-            Self::PositionalModifier { name } => write!(formatter, "modifiers on positional and special parameters such as `${{{name}...}}` are not supported; copy the value into a name first, as in `a=${{{name}}}` and then `${{a:-x}}`, or use `shift` to drop leading arguments"),
+            Self::PositionalLength { digits } => write!(formatter, "the length of a positional parameter `${{#{digits}}}` is not supported; copy it into a name first, as in `a=${{{digits}:-}}; echo ${{#a}}`"),
+            Self::PositionalModifier { name } => write!(formatter, "modifiers on special parameters such as `${{{name}...}}` are not supported; copy the value into a name first, as in `a=${{{name}}}` and then `${{a:-x}}`, or use `shift` to drop leading arguments"),
+            Self::ArgumentModifier { digits } => write!(formatter, "`${{{digits}:-word}}` and `${{{digits}-word}}` are the only modifiers on an argument; for another, copy the value into a name first, as in `a=${{{digits}:-}}` and then `${{a%.txt}}`"),
             Self::BracketArithmetic => formatter.write_str("the old arithmetic form `$[ ... ]` is not supported; use `$(( ... ))`"),
             Self::EmptyParameter => formatter.write_str("empty ${} parameter reference"),
             Self::SecondIndex { name } => write!(formatter, "${{{name}[...][...]}} has two indexes, and an array has one; read a field of JSON text with `jq`, as in `echo \"${name}\" | jq -r .a.b`"),
@@ -454,12 +459,12 @@ impl<'a> Lexer<'a> {
             let Some(&(index, character)) = self.chars.peek() else {
                 break;
             };
+            self.token_offset = index;
             if character == '\n' && self.word_started {
                 self.finish_word();
                 continue;
             }
             self.chars.next();
-            self.token_offset = index;
             match character {
                 '\n' => {
                     self.push(TokenKind::Newline);
@@ -481,6 +486,7 @@ impl<'a> Lexer<'a> {
                 other => self.read_word_character(other)?,
             }
         }
+        self.token_offset = self.source.len();
         self.finish_word();
         if let Some(token) = self.tokens.pop_front() {
             return Ok(Some(token));
@@ -492,7 +498,13 @@ impl<'a> Lexer<'a> {
     fn push(&mut self, kind: TokenKind) {
         let line = self.line;
         let offset = self.token_offset;
-        self.tokens.push_back(Token { kind, line, offset });
+        let end = self.offset();
+        self.tokens.push_back(Token {
+            kind,
+            line,
+            offset,
+            end,
+        });
     }
 
     fn push_literal(&mut self, character: char) {
@@ -568,6 +580,7 @@ impl<'a> Lexer<'a> {
             kind,
             line: self.word_line,
             offset: self.word_offset,
+            end: self.token_offset,
         });
     }
 
@@ -1260,7 +1273,7 @@ impl<'a> Lexer<'a> {
             }
             Some(digit) if digit.is_ascii_digit() => {
                 let digits = self.read_digits();
-                self.expect_positional_close(line, &digits, enclosure)?;
+                let default = self.read_argument_default(line, &digits, enclosure)?;
                 #[allow(
                     clippy::map_err_ignore,
                     reason = "the loop above accepted only ASCII digits, so overflow is the one \
@@ -1270,7 +1283,14 @@ impl<'a> Lexer<'a> {
                     ParseError::lexical(line, LexError::PositionalOutOfRange { digits })
                 });
                 return match position {
-                    Ok(position) => Ok(WordPart::Parameter(Parameter::Positional(position))),
+                    Ok(position) => Ok(WordPart::Parameter(match default {
+                        Some((colon, word)) => Parameter::PositionalDefault {
+                            position,
+                            colon,
+                            word,
+                        },
+                        None => Parameter::Positional(position),
+                    })),
                     Err(error) => self.refused(error, WordPart::Literal(String::new())),
                 };
             }
@@ -1293,10 +1313,40 @@ impl<'a> Lexer<'a> {
         digits
     }
 
+    fn read_argument_default(
+        &mut self,
+        line: usize,
+        digits: &str,
+        enclosure: Enclosure,
+    ) -> Result<Option<(bool, Word)>, ParseError> {
+        let colon = self.eat_joined(":-");
+        if colon || self.eat_joined("-") {
+            let (word, _) = self.read_modifier_word(line, &['}'], enclosure)?;
+            return Ok(Some((colon, word)));
+        }
+        let refusal = LexError::ArgumentModifier {
+            digits: digits.to_owned(),
+        };
+        self.expect_parameter_close(line, refusal, enclosure)?;
+        Ok(None)
+    }
+
     fn expect_positional_close(
         &mut self,
         line: usize,
         name: &str,
+        enclosure: Enclosure,
+    ) -> Result<(), ParseError> {
+        let refusal = LexError::PositionalModifier {
+            name: name.to_owned(),
+        };
+        self.expect_parameter_close(line, refusal, enclosure)
+    }
+
+    fn expect_parameter_close(
+        &mut self,
+        line: usize,
+        refusal: LexError,
         enclosure: Enclosure,
     ) -> Result<(), ParseError> {
         match self.chars.peek().map(|(_, character)| *character) {
@@ -1304,17 +1354,7 @@ impl<'a> Lexer<'a> {
                 self.chars.next();
                 Ok(())
             }
-            Some(_) => self.refused_rest(
-                ParseError::lexical(
-                    line,
-                    LexError::PositionalModifier {
-                        name: name.to_owned(),
-                    },
-                ),
-                line,
-                enclosure,
-                (),
-            ),
+            Some(_) => self.refused_rest(ParseError::lexical(line, refusal), line, enclosure, ()),
             None => Err(ParseError::lexical(line, LexError::UnterminatedParameter)),
         }
     }
@@ -2396,17 +2436,18 @@ mod tests {
                 },
             ),
             (
-                "echo ${1:-x}",
-                LexError::PositionalModifier {
-                    name: "1".to_owned(),
+                "echo ${1:+x}",
+                LexError::ArgumentModifier {
+                    digits: "1".to_owned(),
                 },
             ),
             (
                 "echo ${1#x}",
-                LexError::PositionalModifier {
-                    name: "1".to_owned(),
+                LexError::ArgumentModifier {
+                    digits: "1".to_owned(),
                 },
             ),
+            ("echo ${1:-x", LexError::UnterminatedParameter),
             (
                 "echo ${@:2}",
                 LexError::PositionalModifier {

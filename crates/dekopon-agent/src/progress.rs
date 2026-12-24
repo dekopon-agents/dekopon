@@ -239,7 +239,9 @@ impl FailureClass {
             | PromptError::OutOfTokens(_)
             | PromptError::OutOfTime { .. } => None,
             PromptError::MaxSteps { .. } => Some(Self::StepBudget),
-            PromptError::ZeroSteps => Some(Self::Internal),
+            PromptError::ZeroSteps | PromptError::Model(InferenceError::Unsaved(_)) => {
+                Some(Self::Internal)
+            }
             PromptError::Model(_)
             | PromptError::UnknownTool(_)
             | PromptError::TooManyToolCalls { .. }

@@ -4,13 +4,11 @@ use tokio::io::AsyncWriteExt as _;
 
 use super::wire::FileHeader;
 use crate::{
-    asset::{AssetSourceRef, PendingAsset, byte_limit, signature_mime},
+    asset::{AssetSourceRef, HEAD_BYTES, PendingAsset, byte_limit, media_type},
     transport::floor_boundary,
 };
-use dekopon_core::asset::AssetKind;
 
 const MAX_NAME_BYTES: usize = 128;
-const HEAD_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum UploadError {
@@ -226,56 +224,9 @@ fn shown_name(name: &str) -> String {
     shown[..floor_boundary(&shown, MAX_NAME_BYTES)].to_owned()
 }
 
-fn media_type(name: &str, head: &[u8]) -> String {
-    if let Some(mime) = signature_mime(head) {
-        return mime.to_owned();
-    }
-    let guess = mime_guess::from_path(name).first_raw();
-    let text = !head.contains(&0)
-        && match std::str::from_utf8(head) {
-            Ok(_) => true,
-            Err(error) => error.error_len().is_none(),
-        };
-    // Extensions lie about text: `.ts` is registered as video, and a source file is readable only
-    // as a text type.
-    let fits = |mime: &&str| match AssetKind::of(mime) {
-        AssetKind::TextDocument => text,
-        AssetKind::Other if *mime == "image/svg+xml" => text,
-        AssetKind::Image
-        | AssetKind::BinaryDocument
-        | AssetKind::Audio
-        | AssetKind::Video
-        | AssetKind::Other => !text,
-    };
-    let fallback = if text {
-        "text/plain"
-    } else {
-        "application/octet-stream"
-    };
-    guess.filter(fits).unwrap_or(fallback).to_owned()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{media_type, shown_name};
-
-    #[test]
-    fn a_file_is_typed_by_its_bytes_before_its_name() {
-        for (name, head, mime) in [
-            ("diff.txt", &b"--- a\n+++ b\n"[..], "text/plain"),
-            ("main.ts", b"export {}", "text/plain"),
-            ("notes.md", b"# hi", "text/markdown"),
-            ("rows.csv", b"a,b", "text/csv"),
-            ("logo.svg", b"<svg/>", "image/svg+xml"),
-            ("Makefile", b"all:\n", "text/plain"),
-            ("lies.txt", b"\x89PNG\r\n\x1a\n", "image/png"),
-            ("lies.txt", b"\x00\x01", "application/octet-stream"),
-            ("clip.mp3", b"ID3\x04\x00", "audio/mpeg"),
-            ("cut.txt", "é".as_bytes().split_at(1).0, "text/plain"),
-        ] {
-            assert_eq!(media_type(name, head), mime, "{name}");
-        }
-    }
+    use super::shown_name;
 
     #[test]
     fn a_name_reaches_the_prompt_without_its_path_or_control_characters() {

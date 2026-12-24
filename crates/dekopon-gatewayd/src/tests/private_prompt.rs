@@ -113,6 +113,7 @@ fn as_wake(message: &mut InboundMessage) {
         notice: "scheduled".into(),
         origin: crate::wake::WakeOrigin::Scheduled,
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
 }
 
