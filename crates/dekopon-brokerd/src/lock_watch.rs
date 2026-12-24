@@ -1,8 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
-use tokio::time::{Instant, MissedTickBehavior};
-
-use crate::provider_manager;
+use crate::{BrokerdError, current_uid, provider_manager, self_reload::BrokerStop};
 
 pub(crate) const POLL: Duration = Duration::from_secs(2);
 const WINDOW: u8 = 3;
@@ -13,39 +11,27 @@ pub struct LoadedLock {
     pub(crate) digest: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LockStop {
-    Changed,
-    Unsettled,
-}
-
-pub(crate) async fn watch(lock: &LoadedLock, uid: u32, period: Duration) -> LockStop {
-    let mut interval = tokio::time::interval_at(Instant::now() + period, period);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut observer = Observer::new(&lock.digest);
-    loop {
-        interval.tick().await;
-        match observer.observe(provider_manager::lock_digest(&lock.path, uid).await) {
-            Verdict::Watching => {}
-            Verdict::Changed(current) => {
-                dekopon_core::warn_event!(
-                    event: "broker_provider_lock_changed",
-                    class: "lock-changed",
-                    lock.loaded = %lock.digest,
-                    lock.current = %current
-                );
-                return LockStop::Changed;
-            }
-            Verdict::Unsettled(error) => {
-                dekopon_core::error_event!(
-                    event: "broker_provider_lock_unsettled",
-                    class: if error.is_some() { "unreadable" } else { "unstable" },
-                    lock.loaded = %lock.digest,
-                    polls = WINDOW,
-                    error = error.as_ref().map(|error| dekopon_core::cause_chain(error))
-                );
-                return LockStop::Unsettled;
-            }
+pub(crate) async fn look(lock: &LoadedLock, observer: &mut Observer<'_>) -> Option<BrokerStop> {
+    match observer.observe(provider_manager::lock_digest(&lock.path, current_uid()).await) {
+        Verdict::Watching => None,
+        Verdict::Changed(current) => {
+            dekopon_core::warn_event!(
+                event: "broker_provider_lock_changed",
+                class: "lock-changed",
+                lock.loaded = %lock.digest,
+                lock.current = %current
+            );
+            Some(BrokerStop::LockChanged)
+        }
+        Verdict::Unsettled(error) => {
+            dekopon_core::error_event!(
+                event: "broker_provider_lock_unsettled",
+                class: if error.is_some() { "unreadable" } else { "unstable" },
+                lock.loaded = %lock.digest,
+                polls = WINDOW,
+                error = error.as_ref().map(|error| dekopon_core::cause_chain(error))
+            );
+            Some(BrokerStop::Failed(BrokerdError::ProviderLockUnsettled))
         }
     }
 }
@@ -57,14 +43,14 @@ enum Verdict<E> {
     Unsettled(Option<E>),
 }
 
-struct Observer<'a> {
+pub(crate) struct Observer<'a> {
     loaded: &'a str,
     candidate: Option<String>,
     unsettled: u8,
 }
 
 impl<'a> Observer<'a> {
-    const fn new(loaded: &'a str) -> Self {
+    pub(crate) const fn new(loaded: &'a str) -> Self {
         Self {
             loaded,
             candidate: None,
@@ -102,12 +88,6 @@ impl<'a> Observer<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt as _};
-
-    use dekopon_test_support::CaptureLayer;
-    use tracing::{Instrument as _, instrument::WithSubscriber as _};
-    use tracing_subscriber::prelude::*;
-
     use super::*;
 
     fn read(digest: &str) -> Result<String, &'static str> {
@@ -173,70 +153,6 @@ mod tests {
         assert_eq!(
             observer.observe(read("b")),
             Verdict::Changed("b".to_owned())
-        );
-    }
-
-    fn replace(path: &std::path::Path, contents: &[u8]) {
-        let staged = path.with_extension("staged");
-        fs::write(&staged, contents).unwrap();
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::rename(&staged, path).unwrap();
-    }
-
-    const FAST: Duration = Duration::from_millis(20);
-
-    #[tokio::test]
-    async fn the_watcher_follows_the_file_it_loaded() {
-        let uid = crate::current_uid();
-        let directory = tempfile::tempdir().unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = directory
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("providers.lock.yaml");
-        replace(&path, b"providers: [a]\n");
-        let lock = LoadedLock {
-            digest: provider_manager::lock_digest(&path, uid).await.unwrap(),
-            path,
-        };
-
-        replace(&lock.path, b"providers: [a]\n");
-        assert!(
-            tokio::time::timeout(FAST * 15, watch(&lock, uid, FAST))
-                .await
-                .is_err(),
-            "an identical atomic rewrite must not signal"
-        );
-
-        replace(&lock.path, b"providers: [b]\n");
-        let capture = CaptureLayer::new();
-        assert_eq!(
-            tokio::time::timeout(
-                FAST * 15,
-                watch(&lock, uid, FAST)
-                    .instrument(tracing::info_span!("provider_lock_witness"))
-                    .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
-            )
-            .await
-            .expect("an atomic replacement signals"),
-            LockStop::Changed
-        );
-        let changed = capture.events_where(
-            "dekopon_brokerd::lock_watch",
-            &[("event", "broker_provider_lock_changed")],
-        );
-        assert_eq!(changed.len(), 1);
-        assert_eq!(
-            changed[0].field("event"),
-            Some("broker_provider_lock_changed")
-        );
-        fs::remove_file(&lock.path).unwrap();
-        assert_eq!(
-            tokio::time::timeout(FAST * 15, watch(&lock, uid, FAST))
-                .await
-                .expect("a vanished lock fails closed"),
-            LockStop::Unsettled
         );
     }
 }
