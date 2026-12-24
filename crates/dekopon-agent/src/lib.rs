@@ -3099,8 +3099,8 @@ mod tests {
             use dekopon_broker_protocol::{
                 BrokerClient, BrokerRequest, BrokerResponse, CallUsage, ChatScopeClaim,
                 ChatTransportKind, ChildUsage, Conversation, ConversationKind, DescriptorStream,
-                FrameLimits, InvocationOutcome, InvocationResult, ProtocolVersion, RequestEnvelope,
-                ResponseEnvelope, TraceParent, Trigger, UpcallExit, UpcallStdin,
+                FrameLimits, InvocationOutcome, InvocationResult, ProtocolError, ProtocolVersion,
+                RequestEnvelope, ResponseEnvelope, TraceParent, Trigger, UpcallExit, UpcallStdin,
             };
             use dekopon_process::CancelSignal;
             use dekopon_process::ExitCode;
@@ -3293,11 +3293,40 @@ mod tests {
                 }
 
                 async fn hung_up(mut self) -> bool {
-                    self.stream
-                        .read_frame::<RequestEnvelope>(FrameLimits::default())
-                        .await
-                        .is_err()
+                    closed(self.next_read().await)
                 }
+
+                // A nested script sees the same cancel or deadline as the call waiting on it, so its
+                // failed exit may be sent just before that call's connection closes.
+                async fn hung_up_with_open_upcall(mut self) -> bool {
+                    match self.next_read().await {
+                        Ok((
+                            RequestEnvelope {
+                                request: BrokerRequest::UpcallResult { status, .. },
+                                ..
+                            },
+                            descriptors,
+                        )) if status != 0 && descriptors.is_empty() => self.hung_up().await,
+                        read => closed(read),
+                    }
+                }
+
+                // `read_frame` alone would time out on the paused clock while the connection is open.
+                async fn next_read(&mut self) -> Read {
+                    self.stream
+                        .read_frame_when_ready(FrameLimits::default())
+                        .await
+                }
+            }
+
+            type Read = Result<(RequestEnvelope, Vec<OwnedFd>), ProtocolError>;
+
+            fn closed(read: Read) -> bool {
+                let closed = matches!(read, Err(ProtocolError::Io { .. }));
+                if !closed {
+                    eprintln!("expected a closed connection, read {read:?}");
+                }
+                closed
             }
 
             fn listen(directory: &Path) -> (UnixListener, PathBuf) {
@@ -3589,8 +3618,8 @@ mod tests {
                         .expect("the test waits");
                     [
                         grandchild.hung_up().await,
-                        child.hung_up().await,
-                        parent.hung_up().await,
+                        child.hung_up_with_open_upcall().await,
+                        parent.hung_up_with_open_upcall().await,
                     ]
                 });
                 let call = tokio::spawn(invoke_in(leg));
@@ -3700,7 +3729,7 @@ mod tests {
                         parked.send(()).expect("the test advances the clock");
                         let ended = child.hung_up().await;
                         drop(stdout);
-                        ended && parent.hung_up().await
+                        ended && parent.hung_up_with_open_upcall().await
                     });
                     let root = tokio::task::spawn_blocking(move || {
                         let limits = Limits {
@@ -3727,7 +3756,12 @@ mod tests {
                         CapabilityCallResult::Denied { reason } if reason == "script-cancelled"
                     ));
                     assert!(start.elapsed() <= Duration::from_secs(31));
-                    assert!(broker.await.expect("both connections close"));
+                    assert!(
+                        tokio::time::timeout(Duration::from_secs(10), broker)
+                            .await
+                            .expect("both connections close")
+                            .expect("fake broker")
+                    );
                 }
             }
 
