@@ -19,6 +19,7 @@ mod brokerd;
 mod capture;
 mod driver;
 mod exported;
+mod invoker;
 mod model;
 #[cfg(feature = "agent-runtime")]
 mod runtime;
@@ -35,6 +36,7 @@ pub use driver::{
     RecordingTyping, StreamCall,
 };
 pub use exported::ExportedSpans;
+pub use invoker::run_parsed;
 pub use model::{ScriptedStreamModel, scripted_text};
 #[cfg(feature = "agent-runtime")]
 pub use runtime::BlockedRuntime;
