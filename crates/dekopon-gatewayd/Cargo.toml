@@ -78,7 +78,7 @@ wasmtime = { workspace = true, features = ["wat"] }
 wasm-encoder = "=0.262.0"
 dekopon-concurrency = { workspace = true, features = ["test-support"] }
 dekopon-core = { workspace = true, features = ["tls"] }
-wat = "=1.262.0"
+wat = "=1.264.0"
 aws-smithy-eventstream = "0.61.6"
 aws-smithy-types = "1.10.0"
 dekopon-model = { workspace = true, features = ["test-support"] }
