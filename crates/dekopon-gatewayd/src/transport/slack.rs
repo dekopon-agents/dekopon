@@ -36,6 +36,7 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{SLACK_ENDPOINT, SlackExperience},
     progress::ProgressText,
+    session::SessionCancellation,
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatHistory,
         ChatTransport, InboundMessage, InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES,
@@ -1470,14 +1471,6 @@ impl TextPosts<'_> {
         .collect()
     }
 
-    pub(crate) async fn send(
-        self,
-        target: &ReplyTarget,
-        stop: &CancelSignal,
-    ) -> Result<(), TransportError> {
-        self.send_into(target, stop, &mut Sent::default()).await
-    }
-
     async fn send_into(
         self,
         target: &ReplyTarget,
@@ -1863,14 +1856,8 @@ impl ChatDriver for SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        let mut sent = Sent::default();
-        let result = self
-            .send_reply(target, reply, &CancelSignal::never(), &mut sent)
-            .await;
-        if let Some(file) = &sent.share {
-            self.find_share(target, file).await;
-        }
-        result
+        self.send_and_find(target, reply, &CancelSignal::never(), || true)
+            .await
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
@@ -2379,6 +2366,35 @@ impl TextPosts<'_> {
 }
 
 impl SlackReplier {
+    pub(crate) async fn answer(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        cancellation: &SessionCancellation,
+    ) -> Result<(), TransportError> {
+        self.send_and_find(target, reply, &cancellation.signal(), || {
+            cancellation.complete()
+        })
+        .await
+    }
+
+    async fn send_and_find(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        stop: &CancelSignal,
+        may_share: impl FnOnce() -> bool,
+    ) -> Result<(), TransportError> {
+        let mut sent = Sent::default();
+        let result = self
+            .send_reply(target, reply, stop, may_share, &mut sent)
+            .await;
+        if let Some(file) = &sent.share {
+            self.find_share(target, file).await;
+        }
+        result
+    }
+
     async fn post_message(
         &self,
         channel: &str,
@@ -2475,7 +2491,8 @@ impl SlackReplier {
         if reply.text.len() > super::MAX_OUTBOUND_TEXT_BYTES {
             return Err(PostError::TooLong);
         }
-        let result = self.send_reply(target, reply, stop, sent).await;
+        let share = || !stop.is_cancelled();
+        let result = self.send_reply(target, reply, stop, share, sent).await;
         result.map_err(|error| {
             let cause = if let TransportError::Undelivered {
                 confirmed: 0,
@@ -2526,12 +2543,14 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         stop: &CancelSignal,
+        may_share: impl FnOnce() -> bool,
         sent: &mut Sent,
     ) -> Result<(), TransportError> {
         if let Some(parts) = self.text_posts(&reply) {
             return parts.send_into(target, stop, sent).await;
         }
-        self.upload_attachments(target, reply, stop, sent).await
+        self.upload_attachments(target, reply, stop, may_share, sent)
+            .await
     }
 
     async fn upload_attachments(
@@ -2539,6 +2558,7 @@ impl SlackReplier {
         target: &ReplyTarget,
         mut reply: OutboundReply,
         stop: &CancelSignal,
+        may_share: impl FnOnce() -> bool,
         sent: &mut Sent,
     ) -> Result<(), TransportError> {
         let mut images = super::hydration::ImageQueue::new(std::mem::take(&mut reply.images));
@@ -2585,7 +2605,7 @@ impl SlackReplier {
                 .collect();
             not_attached(&reply.text, &absent.join(", "))
         };
-        if stop.is_cancelled() {
+        if !may_share() {
             return Err(TransportError::AnswerStopped { confirmed: 0 });
         }
         if let Err((fate, error)) = self
@@ -6465,7 +6485,7 @@ mod driver_tests {
         let replier = replier(endpoint, SlackExperience::Classic);
         ChatDriver::text_posts(&replier, reply)
             .expect("a text answer posts as text")
-            .send(&answer_target(), stop)
+            .send_into(&answer_target(), stop, &mut super::Sent::default())
             .await
     }
 

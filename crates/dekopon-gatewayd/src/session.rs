@@ -1698,7 +1698,7 @@ impl SessionCancellation {
     }
 
     #[must_use]
-    fn complete(&self) -> bool {
+    pub(crate) fn complete(&self) -> bool {
         let mut state = self.state.lock();
         match *state {
             SessionState::Cancelled { .. } => false,
@@ -5313,10 +5313,15 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
 }
 
 // Whether the conversation keeps only the answer text the transport confirmed: a text answer that
-// didn't all land, or an answer with images whose text didn't.
+// didn't all land, or an answer with images that was stopped or whose text didn't land.
 fn only_confirmed_text(delivery: &Delivery, answered: bool, text_answer: bool) -> bool {
     !delivery.accepted()
-        && (text_answer || (answered && matches!(delivery, Delivery::Undelivered { .. })))
+        && (text_answer
+            || (answered
+                && matches!(
+                    delivery,
+                    Delivery::Undelivered { .. } | Delivery::Stopped { .. }
+                )))
 }
 
 fn stopped_record(
