@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use dekopon_broker_host::asset::AssetInputs;
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerInvocationOutput,
-    BrokerProviderRegistry, MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioTrap,
-    Streams, ZERO_FAILURE_STATUS_NOTE,
+    BrokerProviderRegistry, CallAllowance, MAX_READ_BYTES, MAX_STDERR_BYTES,
+    STDERR_TRUNCATION_MARKER, StdioTrap, Streams, ZERO_FAILURE_STATUS_NOTE,
 };
 use dekopon_capability::{AuthorizedInvocation, ExecutionConstraints, broker::AuthorizationGate};
 use dekopon_core::{Actor, AgentId, InvocationId, TraceId};
@@ -270,6 +270,41 @@ async fn a_spinning_guest_yields_to_its_deadline_and_peer_cancellation() {
             (cancel, *failure.error),
             (true, BrokerHostError::PeerDisconnected) | (false, BrokerHostError::Timeout { .. })
         ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_broker_ends_a_guest_at_the_allowance_unless_its_own_limit_comes_first() {
+    let spin = component("(loop $spin br $spin) call $ok");
+    let read = component(
+        "i32.const 32 call $stdin i32.const 36 i32.load i32.const 4096 i32.const 48 call $read call $ok",
+    );
+    for (component, limit_ms, allowance_ms, stopping) in [
+        (&spin, 30_000, 50, true),
+        (&spin, 50, 30_000, false),
+        (&read, 50, 50, true),
+    ] {
+        let registry =
+            BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
+                .await
+                .unwrap();
+        let (stdin, _writer) = UnixStream::pair().unwrap();
+        let (stdout, _reader) = UnixStream::pair().unwrap();
+        let mut assets = streams(Some(stdin), stdout);
+        let allowance = CallAllowance::new(Duration::from_millis(allowance_ms));
+        allowance.start();
+        assets.call = allowance.begin();
+        let failure = registry
+            .invoke(authorized(limit_ms), None, assets)
+            .await
+            .expect_err("an ended guest is not a success");
+        assert!(
+            matches!(
+                (stopping, &*failure.error),
+                (true, BrokerHostError::BrokerStopping) | (false, BrokerHostError::Timeout { .. })
+            ),
+            "{limit_ms} {allowance_ms}: {failure:?}"
+        );
     }
 }
 

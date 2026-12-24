@@ -1009,17 +1009,6 @@ pub(crate) struct StopOutcome {
     pub dropped: Vec<FollowUp>,
 }
 
-impl StopOutcome {
-    pub(crate) fn running_turn_answers(&self) -> bool {
-        match self.running {
-            CancelOutcome::Cancelled | CancelOutcome::AlreadyCancelled => true,
-            CancelOutcome::NoSession | CancelOutcome::OtherSubject | CancelOutcome::Completing => {
-                false
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MessageOutcome {
     Answered,
@@ -1362,6 +1351,7 @@ impl SessionGate {
         seal_locked(&self.in_flight.lock().holders, key, cancellation)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
         self.cancel_owner_work(request, crate::transport::OwnerStop::All)
     }
@@ -2005,6 +1995,13 @@ impl CancelOutcome {
             Self::NoSession => Some("no-session"),
             Self::OtherSubject => Some("other-subject"),
             Self::AlreadyCancelled | Self::Completing => Some("already-ended"),
+        }
+    }
+
+    pub(crate) const fn turn_answers(self) -> bool {
+        match self {
+            Self::Cancelled | Self::AlreadyCancelled => true,
+            Self::NoSession | Self::OtherSubject | Self::Completing => false,
         }
     }
 }
@@ -3880,7 +3877,21 @@ async fn session_turn(
     let stop_notice = previous_stop
         .as_ref()
         .map(|notice| notice.told_to(&asset_access))
-        .and_then(|notice| companion(Opening::Previous(notice)));
+        .map(Opening::Previous);
+    // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
+    let stopped_jobs = (!cancellation.signal().is_cancelled())
+        .then(|| runner.jobs.take_untold_stops(&key))
+        .flatten();
+    let stop_notice = stop_notice
+        .into_iter()
+        .chain(
+            stopped_jobs
+                .as_ref()
+                .map(|jobs| jobs.told_to(&asset_access)),
+        )
+        .filter_map(companion)
+        .collect::<Vec<_>>();
+    let stop_notice = (!stop_notice.is_empty()).then(|| stop_notice.join("\n"));
     let inventory = Arc::new(Mutex::new(
         "asset.inventory",
         asset::InventoryUsage::default(),
@@ -4252,6 +4263,10 @@ async fn session_turn(
                 runner.broker.clone(),
                 route.job_limits(),
             )
+            .with_history(crate::jobs::History {
+                key: key.clone(),
+                access: assets.access().clone(),
+            })
             .within(read_only_run.as_ref())
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())
@@ -4400,6 +4415,7 @@ async fn session_turn(
             route: route.clone(),
             gate: runner.gate.clone(),
             key: admission_key(message),
+            conversation: key.clone(),
             cancellation: cancellation.clone(),
             asker: message.subject.name().clone(),
             identifiers: identifiers.clone(),
@@ -5201,7 +5217,16 @@ async fn session_turn(
                     None => outcome.answer.clone(),
                 };
                 if !images.is_empty() {
-                    bound_outbound(&text)
+                    match message.reply {
+                        ReplyTarget::Slack { .. } => text,
+                        ReplyTarget::Fauxlack { .. }
+                        | ReplyTarget::Discord { .. }
+                        | ReplyTarget::Telegram { .. }
+                        | ReplyTarget::WhatsApp { .. }
+                        | ReplyTarget::GithubTrace
+                        | ReplyTarget::Check
+                        | ReplyTarget::Local { .. } => bound_outbound(&text),
+                    }
                 } else if text.is_empty() {
                     EMPTY_REPLY.to_owned()
                 } else {
@@ -5258,13 +5283,18 @@ async fn session_turn(
                 if !is_follow {
                     remember(runner, &key, limit_notice(&Limit::Tokens(refusal.clone())));
                 }
-            } else if let Some(notice) = previous_stop {
-                // No model saw the notice this turn took, so the next turn still needs it.
-                runner
-                    .pending_notices
-                    .lock()
-                    .entry(key.clone())
-                    .or_insert(notice);
+            } else {
+                // No model saw the notices this turn took, so the next turn still needs them.
+                if let Some(notice) = previous_stop {
+                    runner
+                        .pending_notices
+                        .lock()
+                        .entry(key.clone())
+                        .or_insert(notice);
+                }
+                if let Some(stopped_jobs) = stopped_jobs {
+                    runner.jobs.keep_untold_stops(&key, stopped_jobs);
+                }
             }
             (
                 Terminal::Failed(bound_outbound(&refusal.to_string())),
