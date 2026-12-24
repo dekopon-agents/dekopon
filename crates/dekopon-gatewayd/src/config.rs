@@ -3969,6 +3969,12 @@ pub enum ConfigError {
         #[source]
         source: serde_yaml::Error,
     },
+    #[error("catalog file {path} is not strict valid YAML/JSON")]
+    DecodeCatalog {
+        path: PathBuf,
+        #[source]
+        source: serde_yaml::Error,
+    },
     #[error("configuration directory {path} holds no *.yaml fragment")]
     EmptyConfigDirectory { path: PathBuf },
     #[error(transparent)]

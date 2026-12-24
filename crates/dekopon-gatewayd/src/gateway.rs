@@ -16,6 +16,7 @@ use dekopon_concurrency::offload;
 use dekopon_core::{MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain};
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
 use dekopon_model_token_governor::Metering;
+use serde::Deserialize as _;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::{
@@ -316,6 +317,14 @@ fn canonical_yaml(value: &serde_yaml::Value) -> Result<Vec<u8>, serde_json::Erro
     serde_json::to_vec(&canonical_value(value)?)
 }
 
+fn canonical_catalog(bytes: &[u8]) -> Result<Vec<u8>, serde_yaml::Error> {
+    let mut documents = serde_yaml::Deserializer::from_slice(bytes)
+        .map(serde_yaml::Value::deserialize)
+        .collect::<Result<Vec<_>, _>>()?;
+    documents.retain(|document| !document.is_null());
+    canonical_yaml(&serde_yaml::Value::Sequence(documents)).map_err(serde::ser::Error::custom)
+}
+
 fn serving_digest(
     candidate: &Candidate,
     broker_digest: &str,
@@ -334,9 +343,10 @@ fn serving_digest(
             path.extension().and_then(|extension| extension.to_str()),
         ) {
             (true, Some("yaml" | "yml" | "json")) => {
-                let value: serde_yaml::Value = serde_yaml::from_slice(bytes)
-                    .map_err(|_error| config::ConfigError::UnclassifiedSource)?;
-                canonical_yaml(&value).map_err(|_error| config::ConfigError::UnclassifiedSource)?
+                canonical_catalog(bytes).map_err(|source| config::ConfigError::DecodeCatalog {
+                    path: path.clone(),
+                    source,
+                })?
             }
             _ => bytes.clone(),
         };
