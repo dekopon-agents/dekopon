@@ -22,12 +22,9 @@ jobs:
     name: classify CI changes
     runs-on: ubuntu-24.04
     outputs:
-      run_expensive: ${{ steps.classify.outputs.run_expensive }}
       run_rust: ${{ steps.classify.outputs.run_rust }}
       run_otel: ${{ steps.classify.outputs.run_otel }}
-      run_package: ${{ steps.classify.outputs.run_package }}
-      run_dependencies: ${{ steps.classify.outputs.run_dependencies }}
-      run_release_metadata: ${{ steps.classify.outputs.run_release_metadata }}
+      run_build: ${{ steps.classify.outputs.run_build }}
       run_chart: ${{ steps.classify.outputs.run_chart }}
       run_docs: ${{ steps.classify.outputs.run_docs }}
     steps:
@@ -43,10 +40,8 @@ jobs:
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" \
-            | python3 .github/scripts/classify_ci_changes.py \
-                --github-output "$GITHUB_OUTPUT" \
-                --summary "$GITHUB_STEP_SUMMARY"
+          git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" >"$RUNNER_TEMP/changed-paths"
+          python3 .github/scripts/classify_ci_changes.py <"$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_OUTPUT"
 
   # Missing classifier output is not false, so classification failures fall back to full CI.
   quality_checks:
@@ -532,7 +527,7 @@ jobs:
   package:
     name: package crates
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_package != 'false' || needs.changes.outputs.run_release_metadata != 'false') }}
+    if: ${{ !cancelled() && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_build != 'false' || needs.changes.outputs.run_chart != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -558,14 +553,13 @@ jobs:
       - name: Test workspace test sharding
         run: python3 -B -m unittest discover -s scripts -p "test_*tests.py"
       - name: Check package shell scripts
-        if: ${{ needs.changes.outputs.run_package != 'false' }}
         run: shellcheck .github/scripts/prepare-package-cache.sh ci/stage-image-context.sh
       - name: Install Rust
         run: rustup toolchain install
       # Package verification recompiles unpacked sources under target/package, so its paths do not
       # match the main-workspace compiler cache. Avoid hashing thousands of guaranteed misses.
       - name: Restore Cargo registry
-        if: ${{ needs.changes.outputs.run_package != 'false' }}
+        if: ${{ needs.changes.outputs.run_build != 'false' }}
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -588,7 +582,7 @@ jobs:
       # Archive contents and metadata only. The test lane already builds these sources, so PRs skip
       # the cold verify rebuild; release.yml still verifies before publishing.
       - name: Package every publishable crate
-        if: ${{ needs.changes.outputs.run_package != 'false' }}
+        if: ${{ needs.changes.outputs.run_build != 'false' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -599,7 +593,7 @@ jobs:
           done
           cargo package --locked --no-verify "${args[@]}"
       - name: Test package-cache cleanup
-        if: ${{ needs.changes.outputs.run_package != 'false' }}
+        if: ${{ needs.changes.outputs.run_build != 'false' }}
         run: .github/scripts/prepare-package-cache.sh
 
   cli-smoke:
@@ -682,7 +676,7 @@ jobs:
   deny:
     name: dependency policy
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_dependencies != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.run_build != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
