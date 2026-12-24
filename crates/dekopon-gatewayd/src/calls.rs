@@ -8,6 +8,7 @@ use dekopon_process::{JobId, SubagentId, TreeContext};
 
 use crate::{
     config::ModelConfig,
+    progress::Tally,
     routes::{BoundRoute, RoutingTable},
 };
 
@@ -80,6 +81,7 @@ pub(crate) struct Origin {
     pub(crate) route: BoundRoute,
     pub(crate) routes: Arc<RoutingTable>,
     pub(crate) progress: Option<Arc<dyn ProgressSink>>,
+    pub(crate) tally: Arc<Tally>,
 }
 
 pub(crate) struct ParentCall {
@@ -195,16 +197,22 @@ pub(crate) struct TurnCalls {
     routes: Arc<RoutingTable>,
     running: Running,
     caller: Caller,
+    tally: Arc<Tally>,
 }
 
 impl TurnCalls {
-    pub(crate) const fn new(live: Arc<LiveCalls>, routes: Arc<RoutingTable>) -> Self {
+    pub(crate) fn new(live: Arc<LiveCalls>, routes: Arc<RoutingTable>) -> Self {
         Self {
             live,
             routes,
             running: Running::Configured,
             caller: Caller::Turn,
+            tally: Arc::default(),
         }
+    }
+
+    pub(crate) fn tally(&self) -> Arc<Tally> {
+        Arc::clone(&self.tally)
     }
 
     pub(crate) fn select(&mut self, model: &Arc<ModelConfig>) {
@@ -243,6 +251,7 @@ impl TurnCalls {
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),
                 progress: progress.cloned(),
+                tally: Arc::clone(&self.tally),
             }),
         })
     }

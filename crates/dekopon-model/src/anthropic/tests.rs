@@ -104,7 +104,8 @@ async fn anthropic_streams_before_stop_and_counts_cache_tokens_once() {
             cache_write_tokens: Some(11),
             output_tokens: Some(8),
             total_tokens: Some(127),
-            reasoning_output_tokens: None
+            reasoning_output_tokens: None,
+            cost: None,
         }
     );
     use base64::Engine as _;

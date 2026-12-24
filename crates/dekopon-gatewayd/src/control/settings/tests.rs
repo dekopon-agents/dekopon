@@ -89,11 +89,11 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     assert_eq!(count, 0);
 
     let preview =
-        br#"{"preview":true,"set":{"footer":["queueWait","workTime","cache","effort","tokens"]}}"#;
+        br#"{"preview":true,"set":{"footer":["queueWait","workTime","cache","effort","tokens","cost"]}}"#;
     let proposed = json(patch(&router, &signer, &owner, preview).await).await;
     assert_eq!(
         proposed["effective"]["footerPreview"],
-        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens"
+        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens · $0.12, helpers $0.09"
     );
     assert_eq!(
         before["effective"]["footerPreview"],
