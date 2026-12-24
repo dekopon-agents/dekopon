@@ -20,9 +20,15 @@ pub const LOGIN_CLOSED: &str = "this login isn't open to the person asking";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoginRefusal {
     Unbound { host: String },
-    Outside { login: SecretDrn, only_query: bool },
+    Outside { login: AskedLogin, only_query: bool },
     Closed,
     Failed(UnusableLogin),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AskedLogin {
+    Sends(SecretDrn),
+    SendsNothing,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +109,14 @@ impl AskedScope {
         self.covered_but_for_query(login) && (login.allow_query || !self.query)
     }
 
+    fn within(self, scope: &SecretUseGrant, login: AskedLogin) -> Result<(), HttpError> {
+        if self.covered_by(scope) {
+            return Ok(());
+        }
+        let only_query = self.covered_but_for_query(scope);
+        Err(refused(LoginRefusal::Outside { login, only_query }, self))
+    }
+
     fn covered_but_for_query(&self, login: &SecretUseGrant) -> bool {
         login
             .allowed_paths
@@ -170,9 +184,14 @@ fn refused(refusal: LoginRefusal, asked: AskedScope) -> HttpError {
         LoginRefusal::Unbound { host } => {
             destination_denied(format!("{LOGIN_UNBOUND} for {host}"), LOGIN_UNBOUND)
         }
-        LoginRefusal::Outside { .. } => http_error(
+        LoginRefusal::Outside { login, .. } => http_error(
             ErrorCode::Denied,
-            "request is outside this secret's authorized HTTP scope",
+            match login {
+                AskedLogin::Sends(_) => "request is outside this secret's authorized HTTP scope",
+                AskedLogin::SendsNothing => {
+                    "request is outside what this host's `sink: none` binding allows"
+                }
+            },
         ),
         LoginRefusal::Closed => http_error(ErrorCode::Denied, LOGIN_CLOSED),
         LoginRefusal::Failed(_) => http_error(
@@ -265,11 +284,9 @@ impl BufferedHttpClient {
                 )?;
                 check_scope(self.secret_grant.as_ref(), assertion, prepared, streamed)
             }
-            HostLogin::Nothing(scope) if AskedScope::new(prepared).covered_by(&scope) => Ok(()),
-            HostLogin::Nothing(_) => Err(http_error(
-                ErrorCode::Denied,
-                "request is outside what this host's `sink: none` binding allows",
-            )),
+            HostLogin::Nothing(scope) => {
+                AskedScope::new(prepared).within(&scope, AskedLogin::SendsNothing)
+            }
         }
     }
 }
@@ -306,13 +323,7 @@ pub(super) fn check_scope(
             let host = asked.destination.label();
             return Err(refused(LoginRefusal::Unbound { host }, asked));
         }
-        if !asked.covered_by(secret) {
-            let refusal = LoginRefusal::Outside {
-                login: secret.secret.clone(),
-                only_query: asked.covered_but_for_query(secret),
-            };
-            return Err(refused(refusal, asked));
-        }
+        asked.within(secret, AskedLogin::Sends(secret.secret.clone()))?;
     }
     let Some(scope) = assertion else {
         return Ok(());

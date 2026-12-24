@@ -814,11 +814,11 @@ impl Broker {
                     CommandLogin::Named | CommandLogin::Anonymous => {
                         (Some(UnnamedCall::Anonymous), None)
                     }
-                    CommandLogin::NeedsName { listed, .. }
-                        if listed.iter().any(|pick| {
-                            self.secrets
-                                .can_use(CredentialRole::Pick, pick, capability, set)
-                        }) =>
+                    CommandLogin::NeedsName { .. }
+                        if !self
+                            .secrets
+                            .sendable_picks(list, capability, CommandKind::Http)
+                            .is_empty() =>
                     {
                         (Some(UnnamedCall::NeedsName), Some(LoginGap::Unnamed))
                     }

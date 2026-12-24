@@ -5,10 +5,12 @@ use std::{
     sync::Arc,
 };
 
+use async_trait::async_trait;
 use dekopon_broker::{
     AssetInvocationResult, Attestation, AttestorGrant, Broker, BrokerBuildError, BrokerLimits,
     ConstraintSet, CredentialProblem, CredentialRole, CredentialWarning, LoginGap, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretUseBinding,
+    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, CommandRunOutcome,
@@ -28,9 +30,9 @@ use serde_json::{Value, json};
 use super::{
     audit_capture, audit_records,
     broker::{
-        StaticSecretResolver, caller_subject, callers, catalog, credentials, direct_peer,
-        invoke_printing, loopback_constraints, principal, request, secret_binding, service_context,
-        session, set, set_with_metadata,
+        caller_subject, callers, catalog, credentials, direct_peer, invoke_printing,
+        loopback_constraints, principal, request, secret_binding, service_context, session, set,
+        set_with_metadata,
     },
 };
 
@@ -62,6 +64,20 @@ fn reply(status: &str, body: &str) -> Vec<u8> {
         body.len()
     )
     .into_bytes()
+}
+
+fn token(secret: &str) -> String {
+    format!("{TOKEN}-{}", secret.replace([':', '/'], "-"))
+}
+
+#[derive(Debug)]
+struct TokenPerLogin;
+
+#[async_trait]
+impl SecretResolver for TokenPerLogin {
+    async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
+        Ok(SecretMaterial::new(token(secret.as_str()).into_bytes()))
+    }
 }
 
 fn private_upstream(calls: usize, body: &'static str) -> LoopbackServer {
@@ -224,11 +240,8 @@ impl Setup {
             BrokerLimits::default(),
         )?
         .with_secret_catalog(
-            SecretCatalog::new(
-                self.bindings,
-                Arc::new(StaticSecretResolver(TOKEN.as_bytes())),
-            )?
-            .with_subscription_profiles(self.subscriptions),
+            SecretCatalog::new(self.bindings, Arc::new(TokenPerLogin))?
+                .with_subscription_profiles(self.subscriptions),
         )
     }
 }
@@ -1294,8 +1307,10 @@ async fn each_of_eight_people_spends_the_one_pick_open_to_them_without_naming_it
     let (audit, _guard) = audit_capture();
 
     for person in PEOPLE {
-        let (sent, _) = call_as(&broker, person, "reader", FETCH, (&authority, PATH), None).await;
+        let (sent, stdout) =
+            call_as(&broker, person, "reader", FETCH, (&authority, PATH), None).await;
         assert_eq!(sent.result.outcome, Succeeded, "{person}: {sent:?}");
+        assert_eq!(status(&stdout), 200, "{person}");
         assert!(
             held(&help(&broker, person, "reader").await)
                 .is_some_and(|page| page.contains(&format!("{}  used when", own(person)))
@@ -1322,7 +1337,13 @@ async fn each_of_eight_people_spends_the_one_pick_open_to_them_without_naming_it
             call_as(&broker, person, "reader", FETCH, (&authority, PATH), None).await;
         assert_unbound(&refused, told);
     }
-    assert_eq!(upstream.recorded().len(), PEOPLE.len());
+    let heard = upstream.recorded();
+    assert_eq!(heard.len(), PEOPLE.len());
+    for (person, request) in PEOPLE.iter().zip(heard) {
+        let request = String::from_utf8(request).expect("ASCII request");
+        let own = format!("authorization: Bearer {}\r\n", token(&own(person)));
+        assert!(request.contains(&own), "{person}: {request}");
+    }
     upstream.join();
 }
 
@@ -1601,7 +1622,7 @@ async fn a_vm_command_naming_a_runner_it_cannot_use_hears_when_to_leave_it_out()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn work_is_stopped_by_name_only_for_a_lone_pick_and_in_its_own_form() {
+async fn a_stop_names_the_starting_login_in_the_form_its_cancel_command_binds() {
     let authority = "127.0.0.1:9";
     let broker = Setup::new(
         authority,
@@ -1615,17 +1636,186 @@ async fn work_is_stopped_by_name_only_for_a_lone_pick_and_in_its_own_form() {
     .build(authority)
     .await
     .expect("broker");
-    let context = session("caller", "reader");
     let fetch = FETCH.parse().expect("capability");
 
     assert_eq!(
-        broker.lone_pick(context.actor(), &fetch, &drn(AUDIT)),
-        Some(SecretUseProposal::HttpBasic {
+        broker.stop_login(&fetch, drn(AUDIT)),
+        SecretUseProposal::HttpBasic {
             secret: drn(AUDIT),
             username: "user-a".to_owned(),
-        })
+        }
     );
-    assert_eq!(broker.lone_pick(context.actor(), &fetch, &drn(APP_A)), None);
+    for secret in [APP_A, NOWHERE] {
+        assert_eq!(broker.stop_login(&fetch, drn(secret)), bearer(secret));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_outside_a_sink_none_default_is_told_of_the_open_login_that_covers_it() {
+    let upstream = LoopbackServer::stalled();
+    let authority = upstream.authority().to_owned();
+    let mut setup = Setup::new(
+        &authority,
+        json!({ "reader": { "http-probe": { "default": [NOWHERE], "pick": [AUDIT] } } }),
+    )
+    .with_policy(&permit_login("alice", AUDIT));
+    setup.people = vec!["alice", "bob"];
+    setup.bindings = vec![SecretUseBinding {
+        sink: SecretSinkKind::Nothing,
+        capabilities: [FETCH, PURGE]
+            .map(|capability| capability.parse().expect("capability"))
+            .into(),
+        ..secret_binding("public", NOWHERE, &authority, "/public")
+    }];
+    setup.bindings.extend(
+        [(FETCH, "GET"), (PURGE, "DELETE")].map(|(capability, method)| SecretUseBinding {
+            capabilities: [capability.parse().expect("capability")].into(),
+            allowed_methods: vec![method.to_owned()],
+            allowed_paths: vec![HttpPathRule::SegmentPrefix {
+                path: "/".to_owned(),
+            }],
+            allow_query: true,
+            ..secret_binding(capability, AUDIT, &authority, "/")
+        }),
+    );
+    let broker = setup.build(&authority).await.expect("broker");
+
+    for (capability, path, asked) in [
+        (FETCH, "/audit", "GET /audit"),
+        (FETCH, "/public?page=2", "GET /public with a query"),
+        (PURGE, "/public", "DELETE /public"),
+    ] {
+        for (person, way_on) in [
+            ("alice", format!("{AUDIT} covers it.")),
+            (
+                "bob",
+                "No login you hold for this command covers it.".to_owned(),
+            ),
+        ] {
+            let to = (authority.as_str(), path);
+            let (refused, _) = call_as(&broker, person, "reader", capability, to, None).await;
+            assert_eq!(refused.result.outcome, Denied, "{asked}");
+            assert_eq!(
+                message(refused),
+                Some(format!(
+                    "{asked} is outside what this command may send without a login. {way_on}"
+                ))
+            );
+        }
+    }
+    assert!(upstream.recorded().is_empty(), "nothing left the broker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_the_name_out_is_advised_only_for_the_hosts_a_login_is_open_on() {
+    let (authority, other) = ("127.0.0.1:9", "127.0.0.1:10");
+    let mut setup = Setup::new(
+        authority,
+        json!({ "reader": { "http-probe": { "default": [APP_A, APP_B] } } }),
+    )
+    .with_bindings([secret_binding("app-b", APP_B, other, PATH)])
+    .with_policy(
+        &(forbid_login("one", APP_B) + &forbid_login("none", APP_A) + &forbid_login("none", APP_B)),
+    );
+    setup.people = vec!["both", "one", "none"];
+    let broker = setup
+        .build_allowing(authority, &[authority, other])
+        .await
+        .expect("broker");
+
+    for (person, advice) in [
+        (
+            "both",
+            " Leave out --secret: this chat has a login for httpprobe.",
+        ),
+        (
+            "one",
+            " Leave out --secret: this chat has a login for httpprobe on 127.0.0.1:9.",
+        ),
+        ("none", ""),
+    ] {
+        let named = Some(bearer(NOWHERE));
+        let to = (other, PATH);
+        let (refused, _) = call_as(&broker, person, "reader", FETCH, to, named).await;
+        assert_eq!(
+            message(refused),
+            Some(format!("{NOWHERE} can't be used here.{advice}"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_help_request_a_provider_reads_as_work_starts_none() {
+    const NOW: &str = "clock.now";
+    dekopon_broker_host::enable_test_component_memoization();
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("clock-raw-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("clock fixture loads");
+    let (provider, effect, risk) = registry
+        .capabilities()
+        .find(|(_, capability)| capability.id.as_str() == NOW)
+        .map(|(provider, capability)| (provider.to_string(), capability.effect, capability.risk))
+        .expect("the component declares the clock");
+    let word = registry.command_words()[0].clone();
+    let mut setup = Setup::new("127.0.0.1:9", json!({}));
+    setup.bindings = Vec::new();
+    let constraints = dekopon_capability::ExecutionConstraints::default();
+    let broker = setup
+        .over(
+            registry,
+            [(NOW, set_with_metadata(&provider, effect, risk, constraints))],
+        )
+        .expect("broker");
+    let run = async |argv: &[&str]| {
+        let argv = argv.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let context = session("caller", "reader");
+        broker
+            .run_command(&context, None, None, &word, &argv, false)
+            .await
+            .expect("the word runs")
+    };
+
+    assert!(matches!(run(&[]).await, CommandRunOutcome::Proposed { .. }));
+    assert_eq!(
+        run(&["--help"]).await,
+        CommandRunOutcome::Rendered {
+            stdout: String::new(),
+            stderr: format!("{word}: help is unavailable\n"),
+            status: 2,
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_check_never_counts_a_vm_login_as_one_a_call_could_go_with() {
+    let authority = "127.0.0.1:9";
+    let mut setup = Setup::new(
+        authority,
+        json!({ "reader": { "http-probe": { "pick": [LOGIN] } } }),
+    )
+    .with_persona(authority);
+    setup
+        .bindings
+        .retain(|binding| binding.secret == drn(LOGIN));
+    let access = setup
+        .build(authority)
+        .await
+        .expect("broker")
+        .credential_access();
+    assert_eq!(
+        access.warnings,
+        [CredentialWarning::Refused {
+            agent: "reader".parse().expect("agent"),
+            provider: "http-probe".parse().expect("provider"),
+            capabilities: [FETCH, PURGE]
+                .map(|capability| capability.parse().expect("capability"))
+                .to_vec(),
+            gap: LoginGap::EveryHost,
+        }]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

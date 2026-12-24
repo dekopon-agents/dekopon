@@ -20,8 +20,8 @@ mod vm_preconditions;
 pub use body::{BodyRefused, BodyReserve};
 pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use login::{
-    AskedScope, HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest,
-    SECRET_DENIED, SECRET_UNBOUND, UnusableLogin,
+    AskedLogin, AskedScope, HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal,
+    LoginRequest, SECRET_DENIED, SECRET_UNBOUND, UnusableLogin,
 };
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
@@ -47,8 +47,7 @@ use dekopon_capability::{
     SecretUseGrant,
 };
 use dekopon_core::{
-    MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretDrn,
-    SecretSinkKind,
+    MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretSinkKind,
 };
 use reqwest::{
     Method, Url,
@@ -121,7 +120,7 @@ enum DenialCause {
         asked: AskedScope,
     },
     OutsideLogin {
-        login: SecretDrn,
+        login: AskedLogin,
         only_query: bool,
         asked: AskedScope,
     },
@@ -171,9 +170,13 @@ impl RequestDenial {
                 login, only_query, ..
             } => {
                 let query = if *only_query { " with a query" } else { "" };
+                let outside = match login {
+                    AskedLogin::Sends(secret) => secret.as_str(),
+                    AskedLogin::SendsNothing => "what this command may send without a login",
+                };
                 return ProviderFailureDetail::new(
                     self.label(),
-                    &format!("{method} {path}{query} is outside {login}{way_on}"),
+                    &format!("{method} {path}{query} is outside {outside}{way_on}"),
                 );
             }
             DenialCause::UnboundLogin { host, .. } => {
@@ -208,13 +211,13 @@ impl RequestDenial {
     }
 
     #[must_use]
-    pub fn outside_login(&self) -> bool {
+    pub fn outside_login(&self) -> Option<&AskedLogin> {
         match &self.cause {
-            DenialCause::OutsideLogin { .. } => true,
+            DenialCause::OutsideLogin { login, .. } => Some(login),
             DenialCause::Rule
             | DenialCause::Host(_)
             | DenialCause::UnboundLogin { .. }
-            | DenialCause::ClosedLogin { .. } => false,
+            | DenialCause::ClosedLogin { .. } => None,
         }
     }
 

@@ -71,7 +71,7 @@ pub use allowance::{CallAllowance, OpenCall};
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
-    AssertionScope, Header as HttpHeader, HostLogin, HostLogins, HttpHostCeilings,
+    AskedLogin, AssertionScope, Header as HttpHeader, HostLogin, HostLogins, HttpHostCeilings,
     HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, MailCheck,
     MailRefusal, PolicyViolation, Request as HttpRequest, RequestAuthorizer, RequestDenial,
     RequestRefusal, RequestRules, SECRET_DENIED, SECRET_UNBOUND, UnusableLogin, VmLogin,

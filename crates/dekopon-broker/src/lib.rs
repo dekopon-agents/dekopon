@@ -2089,6 +2089,7 @@ impl Broker {
             .ok_or_else(|| BrokerHostError::UnknownCommandWord {
                 word: word.to_owned(),
             })?;
+        let only_help = matches!(argv, [only] if only == "--help");
         let argv = target.argv(argv);
         let typed = word;
         let (word, argv) = (target.word, argv.as_ref());
@@ -2119,6 +2120,14 @@ impl Broker {
             });
         }
         let mut outcome = self.registry.run_command(word, argv, stdin_piped).await?;
+        // A provider with no help page may read `--help` as work to do.
+        if only_help && matches!(&outcome, CommandRunOutcome::Proposed { .. }) {
+            return Ok(CommandRunOutcome::Rendered {
+                stdout: String::new(),
+                stderr: format!("{typed}: help is unavailable\n"),
+                status: 2,
+            });
+        }
         if let Some(first) = first_grant
             && let CommandRunOutcome::Rendered {
                 stdout, status: 0, ..

@@ -4,7 +4,7 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, RequestDenial,
+    AskedLogin, HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, RequestDenial,
     SECRET_DENIED, SECRET_UNBOUND, UnusableLogin, WorkByHost,
 };
 use dekopon_broker_protocol::pre_execution_denial;
@@ -430,37 +430,41 @@ impl Broker {
         (CommandLogin::NeedsRunner { listed, open }, None)
     }
 
-    // Work a lone pick started is named to the gateway, because no default can end it.
+    // Stop always names the login the work started with: an unnamed cancel could take whichever
+    // login is open by then, and end another account's job of the same name.
     #[must_use]
-    pub fn lone_pick(
-        &self,
-        actor: &Actor,
-        capability: &CapabilityId,
-        secret: &SecretDrn,
-    ) -> Option<SecretUseProposal> {
-        let binding = self.secrets.http_binding(capability, secret)?;
-        match self.select_binding(actor, capability, binding)?.selection {
-            SecretSelection::Proposed => binding.proposal(),
-            SecretSelection::Default | SecretSelection::Egress => None,
-        }
+    pub fn stop_login(&self, cancel: &CapabilityId, started: SecretDrn) -> SecretUseProposal {
+        self.secrets
+            .http_binding(cancel, &started)
+            .and_then(SecretUseBinding::proposal)
+            .unwrap_or(SecretUseProposal::HttpBearer { secret: started })
     }
 
-    fn leaves_with_a_login(
+    fn login_when_unnamed(
         &self,
         context: &AuthenticatedContext,
         capability: &CapabilityId,
         set: &ConstraintSet,
         kind: CommandKind,
-    ) -> bool {
+    ) -> Option<String> {
+        let word = self.command_of(&set.provider);
+        let everywhere = || format!("this chat has a login for {word}");
         let goes = |binding: &SecretUseBinding| {
             kind.sends(binding)
                 && self.login_open(context, capability, set, binding, SecretSelection::Default)
         };
         match (self.unnamed_login(context, capability, kind), kind) {
-            (CommandLogin::LonePick(_), _) => true,
-            (CommandLogin::One { binding, .. }, _) => goes(binding),
+            (CommandLogin::LonePick(_), _) => Some(everywhere()),
+            (CommandLogin::One { binding, .. }, _) => goes(binding).then(everywhere),
             (CommandLogin::ByHost { bindings, .. }, CommandKind::Http) => {
-                bindings.into_iter().any(goes)
+                let (open, shut): (Vec<_>, Vec<_>) =
+                    bindings.into_iter().partition(|binding| goes(binding));
+                if shut.is_empty() {
+                    return Some(everywhere());
+                }
+                let hosts = open.iter().flat_map(|binding| &binding.allowed_hosts);
+                let hosts = hosts.map(String::as_str).collect::<Vec<_>>();
+                (!hosts.is_empty()).then(|| format!("{} on {}", everywhere(), hosts.join(", ")))
             }
             (CommandLogin::ByHost { .. }, CommandKind::Vm)
             | (
@@ -470,7 +474,7 @@ impl Broker {
                 | CommandLogin::NeedsName { .. }
                 | CommandLogin::NeedsRunner { .. },
                 _,
-            ) => false,
+            ) => None,
         }
     }
 
@@ -483,12 +487,10 @@ impl Broker {
     ) -> String {
         let mut sentence = format!("{} can't be used here", secret_use.secret);
         if let Some(set) = self.constraints.get(capability)
-            && self.leaves_with_a_login(context, capability, set, CommandKind::of(Some(secret_use)))
+            && let Some(login) =
+                self.login_when_unnamed(context, capability, set, CommandKind::of(Some(secret_use)))
         {
-            sentence.push_str(&format!(
-                ". Leave out --secret: this chat has a login for {}",
-                self.command_of(&set.provider)
-            ));
+            sentence.push_str(&format!(". Leave out --secret: {login}"));
         }
         sentence
     }
@@ -540,9 +542,10 @@ impl Broker {
             .map(|binding| binding.secret.as_str())
             .collect::<Vec<_>>();
         let mut way_on = match (denial.outside_login(), login) {
-            (false, _) | (true, CommandLogin::Named) => String::new(),
+            (None | Some(AskedLogin::SendsNothing), _)
+            | (Some(AskedLogin::Sends(_)), CommandLogin::Named) => String::new(),
             (
-                true,
+                Some(AskedLogin::Sends(_)),
                 CommandLogin::Anonymous
                 | CommandLogin::One { .. }
                 | CommandLogin::LonePick(_)
@@ -553,7 +556,7 @@ impl Broker {
             ) => ", the login used when you name none".to_owned(),
         };
         match covering.as_slice() {
-            [] if denial.outside_login() => {
+            [] if denial.outside_login().is_some() => {
                 way_on.push_str(". No login you hold for this command covers it.");
             }
             [] => {}
