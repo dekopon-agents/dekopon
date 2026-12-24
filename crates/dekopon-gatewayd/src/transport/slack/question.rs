@@ -5,10 +5,10 @@ use dekopon_process::{CancelHandle, CancelSignal};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
+    Arrival, AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
     LivenessTarget, MessageId, PostFailure, PostFate, ReplyTarget, SlackReplier, SlackTransport,
-    Span, Subject, TransportError, Value, bound_inbound, canonical_timestamp, json, push_decoded,
-    record_conversation,
+    Span, Subject, TransportError, Value, arrival, bound_inbound, canonical_timestamp, json,
+    push_decoded, record_conversation,
 };
 
 const ACTION: &str = "dekopon-answer-";
@@ -64,6 +64,7 @@ enum Unreadable {
 pub(crate) struct Press {
     pub transport: String,
     pub received: Span,
+    arrival: Option<Arrival>,
     key: String,
     subject: AttestedSubject,
     channel: String,
@@ -152,6 +153,7 @@ impl SlackTransport {
         Ok(Some(Press {
             transport: self.name.clone(),
             received: received.clone(),
+            arrival: arrival(action_ts, tokio::time::Instant::now()),
             key: format!("{channel}:{source}"),
             subject: AttestedSubject::one(subject).map_err(TransportError::Subject)?,
             channel: channel.to_owned(),
@@ -488,6 +490,7 @@ impl SlackReplier {
             },
             receive_span: press.received,
             received_at: tokio::time::Instant::now(),
+            arrival: press.arrival,
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),

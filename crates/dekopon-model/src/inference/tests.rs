@@ -700,3 +700,41 @@ async fn only_unframed_truncation_retries_with_the_stream_delay() {
         assert_eq!(server.connections(), 1);
     }
 }
+
+#[tokio::test]
+async fn blank_reasoning_details_are_not_first_content() {
+    for (delta, content) in [
+        (serde_json::json!({"role":"assistant","content":""}), false),
+        (
+            serde_json::json!({"reasoning":"","reasoning_details":[{"type":"reasoning.text","text":""}]}),
+            false,
+        ),
+        (
+            serde_json::json!({"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"}]}),
+            false,
+        ),
+        (
+            serde_json::json!({"reasoning_details":[{"type":"reasoning.summary","summary":"First"}]}),
+            true,
+        ),
+        (serde_json::json!({"reasoning_content":"First"}), true),
+        (
+            serde_json::json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"run","arguments":""}}]}),
+            true,
+        ),
+    ] {
+        let chunk = serde_json::json!({"model":"vendor/model","choices":[{"delta":delta}]});
+        let server = MockServer::start(vec![MockResponse::sse(&format!(
+            "data: {chunk}\n\ndata: malformed\n\n"
+        ))]);
+        let mut call = crate::mock::ModelCall::default();
+        call.generate(&compatible(&server), &control(20))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            call.trace.field("timing.first_content_ms").is_some(),
+            content,
+            "{chunk}"
+        );
+    }
+}
