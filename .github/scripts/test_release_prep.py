@@ -13,9 +13,7 @@ from release_prep import (
     CHART,
     LOCK,
     MANIFEST,
-    OPTIMIZED_LOCK,
     chart_entries,
-    check_wasmtime_locks,
     edit_chart,
     edit_workspace,
     fixture_builds,
@@ -28,29 +26,7 @@ from release_prep import (
 )
 
 
-def lock_text(*versions):
-    return "version = 4\n" + "".join(
-        f'[[package]]\nname = "wasmtime"\nversion = "{version}"\n' for version in versions
-    )
-
-
 class ReleasePrepTests(unittest.TestCase):
-    def test_locks_that_disagree_on_wasmtime_are_refused_with_both_versions(self):
-        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
-        OPTIMIZED_LOCK.parent.mkdir()
-        for stock, optimized, found in (
-            (["50.0.5"], ["50.0.4"], r"Cargo\.lock has 50\.0\.5; .*optimization\.lock has 50\.0\.4\."),
-            (["50.0.5"], [], r"Cargo\.lock has 50\.0\.5; .*optimization\.lock has none\."),
-            ([], [], r"Cargo\.lock has none; .*optimization\.lock has none\."),
-        ):
-            LOCK.write_text(lock_text(*stock))
-            OPTIMIZED_LOCK.write_text(lock_text(*optimized))
-            with self.subTest(stock=stock, optimized=optimized), self.assertRaisesRegex(ValueError, found):
-                check_wasmtime_locks()
-        OPTIMIZED_LOCK.write_text(lock_text("50.0.5"))
-        LOCK.write_text(lock_text("50.0.5"))
-        check_wasmtime_locks()
-
     def test_repeated_trailers_land_once_in_first_seen_order(self):
         entries = parse_trailers(
             "a\n\nChangelog: Fixed: X\nChangelog: Fixed: X\n",
@@ -235,9 +211,7 @@ class ReleaseFromMainTests(unittest.TestCase):
             '[workspace]\nmembers = ["crates/a"]\n[workspace.package]\nversion = "0.101.0"\n'
             '[workspace.dependencies]\na = { path = "crates/a", version = "=0.101.0" }\n'
         )
-        OPTIMIZED_LOCK.parent.mkdir()
-        OPTIMIZED_LOCK.write_text(lock_text("50.0.5"))
-        LOCK.write_text(lock_text("50.0.5"))
+        LOCK.write_text("version = 4\n")
         git("add", ".")
         git("commit", "--quiet", "-m", "Previous release")
         git("tag", "--no-sign", "v0.101.0")
@@ -364,15 +338,6 @@ class ReleaseFromMainTests(unittest.TestCase):
         git("commit", "--quiet", "--allow-empty", "-m", "Off main")
         self.source = git("rev-parse", "HEAD").strip()
         with self.assertRaisesRegex(ValueError, "first-parent history"):
-            self.preview()
-        self.locks.assert_not_called()
-
-    def test_a_wasmtime_fork_behind_the_stock_build_fails_before_building(self):
-        OPTIMIZED_LOCK.write_text(lock_text("50.0.4"))
-        git("commit", "--quiet", "-am", "Stock Wasmtime moved alone")
-        self.source = git("rev-parse", "HEAD").strip()
-        git("update-ref", "refs/remotes/origin/main", self.source)
-        with self.assertRaisesRegex(ValueError, r"50\.0\.5.*50\.0\.4"):
             self.preview()
         self.locks.assert_not_called()
 

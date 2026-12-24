@@ -198,7 +198,7 @@ async fn mail_is_announced_in_a_turn_whose_opening_question_came_from_a_job_sinc
     let question = crate::wake::Anchor::for_job(&room_message("u1", ROOT, ROOT, "hello"), &bound)
         .unwrap()
         .question_inbound(
-            dekopon_process::JobId::new(3),
+            dekopon_process::SubagentId::new(dekopon_process::JobId::new(3), 1),
             "which release?".to_owned(),
             None,
             stopped,

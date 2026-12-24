@@ -44,7 +44,6 @@ const MAX_SEAL_BYTES: u64 = 4096;
 const WHATSAPP_MEDIA_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MovedThrough {
     through: String,
 }
@@ -127,13 +126,13 @@ impl RecallFailure {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 struct Seal {
     at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct FollowMarker {
     pub at_ms: u64,
     pub until_ms: u64,

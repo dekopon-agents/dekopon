@@ -1,5 +1,7 @@
 /target/
 /examples/providers/*/target/
+# Written by .github/scripts/optimized_lock.py.
+/.cargo/wasmtime-optimization.lock
 
 # Exact standalone-provider fixtures fetched by ci/fetch-external-provider-components.sh.
 # Core owns neither their source nor generated Wasm bytes.

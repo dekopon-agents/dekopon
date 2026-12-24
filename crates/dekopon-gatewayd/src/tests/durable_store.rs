@@ -673,6 +673,102 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
     assert!(backup.exists());
 }
 
+fn edit_only_snapshot(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let connection = raw(path);
+    let stored: String = connection
+        .query_row("SELECT snapshot FROM conversations", [], |row| row.get(0))
+        .unwrap();
+    let mut snapshot = serde_json::from_str(&stored).unwrap();
+    edit(&mut snapshot);
+    connection
+        .execute(
+            "UPDATE conversations SET snapshot = ?1",
+            [snapshot.to_string()],
+        )
+        .unwrap();
+}
+
+#[test]
+fn fields_a_newer_release_added_anywhere_in_a_saved_row_are_ignored() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    let deadline_ms = crate::store::millis(now) + 60_000;
+    let id = {
+        let acquired = acquire(&path);
+        let (store, _replay) = restored(&acquired, now);
+        let id = once(&store, anchor(), "call mom", now);
+        acquired
+            .store
+            .commit(vec![
+                (
+                    anchor().key(),
+                    Change::JobStarted(job(&anchor(), 4, deadline_ms)),
+                ),
+                (anchor().key(), Change::Follow(follow_row("follow", now))),
+                (anchor().key(), Change::Claim(claim("1700000000.000100"))),
+            ])
+            .unwrap();
+        id
+    };
+    let mut known = Value::Null;
+    edit_only_snapshot(&path, |snapshot| {
+        let wake = snapshot["wakes"][0].clone();
+        let kinds = [
+            json!({"type": "repeat", "everySeconds": 60, "check": {
+                "script": "true", "prev": {"waiting": ""}, "state": "ready",
+            }}),
+            json!({"type": "subscription", "target": {"repository": "example/project", "number": 7}}),
+            json!({
+                "type": "watch", "script": "true", "prev": "", "everyMs": 1000, "untilMs": deadline_ms,
+            }),
+        ];
+        for (offset, kind) in kinds.into_iter().enumerate() {
+            let mut wake = wake.clone();
+            wake["id"] = json!(100 + offset);
+            wake["kind"] = kind;
+            wake["pending"] = json!({"text": "due", "notice": "due"});
+            snapshot["wakes"].as_array_mut().unwrap().push(wake);
+        }
+        known = snapshot.clone();
+        add_unknown_fields(snapshot);
+    });
+
+    let acquired = acquire(&path);
+    let rows = acquired.store.restore(now).unwrap();
+    let wakes: Vec<_> = rows.wakes.into_iter().map(|(_, row)| row).collect();
+    assert_eq!(wakes[0].id, id);
+    assert_eq!(json!(wakes), known["wakes"]);
+    assert_eq!(rows.interrupted_jobs.len(), 1);
+    assert_eq!(rows.follows.len(), 1);
+    assert_eq!(rows.ownership.len(), 1);
+}
+
+#[test]
+fn a_saved_row_whose_known_field_is_missing_or_mistyped_refuses_boot() {
+    let missing: fn(&mut Value) = |snapshot| {
+        snapshot["wakes"][0].as_object_mut().unwrap().remove("note");
+    };
+    let mistyped: fn(&mut Value) = |snapshot| snapshot["wakes"][0]["note"] = json!(7);
+    let unbounded: fn(&mut Value) =
+        |snapshot| snapshot["wakes"][0]["anchor"]["conversation"]["id"] = json!("a/b");
+    for edit in [missing, mistyped, unbounded] {
+        let directory = temporary();
+        let path = directory.path().join("state.sqlite");
+        let now = SystemTime::now();
+        let acquired = acquire(&path);
+        once(&restored(&acquired, now).0, anchor(), "call mom", now);
+        drop(acquired);
+        edit_only_snapshot(&path, edit);
+        let Err(StoreError::Unupgradable { records, .. }) =
+            DurableStore::acquire(&settings(&path), &LegacyInputs::default())
+        else {
+            panic!("the damaged row refuses boot");
+        };
+        assert_eq!(records, [anchor().key()]);
+    }
+}
+
 #[test]
 fn a_migration_writes_one_backup_per_old_schema_version() {
     let directory = temporary();
@@ -1216,12 +1312,7 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
             Arc::default(),
         )
         .with_durable(Some(Arc::clone(&durable)), Some(fatal), Some(replay))
-        .serve(
-            receiver,
-            std::future::pending(),
-            Duration::from_secs(2),
-            crate::collection::Collector::new(&[], 4),
-        ),
+        .serve(receiver, std::future::pending(), Duration::from_secs(2)),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
         while durable.snapshot_for_test(&anchor().key()).is_some() {
@@ -1605,7 +1696,6 @@ async fn a_restored_delivery_without_a_route_is_settled_silently() {
                 drop(shutdown_rx.await);
             },
             Duration::from_secs(1),
-            crate::collection::Collector::new(&[], 4),
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -2056,7 +2146,6 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
                 drop(shutdown_rx.await);
             },
             Duration::from_secs(1),
-            crate::collection::Collector::new(&[], 4),
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {

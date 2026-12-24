@@ -515,7 +515,6 @@ pub struct UpstreamModel(String);
 pub struct ReportedModel(String);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ModelKey {
     backend: Backend,
     upstream: UpstreamModel,

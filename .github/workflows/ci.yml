@@ -543,6 +543,8 @@ jobs:
         run: python3 -B .github/scripts/test_cache_telemetry.py
       - name: Test changelog validation
         run: python3 .github/scripts/test_verify_changelog.py
+      - name: Test the optimized lock writer
+        run: python3 -B .github/scripts/test_optimized_lock.py
       - name: Test release prep
         run: |
           python3 -B .github/scripts/test_release_prep.py
@@ -692,11 +694,18 @@ jobs:
           arguments: --all-features
       # cargo-deny matches no advisory to a git crate, so the forked Wasmtime is covered only while
       # it has the stock lock's version.
-      - name: Check that both locks name the same Wasmtime version
+      - name: Check that the Wasmtime fork fits Cargo.lock
         if: ${{ !cancelled() }}
-        env:
-          PYTHONPATH: .github/scripts
-        run: python3 -B -c 'import release_prep; release_prep.check_wasmtime_locks()'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          python3 -B .github/scripts/optimized_lock.py
+          cp .cargo/wasmtime-optimization.lock Cargo.lock
+          if ! cargo --config .cargo/wasmtime-optimization.toml tree --locked >/dev/null; then
+            echo "::error::Cargo refused Cargo.lock with the Wasmtime fork. If Wasmtime moved, move the fork too: rebase it onto the version in Cargo.lock and set its rev in .cargo/wasmtime-optimization.toml."
+            exit 1
+          fi
 
   chart:
     name: helm chart

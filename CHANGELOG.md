@@ -7,6 +7,35 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.131.0] - 2026-12-24
+
+### Changed
+
+- `dekopon-brokerd check --workflows` also decides each step's login, named or default, and refuses a step the broker would refuse `secret-denied`, naming the login. When the secret map can't be read it says once that logins weren't checked.
+- The gateway's wait for a missing broker has its own setting, `broker.connectWindowMs`, 30 seconds when unset. A deployment with a raised `broker.ioTimeoutMs` now waits 30 seconds for a missing broker, not the raised time, unless it sets the new key; one with `ioTimeoutMs` below 30 seconds now waits the full 30.
+- A stopping broker ends a call that would hold it up and tells its caller, so `serverLimits.shutdownGraceMs` no longer has to cover `hostLimits.maxTimeoutMs`. The grace has to be more than twice `ioTimeoutMs` plus the storage `lockTimeoutMs` and `finalizationBudgetMs`.
+
+### Removed
+
+- **Breaking:** a broker answer no longer carries `InvocationResult.decision` or `InvocationResult.evidence`; upgrade `dekopon-brokerd`, `dekopon-gatewayd` and `dekopon-console` together. The broker's log still records each decision, without the hash in `storage.evidence` and without the `broker.decision_evidence` span.
+- **Breaking:** `dekopon-capability` drops `Evidence`, `DecisionReference`, `AuthorizationReceipt`, `AuthorizedInvocation::receipt`, `Serialize` on `AuthorizedInvocation`, and `AuthorizationError::{EmptyDecisionId, InvalidPolicyDigest}`; `AuthorizationGate::authorize` no longer takes a decision id, an authorizing principal or a policy digest.
+- **Breaking:** `dekopon-broker` drops `BrokerError::DecisionEvidence`, and `dekopon-storage-host` drops `StorageEvidence.evidence_commitment` and the `evidence_commitment` functions on `StorageHost`, `StorageGrant` and `StorageGrantPreparation`.
+
+### Fixed
+
+- When someone posts a file in a chat the agent follows and another message then opens the turn, the agent reads that a file was posted, by whom and its name, and in Slack the message and file id to import it with.
+- Stop now ends a Slack answer while its files are still uploading: the files aren't posted, and the next turn knows the answer was stopped.
+- Opening a GIF no longer ends the turn when the model's provider refuses it. The agent is told to have a command make a still of its frames and open that.
+- With attachment summaries on, a picture over 8 MiB no longer keeps later files from getting theirs.
+- A question that was waiting out Slack's rate limit no longer appears after the person presses Stop.
+- A gateway that is stopping no longer waits for a watch's running check, which could keep chats closed for minutes. The check is dropped and runs again at the next start, and a wake that had already fired is answered after the restart.
+
+## [dekopon-chart-0.99.20] - 2026-12-24
+
+### Changed
+
+- Chart 0.99.20 targets core v0.131.0 and renders the `v0.131.0` image tag.
+
 ## [0.130.0] - 2026-12-24
 
 ### Added
@@ -35,6 +64,7 @@ All notable changes to Dekopon are documented here. The format is based on
 - A sent file with a chat number is named after it on every chat service, such as `asset-1007.csv`, so two files sent in one chat no longer share a name.
 - The example in `wake --help` checks every 10 minutes, and the help says a chat may set a shortest interval.
 - A path with `*` that can't be read says file names aren't expanded, and, like `grep -r`, points to `rg` where the agent has it.
+- A job that reaches its token budget or step limit partway makes one last model call and answers with what it found and what is left, above the limit line, instead of sending only that line.
 
 ### Removed
 
@@ -57,6 +87,8 @@ All notable changes to Dekopon are documented here. The format is based on
 - A Slack question whose post Slack never confirmed keeps working buttons: the first press carries on the task instead of saying the question has lapsed.
 - A local socket client that closes its sending side still receives its answer.
 - The first check of a new watch, repeat or digest continues the turn's call numbers, so the audit no longer mixes its requests with another command's.
+- After a token budget stops a job without an answer, the agent's next turn is told that the last one stopped and why.
+- Mail to an agent that is no longer in the configuration is refused with "nobody reads mail at NAME", where the sender used to be told it was stored.
 
 ## [dekopon-chart-0.99.19] - 2026-12-24
 
