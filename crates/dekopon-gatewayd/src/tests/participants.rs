@@ -290,10 +290,7 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
         assert_eq!(claim.subjects, speaker(index, "").subject);
         assert_eq!(
             claim.scope.as_ref().unwrap().delivery,
-            Some(DeliveryIdentity::Slack {
-                channel: "c0123abc".into(),
-                timestamp: format!("1700000000.{index:06}")
-            })
+            Some(DeliveryIdentity::new(format!("1700000000.{index:06}")))
         );
     }
     let lookups = capture
@@ -790,10 +787,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
         assert_eq!(scope.participant.as_deref(), Some(handle));
         assert_eq!(
             scope.delivery,
-            Some(DeliveryIdentity::Slack {
-                channel: "c0123abc".to_owned(),
-                timestamp: format!("1700000000.{subject:06}")
-            })
+            Some(DeliveryIdentity::new(format!("1700000000.{subject:06}")))
         );
     }
     assert_eq!(

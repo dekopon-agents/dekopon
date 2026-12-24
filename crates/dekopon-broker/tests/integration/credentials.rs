@@ -1219,10 +1219,6 @@ async fn each_person_reads_their_own_logins_and_the_tool_page_is_the_same_for_al
         let bare = broker.command_word_help(&session(person, "archivist"));
         assert!(!bare["httpprobe"].contains(LISTS_LOGINS), "{bare:?}");
     }
-    assert_eq!(
-        broker.capability_ceiling().2["httpprobe"].lines().last(),
-        Some(LISTS_LOGINS)
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

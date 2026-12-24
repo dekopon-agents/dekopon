@@ -809,7 +809,7 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
             BrokerRequest::Capabilities {
                 attestation: Some(claim),
                 ..
-            } => claim.scope.and_then(|scope| scope.github),
+            } => claim.scope,
             BrokerRequest::Capabilities {
                 attestation: None, ..
             }
@@ -826,7 +826,11 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
     assert_eq!(models.requests(), 2);
     assert_eq!(claims.len(), 2);
     let events = opening_events(models.prompt(1));
-    assert_eq!(json!(events), json!(claims[1]));
+    assert_eq!(json!(events), json!(claims[1].github));
+    assert_eq!(
+        claims[1].delivery,
+        Some(dekopon_broker_protocol::DeliveryIdentity::new("first"))
+    );
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["delivery"], "first");
     assert_eq!(events[1]["delivery"], "second");

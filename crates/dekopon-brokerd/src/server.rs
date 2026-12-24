@@ -16,9 +16,9 @@ use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
     ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
     ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
-    ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome, InvocationRequest,
-    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
-    UpcallExit, WorkLogin, write_frame,
+    ERROR_TOOL_LIST_TOO_LONG, ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome,
+    InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams,
+    TraceParent, UpcallExit, WorkLogin, write_frame,
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
@@ -39,7 +39,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{Coordination, GithubLogins, RECONCILIATION_OWNER, config::HARD_MAX_CONNECTIONS};
 
-pub(crate) fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
+fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
     let RetiredWorkspace {
         generation,
         at,
@@ -1160,10 +1160,27 @@ async fn handle(
         .map(|file| file.file().as_fd())
         .chain(workspace_lease.iter().map(AsFd::as_fd))
         .collect::<Vec<_>>();
-    stream
-        .write_frame(&response, &descriptors, limits)
-        .await
-        .map_err(ConnectionError::Write)
+    match (
+        stream.write_frame(&response, &descriptors, limits).await,
+        &response.response,
+    ) {
+        (
+            Err(source @ ProtocolError::FrameTooLarge { .. }),
+            dekopon_broker_protocol::BrokerResponse::Capabilities { .. },
+        ) => {
+            let error = ConnectionError::ToolListTooLong(source);
+            stream
+                .write_frame(
+                    &ResponseEnvelope::error(ERROR_TOOL_LIST_TOO_LONG, error.to_string()),
+                    &[],
+                    limits,
+                )
+                .await
+                .map_err(ConnectionError::Write)?;
+            Err(error)
+        }
+        (written, _) => written.map_err(ConnectionError::Write),
+    }
 }
 
 struct Upcaller<'a> {
@@ -1378,6 +1395,10 @@ enum ConnectionError {
     },
     #[error("response write failed")]
     Write(#[source] ProtocolError),
+    #[error(
+        "the tool list is too long for one message: raise serverLimits.maxFrameBytes in the broker's settings, or grant fewer tools"
+    )]
+    ToolListTooLong(#[source] ProtocolError),
 }
 
 impl ConnectionError {
@@ -1387,6 +1408,7 @@ impl ConnectionError {
             Self::InvalidRequest => "invalid-request",
             Self::Broker { .. } => "broker",
             Self::Write(_) => "response-write",
+            Self::ToolListTooLong(_) => ERROR_TOOL_LIST_TOO_LONG,
         }
     }
 }

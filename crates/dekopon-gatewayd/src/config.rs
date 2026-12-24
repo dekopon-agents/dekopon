@@ -17,11 +17,9 @@ use dekopon_broker_protocol::{
     gateway_control::ConfigFile,
 };
 use dekopon_concurrency::offload;
-use dekopon_config::{Projection, ProjectionError};
 use dekopon_core::{
-    AgentId, AttestedSubject, FileHygieneError, FileTier, Subject,
+    AgentId, AttestedSubject, FileHygieneError, Subject,
     fragments::{self, FragmentError, MergeRules},
-    read_trusted_file,
 };
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
@@ -30,6 +28,7 @@ use thiserror::Error;
 
 mod listeners;
 pub(crate) mod memory;
+mod sources;
 mod tool_output;
 pub use listeners::{Listener, ListenerOwner};
 use memory::{
@@ -37,6 +36,8 @@ use memory::{
     resolve_knobs, resolve_settings,
 };
 pub use memory::{MemoryKnobs, MemorySettings, ResolvedSettings};
+#[cfg(test)]
+pub(crate) use sources::read_gateway_regular_file_at;
 
 use crate::{
     progress::{KeepAlive, ProgressDetail, Templates},
@@ -1573,6 +1574,8 @@ impl ResolvedBroker {
 pub(crate) struct InProcess {
     #[cfg(feature = "fauxlack")]
     pub(crate) fauxlack: Option<crate::fauxlack::Fauxlack>,
+    #[cfg(test)]
+    pub(crate) disk: crate::tests::ScriptedDisk,
 }
 
 impl InProcess {
@@ -1692,52 +1695,47 @@ pub async fn load_in(
     }
 }
 
-pub(crate) async fn load_reporting(
+async fn load_reporting(
     path: &Path,
     expected_uid: u32,
     mode: LoadMode,
 ) -> (Option<ResolvedConfig>, Vec<ConfigError>) {
-    load_reporting_with_service(path, expected_uid, mode, &InProcess::default()).await
+    let owned = path.to_path_buf();
+    offload(move || {
+        let service = InProcess::default();
+        let read = absolute(&owned).and_then(|path| {
+            let sources = service.reader(expected_uid).settings(&path)?;
+            Ok((path, sources))
+        });
+        match read {
+            Ok((path, sources)) => load_settings(&path, &sources, expected_uid, mode, &service),
+            Err(error) => (None, vec![error]),
+        }
+    })
+    .await
+    .unwrap_or_else(|join| (None, vec![ConfigError::interrupted(path, join)]))
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "decode constructs only Decode; other ConfigError variants cannot arise here"
-)]
-pub(crate) async fn load_reporting_with_service(
+pub(crate) fn load_settings(
     path: &Path,
+    sources: &SourceSnapshot,
     expected_uid: u32,
     mode: LoadMode,
     service: &InProcess,
 ) -> (Option<ResolvedConfig>, Vec<ConfigError>) {
-    let path = match absolute(path) {
-        Ok(path) => path,
-        Err(error) => return (None, vec![error]),
+    let Some(document) = sources.0.get(path) else {
+        return load_fragments(path, sources, expected_uid, mode, service);
     };
-    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-        return load_directory(path, expected_uid, mode, service).await;
-    }
-    let resolved = async {
-        let config =
-            decode(&read_config_file(path.clone(), expected_uid).await?).map_err(|error| {
-                match error {
-                    ConfigError::Decode { source, .. } => ConfigError::Decode {
-                        path: Some(path.clone()),
-                        source,
-                    },
-                    other => other,
-                }
-            })?;
+    let resolved = decode_from(Some(path), document).and_then(|config| {
         resolve_with_service(
             config,
-            path,
+            path.to_path_buf(),
             &BrokerSocketDiscovery::from_process(None),
             expected_uid,
             mode,
             service,
         )
-    }
-    .await;
+    });
     match resolved {
         Ok(resolved) => (Some(resolved), Vec::new()),
         Err(error) => (None, vec![error]),
@@ -1749,35 +1747,32 @@ const MERGE_RULES: MergeRules = MergeRules {
     concatenated: &["transports", "models", "routes"],
 };
 
-async fn load_directory(
-    directory: PathBuf,
+fn load_fragments(
+    directory: &Path,
+    sources: &SourceSnapshot,
     expected_uid: u32,
     mode: LoadMode,
     service: &InProcess,
 ) -> (Option<ResolvedConfig>, Vec<ConfigError>) {
-    let paths = match scan_gateway_directory(&directory, expected_uid) {
-        Ok(paths) => paths,
-        Err(error) => return (None, vec![error.into()]),
-    };
-    let Some(first) = paths.first().cloned() else {
+    let Some(first) = sources.0.keys().next().cloned() else {
         return (
             None,
-            vec![ConfigError::EmptyConfigDirectory { path: directory }],
+            vec![ConfigError::EmptyConfigDirectory {
+                path: directory.to_path_buf(),
+            }],
         );
     };
-    let mut parsed = Vec::with_capacity(paths.len());
-    let mut sources = Vec::with_capacity(paths.len());
+    let mut parsed = Vec::with_capacity(sources.0.len());
     let mut defined = BTreeMap::<String, PathBuf>::new();
     let mut referenced = Vec::<(PathBuf, String)>::new();
     let mut model_files = BTreeMap::<String, PathBuf>::new();
-    for path in paths {
-        let bytes = match read_config_file(path.clone(), expected_uid).await {
-            Ok(bytes) => bytes,
-            Err(error) => return (None, vec![error]),
-        };
-        let mapping = match serde_yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
+    for (path, bytes) in &sources.0 {
+        let mapping = match serde_yaml::from_slice::<serde_yaml::Mapping>(bytes) {
             Ok(mapping) => mapping,
-            Err(source) => return (None, vec![ConfigError::DecodeFragment { path, source }]),
+            Err(source) => {
+                let path = path.clone();
+                return (None, vec![ConfigError::DecodeFragment { path, source }]);
+            }
         };
         for transport in names_under(&mapping, "transports", "name") {
             defined.insert(transport, path.clone());
@@ -1788,8 +1783,7 @@ async fn load_directory(
         for model in names_under(&mapping, "models", "name") {
             model_files.insert(model, path.clone());
         }
-        sources.push((path.clone(), bytes));
-        parsed.push((path, mapping));
+        parsed.push((path.clone(), mapping));
     }
     let stray = referenced
         .into_iter()
@@ -1810,8 +1804,8 @@ async fn load_directory(
         Ok(config) => config,
         Err(source) => {
             refusals.push(
-                locate_route_refusal(&sources).unwrap_or(ConfigError::Decode {
-                    path: Some(directory),
+                locate_route_refusal(sources).unwrap_or(ConfigError::Decode {
+                    path: Some(directory.to_path_buf()),
                     source,
                 }),
             );
@@ -1838,13 +1832,13 @@ async fn load_directory(
 }
 
 // A merged mapping decodes without positions, so a route refusal is re-read from its own fragment.
-fn locate_route_refusal(sources: &[(PathBuf, Vec<u8>)]) -> Option<ConfigError> {
+fn locate_route_refusal(sources: &SourceSnapshot) -> Option<ConfigError> {
     #[derive(Deserialize)]
     struct FragmentRoutes {
         #[serde(default, rename = "routes")]
         _routes: Vec<RouteConfig>,
     }
-    sources.iter().find_map(|(path, bytes)| {
+    sources.0.iter().find_map(|(path, bytes)| {
         serde_yaml::from_slice::<FragmentRoutes>(bytes)
             .err()
             .map(|source| ConfigError::Decode {
@@ -1854,9 +1848,16 @@ fn locate_route_refusal(sources: &[(PathBuf, Vec<u8>)]) -> Option<ConfigError> {
     })
 }
 
+#[cfg(test)]
 fn decode(document: &[u8]) -> Result<GatewaydConfig, ConfigError> {
-    serde_yaml::from_slice::<GatewaydConfig>(document)
-        .map_err(|source| ConfigError::Decode { path: None, source })
+    decode_from(None, document)
+}
+
+fn decode_from(path: Option<&Path>, document: &[u8]) -> Result<GatewaydConfig, ConfigError> {
+    serde_yaml::from_slice(document).map_err(|source| ConfigError::Decode {
+        path: path.map(Path::to_path_buf),
+        source,
+    })
 }
 
 fn names_under(mapping: &serde_yaml::Mapping, list: &str, field: &str) -> Vec<String> {
@@ -1869,52 +1870,7 @@ fn names_under(mapping: &serde_yaml::Mapping, list: &str, field: &str) -> Vec<St
         .collect()
 }
 
-fn scan_gateway_directory(
-    directory: &Path,
-    expected_uid: u32,
-) -> Result<Vec<PathBuf>, FragmentError> {
-    let metadata = std::fs::symlink_metadata(directory).map_err(|source| FragmentError::Read {
-        path: directory.to_path_buf(),
-        source,
-    })?;
-    use std::os::unix::fs::MetadataExt as _;
-    let projected = std::fs::symlink_metadata(directory.join("..data"))
-        .is_ok_and(|metadata| metadata.file_type().is_symlink());
-    if projected {
-        let read_only = rustix::fs::statvfs(directory)
-            .is_ok_and(|stat| stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY));
-        if !metadata.is_dir() || !read_only || metadata.uid() != 0 && metadata.uid() != expected_uid
-        {
-            return Err(FragmentError::InsecureDirectory {
-                path: directory.to_path_buf(),
-            });
-        }
-        let mut paths = std::fs::read_dir(directory)
-            .map_err(|source| FragmentError::Read {
-                path: directory.to_path_buf(),
-                source,
-            })?
-            .map(|entry| {
-                entry
-                    .map(|entry| entry.path())
-                    .map_err(|source| FragmentError::Read {
-                        path: directory.to_path_buf(),
-                        source,
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        paths.retain(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "yaml")
-        });
-        paths.sort();
-        Ok(paths)
-    } else {
-        fragments::scan_directory(directory, expected_uid, "yaml")
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct SourceSnapshot(pub(crate) BTreeMap<PathBuf, Vec<u8>>);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -1932,21 +1888,20 @@ impl RawCandidate {
     }
 
     pub(crate) fn of(
-        config: Result<&SourceSnapshot, &ConfigError>,
-        catalog: Option<Result<&SourceSnapshot, &ConfigError>>,
+        settings: Result<&SourceSnapshot, &ConfigError>,
+        catalog: &SourceSnapshot,
     ) -> Self {
         use sha2::{Digest as _, Sha256};
         let mut hasher = Sha256::new();
-        for source in [Some(config), catalog] {
+        for source in [settings, Ok(catalog)] {
             let parts = match source {
-                Some(Ok(snapshot)) => snapshot
+                Ok(snapshot) => snapshot
                     .0
                     .iter()
                     .flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes])
                     .map(Cow::Borrowed)
                     .collect(),
-                Some(Err(error)) => vec![Cow::Owned(dekopon_core::error_chain(error).into_bytes())],
-                None => Vec::new(),
+                Err(error) => vec![Cow::Owned(dekopon_core::error_chain(error).into_bytes())],
             };
             hasher.update(parts.len().to_le_bytes());
             for part in parts {
@@ -2000,51 +1955,6 @@ impl GatewaySources {
                 (relative.to_path_buf(), bytes)
             })
             .collect();
-    }
-
-    pub(crate) async fn still_current(
-        &self,
-        config_path: &Path,
-        catalog_path: &Path,
-        uid: u32,
-    ) -> Result<bool, ConfigError> {
-        for (path, digest) in &self.ca_bundles {
-            use tokio::io::AsyncReadExt as _;
-            let pem = async {
-                let mut pem = Vec::new();
-                tokio::fs::File::open(path)
-                    .await?
-                    .take(65_537)
-                    .read_to_end(&mut pem)
-                    .await?;
-                Ok::<_, io::Error>(pem)
-            }
-            .await
-            .map_err(|error| ConfigError::Invalid {
-                path: config_path.to_path_buf(),
-                problems: vec![ConfigProblem::ModelCaBundleRead { kind: error.kind() }],
-            })?;
-            if &ca_digest(&pem) != digest {
-                return Ok(false);
-            }
-        }
-        if self.config != source_snapshot(config_path, None, uid).await? {
-            return Ok(false);
-        }
-        let catalog = source_snapshot(catalog_path, None, uid).await?;
-        if !catalog
-            .0
-            .iter()
-            .all(|(path, bytes)| self.catalog.0.get(path) == Some(bytes))
-        {
-            return Ok(false);
-        }
-        for (path, bytes) in &self.catalog.0 {
-            if read_source_entry(path.clone(), uid).await? != *bytes {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     pub(crate) fn changes(&self, next: &Self) -> Result<GatewayChanges, ConfigError> {
@@ -2379,106 +2289,13 @@ pub(crate) fn merged_mapping(
     }
 }
 
-pub(crate) async fn source_snapshot(
-    source: &Path,
-    catalog: Option<&dekopon_config::LocalCatalog>,
-    expected_uid: u32,
-) -> Result<SourceSnapshot, ConfigError> {
-    let loaded = catalog.map(loaded_catalog_bytes).transpose()?;
-    read_snapshot(source, loaded.as_ref(), expected_uid).await
-}
-
-pub(crate) async fn serving_sources(
-    config_path: &Path,
+pub(crate) fn serving_files(
+    settings: &SourceSnapshot,
     catalog: &dekopon_config::LocalCatalog,
-    ca_bundles: &BTreeMap<PathBuf, RawCandidate>,
-    expected_uid: u32,
-) -> Result<(GatewaySources, Vec<ConfigFile>), ConfigError> {
-    let config = source_snapshot(config_path, None, expected_uid).await?;
-    let loaded = loaded_catalog_bytes(catalog)?;
-    let catalog = read_snapshot(catalog.source(), Some(&loaded), expected_uid).await?;
-    let mut files: Vec<_> = loaded
-        .into_values()
-        .filter_map(|entry| match entry {
-            CatalogEntry::File { path, bytes } => Some(ConfigFile::from_bytes(&path, bytes)),
-            CatalogEntry::Listing(_) => None,
-        })
-        .collect();
-    files.extend(
-        config
-            .0
-            .iter()
-            .map(|(path, bytes)| ConfigFile::at_root(path, bytes)),
-    );
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok((
-        GatewaySources {
-            config,
-            catalog,
-            ca_bundles: ca_bundles.clone(),
-        },
-        files,
-    ))
-}
-
-async fn read_snapshot(
-    source: &Path,
-    loaded: Option<&BTreeMap<PathBuf, CatalogEntry<'_>>>,
-    expected_uid: u32,
-) -> Result<SourceSnapshot, ConfigError> {
-    let mut paths = if source.is_dir() {
-        scan_gateway_directory(source, expected_uid)?
-    } else {
-        vec![source.to_path_buf()]
-    };
-    if let Some(loaded) = loaded {
-        paths.extend(loaded.keys().cloned());
-    }
-    paths.sort();
-    paths.dedup();
-    let mut entries = BTreeMap::new();
-    for path in paths {
-        entries.insert(path.clone(), read_source_entry(path, expected_uid).await?);
-    }
-    // A catalog serves what it loaded, so its snapshot must be those bytes, not a later read.
-    if let Some(loaded) = loaded
-        && !entries
-            .iter()
-            .map(|(path, bytes)| (path, bytes.as_slice()))
-            .eq(loaded.iter().map(|(path, entry)| (path, entry.bytes())))
-    {
-        return Err(ConfigError::ChangedDuringLoad);
-    }
-    Ok(SourceSnapshot(entries))
-}
-
-enum CatalogEntry<'a> {
-    File { path: PathBuf, bytes: &'a [u8] },
-    Listing(Vec<u8>),
-}
-
-impl CatalogEntry<'_> {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::File { bytes, .. } => bytes,
-            Self::Listing(bytes) => bytes,
-        }
-    }
-}
-
-fn loaded_catalog_bytes(
-    catalog: &dekopon_config::LocalCatalog,
-) -> Result<BTreeMap<PathBuf, CatalogEntry<'_>>, ConfigError> {
-    let mut loaded = BTreeMap::new();
+) -> Result<Vec<ConfigFile>, ConfigError> {
+    let mut files = BTreeMap::new();
     for (path, text) in catalog.files() {
-        record_loaded(
-            &mut loaded,
-            path.clone(),
-            CatalogEntry::File {
-                path: path.file_name().ok_or(ConfigError::MissingParent)?.into(),
-                bytes: text.as_bytes(),
-            },
-        )?;
+        files.insert(path.clone(), ConfigFile::at_root(path, text.as_bytes()));
     }
     let root = catalog.source();
     let base = if root.is_dir() {
@@ -2487,29 +2304,21 @@ fn loaded_catalog_bytes(
         root.parent().ok_or(ConfigError::MissingParent)?
     };
     for agent in catalog.agents() {
-        if let Some(file) = &agent.spec.instructions_file {
-            let text = agent
-                .spec
-                .instructions
-                .as_deref()
-                .ok_or(ConfigError::ChangedDuringLoad)?;
-            let path = if file.is_absolute()
+        if let (Some(file), Some(text)) = (&agent.spec.instructions_file, &agent.spec.instructions)
+        {
+            let shown = if file.is_absolute()
                 || file
                     .components()
                     .any(|part| part == std::path::Component::ParentDir)
             {
-                PathBuf::from(file.file_name().ok_or(ConfigError::MissingParent)?)
+                Path::new(file.file_name().ok_or(ConfigError::MissingParent)?)
             } else {
-                file.clone()
+                file
             };
-            record_loaded(
-                &mut loaded,
+            files.insert(
                 base.join(file),
-                CatalogEntry::File {
-                    path,
-                    bytes: text.as_bytes(),
-                },
-            )?;
+                ConfigFile::from_bytes(shown, text.as_bytes()),
+            );
         }
         let id = agent
             .metadata
@@ -2518,271 +2327,32 @@ fn loaded_catalog_bytes(
             .map_err(|_invalid| ConfigError::InvalidCatalogAgent)?;
         for skill in catalog.agent_skills(&id) {
             let root = skill.source();
-            let relative = Path::new(skill.name().as_str());
-            record_loaded(
-                &mut loaded,
-                root.join(dekopon_core::SKILL_FILE_NAME),
-                CatalogEntry::File {
-                    path: relative.join(dekopon_core::SKILL_FILE_NAME),
-                    bytes: skill.file().as_bytes(),
-                },
-            )?;
+            let shown = Path::new(skill.name().as_str());
+            let file = dekopon_core::SKILL_FILE_NAME;
+            files.insert(
+                root.join(file),
+                ConfigFile::from_bytes(&shown.join(file), skill.file().as_bytes()),
+            );
             for resource in skill.resources() {
-                record_loaded(
-                    &mut loaded,
+                files.insert(
                     root.join(&resource.path),
-                    CatalogEntry::File {
-                        path: relative.join(&resource.path),
-                        bytes: resource.text.as_bytes(),
-                    },
-                )?;
-            }
-            for (directory, names) in skill.directories() {
-                record_loaded(
-                    &mut loaded,
-                    directory.clone(),
-                    CatalogEntry::Listing(listing_bytes(directory, names)?),
-                )?;
+                    ConfigFile::from_bytes(&shown.join(&resource.path), resource.text.as_bytes()),
+                );
             }
         }
     }
-    Ok(loaded)
+    let mut files: Vec<_> = files.into_values().collect();
+    files.extend(
+        settings
+            .0
+            .iter()
+            .map(|(path, bytes)| ConfigFile::at_root(path, bytes)),
+    );
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
 }
 
-fn record_loaded<'a>(
-    loaded: &mut BTreeMap<PathBuf, CatalogEntry<'a>>,
-    path: PathBuf,
-    bytes: CatalogEntry<'a>,
-) -> Result<(), ConfigError> {
-    match loaded.entry(path) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(bytes);
-            Ok(())
-        }
-        std::collections::btree_map::Entry::Occupied(entry)
-            if entry.get().bytes() == bytes.bytes() =>
-        {
-            Ok(())
-        }
-        std::collections::btree_map::Entry::Occupied(_) => Err(ConfigError::ChangedDuringLoad),
-    }
-}
-
-pub(crate) async fn read_source_entry(
-    path: PathBuf,
-    expected_uid: u32,
-) -> Result<Vec<u8>, ConfigError> {
-    read_source_entry_on(path, expected_uid, Projection::mounted_read_only).await
-}
-
-async fn read_source_entry_on(
-    path: PathBuf,
-    expected_uid: u32,
-    read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
-) -> Result<Vec<u8>, ConfigError> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let metadata = std::fs::symlink_metadata(&path).map_err(|source| ConfigError::Read {
-        path: path.clone(),
-        source,
-    })?;
-    if metadata.file_type().is_symlink()
-        && std::fs::metadata(&path).is_ok_and(|target| target.is_dir())
-    {
-        let projection =
-            Projection::resolve_with(&path, expected_uid, read_only).map_err(projection_refusal)?;
-        return read_projected_listing(&path, &projection);
-    }
-    if !metadata.is_dir() {
-        return read_config_file(path, expected_uid).await;
-    }
-    if Projection::is_root(&path) {
-        let projection = Projection::resolve_root_with(&path, expected_uid, read_only)
-            .map_err(projection_refusal)?;
-        return read_projected_listing(&path, &projection);
-    }
-    let read_only = rustix::fs::statvfs(&path)
-        .map_err(|source| ConfigError::Read {
-            path: path.clone(),
-            source: source.into(),
-        })?
-        .f_flag
-        .contains(rustix::fs::StatVfsMountFlags::RDONLY);
-    if metadata.uid() != expected_uid && (metadata.uid() != 0 || !read_only)
-        || metadata.permissions().mode() & 0o022 != 0 && !read_only
-    {
-        return Err(ConfigError::InsecureProjection { path });
-    }
-    listing_bytes(&path, &sorted_names(&path)?)
-}
-
-fn sorted_names(directory: &Path) -> Result<Vec<std::ffi::OsString>, ConfigError> {
-    let read_error = |source| ConfigError::Read {
-        path: directory.to_path_buf(),
-        source,
-    };
-    let mut names = std::fs::read_dir(directory)
-        .map_err(read_error)?
-        .map(|entry| entry.map(|entry| entry.file_name()).map_err(read_error))
-        .collect::<Result<Vec<_>, _>>()?;
-    names.sort();
-    Ok(names)
-}
-
-fn listing_bytes(path: &Path, sorted: &[std::ffi::OsString]) -> Result<Vec<u8>, ConfigError> {
-    use std::os::unix::ffi::OsStrExt as _;
-    if sorted.len() > 1024 {
-        return Err(ConfigError::InsecureProjection {
-            path: path.to_path_buf(),
-        });
-    }
-    let mut bytes = Vec::new();
-    for name in sorted {
-        let name = name.as_bytes();
-        if bytes.len().saturating_add(name.len()).saturating_add(4) > HARD_MAX_CONFIG_BYTES {
-            return Err(ConfigError::InsecureProjection {
-                path: path.to_path_buf(),
-            });
-        }
-        bytes.extend_from_slice(&(name.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(name);
-    }
-    Ok(bytes)
-}
-
-fn read_gateway_projection(path: &Path, expected_uid: u32) -> Result<Vec<u8>, ConfigError> {
-    let projection = Projection::resolve(path, expected_uid).map_err(projection_refusal)?;
-    read_projected_file(path, &projection, || {})
-}
-
-pub(crate) fn read_projected_file(
-    path: &Path,
-    projection: &Projection,
-    after_read: impl FnOnce(),
-) -> Result<Vec<u8>, ConfigError> {
-    let bytes = read_trusted_file(
-        projection.target(),
-        projection.owner(),
-        FileTier::NotWorldWritable,
-        HARD_MAX_CONFIG_BYTES,
-    )
-    .map_err(|source| ConfigError::InsecureFile {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    after_read();
-    projection.confirm().map_err(projection_refusal)?;
-    Ok(bytes)
-}
-
-pub(crate) fn read_projected_listing(
-    path: &Path,
-    projection: &Projection,
-) -> Result<Vec<u8>, ConfigError> {
-    let bytes = listing_bytes(path, &sorted_names(projection.target())?)?;
-    projection.confirm().map_err(projection_refusal)?;
-    Ok(bytes)
-}
-
-pub(crate) fn projection_refusal(error: ProjectionError) -> ConfigError {
-    match error {
-        ProjectionError::Untrusted { path } => ConfigError::InsecureProjection { path },
-        ProjectionError::Switched { .. } => ConfigError::ChangedDuringLoad,
-        ProjectionError::Io { path, source } => ConfigError::Read { path, source },
-    }
-}
-
-pub(crate) fn read_gateway_regular_file_at(
-    path: &Path,
-    expected_uid: u32,
-    observed: u32,
-    read_only: bool,
-    read: impl FnOnce(&Path, u32, FileTier, usize) -> Result<Vec<u8>, FileHygieneError>,
-) -> Result<Vec<u8>, FileHygieneError> {
-    let owner = if observed == 0 && read_only {
-        0
-    } else {
-        expected_uid
-    };
-    if owner != observed {
-        return Err(FileHygieneError::WrongOwner {
-            path: path.to_path_buf(),
-            owner: observed,
-            expected: expected_uid,
-        });
-    }
-    read(
-        path,
-        owner,
-        FileTier::NotWorldWritable,
-        HARD_MAX_CONFIG_BYTES,
-    )
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
-pub(crate) async fn read_config_file(
-    path: PathBuf,
-    expected_uid: u32,
-) -> Result<Vec<u8>, ConfigError> {
-    // This file isn't a secret, since credentials live in the environment and transport credential
-    // files, so the bar here is only that nobody else can rewrite it.
-    let owned = path.clone();
-    let projection =
-        std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink());
-    if projection {
-        return offload(move || read_gateway_projection(&owned, expected_uid))
-            .await
-            .map_err(|join| ConfigError::Read {
-                path,
-                source: io::Error::other(dekopon_core::TaskOutcome::from(join)),
-            })?;
-    }
-    offload(move || {
-        use std::os::unix::fs::MetadataExt as _;
-        let observed = std::fs::symlink_metadata(&owned)
-            .map_err(|source| FileHygieneError::Io {
-                path: owned.clone(),
-                source,
-            })?
-            .uid();
-        let read_only = if observed == 0 && expected_uid != 0 {
-            let parent = owned.parent().ok_or_else(|| FileHygieneError::Io {
-                path: owned.clone(),
-                source: io::Error::new(io::ErrorKind::InvalidInput, "source has no parent"),
-            })?;
-            rustix::fs::statvfs(parent)
-                .map_err(|source| FileHygieneError::Io {
-                    path: owned.clone(),
-                    source: source.into(),
-                })?
-                .f_flag
-                .contains(rustix::fs::StatVfsMountFlags::RDONLY)
-        } else {
-            false
-        };
-        read_gateway_regular_file_at(&owned, expected_uid, observed, read_only, read_trusted_file)
-    })
-    .await
-    .map_err(|join| ConfigError::Read {
-        path: path.clone(),
-        source: io::Error::other(dekopon_core::TaskOutcome::from(join)),
-    })?
-    .map_err(|error| match error {
-        FileHygieneError::NotRegular { path, .. } => ConfigError::NotRegular { path },
-        FileHygieneError::TooLarge {
-            length, maximum, ..
-        } => ConfigError::TooLarge { length, maximum },
-        FileHygieneError::Io { path, source } => ConfigError::Read { path, source },
-        insecure => ConfigError::InsecureFile {
-            path: path.clone(),
-            source: insecure,
-        },
-    })
-}
-
-fn absolute(path: &Path) -> Result<PathBuf, ConfigError> {
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf, ConfigError> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
@@ -4030,6 +3600,15 @@ pub enum ConfigError {
     },
 }
 
+impl ConfigError {
+    pub(crate) fn interrupted(path: &Path, join: dekopon_concurrency::OffloadError) -> Self {
+        Self::Read {
+            path: path.to_path_buf(),
+            source: io::Error::other(dekopon_core::TaskOutcome::from(join)),
+        }
+    }
+}
+
 fn resolve_assets(
     sessions: &SessionsConfig,
     resolve_path: &impl Fn(PathBuf) -> PathBuf,
@@ -4492,41 +4071,6 @@ mod tests {
          \x20   model: q\n\
          \x20   timeoutMs: 1000\n\
          \x20   classes: [reasoning]\n";
-
-    #[tokio::test]
-    async fn a_read_only_configmap_root_and_its_nested_entry_list_their_generation() {
-        use std::{fs, os::unix::fs::symlink};
-        let mount = tempfile::tempdir().unwrap();
-        let root = mount.path().join("pull-request-review");
-        let generation = root.join("..2026_12_08");
-        fs::create_dir_all(generation.join("references")).unwrap();
-        fs::write(generation.join("SKILL.md"), "body").unwrap();
-        fs::write(generation.join("references/review.md"), "review").unwrap();
-        symlink("..2026_12_08", root.join("..data")).unwrap();
-        for key in ["SKILL.md", "references"] {
-            symlink(format!("..data/{key}"), root.join(key)).unwrap();
-        }
-        let listing = |names: &[&str]| {
-            names
-                .iter()
-                .flat_map(|name| {
-                    let length = u32::try_from(name.len()).unwrap().to_be_bytes();
-                    length.into_iter().chain(name.bytes())
-                })
-                .collect::<Vec<_>>()
-        };
-        for (path, names) in [
-            (root.clone(), &["SKILL.md", "references"][..]),
-            (root.join("references"), &["review.md"][..]),
-        ] {
-            assert_eq!(
-                super::read_source_entry_on(path, crate::current_uid(), |_| Ok(true))
-                    .await
-                    .unwrap(),
-                listing(names)
-            );
-        }
-    }
 
     #[test]
     fn model_ca_bundle_defaults_and_authored_fields_are_strict() {
