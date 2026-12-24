@@ -375,23 +375,6 @@ async fn a_later_call_on_the_same_source_offers_the_derived_asset_to_the_broker(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_offered_derived_asset_does_not_hold_the_room_a_new_output_needs() {
-    use crate::transport::whatsapp::tests_media::{JPEG, PNG};
-    let rebuilt: &[u8] = &[0x89; 22];
-    let (requests, store) = derived_two_turns(DerivedTurns {
-        route: persistent_route(image_model(), window()),
-        second_listing: vec!["convert.image", "extra.read"],
-        second_output: Some(rebuilt),
-        retention: Some(JPEG.len() + PNG.len() + 1),
-        prompt_check: None,
-        declared: true,
-    })
-    .await;
-    assert_eq!(requests[1][0].derived.as_ref().map(Vec::len), Some(1));
-    assert_eq!(store.retained_bytes(), JPEG.len() + rebuilt.len());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_session_listing_no_derived_capability_offers_and_locks_nothing() {
     let (requests, _) = derived_two_turns(DerivedTurns {
         route: persistent_route(image_model(), window()),

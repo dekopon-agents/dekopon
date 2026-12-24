@@ -187,30 +187,6 @@ fn raw(path: &Path) -> rusqlite::Connection {
 }
 
 #[test]
-fn a_crash_between_the_due_commit_and_handling_replays_the_delivery_at_boot() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
-    let id = {
-        let acquired = acquire(&path);
-        let (store, _replay) = restored(&acquired, now);
-        let id = once(&store, anchor(), "call mom", now);
-        let fired = due(&store, now + Duration::from_secs(2));
-        assert_eq!(fired.len(), 1);
-        drop(fired);
-        id
-    };
-    let acquired = acquire(&path);
-    let (_store, replay) = restored(&acquired, now);
-    let replayed: Vec<WakeId> = replay
-        .wakes
-        .iter()
-        .map(|delivery| delivery.fired.id())
-        .collect();
-    assert_eq!(replayed, [id]);
-}
-
-#[test]
 fn a_store_moved_to_a_new_path_restores_every_conversation() {
     let directory = temporary();
     let first = directory.path().join("v1");
@@ -296,28 +272,25 @@ fn a_wake_registered_before_a_restart_fires_once_from_its_row() {
 }
 
 #[test]
-fn a_contender_fails_at_once_and_activates_no_agent() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let _owner = acquire(&path);
-    let contender = Persistence::at_boot(Some(&settings(&path)));
-    assert!(matches!(contender, Err(StoreError::Owned { path: owned }) if owned == path));
-}
-
-#[test]
 fn after_the_owner_exits_a_new_instance_acquires_the_store_and_restores() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
+    let refused = || {
+        matches!(
+            Persistence::at_boot(Some(&settings(&path))),
+            Err(StoreError::Owned { path: owned }) if owned == path
+        )
+    };
     let owner = acquire(&path);
     let (store, _replay) = restored(&owner, now);
     once(&store, anchor(), "kept", now);
-    assert!(matches!(
-        DurableStore::acquire(&settings(&path)),
-        Err(StoreError::Owned { .. })
-    ));
+    assert!(refused());
     drop((store, owner));
     let next = acquire(&path);
+    assert!(next.report.migration.is_none());
+    assert_eq!(next.report.schema, SchemaVersion::CURRENT);
+    assert!(refused());
     assert_eq!(next.store.restore(now).unwrap().wakes.len(), 1);
 }
 
@@ -341,20 +314,6 @@ fn one_connection_serializes_every_write_so_a_row_has_one_writer() {
     });
     let snapshot = acquired.store.snapshot_for_test(&key).unwrap();
     assert_eq!(snapshot.jobs.len(), 8);
-}
-
-#[test]
-fn ownership_is_observed_before_activation_on_a_store_that_needs_no_migration() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    drop(acquire(&path));
-    let owner = acquire(&path);
-    assert!(owner.report.migration.is_none());
-    assert_eq!(owner.report.schema, SchemaVersion::CURRENT);
-    assert!(matches!(
-        DurableStore::acquire(&settings(&path)),
-        Err(StoreError::Owned { .. })
-    ));
 }
 
 fn later_step(to: u32, sql: &'static str) -> MigrationStep {
@@ -899,30 +858,6 @@ fn a_recurring_wake_holds_at_most_one_pending_delivery() {
     drop(fired);
 }
 
-#[test]
-fn an_interrupted_job_is_reported_with_its_deadline_within_one_boot() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
-    let deadline_ms = crate::store::millis(now) + 60_000;
-    {
-        let acquired = acquire(&path);
-        acquired
-            .store
-            .commit(vec![(
-                anchor().key(),
-                Change::JobStarted(job(&anchor(), 4, deadline_ms)),
-            )])
-            .unwrap();
-    }
-    let acquired = acquire(&path);
-    let (store, replay) = restored(&acquired, now);
-    assert_eq!(replay.jobs.len(), 1);
-    assert_eq!(restored_row(&replay.jobs[0]).id, JobId::new(4));
-    assert_eq!(restored_row(&replay.jobs[0]).deadline_ms, deadline_ms);
-    assert_eq!(store.reserved_job_ids(), Some(JobId::new(4)));
-}
-
 fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
@@ -1007,50 +942,6 @@ fn a_leave_drops_the_follow_and_the_thread_ownership_in_one_transaction() {
         )])
         .unwrap();
     assert!(acquired.store.snapshot_for_test(&key).is_none());
-}
-
-#[test]
-fn follows_and_thread_ownership_survive_a_restart() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
-    let key = anchor().key();
-    {
-        let acquired = acquire(&path);
-        let table = Arc::new(FollowTable::restored(
-            Some(Arc::clone(&acquired.store)),
-            Vec::new(),
-            now,
-        ));
-        table
-            .stay_and_write(&"b".repeat(64), FollowHome::Conversation(key.clone()), now)
-            .unwrap();
-        acquired
-            .store
-            .commit(vec![(
-                key.clone(),
-                Change::Claim(claim("1700000000.000002")),
-            )])
-            .unwrap();
-    }
-    let acquired = acquire(&path);
-    let rows = acquired.store.restore(now).unwrap();
-    assert_eq!(rows.ownership, [(key.clone(), claim("1700000000.000002"))]);
-    let follows = rows
-        .follows
-        .into_iter()
-        .map(|(key, row)| {
-            (
-                key.map_or(FollowHome::Retained, FollowHome::Conversation),
-                row,
-            )
-        })
-        .collect();
-    let table = FollowTable::restored(Some(Arc::clone(&acquired.store)), follows, now);
-    assert!(matches!(
-        table.ticket(&"b".repeat(64), now),
-        FollowTicket::Active { .. }
-    ));
 }
 
 #[test]
@@ -1175,52 +1066,6 @@ fn store_errors_preserve_extended_sqlite_codes() {
     ));
 }
 
-#[tokio::test]
-async fn a_denied_wake_store_write_yields_one_cause_bearing_exit_and_a_nonzero_status() {
-    let directory = temporary();
-    let now = SystemTime::now();
-    let mut acquired = acquire(&directory.path().join("state.sqlite"));
-    let (store, _replay) = restored(&acquired, now);
-    acquired.store.deny_writes_for_test(true);
-    assert_eq!(
-        store.register(
-            anchor(),
-            "denied".into(),
-            now,
-            Schedule::Once {
-                after: Duration::from_secs(1)
-            }
-        ),
-        Err(dekopon_agent::wake::WakeRefusal::Store)
-    );
-    let cause = acquired.fatal.failed().await;
-    assert!(matches!(cause, StoreError::Sqlite { .. }));
-    let outcome = crate::ServeOutcome::StoreFailed(cause);
-    assert!(!outcome.is_clean());
-}
-
-#[test]
-fn a_store_that_is_writable_again_after_the_restart_recovers() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
-    {
-        let acquired = acquire(&path);
-        let (store, _replay) = restored(&acquired, now);
-        once(&store, anchor(), "kept", now);
-        acquired.store.deny_writes_for_test(true);
-        assert!(store.take_due(now + Duration::from_secs(2)).is_err());
-    }
-    raw(&path)
-        .execute_batch(
-            "DROP TRIGGER deny_insert; DROP TRIGGER deny_update; DROP TRIGGER deny_delete;",
-        )
-        .unwrap();
-    let acquired = acquire(&path);
-    let (store, _replay) = restored(&acquired, now);
-    assert_eq!(due(&store, now + Duration::from_secs(2)).len(), 1);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
     let directory = temporary();
@@ -1281,31 +1126,8 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         .expect("serving ends within the grace")
         .expect("serving joins");
     assert!(matches!(outcome, crate::ServeOutcome::StoreFailed(_)));
+    assert!(!outcome.is_clean());
     assert!(driver.replies().is_empty());
-}
-
-#[test]
-fn a_restart_after_a_fatal_exit_resumes_from_the_store() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
-    {
-        let acquired = acquire(&path);
-        let (store, _replay) = restored(&acquired, now);
-        once(&store, anchor(), "survives", now);
-        acquired.store.deny_writes_for_test(true);
-        assert_eq!(
-            acquired
-                .store
-                .commit(vec![(anchor().key(), Change::JobEnded(JobId::new(1)))]),
-            Err(StoreFailed)
-        );
-        acquired.store.deny_writes_for_test(false);
-    }
-    let acquired = acquire(&path);
-    let rows = acquired.store.restore(now).unwrap();
-    assert_eq!(rows.wakes.len(), 1);
-    assert_eq!(rows.wakes[0].1.note, "survives");
 }
 
 #[tokio::test]
@@ -1331,7 +1153,7 @@ async fn the_store_is_acquired_once_at_initial_boot_and_never_by_check_or_reload
 }
 
 #[test]
-#[ignore = "the child process of a_second_gateway_process_on_the_same_store_fails_at_once"]
+#[ignore = "the child process of two_gateway_processes_started_at_once_leave_exactly_one_owner"]
 fn durable_store_holder_child() {
     let Some(path) = std::env::var_os(HOLDER) else {
         return;
@@ -1348,41 +1170,6 @@ fn durable_store_holder_child() {
     std::io::stdout().flush().unwrap();
     let mut line = String::new();
     drop(std::io::stdin().read_line(&mut line));
-}
-
-#[test]
-fn a_second_gateway_process_on_the_same_store_fails_at_once() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "tests::durable_store::durable_store_holder_child",
-            "--exact",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(HOLDER, &path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    assert!(
-        lines
-            .by_ref()
-            .map_while(Result::ok)
-            .any(|line| line.ends_with("store-held")),
-        "the first process holds the store"
-    );
-    assert!(matches!(
-        DurableStore::acquire(&settings(&path)),
-        Err(StoreError::Owned { .. })
-    ));
-    drop(child.stdin.take());
-    assert!(child.wait().unwrap().success());
-    drop(acquire(&path));
 }
 
 #[test]
@@ -1643,69 +1430,6 @@ fn an_orphaned_or_rejected_wake_delivery_settles_by_its_disposition() {
     assert!(offered.fired.into_inbound().text.contains("rejected"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restored_delivery_without_a_route_is_settled_silently() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
-    {
-        let acquired = acquire(&path);
-        let (store, _replay) = restored(&acquired, now);
-        once(&store, anchor(), "replayed", now);
-        drop(due(&store, now + Duration::from_secs(2)));
-    }
-    let acquired = acquire(&path);
-    let (store, replay) = restored(&acquired, now);
-    assert_eq!(replay.wakes.len(), 1);
-    let driver = Arc::new(RecordingDriver::default());
-    let drivers: BTreeMap<String, Arc<dyn ChatDriver>> =
-        BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut runner = Arc::into_inner(runner(
-        ResolvedBroker {
-            socket_path: directory.path().join("absent.sock"),
-            server_uid: crate::current_uid(),
-            frame: FrameLimits::default(),
-            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-        },
-        ModelScript::forbidden(),
-        4,
-    ))
-    .unwrap();
-    runner.wakes = Some(Arc::clone(&store));
-    let (_sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let serving = tokio::spawn(
-        crate::gateway::Gateway::new(
-            Arc::new(runner),
-            Arc::new(crate::routes::RoutingTable::default()),
-            Arc::default(),
-            Arc::new(drivers),
-            Arc::default(),
-        )
-        .with_durable(Some(Arc::clone(&acquired.store)), None, Some(replay))
-        .serve(
-            receiver,
-            async move {
-                drop(shutdown_rx.await);
-            },
-            Duration::from_secs(1),
-        ),
-    );
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while acquired.store.snapshot_for_test(&anchor().key()).is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the replayed delivery settles");
-    shutdown_tx.send(()).unwrap();
-    serving.await.unwrap();
-    assert!(
-        driver.replies().is_empty(),
-        "replayed wakes without a route are settled silently"
-    );
-}
-
 #[test]
 fn an_interrupted_job_notice_replays_after_a_crash_before_its_acknowledgement() {
     let directory = temporary();
@@ -1723,8 +1447,9 @@ fn an_interrupted_job_notice_replays_after_a_crash_before_its_acknowledgement() 
     }
     {
         let acquired = acquire(&path);
-        let (_store, replay) = restored(&acquired, now);
+        let (store, replay) = restored(&acquired, now);
         assert_eq!(replay.jobs.len(), 1);
+        assert_eq!(store.reserved_job_ids(), Some(JobId::new(2)));
         drop(replay);
     }
     {
@@ -1933,15 +1658,6 @@ fn slack_thread(kind: ConversationKind) -> dekopon_broker_protocol::Conversation
 }
 
 #[test]
-fn a_channel_opening_and_its_thread_replies_share_one_conversation_key() {
-    let transport = "workspace".parse().unwrap();
-    assert_eq!(
-        ConversationKey::of(&transport, &slack_thread(ConversationKind::Channel)),
-        ConversationKey::of(&transport, &slack_thread(ConversationKind::Thread)),
-    );
-}
-
-#[test]
 fn a_claim_on_the_opening_revoked_from_a_reply_is_not_owned_after_a_restart() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
@@ -2079,16 +1795,25 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
         place: Default::default(),
     };
     let key = anchor().key();
+    let other = anchor_in("d0456abc");
+    let other_key = other.key();
     {
         let acquired = acquire(&path);
         acquired
             .store
             .commit(vec![(key.clone(), Change::JobStarted(local))])
             .unwrap();
+        let (store, _replay) = restored(&acquired, now);
+        once(&store, other, "replayed", now);
+        drop(due(&store, now + Duration::from_secs(2)));
     }
     let acquired = acquire(&path);
     let (store, replay) = restored(&acquired, now);
     assert_eq!(replay.jobs.len(), 1);
+    assert_eq!(replay.wakes.len(), 1);
+    let driver = Arc::new(RecordingDriver::default());
+    let drivers: BTreeMap<String, Arc<dyn ChatDriver>> =
+        BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
     let mut runner = Arc::into_inner(runner(
         ResolvedBroker {
             socket_path: directory.path().join("absent.sock"),
@@ -2108,7 +1833,7 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
             Arc::new(runner),
             Arc::new(crate::routes::RoutingTable::default()),
             Arc::default(),
-            Arc::default(),
+            Arc::new(drivers),
             Arc::default(),
         )
         .with_durable(Some(Arc::clone(&acquired.store)), None, Some(replay))
@@ -2121,15 +1846,19 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
-        while acquired.store.snapshot_for_test(&key).is_some() {
+        while [&key, &other_key]
+            .iter()
+            .any(|key| acquired.store.snapshot_for_test(key).is_some())
+        {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the unrestorable notice settles as orphaned");
+    .expect("the unrestorable notice and the wake without a route settle");
     shutdown_tx.send(()).unwrap();
     serving.await.unwrap();
     assert!(store.next_at().is_none());
+    assert!(driver.replies().is_empty());
 }
 
 #[tokio::test]

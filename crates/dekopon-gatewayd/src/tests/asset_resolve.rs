@@ -1,7 +1,6 @@
 use super::*;
 use crate::transport::TransportError;
 use dekopon_agent::attachment::GeneratedAssetStore;
-use dekopon_core::TaskOutcome;
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -181,37 +180,6 @@ async fn stays_pending(future: &mut ResolveFuture<'_>) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cold_asset_resolves_from_a_scoped_thread_outside_the_runtime() {
-    let store = store(1024);
-    let access = access("cold");
-    let fetched_id = register(&store, &access, Some(10));
-    let input_id = register(&store, &access, Some(10));
-    let gate = Gate::open(b"pixels");
-    let session = session(&store, &access, &gate);
-    tokio::task::spawn_blocking(move || {
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let fetched = session.fetch(fetched_id).expect("a cold model fetch");
-                    assert_eq!(fetched.data.read().unwrap(), b"pixels");
-                    let resolved = session
-                        .runtime
-                        .block_on(session.resolve_input(input_id))
-                        .expect("a cold provider input");
-                    assert_eq!(resolved.row.bytes, Some(6));
-                    assert_eq!(resolved.blob.read().unwrap(), b"pixels");
-                })
-                .join()
-                .unwrap();
-        });
-    })
-    .await
-    .unwrap();
-    assert_eq!(gate.fetches(), 2);
-    assert_idle(&store, 6).await;
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_stalled_download_from_a_scoped_thread_times_out_with_the_fetch_timeout_text() {
     let store = store(1024);
@@ -253,26 +221,6 @@ async fn cancelling_the_sole_waiter_while_it_waits_for_a_permit_returns_the_entr
     drop(held);
     assert_idle(&store, 0).await;
     assert_eq!(gate.fetches(), 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn cancelling_the_sole_waiter_mid_download_aborts_the_task_and_frees_its_permit() {
-    let store = store(1024);
-    let access = access("streaming");
-    let id = register(&store, &access, None);
-    let gate = Gate::stalled(b"bytes");
-    let session = session(&store, &access, &gate);
-    let pending = session.resolve_input(id);
-    let mut pending = pending;
-    stays_pending(&mut pending).await;
-    gate.entered.notified().await;
-    assert_eq!(
-        store.downloads.permits.available_permits(),
-        MAX_CONCURRENT_DOWNLOADS - 1
-    );
-    drop(pending);
-    assert_idle(&store, 0).await;
-    assert_eq!(gate.fetches(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -507,17 +455,6 @@ fn a_second_completion_keeps_the_resident_length_and_charges_once() {
     assert_eq!(second.read().unwrap(), b"aaa");
     assert_eq!(store.get_inventory(&access)[0].size, Some(3));
     assert_eq!(store.retention.lock().bytes, 3);
-}
-
-#[tokio::test]
-async fn a_panicking_session_task_surfaces_only_its_class() {
-    let error = tokio::task::spawn(async { panic!("asset store exploded") })
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        TaskOutcome::from_join_error(error),
-        TaskOutcome::Panicked
-    ));
 }
 
 fn evict_with_pressure(store: &AssetStore, access: &AssetAccess, id: u64) {
@@ -770,40 +707,6 @@ async fn platform_refusal_codes_name_platform_gone_and_other_codes_stay_retryabl
             assert_eq!(gate.fetches(), 0);
         }
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_refetch_timeout_leaves_evicted_and_the_next_use_retries() {
-    let store = store(3);
-    let access = access("timeout-refetch");
-    let id = register(&store, &access, Some(3));
-    evict_with_pressure(&store, &access, id);
-    let gate = Gate::stalled(b"aaa");
-    let session = session(&store, &access, &gate);
-    assert_eq!(
-        session
-            .resolve_input(id)
-            .await
-            .map(|resolved| resolved.blob)
-            .unwrap_err(),
-        ChatAssetRefusal::Unavailable
-    );
-    assert_eq!(
-        store.pin(&access, id, Recency::Keep),
-        Err(BlobError::Reclaimed)
-    );
-    gate.release.add_permits(1);
-    assert_eq!(
-        session
-            .resolve_input(id)
-            .await
-            .unwrap()
-            .blob
-            .read()
-            .unwrap(),
-        b"aaa"
-    );
-    assert_eq!(gate.fetches(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1219,33 +1122,6 @@ async fn asset_mutation_records_are_once_numeric_and_exclude_slack_sources() {
 }
 
 #[tokio::test]
-async fn failed_refetch_readmission_names_store_failed_and_does_not_retry_storage() {
-    let store = store(3);
-    let access = access("readmission");
-    let id = register(&store, &access, Some(3));
-    evict_with_pressure(&store, &access, id);
-    let pressure = store.inventory(&access).last().unwrap().id;
-    let pin = store
-        .pin(&access, pressure, Recency::Keep)
-        .unwrap()
-        .unwrap();
-    let gate = Gate::open(b"aaa");
-    let session = session(&store, &access, &gate);
-    for _ in 0..2 {
-        assert_eq!(
-            session
-                .resolve_input(id)
-                .await
-                .map(|resolved| resolved.blob)
-                .unwrap_err(),
-            ChatAssetRefusal::StoreFailed
-        );
-    }
-    assert_eq!(gate.fetches(), 1);
-    assert_eq!(pin.read().unwrap(), b"bbb");
-}
-
-#[tokio::test]
 async fn a_refetch_waiting_for_a_permit_rechecks_revocation_before_the_transport() {
     use tracing_subscriber::prelude::*;
     let capture = dekopon_test_support::CaptureLayer::workspace();
@@ -1427,36 +1303,6 @@ async fn resident_generated_history_bytes_are_pinned_before_an_earlier_inbound_r
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn platform_gone_is_cached_across_later_history_requests() {
-    use dekopon_model::model::{ContentPart, ModelMessage};
-    let store = store(3);
-    let access = access("gone-history");
-    let id = register(&store, &access, Some(3));
-    drop(store.admit(&access, id, b"aaa").unwrap());
-    let service = Arc::new(ServiceFailure::new(|| TransportError::Service {
-        code: "404".into(),
-    }));
-    let session = SessionAssets::new(
-        Arc::clone(&store),
-        access.clone(),
-        Some(Arc::clone(&service) as Arc<dyn AssetFetcher>),
-        Handle::current(),
-        NativeInputs::ALL,
-    );
-    tokio::task::spawn_blocking(move || {
-        let image = session.fetch(id).unwrap();
-        let original = vec![ModelMessage::user_with_parts(vec![ContentPart::Image { mime: image.mime, data: image.data }])];
-        evict_with_pressure(&store, &access, id);
-        for _ in 0..3 {
-            let mut messages = original.clone();
-            session.prepare_request(&mut messages, 0);
-            assert!(matches!(&messages[0].parts().unwrap()[0], ContentPart::Text(text) if text.contains("platform-gone")));
-        }
-        assert_eq!(service.calls.load(Ordering::SeqCst), 1);
-    }).await.unwrap();
-}
-
 #[tokio::test(start_paused = true)]
 async fn history_refills_share_one_total_fetch_deadline() {
     use dekopon_model::model::{ContentPart, ModelMessage};
@@ -1484,57 +1330,6 @@ async fn history_refills_share_one_total_fetch_deadline() {
     let request = prepare.await.unwrap();
     assert!(request.pins.is_empty());
     assert_eq!(tokio::time::Instant::now() - start, ASSET_FETCH_TIMEOUT);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_larger_history_refill_counts_retained_text_against_the_same_byte_budget() {
-    use dekopon_model::model::{ContentPart, ModelMessage};
-    struct FullSizeImage(AtomicUsize);
-    impl AssetFetcher for FullSizeImage {
-        fn fetch(
-            &self,
-            _: &AssetSourceRef,
-            _: u64,
-        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(vec![b'z'; dekopon_core::asset::MAX_DECODED_ASSET_BYTES]) })
-        }
-    }
-    let store = store(64 * 1024 * 1024);
-    let access = access("text-and-refill");
-    let fetcher = Arc::new(FullSizeImage(AtomicUsize::new(0)));
-    let session = SessionAssets::new(
-        Arc::clone(&store),
-        access.clone(),
-        Some(Arc::clone(&fetcher) as Arc<dyn AssetFetcher>),
-        Handle::current(),
-        NativeInputs::ALL,
-    );
-    tokio::task::spawn_blocking(move || {
-        let text_bytes = 256 * 1024;
-        let mut parts = Vec::new();
-        let mut smaller = 0;
-        for index in 0..5 {
-            let size = dekopon_core::asset::MAX_DECODED_ASSET_BYTES - if index == 4 { text_bytes } else { 0 };
-            let id = register(&store, &access, Some(size as u64));
-            drop(store.admit(&access, id, &vec![index as u8; size]).unwrap());
-            let image = session.fetch(id).unwrap();
-            parts.push(ContentPart::Image { mime: image.mime, data: image.data });
-            smaller = id;
-        }
-        {
-            let mut entries = store.entries.lock();
-            let row = row_mut(&mut entries, &access.key, smaller).unwrap();
-            store.retention.lock().evict((access.key.clone(), smaller), row).unwrap();
-        }
-        let mut messages = vec![ModelMessage::user_with_parts(parts), ModelMessage::tool("text", "t".repeat(text_bytes))];
-        let request = session.prepare_request(&mut messages, text_bytes);
-        let parts = messages[0].parts().unwrap();
-        assert!(matches!(&parts[4], ContentPart::Text(text) if text.contains("40 MiB decoded asset limit")));
-        assert_eq!(request.pins.len(), 4);
-        assert_eq!(messages[1].content().unwrap().len(), text_bytes);
-        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
-    }).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

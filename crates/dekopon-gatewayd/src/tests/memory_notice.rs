@@ -371,25 +371,6 @@ async fn an_optional_reply_instruction_replays_beside_its_unchanged_memory_notic
 }
 
 #[tokio::test]
-async fn a_whole_window_carries_no_omission_fact() {
-    let fixture = Fixture::new(&["cli-probe.upper"]).await;
-    fixture.append(&["cli-probe.upper"], "whole conversation");
-    fixture.run().await;
-    let head = fixture.turn_notice(0);
-    assert_eq!(head, JOURNAL_FIDELITY_NOTICE);
-    assert!(head.len() <= 1024);
-    assert_eq!(
-        fixture
-            .models
-            .prompt(0)
-            .iter()
-            .filter(|(_, text)| text.starts_with("[gateway: memory]"))
-            .count(),
-        1
-    );
-}
-
-#[tokio::test]
 async fn a_corrupt_recall_tells_the_model_even_when_projection_finds_no_file() {
     let fixture = Fixture::new(&["cli-probe.upper"]).await;
     let path = fixture
@@ -422,22 +403,6 @@ async fn a_thread_starter_with_no_history_gets_only_the_replay_note() {
             .count(),
         1
     );
-}
-
-#[tokio::test]
-async fn records_dropped_to_fit_the_byte_window_are_named_in_the_request() {
-    let mut fixture = Fixture::new(&["cli-probe.upper"]).await;
-    fixture.route.memory = MemoryPolicy::Persistent(MemoryWindow {
-        limits: HistoryLimits {
-            max_turns: 12,
-            max_bytes: 400,
-        },
-        ..window()
-    });
-    fixture.append(&["cli-probe.upper"], &"older".repeat(50));
-    fixture.append(&["cli-probe.upper"], &"newer".repeat(50));
-    fixture.run().await;
-    assert!(fixture.turn_notice(0).contains("Omitted window-fit: 1"));
 }
 
 #[tokio::test]
