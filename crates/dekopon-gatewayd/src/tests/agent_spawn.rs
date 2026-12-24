@@ -642,8 +642,7 @@ async fn assert_spawn_ungranted(broker: &ResolvedBroker) {
 
 fn write(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = root.join(name);
-    fs::write(&path, bytes).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    publish_file(&path, bytes);
     path
 }
 
@@ -1457,9 +1456,7 @@ fn inspect_directories(root: &Path) {
 #[tokio::test(flavor = "multi_thread")]
 async fn inspect_reports_git_blobs_only_for_the_serving_generation() {
     use crate::gateway::ResidentModels;
-    use dekopon_broker_protocol::{
-        BrokerClient, GenerationOutcome, gateway_control::ServingConfig,
-    };
+    use dekopon_broker_protocol::{BrokerClient, gateway_control::ServingConfig};
 
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
@@ -1526,22 +1523,17 @@ async fn inspect_reports_git_blobs_only_for_the_serving_generation() {
         bytes.extend_from_slice(b"\n# explain why\n");
         write(&root, file, &bytes);
     }
-    let policy = fs::read(root.join("broker/extra.cedar")).unwrap();
-    write(&root, "broker/extra.cedar", b"invalid policy");
-    gateway.reconcile().await;
-    assert_eq!(inspect().await, expected);
-    assert_eq!(
-        client.observe_generation().await.unwrap().files,
-        expected.broker
-    );
-
-    write(&root, "broker/extra.cedar", &policy);
     gateway.reconcile().await;
     expected.gateway[6] = git_file(&path, "settings.yaml");
-    expected.broker[1] = git_file(&root.join("broker"), "peers.yaml");
-    let observed = client.observe_generation().await.unwrap();
+    assert_eq!(inspect().await.gateway, expected.gateway);
+
+    let peers = git_file(&root.join("broker"), "peers.yaml");
+    assert_ne!(expected.broker[1], peers);
+    let observed = broker_polled(&client, |observed| observed.files[1] == peers).await;
+    expected.broker[1] = peers;
     assert_eq!(observed.digest, digest);
     assert_eq!(observed.files, expected.broker);
+    gateway.reconcile().await;
     assert_eq!(inspect().await, expected);
     assert!(Arc::ptr_eq(
         &gateway.generation_for_test().routes,
@@ -1553,20 +1545,10 @@ async fn inspect_reports_git_blobs_only_for_the_serving_generation() {
         "broker/extra.cedar",
         br#"@id("extra") forbid(principal, action, resource);"#,
     );
-    let next = client.prepare_generation(digest).await.unwrap();
-    assert_eq!(next.outcome, GenerationOutcome::Prepared);
     let changed = git_file(&root.join("broker"), "extra.cedar");
     assert_ne!(expected.broker[3], changed);
+    let next = broker_polled(&client, |observed| observed.digest != digest).await;
     assert_eq!(next.files[3], changed);
-    assert_eq!(inspect().await, expected);
-    assert_eq!(
-        client.observe_generation().await.unwrap().files,
-        expected.broker
-    );
-    assert_eq!(
-        client.abort_generation(next.digest).await.unwrap().outcome,
-        GenerationOutcome::Aborted
-    );
     assert_eq!(inspect().await, expected);
     gateway.reconcile().await;
     expected.broker[3] = changed;

@@ -270,6 +270,7 @@ async fn sealing_one_private_speaker_ends_the_shared_follow_marker() {
         socket_path: directory.path().join("unused.sock"),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let mut runner = journaled_runner(
         broker,

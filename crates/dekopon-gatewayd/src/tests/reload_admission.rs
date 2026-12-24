@@ -69,7 +69,7 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
 
     document["sessions"] = json!({"maxConcurrent": 1});
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(matches!(
         admit("second"),
         crate::session::Admit::Saturated(..)
@@ -91,7 +91,7 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
 
     document["sessions"] = json!({"maxConcurrent": 2});
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(
         matches!(admit("second"), crate::session::Admit::Saturated(..)),
         "the first session and the probe still hold both permits of the raised limit"

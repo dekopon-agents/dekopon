@@ -107,7 +107,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     for (index, version) in ["next", "newer"].into_iter().enumerate() {
         document["models"][0]["model"] = json!(version);
         write_config(root.path(), &document);
-        reconcile_to_prepare(&mut gateway, &mut broker).await;
+        reconcile_to_observe(&mut gateway, &mut broker).await;
         let selected = gateway.route_for_test(&message("after")).unwrap();
         assert!(!Arc::ptr_eq(&selected.model, &old_model));
         runner
@@ -218,21 +218,21 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     let old = Arc::downgrade(&first);
     document["models"][0]["model"] = json!("second");
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
     document["routes"][0]["steering"] = json!("boundary");
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
     document["models"][0]["authFile"] = json!(next_path);
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let next = configured.chatgpt_credential(Some(&next_path)).unwrap();
     assert!(!Arc::ptr_eq(&first, &next));
     drop(first);

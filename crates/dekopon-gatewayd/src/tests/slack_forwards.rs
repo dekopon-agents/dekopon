@@ -524,6 +524,7 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
         socket_path: directory.path().join("absent.sock"),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::forbidden();
     let runner = self::runner(broker, Arc::clone(&models), 4);

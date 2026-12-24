@@ -121,6 +121,7 @@ async fn fixture_with_subscriptions(
             socket_path: broker.socket().to_owned(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         models,
         maximum,
@@ -835,9 +836,6 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => None,
         })
         .collect();

@@ -1192,6 +1192,7 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         ModelScript::forbidden(),
         4,
@@ -1573,6 +1574,7 @@ async fn a_restored_delivery_without_a_route_is_settled_silently() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         ModelScript::forbidden(),
         4,
@@ -1681,6 +1683,7 @@ fn a_tick_result_keeps_its_wake_id_on_every_outcome() {
         socket_path: directory.path().join("absent.sock"),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2021,6 +2024,7 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         ModelScript::forbidden(),
         4,

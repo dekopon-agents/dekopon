@@ -1946,7 +1946,9 @@ fn pending_assets(
         .iter()
         .take(MAX_ATTACHMENTS)
         .map(|attachment| {
-            let name = attachment["filename"].as_str().unwrap_or("attachment");
+            let name = attachment["filename"]
+                .as_str()
+                .unwrap_or(crate::asset::UNNAMED_FILE);
             let name = name[..floor_boundary(name, MAX_ATTACHMENT_NAME_BYTES)].to_owned();
             let source = attachment["id"]
                 .as_str()

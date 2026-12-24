@@ -321,6 +321,7 @@ async fn record_marker(broker: &Broker, marker: &str, sequence: u64) {
                 marker.to_owned(),
                 DeliveredAnswer::accepted_by_transport("assistant".to_owned()),
             ),
+            Default::default(),
         )
         .await
         .expect("record accounted");
@@ -461,6 +462,7 @@ async fn smoke_record_rebuilds_local_delivery_and_ordinary_command_reads_only_de
                 delivery("local-dev", "real-session", 1),
                 "synthetic-marker",
             ),
+            Default::default(),
         )
         .await
         .expect("record accounted");
@@ -479,6 +481,7 @@ async fn smoke_record_rebuilds_local_delivery_and_ordinary_command_reads_only_de
                 delivery("other", "untrusted", 4),
                 "must-not-record",
             ),
+            Default::default(),
         )
         .await
         .expect("grant refusal accounted");
@@ -495,6 +498,7 @@ async fn smoke_record_rebuilds_local_delivery_and_ordinary_command_reads_only_de
                 delivery("local-dev", "real-session", 5),
                 "must-not-record",
             ),
+            Default::default(),
         )
         .await
         .expect("malformed smoke claim accounted");
@@ -512,6 +516,7 @@ async fn smoke_record_rebuilds_local_delivery_and_ordinary_command_reads_only_de
                 },
                 "must-not-record",
             ),
+            Default::default(),
         )
         .await
         .expect("nonlocal delivery accounted");
@@ -527,6 +532,7 @@ async fn smoke_record_rebuilds_local_delivery_and_ordinary_command_reads_only_de
                 delivery("local-dev", "real-session", 1),
                 "real-marker",
             ),
+            Default::default(),
         )
         .await
         .expect("real record accounted");
@@ -545,6 +551,7 @@ async fn smoke_record_rebuilds_local_delivery_and_ordinary_command_reads_only_de
                 delivery("other", "real-session", 3),
                 "must-not-record",
             ),
+            Default::default(),
         )
         .await
         .expect("invalid turn accounted");

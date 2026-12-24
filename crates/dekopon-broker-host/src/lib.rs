@@ -45,6 +45,7 @@ use tracing::Instrument as _;
 use wasmtime::component::{HasSelf, Linker};
 use wasmtime::{Engine, Store};
 
+mod allowance;
 pub mod asset;
 mod clock;
 mod cwasm;
@@ -66,6 +67,7 @@ mod stdio;
 mod stop;
 mod storage;
 mod test_component_memo;
+pub use allowance::{CallAllowance, OpenCall};
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
@@ -1437,7 +1439,10 @@ impl BrokerWasmProvider {
             ),
             SettingsState::invoke(settings),
         )?;
-        let cancel = assets.cancel.take();
+        let end = CallEnd {
+            peer_gone: assets.cancel.take(),
+            call: std::mem::take(&mut assets.call),
+        };
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
@@ -1475,7 +1480,7 @@ impl BrokerWasmProvider {
                 reused,
                 constraints,
                 operation_timeout,
-                cancel,
+                end,
             )
             .await;
         executed = executed
@@ -1528,6 +1533,7 @@ impl BrokerWasmProvider {
             Err(BrokerHostError::ProviderFailure { .. }) => "provider-error",
             Err(BrokerHostError::Timeout { .. }) => "timeout",
             Err(BrokerHostError::PeerDisconnected) => "peer-disconnected",
+            Err(BrokerHostError::BrokerStopping) => "broker-stopping",
             Err(BrokerHostError::MemoryBudgetExhausted { .. }) => "host-memory-budget",
             Err(error) if error.is_fuel_exhausted() => "fuel-exhausted",
             Err(BrokerHostError::Invoke { .. }) => "trap",
@@ -1567,7 +1573,7 @@ impl BrokerWasmProvider {
         reused: Option<&DerivedAsset>,
         constraints: &ExecutionConstraints,
         operation_timeout: Duration,
-        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        end: CallEnd,
     ) -> Result<u8, BrokerHostError> {
         let clock = store.data().stdio.clock.clone();
         let operation = async {
@@ -1611,17 +1617,9 @@ impl BrokerWasmProvider {
                       Timeout variant already names the operation and the budget it exceeded"
         )]
         let operation_result = tokio::select! {
+            biased;
             result = clock.run(operation_timeout, operation) => result,
-            () = async {
-                if let Some(signal) = cancel.as_mut() {
-                    loop {
-                        if *signal.borrow_and_update() { break; }
-                        if signal.changed().await.is_err() { std::future::pending::<()>().await; }
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => return Err(BrokerHostError::PeerDisconnected),
+            error = end.reached() => return Err(error),
         }
         .ok_or_else(|| BrokerHostError::Timeout {
             operation: format!("invoke {capability}"),
@@ -1665,6 +1663,30 @@ impl BrokerWasmProvider {
                 Ok(1)
             }
             Err(status) => Ok(status),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CallEnd {
+    peer_gone: Option<tokio::sync::watch::Receiver<bool>>,
+    call: OpenCall,
+}
+
+impl CallEnd {
+    async fn reached(mut self) -> BrokerHostError {
+        let peer_gone = async {
+            if let Some(signal) = self.peer_gone.as_mut()
+                && signal.wait_for(|gone| *gone).await.is_ok()
+            {
+                return;
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            biased;
+            () = peer_gone => BrokerHostError::PeerDisconnected,
+            () = self.call.spent() => BrokerHostError::BrokerStopping,
         }
     }
 }
@@ -2588,6 +2610,8 @@ fn invalid_manifest(source: &Path, message: impl Into<String>) -> BrokerHostErro
 pub enum BrokerHostError {
     #[error("broker peer disconnected during invocation")]
     PeerDisconnected,
+    #[error("broker stopped before the invocation finished")]
+    BrokerStopping,
     #[error("over-budget: broker asset disk capacity exhausted")]
     AssetOverBudget,
     #[error("invalid invocation assets")]

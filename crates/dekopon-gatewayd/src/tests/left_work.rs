@@ -472,6 +472,7 @@ impl Room {
             frame,
             max_connections: 16,
             shutdown_grace: Duration::from_secs(2),
+            call_allowance: Duration::MAX,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(
@@ -485,6 +486,7 @@ impl Room {
                 socket_path: socket,
                 server_uid: crate::current_uid(),
                 frame,
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             directory,
             farm,

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use dekopon_agent::prompt::line_under;
 use dekopon_model_token_governor::ModelUsage;
 
 use crate::record::{CapabilityCall, ScriptRun, SessionEvent};
@@ -145,7 +146,10 @@ impl Turn {
                 self.status = match *outcome {
                     Ok(outcome) => match outcome.disposition {
                         dekopon_agent::prompt::ReplyDisposition::Send => {
-                            TurnStatus::Answered(outcome.answer)
+                            TurnStatus::Answered(match outcome.limit {
+                                Some(limit) => line_under(&outcome.answer, &limit.to_string()),
+                                None => outcome.answer,
+                            })
                         }
                         dekopon_agent::prompt::ReplyDisposition::Suppress => TurnStatus::Suppressed,
                     },

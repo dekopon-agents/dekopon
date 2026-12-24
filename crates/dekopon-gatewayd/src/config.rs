@@ -50,6 +50,7 @@ pub const DEFAULT_MAX_CAPABILITY_CALLS: u32 = 256;
 pub const DEFAULT_SCRIPT_TIMEOUT_MS: u64 = 330_000;
 const DEFAULT_MAX_DURATION: Duration = Duration::from_millis(1_800_000);
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_CONNECT_WINDOW: Duration = Duration::from_secs(30);
 pub const DEFAULT_CONVERSATION_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_CONVERSATION_MAX_TURNS: usize = 12;
 pub const DEFAULT_CONVERSATION_MAX_BYTES: usize = 64 * 1024;
@@ -451,6 +452,8 @@ pub struct BrokerConfig {
     pub max_frame_bytes: Option<usize>,
     #[serde(default)]
     pub io_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub connect_window_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1548,13 +1551,14 @@ pub struct ResolvedBroker {
     pub socket_path: PathBuf,
     pub server_uid: u32,
     pub frame: FrameLimits,
+    pub connect_window: Duration,
 }
 
 impl ResolvedBroker {
     pub fn leg_client(&self) -> Result<BrokerClient, ClientError> {
         Ok(
             BrokerClient::new(&self.socket_path, self.server_uid, self.frame)?
-                .with_connect_window(self.frame.io_timeout),
+                .with_connect_window(self.connect_window),
         )
     }
 }
@@ -3635,6 +3639,13 @@ fn resolve_with_service(
             None
         }
     };
+    let connect_window = config
+        .broker
+        .connect_window_ms
+        .map_or(DEFAULT_CONNECT_WINDOW, Duration::from_millis);
+    if connect_window.is_zero() {
+        problems.push(ConfigProblem::ZeroConnectWindow);
+    }
     let socket_path = match config.broker.socket_path {
         Some(path) => Some(resolve_path(path)),
         None => match discovery.resolve().map(ResolvedBrokerSocket::into_path) {
@@ -3684,6 +3695,7 @@ fn resolve_with_service(
                     socket_path,
                     server_uid: config.broker.server_uid.unwrap_or(current_uid),
                     frame,
+                    connect_window,
                 },
                 transports,
                 models: config.models,
@@ -4347,6 +4359,11 @@ pub enum ConfigProblem {
         #[source]
         source: ProtocolError,
     },
+    #[error(
+        "broker.connectWindowMs must be greater than zero; omit it to wait {} ms for an absent broker",
+        DEFAULT_CONNECT_WINDOW.as_millis()
+    )]
+    ZeroConnectWindow,
     #[error(
         "could not determine the broker socket path; set broker.socketPath or DEKOPON_BROKER_SOCKET"
     )]

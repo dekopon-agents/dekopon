@@ -507,7 +507,6 @@ where
     let outcome = gateway.serve(receiver, stopped, shutdown_grace).await;
     readers.abort_all();
     owned_tasks.shutdown().await;
-    thread_owner.shutdown().await;
     configured.drain_credentials().await;
     assets.shutdown().await;
     while let Some(result) = readers.join_next().await {

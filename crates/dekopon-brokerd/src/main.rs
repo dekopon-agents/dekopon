@@ -129,8 +129,8 @@ struct CheckArgs {
     /// Private directory that keeps the resolved provider lock and blob store between checks.
     #[arg(long, value_name = "DIR", requires = "provider_set")]
     store: Option<PathBuf>,
-    /// Directory of essential workflows, every *.yaml file, run against the candidate providers
-    /// and policy.
+    /// Directory of essential workflows, every *.yaml file, run against the candidate providers,
+    /// policy and logins.
     #[arg(long, value_name = "DIR", requires = "provider_set")]
     workflows: Option<PathBuf>,
     /// Report whether this hash approves the provider access changes the check finds. It changes
