@@ -299,6 +299,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         receive_span: receipt.clone(),
         received_at: tokio::time::Instant::now(),
         earlier: Vec::new(),
+        waiting: None,
         tracking: Default::default(),
     };
     let (permit, ticket, receiver) = {

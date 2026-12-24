@@ -283,6 +283,7 @@ impl SlackTransport {
                 receive_span: received.clone(),
                 received_at: Instant::now(),
                 earlier: Vec::new(),
+                waiting: None,
                 tracking: Default::default(),
             })));
         Ok(())

@@ -27,8 +27,8 @@ pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
 pub(crate) use line::{FooterFields, TurnTiming};
 pub(crate) use policy::{
-    CallFailure, Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded,
-    session_status_renewal,
+    CallFailure, Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, active_stream,
+    bounded, session_status_renewal,
 };
 pub(crate) use text::{ProgressDetail, ProgressText, Templates};
 

@@ -66,6 +66,7 @@ pub(crate) struct InboundMessage {
     pub receive_span: tracing::Span,
     pub received_at: tokio::time::Instant,
     pub earlier: Vec<String>,
+    pub waiting: Option<Box<InboundMessage>>,
     pub tracking: crate::message_status::Tracking,
 }
 

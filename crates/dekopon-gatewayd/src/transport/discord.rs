@@ -804,6 +804,7 @@ impl DiscordTransport {
             receive_span: received,
             received_at: Instant::now(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Default::default(),
             asset_overflow,
             input_refusal: None,

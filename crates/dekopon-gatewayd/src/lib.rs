@@ -741,7 +741,6 @@ async fn enqueue_boot(sender: &memory::engine::Sender, boot: memory::journal::re
         memory.slots.requeued = boot.requeued,
         memory.slots.enqueued = enqueued,
         memory.slots.overflowed = boot.overflowed,
-        memory.boot.crashed_files = boot.crashed_files,
         "gateway.memory.startup"
     );
 }
@@ -1301,9 +1300,10 @@ fn spawn_tick(
     });
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();
+    let run = jobs::ReadOnlyRun::begin(Arc::clone(&runner.jobs));
     let job_control = routes.route_for_anchor(tick.anchor()).map(|route| {
         jobs::JobContext::from_probe(
-            Arc::clone(&runner.jobs),
+            &run,
             tick.anchor().clone(),
             broker.clone(),
             runtime.clone(),
@@ -1320,6 +1320,7 @@ fn spawn_tick(
     let result = ticket
         .spawn(threads::Work::Tick, move || {
             let _admission = admission;
+            let _run = run;
             wake::run_tick(tick, &store, &broker, &runtime, shell, job_control)
         })
         .map_err(|error| {

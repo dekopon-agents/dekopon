@@ -711,9 +711,17 @@ impl fmt::Debug for AssistantTurn {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LiveText {
+    #[default]
+    Shown,
+    Hidden,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompletionOptions {
     pub effort: Option<dekopon_core::Effort>,
+    live_text: LiveText,
     prompt_cache_key: Option<String>,
     stable_prefix: Option<usize>,
     stable_system: Option<usize>,
@@ -740,6 +748,20 @@ impl CompletionOptions {
     pub const fn with_effort(mut self, effort: Option<dekopon_core::Effort>) -> Self {
         self.effort = effort;
         self
+    }
+
+    #[must_use]
+    pub const fn with_live_text(mut self, live_text: LiveText) -> Self {
+        self.live_text = live_text;
+        self
+    }
+
+    #[must_use]
+    pub const fn shows_live_text(&self) -> bool {
+        match self.live_text {
+            LiveText::Shown => true,
+            LiveText::Hidden => false,
+        }
     }
 
     #[must_use]

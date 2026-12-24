@@ -723,6 +723,7 @@ fn parse_delivery(
                     receive_span: receipt,
                     received_at: tokio::time::Instant::now(),
                     earlier: Vec::new(),
+                    waiting: None,
                     tracking: Default::default(),
                     asset_overflow: false,
                     input_refusal: refusal,

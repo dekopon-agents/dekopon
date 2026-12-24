@@ -174,6 +174,42 @@ fn denial_text(text: &str, credential: Option<&BoundCredential>) -> String {
     text[..end].to_owned()
 }
 
+fn traced_text<'a>(text: &'a str, credential: Option<&BoundCredential>) -> Cow<'a, str> {
+    if credential.is_some_and(|credential| {
+        credential
+            .echo_values()
+            .any(|secret| contains_bytes(text.as_bytes(), secret.expose()))
+    }) {
+        return Cow::Borrowed(dekopon_core::REDACTION_MARKER);
+    }
+    dekopon_core::bounded_attribute(text)
+}
+
+fn traced_destination(uri: &str) -> (Option<String>, String) {
+    let hosted = Url::parse(uri)
+        .ok()
+        .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()));
+    let Some(mut url) = hosted else {
+        // `alice:password@host/a` parses with `alice` as its scheme, so without a host a login has
+        // no reliable place except before an `@`.
+        let url = uri.rsplit_once('@').map_or(uri, |(_login, rest)| rest);
+        return (None, url.to_owned());
+    };
+    if (!url.username().is_empty() || url.password().is_some())
+        && (url.set_username("").is_err() || url.set_password(None).is_err())
+    {
+        return (None, dekopon_core::REDACTION_MARKER.to_owned());
+    }
+    let address = url.host_str().map(|host| {
+        let host = unbracketed_host(host);
+        url.port_or_known_default().map_or_else(
+            || canonical_host(host).into_owned(),
+            |port| canonical_authority(host, port),
+        )
+    });
+    (address, url.into())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PolicyViolation {
     Denied(Box<RequestDenial>),
@@ -287,6 +323,8 @@ pub struct HttpError {
     request_limit: Option<u32>,
     transport_cause: Option<String>,
     refusal: Option<RequestRefusal>,
+    // Set when `message` names where the request was going, which the console never prints.
+    console_message: Option<&'static str>,
 }
 
 impl fmt::Display for HttpError {
@@ -520,6 +558,42 @@ pub enum ConfigurationError {
     },
     #[error("bound credential is invalid: {reason}")]
     InvalidCredential { reason: &'static str },
+}
+
+#[allow(
+    clippy::map_err_ignore,
+    reason = "Utf8Error carries the secret-derived invalid byte offset and valid prefix \
+              length; the fixed structural refusal must not expose either"
+)]
+pub fn check_token_secret(secret: &[u8]) -> Result<&str, ConfigurationError> {
+    let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+    let token = std::str::from_utf8(secret).map_err(|_| invalid("token secret must be UTF-8"))?;
+    if token.len() < MIN_CREDENTIAL_BYTES {
+        return Err(invalid("token secret is shorter than the 16-byte minimum"));
+    }
+    if token.len() > MAX_CREDENTIAL_BYTES
+        || token
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(invalid(
+            "token secret must be bounded and free of whitespace or controls",
+        ));
+    }
+    Ok(token)
+}
+
+pub fn check_basic_secret(password: &[u8]) -> Result<(), ConfigurationError> {
+    let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+    if password.len() < MIN_CREDENTIAL_BYTES {
+        return Err(invalid("Basic secret is shorter than the 16-byte minimum"));
+    }
+    if password.len() > MAX_CREDENTIAL_BYTES
+        || password.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        return Err(invalid("Basic secret must be bounded and on one line"));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -807,31 +881,7 @@ impl BoundCredential {
                 reason: "token material does not match the secret-use sink",
             });
         }
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "Utf8Error carries the secret-derived invalid byte offset and valid prefix \
-                      length; the fixed structural refusal must not expose either"
-        )]
-        let token = std::str::from_utf8(secret.expose()).map_err(|_| {
-            ConfigurationError::InvalidCredential {
-                reason: "token secret must be UTF-8",
-            }
-        })?;
-        if token.len() < MIN_CREDENTIAL_BYTES {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "token secret is shorter than the 16-byte minimum",
-            });
-        }
-        if token.len() > MAX_CREDENTIAL_BYTES
-            || token
-                .bytes()
-                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "token secret must be bounded and free of whitespace or controls",
-            });
-        }
-        let rendered = format!("{prefix}{token}");
+        let rendered = format!("{prefix}{}", check_token_secret(secret.expose())?);
         Ok(Self {
             header_name: AUTHORIZATION,
             header_value: Redacted::new(rendered),
@@ -856,18 +906,11 @@ impl BoundCredential {
                 reason: "Basic secret use requires a fixed username",
             });
         };
-        if password.expose().len() < MIN_CREDENTIAL_BYTES {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "Basic secret is shorter than the 16-byte minimum",
-            });
-        }
+        check_basic_secret(password.expose())?;
         if grant.sink != SecretSinkKind::HttpBasic
             || username.is_empty()
             || username.contains(':')
             || username.bytes().any(|byte| byte.is_ascii_control())
-            || password.expose().len() > MAX_CREDENTIAL_BYTES
-            || password.expose().contains(&b'\n')
-            || password.expose().contains(&b'\r')
         {
             return Err(ConfigurationError::InvalidCredential {
                 reason: "Basic credential fields are structurally invalid",
@@ -1145,6 +1188,8 @@ pub struct BufferedHttpClient {
     asset_over_budget: bool,
     asset_spool_failed: bool,
     evidence: Vec<HttpCallEvidence>,
+    // The address a templated request asked for, until its span records that or the rebuilt one.
+    asked_url: Option<String>,
     usage_format: Option<UsageFormat>,
     egress_returns: Vec<EgressReturnCapture>,
     resolved: HashMap<String, Vec<SocketAddr>>,
@@ -1258,6 +1303,7 @@ impl BufferedHttpClient {
             asset_over_budget: false,
             asset_spool_failed: false,
             evidence: Vec::new(),
+            asked_url: None,
             usage_format: None,
             egress_returns: Vec::new(),
             resolved: HashMap::new(),
@@ -1332,22 +1378,7 @@ impl BufferedHttpClient {
     }
 
     pub async fn send(&mut self, mut request: Request) -> Result<Response, HttpError> {
-        let span = tracing::info_span!(
-            "http.request",
-            "http.request.method" = tracing::field::Empty,
-            "server.address" = tracing::field::Empty,
-            "http.response.status_code" = tracing::field::Empty,
-            "dekopon.http.request.accounted_bytes" = tracing::field::Empty,
-            "dekopon.http.response.accounted_bytes" = tracing::field::Empty,
-            "error.code" = tracing::field::Empty,
-            "error.message" = tracing::field::Empty,
-            "dekopon.http.byte_limit.key" = tracing::field::Empty,
-            "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
-            "url.full" = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty,
-        );
-
+        let span = self.open_request_span(&request);
         let evidence_index = self.evidence.len();
         self.attempted = true;
         // This must use instrument, not enter: holding an entered guard across these awaits would
@@ -1361,6 +1392,55 @@ impl BufferedHttpClient {
         self.record_request(&span, evidence_index, &request, &result);
         in_flight.settle();
         result
+    }
+
+    fn open_request_span(&mut self, request: &Request) -> tracing::Span {
+        let span = tracing::info_span!(
+            "http.request",
+            "http.request.method" = tracing::field::Empty,
+            "server.address" = tracing::field::Empty,
+            "http.response.status_code" = tracing::field::Empty,
+            "dekopon.http.request.accounted_bytes" = tracing::field::Empty,
+            "dekopon.http.response.accounted_bytes" = tracing::field::Empty,
+            "error.code" = tracing::field::Empty,
+            "error.message" = tracing::field::Empty,
+            "dekopon.http.byte_limit.key" = tracing::field::Empty,
+            "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
+            "url.full" = tracing::field::Empty,
+            "agent.message.route" = tracing::field::Empty,
+            "agent.message.to" = tracing::field::Empty,
+            "agent.message.bytes" = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let credential = self.credential.as_ref();
+        let (address, url) = traced_destination(&request.uri);
+        span.record(
+            "http.request.method",
+            &*traced_text(&request.method, credential),
+        );
+        if let Some(address) = address {
+            span.record("server.address", &*traced_text(&address, credential));
+        }
+        // The exporter keeps every value recorded for a field, so a request a template may still
+        // rebuild waits for its final address.
+        if self
+            .grant
+            .as_ref()
+            .is_some_and(|grant| !grant.request_templates.is_empty())
+        {
+            self.asked_url = Some(url);
+        } else {
+            self.asked_url = None;
+            self.record_asked_url(&span, Some(url));
+        }
+        span
+    }
+
+    fn record_asked_url(&self, span: &tracing::Span, url: Option<String>) {
+        if let Some(url) = url {
+            span.record("url.full", &*traced_text(&url, self.credential.as_ref()));
+        }
     }
 
     fn record_request<T>(
@@ -1379,12 +1459,11 @@ impl BufferedHttpClient {
             Err(_) => violation.as_ref().map_or("failed", PolicyViolation::label),
         };
         let byte_limit = failure.and_then(|error| error.byte_limit);
+        let asked_url = self.asked_url.take();
+        self.record_asked_url(span, asked_url);
         span.in_scope(|| {
             let evidence = self.evidence.get(evidence_index);
-            let address = evidence.filter(|_| result.is_ok()).map(|call| call.authority.as_str());
             if let Some(evidence) = evidence {
-                span.record("http.request.method", evidence.method.as_str());
-                span.record("server.address", address);
                 span.record(
                     "dekopon.http.request.accounted_bytes",
                     evidence.request_bytes,
@@ -1399,7 +1478,10 @@ impl BufferedHttpClient {
             }
             if let Some(error) = failure {
                 span.record("error.code", tracing::field::debug(error.code));
-                span.record("error.message", error.message.as_str());
+                span.record(
+                    "error.message",
+                    &*traced_text(&error.message, self.credential.as_ref()),
+                );
             }
             if let Some(exceeded) = byte_limit {
                 span.record("dekopon.http.byte_limit.key", exceeded.key.as_str());
@@ -1417,8 +1499,6 @@ impl BufferedHttpClient {
                 target: "dekopon_http_host::audit",
                 {
                     audit.event = "accounting.http.request",
-                    "http.request.method" = evidence.map(|evidence| evidence.method.as_str()),
-                    "server.address" = address,
                     "http.response.status_code" = evidence.and_then(|evidence| evidence.status),
                     "dekopon.http.request.accounted_bytes" =
                         evidence.map(|evidence| evidence.request_bytes),
@@ -1426,7 +1506,8 @@ impl BufferedHttpClient {
                         evidence.map(|evidence| evidence.response_bytes),
                     "error.code" = failure.map(|error| tracing::field::debug(error.code)),
                     "error.cause" = failure.and_then(|error| error.transport_cause.as_deref()),
-                    "error.message" = failure.map(|error| error.message.as_str()),
+                    "error.message" = failure
+                        .map(|error| error.console_message.unwrap_or(&error.message)),
                     "dekopon.http.byte_limit.key" = byte_limit.map(|exceeded| exceeded.key.as_str()),
                     "dekopon.http.byte_limit.bytes" = byte_limit.map(|exceeded| exceeded.limit),
                     outcome = outcome,
@@ -1595,7 +1676,8 @@ impl BufferedHttpClient {
         grant: &HttpConstraints,
         streamed: Option<stream::RequestLengths>,
     ) -> Result<PreparedRequest, HttpError> {
-        let mut prepared = RequestRules {
+        let mut asked_url = self.asked_url.take();
+        let prepared = RequestRules {
             grant,
             secret: self.secret_grant.as_ref(),
             assertion: self.assertion_scope(),
@@ -1603,7 +1685,9 @@ impl BufferedHttpClient {
             ceilings: &self.ceilings,
             authorizer: self.request_authorizer.as_ref(),
         }
-        .prepare(request, streamed)?;
+        .prepare(request, streamed, &mut asked_url);
+        self.record_asked_url(&tracing::Span::current(), asked_url);
+        let mut prepared = prepared?;
 
         #[cfg(feature = "native-test")]
         if let Some(transport) = &self.test_transport {
@@ -1665,12 +1749,13 @@ impl BufferedHttpClient {
             &addresses,
             &self.ceilings.plaintext_hosts,
         ) {
-            return Err(http_error(
-                ErrorCode::Denied,
+            return Err(destination_denied(
                 format!(
                     "plaintext HTTP to {host} is refused: not a loopback destination, and not \
                      listed in the broker's http.plaintextHosts"
                 ),
+                "plaintext HTTP is refused: not a loopback destination, and not listed in the \
+                 broker's http.plaintextHosts",
             ));
         }
         if url.scheme() == "https" {
@@ -1817,9 +1902,6 @@ impl BufferedHttpClient {
         {
             return Err(stream::echoed());
         }
-        if let ResponseMetadata::Ordinary = metadata {
-            decoded.record_url();
-        }
         Ok(response)
     }
 
@@ -1913,7 +1995,7 @@ pub struct RequestRules<'a> {
 
 impl RequestRules<'_> {
     pub fn check(&self, mut request: Request) -> Result<(), HttpError> {
-        self.prepare(&mut request, None).map(drop)
+        self.prepare(&mut request, None, &mut None).map(drop)
     }
 
     #[expect(
@@ -1924,6 +2006,7 @@ impl RequestRules<'_> {
         &self,
         request: &mut Request,
         streamed: Option<stream::RequestLengths>,
+        asked_url: &mut Option<String>,
     ) -> Result<PreparedRequest, HttpError> {
         let grant = self.grant;
         if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
@@ -2005,9 +2088,17 @@ impl RequestRules<'_> {
             .iter()
             .any(|allowed| authority_matches(allowed, &host, port, url.scheme()))
         {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "HTTP destination is not authorized for this invocation",
+            let asked = if url.scheme() == "https" && port == DEFAULT_HTTPS_PORT {
+                canonical_host(&host)
+            } else {
+                Cow::Borrowed(authority.as_str())
+            };
+            return Err(destination_denied(
+                format!(
+                    "{asked} isn't open to this command here. Open: {}",
+                    grant.allowed_hosts.join(", ")
+                ),
+                "destination host isn't open to this command",
             ));
         }
 
@@ -2028,6 +2119,9 @@ impl RequestRules<'_> {
             }
         }
         apply_request_templates(grant, self.slots, &method, &mut url)?;
+        if let Some(asked) = asked_url {
+            url.as_str().clone_into(asked);
+        }
         if !grant.request_templates.is_empty()
             && (method == Method::GET || method == Method::HEAD)
             && (bounded_body_bytes > 0 || streamed.is_some())
@@ -2226,25 +2320,25 @@ fn apply_request_templates(
         .collect::<Vec<_>>();
     for (key, _) in &pairs {
         if template.query.pinned.contains_key(key) {
-            return Err(http_error(
-                ErrorCode::Denied,
+            return Err(destination_denied(
                 format!("query key {key:?} is host-filled by request template {template}"),
+                "a query key is host-filled by its request template",
             ));
         }
         if !template.query.allowed.contains(key) {
-            return Err(http_error(
-                ErrorCode::Denied,
+            return Err(destination_denied(
                 format!("request template {template} does not allow one of the query keys"),
+                "the request template does not allow one of the query keys",
             ));
         }
     }
     let slot_value = |slot| {
         slots.get(slot).ok_or_else(|| {
-            http_error(
-                ErrorCode::Denied,
+            destination_denied(
                 format!(
                     "request template {template} needs {{{slot}}}, which this invocation lacks"
                 ),
+                "the request template needs a value this invocation lacks",
             )
         })
     };
@@ -2630,6 +2724,14 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
         request_limit: None,
         transport_cause: None,
         refusal: None,
+        console_message: None,
+    }
+}
+
+fn destination_denied(message: impl AsRef<str>, console_message: &'static str) -> HttpError {
+    HttpError {
+        console_message: Some(console_message),
+        ..http_error(ErrorCode::Denied, message)
     }
 }
 
@@ -2645,6 +2747,7 @@ pub(crate) fn byte_limit_error(
         request_limit: None,
         transport_cause: None,
         refusal: None,
+        console_message: None,
         byte_limit: Some(ByteLimitExceeded {
             key,
             limit,
@@ -2820,6 +2923,11 @@ mod tests {
 
     #[tokio::test]
     async fn credential_echoes_in_the_request_and_advice_stay_out_of_the_denial() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let authority = "example.test";
         let mut client = BufferedHttpClient::authorized_with_credential(
             grant(authority.to_owned(), "POST"),
@@ -2845,6 +2953,8 @@ mod tests {
             denial.detail().message,
             "GET [REDACTED]: HTTP method is not authorized for this invocation\n[REDACTED]"
         );
+        assert!(!capture.text().contains("fixture-secret-value"));
+        assert!(capture.spans_text().contains("url.full=\"[REDACTED]\""));
     }
 
     #[tokio::test]
@@ -3669,8 +3779,53 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Denied);
         assert_eq!(
             error.message,
-            "HTTP destination is not authorized for this invocation"
+            "api.example.test:80 isn't open to this command here. Open: other.example.test:80"
         );
+    }
+
+    #[tokio::test]
+    async fn a_host_refusal_names_a_port_the_open_hosts_exclude_and_keeps_the_message_limit() {
+        let many: Vec<String> = (0..40).map(|n| format!("host-{n}.example")).collect();
+        for (uri, hosts, expected) in [
+            (
+                "http://a.example/",
+                vec!["a.example".to_owned()],
+                "a.example:80 isn't open to this command here. Open: a.example".to_owned(),
+            ),
+            (
+                "https://a.example:8443/",
+                vec!["a.example".to_owned()],
+                "a.example:8443 isn't open to this command here. Open: a.example".to_owned(),
+            ),
+            (
+                "https://a.example/",
+                many.clone(),
+                format!(
+                    "a.example isn't open to this command here. Open: {}",
+                    many.join(", ")
+                )[..super::MAX_ERROR_MESSAGE_BYTES]
+                    .to_owned(),
+            ),
+        ] {
+            let mut client = BufferedHttpClient::authorized(
+                HttpConstraints {
+                    allowed_hosts: hosts,
+                    ..grant("unused.example".to_owned(), "GET")
+                },
+                HttpHostCeilings::default(),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let error = client
+                .send(json_request("GET", uri, b""))
+                .await
+                .unwrap_err();
+            assert_eq!(error.message, expected);
+            let Some(PolicyViolation::Denied(denial)) = client.take_policy_violation("") else {
+                panic!("expected an HTTP denial");
+            };
+            assert_eq!(denial.detail().message, format!("GET /: {expected}"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

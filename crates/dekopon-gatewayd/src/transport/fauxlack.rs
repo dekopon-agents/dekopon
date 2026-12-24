@@ -154,6 +154,7 @@ impl ChatTransport for FauxlackTransport {
                     receive_span: received,
                     received_at: tokio::time::Instant::now(),
                     earlier: Vec::new(),
+                    waiting: None,
                     tracking: Default::default(),
                 })));
             }
