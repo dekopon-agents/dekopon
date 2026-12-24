@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     ShellRuntime,
-    wake::{WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
 
 #[derive(Default)]
@@ -81,8 +81,8 @@ impl WakeRegistrar for Chat {
         Ok(summary)
     }
 
-    fn list(&self) -> Vec<WakeSummary> {
-        self.pending.lock().iter().cloned().collect()
+    fn list(&self) -> WakeList {
+        WakeList::AllChats(self.pending.lock().iter().cloned().collect())
     }
 
     fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
@@ -129,8 +129,9 @@ fn asking_stops_even_a_nested_script_but_sibling_calls_finish_before_the_turn_en
             *runtime.invoker.invoked.lock(),
             ["gateway-actions.ask", "gateway-actions.schedule-wake"]
         );
-        assert_eq!(runtime.invoker.list()[0].note, "later");
-        assert_eq!(runtime.invoker.list()[0].due_in, Duration::from_secs(7200));
+        let pending = runtime.invoker.pending.lock().clone().unwrap();
+        assert_eq!(pending.note, "later");
+        assert_eq!(pending.due_in, Duration::from_secs(7200));
         assert_eq!(
             captured
                 .unwrap()
@@ -174,7 +175,7 @@ fn a_wake_authorized_as_a_host_action_cannot_be_followed_by_a_silent_decline() {
         let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
         assert_eq!(outcome.disposition, ReplyDisposition::Send);
         assert_eq!(outcome.capability_invocations, spent + 1);
-        assert_eq!(runtime.invoker.list().len(), 1);
+        assert!(runtime.invoker.pending.lock().is_some());
         assert!(
             model
                 .tool_messages()
@@ -252,7 +253,7 @@ fn a_script_can_list_and_cancel_its_reminder() {
             "gateway-actions.list-wakes"
         ]
     );
-    assert!(runtime.invoker.list().is_empty());
+    assert!(runtime.invoker.pending.lock().is_none());
 }
 
 #[test]

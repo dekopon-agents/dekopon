@@ -5,8 +5,11 @@ use serde_json::{Value, error::Category, json};
 use std::{collections::BTreeMap, fmt};
 
 mod github;
+mod mail;
 
-const MAX_BODY_BYTES: usize = 16 * 1024;
+pub use mail::{MailFact, OpaqueMail};
+
+pub(super) const MAX_BODY_BYTES: usize = 16 * 1024;
 const OPAQUE: &str = "opaque";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,7 +52,24 @@ impl OpaqueBody {
 }
 
 impl HttpRequestFacts {
+    #[must_use]
+    pub fn mail(&self) -> Option<MailFact> {
+        if !mail::posts_to_jmap(&self.method, &self.path) {
+            return None;
+        }
+        let body = match &self.body {
+            RequestBody::Buffered(body) => json_object(body, self.content_type.as_deref())
+                .and_then(|_| serde_json::from_slice(body).map_err(|error| opaque_body(&error))),
+            RequestBody::Streamed => Err(OpaqueBody::Streamed),
+        };
+        match body {
+            Ok(body) => MailFact::sent_by(&body),
+            Err(kind) => Some(MailFact::Opaque(OpaqueMail::Body(kind))),
+        }
+    }
+
     pub(super) fn context(self) -> Result<(Context, Option<OpaqueBody>), super::RequestError> {
+        let mail = self.mail();
         let body = match self.body {
             RequestBody::Buffered(body) if body.is_empty() => None,
             RequestBody::Buffered(body) => Some(json_record(&body, self.content_type.as_deref())),
@@ -89,6 +109,10 @@ impl HttpRequestFacts {
         ];
         if let Some(github) = github {
             request.push(("github".to_owned(), record(github.into_fields())?));
+        }
+        if let Some(mail) = mail {
+            let to = RestrictedExpression::new_string(mail.to().to_owned());
+            request.push(("mail".to_owned(), record([("to".to_owned(), to)])?));
         }
         let mut headers = BTreeMap::new();
         let mut valid = true;
@@ -134,6 +158,15 @@ fn json_record(
     body: &[u8],
     media: Option<&str>,
 ) -> Result<(Value, RestrictedExpression), OpaqueBody> {
+    let value = json_object(body, media)?;
+    Context::from_json_value(json!({ "body": value }), None)
+        .ok()
+        .and_then(|context| context.into_iter().next())
+        .map(|(_, body)| (value, body))
+        .ok_or(OpaqueBody::Unrepresentable)
+}
+
+fn json_object(body: &[u8], media: Option<&str>) -> Result<Value, OpaqueBody> {
     if !media
         .and_then(|media| media.split(';').next())
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"))
@@ -143,21 +176,18 @@ fn json_record(
     if body.len() > MAX_BODY_BYTES {
         return Err(OpaqueBody::TooLarge);
     }
-    let value = match serde_json::from_slice::<Unique>(body) {
-        Ok(Unique(value @ Value::Object(_))) => value,
-        Ok(Unique(_)) => return Err(OpaqueBody::Unrepresentable),
-        Err(error) => {
-            return Err(match error.classify() {
-                Category::Data => OpaqueBody::Unrepresentable,
-                Category::Io | Category::Syntax | Category::Eof => OpaqueBody::Malformed,
-            });
-        }
-    };
-    Context::from_json_value(json!({ "body": value }), None)
-        .ok()
-        .and_then(|context| context.into_iter().next())
-        .map(|(_, body)| (value, body))
-        .ok_or(OpaqueBody::Unrepresentable)
+    match serde_json::from_slice(body) {
+        Ok(Unique(value @ Value::Object(_))) => Ok(value),
+        Ok(Unique(_)) => Err(OpaqueBody::Unrepresentable),
+        Err(error) => Err(opaque_body(&error)),
+    }
+}
+
+fn opaque_body(error: &serde_json::Error) -> OpaqueBody {
+    match error.classify() {
+        Category::Data => OpaqueBody::Unrepresentable,
+        Category::Io | Category::Syntax | Category::Eof => OpaqueBody::Malformed,
+    }
 }
 
 fn record(

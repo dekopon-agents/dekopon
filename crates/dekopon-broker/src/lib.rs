@@ -3300,7 +3300,11 @@ impl Broker {
         };
         if self.identities.principal_kind(principal) == PrincipalKind::Space
             && !claim.scope.as_ref().is_some_and(|scope| {
-                matches!(scope.trigger, Trigger::Wake | Trigger::Probe)
+                let started_by_the_channel = match scope.trigger {
+                    Trigger::Wake | Trigger::Probe | Trigger::Job => true,
+                    Trigger::Message => false,
+                };
+                started_by_the_channel
                     && scope.participant.is_none()
                     && scope.github.is_none()
                     && scope.delivery.is_none()
@@ -4401,12 +4405,32 @@ impl Broker {
             let authority = authority.clone();
             let sequence = std::sync::atomic::AtomicUsize::new(0);
             Arc::new(move |facts: dekopon_broker_host::HttpRequestFacts| {
+                let facts = policy_facts(facts);
+                let ordinal = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let decision_id = format!("http-{invocation}-{ordinal}");
+                if let Some(mail) = facts.mail() {
+                    let span = tracing::Span::current();
+                    span.record("agent.message.route", "mail");
+                    span.record("agent.message.to", mail.to());
+                    span.record("agent.message.bytes", mail.bytes());
+                    if let Some(opaque) = mail.opaque() {
+                        dekopon_core::warn_event!(
+                            target: "dekopon_broker::audit",
+                            {
+                                audit.event = "policy.request.mail_opaque",
+                                invocation.id = %invocation,
+                                capability.id = %capability,
+                                decision.id = decision_id.as_str(),
+                                request.mail.reason = opaque.label(),
+                            },
+                            "policy.request.mail_opaque"
+                        );
+                    }
+                }
                 let result = policy.decide(facts);
                 let mut authority = authority.clone();
                 authority.space = result.space.clone();
                 authority.github_denial = result.github_denial.clone();
-                let ordinal = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let decision_id = format!("http-{invocation}-{ordinal}");
                 if result.errors_present
                     && let Some(opaque) = result.opaque_body
                 {
@@ -5398,19 +5422,7 @@ struct RequestPolicy {
 }
 
 impl RequestPolicy {
-    fn decide(&self, facts: dekopon_broker_host::HttpRequestFacts) -> EvaluatedDecision {
-        let facts = dekopon_policy::HttpRequestFacts {
-            method: facts.method,
-            host: facts.host,
-            path: facts.path,
-            query: facts.query,
-            headers: facts.headers,
-            body: facts.body.map_or(
-                dekopon_policy::RequestBody::Streamed,
-                dekopon_policy::RequestBody::Buffered,
-            ),
-            content_type: facts.content_type,
-        };
+    fn decide(&self, facts: dekopon_policy::HttpRequestFacts) -> EvaluatedDecision {
         // Cedar measures its recursion reserve against stacker's thread bounds, which a
         // Wasmtime fiber stack falls outside, so it evaluates on a segment stacker tracks.
         stacker::grow(POLICY_STACK_BYTES, || {
@@ -5422,6 +5434,21 @@ impl RequestPolicy {
                 self.github.as_ref(),
             )
         })
+    }
+}
+
+fn policy_facts(facts: dekopon_broker_host::HttpRequestFacts) -> dekopon_policy::HttpRequestFacts {
+    dekopon_policy::HttpRequestFacts {
+        method: facts.method,
+        host: facts.host,
+        path: facts.path,
+        query: facts.query,
+        headers: facts.headers,
+        body: facts.body.map_or(
+            dekopon_policy::RequestBody::Streamed,
+            dekopon_policy::RequestBody::Buffered,
+        ),
+        content_type: facts.content_type,
     }
 }
 

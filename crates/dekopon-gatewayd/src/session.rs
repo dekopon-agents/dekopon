@@ -29,7 +29,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions, SessionConversation},
+    model::{ChatModel, CompletionOptions, LiveText, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_process::{
@@ -1989,33 +1989,6 @@ fn horizon(window: MemoryWindow) -> SystemTime {
 pub(crate) const RESTRICTED_REPLY_ASSETS_NOTE: &str = "[gateway: this chat shows only image/png and \
 image/jpeg; convert other images before `asset send`.]";
 
-fn limits_line(
-    limits: dekopon_agent::prompt::PromptLimits,
-    max_duration: Option<Duration>,
-) -> String {
-    let steps = counted(limits.max_steps.into(), "step", "steps");
-    let calls = counted(
-        limits.max_capability_calls.into(),
-        "capability call",
-        "capability calls",
-    );
-    match max_duration {
-        Some(duration) if duration.as_secs() % 60 == 0 => format!(
-            "[gateway: {steps}, {calls} and {} per message.]",
-            counted(duration.as_secs() / 60, "minute", "minutes")
-        ),
-        Some(duration) => format!(
-            "[gateway: {steps}, {calls} and {} per message.]",
-            counted(duration.as_secs(), "second", "seconds")
-        ),
-        None => format!("[gateway: {steps} and {calls} per message.]"),
-    }
-}
-
-fn counted(count: u64, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
 fn participant_label(source: &str, speaker: &SessionParticipant) -> String {
     let principal = &speaker.principal;
     match &speaker.github_login {
@@ -3498,12 +3471,11 @@ async fn session_turn(
             .trigger_instructions
             .as_ref()
             .map(crate::transport::slack::SlackTrigger::instructions),
-        Some(limits_line(limits, route.max_duration).as_str()),
     ]
     .into_iter()
     .flatten()
-    .collect::<Vec<_>>()
-    .join("\n\n");
+    .filter(|text| !text.trim().is_empty())
+    .collect::<Vec<_>>();
     let mut remaining_models = candidates.iter().skip(start);
     let native_inputs = asset::NativeInputs {
         images: remaining_models.clone().all(|model| model.accepts_images()),
@@ -3806,22 +3778,31 @@ async fn session_turn(
     } else {
         Visibility::Normal
     };
+    let live_text = match crate::progress::active_stream(
+        driver.as_ref(),
+        settings,
+        message.liveness.as_ref(),
+    ) {
+        Some(_) => LiveText::Shown,
+        None => LiveText::Hidden,
+    };
+    let options = options.with_live_text(live_text);
     if settings.mode == crate::config::LivenessMode::Native
         && driver.slack().is_some()
         && message.liveness.is_some()
         && leg.is_granted("gateway-actions.progress")
         && leg.has_command_word("chat-progress")
     {
-        instructions.push_str("\n\n");
-        instructions.push_str(crate::transport::slack::plan::INSTRUCTIONS);
+        instructions.push(crate::transport::slack::plan::INSTRUCTIONS);
     }
     let slack_turn = !is_digest
         && driver.slack().is_some()
         && matches!(message.reply, ReplyTarget::Slack { .. });
     let can_post = slack_turn && leg.is_granted(BrokerLeg::MESSAGE_POST);
     if can_post && leg.has_command_word("chat") {
-        instructions.push_str("\n\nUse `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
+        instructions.push("Use `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
     }
+    let instructions = (!instructions.is_empty()).then(|| instructions.join("\n\n"));
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
@@ -3928,6 +3909,7 @@ async fn session_turn(
     } else {
         None
     };
+    let read_only_run = crate::jobs::ReadOnlyRun::of_turn(&runner.jobs, message);
     if let Some(anchor) = Anchor::for_job(message, route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
@@ -3937,6 +3919,7 @@ async fn session_turn(
                 runner.broker.clone(),
                 route.job_limits(),
             )
+            .within(read_only_run.as_ref())
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())
             .with_participant(asker_handle.map(participants::Handle::as_str))
@@ -4451,7 +4434,7 @@ async fn session_turn(
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice)
-                .with_system(Some(&instructions))
+                .with_system(instructions.as_deref())
                 .with_skills(&skills)
                 .with_agent(&agent)
                 .with_options(&options)
