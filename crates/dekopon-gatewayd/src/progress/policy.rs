@@ -179,6 +179,13 @@ pub(crate) enum Visibility {
     QuietFollowWork,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnswerPlace {
+    Progress,
+    // The progress post hangs under an older message, in a thread the answer doesn't belong to.
+    Reply,
+}
+
 impl Visibility {
     fn defers_activity(self) -> bool {
         match self {
@@ -351,6 +358,7 @@ pub(crate) struct ProgressInputs {
     pub cancellation: SessionCancellation,
     pub max_duration: Option<Duration>,
     pub visibility: Visibility,
+    pub answer: AnswerPlace,
     pub sign: Option<WaitingSign>,
 }
 
@@ -981,6 +989,7 @@ struct Live {
     steers_at_post: u32,
     streaming: bool,
     visibility: Visibility,
+    answer: AnswerPlace,
     activity: Activity,
     text: watch::Receiver<StreamedText>,
     posted_on_text: bool,
@@ -1033,6 +1042,7 @@ impl Live {
             steers_at_post: 0,
             streaming: false,
             visibility: inputs.visibility,
+            answer: inputs.answer,
             activity: match inputs.visibility {
                 Visibility::Normal | Visibility::Quiet => Activity::Open,
                 Visibility::FollowActivity => Activity::AfterToolOr(now + FOLLOW_ACTIVITY_DELAY),
@@ -2039,9 +2049,13 @@ impl Live {
         generation: u64,
         finalizing: Finalizing,
     ) -> Delivery {
-        if self.message.is_some()
-            && self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
-        {
+        let moved = match self.answer {
+            AnswerPlace::Reply => true,
+            AnswerPlace::Progress => {
+                self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
+            }
+        };
+        if self.message.is_some() && moved {
             self.discard().await;
             return self.deliver_as(reply, finalizing).await;
         }

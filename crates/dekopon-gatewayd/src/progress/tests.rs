@@ -632,6 +632,7 @@ fn inputs(
         cancellation,
         max_duration,
         visibility: crate::progress::Visibility::Normal,
+        answer: crate::progress::AnswerPlace::Progress,
         sign: None,
     }
 }

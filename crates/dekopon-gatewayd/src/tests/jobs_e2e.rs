@@ -873,6 +873,7 @@ async fn a_busy_notice_is_offered_again_without_a_busy_reply() {
         panic!("the job announces its end");
     };
     assert!(store.next_at().is_none());
+    let room_id = notice.message_id.room_id();
     crate::session::run_session_resolving(
         Arc::clone(&runner),
         job_route(Duration::from_secs(10), Duration::from_secs(10)),
@@ -883,7 +884,12 @@ async fn a_busy_notice_is_offered_again_without_a_busy_reply() {
     )
     .await;
     assert!(driver.replies().is_empty());
-    assert!(store.next_at().is_some());
+    let again = store.next_at().expect("the notice is offered again");
+    let mut offered = store.take_due(again).unwrap().jobs;
+    let crate::wake::JobReport::Finished(job) = offered.pop().unwrap().report else {
+        panic!("the job ended in this process");
+    };
+    assert_eq!(job.message().message_id.room_id(), room_id);
     let records = capture.events_where(
         "job",
         &[

@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Arrival, AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
-    LivenessTarget, MessageId, PostFailure, PostFate, ReplyTarget, SlackReplier, SlackTransport,
-    Span, Subject, TransportError, Value, arrival, bound_inbound, canonical_timestamp, json,
-    push_decoded, record_conversation,
+    LivenessTarget, MessageId, Ordering, PostFailure, PostFate, ReplyTarget, SlackReplier,
+    SlackTransport, Span, Subject, TransportError, Value, arrival, bound_inbound,
+    canonical_timestamp, json, push_decoded, record_conversation,
     removal::{already_gone, worth_a_second_try},
 };
 use crate::collection::disposition;
@@ -123,10 +123,12 @@ impl SlackTransport {
         else {
             return Ok(None);
         };
-        let mut parts = value.splitn(3, ':');
-        let (Some(owner), Some(source), origin) = (parts.next(), parts.next(), parts.next()) else {
+        let mut parts = value.splitn(4, ':');
+        let (Some(owner), Some(message_ts)) = (parts.next(), parts.next()) else {
             return Ok(None);
         };
+        let number = parts.next().unwrap_or_default();
+        let origin = parts.next();
         let Some(index) = id
             .strip_prefix(ACTION)
             .and_then(|s| s.parse::<usize>().ok())
@@ -139,7 +141,7 @@ impl SlackTransport {
             || message["user"].as_str() != self.identity.user_id.as_deref()
             || owner != user
             || !canonical_timestamp(ts)
-            || !canonical_timestamp(source)
+            || !canonical_timestamp(message_ts)
             || !canonical_timestamp(action_ts)
         {
             return Ok(None);
@@ -162,7 +164,7 @@ impl SlackTransport {
             transport: self.name.clone(),
             received: received.clone(),
             arrival: arrival(action_ts, tokio::time::Instant::now()),
-            key: format!("{channel}:{source}"),
+            key: format!("{channel}:{message_ts}:{number}"),
             subject: AttestedSubject::one(subject).map_err(TransportError::Subject)?,
             channel: channel.to_owned(),
             thread,
@@ -286,6 +288,11 @@ impl SlackReplier {
             room: task.room,
             private_follow: task.private_follow,
         });
+        // A turn and the jobs it started can each ask about the same message.
+        let source = format!(
+            "{message_ts}:{}",
+            self.questions_asked.fetch_add(1, Ordering::Relaxed)
+        );
         let mut content = blocks(&task.question);
         let buttons = task
             .question
@@ -296,7 +303,7 @@ impl SlackReplier {
                 json!({
                     "type":"button", "action_id":format!("{ACTION}{index}"),
                     "text":{"type":"plain_text","text":label,"emoji":false},
-                    "value":format!("{initiator_user_id}:{message_ts}:{origin}")
+                    "value":format!("{initiator_user_id}:{source}:{origin}")
                 })
             })
             .collect::<Vec<_>>();
@@ -306,7 +313,7 @@ impl SlackReplier {
         if let Some(thread) = &task.conversation.thread {
             body["thread_ts"] = json!(thread);
         }
-        let key = format!("{channel_id}:{message_ts}");
+        let key = format!("{channel_id}:{source}");
         let (stop, stopped) = CancelSignal::pair();
         self.questions
             .lock()

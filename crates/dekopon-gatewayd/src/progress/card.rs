@@ -160,7 +160,6 @@ impl Cards {
         let until = self.ended.unwrap_or_else(Instant::now);
         ProgressText::Card {
             title: card.title(until.duration_since(self.started)),
-            draw: self.draws,
             card: card.clone(),
         }
     }
