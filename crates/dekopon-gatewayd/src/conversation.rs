@@ -112,6 +112,22 @@ impl ConversationKey {
         self
     }
 
+    pub(crate) fn of_speaker(&self, subject: &Subject) -> Self {
+        let audience = match &self.audience {
+            ConversationAudience::Shared => ConversationAudience::Shared,
+            ConversationAudience::SlackRoom => ConversationAudience::SlackRoom,
+            ConversationAudience::Private(_) => ConversationAudience::Private(subject.clone()),
+            ConversationAudience::SlackRoomParticipant(_) => {
+                ConversationAudience::SlackRoomParticipant(subject.clone())
+            }
+        };
+        Self {
+            space: self.space.clone(),
+            thread: self.thread.clone(),
+            audience,
+        }
+    }
+
     fn cache_projection(&self) -> Cow<'_, Self> {
         match &self.audience {
             ConversationAudience::SlackRoomParticipant(_) => Cow::Owned(Self {

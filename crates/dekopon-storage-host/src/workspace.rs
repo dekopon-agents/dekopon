@@ -18,9 +18,8 @@ use dekopon_concurrency::{KeyedLock, KeyedLockGuard, Refused};
 use dekopon_core::{InvocationId, spool::SpoolInfo};
 
 use crate::{
-    RetentionPolicies, StorageEvidence, StorageHostError, StorageLimits,
+    RetentionPolicies, StorageBounds, StorageEvidence, StorageHostError, StorageLimits,
     fs_quota::{BrokerLedger, FsConfig, PoolLedger, PoolUsage, QuotaLimit, QuotaRefusal},
-    key::{DOMAIN_DECISION_EVIDENCE, commitment},
     pool_identity::{PoolCarry, PoolIdentity, PoolIsolation},
     workspace_path::{MAX_HOST_PATH_BYTES, WsPath, decode_component},
 };
@@ -192,8 +191,7 @@ pub enum StageFrom {
 struct Shared {
     _writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
     ledger: BrokerLedger,
-    lock_timeout: Duration,
-    max_call_bytes: u64,
+    bounds: StorageBounds,
     stage_seq: AtomicU64,
 }
 
@@ -232,9 +230,19 @@ fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 impl Workspace {
+    #[cfg(test)]
     pub(crate) fn boot(
         root: &Path,
         limits: &StorageLimits,
+        writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
+    ) -> Result<Arc<Self>, StorageHostError> {
+        Self::boot_with_bounds(root, limits, StorageBounds::default(), writer_lock)
+    }
+
+    pub(crate) fn boot_with_bounds(
+        root: &Path,
+        limits: &StorageLimits,
+        bounds: StorageBounds,
         writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
     ) -> Result<Arc<Self>, StorageHostError> {
         let config = limits.fs.clone();
@@ -280,8 +288,7 @@ impl Workspace {
         let shared = Arc::new(Shared {
             _writer_lock: writer_lock,
             ledger: BrokerLedger::new(&config, root.to_owned(), total),
-            max_call_bytes: limits.max_write_bytes_per_call,
-            lock_timeout: Duration::from_millis(limits.lock_timeout_ms),
+            bounds,
             stage_seq: AtomicU64::new(0),
         });
         let pools = counted
@@ -318,7 +325,7 @@ impl Workspace {
             pools_root,
             trash,
             config,
-            reclaiming: KeyedLock::new("workspace.reclaim", shared.lock_timeout),
+            reclaiming: KeyedLock::new("workspace.reclaim", shared.bounds.lock_timeout),
             shared,
             pools: Mutex::new("workspace.pools", pools),
             records,
@@ -835,7 +842,10 @@ const fn evictable(error: &WorkspaceError) -> bool {
     match error.failure {
         Failure::QuotaExceeded(refusal) => match refusal.limit {
             QuotaLimit::PoolBytes | QuotaLimit::PoolFiles => true,
-            QuotaLimit::FileBytes | QuotaLimit::TotalBytes | QuotaLimit::FreeDisk => false,
+            QuotaLimit::FileBytes
+            | QuotaLimit::TotalBytes
+            | QuotaLimit::ReclaimBudgetBytes
+            | QuotaLimit::FreeDisk => false,
         },
         Failure::NotFound
         | Failure::AlreadyExists
@@ -874,7 +884,7 @@ impl PoolState {
             dir,
             identity,
             ledger: PoolLedger::new(limits, bytes, entries),
-            locks: KeyedLock::new("workspace.paths", shared.lock_timeout),
+            locks: KeyedLock::new("workspace.paths", shared.bounds.lock_timeout),
             shared: Arc::clone(shared),
             spools: Mutex::new("workspace.spools", spools),
         })
@@ -1401,7 +1411,7 @@ impl PoolState {
     pub fn usage(&self) -> PoolUsage {
         self.shared
             .ledger
-            .usage(&self.ledger, self.shared.max_call_bytes)
+            .usage(&self.ledger, self.shared.bounds.write_bytes_per_call)
     }
 }
 
@@ -1766,7 +1776,7 @@ impl StagedFile {
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
-    #[error("operation at {path} exceeds this invocation's storage limits")]
+    #[error("operation at {path} exceeds the storage limits for one call")]
     Limit {
         path: String,
         source: StorageHostError,
@@ -1803,8 +1813,6 @@ pub struct WorkspaceSession {
     pool: Arc<Pool>,
     invocation: Invocation,
     access: StorageAccess,
-    base_token: String,
-    limits: StorageLimits,
     pending: Vec<Pending>,
     private_conditions: HashMap<std::os::fd::RawFd, Arc<File>>,
     roots: Arc<Mutex<SessionRoots>>,
@@ -1821,13 +1829,7 @@ impl Drop for WorkspaceSession {
 }
 
 impl WorkspaceSession {
-    pub(crate) fn begin(
-        pool: Arc<Pool>,
-        id: InvocationId,
-        access: StorageAccess,
-        base_token: String,
-        limits: StorageLimits,
-    ) -> Self {
+    pub(crate) fn begin(pool: Arc<Pool>, id: InvocationId, access: StorageAccess) -> Self {
         let invocation = Invocation {
             id,
             started: SystemTime::now(),
@@ -1837,8 +1839,6 @@ impl WorkspaceSession {
             pool,
             invocation,
             access,
-            base_token,
-            limits,
             pending: Vec::new(),
             private_conditions: HashMap::new(),
             roots: Arc::new(Mutex::new(
@@ -1867,19 +1867,10 @@ impl WorkspaceSession {
         }
     }
 
-    pub fn charge_read(&mut self, max_bytes: u32) -> Result<u32, StorageHostError> {
-        self.charge_call()?;
-        let left = self
-            .limits
-            .max_read_bytes_per_invocation
-            .saturating_sub(self.read_bytes);
-        if left == 0 && max_bytes > 0 {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        let allowed = u64::from(max_bytes)
-            .min(self.limits.max_read_bytes_per_call)
-            .min(left);
-        Ok(u32::try_from(allowed).unwrap_or(u32::MAX))
+    pub fn charge_read(&mut self, max_bytes: u32) -> u32 {
+        self.note_call();
+        let allowed = u64::from(max_bytes).min(self.bounds().read_bytes_per_call);
+        u32::try_from(allowed).unwrap_or(u32::MAX)
     }
 
     pub fn note_read(&mut self, bytes: usize) {
@@ -1887,29 +1878,21 @@ impl WorkspaceSession {
     }
 
     pub fn charge_write(&mut self, bytes: usize) -> Result<(), StorageHostError> {
-        self.charge_call()?;
+        self.note_call();
         let bytes = bytes as u64;
-        if bytes > self.write_allowance() {
+        if bytes > self.bounds().write_bytes_per_call {
             return Err(StorageHostError::QuotaExceeded);
         }
-        self.write_bytes += bytes;
+        self.write_bytes = self.write_bytes.saturating_add(bytes);
         Ok(())
     }
 
-    fn write_allowance(&self) -> u64 {
-        self.limits.max_write_bytes_per_call.min(
-            self.limits
-                .max_write_bytes_per_invocation
-                .saturating_sub(self.write_bytes),
-        )
+    fn bounds(&self) -> StorageBounds {
+        self.pool.shared.bounds
     }
 
-    pub fn charge_call(&mut self) -> Result<(), StorageHostError> {
+    pub fn note_call(&mut self) {
         self.operations = self.operations.saturating_add(1);
-        if self.operations > self.limits.max_host_calls_per_invocation {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        Ok(())
     }
 
     pub fn note_failure(&mut self, error: &WorkspaceError) {
@@ -1918,15 +1901,9 @@ impl WorkspaceSession {
         }
     }
 
-    #[must_use]
-    pub fn has_commits(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
     // All or none on error only: a crash between renames leaves the earlier ones published.
     pub fn finish(mut self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
         self.roots.lock().closed = true;
-        let committed = self.pending.len() as u64;
         if succeeded && !self.pending.is_empty() {
             let paths = self.pending.iter().map(|op| &op.path).collect::<Vec<_>>();
             self.pool
@@ -1950,25 +1927,13 @@ impl WorkspaceSession {
                     StorageHostError::QueueRefused(error)
                 })?;
         }
-        let counters = [
-            self.operations,
-            committed,
-            self.quota_denials,
-            self.read_bytes,
-            self.write_bytes,
-        ]
-        .map(u64::to_be_bytes);
-        let mut fields = vec![self.base_token.as_bytes(), b"workspace".as_slice()];
-        fields.extend(counters.iter().map(<[u8; 8]>::as_slice));
-        let evidence = StorageEvidence {
+        Ok(StorageEvidence {
             operations: self.operations,
             syncs: 0,
             quota_denials: self.quota_denials,
             read_bytes: self.read_bytes,
             write_bytes: self.write_bytes,
-            evidence_commitment: commitment(DOMAIN_DECISION_EVIDENCE, &fields),
-        };
-        Ok(evidence)
+        })
     }
 }
 
@@ -2016,11 +1981,17 @@ mod tests {
         use tracing_subscriber::prelude::*;
 
         let dir = tempfile::tempdir().unwrap();
-        let limits = StorageLimits {
-            lock_timeout_ms: 20,
-            ..StorageLimits::default()
+        let bounds = StorageBounds {
+            lock_timeout: Duration::from_millis(20),
+            ..StorageBounds::default()
         };
-        let workspace = Workspace::boot(dir.path(), &limits, writer_lock()).unwrap();
+        let workspace = Workspace::boot_with_bounds(
+            dir.path(),
+            &StorageLimits::default(),
+            bounds,
+            writer_lock(),
+        )
+        .unwrap();
         let pool = pool(&workspace);
         put(&pool, "file", b"old");
         let held = pool
@@ -2041,7 +2012,7 @@ mod tests {
             staged.publish().unwrap_err(),
             WorkspaceError::at("/file", Failure::Io)
         );
-        assert!(started.elapsed() >= Duration::from_millis(limits.lock_timeout_ms));
+        assert!(started.elapsed() >= bounds.lock_timeout);
         let spans = capture.records();
         if tracing::level_filters::STATIC_MAX_LEVEL == tracing::level_filters::LevelFilter::TRACE {
             let waits = spans
@@ -2082,11 +2053,17 @@ mod tests {
     #[test]
     fn writers_share_ancestor_keys_only_in_the_same_pool() {
         let dir = tempfile::tempdir().unwrap();
-        let limits = StorageLimits {
-            lock_timeout_ms: 10,
-            ..StorageLimits::default()
+        let bounds = StorageBounds {
+            lock_timeout: Duration::from_millis(10),
+            ..StorageBounds::default()
         };
-        let workspace = Workspace::boot(dir.path(), &limits, writer_lock()).unwrap();
+        let workspace = Workspace::boot_with_bounds(
+            dir.path(),
+            &StorageLimits::default(),
+            bounds,
+            writer_lock(),
+        )
+        .unwrap();
         let pool = channel_pool(&workspace, "first");
         let other = channel_pool(&workspace, "second");
         pool.create_directory("dir").unwrap();
@@ -2110,18 +2087,22 @@ mod tests {
     #[test]
     fn a_queue_lock_deadline_leaves_every_path_and_reservation_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let limits = StorageLimits {
-            lock_timeout_ms: 10,
-            ..StorageLimits::default()
+        let bounds = StorageBounds {
+            lock_timeout: Duration::from_millis(10),
+            ..StorageBounds::default()
         };
-        let workspace = Workspace::boot(dir.path(), &limits, writer_lock()).unwrap();
+        let workspace = Workspace::boot_with_bounds(
+            dir.path(),
+            &StorageLimits::default(),
+            bounds,
+            writer_lock(),
+        )
+        .unwrap();
         let pool = pool(&workspace);
         let mut call = WorkspaceSession::begin(
             Arc::clone(&pool),
             "queue".parse().unwrap(),
             StorageAccess::ReadWrite,
-            String::new(),
-            limits,
         );
         call.queue(&[
             Op::CreateDirectory("a"),
@@ -2213,8 +2194,6 @@ mod tests {
                 pool(&workspace),
                 "writer".parse().unwrap(),
                 StorageAccess::ReadWrite,
-                String::new(),
-                StorageLimits::default(),
             ),
         )
     }
@@ -2226,8 +2205,6 @@ mod tests {
             Arc::clone(pool),
             "reader".parse().unwrap(),
             StorageAccess::ReadOnly,
-            String::new(),
-            StorageLimits::default(),
         );
         let (start, ready) = sync_channel(0);
         let (blocked, waiting) = sync_channel(0);
@@ -2340,13 +2317,8 @@ mod tests {
             write("z"),
         ])
         .unwrap();
-        let reader = WorkspaceSession::begin(
-            pool,
-            "observer".parse().unwrap(),
-            StorageAccess::ReadOnly,
-            String::new(),
-            StorageLimits::default(),
-        );
+        let reader =
+            WorkspaceSession::begin(pool, "observer".parse().unwrap(), StorageAccess::ReadOnly);
         let steps = Arc::new(AtomicU64::new(0));
         let seen = Arc::clone(&steps);
         APPLY_GAP.set(Some(Box::new(move || {
@@ -2375,8 +2347,6 @@ mod tests {
                 pool,
                 "interrupted".parse().unwrap(),
                 StorageAccess::ReadWrite,
-                String::new(),
-                StorageLimits::default(),
             );
             for (dir, path) in [("a", "a/file"), ("b", "b/file")] {
                 call.queue(&[
@@ -2659,7 +2629,7 @@ mod tests {
             ("a", "d/b", Some("d")),
         ] {
             for (limit, last) in [
-                (QuotaLimit::TotalBytes, &b"34"[..]),
+                (QuotaLimit::ReclaimBudgetBytes, &b"34"[..]),
                 (QuotaLimit::FreeDisk, b"3"),
                 (QuotaLimit::PoolFiles, b"3"),
                 (QuotaLimit::PoolBytes, b"34"),
@@ -2678,7 +2648,7 @@ mod tests {
                     }
                     QuotaLimit::FileBytes => limits.fs.per_pool.max_file_bytes = 3,
                     QuotaLimit::FreeDisk => limits.fs.min_free_disk_bytes = FLOOR,
-                    QuotaLimit::TotalBytes => {}
+                    QuotaLimit::TotalBytes | QuotaLimit::ReclaimBudgetBytes => {}
                 }
                 let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
                 workspace
@@ -2695,8 +2665,6 @@ mod tests {
                     pool(&workspace),
                     "queue".parse().unwrap(),
                     StorageAccess::ReadWrite,
-                    String::new(),
-                    limits,
                 );
                 let mut ops = Vec::new();
                 if let Some(dir) = directory {
@@ -2860,7 +2828,10 @@ mod tests {
                 assert_eq!(workspace.used_bytes(), 5);
                 assert_eq!(fs::read_dir(&workspace.records).unwrap().count(), 2);
             } else {
-                assert_eq!(refused(result.unwrap_err()).limit, QuotaLimit::TotalBytes);
+                assert_eq!(
+                    refused(result.unwrap_err()).limit,
+                    QuotaLimit::ReclaimBudgetBytes
+                );
                 assert_eq!(workspace.used_bytes(), 6);
                 assert!(!workspace.records.exists());
             }
@@ -2921,8 +2892,6 @@ mod tests {
             Arc::clone(&writer),
             "queue".parse().unwrap(),
             StorageAccess::ReadWrite,
-            String::new(),
-            limits,
         );
         let source = tempfile::tempfile().unwrap();
         source.set_len(1).unwrap();
@@ -2990,8 +2959,6 @@ mod tests {
                         pool(workspace),
                         "queue".parse().unwrap(),
                         StorageAccess::ReadWrite,
-                        String::new(),
-                        StorageLimits::default(),
                     );
                     match call.queue(&[Op::Write {
                         path: "x",
@@ -3132,7 +3099,7 @@ mod tests {
                 let writer = pool(workspace);
                 let mut file = writer.stage("new", StageFrom::Empty).unwrap();
                 let refusal = refused(file.write_at(0, b"four").unwrap_err());
-                assert_eq!(refusal.limit, QuotaLimit::TotalBytes);
+                assert_eq!(refusal.limit, QuotaLimit::ReclaimBudgetBytes);
             }
             Trigger::Sweep => {
                 let mut policies = RetentionPolicies::new();

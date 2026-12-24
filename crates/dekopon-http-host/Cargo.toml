@@ -43,6 +43,7 @@ tokio.workspace = true
 dekopon-core = { workspace = true, features = ["tls"] }
 dekopon-test-support = { path = "../dekopon-test-support" }
 dekopon-capability.workspace = true
+dekopon-telemetry = { workspace = true, features = ["exporter"] }
 h2.workspace = true
 http.workspace = true
 rcgen.workspace = true

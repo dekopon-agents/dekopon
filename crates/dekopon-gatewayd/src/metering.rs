@@ -16,12 +16,17 @@ use dekopon_model::{
     model::{AssistantTurn, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool},
 };
 use dekopon_model_token_governor::{
-    Budget, Call, Estimate, InputHint, MeterSpec, Metering, Sizes, Tokens, Via,
+    Budget, Call, Clock, Estimate, InputHint, Ledger, MeterSpec, Metering, Sizes, Tokens, Unsaved,
+    Via,
 };
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::{config::ModelConfig, session::SharedModel};
+use crate::{
+    config::ModelConfig,
+    session::SharedModel,
+    store::{DurableStore, StoreError, StoreFailed},
+};
 
 const MIN_PERIOD: Duration = Duration::from_secs(60);
 const MAX_PERIOD: Duration = Duration::from_secs(366 * 86_400);
@@ -31,8 +36,12 @@ const MAX_PERIOD: Duration = Duration::from_secs(366 * 86_400);
 pub struct MeteringConfig {
     #[serde(default)]
     pub budgets: BTreeMap<String, BudgetConfig>,
-    #[serde(default)]
-    pub restore: Option<RestoreConfig>,
+    #[serde(
+        default,
+        rename = "restore",
+        deserialize_with = "crate::config::retired_key"
+    )]
+    retired_restore: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -105,90 +114,6 @@ impl<'de> Deserialize<'de> for HumanDuration {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(
-    tag = "kind",
-    deny_unknown_fields,
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum RestoreConfig {
-    Openobserve {
-        endpoint: String,
-        org: String,
-        stream: String,
-        auth_env: String,
-        #[serde(default)]
-        delay: RestoreDelay,
-        #[serde(default)]
-        timeout: RestoreTimeout,
-        #[serde(default)]
-        lookback_max: LookbackMax,
-    },
-    Quickwit {
-        endpoint: String,
-        index: String,
-        #[serde(default)]
-        delay: RestoreDelay,
-        #[serde(default)]
-        timeout: RestoreTimeout,
-        #[serde(default)]
-        lookback_max: LookbackMax,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(transparent)]
-pub struct RestoreDelay(pub HumanDuration);
-
-impl Default for RestoreDelay {
-    fn default() -> Self {
-        Self(HumanDuration(Duration::from_secs(30)))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(transparent)]
-pub struct RestoreTimeout(pub HumanDuration);
-
-impl Default for RestoreTimeout {
-    fn default() -> Self {
-        Self(HumanDuration(Duration::from_secs(10)))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(transparent)]
-pub struct LookbackMax(pub HumanDuration);
-
-impl Default for LookbackMax {
-    fn default() -> Self {
-        Self(HumanDuration(Duration::from_secs(7 * 86_400)))
-    }
-}
-
-impl RestoreConfig {
-    pub(crate) const fn delay(&self) -> Duration {
-        match self {
-            Self::Openobserve { delay, .. } | Self::Quickwit { delay, .. } => delay.0.0,
-        }
-    }
-
-    pub(crate) const fn lookback_max(&self) -> Duration {
-        match self {
-            Self::Openobserve { lookback_max, .. } | Self::Quickwit { lookback_max, .. } => {
-                lookback_max.0.0
-            }
-        }
-    }
-
-    pub(crate) const fn timeout(&self) -> Duration {
-        match self {
-            Self::Openobserve { timeout, .. } | Self::Quickwit { timeout, .. } => timeout.0.0,
-        }
-    }
-}
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MeteringProblem {
     #[error("metering.budgets entry #{entry} names an agent no route serves")]
@@ -213,16 +138,15 @@ pub enum MeteringProblem {
     PeriodTooShort { agent: String, meter: usize },
     #[error("metering budget for {agent:?}: meter {meter} has a period longer than 366 days")]
     PeriodTooLong { agent: String, meter: usize },
-    #[error("metering.restore reads records this gateway never exports; add a telemetry block")]
-    RestoreWithoutTelemetry,
-    #[error("metering.restore timeout must be greater than zero")]
-    ZeroRestoreTimeout,
+    #[error(
+        "metering.restore was removed. Delete it and set sessions.durable.path: the durable store keeps what each budget has spent"
+    )]
+    RetiredRestore,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedMetering {
     pub budgets: Vec<ResolvedBudget>,
-    pub restore: Option<RestoreConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,7 +160,6 @@ pub(crate) fn resolve(
     config: Option<MeteringConfig>,
     agents: &BTreeSet<String>,
     models: &BTreeSet<String>,
-    telemetry: bool,
     problems: &mut Vec<MeteringProblem>,
 ) -> ResolvedMetering {
     let Some(config) = config else {
@@ -288,18 +211,10 @@ pub(crate) fn resolve(
             });
         }
     }
-    if let Some(restore) = &config.restore {
-        if !telemetry {
-            problems.push(MeteringProblem::RestoreWithoutTelemetry);
-        }
-        if restore.timeout().is_zero() {
-            problems.push(MeteringProblem::ZeroRestoreTimeout);
-        }
+    if config.retired_restore.is_some() {
+        problems.push(MeteringProblem::RetiredRestore);
     }
-    ResolvedMetering {
-        budgets,
-        restore: config.restore,
-    }
+    ResolvedMetering { budgets }
 }
 
 fn spec(
@@ -382,10 +297,7 @@ fn spec(
     spec
 }
 
-pub(crate) fn build(
-    resolved: &ResolvedMetering,
-    now: dekopon_model_token_governor::Clock,
-) -> Metering {
+pub(crate) fn build(resolved: &ResolvedMetering, now: Clock) -> Metering {
     let since = now();
     let budgets = resolved
         .budgets
@@ -399,11 +311,30 @@ pub(crate) fn build(
             )
         })
         .collect();
-    let metering = Metering::new(budgets, now);
-    if resolved.restore.is_some() {
-        metering.begin_restore();
-    }
-    metering
+    Metering::new(budgets, now)
+}
+
+pub(crate) fn at_boot(
+    resolved: &ResolvedMetering,
+    now: Clock,
+    durable: Option<Arc<DurableStore>>,
+) -> Result<Metering, StoreError> {
+    let metering = build(resolved, now);
+    let Some(store) = durable else {
+        return Ok(metering);
+    };
+    let (openings, rows) = store.restore_spend(&metering)?;
+    metering.restore(&openings, &rows);
+    let settling = Arc::clone(&store);
+    Ok(metering.with_ledger(Ledger {
+        admitted: Box::new(move |call| store.call_admitted(call).map_err(|StoreFailed| Unsaved)),
+        settled: Box::new(move |row, at, tokens| {
+            match settling.call_settled(row, at, tokens) {
+                // The store has already sent a failure's cause to the watch that stops the gateway.
+                Ok(()) | Err(StoreFailed) => {}
+            }
+        }),
+    }))
 }
 
 impl ModelConfig {
@@ -436,6 +367,15 @@ impl ModelConfig {
     }
 }
 
+pub(crate) enum Reports {
+    Answering(Arc<crate::progress::ProgressAdapter>),
+    Listening(Arc<crate::progress::ProgressAdapter>),
+    Helping {
+        progress: Option<Arc<dyn dekopon_agent::ProgressSink>>,
+        tally: Arc<crate::progress::Tally>,
+    },
+}
+
 pub(crate) struct ChatProviderGovernor {
     inner: SharedModel,
     metering: Arc<Metering>,
@@ -443,7 +383,7 @@ pub(crate) struct ChatProviderGovernor {
     reserve: Tokens,
     hint: InputHint,
     seen: AtomicUsize,
-    progress: Option<Arc<crate::progress::ProgressAdapter>>,
+    reports: Option<Reports>,
 }
 
 impl ChatProviderGovernor {
@@ -452,11 +392,11 @@ impl ChatProviderGovernor {
         metering: &Arc<Metering>,
         agent: &AgentId,
         model: &ModelConfig,
-        progress: Option<Arc<crate::progress::ProgressAdapter>>,
+        reports: Option<Reports>,
     ) -> SharedModel {
         Arc::new(Self {
             inner,
-            progress,
+            reports,
             metering: Arc::clone(metering),
             call: Call {
                 agent: agent.clone(),
@@ -484,7 +424,7 @@ impl ChatModel for ChatProviderGovernor {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        let seen = self.seen.swap(messages.len(), Ordering::Relaxed);
+        let seen = self.seen.load(Ordering::Relaxed);
         let fresh = messages.get(seen..).unwrap_or(messages);
         let estimate = Estimate::from_sizes(
             Sizes {
@@ -518,18 +458,28 @@ impl ChatModel for ChatProviderGovernor {
                 metering: &self.metering,
                 call: &self.call,
                 estimate,
-                report: &|outcome, wait| {
-                    if let Some(progress) = &self.progress {
-                        progress.attempt(outcome, wait, options.effort);
+                report: &|outcome, timing, wait| match &self.reports {
+                    Some(Reports::Answering(progress)) => {
+                        progress.attempt(outcome, timing, wait, options.effort);
                     }
+                    Some(Reports::Listening(progress)) => progress.listened(outcome, timing),
+                    Some(Reports::Helping { progress, tally }) => {
+                        tally.call(outcome, timing);
+                        if let Some(progress) = progress {
+                            progress.helper_model(timing.duration);
+                        }
+                    }
+                    None => {}
                 },
             },
         );
         if let Ok(AssistantTurn {
             usage: Some(usage), ..
         }) = &result
+            && usage.input_tokens.is_some()
         {
             self.hint.observe(usage);
+            self.seen.store(messages.len(), Ordering::Relaxed);
         }
         result
     }
@@ -963,6 +913,97 @@ mod tests {
         assert_eq!(inner.emitted(), 0);
     }
 
+    #[test]
+    fn a_call_after_a_refused_one_still_counts_everything_the_refused_one_added() {
+        use dekopon_model::model::Spending;
+
+        struct ReportsOnce(AtomicUsize);
+        impl ChatModel for ReportsOnce {
+            fn complete(
+                &self,
+                _: &[ModelMessage],
+                _: &[ModelTool],
+                _: &CompletionOptions,
+                _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+            ) -> Result<AssistantTurn, InferenceError> {
+                let first = self.0.fetch_add(1, Ordering::Relaxed) == 0;
+                Ok(turn(first.then(|| ModelUsage {
+                    input_tokens: Some(50_000),
+                    output_tokens: Some(0),
+                    ..ModelUsage::default()
+                })))
+            }
+        }
+
+        let meter = metering(LIMIT);
+        let model = governed(Arc::new(ReportsOnce(AtomicUsize::new(0))), &meter);
+        let ask = |messages: &[ModelMessage], spending| {
+            model.complete(
+                messages,
+                &[],
+                &CompletionOptions::default().with_spending(spending),
+                &mut |_| ControlFlow::Continue(()),
+            )
+        };
+        let mut messages = vec![ModelMessage::user("review")];
+        ask(&messages, Spending::WithinBudget).unwrap();
+        messages.push(ModelMessage::user("x".repeat(120_000)));
+        let Err(InferenceError::OverBudget(refusal)) = ask(&messages, Spending::WithinBudget)
+        else {
+            panic!("the second call does not fit")
+        };
+        messages.push(ModelMessage::user("wrap up"));
+        ask(&messages, Spending::PastLimit).unwrap();
+        let input = refusal.requested.0 - super::tests::model().output_reserve().0;
+        assert!(used(&meter) >= 50_000 + input, "{} {input}", used(&meter));
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_call_past_the_limit_is_charged_and_not_refused() {
+        use dekopon_model::{
+            blocking::BlockingModel, inference::ModelClient, model::Spending, openai::OpenAiClient,
+        };
+        use dekopon_test_support::LoopbackServer;
+
+        let server = LoopbackServer::sequence(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"found\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9}}\n\n",
+                "data: [DONE]\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ]);
+        let timeout = Duration::from_secs(30);
+        let client = OpenAiClient::new(server.url(), "fixture", None, timeout, &[]).unwrap();
+        let inner = BlockingModel::new(
+            Arc::new(ModelClient::OpenAiCompatible(client)),
+            tokio::runtime::Handle::current(),
+            tokio::sync::watch::channel(false).1,
+            timeout,
+        );
+        let meter = metering(10);
+        let model = governed(Arc::new(inner), &meter);
+        let turn = tokio::task::spawn_blocking(move || {
+            model.complete(
+                &[ModelMessage::user("wrap up")],
+                &[],
+                &CompletionOptions::default().with_spending(Spending::PastLimit),
+                &mut |_| ControlFlow::Continue(()),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(turn.content.as_deref(), Some("found"));
+        assert!(used(&meter) >= 109);
+        assert_eq!(server.recorded().len(), 2);
+        server.join();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_silent_attempt_settles_usage_before_retry_admission() {
         use dekopon_model::{
@@ -1249,7 +1290,6 @@ mod tests {
             Some(config),
             &BTreeSet::from(["reviewer".to_owned()]),
             &BTreeSet::from(["local".to_owned()]),
-            false,
             &mut problems,
         );
         assert_eq!(problems, []);
@@ -1263,17 +1303,6 @@ mod tests {
             }
         );
         assert_eq!(resolved.budgets[0].meters.len(), 5);
-        let restore = parse(
-            "restore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9, delay: 45s, timeout: 3s}",
-        )
-        .unwrap()
-        .restore
-        .unwrap();
-        assert_eq!(restore.delay(), Duration::from_secs(45));
-        assert_eq!(restore.timeout(), Duration::from_secs(3));
-        assert!(
-            parse("restore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9, delayMs: 30000}").is_err()
-        );
         assert!(
             parse(
                 "budgets: {reviewer: {meters: [{kind: rolling, limit: 1, period: 5h, extra: 1}]}}"
@@ -1289,7 +1318,7 @@ mod tests {
     #[test]
     fn every_metering_problem_is_reported_at_once() {
         let config = parse(
-            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 10, period: 5h}]\n  idle:\n    meteredModels: []\n    meters: []\n  reviewer:\n    meteredModels: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9, timeout: 0s}\n",
+            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 10, period: 5h}]\n  idle:\n    meteredModels: []\n    meters: []\n  reviewer:\n    meteredModels: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9}\n",
         )
         .unwrap();
         let mut problems = Vec::new();
@@ -1297,7 +1326,6 @@ mod tests {
             Some(config),
             &BTreeSet::from(["idle".to_owned(), "reviewer".to_owned()]),
             &BTreeSet::from(["local".to_owned()]),
-            false,
             &mut problems,
         );
         assert_eq!(
@@ -1331,8 +1359,7 @@ mod tests {
                     agent: "reviewer".to_owned(),
                     meter: 3
                 },
-                MeteringProblem::RestoreWithoutTelemetry,
-                MeteringProblem::ZeroRestoreTimeout,
+                MeteringProblem::RetiredRestore,
             ]
         );
     }

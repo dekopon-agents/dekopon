@@ -16,8 +16,7 @@ pub fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .map_or("picker", |session| session.agent.as_str());
     // A single overflowing line used to clip off the live-effects warning at 80 columns.
     // Keep that warning on its own first row; identity and scope have bounded separate rows.
-    let [warning, model, context, identity, scope] = Layout::vertical([
-        Constraint::Length(1),
+    let [warning, context, identity, scope] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -26,10 +25,6 @@ pub fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     .areas(area);
     for (row, label) in [
         (warning, "LIVE PROVIDERS — effects are real".to_owned()),
-        (
-            model,
-            format!("model ({}): {}", app.model_source.label(), app.model),
-        ),
         (
             context,
             format!(
@@ -91,24 +86,14 @@ pub fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
     frame.render_widget(Paragraph::new(Line::from(notice)), left);
 
-    // The subject and the credential file decide what a session may do and whose token it spends.
-    // Both are resolved rather than typed, so both are on screen rather than in an operator's head.
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            format!(
-                "{} · {}",
-                app.subject,
-                credential_label(&app.credential_path)
-            ),
+            app.subject.as_str(),
             Style::default().fg(Theme::FORGOTTEN),
         )))
         .alignment(Alignment::Right),
         right,
     );
-}
-
-fn credential_label(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 pub fn draw_help(frame: &mut Frame<'_>) {
@@ -185,7 +170,7 @@ pub fn error_max_scroll(app: &App) -> u16 {
     let (width, height) = app.shell_viewport;
     // The pane spans the whole frame less its top and bottom rules.
     let rows = error_paragraph(app).line_count(width.saturating_add(2).max(1));
-    let visible = usize::from(height.saturating_add(9));
+    let visible = usize::from(height.saturating_add(8));
     u16::try_from(rows.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
 

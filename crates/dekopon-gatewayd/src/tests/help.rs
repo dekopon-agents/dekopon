@@ -109,6 +109,8 @@ async fn the_first_request_and_shell_share_the_bounded_page_for_each_grant() {
             .find(|tool| tool.name == "bash")
             .unwrap()
             .description;
+        assert!(description.contains("`> NAME` files last one script."));
+        assert_eq!(description.contains("fs put"), sender == 7);
         let suffix = if sender == 7 {
             assert!(!description.contains("not granted in this chat"));
             ""

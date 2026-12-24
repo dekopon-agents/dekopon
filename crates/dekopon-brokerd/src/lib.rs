@@ -60,8 +60,8 @@ use thiserror::Error;
 pub use config::{
     AgentBindingConfig, AssetsConfig, BrokerChanges, BrokerdConfig, CONFIG_API_VERSION,
     ConfigApiVersion, ConfigError, HostLimitsConfig, ManagedProviderSetConfig, PeerIdentity,
-    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredCredentialKey, ServerLimitsConfig,
-    StorageConfig, TelemetryConfig,
+    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredKey, RetiredRemedy,
+    ServerLimitsConfig, StorageConfig, TelemetryConfig,
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
@@ -179,13 +179,13 @@ async fn serve<F>(
     config_path: impl AsRef<Path>,
     shutdown: F,
     deadline: ShutdownDeadline,
-    lock_poll: Duration,
+    poll: Duration,
 ) -> Result<(), BrokerdError>
 where
     F: Future<Output = ()> + Send,
 {
-    serve_with_reload(config_path, shutdown, deadline, |lock, uid| {
-        lock.map(|lock| self_reload::watch_lock(lock, uid, lock_poll))
+    serve_with_reload(config_path, shutdown, deadline, poll, |lock, uid| {
+        lock.map(|lock| self_reload::watch_lock(lock, uid, poll))
     })
     .await
 }
@@ -194,6 +194,7 @@ async fn serve_with_reload<F, S, R>(
     config_path: impl AsRef<Path>,
     shutdown: F,
     deadline: ShutdownDeadline,
+    poll: Duration,
     seed: S,
 ) -> Result<(), BrokerdError>
 where
@@ -234,10 +235,12 @@ where
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
     let open_connections = server.open_connections();
+    let allowance = server.call_allowance();
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
     coordination.active().ready.policy_loaded();
     tracing::info!(event = "broker_started", "broker.started");
     let mut reload = tokio::task::JoinSet::new();
+    reload.spawn(self_reload::poll(Arc::clone(&coordination), poll));
     if let Some(task) = seed(provider_lock, uid) {
         reload.spawn(task);
     }
@@ -250,6 +253,7 @@ where
                 &mut reload,
                 open_connections,
                 limits.shutdown_grace,
+                &allowance,
             ) => reload_stop = ended,
         }
         deadline.start(limits.shutdown_grace);
@@ -353,7 +357,6 @@ pub struct CheckReport {
     pub warnings: Vec<StartupWarning>,
     pub policy_digest: Option<String>,
     pub identity_digest: Option<String>,
-    pub continuity: Option<dekopon_broker::ContinuityReport>,
     pub access: Option<AccessComparison>,
     pub credential_access: Option<CredentialAccess>,
     private_sources: Vec<PathBuf>,
@@ -471,8 +474,11 @@ pub struct AccessSnapshot {
     pub peers: BTreeMap<u32, MappedPeer>,
 }
 
-pub async fn check_access(path: &Path) -> Result<AccessSnapshot, BrokerdError> {
-    let (loaded, report) = load_candidate(path, Mode::Access).await;
+pub async fn check_access(
+    path: &Path,
+    store: Option<&Path>,
+) -> Result<AccessSnapshot, BrokerdError> {
+    let (loaded, report) = load_candidate(path, Mode::Access { store }).await;
     if !report.problems.is_empty() {
         return Err(BrokerdError::from_problems(report.problems));
     }
@@ -556,7 +562,9 @@ enum Mode<'a> {
         materialized: bool,
     },
     Diff,
-    Access,
+    Access {
+        store: Option<&'a Path>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -585,24 +593,6 @@ struct Candidate {
     snapshot: config::ConfigSnapshot,
 }
 
-impl Candidate {
-    fn generation(&self, outcome: GenerationOutcome, files: &[ConfigFile]) -> Generation {
-        Generation {
-            digest: self.digest.clone(),
-            files: files.to_vec(),
-            outcome,
-        }
-    }
-}
-
-fn refused_generation(digest: &str) -> Generation {
-    Generation {
-        digest: digest.to_owned(),
-        files: Vec::new(),
-        outcome: GenerationOutcome::Refused,
-    }
-}
-
 enum Loaded {
     Candidate(Box<Candidate>),
     Unchanged(Vec<ConfigFile>),
@@ -611,34 +601,19 @@ enum Loaded {
 
 struct Coordination {
     config_path: PathBuf,
-    loading: dekopon_concurrency::Semaphore<dekopon_concurrency::Backpressure>,
+    rotations: tokio::sync::watch::Sender<()>,
     state: dekopon_concurrency::Mutex<GenerationState>,
 }
 
 struct GenerationState {
     active: Arc<Candidate>,
     active_files: Arc<[ConfigFile]>,
-    prepared: Option<(u32, Arc<Candidate>, Arc<Candidate>)>,
-    discarded_record_markers: secrets::DiscardedRecordMarkers,
     reported: Option<RawCandidate>,
     rejected: Option<RawCandidate>,
     retired_credentials: Vec<std::sync::Weak<dekopon_model_auth::chatgpt::CredentialFile>>,
 }
 
 impl GenerationState {
-    fn generation(&self, outcome: GenerationOutcome) -> Generation {
-        self.active.generation(outcome, &self.active_files)
-    }
-
-    fn discard_prepared(&mut self) {
-        if let Some((_, _, previous)) = self.prepared.take() {
-            previous
-                .ready
-                .scheduled
-                .retain_discarded_record_markers(&mut self.discarded_record_markers);
-        }
-    }
-
     fn unreported(&mut self, raw: RawCandidate) -> bool {
         self.reported.replace(raw) != Some(raw)
     }
@@ -666,16 +641,16 @@ impl GenerationState {
 impl Coordination {
     fn new(config_path: PathBuf, active: Candidate) -> Self {
         active.ready.scheduled.log_chatgpt_loads(None);
+        let rotations = tokio::sync::watch::Sender::new(());
+        active.ready.scheduled.count_rotations(&rotations);
         Self {
             config_path,
-            loading: dekopon_concurrency::Semaphore::backpressure("broker.generation_load", 1),
+            rotations,
             state: dekopon_concurrency::Mutex::new(
                 "broker.generation",
                 GenerationState {
                     active_files: Arc::clone(&active.files),
                     active: Arc::new(active),
-                    prepared: None,
-                    discarded_record_markers: secrets::DiscardedRecordMarkers::default(),
                     reported: None,
                     rejected: None,
                     retired_credentials: Vec::new(),
@@ -699,6 +674,8 @@ impl Coordination {
         for credential in credentials {
             credential.drain().await;
         }
+        // An endpoint may already have spent the old token, so the new one is saved before exit.
+        self.rotations.closed().await;
     }
 
     fn active(&self) -> Arc<Candidate> {
@@ -709,23 +686,17 @@ impl Coordination {
         self.state.lock().owned_by(uid)
     }
 
-    async fn prepare(&self, expected_active: &str, uid: u32) -> Generation {
-        let Ok(_permit) = self.loading.acquire().await else {
-            return self.state.lock().generation(GenerationOutcome::Refused);
-        };
-        let active = {
-            let state = self.state.lock();
-            if state.active.digest != expected_active
-                || !state.owned_by(uid)
-                || state
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|(owner, _, _)| *owner != uid)
-            {
-                return state.generation(GenerationOutcome::Refused);
-            }
-            Arc::clone(&state.active)
-        };
+    fn observed(&self) -> Generation {
+        let state = self.state.lock();
+        Generation {
+            digest: state.active.digest.clone(),
+            files: state.active_files.to_vec(),
+            outcome: GenerationOutcome::Active,
+        }
+    }
+
+    async fn reload(&self) {
+        let active = self.active();
         let (loaded, report) = load_candidate(&self.config_path, Mode::Reload(&active)).await;
         let Some(loaded) = loaded else {
             let entries = report
@@ -771,60 +742,36 @@ impl Coordination {
                     );
                 }
             }
-            return state.generation(GenerationOutcome::Refused);
+            return;
         };
-        let next = {
-            let mut state = self.state.lock();
-            if !Arc::ptr_eq(&state.active, &active)
-                || !state.owned_by(uid)
-                || state
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|(owner, _, _)| *owner != uid)
-            {
-                return state.generation(GenerationOutcome::Refused);
-            }
-            state.reported = None;
-            state.discard_prepared();
-            match loaded {
-                Loaded::Unchanged(files) => {
-                    if *state.active_files != files {
-                        state.active_files = files.into();
-                    }
-                    state.record_recovery();
-                    return state.generation(GenerationOutcome::Active);
+        let next = match loaded {
+            Loaded::Unchanged(files) => {
+                let mut state = self.state.lock();
+                state.reported = None;
+                if *state.active_files != files {
+                    state.active_files = files.into();
                 }
-                Loaded::Diff(_) => return state.generation(GenerationOutcome::Refused),
-                Loaded::Candidate(next) => {
-                    next.ready.scheduled.inherit_record_markers(
-                        &active.ready.scheduled,
-                        &state.discarded_record_markers,
-                    );
-                    let next = Arc::<Candidate>::from(next);
-                    state.prepared = Some((uid, active, Arc::clone(&next)));
-                    next
-                }
+                state.record_recovery();
+                return;
             }
+            Loaded::Diff(_) => return,
+            Loaded::Candidate(next) => Arc::<Candidate>::from(next),
         };
+        for warning in &report.warnings {
+            if let StartupWarning::SecretLint(_) = warning {
+                warning.log();
+            }
+        }
+        next.ready
+            .scheduled
+            .inherit_record_markers(&active.ready.scheduled);
+        next.ready.scheduled.count_rotations(&self.rotations);
         next.ready
             .scheduled
             .inspect_records(Some(&next.digest))
             .await;
-        next.generation(GenerationOutcome::Prepared, &next.files)
-    }
-
-    fn commit(&self, digest: &str, uid: u32) -> Generation {
         let mut state = self.state.lock();
-        if !state.owned_by(uid) {
-            return refused_generation(digest);
-        }
-        let Some((owner, base, next)) = state.prepared.take() else {
-            return refused_generation(digest);
-        };
-        if owner != uid || next.digest != digest || !Arc::ptr_eq(&base, &state.active) {
-            state.prepared = Some((owner, base, next));
-            return refused_generation(digest);
-        }
+        state.reported = None;
         let categories = state.active.snapshot.changed_categories(&next.snapshot);
         state
             .retired_credentials
@@ -843,32 +790,16 @@ impl Coordination {
             .active
             .ready
             .scheduled
-            .log_chatgpt_loads(Some(&base.ready.scheduled));
+            .log_chatgpt_loads(Some(&active.ready.scheduled));
         state.active.ready.policy_loaded();
         tracing::info!(
             event = "broker_reload_applied",
-            generation.digest = digest,
+            generation.digest = %state.active.digest,
             category.count = categories.len(),
             categories = %categories.join(","),
             "broker.reload.applied"
         );
         state.record_recovery();
-        state.generation(GenerationOutcome::Applied)
-    }
-
-    fn abort(&self, digest: &str, uid: u32) -> Generation {
-        let mut state = self.state.lock();
-        if state.owned_by(uid)
-            && let Some((owner, _, next)) = &state.prepared
-            && *owner == uid
-            && next.digest == digest
-        {
-            let reply = next.generation(GenerationOutcome::Aborted, &next.files);
-            state.discard_prepared();
-            reply
-        } else {
-            refused_generation(digest)
-        }
     }
 }
 
@@ -880,7 +811,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let mut report = CheckReport {
         materialized: match &mode {
             Mode::Check { materialized, .. } => *materialized,
-            Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
+            Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access { .. } => false,
         },
         ..CheckReport::default()
     };
@@ -892,7 +823,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 .as_ref()
                 .is_some_and(|providers| providers.verification == ProviderVerification::Relaxed)
         }
-        Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
+        Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access { .. } => false,
     };
     if relaxed {
         for stage in [Stage::Providers, Stage::Workflows] {
@@ -913,8 +844,8 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             locked_providers: active.locked_providers.as_deref(),
             provider_lock: active.provider_lock.as_ref(),
         },
-        Mode::Check { .. } => LoadMode::Check,
-        Mode::Diff | Mode::Access => LoadMode::Diff,
+        Mode::Check { .. } | Mode::Access { store: Some(_) } => LoadMode::Check,
+        Mode::Diff | Mode::Access { store: None } => LoadMode::Diff,
     };
     let essential = match &mode {
         Mode::Check {
@@ -927,7 +858,9 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 None
             }
         },
-        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access => None,
+        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access { .. } => {
+            None
+        }
     };
     let mut provider_lock_file = None;
     let Some(mut config) = (match config::load_in(config_path, uid, load_mode).await {
@@ -961,7 +894,32 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let (providers_resolved, residents) = match mode {
         Mode::Boot => (true, Residents::Open),
         Mode::Reload(active) => (true, Residents::Borrow(active)),
-        Mode::Diff | Mode::Access => (true, Residents::Check(CheckStorage::ReadOnly)),
+        Mode::Diff | Mode::Access { store: None } => {
+            (true, Residents::Check(CheckStorage::ReadOnly))
+        }
+        Mode::Access {
+            store: Some(directory),
+        } => {
+            let store = directory.join(PROVIDER_STORE_DIRECTORY);
+            let sources = if config.providers.is_empty() {
+                provider_manager::load_locked_sources(
+                    &directory.join(PROVIDER_LOCK_FILE),
+                    &store,
+                    uid,
+                )
+                .await
+                .map_err(BrokerdError::ProviderSet)
+            } else {
+                Err(BrokerdError::ProviderSetUnused)
+            };
+            let resolved = keep(&mut report.problems, sources)
+                .map(|sources| config.use_locked(sources, &store))
+                .is_some();
+            // The check may have run another build, whose compiled artifacts this one cannot read.
+            config.host_options.compiled_cache_mode =
+                dekopon_broker_host::CompiledCacheMode::Publisher;
+            (resolved, Residents::Check(CheckStorage::ReadOnly))
+        }
         Mode::Check { providers, .. } => {
             if config.identities.is_empty() {
                 report.warnings.push(StartupWarning::IdentitiesRequired);
@@ -993,14 +951,8 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 (true, Some(providers)) => {
                     provider_lock_file = Some(providers.store.join(PROVIDER_LOCK_FILE));
                     match resolve_provider_set(providers, uid, &mut report).await {
-                        Ok((sources, cwasm_dir)) => {
-                            config.host_options.cwasm_dir =
-                                (!config.compile_on_load).then_some(cwasm_dir);
-                            config.providers = sources
-                                .iter()
-                                .map(|source| source.path().to_path_buf())
-                                .collect();
-                            config.locked_providers = Some(sources);
+                        Ok((sources, store)) => {
+                            config.use_locked(sources, &store);
                             true
                         }
                         Err(error) => {
@@ -1142,6 +1094,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         frame: frame_limits,
         max_connections: config.server_limits.max_connections,
         shutdown_grace: config.server_limits.shutdown_grace(),
+        call_allowance: config.call_allowance,
     };
     let socket_path = std::mem::take(&mut config.socket_path);
     let provider_lock = config.provider_lock.take();
@@ -1202,13 +1155,27 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         (Err(_), Some(_)) => report.skipped(Stage::Workflows),
         (Ok(_) | Err(_), None) => {}
     }
-    report.problems.extend(
-        report
-            .credential_access
-            .iter()
-            .flat_map(|access| access.warnings.iter().cloned())
-            .map(BrokerdError::CredentialAccess),
-    );
+    let found = report
+        .credential_access
+        .iter()
+        .flat_map(|access| access.warnings.iter().cloned())
+        .collect::<Vec<_>>();
+    for warning in found {
+        match warning {
+            CredentialWarning::Refused { .. } => {
+                report
+                    .warnings
+                    .push(StartupWarning::RefusedCommand(warning));
+            }
+            CredentialWarning::Unlisted { .. }
+            | CredentialWarning::Unbound { .. }
+            | CredentialWarning::UnknownAgent { .. } => {
+                report
+                    .problems
+                    .push(BrokerdError::CredentialAccess(warning));
+            }
+        }
+    }
     match prepared {
         Ok(ready) if report.problems.is_empty() => {
             let digest = match digest {
@@ -1570,6 +1537,7 @@ impl RawCandidate {
 }
 
 const PROVIDER_LOCK_FILE: &str = "providers.lock.yaml";
+const PROVIDER_STORE_DIRECTORY: &str = "store";
 
 async fn resolve_provider_set(
     providers: CheckProviders,
@@ -1589,7 +1557,7 @@ async fn resolve_provider_set(
         }
     }
     let lock_file = providers.store.join(PROVIDER_LOCK_FILE);
-    let store = providers.store.join("store");
+    let store = providers.store.join(PROVIDER_STORE_DIRECTORY);
     let manager = ProviderManager::new(ProviderManagerOptions {
         paths: ProviderManagerPaths {
             provider_set: Some(providers.provider_set),
@@ -1641,7 +1609,7 @@ async fn resolve_provider_set(
     let sources = provider_manager::load_locked_sources(&lock_file, &store, uid)
         .await
         .map_err(BrokerdError::ProviderSet)?;
-    Ok((sources, store.join("cwasm")))
+    Ok((sources, store))
 }
 
 fn scratch_host(
@@ -1699,6 +1667,7 @@ struct Ready {
     identities: BTreeMap<u32, MappedPeer>,
     registry: BrokerProviderRegistry,
     credential_access: Option<CredentialAccess>,
+    secrets_unchecked: bool,
 }
 
 impl Ready {
@@ -1935,7 +1904,7 @@ async fn prepare(
     else {
         return Err(problems);
     };
-    if secrets_unchecked && listed_secrets(&config.agents).next().is_some() {
+    if secrets_unchecked {
         report.warnings.push(StartupWarning::CredentialsUnchecked);
     }
     let constraints = ConstraintCatalog::new(constraint_sets)
@@ -1989,16 +1958,7 @@ async fn prepare(
                 BrokerdError::Broker(error)
             }]
         })?;
-    let broker = match config.chat_memory {
-        Some(memory) => broker
-            .with_chat_memory(memory)
-            .map_err(|error| vec![BrokerdError::Broker(error)])?,
-        None => broker,
-    };
-    report.continuity = broker
-        .continuity_report()
-        .filter(|_| !secrets_unchecked)
-        .cloned();
+    let broker = broker.with_chat_memory(config.chat_memory);
     let mut identities = BTreeMap::new();
     for identity in config.identities {
         identities.insert(
@@ -2033,6 +1993,7 @@ async fn prepare(
         identities,
         registry: shared_registry,
         credential_access,
+        secrets_unchecked,
     })
 }
 
@@ -2152,13 +2113,15 @@ pub enum StartupWarning {
     #[error("{0}")]
     Broker(dekopon_broker::StartupWarning),
     #[error(
-        "the secret map is unreadable here, so no agent's credentials were checked against its bindings"
+        "the secret map is unreadable here, so no login was checked against its bindings, for an agent or a workflow step"
     )]
     CredentialsUnchecked,
     #[error("policy {policy} names secret {secret}; boot requires it in secretMapPath")]
     SecretRequired { policy: String, secret: String },
     #[error("{0}")]
     SecretLint(String),
+    #[error("{0}")]
+    RefusedCommand(CredentialWarning),
     #[error("no identities; boot requires them, from a fragment or the chart's peers.yaml")]
     IdentitiesRequired,
     #[error("{stage} not checked: a stage it needs failed")]
@@ -2208,6 +2171,11 @@ impl StartupWarning {
             Self::SecretLint(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "secret-lint" },
+                "{warning}"
+            ),
+            Self::RefusedCommand(warning) => dekopon_core::warn_event!(
+                target: "dekopon_brokerd::audit",
+                { audit.event = "config.startup.warning", reason = warning.reason() },
                 "{warning}"
             ),
             Self::ScopeKinds { .. } => dekopon_core::warn_event!(
@@ -2274,10 +2242,9 @@ fn validate_capability_responses(
         capabilities,
         command_words,
         command_word_help,
-        broker.chat_memory_ceiling(),
         broker.principal_ceiling(),
     )
-    .with_continuity_policy(broker.chat_memory().continuity_policy())
+    .with_continuity_policy(broker.chat_memory().continuity_policy)
     .with_github_login(
         github_logins
             .values()
@@ -2395,12 +2362,14 @@ pub enum BrokerdError {
     #[error("configuration validation did not complete for {}", path.display())]
     DiffIncomplete { path: PathBuf },
     #[error(
-        "the configured providerSet lock and store are both absent; sync the providers before checking access"
+        "the configured providerSet lock and store are both absent; sync the providers, or pass the --store directory `dekopon-brokerd check` filled"
     )]
     MissingProviderArtifacts,
     #[error("the configuration names a providerSet; check it with --provider-set and --store")]
     ProviderSetRequired,
-    #[error("the configuration names provider paths; --provider-set does not apply to it")]
+    #[error(
+        "the configuration names provider paths; --provider-set and --store do not apply to it"
+    )]
     ProviderSetUnused,
     #[error("the provider set could not be resolved")]
     ProviderSet(#[source] ProviderManagerError),
@@ -2447,48 +2416,19 @@ impl BrokerdError {
 
 #[must_use]
 pub fn policy_cause(error: &PolicyBuildError) -> String {
-    let cause = match error {
-        PolicyBuildError::Parse { offsets, .. } if !offsets.is_empty() => {
-            let offsets = offsets
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!("policy source could not be parsed (byte offsets {offsets})");
-        }
-        PolicyBuildError::Parse { .. } => "policy source could not be parsed",
-        PolicyBuildError::Schema { .. } => "policy schema could not be generated",
-        PolicyBuildError::Validation { .. } => "policy set failed strict validation",
-        PolicyBuildError::InvalidRequestShapes { .. } => "invalid request policy shape",
-        PolicyBuildError::UnknownPrincipal { .. } => "policy names an undeclared principal",
-        PolicyBuildError::MalformedPrincipal { .. } => "policy names a malformed principal",
-        PolicyBuildError::UnknownSecret { .. } => "policy names an undeclared secret",
-        PolicyBuildError::MalformedSecret { .. } => "policy names a malformed secret DRN",
-        PolicyBuildError::UnknownGroup { .. } => "policy names a group with no principal members",
-        PolicyBuildError::MalformedGroup { .. } => "policy names a malformed group",
-        PolicyBuildError::UnknownProvider { .. } => "policy names an undeclared provider",
-        PolicyBuildError::UnknownAction { .. } => "policy names an undeclared action",
-        PolicyBuildError::NonCanonicalDrn { .. } => "policy compares a non-canonical DRN",
-        PolicyBuildError::NonCanonicalPattern { .. } => "policy uses a non-canonical DRN pattern",
-        PolicyBuildError::NonCanonicalSecret { .. } => "policy names a non-canonical secret",
-        PolicyBuildError::IdFormSubject { .. } => {
-            "policy compares context.subject with the id form"
-        }
-        PolicyBuildError::ReservedPolicyId { .. } => "policy identifier uses a reserved prefix",
-        PolicyBuildError::UnknownEntityType { .. } => "policy names an unknown entity type",
-        PolicyBuildError::InvalidPolicyId { .. } => "policy has an invalid @id annotation",
-        PolicyBuildError::MissingPolicyId { .. } => "policy is missing an @id annotation",
-        PolicyBuildError::DuplicatePolicyId { .. } => "policy identifier is duplicated",
-        PolicyBuildError::WorldConflicts { .. } => {
-            "policy world has conflicting actions or capabilities"
-        }
-        PolicyBuildError::Entities { .. } => "policy entity store could not be built",
-        PolicyBuildError::Digest { .. } => "policy could not be canonicalized",
-        PolicyBuildError::PolicyTooLarge { .. }
-        | PolicyBuildError::TooManyPolicies { .. }
-        | PolicyBuildError::TemplateUnsupported => return error.to_string(),
+    // Cedar's parse messages quote the policy text, so a parse failure shows only positions.
+    let PolicyBuildError::Parse { offsets, .. } = error else {
+        return error_chain(error);
     };
-    cause.to_owned()
+    if offsets.is_empty() {
+        return "policy source could not be parsed".to_owned();
+    }
+    let offsets = offsets
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("policy source could not be parsed (byte offsets {offsets})")
 }
 
 fn reload_entries(problem: &BrokerdError) -> Vec<String> {
@@ -2506,6 +2446,8 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
         problems.iter().map(ToString::to_string).collect()
     } else if let BrokerdError::Policy { source, .. } = problem {
         vec![policy_cause(source)]
+    } else if let BrokerdError::Broker(_) = problem {
+        vec![error_chain(problem)]
     } else if let BrokerdError::Config(error) = problem {
         vec![format!("{problem}: {error}")]
     } else if let BrokerdError::Secrets(error) = problem {
@@ -2528,7 +2470,11 @@ mod control_reload_tests;
 #[cfg(test)]
 mod credential_tests;
 #[cfg(test)]
+mod login_tests;
+#[cfg(test)]
 mod reload_tests;
+#[cfg(test)]
+mod stopping_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

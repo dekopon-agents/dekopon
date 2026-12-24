@@ -5,10 +5,10 @@ use dekopon_broker_host::{
 };
 use dekopon_broker_protocol::{AskedRequest, Attestation, SendQuestion};
 use dekopon_capability::{ChatSlotValues, HttpConstraints, SecretUseGrant};
-use dekopon_core::{CapabilityId, InvocationId};
+use dekopon_core::{CapabilityId, InvocationId, SecretUse};
 use thiserror::Error;
 
-use crate::{AttestorGrant, AuthenticatedContext, Broker};
+use crate::{AttestorGrant, AuthenticatedContext, Broker, policy_facts};
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("a provider may ask only about its own capabilities")]
@@ -44,32 +44,39 @@ impl Broker {
             return Err(ForeignCapability);
         }
         let (context, refusal) = self.resolve_context(peer, grant, claim);
-        let sender = match refusal {
-            Some(refusal) => Err(refusal.reason),
-            None => self.sender(&context, invocation, &capability),
+        let (senders, reason) = match refusal {
+            Some(refusal) => (Vec::new(), Some(refusal.reason)),
+            None => self.senders(&context, invocation, &capability),
         };
         let asked = requests.len();
-        let passes = match &sender {
-            Ok(sender) => {
-                let ceilings = self.registry.http_ceilings();
-                let rules = RequestRules {
-                    grant: &sender.http,
-                    secret: Some(&sender.secret),
-                    assertion: sender.assertion.as_ref(),
-                    slots: &sender.slots,
-                    ceilings: &ceilings,
-                    authorizer: Some(&sender.authorizer),
-                };
-                requests
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, request)| match rules.check(native(request)) {
+        let ceilings = self.registry.http_ceilings();
+        let rules = senders
+            .iter()
+            .map(|sender| RequestRules {
+                grant: &sender.http,
+                secret: Some(&sender.secret),
+                logins: &[],
+                assertion: sender.assertion.as_ref(),
+                slots: &sender.slots,
+                ceilings: &ceilings,
+                authorizer: Some(&sender.authorizer),
+            })
+            .collect::<Vec<_>>();
+        let passes = requests
+            .into_iter()
+            .enumerate()
+            .map(|(index, request)| {
+                let request = native(request);
+                rules
+                    .iter()
+                    .any(|rules| match rules.check(request.clone()) {
                         Ok(()) => true,
                         Err(error) => {
                             tracing::debug!(
                                 event = "broker_request_would_not_pass",
                                 invocation = %invocation,
                                 capability = %capability,
+                                secret = rules.secret.map(|grant| grant.secret.as_str()),
                                 index,
                                 %error,
                                 "broker.request.would.not.pass"
@@ -77,10 +84,8 @@ impl Broker {
                             false
                         }
                     })
-                    .collect()
-            }
-            Err(_) => vec![false; asked],
-        };
+            })
+            .collect::<Vec<_>>();
         tracing::info!(
             event = "broker_requests_asked",
             invocation = %invocation,
@@ -90,10 +95,29 @@ impl Broker {
             agent = %claim.agent,
             asked,
             passed = passes.iter().filter(|passed| **passed).count(),
-            reason = sender.err(),
+            reason,
             "broker.requests.asked"
         );
         Ok(passes)
+    }
+
+    fn senders(
+        &self,
+        context: &AuthenticatedContext,
+        invocation: &InvocationId,
+        capability: &CapabilityId,
+    ) -> (Vec<Sender>, Option<&'static str>) {
+        // A send without a credential is allowed out, and the store it reaches refuses it.
+        let defaults = self.default_logins(context.actor(), capability);
+        let mut reason = defaults.is_empty().then_some("no-credential");
+        let mut senders = Vec::with_capacity(defaults.len());
+        for login in &defaults {
+            match self.sender(context, invocation, capability, login) {
+                Ok(sender) => senders.push(sender),
+                Err(refused) => reason = reason.or(Some(refused)),
+            }
+        }
+        (senders, reason)
     }
 
     fn sender(
@@ -101,15 +125,12 @@ impl Broker {
         context: &AuthenticatedContext,
         invocation: &InvocationId,
         capability: &CapabilityId,
+        secret_use: &SecretUse,
     ) -> Result<Sender, &'static str> {
         let mut decision = self
             .authorize_invocation(context, capability)
             .map_err(|refusal| refusal.reason)?;
-        // A send without a credential is allowed out, and the store it reaches refuses it.
-        let proposal = self
-            .secret_use_or_default(context.actor(), capability, None)
-            .ok_or("no-credential")?;
-        self.bind_secret_use(context, capability, &mut decision, Some(&proposal))
+        self.bind_secret_use(context, capability, &mut decision, Some(secret_use))
             .map_err(|refusal| refusal.reason)?;
         if let Some(egress) = self.egress_decision(context, capability, &decision.set)
             && !egress.decision.allowed
@@ -124,7 +145,7 @@ impl Broker {
         let assertion = self
             .secrets
             .resolver
-            .control_operations(proposal.secret())
+            .control_operations(&secret_use.secret)
             .map(|operations| {
                 self.control_scope(context, invocation, capability, &secret, operations)
                     .ok_or("secret-authorization")?;
@@ -136,7 +157,9 @@ impl Broker {
             secret,
             assertion,
             slots: decision.slots,
-            authorizer: Arc::new(move |facts: HttpRequestFacts| policy.decide(facts).verdict()),
+            authorizer: Arc::new(move |facts: HttpRequestFacts| {
+                policy.decide(policy_facts(facts)).verdict()
+            }),
         })
     }
 }

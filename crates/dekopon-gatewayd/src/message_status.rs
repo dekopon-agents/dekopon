@@ -4,14 +4,14 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use dekopon_agent::ProgressEvent;
+use dekopon_agent::{CancelSource, ProgressEvent};
 use dekopon_concurrency::Mutex;
 use tokio::{sync::oneshot, time::Instant};
 
-use crate::session::MessageOutcome;
+use crate::{session::MessageOutcome, transport::local::Owed};
 
 mod socket;
-pub(crate) use socket::listen;
+pub(crate) use socket::{GATEWAYS, chats, directory, link_chats, listen};
 pub use socket::{LookupError, lookup};
 
 const RECENT: usize = 1024;
@@ -146,7 +146,7 @@ impl History {
                 history: Arc::clone(self),
                 key,
             }],
-            turn: None,
+            ..Watchers::default()
         })
     }
 
@@ -201,6 +201,17 @@ impl Drop for Receipt {
 pub(crate) struct TurnEnd {
     pub(crate) outcome: MessageOutcome,
     pub(crate) failure: Option<&'static str>,
+    pub(crate) stopped_by: Option<CancelSource>,
+}
+
+impl From<MessageOutcome> for TurnEnd {
+    fn from(outcome: MessageOutcome) -> Self {
+        Self {
+            outcome,
+            failure: None,
+            stopped_by: None,
+        }
+    }
 }
 
 pub(crate) struct TurnWatch {
@@ -208,10 +219,25 @@ pub(crate) struct TurnWatch {
     pub(crate) held: dekopon_concurrency::Permit,
 }
 
+impl TurnWatch {
+    fn end(self, end: TurnEnd) {
+        let Self { answer, held } = self;
+        if answer.send(end).is_err() {
+            tracing::debug!(
+                event = "gateway_turn_watch_closed",
+                outcome = end.outcome.label(),
+                "gateway.turn_watch.closed"
+            );
+        }
+        drop(held);
+    }
+}
+
 #[derive(Default)]
 struct Watchers {
     receipts: Vec<Receipt>,
     turn: Option<TurnWatch>,
+    owed: Vec<Owed>,
 }
 
 #[derive(Clone)]
@@ -236,10 +262,18 @@ impl Tracking {
         Self(Arc::new(Mutex::new("status.watchers", watchers)))
     }
 
-    pub(crate) fn watched(turn: TurnWatch) -> Self {
+    pub(crate) fn watched(turn: TurnWatch, owed: Option<Owed>) -> Self {
         Self::new(Watchers {
-            receipts: Vec::new(),
             turn: Some(turn),
+            owed: owed.into_iter().collect(),
+            ..Watchers::default()
+        })
+    }
+
+    pub(crate) fn owing(owed: Option<Owed>) -> Self {
+        Self::new(Watchers {
+            owed: owed.into_iter().collect(),
+            ..Watchers::default()
         })
     }
 
@@ -250,24 +284,30 @@ impl Tracking {
         watchers
             .receipts
             .extend(incoming.receipts.into_iter().take(available));
-        if watchers.turn.is_none() {
+        watchers.owed.extend(incoming.owed);
+        let joined = if watchers.turn.is_none() {
             watchers.turn = incoming.turn;
+            None
+        } else {
+            incoming.turn
+        };
+        drop(watchers);
+        if let Some(joined) = joined {
+            joined.end(MessageOutcome::Steered.into());
         }
     }
 
-    pub(crate) fn finished(&self, end: TurnEnd) {
+    pub(crate) fn finished(&self, end: impl Into<TurnEnd>) {
+        let end = end.into();
         self.set(Stage::Finished(end.outcome));
-        let turn = self.0.lock().turn.take();
-        if let Some(TurnWatch { answer, held }) = turn {
-            if answer.send(end).is_err() {
-                tracing::debug!(
-                    event = "gateway_turn_watch_closed",
-                    outcome = end.outcome.label(),
-                    "gateway.turn_watch.closed"
-                );
-            }
-            drop(held);
+        let (turn, owed) = {
+            let mut watchers = self.0.lock();
+            (watchers.turn.take(), std::mem::take(&mut watchers.owed))
+        };
+        if let Some(turn) = turn {
+            turn.end(end);
         }
+        drop(owed);
     }
 
     pub(crate) fn set(&self, stage: Stage) {
@@ -306,6 +346,8 @@ impl Tracking {
             | ProgressEvent::RetryAnswered
             | ProgressEvent::ToolStarted { .. }
             | ProgressEvent::ToolFinished { .. }
+            | ProgressEvent::StepStarted { .. }
+            | ProgressEvent::StepFinished { .. }
             | ProgressEvent::Note { .. }
             | ProgressEvent::TextDelta { .. }
             | ProgressEvent::Attachment { .. }

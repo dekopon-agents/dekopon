@@ -1006,6 +1006,55 @@ async fn a_picture_too_large_to_look_at_never_reaches_the_summary_model() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_gif_never_reaches_the_summary_model() {
+    let world = World::new();
+    let gif = world.arrive(&["image/gif"], Some(b"GIF89a"), 1);
+    let script = world.run(&gif, 0, []).await;
+    assert_eq!(script.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(world.slots(&gif, 0), [Slot::Queued]);
+    assert!(matches!(
+        world
+            .store
+            .summary_input(&world.access, gif.arrived[0].number, AssetKind::Image),
+        Err(crate::asset::NotReadable::Gif)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_picture_the_summary_model_cannot_be_shown_never_takes_a_later_pictures_slot() {
+    let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
+    for (mime, bytes) in [
+        ("image/gif", b"GIF89a".to_vec()),
+        ("image/png", vec![1; limit + 1]),
+    ] {
+        let world = World::with_budget(4 * limit);
+        let refused = world.arrive(&[mime], Some(&bytes), 1);
+        let later = world.arrive(&["image/png"], Some(b"pixels"), 1);
+        let (resources, script) = world.resources([Action::Text("caption")]);
+        let mut owned = JoinSet::new();
+        let sender = spawn(
+            resources,
+            2.try_into().unwrap(),
+            1.try_into().unwrap(),
+            &mut owned,
+        );
+        assert_eq!(sender.asset_limit, 1);
+        world.sweep(&sender);
+        idle(&sender).await;
+        assert_eq!(
+            world.slots(&later, 0),
+            [Slot::Generated("caption".into())],
+            "{mime}"
+        );
+        assert_eq!(world.slots(&refused, 0), [Slot::Queued]);
+        assert_eq!(script.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(sender.counts.asset_enqueued.load(Ordering::Relaxed), 1);
+        assert_eq!(sender.counts.asset_deferred.load(Ordering::Relaxed), 0);
+        owned.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn bedrock_summarizes_text_but_never_receives_binary_documents() {
     let world = World::new();
     let pdf = world.arrive(&["application/pdf"], Some(b"%PDF-1.4 report"), 3);

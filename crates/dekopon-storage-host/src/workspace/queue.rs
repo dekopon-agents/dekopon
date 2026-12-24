@@ -534,11 +534,8 @@ impl WorkspaceSession {
     pub fn queue(&mut self, ops: &[Op<'_>]) -> Result<(), QueueError> {
         let first = ops.first().map_or("", Op::path);
         self.writable(first)?;
-        self.charge_call().map_err(|source| QueueError::Limit {
-            path: first.to_owned(),
-            source,
-        })?;
-        let allowance = self.write_allowance();
+        self.note_call();
+        let allowance = self.bounds().write_bytes_per_call;
         let mut bytes = 0u64;
         let mut state = self.roots.lock();
         let mut roots = state.roots.clone();

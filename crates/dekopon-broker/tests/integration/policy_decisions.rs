@@ -102,16 +102,12 @@ async fn the_agent_prompt_gate_is_a_separate_grant() {
             trigger: dekopon_broker::Trigger::Message,
         },
     );
-    let (capabilities, words, help, memory) = broker
+    let (capabilities, words, help) = broker
         .capability_surface(&gateway, Some(&grant), Some(&chat))
         .expect("legacy subject-only attestor remains compatible with chat operations");
     assert!(!capabilities.is_empty());
     assert_eq!(words, ["probe"]);
     assert!(help.contains_key("probe"));
-    assert!(
-        memory.is_none(),
-        "subject-only attestation grants no storage scope"
-    );
 
     let ordinary = request(98, "cli-probe.reverse");
     let (host, mut stdout) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -523,37 +519,6 @@ async fn a_space_can_distinguish_a_persons_message_from_a_wake() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn allowed_space_decisions_commit_to_the_invocation_input() {
-    let broker = space_broker(SPACE_PROMPT,
-        r#"@id("space-capability") permit(principal == Dekopon::Principal::"space", action == Dekopon::Action::"cli-probe.reverse", resource);"#).await;
-    let grant = AttestorGrant { namespaces: None };
-    let claim = channel_claim(
-        ChatTransportKind::Slack,
-        ConversationKind::Channel,
-        "c0123abc",
-        dekopon_broker::Trigger::Message,
-    );
-    let mut digests = Vec::new();
-    for text in ["first", "second"] {
-        let mut proposal = request(400, "cli-probe.reverse");
-        proposal.input = json!({"text": text});
-        let result = broker
-            .invoke(
-                &gateway(),
-                Some(&grant),
-                Some(&claim.bound_to(proposal.id.clone())),
-                proposal,
-                Default::default(),
-            )
-            .await
-            .expect("accounted invocation");
-        digests.push(result.result.evidence[0].digest.clone());
-    }
-    assert_eq!(digests.len(), 2);
-    assert_ne!(digests[0], digests[1]);
-}
-
 #[path = "../common/github.rs"]
 mod github;
 
@@ -661,8 +626,8 @@ async fn github_facts_must_match_the_attested_scope() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_space_wake_or_probe_refuses_a_different_channel_a_dm_a_participant_or_a_message_trigger()
-{
+async fn a_space_wake_probe_or_job_refuses_a_different_channel_a_dm_a_participant_or_a_message_trigger()
+ {
     let broker = space_broker(SPACE_PROMPT, "").await;
     let mut original = channel_claim(
         ChatTransportKind::Slack,
@@ -686,6 +651,7 @@ async fn a_space_wake_or_probe_refuses_a_different_channel_a_dm_a_participant_or
     for trigger in [
         dekopon_broker::Trigger::Wake,
         dekopon_broker::Trigger::Probe,
+        dekopon_broker::Trigger::Job,
     ] {
         original.scope.as_mut().unwrap().trigger = trigger;
         assert!(

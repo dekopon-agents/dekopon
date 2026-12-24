@@ -26,7 +26,7 @@ impl Refill {
             | AssetSourceRef::Discord { .. }
             | AssetSourceRef::Telegram { .. }
             | AssetSourceRef::WhatsApp { .. } => Self::Platform,
-            AssetSourceRef::Generated { .. } => Self::None,
+            AssetSourceRef::Generated { .. } | AssetSourceRef::Local { .. } => Self::None,
         }
     }
 }
@@ -463,10 +463,15 @@ impl Retention {
     }
 
     pub(super) fn resident(&self, digest: &str) -> bool {
+        self.resident_len(digest).is_some()
+    }
+
+    pub(super) fn resident_len(&self, digest: &str) -> Option<usize> {
         self.index
             .files
             .get(digest)
-            .is_some_and(|file| file.resident)
+            .filter(|file| file.resident)
+            .map(|file| file.len)
     }
 
     pub(super) fn refetch(&self, outcome: RefetchOutcome) {

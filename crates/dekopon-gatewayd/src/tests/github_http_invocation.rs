@@ -51,14 +51,12 @@ async fn signed_repo_delivery_reaches_only_its_fresh_broker_authorized_silent_tu
                 vec![capability("repo.read")],
                 vec![],
                 BTreeMap::new(),
-                None,
                 Some("repo-principal".parse().unwrap()),
             ),
             "drn:github:repo:owner:other" => ResponseEnvelope::chat_capabilities(
                 vec![capability("repo.read"), capability("turso.exec")],
                 vec![],
                 BTreeMap::new(),
-                None,
                 Some("other-principal".parse().unwrap()),
             ),
             _ => ResponseEnvelope::error(
@@ -74,6 +72,7 @@ async fn signed_repo_delivery_reaches_only_its_fresh_broker_authorized_silent_tu
             socket_path: broker.socket().to_path_buf(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         Arc::clone(&models),
         4,

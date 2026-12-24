@@ -676,8 +676,8 @@ async fn a_changing_memory_notice_leaves_the_marked_system_prefix_byte_identical
 }
 
 #[tokio::test]
-async fn zero_leading_system_messages_refuses_explicit_cache_before_sending() {
-    let server = MockServer::start(Vec::new());
+async fn an_explicit_cache_request_without_instructions_is_sent_with_only_its_text_marked() {
+    let server = MockServer::start(vec![MockResponse::sse(ANSWER), MockResponse::sse(ANSWER)]);
     let client = client(
         &server,
         Settings {
@@ -688,16 +688,33 @@ async fn zero_leading_system_messages_refuses_explicit_cache_before_sending() {
             ..Default::default()
         },
     );
-    for messages in [
-        vec![],
-        vec![ModelMessage::user("go"), ModelMessage::system("late")],
+    let marked = json!({"role":"user","content":[
+        {"type":"text","text":"go","cache_control":{"type":"ephemeral"}}
+    ]});
+    let notice = "Turns before record 3 are not shown.";
+    for (messages, expected) in [
+        (vec![ModelMessage::user("go")], json!([marked])),
+        (
+            vec![ModelMessage::system(notice), ModelMessage::user("go")],
+            json!([{"role":"system","content":notice}, marked]),
+        ),
     ] {
-        assert!(matches!(
-            generate(&client, &messages).await,
-            Err(InferenceError::InvalidRequest(RequestError::CacheAnchor))
-        ));
+        client
+            .generate(
+                GenerateRequest {
+                    messages: &messages,
+                    tools: &[],
+                    options: &CompletionOptions::default().with_stable_system(0),
+                },
+                &mut |_| ControlFlow::Continue(()),
+                &control(),
+            )
+            .await
+            .unwrap();
+        let requests = server.requests();
+        assert_eq!(request_json(requests.last().unwrap())["messages"], expected);
     }
-    assert!(server.requests().is_empty());
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[tokio::test]
@@ -776,6 +793,7 @@ async fn an_odd_cost_is_skipped_and_never_fails_the_turn() {
             .unwrap();
         assert_eq!(turn.content.as_deref(), Some("ok"));
         assert_eq!(turn.usage.and_then(|usage| usage.total_tokens), Some(4));
+        assert_eq!(turn.usage.and_then(|usage| usage.cost), None);
         assert!(capture.field("usage.cost").is_none());
         assert!(
             capture
@@ -785,6 +803,40 @@ async fn an_odd_cost_is_skipped_and_never_fails_the_turn() {
         assert_eq!(
             capture.field("usage.upstream_inference_cost").as_deref(),
             recorded
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_calls_price_reaches_its_usage_even_from_the_chunk_that_fails_it() {
+    let usage = json!({"prompt_tokens":3,"completion_tokens":1,"total_tokens":4,"cost":0.077_595});
+    for (last, succeeds) in [
+        (json!({"choices":[],"usage":usage}), true),
+        (
+            json!({"error":{"code":500,"message":"broke"},"usage":usage}),
+            false,
+        ),
+    ] {
+        let body = format!(
+            "data: {}\n\ndata: {last}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+        );
+        let server = MockServer::start(vec![MockResponse::sse(&body)]);
+        let attempt = client(&server, Settings::default())
+            .attempt(
+                GenerateRequest {
+                    messages: &[],
+                    tools: &[],
+                    options: &CompletionOptions::default(),
+                },
+                &mut |_| ControlFlow::Continue(()),
+                &control(),
+            )
+            .await;
+        assert_eq!(attempt.result.is_ok(), succeeds);
+        assert_eq!(
+            attempt.usage.unwrap().cost,
+            dekopon_model_token_governor::Cost::from_dollars(0.077_595)
         );
     }
 }
@@ -912,6 +964,111 @@ async fn http_200_errors_keep_numeric_codes_and_exclude_credentials_from_diagnos
         assert!(!format!("{error} {error:?} {}", trace.text()).contains("synthetic-key"));
         requests_have_only_the_authored_headers(&server);
     }
+}
+
+async fn refused(response: MockResponse) -> (InferenceError, String) {
+    let server = MockServer::start(vec![response, MockResponse::sse(ANSWER)]);
+    let client = crate::inference::ModelClient::OpenRouter(client(&server, Settings::default()));
+    let mut call = crate::mock::ModelCall::default();
+    let error = call.run(&client, &control(), &[]).await.unwrap_err();
+    assert_eq!(server.connections(), 1);
+    (error, call.trace.text())
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_error_blamed_on_a_provider_moves_on_and_never_retries_the_same_model() {
+    for (status, metadata, moves) in [
+        (404, json!({"provider_name":"Example AI"}), true),
+        (400, json!({"provider_code":"bad_model"}), true),
+        (422, json!({"provider_code":42}), true),
+        (400, json!({"error_type":"invalid_request"}), false),
+        (
+            400,
+            json!({"provider_name":" ","provider_code":null}),
+            false,
+        ),
+        (400, json!({"provider_name":["Example AI"]}), false),
+        (400, Value::Null, false),
+        (
+            400,
+            json!({"provider_name":"Example AI","reasons":["violence"]}),
+            false,
+        ),
+        (
+            400,
+            json!({"provider_name":"Example AI","error_type":"refusal"}),
+            false,
+        ),
+        (
+            400,
+            json!({"provider_name":"Example AI","error_type":"content_policy_violation"}),
+            false,
+        ),
+        (
+            400,
+            json!({"provider_name":"Example AI","provider_code":"content_filter"}),
+            false,
+        ),
+        (401, json!({"provider_name":"Example AI"}), false),
+        (403, json!({"provider_name":"Example AI"}), false),
+    ] {
+        for code in [json!(status), json!(status.to_string())] {
+            let error = json!({"code":code,"message":"refused","metadata":metadata});
+            for response in [
+                MockResponse::failure(status, json!({"error":error})),
+                MockResponse::sse(&format!("data: {}\n\n", json!({"error":error}))),
+            ] {
+                let (error, _) = refused(response).await;
+                assert_eq!(
+                    error.allows_failover(),
+                    moves,
+                    "{status} {metadata} {error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_error_takes_the_provider_from_its_own_chunk() {
+    for (code, moves) in [
+        (json!(429), true),
+        (json!("401"), false),
+        (json!(403), false),
+    ] {
+        let chunk = json!({
+            "id":"gen-1","object":"chat.completion.chunk","created":1,"model":"vendor/model",
+            "provider":"Example AI",
+            "error":{"code":code,"message":"refused","metadata":{"error_type":"rate_limit_exceeded"}},
+            "choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]
+        });
+        let (error, _) = refused(MockResponse::sse(&format!("data: {chunk}\n\n"))).await;
+        assert_eq!(error.allows_failover(), moves, "{code}");
+        assert_eq!(error.upstream().provider, Some("Example AI"));
+        assert_eq!(error.upstream().error_type, Some("rate_limit_exceeded"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_names_that_are_not_plain_and_short_are_shown_by_length() {
+    let long = "x".repeat(65);
+    let (error, trace) = refused(MockResponse::failure(
+        404,
+        json!({"error":{"code":404,"message":"refused","metadata":{
+            "provider_name":"synthetic-key","provider_code":long,"error_type":"not \"plain\""
+        }}}),
+    ))
+    .await;
+    let upstream = error.upstream();
+    assert_eq!(upstream.provider, Some("[10 bytes of remote text]"));
+    assert_eq!(upstream.code, Some("[65 bytes of remote text]"));
+    assert_eq!(upstream.error_type, Some("[11 bytes of remote text]"));
+    assert_eq!(upstream.router_code.as_deref(), Some("404"));
+    assert!(error.allows_failover());
+    assert!(
+        !trace.contains("synthetic-key") && !trace.contains(&long),
+        "{trace}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1607,4 +1764,45 @@ async fn replayed_reasoning_flushes_pre_model_text_and_streams_before_the_termin
             .get("reasoning_details")
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn blank_reasoning_details_are_not_first_content() {
+    for (delta, content) in [
+        (json!({"role":"assistant","content":""}), false),
+        (
+            json!({"reasoning":"","reasoning_details":[{"type":"reasoning.text","text":""}]}),
+            false,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"}]}),
+            false,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.summary","summary":"First"}]}),
+            true,
+        ),
+        (json!({"reasoning_content":"First"}), true),
+        (
+            json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"run","arguments":""}}]}),
+            true,
+        ),
+    ] {
+        let chunk = json!({"model":"vendor/model","choices":[{"delta":delta}]});
+        let server = MockServer::start(vec![MockResponse::sse(&format!(
+            "data: {chunk}\n\ndata: malformed\n\n"
+        ))]);
+        let mut call = crate::mock::ModelCall::default();
+        call.generate(
+            &crate::inference::ModelClient::OpenRouter(client(&server, Settings::default())),
+            &control(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            call.trace.field("timing.first_content_ms").is_some(),
+            content,
+            "{chunk}"
+        );
+    }
 }

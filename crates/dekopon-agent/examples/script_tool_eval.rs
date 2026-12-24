@@ -805,6 +805,10 @@ impl<I: CapabilityInvoker> ScriptRuntime for Recording<I> {
         self.shell.capability_calls_used()
     }
 
+    fn fs_put_available(&self) -> bool {
+        self.shell.fs_put_available()
+    }
+
     fn command_words(&self) -> Vec<String> {
         self.shell.command_words()
     }
@@ -879,7 +883,9 @@ fn session<I: CapabilityInvoker + Send + 'static>(
     let job = {
         let _entered = runtime.enter();
         offload(move || {
-            let inputs = SessionInputs::new(&instruction, limits).with_system(Some(&system));
+            let inputs = SessionInputs::new(&instruction, limits)
+                .with_system(Some(&system))
+                .without_closing_answer();
             let (result, _captured) = run_prompt_session(&model, &shell, inputs, &history);
             (result, model, shell)
         })
@@ -1051,7 +1057,7 @@ fn main() -> ProcessExit {
     let result = (|| {
         let arguments = Arguments::parse()?;
         let executable = std::env::current_exe().map_err(EvalError::Executable)?;
-        dekopon_shell::set_jq_worker_executable(executable)
+        dekopon_shell::set_worker_executable(executable)
             .map_err(|_already_set| EvalError::JqWorker)?;
         run(&arguments, build_client)
     })();

@@ -77,6 +77,7 @@ use crate::interp::telemetry::StageObservation;
 use dekopon_process::{CallBudget, ExitCode, Limits, ShellThreads, TreeContext, pipe};
 use std::{collections::BTreeMap, os::unix::net::UnixStream, sync::Arc, time::Duration};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod ast;
@@ -86,20 +87,22 @@ mod interp;
 mod job;
 pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
-    JobSeed, JobWait, START_JOB_CAPABILITY,
+    JobSeed, JobWait,
 };
 mod jq_worker;
 mod lexer;
-pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
+pub use jq_worker::{run_jq_worker_if_requested, set_worker_executable};
 pub mod limits;
+mod script_process;
 mod window;
 pub use limits::{JobProgress, Kept, WholeOutput};
+pub use script_process::worker::run_script_process_if_requested;
 pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
 mod question;
-pub use question::{Question, Questions};
+pub use question::{Asked, Question, Questions};
 pub mod value;
 pub mod wake;
 
@@ -150,7 +153,7 @@ impl Streams {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum CapabilityCallResult {
     Succeeded,
     SucceededWithStderr(String),
@@ -161,11 +164,21 @@ pub enum CapabilityCallResult {
     Denied {
         reason: String,
     },
+    Unanswered {
+        reason: String,
+    },
     Failed {
         error: String,
         detail: Option<ProviderFailureDetail>,
     },
     NotFound,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostActionAnswer {
+    Allowed,
+    Denied,
+    Unanswered { cause: String },
 }
 
 #[derive(Debug)]
@@ -186,7 +199,7 @@ pub enum CommandRun {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Arg {
     Text(String),
     Asset(dekopon_core::AssetNumber),
@@ -201,69 +214,10 @@ impl std::fmt::Display for Arg {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub struct RunCall {
     pub word: String,
     pub argv: Vec<Arg>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Settle {
-    Commit,
-    Discard,
-}
-
-// Dropping it unsettled discards the write.
-pub struct HeldCommit<'a>(Box<dyn FnOnce(Settle) -> CapabilityCallResult + Send + 'a>);
-
-pub enum CommitOutcome<'a> {
-    Settled(&'a CapabilityCallResult),
-    Discarded,
-    Abandoned,
-}
-
-struct CommitObserver<F: FnOnce(CommitOutcome<'_>)>(Option<F>);
-
-impl<F: FnOnce(CommitOutcome<'_>)> CommitObserver<F> {
-    fn notify(&mut self, outcome: CommitOutcome<'_>) {
-        if let Some(observe) = self.0.take() {
-            observe(outcome);
-        }
-    }
-}
-
-impl<F: FnOnce(CommitOutcome<'_>)> Drop for CommitObserver<F> {
-    fn drop(&mut self) {
-        self.notify(CommitOutcome::Abandoned);
-    }
-}
-
-impl<'a> HeldCommit<'a> {
-    pub fn new(settle: impl FnOnce(Settle) -> CapabilityCallResult + Send + 'a) -> Self {
-        Self(Box::new(settle))
-    }
-
-    #[must_use]
-    pub fn settle(self, settle: Settle) -> CapabilityCallResult {
-        (self.0)(settle)
-    }
-
-    #[must_use]
-    pub fn observe(self, observe: impl FnOnce(CommitOutcome<'_>) + Send + 'a) -> Self {
-        let mut observer = CommitObserver(Some(observe));
-        Self::new(move |decision| {
-            let result = self.settle(decision);
-            // A successful discard acknowledges cleanup without publishing the staged write.
-            let outcome = match (decision, &result) {
-                (
-                    Settle::Discard,
-                    CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_),
-                ) => CommitOutcome::Discarded,
-                _ => CommitOutcome::Settled(&result),
-            };
-            observer.notify(outcome);
-            result
-        })
-    }
 }
 
 pub enum RunResult {
@@ -331,10 +285,17 @@ pub fn authorize_host_action(
     capability: &str,
     input: Value,
     tree: &TreeContext,
-) -> bool {
-    interp::check_host_action(invoker, capability, input, tree)
-        .inspect_err(|failure| tracing::debug!(capability, ?failure, "host action refused"))
-        .is_ok()
+) -> HostActionAnswer {
+    match interp::check_host_action(invoker, capability, input, tree) {
+        Ok(()) => HostActionAnswer::Allowed,
+        Err(interp::HostActionFailure::Denied(failure)) => {
+            tracing::debug!(capability, ?failure, "host action refused");
+            HostActionAnswer::Denied
+        }
+        Err(interp::HostActionFailure::Unanswered(failure)) => HostActionAnswer::Unanswered {
+            cause: failure.cause(),
+        },
+    }
 }
 
 pub trait CapabilityInvoker: Send + Sync {
@@ -368,15 +329,6 @@ pub trait CapabilityInvoker: Send + Sync {
 
     fn run(&self, call: RunCall, streams: Streams, _tree: &TreeContext) -> RunResult {
         render_run(call, None, streams)
-    }
-
-    fn run_holding_commit(
-        &self,
-        call: RunCall,
-        streams: Streams,
-        tree: &TreeContext,
-    ) -> (RunResult, Option<HeldCommit<'_>>) {
-        (self.run(call, streams, tree), None)
     }
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
@@ -460,15 +412,6 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
         self.as_ref().run(call, streams, tree)
     }
 
-    fn run_holding_commit(
-        &self,
-        call: RunCall,
-        streams: Streams,
-        tree: &TreeContext,
-    ) -> (RunResult, Option<HeldCommit<'_>>) {
-        self.as_ref().run_holding_commit(call, streams, tree)
-    }
-
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         self.as_ref().describe(capability)
     }
@@ -523,7 +466,9 @@ impl From<&CapabilityCallResult> for ExitCode {
             }
             CapabilityCallResult::Exited { status, .. } => Self::from(status.get()),
             CapabilityCallResult::Failed { .. } => Self::FAILURE,
-            CapabilityCallResult::Denied { .. } => Self::DENIED,
+            CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
+                Self::DENIED
+            }
             CapabilityCallResult::NotFound => Self::NOT_FOUND,
         }
     }
@@ -615,7 +560,7 @@ impl Interpreter {
         invoker: &dyn CapabilityInvoker,
         capability: &str,
         input: Value,
-    ) -> bool {
+    ) -> HostActionAnswer {
         let tree = TreeContext::new(self.limits, CallBudget::new(1), self.threads.clone())
             .with_cancel(invoker.cancel_signals());
         authorize_host_action(invoker, capability, input, &tree)
@@ -644,7 +589,6 @@ impl Interpreter {
         tree.tool_output = self.tool_output.clone();
         interp::run_with_tree(
             script,
-            None,
             None,
             invoker,
             limits::Budget::start_tree(self.limits, tree),
@@ -701,13 +645,7 @@ impl Interpreter {
             tree = tree.with_parent_cancel(signal);
         }
         tree.tool_output = self.tool_output.clone();
-        interp::run_with_tree(
-            script,
-            prev,
-            None,
-            invoker,
-            limits::Budget::start_tree(limits, tree).internal(),
-        )
+        script_process::run(script, prev, invoker, limits, tree)
     }
 }
 
@@ -744,25 +682,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, CommitOutcome,
-        ExitCode, HeldCommit, Interpreter,
+        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, ExitCode,
+        Interpreter,
     };
     use dekopon_process::{CallBudget, Limits, TreeContext};
-
-    #[test]
-    fn an_abandoned_hold_notifies_each_observer_without_settling() {
-        let notifications = AtomicU32::new(0);
-        let observe = |outcome: CommitOutcome<'_>| {
-            assert!(matches!(outcome, CommitOutcome::Abandoned));
-            notifications.fetch_add(1, Ordering::Relaxed);
-        };
-        let held = HeldCommit::new(|_| panic!("an abandoned write must not settle"))
-            .observe(observe)
-            .observe(observe);
-        assert_eq!(notifications.load(Ordering::Relaxed), 0);
-        drop(held);
-        assert_eq!(notifications.load(Ordering::Relaxed), 2);
-    }
 
     #[derive(Default)]
     enum Completion {

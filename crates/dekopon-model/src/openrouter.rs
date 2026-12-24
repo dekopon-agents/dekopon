@@ -1,4 +1,4 @@
-use dekopon_model_token_governor::ModelUsage;
+use dekopon_model_token_governor::{Cost, ModelUsage};
 mod prefix;
 pub mod settings;
 use prefix::Prefix;
@@ -8,7 +8,10 @@ use crate::{
     body::{Chunk, JsonBody, OpaqueSource},
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
-    error::{FailurePhase, InferenceError, ProtocolFailure, RequestError, TransportFailure},
+    error::{
+        FailurePhase, InferenceError, PlainName, ProtocolFailure, ProviderCode, RequestError,
+        TransportFailure, Upstream, UpstreamCause,
+    },
     http::{InferenceHttp, Progress, record_phase},
     inference::{Attempt, GenerateRequest, Provider, StreamEvent},
     model::{AssistantTurn, ModelKey, ModelMessage, OpaqueReasoning},
@@ -122,14 +125,11 @@ impl OpenRouterClient {
             .iter()
             .take_while(|message| matches!(message, ModelMessage::System { .. }))
             .count();
-        if explicit.is_some() && leading == 0 {
-            return Err(RequestError::CacheAnchor.into());
-        }
         let anchor = request
             .options
             .stable_system()
-            .filter(|stable| (1..=leading).contains(stable))
-            .unwrap_or(leading);
+            .unwrap_or(leading)
+            .min(leading);
         let tools = request
             .tools
             .iter()
@@ -190,7 +190,7 @@ impl OpenRouterClient {
                 if let Some(cache) = explicit
                     && index + 1 == anchor
                 {
-                    wire.mark_cache(cache.ttl)?;
+                    wire.mark_last_text(cache.ttl);
                 }
                 messages.push(RouterMessage::Ordinary(wire));
             }
@@ -287,13 +287,15 @@ impl OpenRouterClient {
                     .header("accept", "text/event-stream")
                     .header("X-OpenRouter-Cache", "false")
                     .body(reqwest::Body::wrap(
-                        crate::body::SliceBody::new(&body).map_err(TransportFailure::Body)?,
+                        crate::body::SliceBody::new(&body)
+                            .map_err(TransportFailure::Body)?
+                            .marking(&progress.request),
                     )),
                 control,
                 secrets,
             )
             .await?
-            .check(control, secrets)
+            .check_upstream(control, secrets, |body| refused_upstream(body, secrets))
             .await?;
         response.require_sse(secrets)?;
         let mut state = RouterStream::new();
@@ -497,10 +499,18 @@ struct RouterChunk {
     id: Option<String>,
     model: Option<String>,
     provider: Option<String>,
-    error: Option<ChunkError>,
+    error: Option<RouterError>,
     #[serde(default)]
     choices: Vec<RouterChoice>,
     usage: Option<RouterUsage>,
+}
+
+#[derive(Deserialize)]
+struct RouterError {
+    #[serde(flatten)]
+    error: ChunkError,
+    #[serde(default)]
+    metadata: Value,
 }
 
 #[derive(Deserialize)]
@@ -514,6 +524,13 @@ struct RouterUsage {
 }
 
 impl RouterUsage {
+    fn into_usage(self) -> ModelUsage {
+        ModelUsage {
+            cost: self.cost.as_f64().and_then(Cost::from_dollars),
+            ..self.tokens.into_openrouter()
+        }
+    }
+
     fn record(&self) {
         let span = tracing::Span::current();
         let detail = |name| self.cost_details.get(name).and_then(Value::as_f64);
@@ -613,6 +630,48 @@ fn protocol(message: &str, secrets: DiagnosticSecrets<'_>) -> InferenceError {
     ProtocolFailure::OpenRouter(secrets.sanitize(message)).into()
 }
 
+fn refused_upstream(body: &[u8], secrets: DiagnosticSecrets<'_>) -> Option<Upstream> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let error = body.get("error")?;
+    let metadata = error.get("metadata").unwrap_or(&Value::Null);
+    Some(upstream(metadata, None, secrets))
+}
+
+// `raw` and `flagged_input` can quote the person, so nothing here may read them.
+fn upstream(
+    metadata: &Value,
+    chunk_provider: Option<&str>,
+    secrets: DiagnosticSecrets<'_>,
+) -> Upstream {
+    let name = |field| {
+        let value = ProviderCode::deserialize(metadata.get(field)?).ok()?;
+        PlainName::new(&value.sanitized(secrets))
+    };
+    let moderated = metadata
+        .get("reasons")
+        .is_some_and(|reasons| !reasons.is_null());
+    let refused = |field, values: &[&str]| {
+        metadata
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| values.contains(&value))
+    };
+    Upstream {
+        provider: name("provider_name")
+            .or_else(|| PlainName::new(&secrets.sanitize(chunk_provider?))),
+        code: name("provider_code"),
+        error_type: name("error_type"),
+        cause: if moderated
+            || refused("error_type", &["refusal", "content_policy_violation"])
+            || refused("provider_code", &["content_filter"])
+        {
+            UpstreamCause::Policy
+        } else {
+            UpstreamCause::Unspecified
+        },
+    }
+}
+
 impl RouterStream {
     fn new() -> Self {
         Self {
@@ -638,8 +697,15 @@ impl RouterStream {
         observe: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         secrets: DiagnosticSecrets<'_>,
     ) -> Result<(), InferenceError> {
+        if let Some(usage) = chunk.usage {
+            usage.record();
+            self.usage = Some(usage.into_usage());
+        }
         if let Some(error) = chunk.error {
-            return Err(stream_failure(error, secrets));
+            let upstream = upstream(&error.metadata, chunk.provider.as_deref(), secrets);
+            return Err(stream_failure(error.error, secrets)
+                .with_upstream(upstream)
+                .into());
         }
         if self.response_id.is_none()
             && let Some(id) = chunk.id
@@ -657,10 +723,6 @@ impl RouterStream {
                 tracing::Span::current().record(field, secrets.sanitize(&value));
                 *slot = Some(value);
             }
-        }
-        if let Some(usage) = chunk.usage {
-            usage.record();
-            self.usage = Some(usage.tokens.into_openrouter());
         }
         for choice in chunk.choices {
             self.choices_seen = true;
@@ -684,13 +746,14 @@ impl RouterStream {
             }
             let details = delta.reasoning_details.unwrap_or_default();
             let calls = delta.tool_calls.unwrap_or_default();
-            if (!details.is_empty()
-                || !calls.is_empty()
+            let content = !calls.is_empty()
+                || crate::openai::reasoned(&details)
                 || [delta.reasoning, delta.reasoning_content, delta.refusal]
                     .iter()
                     .flatten()
-                    .any(crate::openai::has_output))
-                && observe(StreamEvent::NonText).is_break()
+                    .any(crate::openai::has_output);
+            if (content || !details.is_empty())
+                && observe(StreamEvent::non_text(content)).is_break()
             {
                 return Err(InferenceError::Cancelled);
             }
