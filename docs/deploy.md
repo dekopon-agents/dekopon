@@ -1,7 +1,6 @@
 # Deploy
 
 Kubernetes is preferred. The Mac path serves people moving from OpenClaw or Hermes.
-Use the [policy example](authorization.md#example) and its request `forbid`.
 
 ## Shapes
 
@@ -50,6 +49,10 @@ helm upgrade --install dekopon oci://ghcr.io/dekopon-agents/charts/dekopon \
 
 For chat, enable the gateway in [`values.yaml`](../charts/dekopon/values.yaml) and supply the files
 and credentials shown in [`examples/conditional-write`](../examples/conditional-write/).
+
+The [sample](../charts/dekopon/values-pr-summarizer-linter.yaml) lets its agent read and comment in
+`example-org`; its [`forbid`](authorization.md#example) refuses every other organization. Change or
+add one in the `unless` line; the token and secret map must allow it too.
 
 - **The broker must map the gateway.** The gateway runs as UID 65533 and the broker as 65532. With
   `broker.configDirectory.peers` the chart renders that mapping, with the gateway's `attestor`

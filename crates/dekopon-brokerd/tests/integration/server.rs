@@ -63,7 +63,7 @@ mod spawn_component;
 #[path = "../../../dekopon-broker-host/tests/fixture/workspace_component.rs"]
 mod workspace_component;
 
-const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
+pub(super) const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
 static CAPTURE: OnceLock<CaptureLayer> = OnceLock::new();
 
@@ -170,7 +170,7 @@ fn probe_engine<'a>(policies: &str, principals: impl IntoIterator<Item = &'a str
     PolicyEngine::new(policies, &world).expect("fixture policy validates")
 }
 
-fn stdio(
+pub(super) fn stdio(
     stdin: Option<&[u8]>,
 ) -> (
     dekopon_broker_protocol::InvokeAssets,
@@ -670,7 +670,7 @@ when { context.capability == "http-probe.fetch"
         .expect("service stops");
 }
 
-async fn wait_for_socket(
+pub(super) async fn wait_for_socket(
     path: &Path,
     task: &mut tokio::task::JoinHandle<Result<(), BrokerdError>>,
 ) {
