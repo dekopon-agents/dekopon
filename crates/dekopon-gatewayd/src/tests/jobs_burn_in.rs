@@ -223,12 +223,7 @@ async fn each_jobs_output_reaches_only_its_own_notice_in_its_own_conversation() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jobs_write_is_proposed_on_a_leg_attested_as_job_and_its_notice_turn_too() {
     let directory = temporary();
-    let proposal = ResponseEnvelope::command_run(
-        serde_json::from_value(
-            json!({"outcome":"proposed", "capability":"cli-probe.write", "input":{"text":"x"}}),
-        )
-        .unwrap(),
-    );
+    let proposal = invoked("cli-probe.write", json!({"text":"x"}));
     let listing = || {
         ResponseEnvelope::capabilities(
             vec![capability("cli-probe.write")],

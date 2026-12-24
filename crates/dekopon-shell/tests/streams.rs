@@ -47,7 +47,6 @@ impl Processes {
             capability: format!("proc.{word}"),
             input: json!({ "stdinPiped": stdin_piped }),
             secret_use: None,
-            report: None,
         }))
     }
 }

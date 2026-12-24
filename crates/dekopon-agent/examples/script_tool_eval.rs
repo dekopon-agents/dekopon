@@ -522,7 +522,6 @@ impl EvalInvoker {
                 capability: capability.to_owned(),
                 input,
                 secret_use: None,
-                report: None,
             })
         };
         let rendered = |page: &str| {

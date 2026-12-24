@@ -815,12 +815,7 @@ async fn an_agent_leaves_a_room_only_once_its_farewell_is_delivered() {
                     BTreeMap::new(),
                     Some("bob".parse().unwrap()),
                 ),
-                ResponseEnvelope::command_run(
-                    serde_json::from_value(
-                        json!({"outcome":"proposed","capability":LEAVE,"input":{}}),
-                    )
-                    .unwrap(),
-                ),
+                invoked(LEAVE, json!({})),
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             ],
         )
@@ -1494,12 +1489,7 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
                 BTreeMap::new(),
                 Some("alice".parse().unwrap()),
             ),
-            ResponseEnvelope::command_run(
-                serde_json::from_value(
-                    json!({"outcome": "proposed", "capability": stay, "input": {}}),
-                )
-                .unwrap(),
-            ),
+            invoked(stay, json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             listing("bob", vec![capability(LEAVE)]),
         ],
@@ -1540,13 +1530,7 @@ async fn answer_stay(listener: &UnixListener) {
     let run = Exchange::accept(listener).await;
     assert!(matches!(&run.request.request, BrokerRequest::Run { word, .. } if word == "follow"));
     let mut responses = VecDeque::from([
-        (
-            ResponseEnvelope::command_run(
-                serde_json::from_value(json!({"outcome":"proposed","capability":stay,"input":{}}))
-                    .unwrap(),
-            ),
-            Vec::new(),
-        ),
+        (invoked(stay, json!({})), Vec::new()),
         (
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             Vec::new(),

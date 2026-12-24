@@ -682,13 +682,7 @@ async fn final_step_leftovers_never_fold_an_unchecked_participant_into_another_s
 async fn scripts_select_only_current_participant_legs_and_default_to_the_asker() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let rendered = || {
-        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-            stdout: String::new(),
-            stderr: String::new(),
-            status: 0,
-        })
-    };
+    let rendered = || rendered("", "", 0);
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
@@ -928,14 +922,7 @@ async fn unmapped_route_call_with_as_runs_as_the_asker_and_exits_zero() {
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![
-            listing("asker", false),
-            ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-                stdout: "asker output".to_owned(),
-                stderr: String::new(),
-                status: 0,
-            }),
-        ],
+        vec![listing("asker", false), rendered("asker output", "", 0)],
     )
     .await;
     let mut selected = script_call("probe asker");
@@ -1133,12 +1120,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
     transport.connect().await.unwrap();
     let first = next_message(&mut transport).await;
     let other = next_message(&mut transport).await;
-    let proposal =
-        || {
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-        "outcome":"proposed", "capability":"cli-probe.reverse", "input":{"text":"bob-only"}
-    })).unwrap())
-        };
+    let proposal = || invoked("cli-probe.reverse", json!({"text":"bob-only"}));
     let (broker, mut observed) = stub_broker(
         fixture.directory.path(),
         vec![

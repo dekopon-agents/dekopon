@@ -100,7 +100,7 @@ pub use script_process::worker::run_script_process_if_requested;
 pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
-pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
+pub use proposal::CommandProposal;
 mod question;
 pub use question::{Asked, Question, Questions};
 pub mod value;
@@ -738,7 +738,6 @@ mod tests {
                 capability: word.to_owned(),
                 input: json!({ "argv": argv, "stdin": stdin_piped.then_some("") }),
                 secret_use: None,
-                report: None,
             }))
         }
     }
@@ -1299,7 +1298,6 @@ mod tests {
                     capability: "http-probe.fetch".to_owned(),
                     input: json!({ "argv": argv, "stdin": stdin_piped.then_some("") }),
                     secret_use: self.secret_use.clone(),
-                    report: None,
                 })
             })
         }
@@ -1409,7 +1407,6 @@ mod tests {
                     capability: "http-probe.fetch".to_owned(),
                     input: serde_json::Value::Null,
                     secret_use: None,
-                    report: None,
                 })
             })
         }
@@ -1806,7 +1803,6 @@ printf tail"#,
                     capability: "http-probe.fetch".to_owned(),
                     input: serde_json::Value::Null,
                     secret_use: None,
-                    report: None,
                 })
             })
         }
