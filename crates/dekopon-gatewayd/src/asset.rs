@@ -16,6 +16,7 @@ use std::{
 };
 use tracing::{Instrument, instrument::WithSubscriber};
 
+use dekopon_agent::arrival::UndeliveredFiles;
 pub(crate) use dekopon_agent::attachment::TextReader;
 use dekopon_agent::attachment::{AssetLines, GeneratedImage};
 use dekopon_agent::{
@@ -324,7 +325,7 @@ struct ConversationAssets {
     derivation_locks: HashMap<String, Weak<AsyncMutex<(), Deadline>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
-    undelivered: Vec<String>,
+    undelivered: UndeliveredFiles,
 }
 
 impl ConversationAssets {
@@ -334,7 +335,7 @@ impl ConversationAssets {
             derivation_locks: HashMap::new(),
             touched: now,
             fence,
-            undelivered: Vec::new(),
+            undelivered: UndeliveredFiles::default(),
         }
     }
 }
@@ -2763,30 +2764,30 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             })
             .transpose()
     }
-    fn delivery_failed(&self, files: Vec<String>) {
+    fn delivery_failed(&self, files: UndeliveredFiles) {
         self.access.with_active(|key| {
             if let Some(entry) = self.store.entries.lock().get_mut(key) {
-                for file in files {
-                    if !entry.undelivered.contains(&file) {
-                        entry.undelivered.push(file);
-                    }
-                }
+                entry.undelivered.merge(files);
             }
         });
     }
 }
 impl AssetStore {
-    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<String> {
+    pub(crate) fn undelivered_files(&self, access: &AssetAccess) -> Option<UndeliveredFiles> {
+        access
+            .with_active(|key| Some(self.entries.lock().get(key)?.undelivered.clone()))
+            .flatten()
+            .filter(|files| !files.is_empty())
+    }
+
+    pub(crate) fn take_undelivered_files(&self, access: &AssetAccess) -> Option<UndeliveredFiles> {
         access
             .with_active(|key| {
                 let mut entries = self.entries.lock();
-                let entry = entries.get_mut(key)?;
-                let files = std::mem::take(&mut entry.undelivered);
-                (!files.is_empty())
-                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed(files))
+                Some(std::mem::take(&mut entries.get_mut(key)?.undelivered))
             })
             .flatten()
-            .and_then(dekopon_agent::arrival::companion)
+            .filter(|files| !files.is_empty())
     }
 }
 
@@ -6738,6 +6739,7 @@ pub(crate) mod retention_tests {
         for disposition in [
             AssetDeliveryDisposition::Abandoned,
             AssetDeliveryDisposition::Failed,
+            AssetDeliveryDisposition::Unconfirmed,
             AssetDeliveryDisposition::Delivered,
         ] {
             let capture = dekopon_test_support::CaptureLayer::workspace();
@@ -6779,16 +6781,30 @@ pub(crate) mod retention_tests {
                 AssetDeliveryDisposition::Failed => {
                     assert!(capture.text().contains("delivery failed"))
                 }
+                AssetDeliveryDisposition::Unconfirmed => {
+                    assert!(capture.text().contains("delivery unconfirmed"))
+                }
                 AssetDeliveryDisposition::Delivered => assert!(!capture.text().contains("error=")),
                 AssetDeliveryDisposition::Partial { .. } => unreachable!(),
             }
-            assert_eq!(
-                store.take_delivery_notice(&access),
-                (disposition != AssetDeliveryDisposition::Delivered).then(|| format!(
-                    "[gateway: a previous asset send did not complete: asset-1.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
-                ))
-            );
-            assert!(store.take_delivery_notice(&access).is_none());
+            let file = vec![format!("asset-1.txt (chat-asset:{id})")];
+            let expected = match disposition {
+                AssetDeliveryDisposition::Abandoned | AssetDeliveryDisposition::Failed => {
+                    Some(UndeliveredFiles {
+                        failed: file,
+                        unconfirmed: Vec::new(),
+                    })
+                }
+                AssetDeliveryDisposition::Unconfirmed => Some(UndeliveredFiles {
+                    failed: Vec::new(),
+                    unconfirmed: file,
+                }),
+                AssetDeliveryDisposition::Delivered => None,
+                AssetDeliveryDisposition::Partial { .. } => unreachable!(),
+            };
+            assert_eq!(store.undelivered_files(&access), expected);
+            assert_eq!(store.take_undelivered_files(&access), expected);
+            assert!(store.take_undelivered_files(&access).is_none());
         }
     }
 

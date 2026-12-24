@@ -1098,6 +1098,7 @@ pub enum TransportError {
     Undelivered {
         confirmed: usize,
         fate: PostFate,
+        files: PostFate,
         #[source]
         source: Box<TransportError>,
     },

@@ -1581,3 +1581,123 @@ async fn an_attachment_queued_beside_ask_requires_a_regular_reply() {
         );
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lost {
+    Share,
+    ShareRefused,
+    ShareWithTheWords,
+    AnswerEdit,
+}
+
+fn slack_losing(lost: Lost) -> String {
+    let base = Arc::new(Mutex::new(String::new()));
+    let own = Arc::clone(&base);
+    let endpoint = serve_http(move |path, _, _| {
+        let no_answer = match lost {
+            Lost::Share | Lost::ShareWithTheWords => path == "/api/files.completeUploadExternal",
+            Lost::AnswerEdit => path == "/api/chat.update",
+            Lost::ShareRefused => false,
+        };
+        if no_answer {
+            return Vec::new();
+        }
+        let body = match path {
+            "/api/files.getUploadURLExternal" => json!({
+                "ok": true, "file_id": "f-0", "upload_url": format!("{}/upload", own.lock()),
+            }),
+            "/api/files.completeUploadExternal" => json!({"ok": false, "error": "access_denied"}),
+            _ => json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"}),
+        }
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    });
+    base.lock().clone_from(&endpoint);
+    endpoint
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_restart() {
+    const MAY: &str = "[gateway: a previous asset send may not have arrived: asset-1.pdf (chat-asset:1). The person may already have it; ask before making or sending it again.]";
+    const DID_NOT: &str = "[gateway: a previous asset send did not complete: asset-1.pdf (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
+    const WORDS: &str = "[gateway: Your previous answer may not have been delivered";
+    for (lost, restarted, expected) in [
+        (Lost::Share, false, &[MAY][..]),
+        (Lost::Share, true, &[MAY]),
+        (Lost::ShareRefused, false, &[DID_NOT]),
+        (Lost::ShareRefused, true, &[DID_NOT]),
+        (Lost::ShareWithTheWords, false, &[MAY, WORDS]),
+        (Lost::ShareWithTheWords, true, &[WORDS]),
+        (Lost::AnswerEdit, false, &[DID_NOT, WORDS]),
+        (Lost::AnswerEdit, true, &[WORDS]),
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _observed) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(probe_listing()),
+                plain_response(upper_proposal("create")),
+                asset_response(b"%PDF-1.7", "application/pdf"),
+                plain_response(upper_proposal("send")),
+                queued_response(1),
+                plain_response(probe_listing()),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("probe upper --text create"),
+            script_call("probe upper --text send"),
+            answer("Here is the report."),
+            answer("next"),
+        ]);
+        let start =
+            |broker| journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let first = start(broker.clone());
+        let route = persistent_route(model_config(), window());
+        let endpoint = slack_losing(lost);
+        let mut inbound = slack_inbound();
+        if lost != Lost::ShareWithTheWords {
+            inbound.liveness = Some(LivenessTarget::Slack {
+                channel_id: "d0123abc".into(),
+                thread_ts: "1712345678.000100".into(),
+                message_ts: "1712345678.000100".into(),
+                initiator_user_id: "u9xyz".into(),
+                conversation_id: inbound.conversation.key(),
+            });
+        }
+        run_session(
+            Arc::clone(&first),
+            route.clone(),
+            inbound,
+            slack(&endpoint).driver(),
+        )
+        .await;
+        let runner = if restarted {
+            drop(first);
+            start(broker)
+        } else {
+            first
+        };
+        let mut next = slack_inbound();
+        next.message_id = MessageId::Native("next".into());
+        run_session(runner, route, next, Arc::new(RecordingDriver::default())).await;
+
+        let prompt = models.prompt(3);
+        for notice in [MAY, DID_NOT, WORDS] {
+            let told: usize = prompt
+                .iter()
+                .map(|(_, text)| text.matches(notice).count())
+                .sum();
+            assert_eq!(
+                told,
+                usize::from(expected.contains(&notice)),
+                "{lost:?}, restarted: {restarted}, {notice}: {prompt:?}"
+            );
+        }
+    }
+}

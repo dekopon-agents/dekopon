@@ -707,7 +707,8 @@ impl Journal {
                 PreviousTurn::Stopped { .. }
                 | PreviousTurn::StoppedPartway { .. }
                 | PreviousTurn::Refused { .. }
-                | PreviousTurn::Unconfirmed { .. } => seal_ms,
+                | PreviousTurn::Unconfirmed { .. }
+                | PreviousTurn::UndeliveredFiles(_) => seal_ms,
             };
             audience
                 .admits(header, cutoff, seal)

@@ -188,6 +188,61 @@ pub enum PreviousTurn {
     StoppedPartway { rest: bool, reason: String },
     Refused { rest: bool, said: String },
     Unconfirmed { rest: bool, said: String },
+    UndeliveredFiles(UndeliveredFiles),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct UndeliveredFiles {
+    pub failed: Vec<String>,
+    pub unconfirmed: Vec<String>,
+}
+
+impl UndeliveredFiles {
+    pub fn is_empty(&self) -> bool {
+        self.failed.is_empty() && self.unconfirmed.is_empty()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        for (kept, files) in [
+            (&mut self.failed, other.failed),
+            (&mut self.unconfirmed, other.unconfirmed),
+        ] {
+            for file in files {
+                if !kept.contains(&file) {
+                    kept.push(file);
+                }
+            }
+        }
+    }
+
+    fn render(self) -> String {
+        let shown = |files: &[String]| {
+            const SHOWN: usize = 10;
+            let more = match files.len().saturating_sub(SHOWN) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!("{}{more}", files[..files.len().min(SHOWN)].join(", "))
+        };
+        let failed = (!self.failed.is_empty()).then(|| {
+            format!(
+                "[gateway: a previous asset send did not complete: {}. Sent flags remain set; no automatic retry was made.]",
+                shown(&self.failed)
+            )
+        });
+        let unconfirmed = (!self.unconfirmed.is_empty()).then(|| {
+            format!(
+                "[gateway: a previous asset send may not have arrived: {}. The person may already have it; ask before making or sending it again.]",
+                shown(&self.unconfirmed)
+            )
+        });
+        failed
+            .into_iter()
+            .chain(unconfirmed)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 impl PreviousTurn {
@@ -224,6 +279,7 @@ impl PreviousTurn {
                 "[gateway: {} may not have been delivered ({said}). The person may have seen it.]",
                 answer(rest)
             ),
+            Self::UndeliveredFiles(files) => files.render(),
         }
     }
 }
@@ -240,7 +296,6 @@ pub enum Opening {
     },
     Switched(String),
     Previous(PreviousTurn),
-    AssetSendFailed(Vec<String>),
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
 }
@@ -283,17 +338,6 @@ impl Opening {
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
-            Self::AssetSendFailed(files) => {
-                const SHOWN: usize = 10;
-                let more = match files.len().saturating_sub(SHOWN) {
-                    0 => String::new(),
-                    more => format!(" and {more} more"),
-                };
-                let shown = files[..files.len().min(SHOWN)].join(", ");
-                format!(
-                    "[gateway: a previous asset send did not complete: {shown}{more}. Sent flags remain set; no automatic retry was made.]"
-                )
-            }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
         }

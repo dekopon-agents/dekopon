@@ -1611,6 +1611,7 @@ impl PostFailure {
             Self::Lost(fate, source) => TransportError::Undelivered {
                 confirmed,
                 fate,
+                files: PostFate::Refused,
                 source: Box::new(source),
             },
         }
@@ -2507,6 +2508,7 @@ impl SlackReplier {
                 confirmed: 0,
                 fate: PostFate::Refused,
                 source,
+                ..
             } = &error
                 && let TransportError::Service { code } = &**source
                 && code != "unknown"
@@ -2617,7 +2619,12 @@ impl SlackReplier {
                     self.send_unattached(target, reply, &names, stop, sent)
                         .await
                 }
-                PostFate::Unconfirmed => Err(PostFailure::Lost(fate, error).after(0)),
+                PostFate::Unconfirmed => Err(TransportError::Undelivered {
+                    confirmed: 0,
+                    fate,
+                    files: PostFate::Unconfirmed,
+                    source: Box::new(error),
+                }),
             };
         }
         sent.share = uploaded.into_iter().next().map(|file| file.id);
@@ -2935,6 +2942,7 @@ impl SlackReplier {
         let unconfirmed = |source| TransportError::Undelivered {
             confirmed: 0,
             fate: PostFate::Unconfirmed,
+            files: PostFate::Refused,
             source: Box::new(source),
         };
         if self.pauses.until(method).is_some() {
@@ -5399,6 +5407,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Unconfirmed,
                 source,
+                ..
             } = &error
             else {
                 panic!("{error:?}");
@@ -5608,27 +5617,34 @@ mod driver_tests {
     async fn files_under_a_finalized_answer_get_one_line_when_they_do_not_arrive() {
         const SHARE: &str = "/api/files.completeUploadExternal";
         const DESCRIBE: &str = "/api/files.getUploadURLExternal";
-        for (failing, times, error, missing, line) in [
-            (DESCRIBE, 1, "access_denied", vec![0], None),
+        use crate::progress::Delivery;
+        for (failing, times, error, expected, line) in [
+            (
+                DESCRIBE,
+                1,
+                "access_denied",
+                Delivery::MissingAttachments(vec![0]),
+                None,
+            ),
             (
                 DESCRIBE,
                 2,
                 "access_denied",
-                vec![0, 1],
+                Delivery::MissingAttachments(vec![0, 1]),
                 Some("Not attached: asset-1.png, asset-2.png"),
             ),
             (
                 SHARE,
                 1,
                 "access_denied",
-                vec![0, 1],
+                Delivery::MissingAttachments(vec![0, 1]),
                 Some("Not attached: asset-1.png, asset-2.png"),
             ),
             (
                 SHARE,
                 1,
                 "internal_error",
-                vec![0, 1],
+                Delivery::UnconfirmedAttachments,
                 Some("I may not have attached: asset-1.png, asset-2.png."),
             ),
         ] {
@@ -5644,11 +5660,7 @@ mod driver_tests {
                 crate::progress::Terminal::Answered(two_kittens()),
             )
             .await;
-            assert_eq!(
-                delivery,
-                crate::progress::Delivery::MissingAttachments(missing),
-                "{case}"
-            );
+            assert_eq!(delivery, expected, "{case}");
             assert_eq!(mock.body("/api/chat.update")["text"], "Two kittens.");
             let posts = answer_posts(&mock);
             assert_eq!(
@@ -6599,6 +6611,7 @@ mod driver_tests {
             confirmed: 0,
             fate: super::PostFate::Refused,
             source,
+            ..
         } = &error
         else {
             panic!("{error:?}");
@@ -6676,6 +6689,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Unconfirmed,
                 source,
+                ..
             } = &error
             else {
                 panic!("{cause}: {error:?}");
@@ -6714,6 +6728,7 @@ mod driver_tests {
                 confirmed: 0,
                 fate: super::PostFate::Refused,
                 source,
+                ..
             } = &error
             else {
                 panic!("{code}: {error:?}");

@@ -70,7 +70,7 @@ use crate::{
     settings::{Overrides, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
-        ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
+        PostFate, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
         credential_from,
     },
     wake::{Anchor, SessionWakes},
@@ -3523,7 +3523,23 @@ async fn session_turn(
     let text_reader = leg.text_reader();
     let journal_access = asset_access.clone();
     let asked_in = asset_access.clone();
-    let delivery_notice = runner.assets.take_delivery_notice(&asset_access);
+    let (recalled_files, recalled_notice) = match recalled_notice {
+        Some(PreviousTurn::UndeliveredFiles(files)) => (Some(files), None),
+        answer @ (None
+        | Some(
+            PreviousTurn::TimedOut
+            | PreviousTurn::Stopped { .. }
+            | PreviousTurn::StoppedPartway { .. }
+            | PreviousTurn::Refused { .. }
+            | PreviousTurn::Unconfirmed { .. },
+        )) => (None, answer),
+    };
+    // A running gateway holds the same files in the store and in the last record, so only one is told.
+    let delivery_notice = runner
+        .assets
+        .take_undelivered_files(&asset_access)
+        .or(recalled_files)
+        .and_then(|files| companion(Opening::Previous(PreviousTurn::UndeliveredFiles(files))));
     let stop_notice = runner
         .pending_notices
         .lock()
@@ -4692,11 +4708,17 @@ async fn session_turn(
                     next_notice: if shared_room {
                         None
                     } else {
-                        runner
+                        let answer = runner
                             .pending_notices
                             .lock()
                             .get(&key)
-                            .map(|notice| notice.told_to(&journal_access))
+                            .map(|notice| notice.told_to(&journal_access));
+                        answer.or_else(|| {
+                            runner
+                                .assets
+                                .undelivered_files(&journal_access)
+                                .map(PreviousTurn::UndeliveredFiles)
+                        })
                     },
                     access: journal_access,
                     retirements_told: told,
@@ -5002,6 +5024,40 @@ async fn session_turn(
         Ok(outcome) => Some(outcome.answer.as_str()),
         Err(_) => posts.as_deref(),
     };
+    let stopped = matches!(delivery, Delivery::Stopped { .. });
+    let turn_failure = outcome.as_ref().err().map(SessionError::category);
+    let reply_failure = delivery.failure();
+    // The turn's record saves the files this leaves undelivered.
+    attachments.finish(match (&outcome, delivery) {
+        (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
+        (Ok(_), Delivery::MissingAttachments(failed))
+        | (
+            Ok(_),
+            Delivery::Partial {
+                failed_attachments: failed,
+                ..
+            },
+        ) => AssetDeliveryDisposition::Partial { failed },
+        (
+            Ok(_),
+            Delivery::UnconfirmedAttachments
+            | Delivery::Undelivered {
+                files: PostFate::Unconfirmed,
+                ..
+            },
+        ) => AssetDeliveryDisposition::Unconfirmed,
+        (
+            Ok(_),
+            Delivery::Stopped { .. }
+            | Delivery::Undelivered {
+                files: PostFate::Refused,
+                ..
+            }
+            | Delivery::Failed { .. }
+            | Delivery::NotDelivered,
+        ) => AssetDeliveryDisposition::Failed,
+        (Err(_), _) => AssetDeliveryDisposition::Abandoned,
+    });
     commit_turn(&mut deferred, captured, answer);
     slack_history::keep_reply(
         runner,
@@ -5031,28 +5087,6 @@ async fn session_turn(
         )
         .await;
     }
-    let stopped = matches!(delivery, Delivery::Stopped { .. });
-    let turn_failure = outcome.as_ref().err().map(SessionError::category);
-    let reply_failure = delivery.failure();
-    attachments.finish(match (&outcome, delivery) {
-        (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
-        (Ok(_), Delivery::MissingAttachments(failed))
-        | (
-            Ok(_),
-            Delivery::Partial {
-                failed_attachments: failed,
-                ..
-            },
-        ) => AssetDeliveryDisposition::Partial { failed },
-        (
-            Ok(_),
-            Delivery::Stopped { .. }
-            | Delivery::Undelivered { .. }
-            | Delivery::Failed { .. }
-            | Delivery::NotDelivered,
-        ) => AssetDeliveryDisposition::Failed,
-        (Err(_), _) => AssetDeliveryDisposition::Abandoned,
-    });
     if delivered {
         let answered = match completed_outcome {
             MessageOutcome::Answered => true,
@@ -5996,6 +6030,7 @@ mod answer_record_tests {
                 rest: false,
                 said: "deadline".to_owned(),
             },
+            files: PostFate::Refused,
         };
         assert!(only_confirmed_text(&lost, true, false));
         assert!(only_confirmed_text(&lost, true, true));
@@ -6363,11 +6398,14 @@ mod inventory_prompt_tests {
             principal: "mapped-participant-with-a-longer-name".parse().unwrap(),
             github_login: None,
         };
-        let delivery = companion(Opening::AssetSendFailed(
-            (1..=11)
-                .map(|n| format!("asset-{n}.png (chat-asset:{n})"))
-                .collect(),
-        ))
+        let delivery = companion(Opening::Previous(PreviousTurn::UndeliveredFiles(
+            dekopon_agent::arrival::UndeliveredFiles {
+                failed: (1..=11)
+                    .map(|n| format!("asset-{n}.png (chat-asset:{n})"))
+                    .collect(),
+                unconfirmed: Vec::new(),
+            },
+        )))
         .unwrap();
         assert!(delivery.contains("asset-10.png (chat-asset:10) and 1 more. Sent"));
         let stop = companion(Opening::Previous(StopCause::MaxSteps.notice())).unwrap();
