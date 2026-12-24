@@ -9,7 +9,9 @@ use crate::{
     },
     session::SessionCancellation,
 };
-use dekopon_agent::{CancelSource, ProgressEvent, ProgressNote, ProgressSink as _, StepOutcome};
+use dekopon_agent::{
+    CancelSource, ProgressEvent, ProgressNote, ProgressSink as _, StepCommand, StepOutcome,
+};
 use tokio::time::Instant;
 
 const CHANNEL: &str = "c0123abc";
@@ -96,8 +98,17 @@ impl Job {
         let ProgressEvent::Note { text, .. } = note_event(words, None).await else {
             panic!("a note carries its words");
         };
-        self.sink
-            .emit(ProgressEvent::StepStarted { doing: Some(text) });
+        self.sink.emit(ProgressEvent::StepStarted {
+            doing: Some(text),
+            command: None,
+        });
+    }
+
+    fn run(&self, script: &str) {
+        self.sink.emit(ProgressEvent::StepStarted {
+            doing: Some(ProgressNote::working("Reading")),
+            command: StepCommand::of(script),
+        });
     }
 
     fn end(&self, outcome: StepOutcome) {
@@ -107,6 +118,7 @@ impl Job {
     fn quick_step(&self, number: usize) {
         self.sink.emit(ProgressEvent::StepStarted {
             doing: Some(ProgressNote::working(&format!("Step {number}"))),
+            command: None,
         });
         self.end(StepOutcome::Finished);
     }
@@ -132,7 +144,12 @@ fn taken() -> ScriptedSlack {
 fn plan(body: &Value) -> &Value {
     let plan = &body["blocks"][0];
     assert_eq!(plan["type"], "plan", "{body}");
-    assert_eq!(body["text"], plan["title"], "the plain text is the title");
+    let title = plan["title"].as_str().expect("a card has a title");
+    let escaped = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    assert_eq!(body["text"], escaped, "the plain text is the title");
     plan
 }
 
@@ -699,9 +716,15 @@ async fn a_failed_command_is_ticked_and_only_a_step_cut_short_is_red() {
 async fn a_step_without_words_is_named_by_its_first_command_and_a_note_renames_it() {
     let slack = taken();
     let job = Job::start(&slack);
-    job.sink.emit(ProgressEvent::StepStarted { doing: None });
+    job.sink.emit(ProgressEvent::StepStarted {
+        doing: None,
+        command: StepCommand::of("rg total"),
+    });
     job.end(StepOutcome::Finished);
-    job.sink.emit(ProgressEvent::StepStarted { doing: None });
+    job.sink.emit(ProgressEvent::StepStarted {
+        doing: None,
+        command: StepCommand::of("rg total"),
+    });
     for command in ["rg", "gh"] {
         for event in producer_events("unused", None, Some(command)).await {
             if let ProgressEvent::ToolStarted { .. } = event {
@@ -725,6 +748,76 @@ async fn a_step_without_words_is_named_by_its_first_command_and_a_note_renames_i
             row("Reading the second file", "complete"),
         ]
     );
+}
+
+fn showing_commands(slack: &ScriptedSlack) -> Job {
+    Job::with(
+        &driver(&slack.base),
+        CHANNEL,
+        ProgressSurface::Card,
+        Visibility::Normal,
+        ProgressDetail::Detailed,
+    )
+}
+
+#[tokio::test]
+async fn a_card_set_to_commands_shows_each_one_with_its_time_and_a_note_renames_none() {
+    let slack = taken();
+    let job = showing_commands(&slack);
+    job.run("gh pr view 12");
+    slack.reached("chat.postMessage", 1).await;
+    settle().await;
+    job.note("Reading the second file").await;
+    pass(Duration::from_secs(4)).await;
+    job.end(StepOutcome::Finished);
+    job.run("rg total app\nrg sum app");
+    slack.reached("chat.update", 1).await;
+    settle().await;
+    let live = last(&slack, "chat.update");
+    let running = "rg total app +1 line";
+    assert!(title(&live).starts_with(&format!("{running} · step 2 · ")));
+    assert_eq!(
+        rows(&live),
+        [
+            row("gh pr view 12 · 4s", "complete"),
+            row(running, "in_progress")
+        ]
+    );
+    job.note("plan: Read | Compare").await;
+    job.end(StepOutcome::Finished);
+    job.answer().await;
+    let end = last(&slack, "chat.update");
+    assert_eq!(rows(&end)[0].0, "Read");
+    assert_eq!(
+        listed(&end, 0),
+        format!("✓ gh pr view 12 · 4s\n✓ {running} · 0s")
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_holds_a_mention_notifies_nobody_and_a_long_one_is_cut() {
+    let slack = taken();
+    let job = showing_commands(&slack);
+    let command = "echo '<@U123> <!channel>' && true";
+    job.run(command);
+    slack.reached("chat.postMessage", 1).await;
+    settle().await;
+    let post = slack.of("chat.postMessage").remove(0);
+    assert_eq!(rows(&post), [row(command, "in_progress")]);
+    assert!(title(&post).starts_with(command));
+    pass(CLOCK).await;
+    slack.reached("chat.update", 1).await;
+    settle().await;
+    let edit = slack.of("chat.update").remove(0);
+    for body in [&post, &edit] {
+        let text = body["text"].as_str().unwrap();
+        assert!(text.starts_with("echo '&lt;@U123&gt; &lt;!channel&gt;' &amp;&amp; true"));
+    }
+    job.end(StepOutcome::Finished);
+    job.run(&"x".repeat(400));
+    job.answer().await;
+    let end = last(&slack, "chat.update");
+    assert_eq!(rows(&end)[1].0, format!("{}…", "x".repeat(149)));
 }
 
 #[tokio::test]
@@ -866,7 +959,7 @@ async fn no_card_shows_without_steps_or_for_a_turn_nobody_addressed_or_with_deta
         (Visibility::Normal, ProgressDetail::Plain, 0),
         (Visibility::Normal, ProgressDetail::Off, 2),
         (Visibility::Quiet, ProgressDetail::Plain, 2),
-        (Visibility::FollowWork, ProgressDetail::Plain, 2),
+        (Visibility::QuietFollowWork, ProgressDetail::Plain, 2),
         (Visibility::FollowActivity, ProgressDetail::Plain, 2),
     ] {
         let slack = taken();
@@ -929,14 +1022,14 @@ fn liveness_with(progress: ProgressSurface) -> Arc<ResolvedLiveness> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for_them() {
-    for (mode, unaddressed) in [
+    for (mode, untagged) in [
         (ProgressSurface::Card, false),
         (ProgressSurface::Card, true),
         (ProgressSurface::Auto, false),
         (ProgressSurface::Message, false),
         (ProgressSurface::Off, false),
     ] {
-        let card = mode == ProgressSurface::Card && !unaddressed;
+        let card = mode == ProgressSurface::Card;
         let directory = temporary();
         let listing = ResponseEnvelope::capabilities(
             vec![capability("gateway-actions.progress")],
@@ -953,7 +1046,7 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
         for liveness in route.indicators.values_mut() {
             *liveness = liveness_with(mode);
         }
-        let mut inbound = owned_slack_message("Where is the total?", unaddressed);
+        let mut inbound = owned_slack_message("Where is the total?", untagged);
         inbound.liveness = Some(target(&inbound.conversation.id));
         run_session(
             runner(broker, Arc::clone(&model), 4),
@@ -968,7 +1061,7 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
         assert_eq!(shell.description.contains("`doing`"), card);
         let told = model.prompt(0);
         let told = |words: &str| told.iter().any(|(_, text)| text.contains(words));
-        assert_eq!(told("chat-progress 'plan: done'"), !unaddressed);
+        assert!(told("chat-progress 'plan: done'"));
         assert_eq!(
             told("a live Slack checklist"),
             mode != ProgressSurface::Card
@@ -982,7 +1075,7 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
         assert_eq!(
             last(&slack, "chat.postMessage")["text"],
             ANSWER,
-            "{mode:?} {unaddressed}"
+            "{mode:?} {untagged}"
         );
         if card {
             let shown = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
@@ -1058,4 +1151,76 @@ async fn a_message_that_only_matched_a_trigger_gets_no_card_and_no_card_instruct
     assert_eq!(offered, [false, false]);
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(posts[0]["text"], ANSWER);
+}
+
+// Runs a reply in a thread its sender already has with the agent, on an app that shows the
+// agent's own status or on a classic one.
+async fn untagged_reply(
+    experience: SlackExperience,
+    follow: bool,
+    turns: impl IntoIterator<Item = AssistantTurn>,
+) -> ScriptedSlack {
+    let directory = temporary();
+    let (broker, _requests) =
+        stub_broker(directory.path(), listings(1, &["gateway-actions.progress"])).await;
+    let slack = taken();
+    let mut route = route(model_config());
+    for liveness in route.indicators.values_mut() {
+        *liveness = liveness_with(ProgressSurface::Card);
+    }
+    let mut inbound = owned_slack_message("And the tax?", true);
+    let mut runner = runner(broker, ModelScript::new(turns), 4);
+    if follow {
+        inbound.message_id = MessageId::Follow("1700000000.000002".to_owned(), 0);
+        route.follow = true;
+        let now = SystemTime::now();
+        let table = Arc::new(crate::follow::FollowTable::restored(None, Vec::new(), now));
+        let key = route.follow_key(&inbound.conversation);
+        table
+            .stay_and_write(&key, crate::follow::FollowHome::Memory, now)
+            .unwrap();
+        Arc::get_mut(&mut runner).unwrap().follow = Some(table);
+    }
+    inbound.liveness = Some(target(&inbound.conversation.id));
+    run_session(
+        runner,
+        route,
+        inbound,
+        slack_with(&slack.base, experience, LivenessConfig::default()).driver(),
+    )
+    .await;
+    slack
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untagged_reply_from_the_threads_own_person_shows_its_card_and_a_followed_line_none() {
+    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+        for follow in [false, true] {
+            let turns = [script_call("printf found"), answer(ANSWER)];
+            let slack = untagged_reply(experience, follow, turns).await;
+            let mut posts = slack.of("chat.postMessage");
+            assert_eq!(posts.pop().expect("an answer")["text"], ANSWER);
+            assert_eq!(posts.len(), usize::from(!follow), "{posts:?}");
+            if let Some(card) = posts.pop() {
+                assert_eq!(rows(&card).len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_declines_to_answer_leaves_nothing_in_the_thread() {
+    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+        let slack = untagged_reply(experience, false, [decline_reply()]).await;
+        assert!(slack.of("chat.postMessage").is_empty());
+
+        let turns = [script_call("sleep 0.5"), decline_reply()];
+        let slack = untagged_reply(experience, false, turns).await;
+        let posts = slack.of("chat.postMessage");
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(rows(&posts[0]).len(), 1);
+        let removed = slack.of("chat.delete");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0]["ts"], "1700000000.000100");
+    }
 }

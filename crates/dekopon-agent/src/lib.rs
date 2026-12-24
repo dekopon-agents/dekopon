@@ -64,7 +64,7 @@ pub use dekopon_shell::wake;
 
 pub use crate::progress::{
     BudgetLimit, CancelSource, CancelVia, CommandWord, FailureClass, ProgressEvent, ProgressNote,
-    ProgressSink, SessionOutcome, StepOutcome, ToolOutcome,
+    ProgressSink, SessionOutcome, StepCommand, StepOutcome, ToolOutcome,
 };
 
 pub struct ShellRuntime<I> {
