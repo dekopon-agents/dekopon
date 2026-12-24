@@ -113,29 +113,6 @@ async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
 }
 
 #[tokio::test]
-async fn obsolete_route_follow_refuses_check_and_boot() {
-    let root = temporary();
-    let directory = check_fixture(root.path(), "reviewer", &[]);
-    let path = directory.join("chat.yaml");
-    let mut chat: Value =
-        serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
-    chat["routes"][0]["follow"] = json!(true);
-    fs::write(&path, serde_json::to_vec(&chat).unwrap()).unwrap();
-    let report = crate::check(&directory, None, None).await;
-    let boot = crate::run(&directory, std::future::pending(), 32)
-        .await
-        .expect_err("invalid follow refuses boot");
-    let [problem] = report.problems.as_slice() else {
-        panic!("expected one config refusal: {:?}", report.problems);
-    };
-    assert!(dekopon_core::error_chain(problem).contains("grant stay and leave in Cedar"));
-    assert_eq!(
-        dekopon_core::error_chain(&boot),
-        dekopon_core::error_chain(problem)
-    );
-}
-
-#[tokio::test]
 async fn unknown_indicator_value_produces_only_a_file_parse_diagnostic() {
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);

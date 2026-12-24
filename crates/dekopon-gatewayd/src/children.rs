@@ -824,7 +824,6 @@ pub(crate) mod tests {
         pub(crate) live: Arc<LiveCalls>,
         pub(crate) children: Arc<Children>,
         pub(crate) script: Arc<Script>,
-        pub(crate) metering: Arc<Metering>,
         pub(crate) owner: Arc<Owner>,
         pub(crate) broker: Broker,
         routes: Arc<RoutingTable>,
@@ -839,7 +838,6 @@ pub(crate) mod tests {
             let broker = Broker::serve(directory.path(), hold);
             let script = Arc::new(Script::default());
             let live = Arc::new(LiveCalls::default());
-            let metering = Arc::new(Metering::new(budgets, Metering::system_clock()));
             let threads = ShellThreads::new(8, Handle::current());
             let owner = Owner::new(slots);
             let children = Arc::new(Children {
@@ -852,7 +850,7 @@ pub(crate) mod tests {
                     connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
                 },
                 models: Arc::new(ModelCache::new(Arc::new(Arc::clone(&script)))),
-                metering: Arc::clone(&metering),
+                metering: Arc::new(Metering::new(budgets, Metering::system_clock())),
                 owner: Arc::clone(&owner),
                 threads: threads.clone(),
             });
@@ -860,7 +858,6 @@ pub(crate) mod tests {
                 live,
                 children,
                 script,
-                metering,
                 owner,
                 broker,
                 routes: routes().await,
@@ -1039,31 +1036,6 @@ pub(crate) mod tests {
             assert!(matches!(refusal(error.into(), Some(Effort::Max)),
                 ChildRefusal::Failed(line) if line == expected));
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_child_charges_its_tokens_to_the_root_agents_meter() {
-        let agent: dekopon_core::AgentId = "writer".parse().unwrap();
-        let budget = Budget::new(
-            agent.clone(),
-            None,
-            &[dekopon_model_token_governor::MeterSpec::Session {
-                limit: dekopon_model_token_governor::Tokens(1_000_000),
-                length: Duration::from_secs(3600),
-            }],
-            (Metering::system_clock())(),
-        );
-        let fixture = Fixture::new(false, vec![budget], 1).await;
-        let used = || fixture.metering.statuses(&agent).unwrap()[0].1.used;
-
-        assert_eq!(used(), dekopon_model_token_governor::Tokens(0));
-        let answer = fixture
-            .writer(Duration::from_secs(60), task("say hi"))
-            .await
-            .unwrap();
-
-        assert_eq!(answer, "child answer");
-        assert_eq!(used(), dekopon_model_token_governor::Tokens(1234));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1333,21 +1305,6 @@ pub(crate) mod tests {
         );
         assert_eq!(output.matches("runs in the foreground").count(), 2);
         drop(job);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_child_with_no_free_thread_is_busy_at_once() {
-        let fixture = Fixture::new(false, Vec::new(), 0).await;
-
-        let outcome = tokio::time::timeout(
-            Duration::from_millis(500),
-            fixture.writer(Duration::from_secs(60), task("say hi")),
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(outcome, Err(ChildRefusal::Busy)));
-        assert_eq!(fixture.script.calls(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

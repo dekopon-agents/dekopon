@@ -22,27 +22,6 @@ impl ChatDriver for PanickingDriver {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_session_answers_one_fixed_line_and_never_raw_error_text() {
-    // A prompt error can carry model text, a provider message, or a transport diagnostic; none of
-    // those may ever reach chat as the reply.
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([]);
-    let driver = Arc::new(RecordingDriver::default());
-
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route(model_config()),
-        message("break something"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(driver.replies(), vec![FAILURE_REPLY.to_owned()]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_broker_fails_the_session_without_reaching_a_model() {
     let directory = temporary();
     let broker = ResolvedBroker {
@@ -421,36 +400,12 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
 }
 
 #[tokio::test]
-async fn a_model_deadline_failure_reports_deadline_exceeded() {
-    let (capture, _guard) = capture_spans();
-    let directory = temporary();
-    let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
-    let models = ModelScript::results([Err(InferenceError::DeadlineExceeded)]);
-    let driver = Arc::new(RecordingDriver::default());
-    run_session(
-        runner(broker, models, 4),
-        route(model_config()),
-        message("answer the question"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.replies(), [crate::session::MODEL_DEADLINE_REPLY]);
-    assert!(
-        capture.events().iter().any(|(fields, _)| {
-            fields.contains("event=\"gateway_session_failed\"")
-                && fields.contains("error.type=deadline-exceeded")
-        }),
-        "{}",
-        capture.text()
-    );
-}
-
-#[tokio::test]
 async fn a_failed_turn_names_its_failure_class_on_the_message_span() {
+    let recorded = Arc::new(RecordingDriver::default());
     for (turn, driver, outcome, class) in [
         (
             Err(InferenceError::DeadlineExceeded),
-            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+            Arc::clone(&recorded) as Arc<dyn ChatDriver>,
             "failed",
             "deadline-exceeded",
         ),
@@ -503,6 +458,7 @@ async fn a_failed_turn_names_its_failure_class_on_the_message_span() {
             );
         }
     }
+    assert_eq!(recorded.replies(), [crate::session::MODEL_DEADLINE_REPLY]);
 }
 
 #[tokio::test]

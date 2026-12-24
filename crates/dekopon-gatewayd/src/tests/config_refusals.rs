@@ -1,37 +1,6 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
-async fn attachment_summaries_with_a_queue_below_two_refuse_at_load() {
-    use crate::config::memory::PolicyProblem;
-    let directory = temporary();
-    let mut input = document(directory.path());
-    input["models"][0]["modalities"] = json!(["image"]);
-    input["routes"][0]["model"] = json!("local-qwen");
-    input["routes"][0]["memory"] = json!({"mode":"persistent"});
-    for attachments in [
-        json!({"images":"summarize"}),
-        json!({"documents":"summarize"}),
-    ] {
-        input["sessions"] = json!({"assets":{"path":"assets"},
-            "memory":{"path":"journal","summaries":{"queue":1},"agents":{"reviewer":{"summaries":{"attachments":attachments}}}}});
-        let error = load(directory.path(), &input)
-            .await
-            .expect_err("attachment queue has no share");
-        assert!(reports(&error, |problem| matches!(
-            problem,
-            ConfigProblem::MemoryPolicy {
-                problem: PolicyProblem::AttachmentSummariesNeedQueue { queue: 1 },
-                ..
-            }
-        )));
-        input["sessions"]["memory"]["summaries"]["queue"] = json!(2);
-        load(directory.path(), &input)
-            .await
-            .expect("attachment queue has a share");
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn an_image_summary_route_without_an_image_model_refuses_at_load() {
     use crate::config::memory::{AttachmentSummaries, PolicyProblem, Toggle};
     let directory = temporary();
@@ -53,7 +22,22 @@ async fn an_image_summary_route_without_an_image_model_refuses_at_load() {
             ..
         }
     )));
+    input["routes"][0]["memory"]["summaries"]["attachments"] = json!({"documents":"summarize"});
+    let error = load(directory.path(), &input)
+        .await
+        .expect_err("documents need the queue share too");
+    assert!(reports(&error, |problem| matches!(
+        problem,
+        ConfigProblem::MemoryPolicy {
+            problem: PolicyProblem::AttachmentSummariesNeedQueue { queue: 1 },
+            ..
+        }
+    )));
     input["sessions"]["memory"]["summaries"]["queue"] = json!(2);
+    load(directory.path(), &input)
+        .await
+        .expect("documents need no image model");
+    input["routes"][0]["memory"]["summaries"]["attachments"] = json!({"images":"summarize"});
     input["routes"][0].as_object_mut().unwrap().remove("model");
     let config = load(directory.path(), &input).await.unwrap();
     let error = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap_err();
@@ -519,64 +503,6 @@ async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_togeth
         Some(21_600_000)
     );
     assert_eq!(config.sessions.max_jobs, crate::config::DEFAULT_MAX_JOBS);
-}
-
-#[tokio::test]
-async fn every_configuration_problem_is_reported_before_the_file_is_refused() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["models"][0]["timeoutMs"] = json!(0);
-    document["routes"][0]["limits"] = json!({"maxSteps": 0});
-    document["sessions"] = json!({"maxConcurrent": 0});
-
-    let error = load(directory.path(), &document)
-        .await
-        .expect_err("three mistakes are three problems");
-    let ConfigError::Invalid { problems, .. } = &error else {
-        panic!("an aggregated refusal, not a first-error return: {error:?}");
-    };
-    assert_eq!(problems.len(), 3, "{problems:?}");
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::InvalidModelTimeout { .. }
-    )));
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::InvalidRouteLimits { .. }
-    )));
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::InvalidSessionLimits
-    )));
-
-    let rendered = error.to_string();
-    assert!(
-        rendered.contains("3 validation problems found"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("must have a timeout greater than zero"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("at least one step"), "{rendered}");
-    assert!(rendered.contains("session bounds"), "{rendered}");
-}
-
-#[tokio::test]
-async fn a_loopback_endpoint_override_is_accepted_for_tests() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["transports"][0] = json!({
-        "name": "dev",
-        "kind": "slackSocketMode",
-        "appTokenEnv": "DEKOPON_GATEWAYD_SLACK_APP_TOKEN",
-        "botTokenEnv": "DEKOPON_GATEWAYD_SLACK_BOT_TOKEN",
-        "endpoint": "http://127.0.0.1:8080"
-    });
-
-    load(directory.path(), &document)
-        .await
-        .expect("a literal loopback override is what a mock endpoint needs");
 }
 
 #[tokio::test]

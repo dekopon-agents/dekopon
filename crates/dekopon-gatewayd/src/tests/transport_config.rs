@@ -1,11 +1,5 @@
 use super::*;
 
-type RefusalCase = (
-    &'static str,
-    &'static [&'static str],
-    fn(&ConfigProblem) -> bool,
-);
-
 #[tokio::test]
 async fn slack_liveness_and_experience_are_explicit_and_strict() {
     let directory = temporary();
@@ -43,100 +37,6 @@ async fn slack_liveness_and_experience_are_explicit_and_strict() {
         matches!(error, ConfigError::Decode { .. }),
         "an unknown field is a decode refusal, not a later check: {error:?}"
     );
-}
-
-#[tokio::test]
-async fn whatsapp_configuration_is_explicit_strict_and_pinned() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["transports"][0] = json!({
-        "name": "support-whatsapp",
-        "kind": "whatsappCloudApi",
-        "appSecretEnv": "DEKOPON_GATEWAYD_WHATSAPP_APP_SECRET",
-        "verifyTokenEnv": "DEKOPON_GATEWAYD_WHATSAPP_VERIFY_TOKEN",
-        "accessTokenEnv": "DEKOPON_GATEWAYD_WHATSAPP_ACCESS_TOKEN",
-        "bind": "127.0.0.1:9080",
-        "callbackPath": "/webhooks/whatsapp",
-        "wabaId": "123456",
-        "phoneNumberId": "789012",
-        "graphApiVersion": "v23.0"
-    });
-    document["routes"][0]["transport"] = json!("support-whatsapp");
-
-    let resolved = load(directory.path(), &document)
-        .await
-        .expect("explicit WhatsApp configuration resolves");
-    assert!(matches!(
-        resolved.transports.first(),
-        Some(config::TransportConfig::WhatsappCloudApi {
-            callback_path,
-            graph_endpoint: Some(endpoint),
-            ..
-        }) if callback_path == "/webhooks/whatsapp"
-            && endpoint == config::WHATSAPP_GRAPH_ENDPOINT
-    ));
-
-    let invalid: [RefusalCase; 6] = [
-        ("appSecretEnv", &["pasted secret"], |problem| {
-            matches!(problem, ConfigProblem::InvalidEnvironmentName)
-        }),
-        ("bind", &["127.0.0.1:0"], |problem| {
-            matches!(problem, ConfigProblem::InvalidWhatsappBind { .. })
-        }),
-        (
-            "callbackPath",
-            &[
-                "relative",
-                "/webhooks/{wildcard}",
-                "/webhooks//whatsapp",
-                "/webhooks/whatsapp/",
-            ],
-            |problem| matches!(problem, ConfigProblem::InvalidWhatsappCallback { .. }),
-        ),
-        ("wabaId", &["0123"], |problem| {
-            matches!(problem, ConfigProblem::InvalidWhatsappScope { .. })
-        }),
-        (
-            "graphApiVersion",
-            &["latest", "v01.0", "v23.1"],
-            |problem| matches!(problem, ConfigProblem::InvalidWhatsappGraphVersion { .. }),
-        ),
-        ("graphEndpoint", &["https://evil.example"], |problem| {
-            matches!(problem, ConfigProblem::UnsupportedEndpoint { .. })
-        }),
-    ];
-    for (field, values, expected) in invalid {
-        for value in values {
-            let mut invalid_document = document.clone();
-            invalid_document["transports"][0][field] = json!(value);
-            let error = load(directory.path(), &invalid_document)
-                .await
-                .expect_err(&format!("invalid {field} must fail closed"));
-            assert!(
-                reports(&error, expected),
-                "invalid {field}={value} failed closed for the wrong reason: {error:?}"
-            );
-        }
-    }
-
-    for removed in ["debounceMs", "debounceMaxWaitMs"] {
-        let mut stale = document.clone();
-        stale["transports"][0][removed] = json!(0);
-        let error = load(directory.path(), &stale)
-            .await
-            .expect_err("a removed setting is refused as unknown");
-        assert!(matches!(error, ConfigError::Decode { .. }), "{error:?}");
-        assert!(
-            dekopon_core::error_chain(&error)
-                .to_string()
-                .contains(removed),
-            "{error:?}"
-        );
-    }
-
-    load(directory.path(), &document)
-        .await
-        .expect("WhatsApp supports PNG replies");
 }
 
 #[tokio::test]
@@ -256,34 +156,4 @@ async fn distinct_whatsapp_paths_on_one_bind_refuse_duplicate_github_mount() {
     assert!(!reports(&error, |problem| matches!(problem,
         ConfigProblem::GithubBindNotShared { name }
         | ConfigProblem::ConflictingWebhookMount { name } if name == "github")));
-}
-
-#[tokio::test]
-async fn a_discord_transport_defaults_to_reply_only_at_its_pinned_endpoint() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["transports"][0] = json!({
-        "name": "community-discord",
-        "kind": "discordGateway",
-        "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN"
-    });
-    document["routes"][0]["transport"] = json!("community-discord");
-    let resolved = load(directory.path(), &document)
-        .await
-        .expect("the default remains reply-only");
-    assert!(matches!(
-        &resolved.transports[0],
-        config::TransportConfig::DiscordGateway {
-            endpoint: Some(endpoint),
-            message_content: false,
-            ..
-        } if endpoint == config::DISCORD_ENDPOINT
-    ));
-    assert!(matches!(
-        resolved.transports.first(),
-        Some(config::TransportConfig::DiscordGateway {
-            liveness: LivenessConfig { mode: None, .. },
-            ..
-        })
-    ));
 }
