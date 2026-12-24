@@ -1807,11 +1807,12 @@ impl Live {
         }
         self.coordination.seal();
         // Slack may hold back the card or a partial's removal, and a Stop then still ends the answer.
-        if (self.cards.is_some() || self.live_answer.is_some())
-            && self.message.is_none()
-            && !self.ends_in_stream(&terminal)
+        if !self.ends_in_stream(&terminal)
             && let Terminal::Answered(reply) = &terminal
-            && self.driver.text_posts(reply).is_some()
+            && (self.live_answer.is_some()
+                || (self.cards.is_some()
+                    && self.message.is_none()
+                    && self.driver.text_posts(reply).is_some()))
         {
             self.cancellation.start_delivery();
         }
@@ -1916,6 +1917,7 @@ impl Live {
         let driver = Arc::clone(&self.driver);
         if let Terminal::Answered(reply) = &terminal
             && driver.slack().is_some()
+            && !in_place
             && !reply.images.is_empty()
         {
             self.cancellation.start_delivery();
@@ -2198,6 +2200,15 @@ impl Live {
             }
     }
 
+    fn writes_live_answer(&self) -> bool {
+        writes_live_answer(
+            &*self.driver,
+            self.settings,
+            self.target.as_ref(),
+            &self.reply,
+        )
+    }
+
     // A stream that opened before the first card would show the answer above it.
     fn may_write_answer(&self) -> bool {
         self.coordination.running()
@@ -2250,7 +2261,10 @@ impl Live {
         let (Some(answer), Some(slack)) = (self.live_answer.take(), driver.slack()) else {
             return Err(reply);
         };
-        let message = match answer.finish(slack, &reply, finalizing).await {
+        let finished = answer
+            .finish(slack, &reply, finalizing, &self.cancellation)
+            .await;
+        let message = match finished {
             Finished::InPlace(message) => message,
             Finished::MayHaveLanded(source) => {
                 return Ok(Delivery::unconfirmed(
@@ -2303,6 +2317,13 @@ impl Live {
         finalizing: Finalizing,
     ) -> Delivery {
         if let Some(message) = self.message.clone() {
+            // The edit shows the whole answer at once, so a Stop counts before it or not at all.
+            if finalizing == Finalizing::Answer && self.writes_live_answer() {
+                self.cancellation.finish_delivery();
+                if self.cancellation.source().is_some() {
+                    return Delivery::Stopped { confirmed: 0 };
+                }
+            }
             let driver = Arc::clone(&self.driver);
             let mut below = Self::images_thread(&message, &reply)
                 .map(|thread| (thread, std::mem::take(&mut reply.images)));

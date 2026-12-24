@@ -6,9 +6,12 @@ use tokio::{
 };
 
 use super::policy::Finalizing;
-use crate::transport::{
-    LivenessTarget, MessageRef, OutboundReply, StreamedText, TransportError,
-    slack::{STREAM_MAX_CHARS, SlackReplier, StreamFailure},
+use crate::{
+    session::SessionCancellation,
+    transport::{
+        LivenessTarget, MessageRef, OutboundReply, StreamedText, TransportError,
+        slack::{STREAM_MAX_CHARS, SlackReplier, StreamFailure},
+    },
 };
 
 const OPENS_AT_CHARS: usize = 200;
@@ -226,11 +229,19 @@ impl LiveAnswer {
         slack: &SlackReplier,
         reply: &OutboundReply,
         finalizing: Finalizing,
+        cancellation: &SessionCancellation,
     ) -> Finished {
         let finished = self.finish_in_place(slack, reply, finalizing).await;
         match finished {
             Finished::InPlace(_) | Finished::MayHaveLanded(_) => {}
-            Finished::Whole { .. } => self.remove(slack).await,
+            Finished::Whole { .. } => {
+                // Slack may hold back the removal, and a Stop then still ends the answer.
+                match finalizing {
+                    Finalizing::Answer => cancellation.start_delivery(),
+                    Finalizing::Line => {}
+                }
+                self.remove(slack).await;
+            }
         }
         finished
     }

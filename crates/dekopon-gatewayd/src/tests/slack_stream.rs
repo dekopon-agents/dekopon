@@ -188,9 +188,10 @@ fn blocks(message: &Value) -> Value {
 
 async fn sent_whole(text: &str) -> Value {
     let slack = taken();
-    Turn::with(&slack, ProgressSurface::Off, false)
-        .answer(text)
-        .await;
+    let turn = Turn::with(&slack, ProgressSurface::Off, false);
+    turn.write(1, text);
+    settle().await;
+    turn.answer(text).await;
     assert_eq!(methods(&slack), ["chat.postMessage"], "nothing streams");
     slack.thread().remove(0)
 }
@@ -475,26 +476,36 @@ async fn what_replaces_a_partial_waits_until_the_partial_is_gone() {
 
 #[tokio::test]
 async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showing() {
+    #[derive(Debug)]
     enum Left {
         TooLong,
         WideTable,
         LastEditRefused,
         StreamClosed,
-        LastEditRefusedWithAFile,
     }
-    for (held, left) in [
-        ("chat.delete", Left::TooLong),
-        ("chat.postMessage", Left::TooLong),
-        ("chat.delete", Left::WideTable),
-        ("chat.postMessage", Left::LastEditRefused),
-        ("chat.postMessage", Left::StreamClosed),
-        ("chat.delete", Left::LastEditRefusedWithAFile),
+    // A file in the answer, and a progress message beside it, each change how it is posted.
+    let off = ProgressSurface::Off;
+    let message = ProgressSurface::Message;
+    for (held, left, files, progress) in [
+        ("chat.delete", Left::TooLong, 0, off),
+        ("chat.delete", Left::TooLong, 1, off),
+        ("chat.delete", Left::TooLong, 0, message),
+        ("chat.delete", Left::TooLong, 1, message),
+        ("chat.postMessage", Left::TooLong, 0, off),
+        ("chat.delete", Left::WideTable, 0, off),
+        ("chat.delete", Left::WideTable, 0, message),
+        ("chat.delete", Left::LastEditRefused, 0, off),
+        ("chat.delete", Left::LastEditRefused, 1, off),
+        ("chat.postMessage", Left::LastEditRefused, 0, off),
+        ("chat.delete", Left::StreamClosed, 0, off),
+        ("chat.delete", Left::StreamClosed, 0, message),
+        ("chat.delete", Left::StreamClosed, 1, message),
+        ("chat.postMessage", Left::StreamClosed, 0, off),
     ] {
+        let case = format!("{held}, {left:?}, {files} files, {progress:?}");
         let (edit, stop) = match left {
             Left::TooLong | Left::WideTable => (Reply::Taken, Reply::Taken),
-            Left::LastEditRefused | Left::LastEditRefusedWithAFile => {
-                (Reply::Refused("cant_update_message"), Reply::Taken)
-            }
+            Left::LastEditRefused => (Reply::Refused("cant_update_message"), Reply::Taken),
             Left::StreamClosed => (Reply::Taken, Reply::Refused(CLOSED)),
         };
         let slack = ScriptedSlack::start(move |method, nth| match (method, nth) {
@@ -503,12 +514,16 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
             ("chat.stopStream", _) => stop.clone(),
             _ => Reply::Taken,
         });
-        let mut turn = Turn::start(&slack);
+        let mut turn = Turn::with(&slack, progress, true);
         let written = pieces(1, 3_000).remove(0);
         turn.write_all(&slack, 1, std::slice::from_ref(&written))
             .await;
-        let partial = slack.thread()[0]["text"].as_str().unwrap().to_owned();
+        let before = slack.thread();
+        let beside = before.len() - 1;
+        assert_eq!(beside, usize::from(progress == message), "{case}");
+        let partial = before[beside]["text"].as_str().unwrap().to_owned();
         let mut reply = signed(&written);
+        reply.images = generated_images(files);
         let shown = match left {
             Left::TooLong => {
                 reply.text.push_str(&words(" more", 2_000));
@@ -523,10 +538,9 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
             }
             // Closing the stream showed the last words before Slack refused the edit.
             Left::LastEditRefused => &written,
-            Left::StreamClosed => partial.trim_end(),
-            Left::LastEditRefusedWithAFile => {
-                reply.images = generated_images(1);
-                &written
+            Left::StreamClosed => {
+                reply.text.push_str(" and words nobody has seen");
+                partial.trim_end()
             }
         };
         let cancellation = turn.cancellation.clone();
@@ -537,25 +551,88 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
         });
         slack.reached(held, 1).await;
         settle().await;
-        assert!(cancellation.cancel(CancelSource::User {
-            via: CancelVia::NativeStop
-        }));
+        let stop = CancelSource::User {
+            via: CancelVia::NativeStop,
+        };
+        assert!(cancellation.cancel(stop), "{case}: the Stop counts");
         settle().await;
         if held == "chat.delete" {
-            assert_eq!(slack.thread().len(), 1, "the partial shows until it can go");
+            let showing = slack.thread().len();
+            assert_eq!(showing, before.len(), "{case}: it shows until it can go");
             pass(PAUSE).await;
         }
         let (delivery, accepted) = answering.await.expect("the turn ends");
+        settle().await;
         let thread = slack.thread();
-        assert_eq!(thread.len(), 1, "{held}: {thread:?}");
+        assert_eq!(thread.len(), 1, "{case}: {thread:?}");
         let stopped = crate::session::STOPPED_REPLY;
-        assert_eq!(thread[0]["text"], format!("{shown}\n\n{stopped}"), "{held}");
-        assert_eq!(thread[0]["thread_ts"], ROOT);
-        assert_eq!(accepted.as_deref(), Some(shown));
+        assert_eq!(thread[0]["text"], format!("{shown}\n\n{stopped}"), "{case}");
+        match progress == message {
+            true => assert_eq!(slack.of("chat.postMessage").len(), 1, "{case}: edited"),
+            false => assert_eq!(thread[0]["thread_ts"], ROOT, "{case}"),
+        }
+        assert!(
+            slack.of("files.completeUploadExternal").is_empty(),
+            "{case}"
+        );
+        assert_eq!(accepted.as_deref(), Some(shown), "{case}");
         assert!(
             matches!(delivery, crate::progress::Delivery::Stopped { confirmed } if confirmed == shown.len()),
+            "{case}: {delivery:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
+    for (held, closed) in [
+        ("chat.stopStream", false),
+        ("chat.update", false),
+        ("chat.update", true),
+    ] {
+        let slack = ScriptedSlack::start(move |method, nth| match (method, nth) {
+            _ if method == held && nth == 1 => {
+                if closed {
+                    Reply::Never
+                } else {
+                    Reply::Throttled
+                }
+            }
+            ("chat.stopStream", _) if closed => Reply::Refused(CLOSED),
+            _ => Reply::Taken,
+        });
+        // With the stream closed, the edit that shows the answer is the progress message's.
+        let (progress, files) = if closed {
+            (ProgressSurface::Message, 0)
+        } else {
+            (ProgressSurface::Off, 1)
+        };
+        let mut turn = Turn::with(&slack, progress, true);
+        let answer = pieces(1, 300).remove(0);
+        turn.write_all(&slack, 1, std::slice::from_ref(&answer))
+            .await;
+        let mut reply = signed(&answer);
+        reply.images = generated_images(files);
+        let cancellation = turn.cancellation.clone();
+        assert!(cancellation.complete(), "only the answer is left");
+        let answering =
+            tokio::spawn(async move { turn.policy.terminal(Terminal::Answered(reply)).await });
+        slack.reached(held, 1).await;
+        settle().await;
+        let stop = CancelSource::User {
+            via: CancelVia::NativeStop,
+        };
+        assert!(!cancellation.cancel(stop), "{held}, closed: {closed}");
+        pass(PAUSE).await;
+        let delivery = answering.await.expect("the turn ends");
+        assert!(
+            !matches!(delivery, crate::progress::Delivery::Stopped { .. }),
             "{delivery:?}"
         );
+        for message in slack.thread() {
+            let text = message["text"].as_str().unwrap();
+            assert!(!text.contains(crate::session::STOPPED_REPLY), "{text}");
+        }
     }
 }
 
