@@ -5,13 +5,16 @@ use std::{
 
 use dekopon_agent::{
     BrokerLeg, BrokerLegError, IdSequence, current_trace_parent,
-    prompt::ReviewProgress,
-    wake::{CancelledWake, WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{
+        CancelledWake, Subscribed, SubscriptionSummary, WakeId, WakeList, WakeRefusal,
+        WakeRegistrar, WakeRequest, WakeSummary,
+    },
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, Conversation,
     ERROR_UNAUTHENTICATED, TraceParent, Trigger,
 };
+use dekopon_core::github::PullRequestRef;
 use dekopon_core::{AgentId, AttestedSubject, Subject, SubjectKind, TransportId};
 use dekopon_process::Limits as ShellLimits;
 use dekopon_process::{CancelSignal, ExitCode, TreeContext};
@@ -21,7 +24,7 @@ use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
     message_status::Tracking,
-    routes::BoundRoute,
+    routes::{BoundRoute, RoutingTable},
     session::TurnParticipation,
     store::{CheckOutput, CheckState, Durability},
     transport::{InboundMessage, LivenessTarget, MessageId, ReplyTarget, receive_span},
@@ -44,6 +47,7 @@ const MAX_NOTE_BYTES: usize = 2 * 1024;
 const MAX_PROBE_OUTPUT_BYTES: usize = 8 * 1024;
 // Meta refuses free-form business-initiated text outside the 24-hour customer-service window.
 const WHATSAPP_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+const LAST_TURN: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) fn space_wake(message: &InboundMessage) -> bool {
     message.subject.name().principal_kind() == dekopon_core::PrincipalKind::Space
@@ -60,7 +64,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 pub(crate) enum WakeOrigin {
     Scheduled,
     Repeat(Option<CheckState>),
-    Subscription(crate::pr_subscription::PullRequestLinkTarget),
+    Subscription,
     Digest(CheckState),
 }
 
@@ -68,14 +72,14 @@ impl WakeOrigin {
     pub(crate) const fn is_digest(&self) -> bool {
         match self {
             Self::Digest(_) => true,
-            Self::Scheduled | Self::Repeat(_) | Self::Subscription(_) => false,
+            Self::Scheduled | Self::Repeat(_) | Self::Subscription => false,
         }
     }
 
     pub(crate) const fn repeats(&self) -> bool {
         match self {
-            Self::Repeat(_) => true,
-            Self::Scheduled | Self::Subscription(_) | Self::Digest(_) => false,
+            Self::Repeat(_) | Self::Subscription => true,
+            Self::Scheduled | Self::Digest(_) => false,
         }
     }
 
@@ -83,7 +87,7 @@ impl WakeOrigin {
         match self {
             Self::Scheduled | Self::Repeat(None | Some(CheckState::Failed)) => None,
             Self::Repeat(Some(CheckState::Ready)) => Some("repeat"),
-            Self::Subscription(_) => Some("pr-subscription"),
+            Self::Subscription => Some("pr-subscription"),
             Self::Digest(_) => Some("digest"),
         }
     }
@@ -120,47 +124,6 @@ pub(crate) fn record_digest(id: WakeId, operation: WakeOperation, cause: Option<
         digest.operation = operation.as_str(), wake.id = %id, wake.run_as = "space",
         reason = cause, "gateway.admission"
     );
-}
-
-pub(crate) enum ReviewSubscriptions {
-    Refresh {
-        target: crate::pr_subscription::PullRequestLinkTarget,
-        progress: Arc<ReviewProgress>,
-    },
-}
-
-impl ReviewSubscriptions {
-    pub(crate) fn reviewed(
-        &self,
-        capability: &str,
-        input: &serde_json::Value,
-        result: dekopon_shell::CapabilityCallResult,
-    ) -> dekopon_shell::CapabilityCallResult {
-        use dekopon_shell::CapabilityCallResult;
-        let Self::Refresh { target, progress } = self;
-        let (owner, repo) = target.coordinates();
-        if capability == "gh.pull-request.comment"
-            && matches!(
-                result,
-                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
-            )
-            && input
-                .get("owner")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(owner))
-            && input
-                .get("repo")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(repo))
-            && input.get("number").and_then(serde_json::Value::as_u64)
-                == Some(u64::from(target.number))
-        {
-            progress.record_refresh();
-        } else {
-            progress.record_other_invocation();
-        }
-        result
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -247,7 +210,6 @@ impl Anchor {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn same_thread(&self, other: &Self) -> bool {
         self.same_channel(other) && self.conversation.thread == other.conversation.thread
     }
@@ -650,6 +612,7 @@ pub(crate) struct SessionWakes {
     shell: Interpreter,
     started: SystemTime,
     space_access: bool,
+    routes: Arc<RoutingTable>,
     job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
     invitation: Option<crate::follow::RunningInvitation>,
     calls: Option<(TurnCalls, BoundRoute)>,
@@ -660,7 +623,7 @@ impl SessionWakes {
         (anchor, turn_received_at): (Anchor, std::time::Instant),
         identifiers: IdSequence,
         store: Arc<WakeStore>,
-        broker: ResolvedBroker,
+        (broker, routes): (ResolvedBroker, Arc<RoutingTable>),
         shell: Interpreter,
         job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
     ) -> Self {
@@ -676,6 +639,7 @@ impl SessionWakes {
             shell,
             started: SystemTime::now(),
             space_access: false,
+            routes,
             invitation: None,
             calls: None,
         }
@@ -714,10 +678,21 @@ impl SessionWakes {
     }
 
     fn space_anchor(&self) -> Result<Anchor, WakeRefusal> {
-        self.space_access
-            .then(|| self.anchor.as_space())
-            .flatten()
-            .ok_or(WakeRefusal::MappedChannelRequired)
+        self.space().ok_or(WakeRefusal::MappedChannelRequired)
+    }
+
+    fn space(&self) -> Option<Anchor> {
+        self.space_access.then(|| self.anchor.as_space()).flatten()
+    }
+
+    fn scheduling_anchor(&self) -> Result<Anchor, WakeRefusal> {
+        if self.space_access
+            || self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
+        {
+            self.space_anchor()
+        } else {
+            Ok(self.anchor.clone())
+        }
     }
 
     fn baseline(
@@ -759,55 +734,79 @@ impl SessionWakes {
         result
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     fn check(&self, note: &str, span: Duration) -> Result<(), WakeRefusal> {
         if note.len() > MAX_NOTE_BYTES {
             return Err(WakeRefusal::NoteTooLong {
                 maximum: MAX_NOTE_BYTES,
             });
         }
-        let maximum = match self.anchor.kind {
-            ChatTransportKind::Whatsapp => self
-                .bounds
-                .max_horizon
-                .min(WHATSAPP_WINDOW.saturating_sub(self.started.elapsed().unwrap_or_default())),
-            _ => self.bounds.max_horizon,
-        };
+        let maximum = self.sendable(self.bounds.max_horizon);
         if span > maximum {
             return Err(WakeRefusal::Horizon { maximum });
         }
         Ok(())
     }
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "reshaped by the unit that next rewrites this"
+    )]
+    fn sendable(&self, horizon: Duration) -> Duration {
+        match self.anchor.kind {
+            ChatTransportKind::Whatsapp => horizon
+                .min(WHATSAPP_WINDOW.saturating_sub(self.started.elapsed().unwrap_or_default())),
+            _ => horizon,
+        }
+    }
+
+    fn subscription_expiry(&self) -> Duration {
+        let expiry = self.bounds.subscription_expiry;
+        let sendable = self.sendable(expiry);
+        if sendable < expiry {
+            sendable.saturating_sub(LAST_TURN)
+        } else {
+            expiry
+        }
+    }
 }
 
 impl WakeRegistrar for SessionWakes {
-    fn list_subscriptions(&self) -> Result<Vec<WakeSummary>, WakeRefusal> {
-        self.store
-            .list_subscriptions(&self.space_anchor()?, SystemTime::now())
+    fn subscribe(
+        &self,
+        pull_request: PullRequestRef,
+        note: String,
+    ) -> Result<Subscribed, WakeRefusal> {
+        let anchor = self.scheduling_anchor()?;
+        self.check(&note, Duration::ZERO)?;
+        if !self.routes.hears_runs(&pull_request.repository) {
+            return Err(WakeRefusal::RunsNotRouted(pull_request));
+        }
+        self.store.subscribe(
+            anchor,
+            (pull_request, note),
+            SystemTime::now(),
+            self.subscription_expiry(),
+        )
     }
 
-    fn cancel_subscription(&self, id: WakeId) -> Result<(), WakeRefusal> {
-        self.store.cancel_subscription(&self.space_anchor()?, id)
+    fn list_subscriptions(&self) -> Result<Vec<SubscriptionSummary>, WakeRefusal> {
+        Ok(self
+            .store
+            .list_subscriptions(&self.anchor, self.space().as_ref(), SystemTime::now()))
     }
+
+    fn cancel_subscription(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal> {
+        self.store
+            .cancel_subscription(&self.anchor, self.space().as_ref(), id)
+    }
+
     fn schedule(
         &self,
         request: WakeRequest,
         tree: &TreeContext,
     ) -> Result<WakeSummary, WakeRefusal> {
-        if !self.space_access
-            && self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
-        {
-            return Err(WakeRefusal::MappedChannelRequired);
-        }
+        let anchor = self.scheduling_anchor()?;
         let now = SystemTime::now();
-        let anchor = if self.space_access {
-            self.space_anchor()?
-        } else {
-            self.anchor.clone()
-        };
         let digest = match &request {
             WakeRequest::Digest { .. } => true,
             WakeRequest::Once { .. } | WakeRequest::Watch { .. } | WakeRequest::Repeat { .. } => {
@@ -901,14 +900,9 @@ impl WakeRegistrar for SessionWakes {
     }
 
     fn list(&self) -> WakeList {
-        let summaries = self.store.list_for(
-            &self.anchor,
-            self.space_access
-                .then(|| self.anchor.as_space())
-                .flatten()
-                .as_ref(),
-            SystemTime::now(),
-        );
+        let summaries = self
+            .store
+            .list_for(&self.anchor, self.space().as_ref(), SystemTime::now());
         if self.anchor.is_direct_message() {
             WakeList::AllChats(summaries)
         } else {
@@ -917,14 +911,9 @@ impl WakeRegistrar for SessionWakes {
     }
 
     fn cancel(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal> {
-        let cancelled = self.store.cancel_for(
-            &self.anchor,
-            self.space_access
-                .then(|| self.anchor.as_space())
-                .flatten()
-                .as_ref(),
-            id,
-        )?;
+        let cancelled = self
+            .store
+            .cancel_for(&self.anchor, self.space().as_ref(), id)?;
         tracing::info!(event = "gateway_wake_cancelled", wake.id = %id, "gateway.wake.cancelled");
         Ok(cancelled)
     }

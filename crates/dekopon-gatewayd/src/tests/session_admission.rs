@@ -72,6 +72,7 @@ async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
                 crate::session::Serving {
                     digest: Default::default(),
                     calls: None,
+                    routes: Arc::default(),
                 },
                 asker,
                 None,
