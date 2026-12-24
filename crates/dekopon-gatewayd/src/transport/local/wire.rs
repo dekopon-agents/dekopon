@@ -13,7 +13,8 @@ pub(crate) const FILE_CHUNK_BYTES: usize = 45 * 1024;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
-    pub(crate) subject: Subject,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subject: Option<Subject>,
     #[serde(default = "default_conversation")]
     pub(crate) conversation: Conversation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24,6 +25,16 @@ pub(crate) struct Request {
     pub(crate) stop: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) listen: bool,
+}
+
+impl Request {
+    pub(crate) fn asks(&self) -> bool {
+        !self.files.is_empty()
+            || self
+                .text
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]

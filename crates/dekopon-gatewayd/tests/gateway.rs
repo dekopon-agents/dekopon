@@ -834,6 +834,7 @@ struct Timing {
     #[cfg(feature = "fauxlack")]
     asset_grant: Option<dekopon_capability::AssetConstraints>,
     jobs: bool,
+    only_person: bool,
     spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
@@ -1085,6 +1086,9 @@ async fn boot_with(
     }
     if timing.spawn_provider.is_some() {
         config["routes"][0]["limits"]["maxCapabilityCalls"] = json!(16);
+    }
+    if timing.only_person {
+        config["transports"][0]["allowedSubjects"] = json!([MAPPED_SUBJECT]);
     }
     if timing.jobs {
         config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);

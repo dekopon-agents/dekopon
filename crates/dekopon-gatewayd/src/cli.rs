@@ -100,17 +100,26 @@ pub enum Command {
 }
 
 const CHAT_HELP: &str = r#"Examples:
+  dekopon-gatewayd chat "What would bite us?"
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --file diff.txt "What would bite us?"
   git diff | dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review -
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --json --listen "Check it in the background and tell me."
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --listen
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --stop
 
+Without --as, the message comes from the one person the gateway's `allowedSubjects` lists. With
+several listed, or none, it is refused.
+
 The answer goes to stdout. The trace id, progress and every other word go to stderr; search the
 gateway and broker logs for the trace id. The id of a result this message did not ask for follows
 "another turn's trace". A second message in a conversation whose turn is running steers that turn,
-and the first command prints the answer. Interrupting this command does not stop the turn; --stop
-does.
+and the first command prints the answer.
+
+Ctrl-C after sending a message does what --stop does: it ends this person's running turn and
+background jobs in the conversation, and leaves reminders and watches. The command waits a few
+seconds for the turn to end and exits 4, or prints the answer of a turn that was just finishing. A
+second Ctrl-C exits at once. A command that is killed or loses its connection stops nothing, and
+neither does Ctrl-C in --pipe or in --listen without a message.
 
 --listen stays until the conversation owes this person nothing more: no running turn, background
 job, reminder or watch. Then it exits with the code of the message it sent, or 0 when it sent none.
@@ -145,7 +154,8 @@ exit code is the last one's:
 A request with "files":[{"name":"diff.txt","bytes":5}] is followed by lines of {"data":"<base64>"}
 until every declared byte has arrived. {"subject":...,"conversation":...,"stop":true} stops the turn
 and is answered by {"cancel":{"acked":true}}. "listen":true, with a message or alone, hears late
-results for as long as stdin stays open, and {"listen":{"ended":true}} says nothing more is owed."#;
+results for as long as stdin stays open, and {"listen":{"ended":true}} says nothing more is owed.
+"subject" may be left out wherever --as may."#;
 
 /// Options for one message to a running gateway.
 #[expect(
@@ -154,8 +164,9 @@ results for as long as stdin stays open, and {"listen":{"ended":true}} says noth
 )]
 #[derive(Debug, Args)]
 pub struct ChatArgs {
-    /// Person the message comes from, as the gateway's `allowedSubjects` lists them.
-    #[arg(long = "as", value_name = "SUBJECT", required_unless_present = "pipe")]
+    /// Person the message comes from, as the gateway's `allowedSubjects` lists them; may be left out
+    /// when it lists exactly one.
+    #[arg(long = "as", value_name = "SUBJECT")]
     pub subject: Option<Subject>,
     /// Conversation to start or carry on; its history and its running turn go by this name.
     /// Letters, digits and . - _ : only, and capitals count as small letters.
@@ -180,7 +191,7 @@ pub struct ChatArgs {
     /// Needs no message.
     #[arg(long)]
     pub listen: bool,
-    /// Stop the conversation's running turn.
+    /// Stop the conversation's running turn, as Ctrl-C does in the command waiting for it.
     #[arg(long, conflicts_with_all = ["message", "files", "out", "listen"])]
     pub stop: bool,
     /// Relay stdin and stdout to the gateway's socket and add nothing, as `kubectl exec -i` needs.
