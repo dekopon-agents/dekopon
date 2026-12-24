@@ -138,6 +138,7 @@ mod lost_task;
 mod mail;
 mod mail_count;
 mod mail_who;
+mod main_box_stop;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
 mod memory_continuity;

@@ -124,6 +124,17 @@ impl InboundMessage {
                 == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
     }
 
+    pub(crate) fn opens_slack_thread(&self) -> bool {
+        self.transport_kind == ChatTransportKind::Slack
+            && matches!(&self.message_id, MessageId::Native(id)
+                if self.conversation.thread.as_ref() == Some(id))
+            && match self.conversation.kind {
+                ConversationKind::DirectMessage => true,
+                ConversationKind::Channel => self.addressed == Some(true),
+                ConversationKind::Thread | ConversationKind::GroupDirectMessage => false,
+            }
+    }
+
     pub(crate) fn is_slack_room(&self) -> bool {
         self.is_slack_group_dm() || self.slack_private_follow
     }
@@ -418,20 +429,22 @@ pub(crate) enum StopPlace {
     Conversation(Conversation),
     // A chat service's own control names only the key, which that service never gives twice.
     Key(String),
+    DirectMessages {
+        container: Option<String>,
+        id: String,
+    },
 }
 
 impl StopPlace {
-    pub(crate) fn key(&self) -> String {
-        match self {
-            Self::Conversation(conversation) => conversation.key(),
-            Self::Key(key) => key.clone(),
-        }
-    }
-
     pub(crate) fn is(&self, conversation: &Conversation) -> bool {
         match self {
             Self::Conversation(place) => same_conversation(place, conversation),
             Self::Key(key) => *key == conversation.key(),
+            Self::DirectMessages { container, id } => {
+                conversation.kind == ConversationKind::DirectMessage
+                    && *container == conversation.container
+                    && *id == conversation.id
+            }
         }
     }
 }

@@ -76,6 +76,9 @@ pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
         CancelSource::User {
             via: CancelVia::StopReply,
         } => "user:stop-reply",
+        CancelSource::User {
+            via: CancelVia::MainBox,
+        } => "user:main-box",
         CancelSource::Operator => "operator",
         CancelSource::Budget {
             limit: BudgetLimit::WallClock,
