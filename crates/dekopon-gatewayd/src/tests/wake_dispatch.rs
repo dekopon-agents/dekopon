@@ -105,7 +105,11 @@ impl Serving {
 
     // The loop reads the next due time again only after an event.
     async fn notice_new_wakes(&self) {
-        let stop = crate::transport::CancelRequest::of(&message_in("nobody", "stop"));
+        self.stop_work_of(&message_in("nobody", "stop")).await;
+    }
+
+    async fn stop_work_of(&self, inbound: &InboundMessage) {
+        let stop = crate::transport::CancelRequest::of(inbound);
         self.sender
             .send(TransportEvent::CancelRequested(stop))
             .await
@@ -824,7 +828,7 @@ fn broker_back(
 
 #[derive(Default)]
 struct Chat {
-    down: AtomicBool,
+    refusals: AtomicUsize,
     posted: Mutex<Vec<String>>,
 }
 
@@ -845,7 +849,12 @@ impl ChatDriver for Chat {
         _target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        if self.down.load(Ordering::SeqCst) {
+        let left = |left: usize| left.checked_sub(1);
+        if self
+            .refusals
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+            .is_ok()
+        {
             return Err(TransportError::Closed);
         }
         self.posted.lock().push(reply.text);
@@ -1049,18 +1058,31 @@ async fn a_digest_due_while_every_place_is_taken_is_posted_once_a_place_frees() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_reminder_waits_for_the_broker_and_is_posted_once() {
-    let directory = temporary();
-    let broker = socket(directory.path());
-    let models = ModelScript::new([answer("standup now"), answer("twice")]);
-    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
-    once(&room.store, channel_anchor(), "standup", Room::past());
-    let serving = room.serve().await;
-    room.offered(3).await;
-    assert!(room.chat.posted().is_empty());
-    broker_back(room.directory.path(), Vec::new());
-    room.posted_once_and_settled(&["standup now"]).await;
-    assert_eq!(models.requests(), 1);
-    serving.stop().await;
+    let personal = |kind| {
+        let mut inbound = owned_slack_message("remind me", false);
+        inbound.transport = "dev".to_owned();
+        inbound.conversation.kind = kind;
+        Anchor::from_inbound(&inbound, &journal_route()).unwrap()
+    };
+    for anchor in [
+        channel_anchor(),
+        personal(ConversationKind::Channel),
+        personal(ConversationKind::GroupDirectMessage),
+    ] {
+        let directory = temporary();
+        let broker = socket(directory.path());
+        let models = ModelScript::new([answer("standup now"), answer("twice")]);
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        once(&room.store, anchor, "standup", Room::past());
+        let serving = room.serve().await;
+        room.offered(3).await;
+        assert!(room.chat.posted().is_empty());
+        assert_eq!(wakes::stored_wakes(&room.store).len(), 1);
+        broker_back(room.directory.path(), Vec::new());
+        room.posted_once_and_settled(&["standup now"]).await;
+        assert_eq!(models.requests(), 1);
+        serving.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1100,9 +1122,15 @@ async fn an_unanswered_check_offers_the_reminder_again_and_keeps_the_watch() {
     once(&room.store, anchor(), "call mom", Room::past());
     let serving = room.serve().await;
     room.posted_once_and_settled(&["one"]).await;
+    let offers = room.offers.load(Ordering::SeqCst);
+    assert!(offers >= 2, "the unanswered check delivered nothing");
     watch(&room.store, "echo green");
     serving.notice_new_wakes().await;
     room.posted_once_and_settled(&["one", "two"]).await;
+    assert!(
+        room.offers.load(Ordering::SeqCst) >= offers + 2,
+        "the unanswered check ran no probe"
+    );
     let (_, fired) = models.prompt(1).pop().unwrap();
     assert!(fired.contains("green"), "{fired}");
     assert!(!fired.contains("no longer authorized"), "{fired}");
@@ -1179,13 +1207,14 @@ async fn a_reminder_whose_model_fails_posts_its_note_and_waits_for_a_chat_that_i
         let directory = temporary();
         let broker = broker_back(directory.path(), Vec::new());
         let mut room = Room::new(directory, broker, Arc::new(ModelScript::new([])), (4, 16));
-        room.chat.down.store(down, Ordering::SeqCst);
+        let refusals = if down { usize::MAX } else { 0 };
+        room.chat.refusals.store(refusals, Ordering::SeqCst);
         once(&room.store, anchor(), "call mom", Room::past());
         let serving = room.serve().await;
         if down {
             room.offered(3).await;
             assert_eq!(wakes::stored_wakes(&room.store).len(), 1);
-            room.chat.down.store(false, Ordering::SeqCst);
+            room.chat.refusals.store(0, Ordering::SeqCst);
         }
         room.until(|| !room.chat.posted().is_empty()).await;
         let posted = room.chat.posted().remove(0);
@@ -1200,19 +1229,112 @@ async fn a_reminder_whose_model_fails_posts_its_note_and_waits_for_a_chat_that_i
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reminder_that_ran_a_command_posts_only_its_note_when_the_chat_is_back() {
+async fn a_reminder_the_model_answered_owes_a_chat_that_is_down_only_its_note() {
+    let undelivered = "Reminder: send the report\n\nI couldn't deliver my answer.";
+    let ran = || Some(script_call("echo sent"));
+    for (turns, told) in [
+        (vec![Some(answer("done"))], undelivered),
+        (vec![ran(), Some(answer("done"))], undelivered),
+        (vec![ran(), None], "Reminder: send the report\n\nStopped:"),
+    ] {
+        let directory = temporary();
+        let broker = broker_back(directory.path(), Vec::new());
+        let asked = turns.len();
+        let again = std::iter::repeat_with(|| Some(answer("again"))).take(20);
+        let models = ModelScript::scripted(turns.into_iter().chain(again));
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
+        let anchor = channel_anchor();
+        once(&room.store, anchor, "send the report", Room::past());
+        let serving = room.serve().await;
+        room.offered(5).await;
+        assert_eq!(models.requests(), asked);
+        assert_eq!(wakes::stored_wakes(&room.store).len(), 1);
+        room.chat.refusals.store(0, Ordering::SeqCst);
+        room.until(|| !room.chat.posted().is_empty()).await;
+        let posted = room.chat.posted().remove(0);
+        assert!(posted.starts_with(told), "{posted}");
+        room.posted_once_and_settled(&[&posted]).await;
+        assert_eq!(models.requests(), asked);
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_that_reached_neither_model_nor_chat_is_answered_once_both_are_back() {
+    use dekopon_model::error::{InferenceError, ProviderFailure};
     let directory = temporary();
     let broker = broker_back(directory.path(), Vec::new());
-    let models = ModelScript::new([script_call("echo sent"), answer("done"), answer("again")]);
+    let models = ModelScript::results([
+        Err(InferenceError::Provider(ProviderFailure::new(503, "down"))),
+        Ok(answer("call mom now")),
+        Ok(answer("twice")),
+    ]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
-    room.chat.down.store(true, Ordering::SeqCst);
-    once(&room.store, anchor(), "send the report", Room::past());
+    room.chat.refusals.store(1, Ordering::SeqCst);
+    once(&room.store, anchor(), "call mom", Room::past());
     let serving = room.serve().await;
-    room.offered(3).await;
-    room.chat.down.store(false, Ordering::SeqCst);
-    room.posted_once_and_settled(&["Reminder: send the report\n\nI couldn't deliver my answer."])
-        .await;
+    room.posted_once_and_settled(&["call mom now"]).await;
     assert_eq!(models.requests(), 2);
+    serving.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_reminder_whose_work_went_unreported_says_so_under_its_note() {
+    let directory = temporary();
+    let responses = vec![
+        probe_listing(),
+        upper_proposal("maybe"),
+        ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+    ];
+    let (broker, _requests) =
+        host_action_responses(directory.path(), responses, FIXTURE_WAKE_ACTIONS).await;
+    let models = ModelScript::new([script_call("probe upper --text maybe"), decline_reply()]);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut route = persistent_route(model_config(), window());
+    route.limits.max_steps = 2;
+    route.follow = true;
+    let reminder = channel_anchor().inbound(
+        WakeId(1),
+        "standup".to_owned(),
+        ("standup".to_owned(), crate::wake::Owed::Turn),
+        crate::wake::WakeOrigin::Scheduled,
+    );
+    run_session(
+        runner(broker, models, 4),
+        route,
+        reminder,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(
+        driver.replies(),
+        [format!("Reminder: standup\n\n{UNREPORTED_WORK_REPLY}")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_still_owed_is_not_posted_once_the_broker_denies_the_reminder() {
+    let directory = temporary();
+    let scripted = [
+        record_success(),
+        record_result(InvocationOutcome::Denied, Some("not granted")),
+    ]
+    .map(|result| {
+        let response = ResponseEnvelope::invocation(result, vec![], vec![], vec![]);
+        ("gateway-actions.deliver-wake", response)
+    });
+    let broker = broker_back(directory.path(), scripted.into());
+    let models = ModelScript::new([answer("done"), answer("twice")]);
+    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    room.chat.refusals.store(1, Ordering::SeqCst);
+    once(&room.store, channel_anchor(), "standup", Room::past());
+    let serving = room.serve().await;
+    room.until(|| wakes::stored_wakes(&room.store).is_empty())
+        .await;
+    room.posted_once_and_settled(&[]).await;
+    assert_eq!(models.requests(), 1);
     serving.stop().await;
 }
 
@@ -1284,10 +1406,11 @@ async fn a_waiting_job_notice_goes_once_a_wait_collects_the_job_or_its_person_st
         let inbound = room.ends("make build");
         assert_eq!(room.owed_jobs(), 1);
         if stopped {
-            room.runner.jobs.cancel_owner_work(
+            let stopped = room.runner.jobs.cancel_owner_work(
                 &crate::transport::CancelRequest::of(&inbound),
                 crate::transport::OwnerStop::All,
             );
+            assert_eq!(stopped.len(), 1);
         } else {
             let owner = crate::jobs::JobOwner::of(&inbound);
             let id = room.runner.jobs.list(&owner)[0].id;
@@ -1304,6 +1427,66 @@ async fn a_waiting_job_notice_goes_once_a_wait_collects_the_job_or_its_person_st
     assert!(room.store.next_at().is_none());
     assert!(room.chat.posted().is_empty());
     serving.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_between_two_offers_withdraws_a_job_notice_even_after_a_restart() {
+    for restarted in [false, true] {
+        let directory = temporary();
+        let broker = socket(directory.path());
+        let models = ModelScript::new([answer("the build ended")]);
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (1, 16));
+        let inbound = room.ends("make build");
+        if restarted {
+            let directory = room.into_directory();
+            let broker = socket(directory.path());
+            room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (1, 16));
+        }
+        broker_back(room.directory.path(), Vec::new());
+        let crate::session::Admit::Admitted(held, _, _) = room.runner.gate.admit(
+            &journal_route(),
+            elsewhere("hold the only place"),
+            crate::collection::Dispositions::new(Vec::new()),
+        ) else {
+            panic!("the place was free");
+        };
+        let serving = room.serve().await;
+        room.offered(2).await;
+        assert_eq!(room.owed_jobs(), 1);
+        serving.stop_work_of(&inbound).await;
+        room.until(|| room.owed_jobs() == 0).await;
+        drop(held);
+        room.posted_once_and_settled(&[HALTED]).await;
+        assert_eq!(models.requests(), 0);
+        serving.stop().await;
+    }
+}
+
+struct StopsAtTheEnd(Arc<crate::jobs::Jobs>, crate::transport::CancelRequest);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StopsAtTheEnd {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().name() == "job.finished" {
+            let Self(jobs, request) = self;
+            let stopped = jobs.cancel_owner_work(request, crate::transport::OwnerStop::All);
+            assert!(stopped.is_empty(), "no notice is held yet");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_between_a_jobs_end_and_its_notice_withdraws_the_notice() {
+    use tracing_subscriber::prelude::*;
+    let directory = temporary();
+    let broker = socket(directory.path());
+    let models = Arc::new(ModelScript::forbidden());
+    let room = Room::new(directory, broker, models, (4, 16));
+    let request = crate::transport::CancelRequest::of(&wakes::slack_message("stop"));
+    let stops = StopsAtTheEnd(Arc::clone(&room.runner.jobs), request);
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(stops), || {
+        room.ends("make build")
+    });
+    assert_eq!(room.owed_jobs(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -147,7 +147,7 @@ fn job(anchor: &Anchor, id: u64, deadline_ms: u64) -> JobRow {
 
 fn restored_row(notice: &crate::wake::JobNotice) -> &JobRow {
     match &notice.report {
-        crate::wake::JobReport::Restored(row) => row,
+        crate::wake::JobReport::Restored(job) => &job.row,
         crate::wake::JobReport::Finished(job) => panic!("job {} finished in this boot", job.id()),
     }
 }

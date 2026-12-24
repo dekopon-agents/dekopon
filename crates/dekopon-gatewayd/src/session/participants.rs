@@ -69,7 +69,6 @@ pub(super) struct Runtime<'a, I> {
     pub table: Option<Arc<Mutex<Table>>>,
     pub spool: Arc<BrokerLeg>,
     pub live: Arc<crate::spools::Live>,
-    pub ran_command: Arc<AtomicBool>,
 }
 
 impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
@@ -116,7 +115,6 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         self.tracking.set(Stage::Command);
-        self.ran_command.store(true, Ordering::Release);
         let outcome = self.run_as(script, participant);
         self.tracking.set(Stage::Processing);
         outcome

@@ -296,6 +296,12 @@ impl Anchor {
         &self.transport
     }
 
+    pub(crate) fn is_stopped_by(&self, request: &crate::transport::CancelRequest) -> bool {
+        self.transport.as_str() == request.transport
+            && self.subject().canonical() == request.subject
+            && request.place.is(&self.conversation)
+    }
+
     pub(crate) fn claim(&self, trigger: Trigger) -> Attestation {
         Attestation::for_chat(
             self.subject.clone(),
@@ -325,6 +331,7 @@ impl Anchor {
                 receipt: None,
                 id,
                 agent: self.agent.clone(),
+                withdrawn: dekopon_process::CancelSignal::never(),
             },
             text,
             job,
@@ -365,11 +372,16 @@ impl Anchor {
         &self,
         id: WakeId,
         text: String,
-        notice: String,
+        (notice, owed): (String, Owed),
         origin: WakeOrigin,
     ) -> InboundMessage {
         self.inbound_message(
-            MessageId::Wake { id, notice, origin },
+            MessageId::Wake {
+                id,
+                notice,
+                origin,
+                owed,
+            },
             text,
             self.scheduled_in,
         )

@@ -36,7 +36,7 @@ use crate::{
     transport::{
         CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, floor_boundary,
     },
-    wake::Anchor,
+    wake::{Anchor, JobReport},
 };
 
 const WAIT_SLICE: Duration = Duration::from_millis(250);
@@ -208,7 +208,11 @@ impl Row {
                 }
                 true
             }
-            RowState::Finished { .. } => false,
+            RowState::Finished { .. } => {
+                // The store may not hold this job's notice yet, so `announce` reads the stop here.
+                self.waited |= by_owner;
+                false
+            }
         }
     }
 
@@ -670,18 +674,13 @@ impl Jobs {
             if noticed {
                 let header = notice_header(id, result.exit, after.as_secs());
                 let (body, metadata) = notice_body(header, &text, &result);
-                let (withdraw, withdrawn) = CancelSignal::pair();
                 self.announce(FinishedJob {
                     id,
                     anchor: run.anchor.clone(),
                     body,
                     trace: run.completed_trace,
-                    receipt: JobNotice {
-                        result,
-                        metadata,
-                        withdrawn,
-                    },
-                    withdraw,
+                    receipt: JobNotice { result, metadata },
+                    withdrawal: Withdrawal::default(),
                     turn_received_at,
                     invitation,
                     script_head: dekopon_core::bounded_display(&text).text().to_owned(),
@@ -697,7 +696,7 @@ impl Jobs {
             self.record(&job.anchor, || crate::store::Change::JobStarted(job.row()));
             store.hold_job(job)
         });
-        // A wait can collect the job after its row finished and before the store held its notice.
+        // A wait or a stop can come after the row finished and before the store held its notice.
         if self.table.lock().collected(id) {
             self.collected(&[id]);
         }
@@ -875,12 +874,15 @@ impl Jobs {
         }
         drop(table);
         if let Some(store) = &self.ended_jobs {
-            store.withdraw_jobs(|job| {
-                job.is_stopped_by(stop)
-                    && job
-                        .invitation
-                        .as_ref()
-                        .is_some_and(|under| under.key == key && under.id == invitation)
+            store.withdraw_jobs(|report| match report {
+                JobReport::Finished(job) => {
+                    report.is_stopped_by(stop)
+                        && job
+                            .invitation
+                            .as_ref()
+                            .is_some_and(|under| under.key == key && under.id == invitation)
+                }
+                JobReport::Restored(_) => false,
             });
         }
     }
@@ -907,10 +909,24 @@ impl Jobs {
         }
         drop(table);
         if let Some(store) = &self.ended_jobs {
-            store.withdraw_jobs(|job| {
-                scope.includes(job.turn_received_at, job.invitation.is_some())
-                    && job.is_stopped_by(request)
+            let withdrawn = store.withdraw_jobs(|report| {
+                let in_scope = match report {
+                    JobReport::Finished(job) => {
+                        scope.includes(job.turn_received_at, job.invitation.is_some())
+                    }
+                    // Its turn came before this start, and its stored row names no invitation.
+                    JobReport::Restored(_) => true,
+                };
+                in_scope && report.is_stopped_by(request)
             });
+            stopped.extend(withdrawn.into_iter().filter_map(|report| {
+                Some(StoppedJob {
+                    id: report.id(),
+                    text: Arc::from(""),
+                    anchor: report.anchor()?.clone(),
+                    history: None,
+                })
+            }));
         }
         stopped
     }
@@ -1198,7 +1214,35 @@ pub(crate) struct Admitted {
 pub(crate) struct JobNotice {
     pub result: Arc<JobResult>,
     pub metadata: usize,
-    pub withdrawn: CancelSignal,
+}
+
+#[derive(Clone)]
+pub(crate) struct Withdrawal {
+    handle: CancelHandle,
+    signal: CancelSignal,
+}
+
+impl Default for Withdrawal {
+    fn default() -> Self {
+        let (handle, signal) = CancelSignal::pair();
+        Self { handle, signal }
+    }
+}
+
+impl Withdrawal {
+    pub(crate) fn withdraw(&self) {
+        self.handle.cancel();
+    }
+
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.signal.is_cancelled()
+    }
+
+    pub(crate) fn covers(&self, message: &mut InboundMessage) {
+        if let MessageId::Job { withdrawn, .. } = &mut message.message_id {
+            withdrawn.clone_from(&self.signal);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1208,7 +1252,7 @@ pub(crate) struct FinishedJob {
     body: String,
     trace: Option<TraceParent>,
     receipt: JobNotice,
-    withdraw: CancelHandle,
+    withdrawal: Withdrawal,
     turn_received_at: Instant,
     invitation: Option<crate::follow::RunningInvitation>,
     script_head: String,
@@ -1230,18 +1274,12 @@ impl FinishedJob {
         }
     }
 
-    pub(crate) fn withdraw(&self) {
-        self.withdraw.cancel();
+    pub(crate) const fn withdrawal(&self) -> &Withdrawal {
+        &self.withdrawal
     }
 
-    pub(crate) fn withdrawn(&self) -> bool {
-        self.receipt.withdrawn.is_cancelled()
-    }
-
-    fn is_stopped_by(&self, request: &CancelRequest) -> bool {
-        self.anchor.transport().as_str() == request.transport
-            && self.anchor.subject().canonical() == request.subject
-            && request.place.is(self.anchor.conversation())
+    pub(crate) const fn anchor(&self) -> &Anchor {
+        &self.anchor
     }
 
     fn row(&self) -> crate::store::JobRow {
@@ -1261,6 +1299,7 @@ impl FinishedJob {
         if let MessageId::Job { receipt, .. } = &mut message.message_id {
             *receipt = Some(self.receipt.clone());
         }
+        self.withdrawal.covers(&mut message);
         message
     }
 }

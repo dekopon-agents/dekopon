@@ -358,6 +358,7 @@ pub(crate) fn active_stream<'a>(
 
 pub(crate) struct ProgressPolicy {
     coordination: Arc<Coordination>,
+    counters: Arc<ProgressCounters>,
     terminal: Option<oneshot::Sender<TerminalRequest>>,
     worker: Option<tokio::task::JoinHandle<()>>,
 }
@@ -391,6 +392,7 @@ impl ProgressPolicy {
             Arc::clone(&counters),
         ));
         let counted = Arc::clone(&counters);
+        let answers = Arc::clone(&counters);
         let surface = Pending {
             inputs,
             coordination: Arc::clone(&coordination),
@@ -415,6 +417,7 @@ impl ProgressPolicy {
         (
             Self {
                 coordination,
+                counters: answers,
                 terminal: Some(terminal_tx),
                 worker: Some(worker),
             },
@@ -431,6 +434,10 @@ impl ProgressPolicy {
             Reminder::Unposted(text) => Some(text),
             Reminder::Absent | Reminder::Note(_) => None,
         }
+    }
+
+    pub(crate) fn model_answered(&self) -> bool {
+        self.counters.answered.load(Ordering::Acquire)
     }
 
     pub(crate) fn seal(&self) {

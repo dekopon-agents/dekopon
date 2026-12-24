@@ -78,7 +78,7 @@ struct Pending {
     owed: Owed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Owed {
     Turn,
     Post(String),
@@ -423,10 +423,6 @@ pub(crate) struct Fired {
 }
 
 impl Fired {
-    pub(crate) const fn owed(&self) -> &Owed {
-        &self.owed
-    }
-
     pub(crate) const fn id(&self) -> WakeId {
         self.id
     }
@@ -451,7 +447,8 @@ impl Fired {
             ),
             WakeOrigin::Scheduled | WakeOrigin::Repeat => self.text,
         };
-        self.anchor.inbound(self.id, text, self.notice, self.origin)
+        self.anchor
+            .inbound(self.id, text, (self.notice, self.owed), self.origin)
     }
 }
 
@@ -648,24 +645,11 @@ struct EndedJob {
 
 impl EndedJob {
     fn id(&self) -> JobId {
-        match &self.report {
-            JobReport::Restored(row) => row.id,
-            JobReport::Finished(job) => job.id(),
-        }
-    }
-
-    fn durable(&self) -> bool {
-        match &self.report {
-            JobReport::Restored(_) => true,
-            JobReport::Finished(job) => job.durable(),
-        }
+        self.report.id()
     }
 
     fn withdrawn(&self) -> bool {
-        match &self.report {
-            JobReport::Restored(_) => false,
-            JobReport::Finished(job) => job.withdrawn(),
-        }
+        self.report.withdrawal().is_withdrawn()
     }
 
     fn next_at(&self) -> Option<SystemTime> {
@@ -738,7 +722,7 @@ impl WakeStore {
             .into_iter()
             .map(|(key, row)| EndedJob {
                 key,
-                report: JobReport::Restored(Box::new(row)),
+                report: JobReport::Restored(Box::new(row.into())),
                 offer: Offer::InFlight,
             })
             .collect();
@@ -829,18 +813,14 @@ impl WakeStore {
         })
     }
 
-    pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&FinishedJob) -> bool) -> bool {
-        let mut any = false;
-        for job in &self.state.lock().jobs {
-            match &job.report {
-                JobReport::Finished(job) if !job.withdrawn() && withdrawn(job) => {
-                    job.withdraw();
-                    any = true;
-                }
-                JobReport::Finished(_) | JobReport::Restored(_) => {}
-            }
-        }
-        any
+    pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
+        let state = self.state.lock();
+        let reports = state.jobs.iter().map(|job| &job.report);
+        reports
+            .filter(|report| !report.withdrawal().is_withdrawn() && withdrawn(report))
+            .inspect(|report| report.withdrawal().withdraw())
+            .cloned()
+            .collect()
     }
 
     fn retire_jobs(
@@ -851,7 +831,7 @@ impl WakeStore {
         let ended: Vec<_> = state
             .jobs
             .iter()
-            .filter(|job| retired(job) && job.durable())
+            .filter(|job| retired(job) && job.report.durable())
             .map(|job| (job.key.clone(), Change::JobEnded(job.id())))
             .collect();
         if !ended.is_empty()

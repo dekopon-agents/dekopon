@@ -600,6 +600,7 @@ mod tests {
         for id in [1, 2] {
             let mut receipt = message(&format!("output {id}"));
             receipt.message_id = MessageId::Job {
+                withdrawn: dekopon_process::CancelSignal::never(),
                 origin: crate::session::JobOrigin::live(&route, &receipt),
                 receipt: None,
                 id: dekopon_process::JobId::new(id),

@@ -1,10 +1,7 @@
 use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -3029,7 +3026,6 @@ async fn session_turn(
         | None => false,
     };
     let reminder = message.message_id.reminder();
-    let ran_command = Arc::new(AtomicBool::new(false));
     let follow = runner.follow.as_ref().filter(|_| route.follow);
     if message.is_slack_room()
         && matches!(
@@ -3213,11 +3209,17 @@ async fn session_turn(
             let offer_again = is_space_wake
                 || match &message.message_id {
                     MessageId::Job { .. } => true,
+                    // Only a direct message may hear that a wake failed without the broker's yes.
+                    MessageId::Wake { .. } => match message.conversation.kind {
+                        ConversationKind::DirectMessage => false,
+                        ConversationKind::Channel
+                        | ConversationKind::Thread
+                        | ConversationKind::GroupDirectMessage => true,
+                    },
                     MessageId::Native(_)
                     | MessageId::QuestionAnswer(_)
                     | MessageId::Github(_)
                     | MessageId::Follow(..)
-                    | MessageId::Wake { .. }
                     | MessageId::Subagent { .. } => false,
                 };
             if offer_again {
@@ -3225,15 +3227,14 @@ async fn session_turn(
             }
             let mut delivery = DeliveryDisposition::Handled;
             if !is_follow {
-                let text = reminder.map_or_else(
-                    || FAILURE_REPLY.to_owned(),
-                    |note| crate::wake::reminder_text(note, FAILURE_REPLY),
-                );
-                let posted = post(driver, message, &text).await;
-                if posted == Delivery::Delivered {
-                    reply_delivered(MessageOutcome::Failed);
-                } else if reminder.is_some() && !posted.may_have_landed() {
-                    delivery = DeliveryDisposition::Rejected;
+                let text = match (message.message_id.owed_post(), reminder) {
+                    (Some(owed), _) => owed.to_owned(),
+                    (None, Some(note)) => crate::wake::reminder_text(note, FAILURE_REPLY),
+                    (None, None) => FAILURE_REPLY.to_owned(),
+                };
+                let posted = post_failure(driver, message, &text).await;
+                if reminder.is_some() {
+                    delivery = posted;
                 }
             }
             return Ended {
@@ -3380,6 +3381,12 @@ async fn session_turn(
             reply_delivered(MessageOutcome::Unauthorized);
         }
         return MessageOutcome::Unauthorized.into();
+    }
+    if let Some(text) = message.message_id.owed_post() {
+        return Ended {
+            delivery: post_failure(driver, message, text).await,
+            ..MessageOutcome::Failed.into()
+        };
     }
     if let Some(waiting) = &message.waiting {
         message.tracking.absorb(waiting.tracking.clone());
@@ -4322,7 +4329,6 @@ async fn session_turn(
         };
         (source, text)
     });
-    let commands = Arc::clone(&ran_command);
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
@@ -4356,7 +4362,6 @@ async fn session_turn(
                 table: participant_table,
                 spool: spool_leg,
                 live,
-                ran_command: commands,
             };
             let mut choice = None;
             let mut native_asset_bytes = 0;
@@ -4759,7 +4764,7 @@ async fn session_turn(
                             participant: participant.as_ref(),
                             seal_key: &seal_key,
                             deferred,
-                            delivery: unposted_reminder(&progress, &ran_command),
+                            delivery: unposted_reminder(&progress),
                         },
                     )
                     .await;
@@ -4822,7 +4827,7 @@ async fn session_turn(
                 delivery: if offer_again {
                     DeliveryDisposition::Rejected
                 } else {
-                    unposted_reminder(&progress, &ran_command)
+                    unposted_reminder(&progress)
                 },
             };
         }
@@ -4986,7 +4991,7 @@ async fn session_turn(
                 participant: participant.as_ref(),
                 seal_key: &seal_key,
                 deferred,
-                delivery: unposted_reminder(&progress, &ran_command),
+                delivery: unposted_reminder(&progress),
             },
         )
         .await;
@@ -5117,7 +5122,7 @@ async fn session_turn(
                 remember(runner, &key, StopCause::MaxSteps.notice());
             }
             (
-                if (is_follow && !room_follow) || is_space_wake {
+                if (is_follow && !room_follow) || (is_space_wake && reminder.is_none()) {
                     Terminal::Answered(OutboundReply::text(UNREPORTED_WORK_REPLY.to_owned()))
                 } else {
                     Terminal::Failed(UNREPORTED_WORK_REPLY.to_owned())
@@ -5313,6 +5318,8 @@ async fn session_turn(
     }
     let stopped = matches!(delivery, Delivery::Stopped { .. });
     let turn_failure = outcome.as_ref().err().map(SessionError::category);
+    let model_away =
+        !progress.model_answered() && outcome.as_ref().is_err_and(SessionError::model_unavailable);
     let reply_failure = delivery.failure();
     attachments.finish(match (&outcome, delivery) {
         (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
@@ -5444,11 +5451,13 @@ async fn session_turn(
             span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
             deferred,
             delivery: match reminder {
-                Some(note) if answered && !landed && !stopped => owed_reminder(
+                Some(note) if answered && !landed && !stopped => DeliveryDisposition::Unposted(
                     crate::wake::reminder_text(note, UNDELIVERED_REPLY),
-                    &ran_command,
                 ),
-                Some(_) | None => unposted_reminder(&progress, &ran_command),
+                Some(_) | None => match unposted_reminder(&progress) {
+                    DeliveryDisposition::Unposted(_) if model_away => DeliveryDisposition::Rejected,
+                    delivery => delivery,
+                },
             },
         }
     }
@@ -5725,19 +5734,10 @@ struct StoppedTurn<'a> {
     delivery: DeliveryDisposition,
 }
 
-fn unposted_reminder(progress: &ProgressPolicy, ran_command: &AtomicBool) -> DeliveryDisposition {
-    match progress.take_unposted_reminder() {
-        Some(text) => owed_reminder(text, ran_command),
-        None => DeliveryDisposition::Handled,
-    }
-}
-
-fn owed_reminder(text: String, ran_command: &AtomicBool) -> DeliveryDisposition {
-    if ran_command.load(Ordering::Acquire) {
-        DeliveryDisposition::Unposted(text)
-    } else {
-        DeliveryDisposition::Rejected
-    }
+fn unposted_reminder(progress: &ProgressPolicy) -> DeliveryDisposition {
+    progress
+        .take_unposted_reminder()
+        .map_or(DeliveryDisposition::Handled, DeliveryDisposition::Unposted)
 }
 
 async fn stopped(
@@ -6272,18 +6272,20 @@ async fn post(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str
     Delivery::of(result)
 }
 
-pub(crate) async fn post_reminder(
-    driver: Arc<dyn ChatDriver>,
-    message: InboundMessage,
-    text: String,
-    ticket: crate::wake::DeliveryTicket,
-) {
-    let disposition = if post(&driver, &message, &text).await.may_have_landed() {
+async fn post_failure(
+    driver: &Arc<dyn ChatDriver>,
+    message: &InboundMessage,
+    text: &str,
+) -> DeliveryDisposition {
+    let posted = post(driver, message, text).await;
+    if posted == Delivery::Delivered {
+        reply_delivered(MessageOutcome::Failed);
+    }
+    if posted.may_have_landed() {
         DeliveryDisposition::Handled
     } else {
-        DeliveryDisposition::Unposted(text)
-    };
-    drop(offload(move || ticket.settle(disposition)).await);
+        DeliveryDisposition::Rejected
+    }
 }
 
 #[derive(Debug, Error)]
@@ -6312,6 +6314,30 @@ pub enum SessionError {
 }
 
 impl SessionError {
+    fn model_unavailable(&self) -> bool {
+        use dekopon_model::error::InferenceErrorKind;
+        match self {
+            Self::Model(error) | Self::Prompt(PromptError::Model(error)) => match error.kind() {
+                InferenceErrorKind::Provider
+                | InferenceErrorKind::Transport
+                | InferenceErrorKind::Authentication
+                | InferenceErrorKind::RateLimited => true,
+                InferenceErrorKind::InvalidRequest
+                | InferenceErrorKind::Declined
+                | InferenceErrorKind::Protocol
+                | InferenceErrorKind::Attachment
+                | InferenceErrorKind::DeadlineExceeded
+                | InferenceErrorKind::Cancelled
+                | InferenceErrorKind::OverBudget => false,
+            },
+            Self::BrokerClient(_)
+            | Self::BrokerLeg(_)
+            | Self::TransportId(_)
+            | Self::ModelCredential(_)
+            | Self::Prompt(_) => false,
+        }
+    }
+
     pub fn category(&self) -> &'static str {
         match self {
             Self::BrokerClient(_) => "broker-client",

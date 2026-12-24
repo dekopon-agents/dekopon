@@ -1607,7 +1607,6 @@ impl Gateway {
         let wake::Delivery { fired, ticket } = delivery;
         let agent = fired.agent().clone();
         let id = fired.id();
-        let owed = fired.owed().clone();
         let message = fired.into_inbound();
         let generation = self.active.load();
         let answering = generation
@@ -1619,22 +1618,7 @@ impl Gateway {
             || tracing::info!(event = "gateway_wake_fired", wake.id = %id, "gateway.wake.fired"),
         );
         if answering {
-            match owed {
-                wake::Owed::Post(text)
-                    if let Some(driver) = self.drivers.get(&message.transport).cloned() =>
-                {
-                    sessions.spawn(
-                        session::post_reminder(driver, message, text, ticket).instrument(receipt),
-                    );
-                }
-                wake::Owed::Post(_) | wake::Owed::Turn => self.start_session_with_ticket(
-                    sessions,
-                    &generation,
-                    message,
-                    None,
-                    Some(ticket),
-                ),
-            }
+            self.start_session_with_ticket(sessions, &generation, message, None, Some(ticket));
             return;
         }
         receipt.in_scope(|| {
@@ -1654,14 +1638,15 @@ impl Gateway {
 
     fn start_job_notice(&self, sessions: &mut JoinSet<()>, notice: wake::JobNotice) {
         let wake::JobNotice { report, ticket } = notice;
-        let row = match report {
+        let job = match report {
             wake::JobReport::Finished(job) => {
                 self.start_notice(sessions, job.message(), Some(ticket));
                 return;
             }
-            wake::JobReport::Restored(row) => row,
+            wake::JobReport::Restored(job) => job,
         };
-        let Some(anchor) = wake::Anchor::restored(row.anchor) else {
+        let row = &job.row;
+        let Some(anchor) = &job.anchor else {
             sessions.spawn(async move {
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             });
@@ -1682,11 +1667,12 @@ impl Gateway {
                 row.id
             ),
         };
-        let message = anchor.job_inbound(
+        let mut message = anchor.job_inbound(
             row.id,
             format!("[gateway: {headline}]\n{}", row.script_head),
             None,
         );
+        job.withdrawal.covers(&mut message);
         self.start_notice(sessions, message, Some(ticket));
     }
 

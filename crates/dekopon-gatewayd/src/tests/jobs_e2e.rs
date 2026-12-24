@@ -2652,6 +2652,7 @@ async fn a_digests_job_reads_only_lasts_across_its_steps_and_ends_with_its_turn(
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
+        owed: crate::wake::Owed::Turn,
     };
     let route = job_route(Duration::from_secs(10), Duration::from_secs(60));
     tool_output_of(&runner, &models, route, inbound).await;

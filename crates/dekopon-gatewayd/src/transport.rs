@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     progress::ProgressText,
-    wake::WakeOrigin,
+    wake::{Owed, WakeOrigin},
 };
 use futures_util::future::BoxFuture;
 use thiserror::Error;
@@ -158,12 +158,14 @@ pub(crate) enum MessageId {
         id: WakeId,
         notice: String,
         origin: WakeOrigin,
+        owed: Owed,
     },
     Job {
         origin: crate::session::JobOrigin,
         receipt: Option<crate::jobs::JobNotice>,
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
+        withdrawn: dekopon_process::CancelSignal,
     },
     Subagent {
         origin: crate::session::JobOrigin,
@@ -178,9 +180,7 @@ impl MessageId {
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { stopped, .. } => stopped.is_cancelled(),
-            Self::Job { receipt, .. } => receipt
-                .as_ref()
-                .is_some_and(|receipt| receipt.withdrawn.is_cancelled()),
+            Self::Job { withdrawn, .. } => withdrawn.is_cancelled(),
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
@@ -244,6 +244,24 @@ impl MessageId {
             Self::Wake {
                 origin: WakeOrigin::Repeat | WakeOrigin::Subscription(_) | WakeOrigin::Digest(_),
                 ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
+        }
+    }
+
+    pub(crate) fn owed_post(&self) -> Option<&str> {
+        match self {
+            Self::Wake {
+                owed: Owed::Post(text),
+                ..
+            } => Some(text),
+            Self::Wake {
+                owed: Owed::Turn, ..
             }
             | Self::Native(_)
             | Self::QuestionAnswer(_)

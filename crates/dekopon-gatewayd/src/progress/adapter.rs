@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use dekopon_agent::{ProgressEvent, ProgressSink, SessionOutcome};
@@ -25,6 +25,7 @@ pub(crate) struct ProgressCounters {
     pub dropped: AtomicU32,
     pub notes_dropped: AtomicU32,
     pub deltas: AtomicU32,
+    pub answered: AtomicBool,
     pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
 }
@@ -163,6 +164,12 @@ impl ProgressSink for ProgressAdapter {
 
     fn emit(&self, mut event: ProgressEvent) {
         self.tracking.progress(&event);
+        if matches!(
+            event,
+            ProgressEvent::Answered { .. } | ProgressEvent::TextDelta { .. }
+        ) {
+            self.counters.answered.store(true, Ordering::Release);
+        }
         if matches!(
             event,
             ProgressEvent::Note { .. }
