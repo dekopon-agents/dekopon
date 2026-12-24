@@ -14,7 +14,7 @@ use dekopon_agent::prompt::{
 use std::sync::Barrier;
 
 fn admit(gate: &SessionGate, route: &BoundRoute, message: InboundMessage) -> Admit {
-    let receipts = Dispositions::new(message.constituents.clone());
+    let receipts = Dispositions::new(vec![message.receive_span.clone()]);
     gate.admit(route, message, receipts)
 }
 
@@ -65,8 +65,9 @@ impl ArrivalSource for GateMailbox {
         }
     }
 
-    fn begin_last_call(&self) {
+    fn begin_last_call(&self) -> Vec<Shown> {
         self.gate.hold_interrupts(&key(), &self.cancellation);
+        Vec::new()
     }
 
     fn seal(&self) -> Seal {

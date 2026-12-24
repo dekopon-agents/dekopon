@@ -133,6 +133,15 @@ impl FsConfig {
         }
     }
 
+    fn ceiling(&self) -> (QuotaLimit, u64) {
+        match self.reclaim_budget() {
+            Some(budget) if budget < self.max_total_bytes => {
+                (QuotaLimit::ReclaimBudgetBytes, budget)
+            }
+            Some(_) | None => (QuotaLimit::TotalBytes, self.max_total_bytes),
+        }
+    }
+
     pub(crate) fn limits_for(&self, agent: &str) -> PoolLimits {
         let max_bytes = self
             .overrides
@@ -152,6 +161,7 @@ pub enum QuotaLimit {
     PoolBytes,
     PoolFiles,
     TotalBytes,
+    ReclaimBudgetBytes,
     FreeDisk,
 }
 
@@ -164,7 +174,15 @@ impl QuotaLimit {
             Self::PoolBytes => "perPool.maxBytes",
             Self::PoolFiles => "perPool.maxFiles",
             Self::TotalBytes => "maxTotalBytes",
+            Self::ReclaimBudgetBytes => "reclaimBudgetBytes",
             Self::FreeDisk => "minFreeDiskBytes",
+        }
+    }
+
+    pub(crate) const fn spans_all_pools(self) -> bool {
+        match self {
+            Self::TotalBytes | Self::ReclaimBudgetBytes => true,
+            Self::FileBytes | Self::PoolBytes | Self::PoolFiles | Self::FreeDisk => false,
         }
     }
 }
@@ -183,7 +201,8 @@ pub(crate) struct BrokerLedger {
     used: AtomicU64,
     // Bytes admitted whose writes have not landed: statvfs can't see them yet.
     in_flight: AtomicU64,
-    max_total_bytes: u64,
+    ceiling_limit: QuotaLimit,
+    ceiling_bytes: u64,
     min_free_disk_bytes: u64,
     volume: PathBuf,
     #[cfg(test)]
@@ -231,10 +250,12 @@ fn try_add(counter: &AtomicU64, amount: u64, cap: u64) -> Result<(), u64> {
 
 impl BrokerLedger {
     pub(crate) fn new(config: &FsConfig, volume: PathBuf, used: u64) -> Self {
+        let (ceiling_limit, ceiling_bytes) = config.ceiling();
         Self {
             used: AtomicU64::new(used),
             in_flight: AtomicU64::new(0),
-            max_total_bytes: config.reclaim_budget().unwrap_or(config.max_total_bytes),
+            ceiling_limit,
+            ceiling_bytes,
             min_free_disk_bytes: config.min_free_disk_bytes,
             volume,
             #[cfg(test)]
@@ -247,7 +268,7 @@ impl BrokerLedger {
     }
 
     pub(crate) fn headroom(&self) -> u64 {
-        self.max_total_bytes.saturating_sub(self.used())
+        self.ceiling_bytes.saturating_sub(self.used())
     }
 
     fn free_disk(&self) -> rustix::io::Result<u64> {
@@ -319,9 +340,9 @@ impl BrokerLedger {
         };
         try_add(&pool.used, bytes, pool.limits.max_bytes)
             .map_err(|used| refusal(QuotaLimit::PoolBytes, used, pool.limits.max_bytes))?;
-        if let Err(used) = try_add(&self.used, bytes, self.max_total_bytes) {
+        if let Err(used) = try_add(&self.used, bytes, self.ceiling_bytes) {
             pool.used.fetch_sub(bytes, Ordering::AcqRel);
-            return Err(refusal(QuotaLimit::TotalBytes, used, self.max_total_bytes));
+            return Err(refusal(self.ceiling_limit, used, self.ceiling_bytes));
         }
         Ok(())
     }
@@ -398,7 +419,7 @@ impl BrokerLedger {
                 QuotaLimit::PoolBytes,
                 pool.limits.max_bytes.saturating_sub(used),
             ),
-            (QuotaLimit::TotalBytes, broker_headroom_bytes),
+            (self.ceiling_limit, broker_headroom_bytes),
             (
                 QuotaLimit::FreeDisk,
                 self.free_disk()
@@ -462,5 +483,46 @@ mod tests {
         assert_eq!(ledger.usage(&pool, 1024).limiting, QuotaLimit::FreeDisk);
         ledger.settle_disk(chunk);
         ledger.hold_disk(chunk).unwrap();
+    }
+
+    #[test]
+    fn a_full_broker_names_the_setting_that_set_its_ceiling() {
+        for (config, name, cap) in [
+            (
+                r#"{"maxTotalBytes":42949672960}"#,
+                "reclaimBudgetBytes",
+                25 * GIB,
+            ),
+            (
+                r#"{"reclaimBudgetBytes":1073741824}"#,
+                "reclaimBudgetBytes",
+                GIB,
+            ),
+            (r#"{"reclaimBudgetBytes":0}"#, "maxTotalBytes", 40 * GIB),
+            (
+                r#"{"maxTotalBytes":21474836480}"#,
+                "maxTotalBytes",
+                20 * GIB,
+            ),
+            (
+                r#"{"maxTotalBytes":26843545600}"#,
+                "maxTotalBytes",
+                25 * GIB,
+            ),
+        ] {
+            let parsed: FsConfig = serde_json::from_str(config).unwrap();
+            parsed.validate().unwrap();
+            let ledger = BrokerLedger::new(&parsed, PathBuf::new(), cap);
+            ledger.fake_free.store(40 * GIB, Ordering::Release);
+            let pool = PoolLedger::new(PoolLimits::default(), 0, 0);
+            let refused = ledger.reserve_bytes(&pool, 1).unwrap_err();
+            assert_eq!(
+                (refused.limit.label(), refused.used, refused.cap),
+                (name, cap, cap),
+                "{config}"
+            );
+            let usage = ledger.usage(&pool, 1024);
+            assert_eq!(usage.limiting.label(), name, "{config}");
+        }
     }
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -13,7 +13,8 @@ use dekopon_core::{AgentId, VmSession};
 use crate::{
     ModelUsage,
     budget::{Budget, Refusal, Reservation},
-    meter::{MeterSpec, Tokens, UnixMillis},
+    ledger::{AdmittedCall, Ledger, NotAdmitted, RowId},
+    meter::{MeterSpec, Opening, Tokens, UnixMillis},
 };
 
 pub type Clock = Arc<dyn Fn() -> UnixMillis + Send + Sync>;
@@ -24,6 +25,7 @@ pub const REASONING_OUTPUT_RESERVE: Tokens = Tokens(4_096);
 
 pub struct Metering {
     budgets: HashMap<AgentId, Mutex<Budget>>,
+    ledger: Option<Ledger>,
     now: Clock,
 }
 
@@ -193,10 +195,15 @@ impl Drop for Unadmitted {
 pub struct Admission {
     call: Call,
     estimate: Estimate,
-    reservation: Option<Reservation>,
+    held: Option<Held>,
     observed: Mutex<Observed>,
     metering: Arc<Metering>,
     settled: bool,
+}
+
+struct Held {
+    reservation: Reservation,
+    row: Option<RowId>,
 }
 
 impl Metering {
@@ -207,8 +214,15 @@ impl Metering {
                 .into_iter()
                 .map(|budget| (budget.agent().clone(), Mutex::new("tokens.budgets", budget)))
                 .collect(),
+            ledger: None,
             now,
         }
+    }
+
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: Ledger) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     #[must_use]
@@ -219,11 +233,6 @@ impl Metering {
     #[must_use]
     pub fn now(&self) -> UnixMillis {
         (self.now)()
-    }
-
-    #[must_use]
-    pub fn has_budgets(&self) -> bool {
-        !self.budgets.is_empty()
     }
 
     #[must_use]
@@ -243,105 +252,111 @@ impl Metering {
         }
     }
 
-    pub fn admit(self: &Arc<Self>, call: Call, estimate: Estimate) -> Result<Admission, Refusal> {
-        let reservation = match self.budgets.get(&call.agent) {
-            Some(budget) => {
-                let mut budget = budget.lock();
-                if budget.covers(&call.model) {
-                    let now = self.now();
-                    match budget.reserve(now, estimate.total()) {
-                        Ok(reservation) => Some(reservation),
-                        Err(refusal) => {
-                            drop(budget);
-                            record(&call, estimate, &Charge::refused(), None);
-                            return Err(refusal);
-                        }
-                    }
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        Ok(Admission {
-            call,
-            estimate,
-            reservation,
-            observed: Mutex::new("tokens.observed", Observed::default()),
-            metering: Arc::clone(self),
-            settled: false,
-        })
+    pub fn admit(
+        self: &Arc<Self>,
+        call: Call,
+        estimate: Estimate,
+    ) -> Result<Admission, NotAdmitted> {
+        let held = self.hold(&call, estimate, |budget, now| {
+            budget.reserve(now, estimate.total())
+        })?;
+        Ok(self.admission(call, estimate, held))
     }
 
-    pub fn admit_past_limit(self: &Arc<Self>, call: Call, estimate: Estimate) -> Admission {
-        let reservation = self.budgets.get(&call.agent).and_then(|budget| {
-            let mut budget = budget.lock();
-            budget
-                .covers(&call.model)
-                .then(|| budget.reserve_past_limit(estimate.total()))
+    pub fn admit_past_limit(
+        self: &Arc<Self>,
+        call: Call,
+        estimate: Estimate,
+    ) -> Result<Admission, NotAdmitted> {
+        let held = self.hold(&call, estimate, |budget, _| {
+            Ok(budget.reserve_past_limit(estimate.total()))
+        })?;
+        Ok(self.admission(call, estimate, held))
+    }
+
+    pub fn admit_up_to(
+        self: &Arc<Self>,
+        call: Call,
+        want: Tokens,
+    ) -> Result<Admission, NotAdmitted> {
+        let asked = Estimate {
+            input: want,
+            output_reserve: Tokens(0),
+        };
+        let held = self.hold(&call, asked, |budget, now| budget.reserve_up_to(now, want))?;
+        let estimate = held.as_ref().map_or(asked, |held| Estimate {
+            input: held.reservation.tokens(),
+            output_reserve: Tokens(0),
         });
+        Ok(self.admission(call, estimate, held))
+    }
+
+    fn admission(
+        self: &Arc<Self>,
+        call: Call,
+        estimate: Estimate,
+        held: Option<Held>,
+    ) -> Admission {
         Admission {
             call,
             estimate,
-            reservation,
+            held,
             observed: Mutex::new("tokens.observed", Observed::default()),
             metering: Arc::clone(self),
             settled: false,
         }
     }
 
-    pub fn admit_up_to(self: &Arc<Self>, call: Call, want: Tokens) -> Result<Admission, Refusal> {
-        let asked = Estimate {
-            input: want,
-            output_reserve: Tokens(0),
+    fn hold(
+        &self,
+        call: &Call,
+        asked: Estimate,
+        reserve: impl FnOnce(&mut Budget, UnixMillis) -> Result<Reservation, Refusal>,
+    ) -> Result<Option<Held>, NotAdmitted> {
+        let Some(budget) = self.budgets.get(&call.agent) else {
+            return Ok(None);
         };
-        let reservation = match self.budgets.get(&call.agent) {
-            Some(budget) => {
-                let mut budget = budget.lock();
-                if budget.covers(&call.model) {
-                    match budget.reserve_up_to(self.now(), want) {
-                        Ok(reservation) => Some(reservation),
-                        Err(refusal) => {
-                            drop(budget);
-                            record(&call, asked, &Charge::refused(), None);
-                            return Err(refusal);
-                        }
-                    }
-                } else {
-                    None
-                }
+        let (at, reserved) = {
+            let mut budget = budget.lock();
+            if !budget.covers(&call.model) {
+                return Ok(None);
             }
-            None => None,
+            let now = self.now();
+            (now, reserve(&mut budget, now))
         };
-        Ok(Admission {
-            call,
-            estimate: reservation.as_ref().map_or(asked, |reservation| Estimate {
-                input: reservation.tokens(),
-                output_reserve: Tokens(0),
-            }),
-            reservation,
-            observed: Mutex::new("tokens.observed", Observed::default()),
-            metering: Arc::clone(self),
-            settled: false,
-        })
+        let reservation = reserved.map_err(|refusal| {
+            record(call, asked, &Charge::refused(), None);
+            NotAdmitted::OverBudget(refusal)
+        })?;
+        let Some(ledger) = &self.ledger else {
+            return Ok(Some(Held {
+                reservation,
+                row: None,
+            }));
+        };
+        let saved = (ledger.admitted)(AdmittedCall {
+            agent: &call.agent,
+            model: &call.model,
+            at,
+            estimate: reservation.tokens(),
+            metering: self,
+        });
+        match saved {
+            Ok(row) => Ok(Some(Held {
+                reservation,
+                row: Some(row),
+            })),
+            Err(unsaved) => {
+                budget.lock().settle(reservation, at, Tokens(0));
+                Err(NotAdmitted::Unsaved(unsaved))
+            }
+        }
     }
 
     pub fn reload_limits(&self, agent: &AgentId, specs: &[MeterSpec]) {
         if let Some(budget) = self.budgets.get(agent) {
             let mut budget = budget.lock();
             budget.reload_limits(self.now(), specs);
-        }
-    }
-
-    pub fn begin_restore(&self) {
-        for budget in self.budgets.values() {
-            budget.lock().begin_restore();
-        }
-    }
-
-    pub fn abandon_restore(&self) {
-        for budget in self.budgets.values() {
-            budget.lock().abandon_restore();
         }
     }
 
@@ -354,15 +369,43 @@ impl Metering {
             .unwrap_or_default()
     }
 
-    pub fn restore(&self, since: UnixMillis, rows: &[HistoryRow]) {
+    #[must_use]
+    pub fn openings_after(
+        &self,
+        now: UnixMillis,
+        openings: &Openings,
+        rows: &[HistoryRow],
+    ) -> Openings {
+        self.budgets
+            .iter()
+            .filter_map(|(agent, budget)| {
+                let budget = budget.lock();
+                let next = budget.openings_after(now, of(openings, agent), &covered(&budget, rows));
+                (!next.is_empty()).then(|| (agent.clone(), next))
+            })
+            .collect()
+    }
+
+    pub fn restore(&self, openings: &Openings, rows: &[HistoryRow]) {
+        let now = self.now();
         for (agent, budget) in &self.budgets {
             let mut budget = budget.lock();
-            let history = rows
-                .iter()
-                .filter(|row| &row.agent == agent && budget.covers(&row.model))
-                .map(|row| (row.at, row.tokens))
-                .collect::<Vec<_>>();
-            budget.restore(since, history.into_iter());
+            let history = covered(&budget, rows);
+            budget.restore(now, of(openings, agent), &history);
+            let used = budget
+                .statuses(now)
+                .into_iter()
+                .min_by_key(|(_, status)| status.remaining)
+                .map_or(0, |(_, status)| status.used.0);
+            drop(budget);
+            tracing::info!(
+                target: "meter",
+                event = "meter.restore",
+                agent = agent.as_str(),
+                rows = history.len(),
+                used_tokens = int(used),
+                "meter.restore"
+            );
         }
     }
 
@@ -374,12 +417,31 @@ impl Metering {
             .map(|budget| budget.lock().statuses(now))
     }
 
-    fn settle(&self, call: &Call, reservation: Reservation, actual: Tokens) {
-        if let Some(budget) = self.budgets.get(&call.agent) {
-            let now = self.now();
-            budget.lock().settle(reservation, now, actual);
+    fn settle(&self, call: &Call, held: Held, actual: Tokens) {
+        let Some(budget) = self.budgets.get(&call.agent) else {
+            return;
+        };
+        let at = {
+            let mut budget = budget.lock();
+            budget.settle(held.reservation, self.now(), actual)
+        };
+        if let (Some(ledger), Some(row)) = (&self.ledger, held.row) {
+            (ledger.settled)(row, at, actual);
         }
     }
+}
+
+pub type Openings = BTreeMap<AgentId, Vec<Opening>>;
+
+fn of<'a>(openings: &'a Openings, agent: &AgentId) -> &'a [Opening] {
+    openings.get(agent).map_or(&[], Vec::as_slice)
+}
+
+fn covered(budget: &Budget, rows: &[HistoryRow]) -> Vec<(UnixMillis, Tokens)> {
+    rows.iter()
+        .filter(|row| &row.agent == budget.agent() && budget.covers(&row.model))
+        .map(|row| (row.at, row.tokens))
+        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -423,10 +485,10 @@ impl Admission {
             let observed = self.observed.lock();
             Charge::of(outcome, self.estimate, &observed)
         };
-        if let Some(reservation) = self.reservation.take() {
+        if let Some(held) = self.held.take() {
             self.metering.settle(
                 &self.call,
-                reservation,
+                held,
                 Tokens(charge.input.saturating_add(charge.output)),
             );
         }
@@ -460,6 +522,7 @@ impl Charge {
                 output_tokens: None,
                 reasoning_output_tokens: None,
                 total_tokens: None,
+                cost: None,
             },
             source: "estimated",
             outcome: "refused",

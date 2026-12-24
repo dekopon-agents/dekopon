@@ -7,7 +7,7 @@ use std::{
 
 use dekopon_agent::wake::WakeId;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, TraceParent};
-use dekopon_core::{AgentId, Subject, TransportId};
+use dekopon_core::{AgentId, Subject, TransportId, github::PullRequestRef};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Deserialize;
 
@@ -16,7 +16,7 @@ use super::{
     record::{AnchorRow, ConversationKey, RecordVersion, Snapshot, WakeRow, WakeRowKind, WatchRow},
 };
 use crate::{
-    memory::journal::FollowMarker, pr_subscription::PullRequestLinkTarget, transport::ReplyTarget,
+    memory::journal::FollowMarker, pr_subscription::Subscription, transport::ReplyTarget,
     wake::DIGEST_HEADER,
 };
 
@@ -227,7 +227,7 @@ struct Line {
     #[serde(default)]
     watch: Option<WatchRow>,
     #[serde(default)]
-    subscription: Option<PullRequestLinkTarget>,
+    subscription: Option<PullRequestRef>,
     #[serde(default, rename = "run_as")]
     run_as: Option<RunAs>,
 }
@@ -247,7 +247,7 @@ impl Line {
         };
         let kind = match (self.watch, self.subscription) {
             (None, None) => WakeRowKind::Once,
-            (None, Some(target)) => WakeRowKind::Subscription { target },
+            (None, Some(target)) => WakeRowKind::Subscription(Subscription::new(target)),
             (Some(_), Some(_)) => return None,
             (Some(mut watch), None) => match watch.script.strip_prefix(DIGEST_HEADER) {
                 Some(script) if space => {

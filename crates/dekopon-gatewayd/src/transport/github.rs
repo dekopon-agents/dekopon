@@ -22,15 +22,34 @@ use super::{
     webhook::{self, VerifyFailure},
     whatsapp::WhatsappTransport,
 };
-use crate::{config::GithubEvent, gateway::CurrentGeneration};
+use crate::{
+    config::{GithubEvent, GithubRunsWithoutPullRequest},
+    gateway::CurrentGeneration,
+    pr_subscription::PullRequestReport,
+};
 
-const CALLBACK: &str = "/webhooks/github";
+pub(crate) const CALLBACK: &str = "/webhooks/github";
 const RECENT_DELIVERIES: usize = 1024;
 const QUEUE: usize = 64;
 
 mod facts;
-use dekopon_core::github::{GithubBatch, GithubEvent as TypedGithubEvent, GithubWord};
+use dekopon_core::github::{
+    GithubBatch, GithubEvent as TypedGithubEvent, GithubThread, GithubWord, RepoFullName, Target,
+};
 use facts::parse;
+
+pub(crate) fn repository_conversation(
+    repository: &RepoFullName,
+    thread: GithubThread,
+) -> Option<Conversation> {
+    let (owner, name) = repository.as_str().split_once('/')?;
+    Some(Conversation {
+        kind: ConversationKind::Thread,
+        container: Some(owner.to_owned()),
+        id: format!("{owner}.{name}"),
+        thread: Some(thread.to_string()),
+    })
+}
 
 pub(super) enum Reservation {
     New,
@@ -50,6 +69,7 @@ pub(crate) struct AdmissionTicket {
     delivery: String,
     accepted: Option<Arc<Mutex<SeenIds>>>,
     reply: Option<oneshot::Sender<Acked>>,
+    pub(crate) report: Option<PullRequestReport>,
 }
 
 impl std::fmt::Debug for AdmissionTicket {
@@ -61,31 +81,6 @@ impl std::fmt::Debug for AdmissionTicket {
 }
 
 impl AdmissionTicket {
-    pub(crate) fn split(self, count: usize) -> (Vec<Self>, impl Future<Output = ()> + Send) {
-        let mut tickets = Vec::with_capacity(count);
-        let mut receivers = Vec::with_capacity(count);
-        for _ in 0..count {
-            let (reply, receiver) = oneshot::channel();
-            tickets.push(Self {
-                delivery: self.delivery.clone(),
-                accepted: None,
-                reply: Some(reply),
-            });
-            receivers.push(receiver);
-        }
-        let answer = async move {
-            let mut answer = Acked::Queued;
-            for result in futures_util::future::join_all(receivers).await {
-                match result {
-                    Ok(Acked::Admitted | Acked::Queued | Acked::Ignored) => {}
-                    Ok(Acked::Busy) | Err(_) => answer = Acked::Busy,
-                }
-            }
-            self.answer(answer);
-        };
-        (tickets, answer)
-    }
-
     pub(crate) fn answer(mut self, answer: Acked) {
         let commit = match answer {
             Acked::Admitted | Acked::Queued | Acked::Ignored => true,
@@ -260,21 +255,26 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     let Ok(subject) = AttestedSubject::github_repository(owner, repo, id) else {
         return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
     };
-    let conversation = Conversation {
-        kind: ConversationKind::Thread,
-        container: Some(owner.to_owned()),
-        id: format!("{owner}.{repo}"),
-        thread: Some(entry.thread().to_string()),
+    let Some(conversation) = repository_conversation(&entry.repository.full_name, entry.thread())
+    else {
+        return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
     };
-    if !state
-        .generation
-        .admits_github(&state.name, &conversation, subject.name(), event_kind)
-    {
-        ignored(state, &delivery, "not-listed");
-        return webhook::content_free(StatusCode::OK);
-    }
-    if !eligible(&entry) {
-        ignored(state, &delivery, "action-filtered");
+    let lists = |event| {
+        state
+            .generation
+            .admits_github(&state.name, &conversation, subject.name(), event)
+    };
+    let report = facts::report(&root, &entry).filter(|_| lists(GithubEvent::WorkflowRun).is_some());
+    let refused = match lists(event_kind) {
+        None => Some("not-listed"),
+        Some(_) if !starts_a_turn(&entry) => Some(without_a_turn(&entry)),
+        Some(GithubRunsWithoutPullRequest::Failed) if passed_without_pull_request(&entry) => {
+            Some("passed-without-pull-request")
+        }
+        Some(GithubRunsWithoutPullRequest::All | GithubRunsWithoutPullRequest::Failed) => None,
+    };
+    if let (None, Some(reason)) = (&report, refused) {
+        ignored(state, &delivery, reason);
         return webhook::content_free(StatusCode::OK);
     }
     let receipt = received.in_scope(|| receive_span(ChatTransportKind::Github));
@@ -298,8 +298,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         liveness: None,
         receive_span: receipt.clone(),
         received_at: tokio::time::Instant::now(),
-        native_group: None,
-        constituents: Vec::new(),
+        arrival: None,
         earlier: Vec::new(),
         waiting: None,
         tracking: Default::default(),
@@ -322,6 +321,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             delivery: delivery.clone(),
             accepted: Some(Arc::clone(&state.accepted)),
             reply: Some(reply),
+            report,
         };
         (permit, ticket, receiver)
     };
@@ -414,15 +414,15 @@ fn ignored(state: &StateData, delivery: &str, reason: &str) {
     );
     dekopon_telemetry::with_event_string_array("github.deliveries", &[delivery], || {
         tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.admission",
-            outcome = "ignored", transport = %state.name, queue.depth = 0 }, "gateway.admission");
+            outcome = "ignored", busy.cause = reason, transport = %state.name, queue.depth = 0 }, "gateway.admission");
     });
 }
 
-fn eligible(entry: &TypedGithubEvent) -> bool {
+pub(crate) fn starts_a_turn(entry: &TypedGithubEvent) -> bool {
     match entry.event {
         GithubEvent::PullRequest => matches!(
             entry.action.as_ref().map(GithubWord::as_str),
-            Some("opened" | "reopened" | "synchronize" | "closed")
+            Some("opened" | "reopened" | "synchronize")
         ),
         GithubEvent::WorkflowRun => {
             entry.action.as_ref().map(GithubWord::as_str) == Some("completed")
@@ -488,6 +488,34 @@ fn eligible(entry: &TypedGithubEvent) -> bool {
         | GithubEvent::WorkflowDispatch
         | GithubEvent::WorkflowJob => true,
     }
+}
+
+pub(crate) fn without_a_turn(entry: &TypedGithubEvent) -> &'static str {
+    if entry.event == GithubEvent::PullRequest
+        && entry.action.as_ref().map(GithubWord::as_str) == Some("closed")
+    {
+        "pull-request-closed"
+    } else {
+        "action-filtered"
+    }
+}
+
+fn passed_without_pull_request(entry: &TypedGithubEvent) -> bool {
+    let Target::Run { run } = &entry.target else {
+        return false;
+    };
+    // GitHub sends an empty `pull_requests` for a pull request from a fork, so the trigger decides too.
+    let of_pull_request = run
+        .pull_requests
+        .as_ref()
+        .is_some_and(|numbers| !numbers.as_slice().is_empty())
+        || matches!(
+            run.trigger.as_ref().map(GithubWord::as_str),
+            Some("pull_request" | "pull_request_target")
+        );
+    entry.event == GithubEvent::WorkflowRun
+        && entry.author_set.conclusion.as_ref().map(GithubWord::as_str) != Some("failure")
+        && !of_pull_request
 }
 
 pub(crate) struct GithubTransport {
@@ -1207,10 +1235,10 @@ pub(crate) mod tests {
         let entry = parse(&pr(), GithubEvent::PullRequest, "guid").expect("claim");
         assert_eq!(entry.repository.full_name.as_str(), "owner/repo");
         assert_eq!(entry.thread().to_string(), "7");
-        assert!(eligible(&entry));
+        assert!(starts_a_turn(&entry));
         let mut ignored = pr();
         ignored["action"] = json!("edited");
-        assert!(!eligible(
+        assert!(!starts_a_turn(
             &parse(&ignored, GithubEvent::PullRequest, "guid").unwrap()
         ));
         ignored["repository"]["name"] = json!("Dotted.github.io");

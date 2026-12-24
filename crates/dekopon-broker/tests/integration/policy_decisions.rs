@@ -102,16 +102,12 @@ async fn the_agent_prompt_gate_is_a_separate_grant() {
             trigger: dekopon_broker::Trigger::Message,
         },
     );
-    let (capabilities, words, help, memory) = broker
+    let (capabilities, words, help) = broker
         .capability_surface(&gateway, Some(&grant), Some(&chat))
         .expect("legacy subject-only attestor remains compatible with chat operations");
     assert!(!capabilities.is_empty());
     assert_eq!(words, ["probe"]);
     assert!(help.contains_key("probe"));
-    assert!(
-        memory.is_none(),
-        "subject-only attestation grants no storage scope"
-    );
 
     let ordinary = request(98, "cli-probe.reverse");
     let (host, mut stdout) = std::os::unix::net::UnixStream::pair().unwrap();

@@ -22,6 +22,35 @@ impl fmt::Display for JobId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SubagentId {
+    job: JobId,
+    number: u64,
+}
+
+impl SubagentId {
+    #[must_use]
+    pub const fn new(job: JobId, number: u64) -> Self {
+        Self { job, number }
+    }
+
+    #[must_use]
+    pub const fn job(self) -> JobId {
+        self.job
+    }
+
+    #[must_use]
+    pub const fn number(self) -> u64 {
+        self.number
+    }
+}
+
+impl fmt::Display for SubagentId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.job, self.number)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobOutcome {
     Succeeded,

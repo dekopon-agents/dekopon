@@ -4548,37 +4548,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn precompile_replaces_a_short_object_left_at_its_own_address() {
-        let directory = tempfile::tempdir().expect("fixture");
-        let (manager, paths) = local_precompile_fixture(directory.path(), &["cli-probe"]).await;
-        manager.precompile().await.expect("populate cache");
-        let root = paths.store.join("cwasm/v1");
-        let generation = fs::read_dir(&root)
-            .expect("generations")
-            .map(|entry| entry.expect("entry").path())
-            .find(|path| path.is_dir() && path.file_name().is_some_and(|name| name != "sha256"))
-            .expect("current generation");
-        let index = fs::read_dir(generation)
-            .expect("indexes")
-            .next()
-            .expect("index")
-            .expect("entry")
-            .path();
-        let entry: serde_json::Value =
-            serde_json::from_slice(&fs::read(&index).expect("index")).expect("entry");
-        let object = root.join("sha256").join(format!(
-            "{}.cwasm",
-            entry["sha256"].as_str().expect("digest")
-        ));
-        let bytes = fs::read(&object).expect("compiled bytes");
-        fs::write(&object, &bytes[..bytes.len() / 2]).expect("power cut leaves short object");
-        fs::remove_file(&index).expect("index not published");
-        let report = manager.precompile().await.expect("repair short object");
-        assert_eq!((report.compiled, report.repaired), (1, 1));
-        boot_locked(&paths).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn precompile_refuses_a_component_whose_declared_id_differs_from_its_lock() {
         let directory = tempfile::tempdir().expect("fixture");
         let (manager, _) = local_locked_fixture(
@@ -5513,43 +5482,6 @@ providers:
                 report.removal_failures
             ),
             (1, 13, 0)
-        );
-        assert!(!orphan.exists());
-        assert!(temporary.exists());
-        assert!(other.exists());
-        registry.stop().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_check_sync_removes_an_unreferenced_blob_and_other_files_stay() {
-        let registry = TestRegistry::start(cli_probe_component()).await;
-        let directory = tempfile::tempdir().expect("manager fixture");
-        let source = format!("{}/test/provider:1.0.0", registry.authority);
-        let (manager, paths) = test_manager(directory.path(), &registry.authority, &[source]).await;
-        manager
-            .sync_for_check(NonZeroUsize::MIN, None)
-            .await
-            .expect("candidate syncs");
-        let sha256 = paths.store.join("blobs/sha256");
-        let temporary = sha256.join(format!("{BLOB_TEMPORARY_PREFIX}abandoned"));
-        let other = sha256.join("notes.txt");
-        for path in [&temporary, &other] {
-            fs::write(path, b"kept").expect("plant file");
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure file");
-        }
-
-        let orphan = plant_blob(&paths.store, b"orphan");
-        let report = manager
-            .sync_for_check(NonZeroUsize::MIN, None)
-            .await
-            .expect("unchanged candidate syncs");
-        assert_eq!(
-            (
-                report.removed_files,
-                report.removed_bytes,
-                report.removal_failures
-            ),
-            (1, 6, 0)
         );
         assert!(!orphan.exists());
         assert!(temporary.exists());

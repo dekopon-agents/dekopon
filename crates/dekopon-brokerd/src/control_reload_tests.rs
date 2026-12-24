@@ -198,8 +198,7 @@ fn configure_broker(
         path: endpoint,
         ..
     } = operation;
-    let component = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/gateway-control-provider.wasm");
+    let component = dekopon_test_support::provider_fixture("gateway-control-provider.wasm");
     write_owner_only(
         &root.join("gateway-control.wasm"),
         &std::fs::read(component).unwrap(),

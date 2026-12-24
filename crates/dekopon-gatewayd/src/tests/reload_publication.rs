@@ -207,7 +207,6 @@ async fn inbound_starts_while_reconcile_waits_for_broker_observe() {
             stopped.await.expect("shutdown sender stays alive");
         },
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     ));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -363,6 +362,86 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
     assert!(matches!(
         broker.request().await.request,
         BrokerRequest::ObserveGeneration
+    ));
+}
+
+#[tokio::test]
+async fn every_agent_in_one_catalog_file_is_served_and_reloaded() {
+    use dekopon_broker_protocol::{
+        BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
+    };
+    use dekopon_test_support::BrokerFixture;
+
+    let root = catalog_root();
+    let catalog = root.path().join("dekopon.yaml");
+    let first = catalog_text(true, Some("reasoning"));
+    let second = first.replace("name: reviewer", "name: second");
+    fs::write(&catalog, format!("{first}---\n{second}")).unwrap();
+    let mut document = document(root.path());
+    document["broker"]["serverUid"] = json!(crate::current_uid());
+    document["routes"][0]["agent"] = json!("second");
+    let path = write_config(root.path(), &document);
+    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let unchanged = || ResponseEnvelope {
+        api_version: ProtocolVersion::V1Alpha2,
+        response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
+    };
+    let mut broker = BrokerFixture::answering(root.path(), [unchanged(), unchanged()]);
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let mut gateway = reloading_gateway(runner, path, candidate, BTreeMap::new());
+    let before = gateway.digest_for_test();
+
+    fs::write(
+        &catalog,
+        format!("# both agents\n---\n{first}\n---\n# the second\n{second}---\n"),
+    )
+    .unwrap();
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_eq!(
+        gateway.digest_for_test(),
+        before,
+        "comments and empty documents are not effective config"
+    );
+
+    let edited = second.replace("Answer briefly", "Answer at length");
+    fs::write(&catalog, format!("{first}---\n{edited}")).unwrap();
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_ne!(gateway.digest_for_test(), before);
+    assert_eq!(
+        gateway
+            .route_for_test(&message("next turn"))
+            .unwrap()
+            .instructions
+            .as_deref(),
+        Some("Answer at length and never claim authority.")
+    );
+}
+
+#[tokio::test]
+async fn an_undecodable_catalog_file_is_named() {
+    let root = catalog_root();
+    let mut document = document(root.path());
+    document["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(root.path(), &document);
+    let (mut candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let catalog = candidate.config.catalog_path.clone();
+    candidate
+        .sources
+        .catalog
+        .0
+        .insert(catalog.clone(), b"kind: Agent\n---\nkind: [".to_vec());
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let refused = crate::gateway::Gateway::new(
+        runner,
+        Arc::new(candidate.routes.clone()),
+        Arc::new(BTreeMap::new()),
+        Arc::new(BTreeMap::new()),
+        Arc::new(Vec::new()),
+    )
+    .with_reload(path, candidate, "b".repeat(64));
+    assert!(matches!(
+        refused,
+        Err(ConfigError::DecodeCatalog { path, .. }) if path == catalog
     ));
 }
 

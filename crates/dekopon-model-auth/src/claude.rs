@@ -527,7 +527,7 @@ impl From<Failure> for ClaudeError {
             Failure::Write { path, source } => Self::WriteAuth { path, source },
             Failure::Remove { path, source } => Self::RemoveAuth { path, source },
             Failure::Task(source) => Self::RefreshTask(source),
-            Failure::Request(problem) => Self::Request(problem),
+            Failure::Request(problem) => Self::Request(problem.to_string()),
             Failure::Protocol(problem) => Self::Protocol(problem),
             Failure::Refused(refusal) if refusal.code.as_deref() == Some("invalid_grant") => {
                 Self::InvalidGrant {

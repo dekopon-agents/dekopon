@@ -83,6 +83,11 @@ struct Recorder {
     refuse_progress: AtomicU32,
     refuse_status: AtomicU32,
     refuse_status_text: AtomicU32,
+    refuse_reaction: AtomicU32,
+    hold_progress: AtomicU32,
+    hold_status: AtomicU32,
+    hold_status_text: AtomicU32,
+    hold_reaction: AtomicU32,
     refuse_finalize: AtomicU32,
     lose_finalize: AtomicU32,
     stall_progress: AtomicU32,
@@ -125,6 +130,13 @@ impl Recorder {
                 remaining.checked_sub(1)
             })
             .is_ok()
+    }
+
+    fn held(&self, counter: &AtomicU32) -> Result<(), TransportError> {
+        if self.counted(counter) {
+            return Err(TransportError::ProgressCooldown);
+        }
+        Ok(())
     }
 
     async fn stalled(&self, counter: &AtomicU32) {
@@ -211,6 +223,7 @@ impl NativeStatus for Surfaces {
         self.recorder
             .stalled_for(&self.recorder.stall_status, Duration::from_millis(500))
             .await;
+        self.recorder.held(&self.recorder.hold_status)?;
         self.recorder.push(Call::Status(status));
         if self.recorder.counted(&self.recorder.refuse_status) {
             return Err(TransportError::Response);
@@ -230,6 +243,7 @@ impl StatusText for Surfaces {
         _target: &LivenessTarget,
         text: &crate::progress::ProgressText,
     ) -> Result<(), TransportError> {
+        self.recorder.held(&self.recorder.hold_status_text)?;
         self.recorder
             .push(Call::StatusText(text.as_str().to_owned()));
         if self.recorder.counted(&self.recorder.refuse_status_text) {
@@ -247,8 +261,12 @@ impl StatusText for Surfaces {
 #[async_trait]
 impl InboundReaction for Surfaces {
     async fn set(&self, _target: &LivenessTarget, present: bool) -> Result<(), TransportError> {
+        self.recorder.held(&self.recorder.hold_reaction)?;
         self.recorder.push(Call::Reaction(present));
         self.recorder.stalled(&self.recorder.stall_reaction).await;
+        if self.recorder.counted(&self.recorder.refuse_reaction) {
+            return Err(TransportError::Response);
+        }
         Ok(())
     }
 }
@@ -280,6 +298,7 @@ impl ProgressMessage for Surfaces {
             .await;
         self.recorder.post_attempts.fetch_add(1, Ordering::Relaxed);
         self.recorder.stalled(&self.recorder.stall_progress).await;
+        self.recorder.held(&self.recorder.hold_progress)?;
         if self.recorder.counted(&self.recorder.refuse_progress) {
             return Err(TransportError::Response);
         }
@@ -298,6 +317,7 @@ impl ProgressMessage for Surfaces {
         _cancel: bool,
     ) -> Result<(), TransportError> {
         self.recorder.stalled(&self.recorder.stall_progress).await;
+        self.recorder.held(&self.recorder.hold_progress)?;
         if self.recorder.counted(&self.recorder.refuse_progress) {
             return Err(TransportError::Response);
         }
@@ -323,6 +343,7 @@ impl ProgressMessage for Surfaces {
             return Err(TransportError::Undelivered {
                 confirmed: 0,
                 fate: crate::transport::PostFate::Unconfirmed,
+                files: crate::transport::PostFate::Refused,
                 source: Box::new(TransportError::Response),
             });
         }
@@ -424,7 +445,7 @@ impl ChatDriver for TestDriver {
     ) -> Result<(), TransportError> {
         self.recorder.stalled(&self.recorder.stall_reply).await;
         if !self.offers.slack {
-            assert!(matches!(target, ReplyTarget::Local { connection: 1 }));
+            assert!(matches!(target, ReplyTarget::Local { connection: 1, .. }));
             self.recorder.push(Call::Reply(reply.text));
             return Ok(());
         }
@@ -603,7 +624,10 @@ fn inputs(
         tracking: Default::default(),
         driver,
         target: Some(LivenessTarget::Local { connection: 1 }),
-        reply: ReplyTarget::Local { connection: 1 },
+        reply: ReplyTarget::Local {
+            connection: 1,
+            place: Default::default(),
+        },
         transport: "local".to_owned(),
         detail,
         settings: liveness.settings,
@@ -612,6 +636,8 @@ fn inputs(
         cancellation,
         max_duration,
         visibility: crate::progress::Visibility::Normal,
+        answer: crate::progress::AnswerPlace::Progress,
+        sign: None,
     }
 }
 
@@ -1310,6 +1336,11 @@ fn note_adapter() -> (
         ProgressAdapter::new(
             Default::default(),
             "local".to_owned(),
+            super::adapter::CallLines {
+                driver: Arc::new(crate::transport::local::LocalDriver::default()),
+                reply: ReplyTarget::Check,
+                trace: dekopon_agent::session_trace_parent().trace(),
+            },
             events,
             text,
             Arc::clone(&counters),
@@ -2307,6 +2338,136 @@ async fn two_refusals_or_one_missed_creating_deadline_stop_the_surface_for_the_s
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_progress_message_goes_on_after_a_pause_however_many_updates_it_held_back() {
+    for held in [2, 61] {
+        let harness = start_with(
+            Offers::default(),
+            ProgressDetail::Plain,
+            liveness(false),
+            Duration::ZERO,
+            None,
+        );
+        harness.sink.emit(started());
+        harness
+            .recorder
+            .hold_progress
+            .store(held, Ordering::Relaxed);
+        for turn in 1..=held {
+            harness.sink.emit(answered_with_tool(turn));
+            settle().await;
+            assert_eq!(
+                harness.recorder.hold_progress.load(Ordering::Relaxed),
+                held - turn,
+                "each update is tried once"
+            );
+        }
+        assert!(harness.recorder.texts().is_empty(), "held: {held}");
+        harness.sink.emit(answered_with_tool(held + 1));
+        settle().await;
+        let writes = harness.recorder.writes();
+        assert!(
+            matches!(&writes[..], [Call::Post(_)]),
+            "held: {held}: {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_status_text_goes_on_after_a_pause_held_back_two_updates() {
+    let note = note_event("waiting", None).await;
+    tokio::time::pause();
+    let harness = status_harness(KeepAlive::default());
+    harness
+        .recorder
+        .hold_status_text
+        .store(2, Ordering::Relaxed);
+    harness.sink.emit(started());
+    harness.sink.emit(note);
+    settle().await;
+    advance(Duration::from_secs(16)).await;
+    assert_eq!(harness.recorder.hold_status_text.load(Ordering::Relaxed), 0);
+    assert_eq!(harness.recorder.calls(), [Call::Status(Status::Working)]);
+    advance(Duration::from_secs(31)).await;
+    assert_eq!(
+        harness.recorder.calls(),
+        [
+            Call::Status(Status::Working),
+            Call::StatusText("waiting…".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_back_update_between_two_refusals_neither_counts_nor_clears_the_first() {
+    let (capture, _guard) = capture();
+    let harness = start_with(
+        Offers::default(),
+        ProgressDetail::Plain,
+        liveness(false),
+        Duration::ZERO,
+        None,
+    );
+    harness.sink.emit(started());
+    let recorder = &harness.recorder;
+    for (turn, answer, degraded) in [
+        (1, &recorder.refuse_progress, 0),
+        (2, &recorder.hold_progress, 0),
+        (3, &recorder.refuse_progress, 1),
+    ] {
+        answer.store(1, Ordering::Relaxed);
+        harness.sink.emit(answered_with_tool(turn));
+        settle().await;
+        assert_eq!(answer.load(Ordering::Relaxed), 0, "turn {turn} was tried");
+        assert_eq!(
+            events_named(&capture, "gateway_progress_degraded").len(),
+            degraded,
+            "turn {turn}"
+        );
+    }
+    harness.sink.emit(answered_with_tool(4));
+    settle().await;
+    assert!(recorder.texts().is_empty(), "{:?}", recorder.calls());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_refused_status_and_reaction_calls_degrade_them() {
+    for held in [true, false] {
+        let (capture, _guard) = capture();
+        let mut harness = start(
+            Offers::default(),
+            ProgressDetail::Plain,
+            additive(liveness(false)),
+        );
+        let recorder = &harness.recorder;
+        let answers = if held {
+            [&recorder.hold_status, &recorder.hold_reaction]
+        } else {
+            [&recorder.refuse_status, &recorder.refuse_reaction]
+        };
+        for answer in answers {
+            answer.store(2, Ordering::Relaxed);
+        }
+        harness.sink.emit(started());
+        settle().await;
+        harness.policy.terminal(Terminal::Silent).await;
+        for answer in answers {
+            assert_eq!(answer.load(Ordering::Relaxed), 0, "held: {held}");
+        }
+        let degraded = events_named(&capture, "gateway_progress_degraded");
+        for primitive in ["primitive=\"status\"", "primitive=\"reaction\""] {
+            assert_eq!(
+                degraded
+                    .iter()
+                    .filter(|event| event.contains(primitive))
+                    .count(),
+                usize::from(!held),
+                "held: {held}: {degraded:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_streamed_session_closes_the_stream_under_the_partial_answer() {
     let offers = Offers {
         stream: true,
@@ -2964,7 +3125,6 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
     let parent = fixture.register_reporting(
         &claim("writer", ChatTransportKind::Local, direct("second"), None),
         &tree,
-        None,
         Some(Arc::clone(&adapter) as Arc<dyn ProgressSink>),
     );
     let spawner = Spawner {
@@ -2973,6 +3133,9 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
         runtime: tokio::runtime::Handle::current(),
     };
     let sink = Arc::clone(&adapter) as Arc<dyn ProgressSink>;
+    adapter.custom_footer(templated(
+        "{{ model }} · {{ steps }} steps · {{ model_time is defined }}",
+    ));
 
     let outcome = tokio::task::spawn_blocking(move || {
         run_prompt_session(
@@ -3003,12 +3166,9 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
     }
     assert_eq!(notes, ["local-qwen is working on it"]);
     let footer = adapter.take_footer().unwrap();
-    assert!(
-        footer
-            .line()
-            .starts_with("parent-upstream + child-upstream · 2 steps · "),
-        "{}",
-        footer.line()
+    assert_eq!(
+        footer.line(),
+        "parent-upstream + child-upstream · 2 steps · True"
     );
 }
 
@@ -3799,6 +3959,7 @@ async fn a_failure_line_slack_refuses_is_not_reported_as_an_undelivered_answer()
     *recorder.refuse_reply.lock() = Some(TransportError::Undelivered {
         confirmed: 0,
         fate: crate::transport::PostFate::Refused,
+        files: crate::transport::PostFate::Refused,
         source: Box::new(TransportError::Service {
             code: "msg_too_long".into(),
         }),
@@ -3851,6 +4012,80 @@ async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_imag
     }
 }
 
+fn listed(fields: &str) -> super::CustomFooter {
+    super::CustomFooter {
+        fields: Some(serde_json::from_str(fields).unwrap()),
+        template: None,
+        timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+        tally: Arc::default(),
+    }
+}
+
+fn templated(source: &str) -> super::CustomFooter {
+    let templates = Arc::new(super::FooterTemplates::new(1));
+    templates.set("first".to_owned(), source.to_owned().try_into().unwrap());
+    super::CustomFooter {
+        fields: None,
+        template: Some(super::TemplateSlot {
+            templates,
+            conversation: "first".to_owned(),
+        }),
+        timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+        tally: Arc::default(),
+    }
+}
+
+#[test]
+fn a_template_wins_over_a_saved_list_which_returns_when_it_fails_or_is_cleared() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    for (source, cleared, line, failed) in [
+        ("templated {{ steps }}", false, "templated 1", false),
+        ("templated {{ steps }}", true, "1 step", false),
+        (
+            "{% if steps == 1 %}{{ model + 1 }}{% endif %}",
+            false,
+            "1 step",
+            true,
+        ),
+    ] {
+        capture.clear();
+        let (adapter, _events, _) = note_adapter();
+        let footer = templated(source);
+        if cleared && let Some(slot) = &footer.template {
+            slot.templates.clear("first");
+        }
+        adapter.custom_footer(super::CustomFooter {
+            fields: listed(r#"["steps"]"#).fields,
+            ..footer
+        });
+        adapter.emit(finished());
+        assert_eq!(adapter.take_footer().unwrap().line(), line, "{source}");
+        let failures: Vec<_> = capture
+            .records()
+            .into_iter()
+            .filter(|record| record.field("event") == Some("footer_template_failed"))
+            .collect();
+        assert_eq!(failures.len(), usize::from(failed), "{source}");
+        if let Some(failure) = failures.first() {
+            assert_eq!(failure.field("error.type"), Some("engine"));
+            assert!(
+                failure
+                    .field("error")
+                    .unwrap()
+                    .contains("invalid operation")
+            );
+        }
+    }
+}
+
+fn untimed() -> dekopon_model::inference::AttemptTiming {
+    dekopon_model::inference::AttemptTiming {
+        request_started: None,
+        first_content: None,
+        duration: Duration::ZERO,
+    }
+}
+
 #[test]
 fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
     use dekopon_model::inference::AttemptOutcome;
@@ -3858,10 +4093,7 @@ fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
 
     for name in ["a".repeat(1100), "two\nlines".to_owned()] {
         let (adapter, _events, _) = note_adapter();
-        adapter.custom_footer(
-            serde_json::from_str(r#"["cache","model","tokens"]"#).unwrap(),
-            super::TurnTiming::start(tokio::time::Instant::now()),
-        );
+        adapter.custom_footer(listed(r#"["cache","model","tokens"]"#));
         for cached in [0, 100] {
             adapter.attempt(
                 AttemptOutcome::Succeeded(Some(ModelUsage {
@@ -3869,6 +4101,7 @@ fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
                     total_tokens: Some(120),
                     ..ModelUsage::default()
                 })),
+                untimed(),
                 None,
                 None,
             );
@@ -3899,29 +4132,37 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
     };
     for (first, expected) in [(Some(0), "☃️"), (Some(4), "🔥"), (None, "?")] {
         let (adapter, _events, _) = note_adapter();
-        adapter.custom_footer(
-            serde_json::from_str(r#"["cache","tokens","model","effort","steps","failedAttempts","retries","retryWait"]"#).unwrap(),
-            super::TurnTiming::start(tokio::time::Instant::now()),
-        );
+        adapter.custom_footer(listed(
+            r#"["cache","tokens","model","effort","steps","failedAttempts","retries","retryWait"]"#,
+        ));
         let effort = Some(Effort::High);
-        adapter.attempt(AttemptOutcome::Failed(usage(first, Some(22))), None, effort);
+        adapter.attempt(
+            AttemptOutcome::Failed(usage(first, Some(22))),
+            untimed(),
+            None,
+            effort,
+        );
         adapter.attempt(
             AttemptOutcome::Failed(usage(Some(0), Some(3))),
+            untimed(),
             Some(Duration::from_secs(2)),
             effort,
         );
         adapter.attempt(
             AttemptOutcome::Succeeded(usage(Some(9), None)),
+            untimed(),
             Some(Duration::from_secs(5)),
             effort,
         );
         adapter.attempt(
             AttemptOutcome::Cancelled(usage(Some(8), Some(7))),
+            untimed(),
             None,
             effort,
         );
         adapter.attempt(
             AttemptOutcome::Succeeded(usage(Some(15), Some(31))),
+            untimed(),
             None,
             effort,
         );
@@ -3933,4 +4174,245 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
             )
         );
     }
+}
+
+fn priced(dollars: f64) -> Option<dekopon_model_token_governor::ModelUsage> {
+    Some(dekopon_model_token_governor::ModelUsage {
+        cost: dekopon_model_token_governor::Cost::from_dollars(dollars),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn failed_attempts_count_their_price_and_a_paid_call_without_one_makes_a_floor() {
+    use dekopon_model::inference::{
+        AttemptOutcome::{self, Cancelled, Failed, Succeeded},
+        AttemptTiming,
+    };
+
+    let began = || AttemptTiming {
+        first_content: Some(tokio::time::Instant::now()),
+        ..untimed()
+    };
+    let tokens = || Some(Default::default());
+    type Calls = Vec<(AttemptOutcome, AttemptTiming)>;
+    let cases: [(Calls, &str, &str); 9] = [
+        (
+            vec![
+                (Succeeded(priced(0.01)), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.03",
+            "0.03",
+        ),
+        (
+            vec![
+                (Failed(priced(0.01)), untimed()),
+                (Cancelled(priced(0.03)), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.06",
+            "0.06",
+        ),
+        (
+            vec![
+                (Failed(None), untimed()),
+                (Cancelled(None), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02",
+            "0.02",
+        ),
+        (
+            vec![
+                (Failed(None), began()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (
+            vec![
+                (Cancelled(tokens()), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (
+            vec![
+                (Succeeded(None), untimed()),
+                (Succeeded(priced(0.02)), untimed()),
+            ],
+            "1 step · $0.02+",
+            "0.02",
+        ),
+        (vec![(Succeeded(tokens()), untimed())], "1 step", "?"),
+        (
+            vec![(Succeeded(priced(0.0)), untimed())],
+            "1 step · $0.00",
+            "0.0",
+        ),
+        (
+            vec![(Succeeded(priced(0.003_21)), untimed())],
+            "1 step · $0.0032",
+            "0.00321",
+        ),
+    ];
+    for (calls, line, variable) in cases {
+        for (footer, expected) in [
+            (listed(r#"["steps","cost"]"#), line.to_owned()),
+            (
+                templated("{{ cost|default('?') }} {{ helper_cost|default('?') }}"),
+                format!("{variable} ?"),
+            ),
+        ] {
+            let (adapter, _events, _) = note_adapter();
+            adapter.custom_footer(footer);
+            for (outcome, timing) in &calls {
+                adapter.attempt(*outcome, *timing, None, None);
+            }
+            adapter.emit(finished());
+            assert_eq!(adapter.take_footer().unwrap().line(), expected, "{calls:?}");
+        }
+    }
+}
+
+#[test]
+fn a_list_of_only_the_cost_prints_no_line_without_a_price_and_the_model_still_reads_unknown() {
+    for (fields, models, line) in [
+        (r#"["cost"]"#, vec!["model-a".to_owned()], None),
+        (r#"["cost"]"#, Vec::new(), None),
+        (r#"["model","cost"]"#, Vec::new(), Some("?")),
+    ] {
+        let (adapter, _events, _) = note_adapter();
+        adapter.custom_footer(listed(fields));
+        let mut event = finished();
+        if let ProgressEvent::Finished { models: named, .. } = &mut event {
+            *named = models;
+        }
+        adapter.emit(event);
+        assert_eq!(
+            adapter.take_footer().as_ref().map(super::Footer::line),
+            line,
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
+    use dekopon_model::inference::AttemptOutcome::Succeeded;
+
+    let (adapter, _events, _) = note_adapter();
+    let footer = listed(r#"["cost"]"#);
+    let tally = Arc::clone(&footer.tally);
+    adapter.custom_footer(footer);
+    let helper = tally.helper();
+    helper.tally.call(Succeeded(priced(0.09)), untimed());
+    let _nested = helper.tally.helper();
+    drop(helper);
+    adapter.emit(finished());
+    assert_eq!(
+        adapter.take_footer().unwrap().line(),
+        "$0.09+, helpers $0.09+"
+    );
+}
+
+#[test]
+fn a_listening_models_price_joins_the_cost_and_not_the_helpers() {
+    use crate::metering::{ChatProviderGovernor, Reports};
+    use dekopon_model::model::{AssistantTurn, CompletionOptions, ModelMessage};
+
+    let mut heard = AssistantTurn::new(Some("a cat".to_owned()), Vec::new(), None);
+    heard.usage = priced(0.02);
+    let (adapter, _events, _) = note_adapter();
+    let adapter = Arc::new(adapter);
+    adapter.custom_footer(listed(r#"["steps","cost"]"#));
+    let listener = ChatProviderGovernor::wrap(
+        Arc::new(crate::tests::ScriptedModel(crate::tests::ModelScript::new(
+            [heard],
+        ))),
+        &Arc::new(dekopon_model_token_governor::Metering::new(
+            Vec::new(),
+            dekopon_model_token_governor::Metering::system_clock(),
+        )),
+        &"reviewer".parse().unwrap(),
+        &crate::tests::model_config(),
+        Some(Reports::Listening(Arc::clone(&adapter))),
+    );
+    listener
+        .complete(
+            &[ModelMessage::user("listen")],
+            &[],
+            &CompletionOptions::default(),
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    adapter.attempt(
+        dekopon_model::inference::AttemptOutcome::Succeeded(priced(0.01)),
+        untimed(),
+        None,
+        None,
+    );
+    adapter.emit(finished());
+    assert_eq!(adapter.take_footer().unwrap().line(), "1 step · $0.03");
+}
+
+#[tokio::test]
+async fn a_template_reads_exact_waits_without_retry_waits_or_double_counted_tools() {
+    use dekopon_model::inference::{AttemptOutcome, AttemptTiming};
+    use tokio::time::{Instant, advance};
+
+    let events = producer_events("note", None, Some("probe")).await;
+    tokio::time::pause();
+    let recorded = |wanted: fn(&ProgressEvent) -> bool| events.iter().find(|e| wanted(e)).unwrap();
+    let started = recorded(|event| matches!(event, ProgressEvent::ToolStarted { .. }));
+    let ended = recorded(|event| matches!(event, ProgressEvent::ToolFinished { .. }));
+    let source = "{{ prepare }} {{ first_token }} {{ model_time }} {{ tool_time }} {{ retry_wait }} {{ work_time }} {{ arrival|default('?') }} {{ total|default('?') }}";
+    let (adapter, _events, _) = note_adapter();
+    adapter.custom_footer(templated(source));
+    let attempt = async |first: Option<u64>, rest: u64, outcome, wait| {
+        let start = Instant::now();
+        advance(Duration::from_millis(first.unwrap_or_default())).await;
+        let first_content = first.map(|_| Instant::now());
+        advance(Duration::from_millis(rest)).await;
+        adapter.attempt(
+            outcome,
+            AttemptTiming {
+                request_started: Some(start),
+                first_content,
+                duration: start.elapsed(),
+            },
+            wait,
+            None,
+        );
+    };
+    advance(Duration::from_millis(1200)).await;
+    attempt(None, 500, AttemptOutcome::Failed(None), None).await;
+    advance(Duration::from_secs(7)).await;
+    attempt(
+        Some(300),
+        700,
+        AttemptOutcome::Succeeded(None),
+        Some(Duration::from_secs(7)),
+    )
+    .await;
+    adapter.emit(answered_with_tool(1));
+    adapter.emit(started.clone());
+    adapter.emit(started.clone());
+    advance(Duration::from_secs(2)).await;
+    adapter.emit(ended.clone());
+    adapter.tools_done();
+    advance(Duration::from_millis(500)).await;
+    adapter.emit(ended.clone());
+    advance(Duration::from_secs(4)).await;
+    adapter.emit(ProgressEvent::ModelTurn { turn: 2, of: 9 });
+    adapter.helper_model(Duration::from_secs(10));
+    attempt(Some(0), 1000, AttemptOutcome::Succeeded(None), None).await;
+    adapter.emit(finished());
+    assert_eq!(
+        adapter.take_footer().unwrap().line(),
+        "1.2 7.8 12.5 2.5 7.0 17.2 ? ?"
+    );
 }

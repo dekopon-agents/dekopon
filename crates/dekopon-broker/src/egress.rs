@@ -274,17 +274,6 @@ impl crate::Broker {
         })
     }
 
-    pub(crate) fn allowed_egress_profile<'a>(
-        &'a self,
-        context: &crate::AuthenticatedContext,
-        capability: &CapabilityId,
-        set: &'a crate::ConstraintSet,
-    ) -> Option<&'a SecretDrn> {
-        self.egress_decision(context, capability, set)
-            .filter(|egress| egress.decision.allowed)
-            .map(|egress| egress.profile)
-    }
-
     pub(crate) fn record_egress_decision(
         &self,
         context: &crate::AuthenticatedContext,
@@ -307,7 +296,7 @@ impl crate::Broker {
             via: context.via().cloned(),
             attested_subject: context.attested_subject().cloned(),
             capability: capability.clone(),
-            secret: Some(egress.profile.clone()),
+            secrets: vec![egress.profile.clone()],
             secret_sink: Some(SecretSinkKind::VmEgressProfile),
             provider: Some(egress.provider.clone()),
             authorized_by: Some(self.broker_principal.clone()),

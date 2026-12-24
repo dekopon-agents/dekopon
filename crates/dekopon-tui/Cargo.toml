@@ -20,8 +20,6 @@ dekopon-broker-protocol.workspace = true
 dekopon-core = { workspace = true, features = ["tokio-task"] }
 dekopon-concurrency.workspace = true
 dekopon-model.workspace = true
-dekopon-model-auth.workspace = true
-dekopon-model-token-governor.workspace = true
 dekopon-protocol.workspace = true
 dekopon-process.workspace = true
 dekopon-shell.workspace = true
@@ -31,7 +29,6 @@ rustix.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-dekopon-config.workspace = true
 tokio = { workspace = true, features = ["io-std", "signal"] }
 tracing.workspace = true
 

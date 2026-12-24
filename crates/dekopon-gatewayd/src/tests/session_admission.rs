@@ -1,10 +1,11 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
+async fn a_saturated_gateway_keeps_the_message_and_answers_it_when_a_place_frees() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
-    let models = ModelScript::new([]);
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("reviewed")]);
     let runner = runner(broker, Arc::clone(&models), 1);
     let held = runner
         .gate
@@ -12,22 +13,25 @@ async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
         .expect("the first session is admitted");
     let driver = Arc::new(RecordingDriver::default());
 
-    run_session(
+    let waiting = tokio::spawn(run_session(
         Arc::clone(&runner),
         route(model_config()),
         message("Please review https://example.com/owner/repo/pull/42"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(
-        driver.replies(),
-        [
-            "Hands full with another request, and I didn't keep yours. Send the whole thing again in a moment, link included."
-        ]
-    );
+    ));
+    assert!(driver.replies().is_empty());
     assert_eq!(models.requests(), 0);
     drop(held);
+    waiting.await.unwrap();
+    assert_eq!(driver.replies(), ["reviewed"]);
+    assert!(
+        models
+            .prompt(0)
+            .last()
+            .unwrap()
+            .1
+            .contains("https://example.com/owner/repo/pull/42")
+    );
     assert!(
         runner
             .gate
@@ -50,7 +54,7 @@ async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
     let mut followed = message("ambient");
     followed.message_id = MessageId::Follow("native-id".into(), 0);
     let anchor = crate::wake::Anchor::for_job(&message(""), &journal_route()).unwrap();
-    let id = dekopon_process::JobId::new(1);
+    let id = dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1);
     let question =
         anchor.question_inbound(id, "which release?".to_owned(), None, CancelSignal::never());
     let (landed, answer) = tokio::sync::oneshot::channel();
@@ -68,6 +72,7 @@ async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
                 crate::session::Serving {
                     digest: Default::default(),
                     calls: None,
+                    routes: Arc::default(),
                 },
                 asker,
                 None,
@@ -112,15 +117,14 @@ async fn one_conversation_runs_one_session_at_a_time() {
 #[tokio::test]
 async fn refusal_replies_waiting_on_a_chat_service_are_bounded_apart_from_sessions() {
     let gate = SessionGate::new(2);
-    let first = gate.refusal().expect("first refusal reply");
-    let _second = gate.refusal().expect("second refusal reply");
-    assert!(gate.refusal().is_none(), "one past the ceiling is skipped");
+    let mut held: Vec<_> = std::iter::from_fn(|| gate.refusal()).collect();
+    assert_eq!(held.len(), crate::session::MAX_REFUSALS);
     assert!(
         gate.admit_probe(("a".to_owned(), "a".to_owned())).is_some(),
         "pending refusals leave session admission alone"
     );
 
-    drop(first);
+    drop(held.pop());
     assert!(
         gate.refusal().is_some(),
         "a delivered reply releases its slot"

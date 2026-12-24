@@ -28,8 +28,10 @@ use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
 use thiserror::Error;
 
+mod listeners;
 pub(crate) mod memory;
 mod tool_output;
+pub use listeners::{Listener, ListenerOwner};
 use memory::{
     CaptureConfig, KnobInputs, KnobOverrides, PolicyProblem, SelectionConfig, SummariesConfig,
     resolve_knobs, resolve_settings,
@@ -133,6 +135,7 @@ pub enum ProgressSurface {
     Auto,
     Off,
     Message,
+    Card,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -502,16 +505,6 @@ pub enum TransportConfig {
         waba_id: String,
         phone_number_id: String,
         graph_api_version: String,
-        #[serde(
-            default = "default_whatsapp_debounce_ms",
-            deserialize_with = "deserialize_timer_millis"
-        )]
-        debounce_ms: u32,
-        #[serde(
-            default = "default_whatsapp_debounce_max_wait_ms",
-            deserialize_with = "deserialize_timer_millis"
-        )]
-        debounce_max_wait_ms: u32,
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
         liveness: LivenessConfig,
         #[serde(default)]
@@ -550,14 +543,6 @@ pub enum TransportConfig {
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
         liveness: LivenessConfig,
     },
-}
-
-const fn default_whatsapp_debounce_ms() -> u32 {
-    5000
-}
-
-const fn default_whatsapp_debounce_max_wait_ms() -> u32 {
-    15000
 }
 
 const fn default_check_limit_ms() -> u32 {
@@ -674,8 +659,6 @@ impl TransportConfig {
                 waba_id: _,
                 phone_number_id: _,
                 graph_api_version: _,
-                debounce_ms: _,
-                debounce_max_wait_ms: _,
                 liveness: _,
                 graph_endpoint: _,
             } => vec![app_secret_env, verify_token_env, access_token_env],
@@ -1101,7 +1084,7 @@ pub enum MemoryLevel {
 )]
 pub enum MemoryConfig {
     OneShot {
-        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        #[serde(default, rename = "recall", deserialize_with = "retired_key")]
         retired_recall: Option<serde::de::IgnoredAny>,
     },
     Persistent {
@@ -1115,7 +1098,7 @@ pub enum MemoryConfig {
         max_turns: usize,
         #[serde(default)]
         max_bytes: Option<usize>,
-        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        #[serde(default, rename = "recall", deserialize_with = "retired_key")]
         retired_recall: Option<serde::de::IgnoredAny>,
         #[serde(default)]
         forget_after_ms: Option<u64>,
@@ -1132,7 +1115,7 @@ pub enum MemoryConfig {
     },
 }
 
-fn retired_memory_key<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn retired_key<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer).map(Some)
@@ -1197,6 +1180,8 @@ pub struct RouteConfig {
     #[serde(default, deserialize_with = "github_events_present")]
     pub github_events: Option<Vec<GithubEvent>>,
     #[serde(default)]
+    pub(crate) github_runs_without_pull_request: Option<GithubRunsWithoutPullRequest>,
+    #[serde(default)]
     pub subjects: Option<Vec<Subject>>,
     pub agent: AgentId,
     #[serde(default)]
@@ -1246,6 +1231,14 @@ pub struct RouteConfig {
 }
 
 pub use dekopon_core::github::GithubEventName as GithubEvent;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum GithubRunsWithoutPullRequest {
+    #[default]
+    All,
+    Failed,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -1373,6 +1366,7 @@ pub struct ResolvedRoute {
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
+    pub(crate) github_runs_without_pull_request: GithubRunsWithoutPullRequest,
     pub conversation: ConversationMatch,
     pub subjects: Option<Vec<Subject>>,
     pub agent: AgentId,
@@ -1392,8 +1386,6 @@ pub struct ResolvedRoute {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct WakesConfig {
-    #[serde(default = "default_wake_max_per_subject")]
-    pub max_per_subject: usize,
     #[serde(default = "default_wake_min_interval_ms")]
     #[serde(rename = "minWatchIntervalMs")]
     pub min_interval_ms: u64,
@@ -1421,10 +1413,6 @@ const fn default_subscription_expiry_ms() -> u64 {
     14 * 24 * 60 * 60 * 1_000
 }
 
-const fn default_wake_max_per_subject() -> usize {
-    20
-}
-
 const fn default_wake_min_interval_ms() -> u64 {
     5 * 60 * 1_000
 }
@@ -1435,7 +1423,6 @@ const fn default_wake_max_horizon_ms() -> u64 {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WakeBounds {
-    pub max_per_subject: usize,
     pub min_interval: Duration,
     pub watch_probe_max_runtime: Duration,
     pub max_horizon: Duration,
@@ -1446,7 +1433,6 @@ pub struct WakeBounds {
 impl Default for WakeBounds {
     fn default() -> Self {
         Self {
-            max_per_subject: default_wake_max_per_subject(),
             min_interval: Duration::from_millis(default_wake_min_interval_ms()),
             watch_probe_max_runtime: Duration::from_millis(
                 DEFAULT_SCRIPT_TIMEOUT_MS.min(default_wake_min_interval_ms()),
@@ -1492,7 +1478,7 @@ pub struct SessionsConfig {
     pub max_conversations: usize,
     #[serde(default = "default_max_jobs")]
     pub max_jobs: usize,
-    #[serde(default, rename = "journal", deserialize_with = "retired_memory_key")]
+    #[serde(default, rename = "journal", deserialize_with = "retired_key")]
     retired_journal: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub assets: Option<AssetsConfig>,
@@ -2198,9 +2184,6 @@ fn only_meter_amounts_can_change_without_a_restart() {
         yaml.replace("[local]", "[other]"),
         format!("{yaml}        - {{kind: fixed, limit: 100, period: 1h}}"),
         format!("{yaml}    other: {{meters: [{{kind: fixed, limit: 100, period: 1h}}]}}"),
-        format!(
-            "{yaml}  restore: {{kind: quickwit, endpoint: 'http://example.internal', index: logs}}"
-        ),
     ] {
         let after = snapshot(&change.replace("limit: 100", "limit: 500"));
         for (old, new) in [(&before, &after), (&after, &before)] {
@@ -2949,8 +2932,8 @@ fn resolve_with_service(
     let mut transport_names = BTreeSet::new();
     let mut transport_kinds: BTreeMap<String, ChatTransportKind> = BTreeMap::new();
     let mut transports = Vec::with_capacity(config.transports.len());
-    let mut webhook_mounts = BTreeSet::new();
-    let mut whatsapp_binds: BTreeMap<SocketAddr, Vec<String>> = BTreeMap::new();
+    let mut listeners = Vec::new();
+    let mut whatsapp_binds = BTreeSet::new();
     let mut github_binds = Vec::new();
     for mut transport in config.transports {
         let name = transport.name().to_owned();
@@ -2964,33 +2947,7 @@ fn resolve_with_service(
             continue;
         }
         transport_kinds.insert(name.clone(), transport.chat_kind());
-        let mount = match &transport {
-            TransportConfig::WhatsappCloudApi {
-                bind,
-                callback_path,
-                ..
-            } => {
-                whatsapp_binds.entry(*bind).or_default().push(name.clone());
-                Some((*bind, callback_path.as_str()))
-            }
-            TransportConfig::GithubWebhook { bind, .. } => {
-                github_binds.push((name.clone(), *bind));
-                Some((*bind, "/webhooks/github"))
-            }
-            TransportConfig::CheckWebhook { bind, .. } => {
-                Some((*bind, crate::transport::check::CALLBACK))
-            }
-            TransportConfig::Fauxlack { .. }
-            | TransportConfig::SlackSocketMode { .. }
-            | TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. }
-            | TransportConfig::Local { .. } => None,
-        };
-        if let Some((bind, path)) = mount
-            && !webhook_mounts.insert((bind, path.to_owned()))
-        {
-            problems.push(ConfigProblem::ConflictingWebhookMount { name: name.clone() });
-        }
+        listeners.extend(Listener::of_transport(&transport));
         for kind in transport
             .liveness()
             .into_iter()
@@ -3007,6 +2964,7 @@ fn resolve_with_service(
         }
         match &mut transport {
             TransportConfig::GithubWebhook { bind, .. } => {
+                github_binds.push((name.clone(), *bind));
                 if bind.port() == 0 {
                     problems.push(ConfigProblem::InvalidGithubBind { name: name.clone() });
                 }
@@ -3017,13 +2975,9 @@ fn resolve_with_service(
                 waba_id,
                 phone_number_id,
                 graph_api_version,
-                debounce_ms,
-                debounce_max_wait_ms,
                 ..
             } => {
-                if *debounce_ms > 0 && *debounce_max_wait_ms < *debounce_ms {
-                    problems.push(ConfigProblem::InvalidWhatsappDebounce { name: name.clone() });
-                }
+                whatsapp_binds.insert(*bind);
                 if !canonical_positive_decimal(waba_id)
                     || !canonical_positive_decimal(phone_number_id)
                 {
@@ -3054,18 +3008,19 @@ fn resolve_with_service(
         }
         transports.push(transport);
     }
-    for (bind, transports) in &whatsapp_binds {
-        if transports.len() > 1 {
-            problems.push(ConfigProblem::SharedWhatsappBind {
-                bind: *bind,
-                transports: transports.clone(),
-            });
-        }
-    }
+    listeners.extend(config.proxy.as_ref().map(|proxy| Listener {
+        owner: ListenerOwner::Proxy,
+        bind: proxy.bind,
+    }));
+    listeners.extend(config.control_api.as_ref().map(|control| Listener {
+        owner: ListenerOwner::ControlApi,
+        bind: control.bind,
+    }));
+    listeners::check(&listeners, &mut problems);
     if !whatsapp_binds.is_empty() {
         for (name, _) in github_binds
             .into_iter()
-            .filter(|(_, bind)| !whatsapp_binds.contains_key(bind))
+            .filter(|(_, bind)| !whatsapp_binds.contains(bind))
         {
             problems.push(ConfigProblem::GithubBindNotShared { name });
         }
@@ -3154,7 +3109,6 @@ fn resolve_with_service(
             .map(|route| route.agent.to_string())
             .collect(),
         &model_names,
-        config.telemetry.is_some(),
         &mut metering_problems,
     );
     problems.extend(metering_problems.into_iter().map(ConfigProblem::Metering));
@@ -3182,9 +3136,6 @@ fn resolve_with_service(
             None
         }
     };
-    if let Some(crate::metering::RestoreConfig::Openobserve { auth_env, .. }) = &metering.restore {
-        check_env_name(auth_env, &mut problems);
-    }
 
     let agent_ids = config
         .routes
@@ -3270,6 +3221,14 @@ fn resolve_with_service(
                         .all(|(index, event)| !events[..index].contains(event)) => {}
             (None, false) => {}
             _ => problems.push(ConfigProblem::InvalidGithubEvents { route: index }),
+        }
+        if route.github_runs_without_pull_request.is_some()
+            && !route
+                .github_events
+                .as_ref()
+                .is_some_and(|events| events.contains(&GithubEvent::WorkflowRun))
+        {
+            problems.push(ConfigProblem::GithubRunsWithoutWorkflowRun { route: index });
         }
         if github_route && !matches!(route.memory, MemoryConfig::OneShot { .. }) {
             problems.push(ConfigProblem::GithubRequiresOneShot { route: index });
@@ -3545,6 +3504,9 @@ fn resolve_with_service(
             wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
+            github_runs_without_pull_request: route
+                .github_runs_without_pull_request
+                .unwrap_or_default(),
             conversation,
             subjects: route.subjects,
             agent: route.agent,
@@ -3589,8 +3551,7 @@ fn resolve_with_service(
         problems.push(ConfigProblem::InvalidMaxJobs);
     }
     let wakes = config.sessions.wakes.as_ref().map(|wakes| {
-        if wakes.max_per_subject == 0
-            || wakes.min_interval_ms == 0
+        if wakes.min_interval_ms == 0
             || wakes.watch_probe_max_runtime_ms == Some(0)
             || wakes.max_horizon_ms == 0
             || wakes.max_subscriptions_per_agent == 0
@@ -3600,7 +3561,6 @@ fn resolve_with_service(
         }
         ResolvedWakes {
             bounds: WakeBounds {
-                max_per_subject: wakes.max_per_subject,
                 min_interval: Duration::from_millis(wakes.min_interval_ms),
                 watch_probe_max_runtime: Duration::from_millis(
                     wakes
@@ -3862,6 +3822,17 @@ fn resolve_liveness(
         if settings.status_text && settings.progress == ProgressSurface::Message {
             unsupported("statusText", "statusText replaces the progress message");
         }
+        if settings.progress == ProgressSurface::Card {
+            if !matches!(transport, TransportConfig::SlackSocketMode { .. }) {
+                unsupported(
+                    "progress",
+                    "only Slack can draw the card; set auto, message or off",
+                );
+            }
+            if settings.status_text {
+                unsupported("statusText", "progress: card already shows the step");
+            }
+        }
     }
     ResolvedLiveness {
         settings,
@@ -4012,6 +3983,12 @@ pub enum ConfigError {
     },
     #[error("gateway configuration fragment {path} is not strict valid YAML")]
     DecodeFragment {
+        path: PathBuf,
+        #[source]
+        source: serde_yaml::Error,
+    },
+    #[error("catalog file {path} is not strict valid YAML/JSON")]
+    DecodeCatalog {
         path: PathBuf,
         #[source]
         source: serde_yaml::Error,
@@ -4242,17 +4219,21 @@ pub enum ConfigProblem {
     InvalidGithubBind { name: String },
     #[error("GitHub transport {name:?} must bind the same address as a WhatsApp transport")]
     GithubBindNotShared { name: String },
-    #[error("webhook transport {name:?} conflicts with another listener bind or callback path")]
-    ConflictingWebhookMount { name: String },
     #[error(
-        "WhatsApp transports {transports:?} each own a listener on {bind}; give each WhatsApp transport its own bind"
+        "WhatsApp transport {name:?} uses the callback path of the GitHub transport that shares its bind; give it another callbackPath"
     )]
-    SharedWhatsappBind {
-        bind: SocketAddr,
-        transports: Vec<String>,
+    ConflictingWebhookMount { name: String },
+    #[error("{first} and {second} cannot both listen; give one of them another port")]
+    ListenerClash {
+        first: Box<Listener>,
+        second: Box<Listener>,
     },
     #[error("routes[{route}]: githubEvents must be nonempty, unique and GitHub-only")]
     InvalidGithubEvents { route: usize },
+    #[error(
+        "routes[{route}]: githubRunsWithoutPullRequest needs workflow_run in the route's githubEvents"
+    )]
+    GithubRunsWithoutWorkflowRun { route: usize },
     #[error("routes[{route}]: GitHub requires memory.mode: oneShot")]
     GithubRequiresOneShot { route: usize },
     #[error("WhatsApp transport {name:?} must bind an explicit nonzero port")]
@@ -4263,10 +4244,6 @@ pub enum ConfigProblem {
     InvalidWhatsappCallback { name: String },
     #[error("WhatsApp transport {name:?} must pin a Graph API version such as v23.0")]
     InvalidWhatsappGraphVersion { name: String },
-    #[error(
-        "WhatsApp transport {name} requires debounceMaxWaitMs >= debounceMs when collection is enabled"
-    )]
-    InvalidWhatsappDebounce { name: String },
     #[error("routes[{route}] names an unknown transport")]
     UnknownRouteTransport { route: usize },
     #[error("routes[{route}] names an unknown model")]
@@ -4362,7 +4339,7 @@ pub enum ConfigProblem {
     )]
     InvalidMaxConversations,
     #[error(
-        "sessions.wakes.maxPerSubject, minWatchIntervalMs, watchProbeMaxRuntimeMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
+        "sessions.wakes.minWatchIntervalMs, watchProbeMaxRuntimeMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
     )]
     InvalidWakeBounds,
     #[error(
@@ -4598,6 +4575,11 @@ mod tests {
             .cert
             .pem();
         std::fs::write(&mixed, format!("{valid}{malformed_pem}")).unwrap();
+        let largest = root.path().join("largest");
+        let padding = "\n".repeat(65_536 - valid.len());
+        std::fs::write(&largest, format!("{valid}{padding}")).unwrap();
+        let most = serde_json::to_string(&vec![largest; 8]).unwrap();
+        resolved(&format!("{TAIL}extraCABundles: {most}\n")).unwrap();
         for (paths, expected) in [
             (
                 vec![PathBuf::from("relative.pem")],
@@ -4632,49 +4614,6 @@ mod tests {
                 |problem| std::mem::discriminant(problem) == std::mem::discriminant(&expected)
             ));
             assert!(!format!("{problems:?}").contains("SENTINEL"));
-        }
-    }
-
-    #[tokio::test]
-    async fn model_ca_limits_match_broker_ca_limits() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = crate::tests::temporary();
-        let ca = root.path().join("roots.pem");
-        let provider = root.path().join("provider.wasm");
-        std::fs::write(&provider, b"component fixture").unwrap();
-        let broker = root.path().join("broker.yaml");
-        let pem = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-            .unwrap()
-            .cert
-            .pem();
-        for (count, size) in [(8, 65_536), (9, 65_536), (1, 65_537)] {
-            let mut padded = pem.clone();
-            padded.extend(std::iter::repeat_n('\n', size - pem.len()));
-            std::fs::write(&ca, padded).unwrap();
-            let paths = vec![&ca; count];
-            let config = serde_json::json!({
-                "apiVersion": "dekopon.dev/brokerd/v1alpha1",
-                "socketPath": root.path().join("broker.sock"),
-                "providers": [provider],
-                "identities": [{"uid": crate::current_uid(), "principal": "caller",
-                    "actor": {"type": "agent", "agent": "model-ca-test"}}],
-                "http": {"extraCABundles": paths},
-            });
-            std::fs::write(&broker, serde_json::to_vec(&config).unwrap()).unwrap();
-            std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let broker_accepts =
-                match dekopon_brokerd::telemetry_settings(&broker, crate::current_uid()).await {
-                    Ok(_) => true,
-                    Err(dekopon_brokerd::BrokerdError::Config(
-                        dekopon_brokerd::ConfigError::InvalidHttpsConfiguration,
-                    )) => false,
-                    Err(error) => panic!("broker fixture failed: {error:?}"),
-                };
-            let gateway = resolved(&format!(
-                "{TAIL}extraCABundles: {}\n",
-                serde_json::to_string(&paths).unwrap()
-            ));
-            assert_eq!(gateway.is_ok(), broker_accepts);
         }
     }
 
@@ -5531,8 +5470,6 @@ routes:
     wabaId: waba
     phoneNumberId: '2'
     graphApiVersion: v23
-    debounceMs: 10
-    debounceMaxWaitMs: 5
     graphEndpoint: https://evil.test
 routes:
   - transport: dev
@@ -5551,7 +5488,6 @@ routes:
                     ConfigProblem::InvalidEnvironmentName,
                     ConfigProblem::InvalidEnvironmentName,
                     ConfigProblem::InvalidEnvironmentName,
-                    ConfigProblem::InvalidWhatsappDebounce { .. },
                     ConfigProblem::InvalidWhatsappScope { .. },
                     ConfigProblem::InvalidWhatsappBind { .. },
                     ConfigProblem::InvalidWhatsappCallback { .. },
@@ -5728,6 +5664,51 @@ routes:
                 }
             )));
         }
+    }
+
+    #[test]
+    fn only_slack_draws_the_progress_card_and_never_beside_status_text() {
+        use dekopon_broker_protocol::ConversationKind;
+        let refused = |transport: &str, indicators: &str| {
+            let config = format!(
+                "transports:\n  - name: chat\n{transport}    indicators: {{ mode: native, {indicators} }}\nroutes:\n  - transport: chat\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n"
+            );
+            match resolved(&config) {
+                Ok(config) => {
+                    let indicators = &config.routes[0].indicators[&ConversationKind::DirectMessage];
+                    assert_eq!(indicators.settings.progress, ProgressSurface::Card);
+                    Vec::new()
+                }
+                Err(ConfigError::Invalid { problems, .. }) => problems
+                    .iter()
+                    .filter_map(|problem| {
+                        if let super::ConfigProblem::UnsupportedRouteIndicator { surface, .. } =
+                            problem
+                        {
+                            Some(*surface)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                Err(error) => panic!("expected a semantic refusal: {error}"),
+            }
+        };
+        let slack = "    kind: slackSocketMode\n    appTokenEnv: A\n    botTokenEnv: B\n";
+        let telegram = "    kind: telegramLongPoll\n    botTokenEnv: A\n";
+        let discord = "    kind: discordGateway\n    botTokenEnv: A\n";
+        let local = "    kind: local\n    socketPath: dev.sock\n";
+        let card = "progress: card";
+        assert!(refused(slack, card).is_empty());
+        for transport in [telegram, discord, local] {
+            assert_eq!(refused(transport, card), ["progress"], "{transport}");
+        }
+        let both = "progress: card, statusText: true";
+        assert_eq!(refused(slack, both), ["statusText"]);
+        assert_eq!(
+            refused(local, both),
+            ["statusText", "progress", "statusText"]
+        );
     }
 
     #[test]

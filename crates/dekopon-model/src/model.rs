@@ -10,7 +10,7 @@ use dekopon_model_token_governor::ModelUsage;
 
 use crate::{
     error::InferenceError,
-    inference::{CallBudget, GenerateRequest, settle},
+    inference::{AttemptTiming, CallBudget, GenerateRequest, settle},
     stream::TurnEvent,
 };
 
@@ -515,7 +515,6 @@ pub struct UpstreamModel(String);
 pub struct ReportedModel(String);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ModelKey {
     backend: Backend,
     upstream: UpstreamModel,
@@ -844,19 +843,29 @@ pub trait ChatModel: Send + Sync {
         budget: CallBudget<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
         let admission = budget.admit(request.options)?;
+        let started = tokio::time::Instant::now();
+        let mut first_content = None;
         let result = self.complete(
             request.messages,
             request.tools,
             request.options,
             &mut |event| {
                 match &event {
-                    TurnEvent::TextDelta(text) => admission.observe_text(text.len()),
+                    TurnEvent::TextDelta(text) => {
+                        first_content.get_or_insert_with(tokio::time::Instant::now);
+                        admission.observe_text(text.len());
+                    }
                     TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => {}
                 }
                 on_event(event)
             },
         );
-        settle(&budget, admission, None, &result, None);
+        let timing = AttemptTiming {
+            request_started: Some(started),
+            first_content,
+            duration: started.elapsed(),
+        };
+        settle(&budget, admission, None, timing, &result, None);
         result
     }
 

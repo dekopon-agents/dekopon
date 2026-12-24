@@ -49,7 +49,7 @@ async fn telegram_photos_and_documents_are_routed_as_assets() {
         json!({"update_id": 300, "message": {
             "message_id": 9, "from": {"id": 16034700182_i64, "is_bot": false},
             "chat": {"id": 4242, "type": "private"},
-            "caption": "what does this say?", "media_group_id": "native-album-1",
+            "caption": "what does this say?",
             "photo": [{"file_id": "thumb", "file_size": 900}, {"file_id": "full", "file_size": 214_000}]
         }}),
         json!({"update_id": 301, "message": {
@@ -64,7 +64,6 @@ async fn telegram_photos_and_documents_are_routed_as_assets() {
 
     let photo = next_message(&mut transport).await;
     assert_eq!(photo.text, "what does this say?");
-    assert_eq!(photo.native_group.as_deref(), Some("native-album-1"));
     assert_eq!(
         photo.assets,
         vec![PendingAsset {
@@ -328,6 +327,11 @@ async fn telegram_call_failures_never_render_bot_tokens() {
     );
     let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{";
     let script: Vec<(String, Option<String>)> = vec![
+        (format!("GET /bot{TOKEN}/getMe "), None),
+        (
+            format!("GET /bot{TOKEN}/getMe "),
+            Some(truncated.to_owned()),
+        ),
         (format!("GET /bot{TOKEN}/getUpdates?"), None),
         (format!("GET /bot{TOKEN}/getFile?"), None),
         (format!("GET /bot{TOKEN}/getFile?"), Some(answered.clone())),
@@ -404,6 +408,14 @@ async fn telegram_call_failures_never_render_bot_tokens() {
 
     let failures = tokio::time::timeout(Duration::from_secs(10), async {
         vec![
+            (
+                "connect",
+                transport.connect().await.expect_err("broken peer"),
+            ),
+            (
+                "connect: response body",
+                transport.connect().await.expect_err("broken peer"),
+            ),
             (
                 "poll",
                 transport.poll_once().await.expect_err("broken peer"),
