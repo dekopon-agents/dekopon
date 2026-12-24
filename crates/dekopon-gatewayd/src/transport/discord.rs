@@ -110,6 +110,20 @@ struct SessionStarts {
     reset_at: Instant,
 }
 
+impl SessionStarts {
+    // Discord resets the bot token when the limit is hit and does not say which login hits it, so
+    // the last one is never sent.
+    fn check(&self) -> Result<(), TransportError> {
+        if self.remaining > 1 {
+            Ok(())
+        } else {
+            Err(TransportError::SessionStartLimit {
+                resets_in: self.reset_at.saturating_duration_since(Instant::now()),
+            })
+        }
+    }
+}
+
 #[derive(Debug)]
 enum PumpResult {
     Idle,
@@ -289,11 +303,9 @@ impl DiscordTransport {
         {
             self.discover().await?;
         }
-        if self.session_starts.is_none_or(|limit| limit.remaining == 0) {
-            return Err(TransportError::Service {
-                code: "session-start-limit-exhausted".into(),
-            });
-        }
+        self.session_starts
+            .ok_or(TransportError::Response)?
+            .check()?;
         if let Some(previous) = self.last_identify {
             let next = previous + IDENTIFY_INTERVAL;
             if next > now {
@@ -307,11 +319,7 @@ impl DiscordTransport {
         let Some(limit) = &mut self.session_starts else {
             return Err(TransportError::Response);
         };
-        if limit.remaining == 0 {
-            return Err(TransportError::Service {
-                code: "session-start-limit-exhausted".into(),
-            });
-        }
+        limit.check()?;
         limit.remaining -= 1;
         self.last_identify = Some(Instant::now());
         Ok(())
@@ -2223,8 +2231,7 @@ fn is_fatal(error: &TransportError) -> bool {
         || matches!(
             error,
             TransportError::Service { code }
-                if code == "session-start-limit-exhausted"
-                    || code == "http-401"
+                if code == "http-401"
                     || code == "http-403"
                     || code
                         .strip_prefix("gateway-close-")
@@ -2510,33 +2517,35 @@ mod unit_tests {
         assert!(!is_fatal(&TransportError::Service {
             code: "gateway-close-4009".into(),
         }));
+        for code in ["http-401", "http-403"] {
+            assert!(is_fatal(&TransportError::Service { code: code.into() }));
+        }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn identify_allowance_is_consumed_only_at_the_send_boundary() {
         let mut transport = transport("discord");
         transport.session_starts = Some(SessionStarts {
-            remaining: 1,
-            reset_at: Instant::now() + Duration::from_secs(60),
+            remaining: 2,
+            reset_at: Instant::now() + Duration::from_secs(3 * 60 * 60),
         });
 
         transport
             .prepare_identify()
             .await
-            .expect("one Identify remains");
-        assert_eq!(transport.session_starts.expect("limit").remaining, 1);
+            .expect("one Identify is spare");
+        assert_eq!(transport.session_starts.expect("limit").remaining, 2);
         transport
             .consume_identify()
             .expect("the send boundary consumes it");
-        assert_eq!(transport.session_starts.expect("limit").remaining, 0);
-        let exhausted = transport
-            .prepare_identify()
-            .await
-            .expect_err("Identify budget spent");
-        assert!(
-            is_fatal(&exhausted),
-            "recovery must not retry a spent Identify budget"
-        );
+        assert_eq!(transport.session_starts.expect("limit").remaining, 1);
+        let prepared = transport.prepare_identify().await;
+        for refused in [prepared, transport.consume_identify()] {
+            let refused = refused.expect_err("the last Identify is never sent");
+            assert!(!is_fatal(&refused), "recovery waits for the reset");
+            assert!(refused.to_string().ends_with("it resets in 3h"));
+        }
+        assert_eq!(transport.session_starts.expect("limit").remaining, 1);
     }
 
     #[test]

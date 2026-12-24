@@ -578,3 +578,87 @@ async fn discord_resumes_after_a_reconnect_request_or_an_unacknowledged_heartbea
         assert_eq!(resume["d"]["seq"], 1, "{case}");
     }
 }
+
+async fn connections_and_reset_around_a_used_up_login_limit(
+    left: u64,
+    reset_in: Duration,
+    mut connections: Vec<Vec<Value>>,
+) -> (Vec<tokio::time::Instant>, tokio::time::Instant) {
+    let question = discord_message(
+        "300000000000000006",
+        "200000000000000006",
+        None,
+        DISCORD_USER,
+        false,
+        "after the reset",
+    );
+    connections.push(vec![discord_dispatch(2, "MESSAGE_CREATE", question)]);
+    let logins = connections.len();
+    let mut socket = spawn_discord_connections_mock(connections, None, 60_000, true);
+    let reset = tokio::time::Instant::now() + reset_in;
+    let http = spawn_http_mock(discord_handler_with_logins_left(
+        socket.url.clone(),
+        left,
+        reset,
+    ));
+    let mut transport =
+        crate::transport::recovery::RecoveringTransport::new(Box::new(discord(&http.base)));
+
+    let message = tokio::time::timeout(Duration::from_secs(25), async {
+        transport
+            .connect()
+            .await
+            .expect("a used-up login limit is waited out");
+        expect_message(transport.next().await.expect("a lost session is replaced"))
+    })
+    .await
+    .expect("Discord comes back after the reset");
+    assert_eq!(message.text, "after the reset");
+    for _ in 0..logins {
+        let handshake = socket.sent.try_recv().expect("one handshake a connection");
+        assert_eq!(handshake["op"], 2, "each connection was a login");
+    }
+    let opened = socket.opened.lock().clone();
+    (opened, reset)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discord_starts_after_the_reset_when_one_login_is_left() {
+    let (opened, reset) = connections_and_reset_around_a_used_up_login_limit(
+        1,
+        Duration::from_millis(1_500),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0] >= reset, "the last login was spent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discord_that_lost_its_session_returns_after_the_reset_when_one_login_is_left() {
+    // The reset is later than any first retry: a sleep of up to 5 s, then under 1 s of backoff.
+    let (opened, reset) = connections_and_reset_around_a_used_up_login_limit(
+        2,
+        Duration::from_secs(7),
+        vec![vec![json!({"op": 9, "d": false})]],
+    )
+    .await;
+    assert_eq!(opened.len(), 2);
+    assert!(opened[0] < reset);
+    assert!(opened[1] >= reset, "the last login was spent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_discord_token_ends_the_retries() {
+    let http = spawn_raw_http_mock(|_path| (401, "application/json", b"{}".to_vec()));
+    let mut transport =
+        crate::transport::recovery::RecoveringTransport::new(Box::new(discord(&http.base)));
+    let error = tokio::time::timeout(Duration::from_secs(10), transport.connect())
+        .await
+        .expect("a refused token is final")
+        .expect_err("a refused token does not connect");
+    assert!(
+        matches!(&error, crate::transport::TransportError::Service { code } if code == "http-401")
+    );
+    assert_eq!(http.calls().len(), 1);
+}
