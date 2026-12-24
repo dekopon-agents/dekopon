@@ -6,7 +6,7 @@ use std::{
 use dekopon_agent::{
     BrokerLeg, BrokerLegError, IdSequence, current_trace_parent,
     prompt::ReviewProgress,
-    wake::{WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{CancelledWake, WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, Conversation,
@@ -32,7 +32,7 @@ pub(crate) mod store;
 pub(crate) use crate::store::Owed;
 pub(crate) use delivery::{
     Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport, Replay, TickEnd,
-    TickResult,
+    TickResult, WakeTurn,
 };
 pub(crate) use store::{Fired, Resolved, Tick, WakeStore};
 
@@ -386,6 +386,7 @@ impl Anchor {
         text: String,
         (notice, owed): (String, Owed),
         origin: WakeOrigin,
+        turn: WakeTurn,
     ) -> InboundMessage {
         self.inbound_message(
             MessageId::Wake {
@@ -393,6 +394,7 @@ impl Anchor {
                 notice,
                 origin,
                 owed,
+                turn,
             },
             text,
             self.scheduled_in,
@@ -705,9 +707,7 @@ impl SessionWakes {
             })?
             .with_identifiers(self.identifiers.clone());
         if let Some(invitation) = &self.invitation {
-            leg = leg
-                .with_cancel_signal(invitation.signal.clone())
-                .with_send_gate(invitation.gate.clone());
+            leg = leg.with_cancel_signal(invitation.signal.clone());
         }
         let run = self
             .job_control
@@ -885,8 +885,8 @@ impl WakeRegistrar for SessionWakes {
         }
     }
 
-    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
-        self.store.cancel_for(
+    fn cancel(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal> {
+        let cancelled = self.store.cancel_for(
             &self.anchor,
             self.space_access
                 .then(|| self.anchor.as_space())
@@ -895,7 +895,7 @@ impl WakeRegistrar for SessionWakes {
             id,
         )?;
         tracing::info!(event = "gateway_wake_cancelled", wake.id = %id, "gateway.wake.cancelled");
-        Ok(())
+        Ok(cancelled)
     }
 }
 

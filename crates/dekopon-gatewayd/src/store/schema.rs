@@ -86,6 +86,24 @@ pub(crate) const STEPS: &[Step] = &[
     },
     Step {
         to: SchemaVersion(6),
+        sql: "CREATE TABLE budgeted_calls (
+            id INTEGER PRIMARY KEY,
+            agent TEXT NOT NULL,
+            model TEXT NOT NULL,
+            admitted_ms INTEGER NOT NULL,
+            estimate INTEGER NOT NULL,
+            settled_ms INTEGER,
+            tokens INTEGER,
+            CHECK ((settled_ms IS NULL) = (tokens IS NULL))
+        ) STRICT;
+        CREATE INDEX budgeted_calls_settled ON budgeted_calls (settled_ms);
+        CREATE TABLE budget_openings (
+            agent TEXT PRIMARY KEY NOT NULL,
+            meters TEXT NOT NULL
+        ) STRICT;",
+    },
+    Step {
+        to: SchemaVersion(7),
         sql: "CREATE TABLE room_settings (
             room TEXT NOT NULL,
             agent TEXT NOT NULL,
@@ -98,7 +116,7 @@ pub(crate) const STEPS: &[Step] = &[
 const PRIVATE_PROMPT_FENCE: &str = "";
 
 impl SchemaVersion {
-    pub(crate) const CURRENT: Self = Self(6);
+    pub(crate) const CURRENT: Self = Self(7);
     pub(super) const EMPTY: Self = Self(0);
 
     pub(crate) fn read(connection: &rusqlite::Connection) -> Result<Self, StoreError> {

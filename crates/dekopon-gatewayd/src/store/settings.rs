@@ -324,7 +324,7 @@ mod tests {
             };
             Owner::of("team-chat", &conversation, Some(&alice)).unwrap()
         };
-        let before = open(&STEPS[..5]).unwrap();
+        let before = open(&STEPS[..6]).unwrap();
         before
             .store
             .patch_settings(&alice, &agent, choose("off"))

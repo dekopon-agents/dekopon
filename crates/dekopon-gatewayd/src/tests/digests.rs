@@ -15,7 +15,7 @@ async fn host_stub_broker(
 
 use super::*;
 use crate::wake::{Anchor, Probe, Resolved, Verdict, WakeStore, store::Schedule};
-use dekopon_agent::wake::{WakeId, WakeRefusal};
+use dekopon_agent::wake::{ListedWake, WakeId, WakeRefusal};
 use std::time::SystemTime;
 
 const DAY: Duration = Duration::from_secs(86_400);
@@ -293,7 +293,11 @@ fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
             Resolved::Fired(_)
         ));
     }
-    assert_eq!(restored.list_for(&space, Some(&space), now).len(), 1);
+    assert!(matches!(
+        restored.list_for(&space, Some(&space), now)[..],
+        [ListedWake::WaitingItsTurn { .. }, ListedWake::Ahead(_)]
+            | [ListedWake::Ahead(_), ListedWake::WaitingItsTurn { .. }]
+    ));
 }
 
 #[tokio::test]
@@ -323,6 +327,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -363,6 +368,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -416,6 +422,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();

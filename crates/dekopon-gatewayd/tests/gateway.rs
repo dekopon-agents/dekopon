@@ -818,6 +818,7 @@ struct Timing {
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
     max_concurrent_sessions: Option<usize>,
+    token_budget: Option<u64>,
     max_duration_ms: Option<u64>,
     model_delay: Duration,
     model_hold: Option<ModelHold>,
@@ -1021,6 +1022,12 @@ async fn boot_with(
     }
     if let Some(max_concurrent) = timing.max_concurrent_sessions {
         config["sessions"]["maxConcurrent"] = json!(max_concurrent);
+    }
+    if let Some(limit) = timing.token_budget {
+        config["sessions"]["durable"] = json!({"path": directory.path().join("state.sqlite")});
+        config["metering"] = json!({"budgets": {AGENT: {
+            "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
+        }}});
     }
     if let Some(max_duration) = timing.max_duration_ms {
         config["routes"][0]["limits"]["maxDurationMs"] = json!(max_duration);
@@ -2492,6 +2499,9 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     );
     fixture.shutdown().await;
 }
+
+#[path = "gateway/budgets.rs"]
+mod budgets;
 
 #[path = "gateway/chat.rs"]
 mod chat;

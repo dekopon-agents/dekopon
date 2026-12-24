@@ -3,7 +3,7 @@ use std::sync::Arc;
 use dekopon_concurrency::Mutex;
 use dekopon_core::{AgentId, VmSession};
 use dekopon_model_token_governor::{
-    Admission, Call, Metering, ModelUsage, Outcome, Refusal, Tokens, Via,
+    Admission, Call, Metering, ModelUsage, NotAdmitted, Outcome, Refusal, Tokens, Unsaved, Via,
 };
 use thiserror::Error;
 
@@ -20,6 +20,8 @@ pub struct SessionGrants {
 pub enum GrantRefusal {
     #[error("the agent's model budget cannot cover this grant")]
     Budget(Refusal),
+    #[error(transparent)]
+    Unsaved(Unsaved),
     #[error("this turn already holds its maximum of open grants")]
     Full,
 }
@@ -61,7 +63,10 @@ impl SessionGrants {
                 },
                 estimate,
             )
-            .map_err(GrantRefusal::Budget)?;
+            .map_err(|error| match error {
+                NotAdmitted::OverBudget(refusal) => GrantRefusal::Budget(refusal),
+                NotAdmitted::Unsaved(unsaved) => GrantRefusal::Unsaved(unsaved),
+            })?;
         open.push((session, admission));
         Ok(())
     }

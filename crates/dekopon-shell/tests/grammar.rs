@@ -41,6 +41,9 @@ mod arrays;
 #[path = "grammar/captures.rs"]
 mod captures;
 
+#[path = "grammar/failures.rs"]
+mod failures;
+
 #[path = "grammar/pipe_files.rs"]
 mod pipe_files;
 
@@ -2119,8 +2122,7 @@ fn globbing_is_dropped_and_stays_literal() {
 }
 
 #[test]
-fn brace_and_tilde_expansion_are_dropped_and_stay_literal() {
-    assert_eq!(output("echo {a,b,c}"), "{a,b,c}");
+fn tilde_expansion_is_dropped_and_stays_literal() {
     assert_eq!(output("echo ~"), "~");
     assert_eq!(output("echo ~/x"), "~/x");
 }
