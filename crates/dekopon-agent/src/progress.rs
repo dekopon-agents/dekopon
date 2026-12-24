@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use dekopon_model::{ModelText, error::InferenceError};
+use dekopon_process::ExitCode;
+use dekopon_shell::Arg;
 
 use crate::prompt::PromptError;
 
@@ -8,6 +10,7 @@ pub(crate) const STREAMED_TEXT_BOUND_BYTES: usize = 8 * 1024;
 pub const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 
 const MAX_COMMAND_WORD_CHARS: usize = 32;
+pub const MAX_COMMAND_LINE_CHARS: usize = 500;
 const MAX_NOTE_CHARS: usize = 100;
 const MAX_STEP_COMMAND_CHARS: usize = 150;
 const NOTE_FORMAT_CHARACTERS: &[char] = &[
@@ -49,14 +52,19 @@ pub enum ProgressEvent {
         first_delta: Option<Duration>,
     },
     ToolStarted {
+        id: CallId,
         word: CommandWord,
+        line: CommandLine,
         argument_count: u32,
         calls_used: u32,
         calls_max: u32,
     },
     ToolFinished {
+        id: CallId,
         word: CommandWord,
         outcome: ToolOutcome,
+        // Absent when the call was cancelled before it had a status.
+        exit: Option<ExitCode>,
         duration: Duration,
     },
     // One call of the shell tool, whatever its script runs.
@@ -107,6 +115,63 @@ impl CommandWord {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallId(u32);
+
+impl CallId {
+    pub(crate) const fn new(number: u32) -> Self {
+        Self(number)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandLine(String);
+
+impl CommandLine {
+    pub(crate) fn new(word: &str, argv: &[Arg]) -> Self {
+        let mut line: String = word.chars().take(MAX_COMMAND_LINE_CHARS + 1).collect();
+        let mut length = line.chars().count();
+        for arg in argv {
+            if length > MAX_COMMAND_LINE_CHARS {
+                break;
+            }
+            let text = match arg {
+                Arg::Text(text) => quoted(text),
+                Arg::Asset(number) => number.to_string(),
+            };
+            line.push(' ');
+            line.extend(text.chars().take(MAX_COMMAND_LINE_CHARS + 1));
+            length = line.chars().count();
+        }
+        if let Some((cut, _)) = line.char_indices().nth(MAX_COMMAND_LINE_CHARS) {
+            line.truncate(cut);
+            line.push('…');
+        }
+        Self(line)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let plain =
+        |character: char| character.is_ascii_alphanumeric() || "_-./:=@%+,".contains(character);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text.chars().take(MAX_COMMAND_LINE_CHARS + 1).collect();
+    }
+    // An argument past the limit is cut anyway, so only what can be shown is copied.
+    let shown: String = text.chars().take(MAX_COMMAND_LINE_CHARS + 1).collect();
+    format!("'{}'", shown.replace('\'', "'\\''"))
 }
 
 // Unlike a note it keeps `<`, `>` and `@`, so a driver escapes it wherever the chat reads markup.
@@ -366,7 +431,12 @@ pub trait ProgressSink: Send + Sync {
 mod tests {
     use dekopon_model::error::InferenceError;
 
-    use super::{CommandWord, FailureClass, MAX_COMMAND_WORD_CHARS, ProgressNote, StepCommand};
+    use dekopon_shell::Arg;
+
+    use super::{
+        CommandLine, CommandWord, FailureClass, MAX_COMMAND_LINE_CHARS, MAX_COMMAND_WORD_CHARS,
+        ProgressNote, StepCommand,
+    };
     use crate::prompt::PromptError;
 
     #[test]
@@ -440,6 +510,27 @@ mod tests {
             "a truncated word says so: {}",
             bounded.as_str()
         );
+    }
+
+    #[test]
+    fn a_command_line_quotes_its_arguments_again_and_is_cut_at_its_limit() {
+        let line = |args: &[&str]| {
+            let argv: Vec<_> = args
+                .iter()
+                .map(|arg| Arg::Text((*arg).to_owned()))
+                .collect();
+            CommandLine::new("gh", &argv).as_str().to_owned()
+        };
+        assert_eq!(
+            line(&["pr", "comment", "12", "--body", "it's in", ""]),
+            r"gh pr comment 12 --body 'it'\''s in' ''"
+        );
+        let whole = line(&[&"é".repeat(MAX_COMMAND_LINE_CHARS - 5)]);
+        assert_eq!(whole.chars().count(), MAX_COMMAND_LINE_CHARS);
+        assert!(!whole.ends_with('…'), "{whole}");
+        let cut = line(&[&"é".repeat(MAX_COMMAND_LINE_CHARS), "--more"]);
+        assert_eq!(cut.chars().count(), MAX_COMMAND_LINE_CHARS + 1);
+        assert!(cut.ends_with('…'), "{cut}");
     }
 
     #[test]

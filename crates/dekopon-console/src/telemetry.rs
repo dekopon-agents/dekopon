@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-// Network-client diagnostics are intentionally absent: headers/model credentials must not export.
+// Network-client diagnostics are intentionally absent: headers must not export.
 const FILTER: &str = "off,dekopon_console=trace,dekopon_tui=trace,dekopon_agent=trace,dekopon_process=trace,dekopon_shell=trace,dekopon_model=trace";
 
 #[derive(Debug, thiserror::Error)]
@@ -302,7 +302,7 @@ mod local_context_tests {
         let _entered = runtime.enter();
         let guard = initialize(None, Err(VarError::NotPresent), 0, true).unwrap();
         runtime.block_on(async {
-            let root = dekopon_tui::run::console_turn_span("model");
+            let root = dekopon_tui::run::console_turn_span();
             async {
                 let context = dekopon_telemetry::current_trace_context().unwrap();
                 let trace = context.trace_id;

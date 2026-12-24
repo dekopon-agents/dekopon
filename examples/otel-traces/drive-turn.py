@@ -174,10 +174,13 @@ permit(principal == Dekopon::Principal::"smoke-user",
             client.sendall((json.dumps({"subject": SUBJECT,
                 "conversation": {"kind": "directMessage", "id": "dev"},
                 "text": PAYLOAD}) + "\n").encode())
+            answer = {}
             with client.makefile("rb") as reader:
-                line = reader.readline(65537)
-            assert len(line) <= 65536 and line.endswith(b"\n"), "response line bound"
-            assert json.loads(line)["reply"] == ANSWER, "unexpected local reply"
+                while not answer.keys() & {"reply", "outcome"}:
+                    line = reader.readline(65537)
+                    assert len(line) <= 65536 and line.endswith(b"\n"), "response line bound"
+                    answer = json.loads(line)
+            assert answer.get("reply") == ANSWER, "unexpected local reply"
         assert len(calls) == 2 and not failures, "model exchange failed"
         stop(gateway)
         stop(broker)

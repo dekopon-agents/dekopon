@@ -4,6 +4,9 @@ use dekopon_broker_protocol::Trigger;
 use futures_util::FutureExt as _;
 use tokio::{sync::oneshot, task::JoinHandle};
 
+#[path = "wake_agent_change.rs"]
+mod agent_change;
+
 const GRACE: Duration = Duration::from_secs(5);
 
 struct Serving {
@@ -64,7 +67,7 @@ impl Serving {
         (replay, asked): (Replay, impl Future<Output = ()> + Send + 'static),
     ) -> Self {
         let config = resolved(directory, input).await;
-        let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+        let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
         let gate = runner.gate.clone();
         let gateway = Gateway::new(
             runner,
@@ -341,7 +344,10 @@ async fn shutdown_answers_the_active_and_queued_requests_once_without_a_second_t
     .await;
     let mut next = message("second");
     next.message_id = MessageId::Native("next".to_owned());
-    next.reply = ReplyTarget::Local { connection: 2 };
+    next.reply = ReplyTarget::Local {
+        connection: 2,
+        place: Default::default(),
+    };
     serving.send(next).await;
     tokio::time::pause();
     let task = serving.drain().await;
@@ -354,7 +360,13 @@ async fn shutdown_answers_the_active_and_queued_requests_once_without_a_second_t
     let replies = driver.0.lock();
     assert_eq!(replies.len(), 2);
     for connection in [1, 2] {
-        assert!(replies.contains(&(ReplyTarget::Local { connection }, HALTED.to_owned())));
+        assert!(replies.contains(&(
+            ReplyTarget::Local {
+                connection,
+                place: Default::default()
+            },
+            HALTED.to_owned()
+        )));
     }
 }
 
@@ -895,7 +907,8 @@ impl ChatDriver for Chat {
 
 struct Room {
     directory: tempfile::TempDir,
-    acquired: Acquired,
+    document: Value,
+    durable: Arc<DurableStore>,
     store: Arc<WakeStore>,
     offers: Arc<AtomicUsize>,
     replay: Option<Replay>,
@@ -911,21 +924,40 @@ impl Room {
         (places, threads): (usize, u32),
     ) -> Self {
         let acquired = acquire(&directory.path().join("state.sqlite"));
-        let (store, replay) = restored(&acquired, SystemTime::now());
+        let wakes = restored(&acquired, SystemTime::now());
+        let document = room_document(directory.path());
+        let runner = runner_with(broker, models, places);
+        Self::holding(
+            (directory, document),
+            acquired.store,
+            wakes,
+            runner,
+            threads,
+        )
+    }
+
+    fn holding(
+        (directory, document): (tempfile::TempDir, Value),
+        durable: Arc<DurableStore>,
+        (store, replay): (Arc<WakeStore>, Replay),
+        runner: Arc<SessionRunner>,
+        threads: u32,
+    ) -> Self {
         store.reoffer_after.set(SOON).unwrap();
-        let mut runner = Arc::into_inner(runner_with(broker, models, places)).unwrap();
+        let mut runner = Arc::into_inner(runner).unwrap();
         runner.shell_threads =
             dekopon_process::ShellThreads::new(threads, tokio::runtime::Handle::current());
         runner.thread_owner = crate::threads::Owner::new(threads);
         runner.wakes = Some(Arc::clone(&store));
         runner.jobs = Arc::new(
             crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
-                .with_durable(Some(Arc::clone(&acquired.store)), store.reserved_job_ids())
+                .with_durable(Some(Arc::clone(&durable)), store.reserved_job_ids())
                 .with_ended_jobs(Arc::clone(&store)),
         );
         Self {
             directory,
-            acquired,
+            document,
+            durable,
             offers: count_queries(&store),
             store,
             replay: Some(replay),
@@ -942,7 +974,7 @@ impl Room {
     async fn serve_with(&mut self, driver: Arc<dyn ChatDriver>) -> Serving {
         Serving::serve(
             self.directory.path(),
-            &room_document(self.directory.path()),
+            &self.document,
             Arc::clone(&self.runner),
             driver,
             (self.replay.take().unwrap(), std::future::pending()),
@@ -1022,13 +1054,18 @@ impl Room {
 
     fn ends(&self, text: &str) -> InboundMessage {
         let inbound = wakes::slack_message("start it");
-        let anchor = Anchor::for_job(&inbound, &journal_route()).unwrap();
+        self.ends_for(&inbound, text);
+        inbound
+    }
+
+    fn ends_for(&self, inbound: &InboundMessage, text: &str) {
+        let anchor = Anchor::for_job(inbound, &journal_route()).unwrap();
         let admitted = self
             .runner
             .jobs
             .admit(
                 (
-                    crate::jobs::JobOwner::of(&inbound),
+                    crate::jobs::JobOwner::of(inbound),
                     inbound.received_at.into_std(),
                 ),
                 anchor,
@@ -1038,12 +1075,10 @@ impl Room {
             )
             .unwrap();
         drop(admitted);
-        inbound
     }
 
     fn owed_jobs(&self) -> usize {
-        self.acquired
-            .store
+        self.durable
             .restore(SystemTime::now())
             .unwrap()
             .interrupted_jobs
@@ -1451,6 +1486,63 @@ async fn a_job_that_ends_while_the_gateway_is_full_is_announced_once_a_place_fre
     let (_, notice) = model.prompt(1).pop().unwrap();
     assert!(notice.contains("make build"), "{notice}");
     assert_eq!(room.owed_jobs(), 0);
+    serving.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_stays_until_a_job_turned_away_by_a_full_gateway_is_told_once() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    let directory = temporary();
+    let socket_path = directory.path().join("dev.sock");
+    let mut transport = crate::transport::local::LocalTransport::new(
+        "dev".to_owned(),
+        socket_path.clone(),
+        [subject()].into(),
+        LivenessSettings::default(),
+    );
+    transport.connect().await.unwrap();
+    let mut client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+    let request = json!({"subject": SUBJECT, "text": "start it", "listen": true});
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let started = next_message(&mut transport).await;
+
+    let broker = broker_back(directory.path(), Vec::new());
+    let model = InterruptibleModel::new([answer("held"), answer("the build ended")]);
+    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&model)), (1, 16));
+    let serving = room.serve_with(transport.driver()).await;
+    let mut holding = elsewhere("hold the only place");
+    holding.reply = ReplyTarget::Local {
+        connection: 99,
+        place: Default::default(),
+    };
+    serving.send(holding).await;
+    model.wait_until_entered().await;
+    room.ends_for(&started, "make build");
+    started
+        .tracking
+        .finished(crate::session::MessageOutcome::Answered);
+    drop(started);
+    room.offered(2).await;
+
+    let mut lines = BufReader::new(client).lines();
+    let mut next = async || -> Value {
+        let line = tokio::time::timeout(GRACE, lines.next_line())
+            .await
+            .unwrap();
+        serde_json::from_str(&line.unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(next().await["outcome"], "answered");
+    tokio::time::timeout(SOON * 3, next())
+        .await
+        .expect_err("the listener is told nothing while the job waits for a place");
+    model.release();
+    let told = next().await;
+    assert_eq!(told["reply"], "the build ended", "{told}");
+    assert_eq!(next().await["listen"], json!({"ended": true}));
+    assert_eq!(model.requests(), 2);
     serving.stop().await;
 }
 

@@ -537,3 +537,87 @@ fn only_a_persons_turn_lends_its_jobs_a_sign() {
         assert_eq!(next.job_inbound(job, "again".into(), None).liveness, sign);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_ending_to_a_questions_turn_clears_the_sign_and_posts_nothing() {
+    for experience in EXPERIENCES {
+        let quiet = decline_reply();
+        let chat = SlackChat::in_second_turn(experience, Starter::SubagentQuestion, quiet).await;
+        chat.working(experience).await;
+        chat.served.models.release();
+        chat.cleared(experience).await;
+        let posts = chat
+            .second_turn()
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .count();
+        let signs = match experience {
+            SlackExperience::Agent => 0,
+            SlackExperience::Classic => 1,
+        };
+        assert_eq!(posts, signs, "{experience:?}: {:?}", chat.second_turn());
+        chat.served.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_written_before_a_questions_turn_ends_quietly_never_reaches_the_chat() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let mut quiet = decline_reply();
+    quiet.content = Some("Leaving it.".to_owned());
+    let first_delta = dekopon_model::events_from_transcript(
+        dekopon_test_support::OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,
+        dekopon_model::TranscriptDialect::ChatCompletions,
+    )
+    .unwrap()
+    .into_iter()
+    .find(|event| matches!(event, TurnEvent::TextDelta(_)))
+    .unwrap();
+    let model = Arc::new(dekopon_test_support::ScriptedStreamModel::scripted(
+        vec![first_delta],
+        quiet,
+    ));
+    let mut bound = route(model_config());
+    let mut person = message("Count.");
+    person.liveness = Some(LivenessTarget::Discord {
+        channel_id: DISCORD_CHANNEL.into(),
+        message_id: DISCORD_MESSAGE.into(),
+        conversation_id: DISCORD_CHANNEL.into(),
+    });
+    bound.indicators.insert(
+        person.conversation.kind,
+        Arc::new(ResolvedLiveness {
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                stream: true,
+                ..LivenessSettings::default()
+            },
+            ..ResolvedLiveness::default()
+        }),
+    );
+    let asker = dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1);
+    let question = Anchor::for_job(&person, &bound).unwrap().question_inbound(
+        asker,
+        "which?".into(),
+        None,
+        CancelSignal::never(),
+    );
+    let driver = Arc::new(RecordingDriver::default().with_stream(2_000, Duration::from_millis(10)));
+    let turn = tokio::spawn(run_session(
+        runner_with(broker, Arc::new(Arc::clone(&model)), 4),
+        bound,
+        question,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    model.release_next();
+    tokio::time::timeout(Duration::from_secs(5), model.wait_for_event())
+        .await
+        .expect("the text is written");
+    let surface = driver.stream_object().unwrap();
+    let shown = tokio::time::timeout(Duration::from_millis(200), surface.wait_for_calls(1)).await;
+    model.release_next();
+    turn.await.unwrap();
+    assert!(shown.is_err(), "{:?}", driver.calls());
+    assert!(driver.replies().is_empty(), "{:?}", driver.replies());
+}

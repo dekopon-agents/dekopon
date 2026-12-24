@@ -110,6 +110,7 @@ pub fn copy_agent_database(
 ) -> Result<(), StorageCopyError> {
     limits.validate().map_err(StorageHostError::from)?;
     let root = resolve_storage_root_path(root)?;
+    crate::StorageHost::validate_layout_capacity(&root, limits)?;
     let layout = Layout::open(&root)?;
     let namespaces = layout.namespaces();
     let destination = ResourceIdentity::new(
@@ -126,11 +127,24 @@ pub fn copy_agent_database(
     }
 
     let (mut database, length) = open_agent_database(namespaces, provider, agent)?;
-    let (root_usage, namespace_count) = scan_root_usage(&layout, limits.startup_max_entries)?;
-    if namespace_count as u64 >= limits.max_namespaces || length > limits.max_file_bytes {
+    let (root_usage, _) = scan_root_usage(&layout, limits.max_entries())?;
+    let encoded_identity = destination.encode()?;
+    // The whole copy must fit before its first entry: a copy that is stopped leaves its folder
+    // behind, and a store above `maxRootBytes` can't be opened again.
+    let generation_bytes = (4 * ENTRY_CHARGE)
+        .checked_add(length)
+        .ok_or(StorageHostError::Arithmetic)?;
+    let root_after = (4 * ENTRY_CHARGE)
+        .checked_add(encoded_identity.len() as u64)
+        .and_then(|bytes| bytes.checked_add(generation_bytes))
+        .and_then(|bytes| bytes.checked_add(root_usage.bytes))
+        .ok_or(StorageHostError::Arithmetic)?;
+    if length > limits.max_file_bytes
+        || generation_bytes > limits.max_namespace_bytes
+        || root_after > limits.max_root_bytes
+    {
         return Err(StorageHostError::QuotaExceeded.into());
     }
-    let encoded_identity = destination.encode()?;
 
     // The layout holds the exclusive writer lock through publication and cleanup.
     let temporary = namespaces.unique_temporary_name()?;
@@ -140,25 +154,7 @@ pub fn copy_agent_database(
         staged.replace_private("identity", &encoded_identity)?;
         touch_marker(&staged, true)?;
         let destination_generation = generation_token(&destination_token);
-        let (generation, data) = ensure_generation(&staged, &destination_generation)?;
-        let with_database =
-            |usage: Usage| usage.bytes.checked_add(ENTRY_CHARGE)?.checked_add(length);
-        let generation_usage =
-            usage_with_directory_entry(scan_usage(&generation, limits.startup_max_entries)?)?;
-        let staged_usage =
-            usage_with_directory_entry(scan_usage(&staged, limits.startup_max_entries)?)?;
-        if with_database(generation_usage).is_none_or(|bytes| bytes > limits.max_namespace_bytes)
-            || with_database(staged_usage)
-                .and_then(|bytes| root_usage.bytes.checked_add(bytes))
-                .is_none_or(|bytes| bytes > limits.max_root_bytes)
-            || root_usage
-                .entries
-                .checked_add(staged_usage.entries)
-                .and_then(|entries| entries.checked_add(1))
-                .is_none_or(|entries| entries > limits.startup_max_entries)
-        {
-            return Err(StorageHostError::QuotaExceeded);
-        }
+        let (_, data) = ensure_generation(&staged, &destination_generation)?;
         let mut output = data.create_private(&logical_path_token(
             &destination_token,
             &destination_generation,
@@ -175,7 +171,7 @@ pub fn copy_agent_database(
     if result.is_err() {
         let cleanup = (|| {
             if namespaces.exists(&temporary)? {
-                let mut remaining = limits.startup_max_entries;
+                let mut remaining = limits.max_entries();
                 crate::sweep::remove_entry(namespaces, &temporary, &mut remaining)?;
             }
             Ok::<_, StorageHostError>(())
@@ -314,9 +310,8 @@ pub(crate) struct NamespacePlan {
     resource_identity: Vec<u8>,
     metadata: ResourceMetadata,
     before_usage: Usage,
-    reserved_bytes: u64,
-    reserved_entries: u64,
-    maximum_generation_peak_bytes: u64,
+    growth_bytes: u64,
+    generation_bytes: u64,
 }
 
 struct Selection {
@@ -344,7 +339,8 @@ impl NamespacePlan {
             let base = namespaces_root.open_directory(&base_token)?;
             // The lock is the first file made and the last removed, so without it the folder is new.
             if !base.exists("base.lock")? {
-                return Ok((None, None, Usage::default()));
+                let usage = usage_with_directory_entry(scan_usage(&base, maximum_entries)?)?;
+                return Ok((None, None, usage));
             }
             let lease = base.open_private("base.lock", false)?;
             let lease = base_lease(lease, deadline)?;
@@ -395,28 +391,33 @@ impl NamespacePlan {
             Err(error) => return Err(error),
         };
 
-        let mut growth = Growth::default();
+        let mut growth = 0_u64;
+        let mut create_entry = |length: u64| {
+            growth = growth
+                .checked_add(ENTRY_CHARGE)
+                .and_then(|bytes| bytes.checked_add(length))
+                .ok_or(StorageHostError::Arithmetic)?;
+            Ok::<_, StorageHostError>(())
+        };
         if base.is_none() {
-            growth.create_entry(0)?;
-            growth.create_entry(0)?;
+            create_entry(0)?;
+            create_entry(0)?;
         }
-        let maximum_generation_peak_bytes = match selection.retained_bytes {
+        let generation_bytes = match selection.retained_bytes {
             Some(retained) => retained,
             None => {
-                growth.create_entry(0)?;
-                growth.create_entry(0)?;
-                growth.create_entry(0)?;
-                3_u64
-                    .checked_mul(ENTRY_CHARGE)
-                    .ok_or(StorageHostError::Arithmetic)?
+                create_entry(0)?;
+                create_entry(0)?;
+                create_entry(0)?;
+                3 * ENTRY_CHARGE
             }
         };
         match metadata {
             ResourceMetadata::Missing => {
-                growth.create_entry(resource_identity.len() as u64)?;
-                growth.create_entry(0)?;
+                create_entry(resource_identity.len() as u64)?;
+                create_entry(0)?;
             }
-            ResourceMetadata::Unmarked => growth.create_entry(0)?,
+            ResourceMetadata::Unmarked => create_entry(0)?,
             ResourceMetadata::Complete => {}
         }
         Ok(Self {
@@ -430,9 +431,8 @@ impl NamespacePlan {
             resource_identity,
             metadata,
             before_usage,
-            reserved_bytes: growth.bytes,
-            reserved_entries: growth.entries,
-            maximum_generation_peak_bytes,
+            growth_bytes: growth,
+            generation_bytes,
         })
     }
 
@@ -440,16 +440,12 @@ impl NamespacePlan {
         self.before_usage
     }
 
-    pub(crate) const fn reserved_bytes(&self) -> u64 {
-        self.reserved_bytes
+    pub(crate) const fn growth_bytes(&self) -> u64 {
+        self.growth_bytes
     }
 
-    pub(crate) const fn reserved_entries(&self) -> u64 {
-        self.reserved_entries
-    }
-
-    pub(crate) const fn maximum_generation_peak_bytes(&self) -> u64 {
-        self.maximum_generation_peak_bytes
+    pub(crate) const fn generation_bytes(&self) -> u64 {
+        self.generation_bytes
     }
 
     pub(crate) const fn take_reset(&mut self) -> Option<Reset> {
@@ -580,27 +576,6 @@ pub(crate) fn logical_file(
     Ok(metadata)
 }
 
-#[derive(Default)]
-struct Growth {
-    bytes: u64,
-    entries: u64,
-}
-
-impl Growth {
-    fn create_entry(&mut self, length: u64) -> Result<(), StorageHostError> {
-        self.entries = self
-            .entries
-            .checked_add(1)
-            .ok_or(StorageHostError::Arithmetic)?;
-        self.bytes = self
-            .bytes
-            .checked_add(ENTRY_CHARGE)
-            .and_then(|bytes| bytes.checked_add(length))
-            .ok_or(StorageHostError::Arithmetic)?;
-        Ok(())
-    }
-}
-
 fn ensure_generation(
     base_directory: &Directory,
     generation: &str,
@@ -619,9 +594,9 @@ fn generation_token(base: &str) -> String {
     token(DOMAIN_GENERATION, &[base.as_bytes(), b"stable"])
 }
 
-pub(crate) fn deadline_after(timeout_ms: u64) -> Result<Instant, StorageHostError> {
+pub(crate) fn deadline_after(timeout: Duration) -> Result<Instant, StorageHostError> {
     Instant::now()
-        .checked_add(Duration::from_millis(timeout_ms))
+        .checked_add(timeout)
         .ok_or(StorageHostError::Arithmetic)
 }
 
@@ -671,7 +646,10 @@ mod tests {
 
         let contender = File::open(&path).expect("a second handle on the same lease");
         let started = Instant::now();
-        let refused = base_lease(contender, deadline_after(30).expect("deadline"));
+        let refused = base_lease(
+            contender,
+            deadline_after(Duration::from_millis(30)).expect("deadline"),
+        );
 
         assert!(
             matches!(refused, Err(StorageHostError::Timeout)),
@@ -683,7 +661,10 @@ mod tests {
         );
 
         drop(held);
-        let _lease = base_lease(File::open(&path).unwrap(), deadline_after(30).unwrap())
-            .expect("an uncontended lease is taken");
+        let _lease = base_lease(
+            File::open(&path).unwrap(),
+            deadline_after(Duration::from_millis(30)).unwrap(),
+        )
+        .expect("an uncontended lease is taken");
     }
 }

@@ -41,6 +41,16 @@ fn acquire(path: &Path) -> Acquired {
     DurableStore::acquire(&settings(path), &LegacyInputs::default()).expect("the store opens")
 }
 
+fn reviewer_and_planner() -> LocalCatalog {
+    let reviewer = catalog_text(true, Some("reasoning"));
+    let planner = reviewer.replace("name: reviewer", "name: planner");
+    LocalCatalog::from_str(
+        Path::new("dekopon.yaml"),
+        &format!("{reviewer}---\n{planner}"),
+    )
+    .unwrap()
+}
+
 fn bounds() -> WakeBounds {
     WakeBounds {
         max_per_subject: 8,
@@ -2197,7 +2207,10 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
     let mut local = job(&anchor(), 31, crate::store::millis(now));
-    local.anchor.reply = ReplyTarget::Local { connection: 0 };
+    local.anchor.reply = ReplyTarget::Local {
+        connection: 0,
+        place: Default::default(),
+    };
     let key = anchor().key();
     {
         let acquired = acquire(&path);
@@ -2317,12 +2330,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
         "memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
     });
-    let text = format!(
-        "{}---\n{}",
-        catalog_text(true, Some("reasoning")),
-        catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: planner")
-    );
-    let catalog = LocalCatalog::from_str(directory.path().join("dekopon.yaml"), &text).unwrap();
+    let catalog = reviewer_and_planner();
     let conversation = dekopon_broker_protocol::Conversation {
         kind: ConversationKind::Channel,
         container: Some("77".to_owned()),

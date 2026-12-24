@@ -869,12 +869,11 @@ async fn slack_posts_require_a_separate_grant_and_a_successful_invocation() {
         )
         .await;
         assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).count(), 2);
-        assert_eq!(
-            model
+        assert!(
+            !model
                 .prompt(0)
                 .iter()
-                .any(|(_, text)| text.contains("chat slack message post")),
-            listed
+                .any(|(_, text)| text.contains("chat slack message post"))
         );
         let posts = service.calls_to("/api/chat.postMessage");
         assert_eq!(posts.len(), 1);
@@ -1571,6 +1570,7 @@ async fn plot_in_a_terminal(read_only: bool) -> (u8, Vec<Vec<u8>>, Vec<u8>) {
         files: Vec::new(),
         out: Some(saved.clone()),
         json: false,
+        listen: false,
         stop: false,
         pipe: false,
         socket: Some(socket),

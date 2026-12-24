@@ -31,7 +31,7 @@ use crate::{
         JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
         WatchRow, millis,
     },
-    transport::{InboundMessage, ReplyTarget},
+    transport::{InboundMessage, ReplyTarget, local},
 };
 
 const REOFFER: Duration = Duration::from_secs(30);
@@ -72,6 +72,7 @@ struct Wake {
     kind: WakeKind,
     run_as: Option<RunAs>,
     pending: Option<Pending>,
+    _owed: Option<Arc<local::Owed>>,
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +263,15 @@ impl Wake {
             notice: pending.delivery.notice.clone(),
             origin: self.origin(pending),
             owed: pending.delivery.owed.clone(),
+            under_another_agent: self.removed_once_delivered().then(|| {
+                match &pending.delivery.owed {
+                    Owed::Post(text) => text.clone(),
+                    Owed::Turn => format!(
+                        "Reminder set before this chat got another agent: {}",
+                        pending.delivery.notice
+                    ),
+                }
+            }),
             turn: pending.turn.clone(),
         })
     }
@@ -354,6 +364,7 @@ impl Wake {
                 offer,
                 turn: WakeTurn::default(),
             }),
+            _owed: None,
         };
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -373,6 +384,40 @@ impl Wake {
             }
         }
         Some(wake)
+    }
+}
+
+impl WakeRow {
+    // The ending is never saved, so a chat given back to its agent before the post lands keeps its watch.
+    pub(crate) fn under_another_agent(mut self) -> Option<Self> {
+        let ended = match &self.kind {
+            WakeRowKind::Once => return Some(self),
+            WakeRowKind::Watch(_) if self.pending.is_some() => return Some(self),
+            WakeRowKind::Watch(_) => "This watch has ended because this chat got another agent",
+            WakeRowKind::Repeat(_) => {
+                "This reminder repeated, and has ended because this chat got another agent"
+            }
+            WakeRowKind::Digest(_) => {
+                "This daily digest has ended because this chat got another agent"
+            }
+            WakeRowKind::Subscription { .. } => return None,
+        };
+        let (notice, owed) = match self.pending {
+            Some(pending) => (pending.notice, pending.owed),
+            None => (self.note.clone(), Owed::Turn),
+        };
+        let post = match owed {
+            Owed::Turn => format!("{ended}: {notice}"),
+            Owed::Post(text) => format!("{text}\n\n{ended}."),
+        };
+        self.kind = WakeRowKind::Once;
+        self.pending = Some(PendingDelivery {
+            text: post.clone(),
+            notice,
+            digest_check: CheckState::Ready,
+            owed: Owed::Post(post),
+        });
+        Some(self)
     }
 }
 
@@ -435,6 +480,7 @@ pub(crate) struct Fired {
     notice: String,
     origin: WakeOrigin,
     owed: Owed,
+    under_another_agent: Option<String>,
     turn: WakeTurn,
 }
 
@@ -443,8 +489,18 @@ impl Fired {
         self.id
     }
 
-    pub(crate) const fn agent(&self) -> &AgentId {
-        self.anchor.agent()
+    pub(crate) const fn anchor(&self) -> &Anchor {
+        &self.anchor
+    }
+
+    pub(crate) fn owe_post(&mut self) -> bool {
+        match self.under_another_agent.take() {
+            Some(text) => {
+                self.owed = Owed::Post(text);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn into_inbound(self) -> InboundMessage {
@@ -662,6 +718,7 @@ struct EndedJob {
     key: ConversationKey,
     report: JobReport,
     offer: Offer,
+    _owed: Option<local::Owed>,
 }
 
 impl EndedJob {
@@ -745,6 +802,7 @@ impl WakeStore {
                 key,
                 report: JobReport::Restored(Box::new(row.into())),
                 offer: Offer::InFlight,
+                _owed: None,
             })
             .collect();
         let (stop, stopping) = CancelSignal::pair();
@@ -819,6 +877,7 @@ impl WakeStore {
     pub(crate) fn hold_job(&self, job: FinishedJob) -> DeliveryTicket {
         let held = EndedJob {
             key: job.key(),
+            _owed: job.anchor().owe(),
             report: JobReport::Finished(Box::new(job)),
             offer: Offer::InFlight,
         };
@@ -907,6 +966,7 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
+                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note: format!("PR subscription {}#{}", target.repository, target.number),
                     next_at: now + expiry,
@@ -1166,6 +1226,7 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
+                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note,
                     next_at,

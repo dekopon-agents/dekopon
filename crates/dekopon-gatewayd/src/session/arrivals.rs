@@ -42,6 +42,20 @@ impl Arrival for FromParent {
     }
 }
 
+pub(crate) struct Unanswered {
+    pub(crate) who: RunsAs,
+}
+
+impl Arrival for Unanswered {
+    fn lands(&self) -> Lands {
+        Lands::NextStep(self.who.clone())
+    }
+
+    fn words(self) -> Words {
+        Words::Fact(Fact::Unanswered)
+    }
+}
+
 struct FromSubagent {
     who: RunsAs,
     asker: dekopon_process::SubagentId,
@@ -488,7 +502,7 @@ impl SessionGate {
             entry.plan.post()
                 && entry.message.message_id.native_id() == Some(id)
                 && entry.message.subject == late.subject
-                && same_native_conversation(&entry.message.conversation, &late.conversation)
+                && same_conversation(&entry.message.conversation, &late.conversation)
         });
         let (after, route, who) = if let Some((index, post)) = waiting
             && let Some(who) = post.plan.starts()

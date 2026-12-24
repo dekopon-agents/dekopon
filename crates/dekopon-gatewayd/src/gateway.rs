@@ -17,6 +17,7 @@ use dekopon_core::{
 };
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
 use dekopon_model_token_governor::Metering;
+use serde::Deserialize as _;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::{task::JoinSet, time::timeout_at};
@@ -267,12 +268,12 @@ impl CurrentGeneration {
         conversation: &Conversation,
         subject: &Subject,
         event: GithubEvent,
-    ) -> bool {
+    ) -> Option<config::GithubRunsWithoutPullRequest> {
         self.0
             .load()
             .routes
             .github_route(transport, conversation, subject, event)
-            .is_some()
+            .map(|route| route.github_runs_without_pull_request)
     }
 }
 
@@ -384,6 +385,14 @@ fn canonical_yaml(value: &serde_yaml::Value) -> Result<Vec<u8>, serde_json::Erro
     serde_json::to_vec(&canonical_value(value)?)
 }
 
+fn canonical_catalog(bytes: &[u8]) -> Result<Vec<u8>, serde_yaml::Error> {
+    let mut documents = serde_yaml::Deserializer::from_slice(bytes)
+        .map(serde_yaml::Value::deserialize)
+        .collect::<Result<Vec<_>, _>>()?;
+    documents.retain(|document| !document.is_null());
+    canonical_yaml(&serde_yaml::Value::Sequence(documents)).map_err(serde::ser::Error::custom)
+}
+
 fn serving_digest(
     candidate: &Candidate,
     broker_digest: &str,
@@ -402,9 +411,10 @@ fn serving_digest(
             path.extension().and_then(|extension| extension.to_str()),
         ) {
             (true, Some("yaml" | "yml" | "json")) => {
-                let value: serde_yaml::Value = serde_yaml::from_slice(bytes)
-                    .map_err(|_error| config::ConfigError::UnclassifiedSource)?;
-                canonical_yaml(&value).map_err(|_error| config::ConfigError::UnclassifiedSource)?
+                canonical_catalog(bytes).map_err(|source| config::ConfigError::DecodeCatalog {
+                    path: path.clone(),
+                    source,
+                })?
             }
             _ => bytes.clone(),
         };
@@ -1381,7 +1391,7 @@ impl Gateway {
             || !self.drivers.contains_key(&message.transport)
             || message.addressed == Some(false)
         {
-            session::record_admission(&message, "ignored", 0, None);
+            session::record_admission(&message, "ignored", 0, Some("not-listed"));
             ticket.answer(crate::transport::github::Acked::Ignored);
             return;
         }
@@ -1457,7 +1467,7 @@ impl Gateway {
                 drop(waiting);
                 if !delivery.matched && closed
                 {
-                    session::record_admission(&message, "ignored", 0, None);
+                    session::record_admission(&message, "ignored", 0, Some("subscription-ended"));
                     ticket.answer(transport::github::Acked::Ignored);
                     return;
                 }
@@ -1473,7 +1483,7 @@ impl Gateway {
                     let calls = calls.clone();
                     let receipt = &receipt;
                     async move {
-                        let agent = fired.agent().clone();
+                        let agent = fired.anchor().agent().clone();
                         let wake = fired.into_inbound();
                         dekopon_telemetry::link_span(&wake.receive_span, receipt);
                         let generation = active.load_full();
@@ -1497,7 +1507,7 @@ impl Gateway {
                 .as_ref()
                 .is_some_and(|action| action.as_str() == "closed")
         {
-            session::record_admission(&message, "ignored", 0, None);
+            session::record_admission(&message, "ignored", 0, Some("pull-request-closed"));
             ticket.answer(transport::github::Acked::Ignored);
             return;
         }
@@ -1628,15 +1638,15 @@ impl Gateway {
     }
 
     fn start_wake(&self, sessions: &mut JoinSet<()>, delivery: wake::Delivery) {
-        let wake::Delivery { fired, ticket } = delivery;
-        let agent = fired.agent().clone();
+        let wake::Delivery { mut fired, ticket } = delivery;
         let id = fired.id();
-        let message = fired.into_inbound();
         let generation = self.active.load();
-        let answering = generation
-            .routes
-            .route(&message)
-            .is_some_and(|route| route.agent == agent);
+        let answering = match generation.routes.answering(fired.anchor()) {
+            Some(route) if &route.agent == fired.anchor().agent() => true,
+            Some(_) => fired.owe_post(),
+            None => false,
+        };
+        let message = fired.into_inbound();
         let receipt = message.receive_span.clone();
         receipt.in_scope(
             || tracing::info!(event = "gateway_wake_fired", wake.id = %id, "gateway.wake.fired"),

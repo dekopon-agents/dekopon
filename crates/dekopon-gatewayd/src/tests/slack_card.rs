@@ -1060,11 +1060,10 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
         assert_eq!(shell.parameters["properties"]["doing"].is_object(), card);
         assert_eq!(shell.description.contains("`doing`"), card);
         let told = model.prompt(0);
-        let told = |words: &str| told.iter().any(|(_, text)| text.contains(words));
-        assert!(told("chat-progress 'plan: done'"));
         assert_eq!(
-            told("a live Slack checklist"),
-            mode != ProgressSurface::Card
+            told[0],
+            ("system".to_owned(), "Answer briefly.".to_owned()),
+            "{mode:?} {untagged}"
         );
         // Without Slack's agent status, both write the answer into the message they posted.
         if let ProgressSurface::Message | ProgressSurface::Auto = mode {
@@ -1085,7 +1084,7 @@ async fn a_whole_turn_draws_the_words_the_agent_gave_and_only_card_mode_asks_for
 }
 
 // Runs one Slack event through a classic app as a turn with one shell call, with the card on.
-async fn turn_for(event: Value) -> (InboundMessage, Vec<Value>, [bool; 2]) {
+async fn turn_for(event: Value) -> (InboundMessage, Vec<Value>, bool) {
     let fixture = SlackFollowFixture::with_pull_request_links(true).await;
     let socket = spawn_socket_mock(vec![events_envelope("start", event)]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
@@ -1121,19 +1120,15 @@ async fn turn_for(event: Value) -> (InboundMessage, Vec<Value>, [bool; 2]) {
     let tools = model.tools.lock();
     let shell = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
     let asked_for_words = shell.parameters["properties"]["doing"].is_object();
-    let told_of_card = model
-        .prompt(0)
-        .iter()
-        .any(|(_, text)| text.contains("a live Slack card"));
     let posts = slack.of("chat.postMessage");
-    (inbound, posts, [asked_for_words, told_of_card])
+    (inbound, posts, asked_for_words)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_classic_direct_message_gets_its_card_beside_its_answer() {
     let event = direct_message("u9xyz", "1700000000.000001", "Where is it?");
-    let (_, posts, offered) = turn_for(event).await;
-    assert_eq!(offered, [true, true]);
+    let (_, posts, asked_for_words) = turn_for(event).await;
+    assert!(asked_for_words);
     assert_eq!(posts.len(), 2, "{posts:?}");
     assert_eq!(rows(&posts[0]).len(), 1);
     assert_eq!(posts[1]["text"], ANSWER);
@@ -1143,12 +1138,12 @@ async fn a_classic_direct_message_gets_its_card_beside_its_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_that_only_matched_a_trigger_gets_no_card_and_no_card_instructions() {
+async fn a_message_that_only_matched_a_trigger_gets_no_card_and_is_asked_for_no_words() {
     let link = "https://github.com/acme/widget/pull/17";
     let event = channel_message("u9xyz", "1700000000.000001", None, link);
-    let (inbound, posts, offered) = turn_for(event).await;
+    let (inbound, posts, asked_for_words) = turn_for(event).await;
     assert!(inbound.trigger_instructions.is_some());
-    assert_eq!(offered, [false, false]);
+    assert!(!asked_for_words);
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(posts[0]["text"], ANSWER);
 }

@@ -597,6 +597,7 @@ impl Jobs {
             run: JobRun {
                 jobs: Arc::clone(self),
                 id,
+                _owed: anchor.owe(),
                 keeper,
                 anchor,
                 starter: trace,
@@ -1190,7 +1191,10 @@ impl Jobs {
                 .at_arrival()
                 .ok_or(MessageRefusal::MissingText)?;
             match child.arrive(&lands, &Shown::new(shown)) {
-                Ok(()) => accepted += 1,
+                Ok(()) => {
+                    child.answered();
+                    accepted += 1;
+                }
                 Err(Refused::Full) => full += 1,
                 Err(Refused::Finished) => {}
             }
@@ -1199,6 +1203,77 @@ impl Jobs {
             (0, 0) => Err(MessageRefusal::SubagentEnded(to)),
             (0, _) => Err(MessageRefusal::Full(to)),
             _ => Ok(Reached { accepted, full }),
+        }
+    }
+
+    fn asker(&self, id: SubagentId) -> Option<(Arc<Subagent>, RunsAs)> {
+        let table = self.table.lock();
+        let row = table.rows.iter().find(|row| row.id == id.job())?;
+        let (child, _) = row.attached().find(|(_, entry)| entry.id == Some(id))?;
+        let who = RunsAs {
+            person: row.anchor.subject().clone(),
+            agent: row.anchor.agent().clone(),
+            cause: Cause::Asked,
+        };
+        Some((child, who))
+    }
+}
+
+struct ReadQuestion {
+    child: Weak<Subagent>,
+    who: RunsAs,
+    answers: u32,
+}
+
+pub(crate) struct TurnQuestions {
+    jobs: Arc<Jobs>,
+    read: Mutex<BTreeMap<SubagentId, ReadQuestion>>,
+}
+
+impl TurnQuestions {
+    pub(crate) fn new(jobs: Arc<Jobs>) -> Self {
+        Self {
+            jobs,
+            read: Mutex::new("turn.questions", BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn read(&self, message: &InboundMessage) {
+        if let MessageId::Subagent { asker, .. } = &message.message_id
+            && let Some((child, who)) = self.jobs.asker(*asker)
+        {
+            let question = ReadQuestion {
+                child: Arc::downgrade(&child),
+                who,
+                answers: child.answers(),
+            };
+            self.read.lock().insert(*asker, question);
+        }
+    }
+
+    pub(crate) fn tell_unanswered(&self) {
+        for (asker, question) in std::mem::take(&mut *self.read.lock()) {
+            let Some(child) = question.child.upgrade() else {
+                continue;
+            };
+            if child.answers() != question.answers {
+                continue;
+            }
+            let fact = crate::session::Unanswered { who: question.who };
+            let lands = fact.lands();
+            let Some(shown) = fact.words().at_arrival() else {
+                continue;
+            };
+            let told = match child.arrive(&lands, &Shown::new(shown)) {
+                Ok(()) => "told",
+                Err(Refused::Full) => "full",
+                Err(Refused::Finished) => "finished",
+            };
+            tracing::info!(name: "job.question.unanswered", target: "job", {
+                job.id = %asker.job(),
+                job.question.asker = %asker,
+                job.question.unanswered = told,
+            }, "job.question.unanswered");
         }
     }
 }
@@ -1553,6 +1628,8 @@ pub(crate) struct JobRun {
     completed_trace: Option<TraceParent>,
     completed_span: Option<tracing::Span>,
     left_work: Option<Arc<WorkScope>>,
+    // Held until the notice, which holds its own, has been sent.
+    _owed: Option<crate::transport::local::Owed>,
 }
 
 impl JobRun {
