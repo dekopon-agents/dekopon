@@ -2,10 +2,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     ops::ControlFlow,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -439,45 +436,24 @@ where
     )
 }
 
-#[derive(Default)]
-pub struct ReviewProgress {
-    confirmed_refreshes: AtomicU64,
-    other_invocations: AtomicU64,
-}
-
-impl ReviewProgress {
-    pub fn record_refresh(&self) {
-        self.confirmed_refreshes.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn record_other_invocation(&self) {
-        self.other_invocations.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn permits_decline(&self, capability_invocations: u32) -> bool {
-        self.other_invocations.load(Ordering::Acquire) == 0
-            && self.confirmed_refreshes.load(Ordering::Acquire) == u64::from(capability_invocations)
-    }
-}
-
 #[derive(Clone, Copy)]
-enum ReplyMode<'a> {
+enum ReplyMode {
     Required,
     Optional,
-    QuietReview(&'a ReviewProgress),
+    QuietFollow,
     QuietDigest,
     QuietRepeat,
     SubagentQuestion,
 }
 
-impl ReplyMode<'_> {
+impl ReplyMode {
     const fn having_read(self, expects: Expects) -> Self {
         match (self, expects) {
             (Self::SubagentQuestion, Expects::Reply) => Self::Required,
             (
                 mode @ (Self::Required
                 | Self::Optional
-                | Self::QuietReview(_)
+                | Self::QuietFollow
                 | Self::QuietDigest
                 | Self::QuietRepeat),
                 Expects::Nothing | Expects::Reply,
@@ -491,7 +467,7 @@ impl ReplyMode<'_> {
             Self::SubagentQuestion => true,
             Self::Required
             | Self::Optional
-            | Self::QuietReview(_)
+            | Self::QuietFollow
             | Self::QuietDigest
             | Self::QuietRepeat => false,
         }
@@ -501,8 +477,9 @@ impl ReplyMode<'_> {
         match self {
             Self::Required => false,
             Self::Optional => capability_invocations == 0,
-            Self::QuietReview(progress) => progress.permits_decline(capability_invocations),
-            Self::QuietDigest | Self::QuietRepeat | Self::SubagentQuestion => true,
+            Self::QuietFollow | Self::QuietDigest | Self::QuietRepeat | Self::SubagentQuestion => {
+                true
+            }
         }
     }
 
@@ -513,7 +490,7 @@ impl ReplyMode<'_> {
                 DeclineOffer::EveryTurn => true,
             },
             Self::Optional
-            | Self::QuietReview(_)
+            | Self::QuietFollow
             | Self::QuietDigest
             | Self::QuietRepeat
             | Self::SubagentQuestion => true,
@@ -523,7 +500,7 @@ impl ReplyMode<'_> {
     const fn refusal(self) -> &'static str {
         match self {
             Self::Required => REQUIRED_REPLY_RESULT,
-            Self::Optional | Self::QuietReview(_) | Self::QuietDigest | Self::QuietRepeat => {
+            Self::Optional | Self::QuietFollow | Self::QuietDigest | Self::QuietRepeat => {
                 DECLINE_AFTER_WORK_RESULT
             }
             Self::SubagentQuestion => DECLINE_BESIDE_ANSWER_RESULT,
@@ -555,7 +532,7 @@ pub struct SessionInputs<'a> {
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn ArrivalSource>,
     progress: Option<Arc<dyn ProgressSink>>,
-    reply_mode: ReplyMode<'a>,
+    reply_mode: ReplyMode,
     decline_offer: DeclineOffer,
     at_limit: AtLimit,
     skills: &'a [Skill],
@@ -749,8 +726,8 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_quiet_review(mut self, progress: &'a ReviewProgress) -> Self {
-        self.reply_mode = ReplyMode::QuietReview(progress);
+    pub const fn with_quiet_follow(mut self) -> Self {
+        self.reply_mode = ReplyMode::QuietFollow;
         self
     }
 
@@ -804,7 +781,7 @@ struct SessionExtensions<'a> {
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn ArrivalSource>,
     progress: Option<&'a dyn ProgressSink>,
-    reply_mode: ReplyMode<'a>,
+    reply_mode: ReplyMode,
     decline_offer: DeclineOffer,
     at_limit: AtLimit,
     skills: &'a [Skill],
@@ -881,8 +858,8 @@ where
         ReplyMode::QuietDigest => Some(
             "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never as chat mentions.",
         ),
-        ReplyMode::QuietReview(_) => Some(
-            "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
+        ReplyMode::QuietFollow => Some(
+            "A pull request you follow started this turn. Follow your saved note. If it needs nothing said yet, call decline_chat_reply, even after investigating through granted reads.",
         ),
     };
     let mut trailing = turn_notice.and_then(|notice| companion(Opening::Memory(notice)));
@@ -2876,7 +2853,7 @@ mod tests {
         DECLINE_REPLY_TOOL_NAME, DEFAULT_MAX_BYTES, DEFAULT_MAX_TURNS, DeclineOffer, FetchedAsset,
         Handoff, History, HistoryLimits, IMPROVEMENT_TOOL_NAME, Item, LISTEN_TOOL_NAME, Listener,
         MAX_TOOL_CALLS_PER_TURN, ModelUsageObserver, OPTIONAL_REPLY_INSTRUCTION, PromptError,
-        PromptLimits, PromptOutcome, REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress,
+        PromptLimits, PromptOutcome, REQUIRED_REPLY_RESULT, ReplyDisposition,
         SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal,
         SessionInputs, Shown, Textual, agent_config_tool, asset_argument, format_script_outcome,
         reject_tool_call, run_prompt, run_prompt_session, run_prompt_with_history,
@@ -6689,7 +6666,6 @@ mod tests {
             ModelMessage::user("earlier ask"),
             super::assistant_message(&answer("earlier answer")),
         ];
-        let progress = ReviewProgress::default();
         let base = || {
             SessionInputs::new("now", limits(1, 1))
                 .with_system(Some("rules"))
@@ -6700,7 +6676,7 @@ mod tests {
         let requests = [
             base(),
             base().with_optional_reply(),
-            base().with_quiet_review(&progress),
+            base().with_quiet_follow(),
             base().with_quiet_digest(),
             base().with_quiet_repeat(),
             base().with_subagent_question(),
@@ -6977,80 +6953,6 @@ mod tests {
                 .iter()
                 .any(|message| message == DECLINE_AFTER_WORK_RESULT)
         );
-    }
-
-    #[test]
-    fn quiet_review_declines_only_when_all_invocations_are_confirmed_refreshes() {
-        for (refreshes, other, total, can_decline) in [
-            (0, 0, 1, false),
-            (1, 0, 1, true),
-            (1, 1, 2, false),
-            (1, 1, 1, false),
-            (0, 1, 0, false),
-            (2, 0, 2, true),
-        ] {
-            let progress = ReviewProgress::default();
-            for _ in 0..refreshes {
-                progress.record_refresh();
-            }
-            for _ in 0..other {
-                progress.record_other_invocation();
-            }
-            let model = ScriptedModel::new([
-                script_call("work", "echo did-work"),
-                decline(json!({})),
-                answer("The work needs a visible report."),
-            ]);
-            let runtime = RecordingRuntime::new(total);
-            let outcome = run_prompt_session(
-                &model,
-                &runtime,
-                SessionInputs::new("re-review", limits(3, 4)).with_quiet_review(&progress),
-                &[],
-            )
-            .0
-            .expect("the review or chat reports the work");
-            assert_eq!(outcome.capability_invocations, total);
-            assert_eq!(
-                outcome.disposition,
-                if can_decline {
-                    ReplyDisposition::Suppress
-                } else {
-                    ReplyDisposition::Send
-                }
-            );
-            if !can_decline {
-                assert_eq!(outcome.answer, "The work needs a visible report.");
-                assert!(
-                    model
-                        .tool_messages()
-                        .iter()
-                        .any(|message| message == DECLINE_AFTER_WORK_RESULT)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_final_quiet_decline_with_unreported_work_keeps_the_work_warning() {
-        for has_refresh in [false, true] {
-            let progress = ReviewProgress::default();
-            if has_refresh {
-                progress.record_refresh();
-                progress.record_other_invocation();
-            }
-            let model =
-                ScriptedModel::new([script_call("work", "echo did-work"), decline(json!({}))]);
-            let runtime = RecordingRuntime::new(if has_refresh { 2 } else { 1 });
-            let (result, captured) = run_prompt_session(
-                &model,
-                &runtime,
-                SessionInputs::new("re-review", limits(2, 4)).with_quiet_review(&progress),
-                &[],
-            );
-            assert!(matches!(result, Err(PromptError::UnreportedCapabilityWork)));
-            assert_unanswered(&captured.expect("unreported work is captured"), "re-review");
-        }
     }
 
     #[test]

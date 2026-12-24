@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use dekopon_core::github::{PullRequestRef, PullRequestRefError};
 use dekopon_process::{ExitCode, LimitExceeded, TreeContext};
 use serde_json::Value;
 use std::{
@@ -11,27 +12,46 @@ use time::{OffsetDateTime, format_description::well_known::Iso8601};
 
 use crate::builtins::{BuiltinContext, CommandFailure, CommandResult};
 
-pub(crate) const HELP: &str = "wake COMMAND
+macro_rules! checks_watch {
+    () => {
+        "wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 10m --for 6h 'Say how the checks on #42 went.'"
+    };
+}
+
+fn checks_watch_for(pull_request: &PullRequestRef) -> String {
+    checks_watch!()
+        .replace("42", &pull_request.number.to_string())
+        .replace("owner/repo", pull_request.repository.as_str())
+}
+
+pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
+  pr OWNER/REPO#42 NOTE               Wake when a workflow run on that pull request finishes, until it closes.
   when SCRIPT --every T --for T NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
   every T NOTE [--from WHEN] [--script SCRIPT]  Repeat until cancelled, first at WHEN if given. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
   digest SCRIPT --every T --for T NOTE  Post changed, nonempty snapshots in a mapped channel at most daily.
-  subscriptions                       List this channel's PR subscriptions.
-  subscriptions cancel ID             Cancel a PR subscription.
+  subscriptions                       Show the pull requests followed here and their IDs. A direct message shows all of the person's.
+  subscriptions cancel ID             Stop following one.
 
 WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
 
 The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
-SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other exit wakes you with the error, so let a failed read through: hidden behind `exit 1`, it waits in silence until the time runs out. The script runs once now, and one that fails isn't set. A watch that's already ready prints its result and isn't set either. For a pull request's checks:
+For a pull request's checks:
 
-    wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 10m --for 6h 'Say how the checks on #42 went.'
+    wake pr owner/repo#42 'Say how the checks went, and fix what failed.'
+
+You wake each time a run on its current commit finishes, passed or not, and once more when it closes or time runs out. Pushing a fix keeps the follow. For a pull request from a fork, or a repository that sends this gateway no events, use a script:
+
+    ", checks_watch!(), "
+
+SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other exit wakes you with the error, so let a failed read through: hidden behind `exit 1`, it waits in silence until the time runs out. The script runs once now, and one that fails isn't set. A watch that's already ready prints its result and isn't set either.
 
 NOTE is what you'll be told when you wake. You get one ordinary turn here, with this conversation.
 
-It suits something that finishes elsewhere: a build, a merge, a site coming back. Waiting costs nothing; the turn it starts costs what a turn costs. Once a reply is sent you do nothing more until someone writes, so \"I'll keep an eye on it\" is only true with a wake behind it. When people here will write again soon anyway, it adds little.";
+It suits something that finishes elsewhere: a build, a merge, a site coming back. Waiting costs nothing; the turn it starts costs what a turn costs. Once a reply is sent you do nothing more until someone writes, so \"I'll keep an eye on it\" is only true with a wake behind it. When people here will write again soon anyway, it adds little.");
 
 const SCHEDULE_CAPABILITY: &str = "gateway-actions.schedule-wake";
 pub const WATCH_CAPABILITY: &str = "gateway-actions.watch";
@@ -39,6 +59,7 @@ const REPEAT_CAPABILITY: &str = "gateway-actions.repeat";
 const DIGEST_CAPABILITY: &str = "gateway-actions.schedule-digest";
 const LIST_CAPABILITY: &str = "gateway-actions.list-wakes";
 const CANCEL_CAPABILITY: &str = "gateway-actions.cancel-wake";
+const SUBSCRIBE_CAPABILITY: &str = "gateway-actions.subscribe";
 const LIST_SUBSCRIPTIONS_CAPABILITY: &str = "gateway-actions.list-subscriptions";
 const CANCEL_SUBSCRIPTION_CAPABILITY: &str = "gateway-actions.cancel-subscription";
 pub(crate) const CAPABILITIES: &[&str] = &[
@@ -48,6 +69,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     DIGEST_CAPABILITY,
     LIST_CAPABILITY,
     CANCEL_CAPABILITY,
+    SUBSCRIBE_CAPABILITY,
     LIST_SUBSCRIPTIONS_CAPABILITY,
     CANCEL_SUBSCRIPTION_CAPABILITY,
 ];
@@ -125,6 +147,23 @@ pub struct WakeSummary {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionSummary {
+    pub id: WakeId,
+    pub pull_request: PullRequestRef,
+    pub note: String,
+    pub expires_in: Duration,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Subscribed {
+    New(SubscriptionSummary),
+    Again {
+        now: SubscriptionSummary,
+        previous_note: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WatchSummary {
     Bounded {
         every: Duration,
@@ -164,8 +203,13 @@ pub enum WakeRefusal {
     WhatsAppWindow,
     #[error("this space already has a daily digest; cancel it first")]
     DigestExists,
-    #[error("this agent already has {maximum} PR subscriptions; cancel one first")]
+    #[error("this agent already follows {maximum} pull requests; cancel one first")]
     SubscriptionsFull { maximum: usize },
+    #[error(
+        "no GitHub route here lists `workflow_run` for {}, so its finished runs can't wake you. Check on a timer instead:\n\n    {}\n",
+        .0.repository, checks_watch_for(.0)
+    )]
+    RunsNotRouted(PullRequestRef),
     #[error("space wakes require an authorized participant in a mapped channel")]
     MappedChannelRequired,
     #[error("the note is longer than {maximum} bytes")]
@@ -204,6 +248,7 @@ impl WakeRefusal {
             Self::WhatsAppWindow => "whatsapp-window",
             Self::DigestExists => "digest-exists",
             Self::SubscriptionsFull { .. } => "subscriptions-full",
+            Self::RunsNotRouted(_) => "runs-not-routed",
             Self::MappedChannelRequired => "mapped-channel-required",
             Self::NoteTooLong { .. } => "note-too-long",
             Self::Past { .. } => "past",
@@ -220,9 +265,15 @@ impl WakeRefusal {
 }
 
 pub trait WakeRegistrar: Send + Sync {
-    fn list_subscriptions(&self) -> Result<Vec<WakeSummary>, WakeRefusal>;
+    fn subscribe(
+        &self,
+        pull_request: PullRequestRef,
+        note: String,
+    ) -> Result<Subscribed, WakeRefusal>;
 
-    fn cancel_subscription(&self, id: WakeId) -> Result<(), WakeRefusal>;
+    fn list_subscriptions(&self) -> Result<Vec<SubscriptionSummary>, WakeRefusal>;
+
+    fn cancel_subscription(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal>;
     fn schedule(
         &self,
         request: WakeRequest,
@@ -302,6 +353,10 @@ fn repeat_interval(value: &str) -> Result<NonZeroU32, InvalidWhen> {
     NonZeroU32::new(seconds).ok_or(InvalidWhen::Duration)
 }
 
+fn pull_request(value: &str) -> Result<PullRequestRef, PullRequestRefError> {
+    value.parse()
+}
+
 #[derive(Parser)]
 #[command(
     name = "wake",
@@ -312,6 +367,12 @@ fn repeat_interval(value: &str) -> Result<NonZeroU32, InvalidWhen> {
 enum WakeCall {
     #[command(flatten)]
     Schedule(WakeRequest),
+    #[command(name = "pr")]
+    PullRequest {
+        #[arg(value_name = "OWNER/REPO#42", value_parser = pull_request)]
+        pull_request: PullRequestRef,
+        note: String,
+    },
     List,
     Cancel {
         id: u32,
@@ -336,6 +397,7 @@ impl WakeCall {
                 WakeRequest::Repeat { .. } => REPEAT_CAPABILITY,
                 WakeRequest::Digest { .. } => DIGEST_CAPABILITY,
             },
+            Self::PullRequest { .. } => SUBSCRIBE_CAPABILITY,
             Self::List => LIST_CAPABILITY,
             Self::Cancel { .. } => CANCEL_CAPABILITY,
             Self::Subscriptions { action: None } => LIST_SUBSCRIPTIONS_CAPABILITY,
@@ -357,18 +419,42 @@ impl WakeCall {
                 let summary = registrar.schedule(request, tree)?;
                 Ok(format!("{status}\n{}", render(&summary)))
             }
+            Self::PullRequest { pull_request, note } => {
+                let (summary, before) = match registrar.subscribe(pull_request, note)? {
+                    Subscribed::New(summary) => (summary, String::new()),
+                    Subscribed::Again { now, previous_note } => (
+                        now,
+                        format!(
+                            "\nIt was already followed here. The note it replaced: {previous_note}"
+                        ),
+                    ),
+                };
+                let SubscriptionSummary {
+                    id,
+                    pull_request,
+                    note: _,
+                    expires_in,
+                } = summary;
+                let PullRequestRef { repository, number } = &pull_request;
+                Ok(format!(
+                    "Following {pull_request} for {}, or until it closes. `wake subscriptions cancel {id}` stops it.{before}\n\
+                     You'll wake here when GitHub reports a finished run on its current commit. A run that had already finished doesn't wake you, so look once now: gh pr checks {number} -R {repository}",
+                    length(expires_in)
+                ))
+            }
             Self::Subscriptions { action: None } => {
                 registrar.list_subscriptions().map(|summaries| {
                     if summaries.is_empty() {
-                        "No PR subscriptions.".to_owned()
+                        "No pull requests followed.".to_owned()
                     } else {
                         summaries
                             .iter()
                             .map(|summary| {
                                 format!(
-                                    "subscription {}: expires in {} seconds\n{}",
+                                    "subscription {}: {}, expires in {}\nnote: {}",
                                     summary.id,
-                                    summary.due_in.as_secs(),
+                                    summary.pull_request,
+                                    length(summary.expires_in),
                                     summary.note
                                 )
                             })
@@ -381,7 +467,7 @@ impl WakeCall {
                 action: Some(Subscription::Cancel { id }),
             } => registrar
                 .cancel_subscription(WakeId(id))
-                .map(|()| format!("Cancelled subscription {id}.")),
+                .map(|cancelled| cancelled.report("Subscription", id)),
             Self::List => Ok(match registrar.list() {
                 WakeList::AllChats(wakes) => render_all(&wakes),
                 WakeList::ThisChat(wakes) => format!(
@@ -389,18 +475,24 @@ impl WakeCall {
                     render_all(&wakes)
                 ),
             }),
-            Self::Cancel { id } => {
-                let started = format!(
-                    "Wake {id} won't come again, but its turn has already started and this doesn't stop it."
-                );
-                Ok(match registrar.cancel(WakeId(id))? {
-                    CancelledWake::BeforeItsTurn => format!("Cancelled wake {id}."),
-                    CancelledWake::DuringAPersonsTurn => {
-                        format!("{started} They can stop it by saying stop in the chat it runs in.")
-                    }
-                    CancelledWake::DuringAChannelsTurn => started,
-                })
+            Self::Cancel { id } => registrar
+                .cancel(WakeId(id))
+                .map(|cancelled| cancelled.report("Wake", id)),
+        }
+    }
+}
+
+impl CancelledWake {
+    fn report(self, what: &str, id: u32) -> String {
+        let started = format!(
+            "{what} {id} won't come again, but its turn has already started and this doesn't stop it."
+        );
+        match self {
+            Self::BeforeItsTurn => format!("Cancelled {} {id}.", what.to_ascii_lowercase()),
+            Self::DuringAPersonsTurn => {
+                format!("{started} They can stop it by saying stop in the chat it runs in.")
             }
+            Self::DuringAChannelsTurn => started,
         }
     }
 }
@@ -497,8 +589,9 @@ mod tests {
 
     #[test]
     fn every_wake_command_acts_under_a_capability_that_offers_the_page() {
-        let forms: [&[&str]; 8] = [
+        let forms: [&[&str]; 9] = [
             &["at", "1h", "note"],
+            &["pr", "owner/repo#42", "note"],
             &["when", "true", "--every", "5m", "--for", "1h", "note"],
             &["every", "1h", "note"],
             &["digest", "true", "--every", "1d", "--for", "7d", "note"],

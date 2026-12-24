@@ -3,6 +3,7 @@ use std::fmt;
 use dekopon_capability::SecretUseGrant;
 use dekopon_concurrency::{Backpressure, Queue, Receiver, Sender};
 use dekopon_core::{ProviderFailureDetail, SecretDrn};
+use reqwest::Method;
 use tokio::{sync::oneshot, time::timeout};
 
 use super::{
@@ -257,6 +258,7 @@ impl BufferedHttpClient {
                 let assertion = self.assertion_scope();
                 check_attested_body(
                     assertion,
+                    &prepared.method,
                     streamed,
                     single_content_type(&prepared.headers),
                     &prepared.body,
@@ -274,11 +276,12 @@ impl BufferedHttpClient {
 
 pub(super) fn check_attested_body(
     assertion: Option<&AssertionScope>,
+    method: &Method,
     streamed: bool,
     content_type: Option<&str>,
     body: &[u8],
 ) -> Result<(), HttpError> {
-    if assertion.is_some_and(AssertionScope::carries_body)
+    if assertion.is_some_and(|scope| scope.carries_body(method))
         && (streamed
             || !content_type.is_some_and(dekopon_core::strict_json::is_json)
             || dekopon_core::strict_json::object(body).is_err())
@@ -311,13 +314,16 @@ pub(super) fn check_scope(
             return Err(refused(refusal, asked));
         }
     }
-    if assertion.is_some_and(|scope| !scope.permits(request, streamed)) {
+    let Some(scope) = assertion else {
+        return Ok(());
+    };
+    if !scope.permits(request, streamed) {
         return Err(http_error(
             ErrorCode::Denied,
             "request is outside the assertion scope",
         ));
     }
-    Ok(())
+    scope.check_mail(request)
 }
 
 pub(super) fn ambiguous_path() -> HttpError {

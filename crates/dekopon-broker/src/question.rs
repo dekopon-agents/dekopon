@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::{
     AttestorGrant, AuthenticatedContext, Broker, SecretUseBinding,
     credentials::{CommandKind, CommandLogin},
-    logins::LoginNaming,
+    logins::{LoginNaming, credential_failure},
     policy_facts,
 };
 
@@ -168,13 +168,13 @@ impl Broker {
         let assertion = self
             .secrets
             .resolver
-            .control_operations(&secret_use.secret)
-            .map(|operations| {
-                self.control_scope(context, invocation, capability, &secret, operations)
-                    .ok_or("secret-authorization")?;
-                AssertionScope::try_from(&secret).map_err(|_invalid| "secret-authorization")
+            .signed_login(&secret_use.secret)
+            .map(|login| {
+                self.attested_caller(context, invocation, capability, &secret, login)?
+                    .requests(&secret)
             })
-            .transpose()?;
+            .transpose()
+            .map_err(|failure| credential_failure(failure, invocation).code)?;
         Ok(Sender {
             http,
             secret,

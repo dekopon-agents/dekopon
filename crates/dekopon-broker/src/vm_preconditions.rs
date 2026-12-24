@@ -249,7 +249,7 @@ impl Broker {
         bearer: &SecretUseGrant,
     ) -> Result<BoundCredential, RunnerFailure> {
         let runner = self.secrets.resolver.resolve(&bearer.secret).await?;
-        if runner.control.is_some() || runner.chatgpt_account.is_some() {
+        if runner.signing.is_some() || runner.chatgpt_account.is_some() {
             return Err(RunnerFailure::WrongSource);
         }
         Ok(BoundCredential::secret_bearer(runner.bytes, bearer)

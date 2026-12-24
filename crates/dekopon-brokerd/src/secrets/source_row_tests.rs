@@ -10,6 +10,7 @@ use std::{
 
 use crate::secrets::signed_jwt_tests::{KEY, published};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use dekopon_broker::SignedLogin;
 use dekopon_broker_protocol::gateway_control::jwks::{Location, PublishedKeys};
 use dekopon_broker_protocol::{
     ChatTransportKind, Conversation, ConversationKind,
@@ -18,8 +19,8 @@ use dekopon_broker_protocol::{
 use dekopon_capability::{HttpConstraints, HttpPathRule, SecretUseGrant};
 use dekopon_core::SecretSinkKind;
 use dekopon_http_host::{
-    AssertionIssuer, BoundCredential, BufferedHttpClient, ErrorCode, Header, HttpHostCeilings,
-    LoopbackHttpsPin, Request,
+    AssertionIssuer, AssertionScope, BoundCredential, BufferedHttpClient, ErrorCode, Header,
+    HttpHostCeilings, LoopbackHttpsPin, Request,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -466,8 +467,8 @@ secrets:
     )
 }
 
-fn control_issuer(resolver: &MapResolver) -> &crate::token_issuer::ControlIssuer {
-    let Some(Minted::SignedJwt(crate::token_issuer::Issuer::Control(issuer))) = resolver.entries
+fn control_issuer(resolver: &MapResolver) -> &crate::token_issuer::HttpIssuer {
+    let Some(Minted::SignedJwt(crate::token_issuer::Issuer::Http(issuer))) = resolver.entries
         [&ASSERTION_DRN.parse().unwrap()]
         .minted
         .as_deref()
@@ -554,7 +555,8 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
         binding_id: "spawn".to_owned(),
         map_revision: None,
     };
-    let credential = BoundCredential::attested_bearer(&grant, issue).unwrap();
+    let scope = AssertionScope::try_from(&grant).unwrap();
+    let credential = BoundCredential::attested_bearer(&grant, scope, issue);
     let mut client = BufferedHttpClient::authorized_with_secret_credential(
         HttpConstraints {
             allowed_hosts: vec![authority.clone()],
@@ -906,15 +908,18 @@ async fn any_operation_on_an_attested_shape_reaches_the_issuer() {
         .await;
         let loaded = load_with_bytes(&map, crate::current_uid()).await.unwrap();
         let resolver = loaded.scheduled.resolver.unwrap();
-        let Some(Minted::SignedJwt(crate::token_issuer::Issuer::Control(issuer))) = resolver
-            .entries[&ASSERTION_DRN.parse().unwrap()]
+        let Some(Minted::SignedJwt(crate::token_issuer::Issuer::Http(issuer))) = resolver.entries
+            [&ASSERTION_DRN.parse().unwrap()]
             .minted
             .as_deref()
         else {
             panic!("expected control issuer for {operation}");
         };
+        let SignedLogin::Control(operations) = &issuer.login else {
+            panic!("expected gateway operations for {operation}");
+        };
         assert_eq!(
-            *issuer.operations,
+            **operations,
             BTreeMap::from([("spawn".to_owned(), Arc::from(operation))]),
         );
     }

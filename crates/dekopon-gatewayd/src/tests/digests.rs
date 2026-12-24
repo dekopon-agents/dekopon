@@ -249,8 +249,7 @@ fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
         )
         .unwrap();
     let space = space_anchor();
-    let target = subscriptions::subscription_target("acme/widget", 17);
-    store.subscribe(space.clone(), target, now).unwrap();
+    subscriptions::follow(&store, space.clone(), now);
     store
         .register(
             space.clone(),
@@ -268,7 +267,10 @@ fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
     drop(store);
     let restored = wakes::restored_wakes(directory.path(), bounds);
     assert_eq!(restored.list(person.subject(), now).len(), 2);
-    assert_eq!(restored.list_subscriptions(&space, now).unwrap().len(), 1);
+    assert_eq!(
+        restored.list_subscriptions(&space, Some(&space), now).len(),
+        1
+    );
     assert_eq!(restored.list_for(&space, Some(&space), now).len(), 2);
     assert_eq!(
         restored.cancel_for(&space, Some(&space), personal),

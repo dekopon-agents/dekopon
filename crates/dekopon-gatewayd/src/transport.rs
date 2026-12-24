@@ -345,14 +345,13 @@ impl MessageId {
                 notice,
                 origin:
                     WakeOrigin::Scheduled
+                    | WakeOrigin::Subscription
                     | WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed)),
                 ..
             } => Some(notice),
             Self::Wake {
                 origin:
-                    WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))
-                    | WakeOrigin::Subscription(_)
-                    | WakeOrigin::Digest(_),
+                    WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)) | WakeOrigin::Digest(_),
                 ..
             }
             | Self::Native(_)
@@ -427,7 +426,7 @@ impl MessageId {
                 ..
             } => Trigger::Probe,
             Self::Wake {
-                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription(_),
+                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription,
                 ..
             } => Trigger::Wake,
             Self::Job { .. } | Self::Subagent { .. } => Trigger::Job,
@@ -1318,6 +1317,11 @@ pub enum TransportError {
         #[source]
         code: dekopon_core::RemoteText,
     },
+    #[error(
+        "Discord's login limit is used up, so no login was sent; it resets in {}",
+        humantime::format_duration(Duration::from_secs(resets_in.as_secs()))
+    )]
+    SessionStartLimit { resets_in: Duration },
     #[error("Discord REST rate limit is still active")]
     RestCooldown,
     #[error("Slack asked for a pause that is still running, so the call was not sent")]
@@ -1399,7 +1403,9 @@ impl TransportError {
             Self::EmptyCredential { .. } => "empty-credential",
             Self::NonUtf8Credential { .. } => "non-utf8-credential",
             Self::Request(_) => "request",
-            Self::Service { .. } | Self::ReplyRefused { .. } => "service",
+            Self::Service { .. } | Self::ReplyRefused { .. } | Self::SessionStartLimit { .. } => {
+                "service"
+            }
             Self::RestCooldown => "rest-cooldown",
             Self::ProgressCooldown => "progress-cooldown",
             Self::AssetTooLarge { .. } => "asset-too-large",

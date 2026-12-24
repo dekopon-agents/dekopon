@@ -13,9 +13,8 @@ use serde_json::json;
 
 use super::{
     CancellationProbe, CapturedTurn, DECLINE_REPLY_TOOL_NAME, DeclineOffer, Item, Mutex,
-    PromptError, PromptOutcome, QueuedSteers, RecordingRuntime, ReplyDisposition, ReviewProgress,
-    SCRIPT_TOOL_NAME, SessionInputs, answer, decline, exchanges, limits, run_prompt_session,
-    script_call,
+    PromptError, PromptOutcome, QueuedSteers, RecordingRuntime, ReplyDisposition, SCRIPT_TOOL_NAME,
+    SessionInputs, answer, decline, exchanges, limits, run_prompt_session, script_call,
 };
 
 use crate::prompt::Limit;
@@ -346,8 +345,7 @@ fn a_malformed_last_decline_is_traced_with_what_was_wrong() {
 
 #[test]
 fn a_last_step_decline_after_work_gets_one_more_chance_to_report_it() {
-    let progress = ReviewProgress::default();
-    let inputs = || SessionInputs::new("re-review", limits(2, 8)).with_quiet_review(&progress);
+    let inputs = || SessionInputs::new("re-review", limits(2, 8)).with_optional_reply();
     let declines = || Ok(decline(json!({})));
 
     let model = Model::new([work("one"), declines(), Ok(answer("I ran it"))]);

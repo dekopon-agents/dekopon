@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use dekopon_broker::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
     ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
-    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -61,9 +61,9 @@ impl SecretResolver for SettingsSigner {
                 return Err(SecretResolutionError::permanent("unknown-settings-fixture"));
             }
         };
-        Ok(SecretMaterial::control(
+        Ok(SecretMaterial::signed(
             self.0.clone(),
-            Arc::new(BTreeMap::from([(id.into(), operation.into())])),
+            SignedLogin::Control(Arc::new(BTreeMap::from([(id.into(), operation.into())]))),
         ))
     }
 }
