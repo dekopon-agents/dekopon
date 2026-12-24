@@ -982,8 +982,10 @@ fn script_a_question(
         })
         .then(|_| decline_reply())
         .then(|_| answer("Posted."));
+    let reading = Arc::clone(writer);
     reviewer
             .then(move |_| {
+                wait_for("the parent answers", || reading.asked() == 4);
                 settled(1);
                 script_call("true")
             })
@@ -1279,32 +1281,30 @@ async fn a_subagent_is_told_when_the_turn_that_read_its_question_did_not_answer(
             .then(|_| decline_reply())
             .then(move |_| ending())
             .then(|_| answer("Posted."));
-        let after = |replies, turn: fn() -> AssistantTurn| {
-            let settled = room.settled();
+        let after = |steps, replies, turn: fn() -> AssistantTurn| {
+            let (settled, writer) = (room.settled(), Arc::clone(&writer));
             move |_: &[(String, String)]| {
+                wait_for("the parent reads the question", || writer.asked() == steps);
                 settled(replies);
                 turn()
             }
         };
         reviewer
-            .then(after(1, || {
+            .then(after(2, 1, || {
                 script_call("dekopon agent message 0 'which release?'")
             }))
-            .then(after(1, || {
+            .then(after(4, 1, || {
                 script_call("dekopon agent message 0 'who signs?'")
             }))
-            .then(after(posts, || script_call("true")))
+            .then(after(5, posts, || script_call("true")))
             .then(|_| answer("Who signs?"));
         room.converse(posts + 1).await;
 
-        let told = |index| {
-            reviewer
-                .prompt(index)
-                .iter()
-                .any(|(_, text)| text == NOBODY_ANSWERED)
-        };
-        assert!(!told(2), "{:?}", reviewer.prompt(2));
-        assert!(told(3), "{:?}", reviewer.prompt(3));
+        // The second question's notice can arrive before the subagent's next step, so only the
+        // count tells whether the answered question brought one too.
+        let read = reviewer.prompt(3);
+        let told = read.iter().filter(|(_, text)| text == NOBODY_ANSWERED);
+        assert_eq!(told.count(), 1, "{read:?}");
         assert_eq!(room.driver.replies().len(), posts + 1);
         let answered = shown_command(&writer.prompt(2)).replace("dekopon agent", "/v1/arrivals");
         let answered = answered.replace(' ', "/");
