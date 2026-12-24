@@ -52,7 +52,6 @@ use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
 pub mod arrival;
 pub mod attachment;
-pub mod grant;
 pub mod improvement;
 pub mod memory;
 pub mod memory_tools;
@@ -392,7 +391,6 @@ pub struct BrokerLeg {
     jobs: Option<Arc<dyn JobControl>>,
     wakes: Option<Arc<dyn wake::WakeRegistrar>>,
     questions: Option<Arc<dekopon_shell::Questions>>,
-    grants: Option<Arc<grant::SessionGrants>>,
     watch: Option<Arc<dyn CallWatch>>,
 }
 
@@ -448,7 +446,6 @@ impl BrokerLeg {
             jobs: None,
             wakes: None,
             questions: None,
-            grants: None,
             watch: None,
         })
     }
@@ -553,17 +550,6 @@ impl BrokerLeg {
     pub fn with_progress_notes(mut self) -> Self {
         self.notes_enabled = true;
         self
-    }
-
-    #[must_use]
-    pub fn with_grants(mut self, grants: Arc<grant::SessionGrants>) -> Self {
-        self.grants = Some(grants);
-        self
-    }
-
-    #[must_use]
-    pub fn grants(&self) -> Option<&grant::SessionGrants> {
-        self.grants.as_deref()
     }
 
     fn work_started(&self) {
@@ -2949,7 +2935,6 @@ mod tests {
                 jobs: None,
                 wakes: None,
                 questions: None,
-                grants: None,
                 watch: None,
             }
         }

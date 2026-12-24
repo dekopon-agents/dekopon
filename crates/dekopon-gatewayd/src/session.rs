@@ -4406,7 +4406,7 @@ async fn session_turn(
         attachments
     });
     let thread_asset_import = thread_assets::ThreadAssets::for_turn(message, driver, &assets);
-    let leg = leg
+    let mut leg = leg
         .with_provider_attachments(Arc::clone(&attachments))
         .with_thread_asset_import(thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
@@ -4460,11 +4460,6 @@ async fn session_turn(
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
-    let grants = Arc::new(dekopon_agent::grant::SessionGrants::new(
-        Arc::clone(&runner.metering),
-        route.agent.clone(),
-    ));
-    let mut leg = leg.with_grants(Arc::clone(&grants));
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let running = if chain.is_some() {
@@ -5139,7 +5134,6 @@ async fn session_turn(
         .await;
 
     participant_worker.finish().await;
-    grants.release_all();
     left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     if message.slack_private_follow && !deferred.follows.is_empty() {
