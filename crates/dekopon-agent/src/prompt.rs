@@ -5512,7 +5512,6 @@ mod tests {
                     capability: capability.to_owned(),
                     input,
                     secret_use: None,
-                    report: None,
                 })
             };
             let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();

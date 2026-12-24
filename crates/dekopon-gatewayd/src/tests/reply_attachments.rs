@@ -717,12 +717,7 @@ pub(super) fn post_listing() -> ResponseEnvelope {
 }
 
 pub(super) fn post_proposal(text: &str) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(
-        serde_json::from_value(json!({
-            "outcome": "proposed", "capability": "chat.slack.message.post", "input": {"text": text}
-        }))
-        .unwrap(),
-    )
+    invoked("chat.slack.message.post", json!({"text": text}))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1615,14 +1610,7 @@ const MESSAGE_CAPABILITIES: [&str; 4] = [
 ];
 
 fn message_proposal(verb: &str, input: &Value) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(
-        serde_json::from_value(json!({
-            "outcome": "proposed",
-            "capability": format!("chat.slack.message.{verb}"),
-            "input": input
-        }))
-        .unwrap(),
-    )
+    invoked(&format!("chat.slack.message.{verb}"), input.clone())
 }
 
 async fn act(

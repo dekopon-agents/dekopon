@@ -1335,7 +1335,6 @@ mod tests {
                 capability: capability.into(),
                 input,
                 secret_use: None,
-                report: None,
             },
             Streams {
                 stdin: None,

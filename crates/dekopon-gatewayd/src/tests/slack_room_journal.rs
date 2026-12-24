@@ -3422,12 +3422,7 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
                 BTreeMap::new(),
                 Some("alice".parse().unwrap()),
             ),
-            ResponseEnvelope::command_run(
-                serde_json::from_value(
-                    json!({"outcome": "proposed", "capability": stay, "input": {}}),
-                )
-                .unwrap(),
-            ),
+            invoked(stay, json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             mapped("alice", "cli-probe.upper"),
         ],
@@ -4651,12 +4646,7 @@ fn bob() -> Reply {
 }
 
 fn proposal(input: Value) -> Reply {
-    plain_response(ResponseEnvelope::command_run(
-        serde_json::from_value(
-            json!({"outcome": "proposed", "capability": "gpt-image.edit", "input": input}),
-        )
-        .unwrap(),
-    ))
+    plain_response(invoked("gpt-image.edit", input))
 }
 
 fn edit(output: &[u8]) -> [Reply; 2] {
@@ -5288,13 +5278,9 @@ async fn a_thread_import_hands_a_command_the_bytes_of_an_older_document() {
     });
     let import = |file_id: &str| {
         [
-            plain_response(ResponseEnvelope::command_run(
-                serde_json::from_value(json!({
-                    "outcome": "proposed",
-                    "capability": "chat.slack.asset.import",
-                    "input": {"message_ts": ROOT, "file_id": file_id}
-                }))
-                .unwrap(),
+            plain_response(invoked(
+                "chat.slack.asset.import",
+                json!({"message_ts": ROOT, "file_id": file_id}),
             )),
             plain_response(ResponseEnvelope::invocation(
                 record_success(),
