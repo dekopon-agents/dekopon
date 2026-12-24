@@ -149,6 +149,24 @@ struct Untold {
     started_in: AssetAccess,
 }
 
+#[derive(Default)]
+pub(crate) struct UntoldStops(BTreeMap<JobId, Untold>);
+
+impl UntoldStops {
+    // The conversation's key outlives a change of speaker or grants, so a job's script goes only to
+    // a turn that shares the history it was started in.
+    pub(crate) fn told_to(&self, access: &AssetAccess) -> Opening {
+        let stopped = self.0.iter().map(|(&id, job)| ToldJob {
+            id,
+            script: job
+                .started_in
+                .shares_history_with(access)
+                .then(|| job.text.to_string()),
+        });
+        Opening::JobsStopped(stopped.collect())
+    }
+}
+
 struct Row {
     id: JobId,
     starter: Option<JobId>,
@@ -347,7 +365,7 @@ pub(crate) struct Jobs {
     notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<Arrived>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
     pub(crate) left_work: Arc<LeftWork>,
-    untold_stops: Mutex<HashMap<ConversationKey, BTreeMap<JobId, Untold>>>,
+    untold_stops: Mutex<HashMap<ConversationKey, UntoldStops>>,
 }
 
 enum Execution {
@@ -814,7 +832,7 @@ impl Jobs {
         let mut untold = self.untold_stops.lock();
         for job in stopped {
             if let Some(History { key, access }) = &job.history {
-                untold.entry(key.clone()).or_default().insert(
+                untold.entry(key.clone()).or_default().0.insert(
                     job.id,
                     Untold {
                         text: Arc::clone(&job.text),
@@ -825,26 +843,13 @@ impl Jobs {
         }
     }
 
-    // The conversation's key outlives a change of speaker or grants, so a job's script goes only to
-    // a turn that shares the history it was started in.
-    pub(crate) fn take_untold_stops(
-        &self,
-        key: &ConversationKey,
-        access: &AssetAccess,
-    ) -> Option<Opening> {
-        let stopped = self.untold_stops.lock().remove(key)?;
-        Some(Opening::JobsStopped(
-            stopped
-                .into_iter()
-                .map(|(id, job)| ToldJob {
-                    id,
-                    script: job
-                        .started_in
-                        .shares_history_with(access)
-                        .then(|| job.text.to_string()),
-                })
-                .collect(),
-        ))
+    pub(crate) fn take_untold_stops(&self, key: &ConversationKey) -> Option<UntoldStops> {
+        self.untold_stops.lock().remove(key)
+    }
+
+    pub(crate) fn keep_untold_stops(&self, key: &ConversationKey, stops: UntoldStops) {
+        let mut untold = self.untold_stops.lock();
+        untold.entry(key.clone()).or_default().0.extend(stops.0);
     }
 
     pub(crate) fn seal(&self) {
@@ -1031,7 +1036,9 @@ pub(crate) enum MessageRefusal {
     JobEnded(JobId),
     #[error("job {0} has not started a subagent yet; send this again in a moment")]
     NotStarted(JobId),
-    #[error("the subagent in job {0} has finished; job {0} is still running")]
+    #[error(
+        "the subagent in job {0} has finished or is writing its last reply; job {0} is still running"
+    )]
     SubagentEnded(JobId),
     #[error("the subagent in job {0} has too many messages waiting; send this again in a moment")]
     Full(JobId),

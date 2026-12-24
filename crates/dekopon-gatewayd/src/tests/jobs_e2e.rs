@@ -2293,9 +2293,6 @@ pub(super) fn attested(
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => {}
         }
     }
@@ -3525,7 +3522,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits)
             .with_history(crate::jobs::History {
                 key: key.clone(),
-                access: access.clone(),
+                access,
             })
             .within(run.as_ref());
         dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads())
@@ -3534,7 +3531,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
         jobs.tell_agent(&stopped);
-        assert_eq!(jobs.take_untold_stops(&key, &access).is_none(), read_only);
+        assert_eq!(jobs.take_untold_stops(&key).is_none(), read_only);
     }
 }
 
