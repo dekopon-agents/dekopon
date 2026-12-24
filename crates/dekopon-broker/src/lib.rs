@@ -6318,7 +6318,8 @@ fn quota_text(refusal: &QuotaRefusal) -> String {
         QuotaLimit::PoolBytes
         | QuotaLimit::PoolFiles
         | QuotaLimit::FileBytes
-        | QuotaLimit::TotalBytes => format!(
+        | QuotaLimit::TotalBytes
+        | QuotaLimit::ReclaimBudgetBytes => format!(
             "the workspace is full: storage.fs.{label} used {used} of {cap}, needed {requested} more"
         ),
     }
