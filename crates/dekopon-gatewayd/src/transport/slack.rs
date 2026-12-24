@@ -4161,7 +4161,7 @@ fn pending_assets(files: &Value) -> Vec<PendingAsset> {
                     .filter(|url| !url.is_empty())
                     .or_else(|| file["url_private"].as_str().filter(|url| !url.is_empty())),
             );
-            let name = file["name"].as_str().unwrap_or("attachment");
+            let name = file["name"].as_str().unwrap_or(crate::asset::UNNAMED_FILE);
             let name = name[..floor_boundary(name, MAX_ATTACHMENT_NAME_BYTES)].to_owned();
             let mime = file["mimetype"].as_str().unwrap_or_default();
             let mime = if matches!(mime, "" | "application/octet-stream")
