@@ -4986,6 +4986,64 @@ impl WorkflowFixture {
         }
     }
 
+    fn log_in(&self, credentials: &serde_json::Value, bound_to: &str, policy: &str) {
+        let root = self._root.path();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&self.config).expect("read fixture config"))
+                .expect("fixture config is JSON");
+        document["secretMapPath"] = json!("secret-map.yaml");
+        document["agents"] = json!({"chat-agent": {"credentials": {"http-probe": credentials}}});
+        document["capabilities"]["http-probe"]["capabilities"]["http-probe.conditional-write"] =
+            json!({});
+        write_config(&self.config, &document);
+        write_config(
+            &root.join("secret-map.yaml"),
+            &json!({
+                "apiVersion": super::SECRET_MAP_API_VERSION,
+                "mapRevision": "fixture",
+                "secrets": [{
+                    "drn": WORKFLOW_LOGIN,
+                    "source": {"kind": "secureFile", "path": root.join("token")},
+                    "destinations": ["example.test"],
+                    "bindings": [{
+                        "id": "login", "capabilities": [bound_to], "sink": "httpBearer",
+                        "allowedHosts": ["example.test"], "allowedMethods": ["GET"],
+                        "allowedPaths": [{"match": "segmentPrefix", "path": "/"}]
+                    }]
+                }]
+            }),
+        );
+        write_owner_only(
+            &root.join("policies.cedar"),
+            format!("{POLICIES}{WORKFLOW_POLICIES}{policy}").as_bytes(),
+        );
+    }
+
+    async fn assert_login_refused(&self, matched: &str) {
+        use super::workflows::{GrantRefusal, Refused};
+
+        let refusals = self.refusals().await;
+        let [refusal] = refusals.as_slice() else {
+            panic!("expected one refusal: {refusals:?}");
+        };
+        assert!(
+            matches!(
+                &refusal.refused,
+                Refused::Grant(GrantRefusal::Login { login, reason: "secret-denied", .. })
+                    if login.as_str() == WORKFLOW_LOGIN
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "approve: fetch: grant: secret-denied: login {WORKFLOW_LOGIN}; the secret map must \
+                 bind it to this call, and the agent's credentials and the policies must allow it \
+                 (policies that matched: {matched})"
+            )
+        );
+    }
+
     fn write(&self, subject: &str, steps: &str) {
         let file = format!(
             "apiVersion: dekopon.dev/workflow/v1alpha1\nkind: EssentialWorkflows\nagent: chat-agent\nsubject: {subject}\nvia: gateway\nscope: {{transport: nestedset, transportKind: slack, conversation: directMessage}}\nworkflows:\n  approve:\n{steps}"
@@ -5263,6 +5321,106 @@ async fn a_step_whose_capability_the_policy_does_not_permit_is_refused_as_grant(
         ),
         "{refusals:?}"
     );
+}
+
+const WORKFLOW_LOGIN: &str = "drn:secret:example/login";
+const LOGIN_FORBIDDEN: &str = r#"
+@id("no-login")
+forbid(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"secret.use",
+       resource == Dekopon::Secret::"drn:secret:example/login");
+"#;
+const FETCH_WITH_LOGIN: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\", --bearer, \"drn:secret:example/login\"], capability: http-probe.fetch}\n";
+const FETCH: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch}\n";
+
+#[tokio::test]
+async fn a_step_naming_a_login_the_secret_map_does_not_bind_to_its_call_is_refused() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
+    fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.conditional-write", "");
+    fixture.assert_login_refused("fetch-for-chat-agent").await;
+
+    fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
+    let pick = json!([WORKFLOW_LOGIN]);
+    fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
+    fixture
+        .assert_login_refused("fetch-for-chat-agent, no-login")
+        .await;
+
+    fixture.log_in(&pick, "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_naming_no_login_is_refused_when_the_policy_forbids_its_default() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    let default = json!({"default": [WORKFLOW_LOGIN]});
+    fixture.log_in(&default, "http-probe.fetch", LOGIN_FORBIDDEN);
+    fixture
+        .assert_login_refused("fetch-for-chat-agent, no-login")
+        .await;
+
+    fixture.log_in(&default, "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_that_uses_no_login_passes_whatever_the_policy_says_of_logins() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    fixture.log_in(
+        &json!({"pick": [WORKFLOW_LOGIN]}),
+        "http-probe.fetch",
+        LOGIN_FORBIDDEN,
+    );
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[test]
+fn a_refused_vm_login_prints_which_one_failed() {
+    use super::workflows::{GrantRefusal, Refused};
+
+    let refused = Refused::Grant(GrantRefusal::Login {
+        login: WORKFLOW_LOGIN.parse().expect("DRN"),
+        reason: "secret-denied",
+        policy_ids: vec!["fetch-for-chat-agent".to_owned()],
+        detail: Some(Box::new(dekopon_core::ProviderFailureDetail::new(
+            "vm-precondition-failed",
+            "runner bearer: secret-denied",
+        ))),
+    });
+    assert!(refused.to_string().starts_with(&format!(
+        "secret-denied: login {WORKFLOW_LOGIN}: vm-precondition-failed: runner bearer: secret-denied;"
+    )));
+}
+
+#[tokio::test]
+async fn an_unreadable_secret_map_leaves_step_logins_unchecked_and_says_so_once() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, &format!("{FETCH_WITH_LOGIN}{FETCH}"));
+    for credentials in [json!([WORKFLOW_LOGIN]), json!([])] {
+        fixture.log_in(&credentials, "http-probe.fetch", LOGIN_FORBIDDEN);
+        fs::remove_file(fixture._root.path().join("secret-map.yaml")).expect("remove map");
+        let report = super::check(&fixture.config, None, Some(&fixture.workflows)).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .filter(|warning| matches!(warning, super::StartupWarning::CredentialsUnchecked))
+                .count(),
+            1,
+            "{report:?}"
+        );
+    }
 }
 
 #[tokio::test]

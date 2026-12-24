@@ -5345,7 +5345,7 @@ pub struct Refusal {
     pub session: dekopon_broker_protocol::SessionRefusal,
     pub reason: &'static str,
     wire: &'static str,
-    detail: Option<Box<ProviderFailureDetail>>,
+    pub detail: Option<Box<ProviderFailureDetail>>,
     pub policy_ids: Vec<String>,
     evaluation: Option<Box<PolicyEvaluation>>,
 }
