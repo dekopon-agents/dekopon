@@ -401,6 +401,41 @@ async fn an_answer_cut_off_after_a_post_says_so_only_when_the_stop_came_from_the
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_in_the_main_box_reaches_a_message_waiting_for_a_place() {
+    let directory = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let model = InterruptibleModel::new([answer("someone else's answer")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 1);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let mut desk = Desk::new(&runner, &routes);
+    desk.hear(direct(BOB, FIRST, FIRST, "someone else's review"));
+    model.wait_until_entered().await;
+    let waiting = direct(ALICE, FIRST, FIRST, "review one");
+    desk.hear(waiting.clone());
+    until(TIMEOUT, || runner.gate.waits_in_line(&waiting)).await;
+
+    desk.hear(direct(ALICE, STOP, STOP, "stop"));
+    desk.end(2).await;
+    assert!(!runner.gate.waits_in_line(&waiting));
+    model.release();
+    desk.end(1).await;
+    assert_eq!(
+        desk.driver.said(),
+        [
+            line(ALICE.1, FIRST, STOPPED_REPLY),
+            line(
+                ALICE.1,
+                STOP,
+                "Stopped 1 answer. Anything I already did was not undone."
+            ),
+            line(BOB.1, FIRST, "someone else's answer"),
+        ]
+    );
+    assert_eq!(model.requests(), 1, "the waiting message asked no model");
+}
+
 #[tokio::test]
 async fn a_choice_pressed_while_a_turn_runs_does_not_start_after_the_stop() {
     let directory = temporary();

@@ -700,16 +700,10 @@ fn stop_takes_back_only_the_stoppers_posts() {
     let route = route(model_config());
     let active = held(&gate, &route);
     let notice = jobs_e2e::notice_for(&message(""), 1);
-    let chosen = |mut choice: InboundMessage| {
-        choice.message_id = MessageId::QuestionAnswer("pressed".to_owned());
-        choice
-    };
     for entry in [
         message("never mind"),
         notice.clone(),
-        chosen(message("Selected: Text")),
         message_from("drn:tel:number::999", "mine"),
-        chosen(message_from("drn:tel:number::999", "Selected: JSON")),
     ] {
         assert!(matches!(
             admit(&gate, &route, entry),
@@ -723,8 +717,6 @@ fn stop_takes_back_only_the_stoppers_posts() {
     assert_eq!(next.message.message_id, notice.message_id);
     let (active, next) = active.next_or_release().unwrap();
     assert_eq!(next.message.text, "mine");
-    let (active, next) = active.next_or_release().unwrap();
-    assert_eq!(next.message.text, "Selected: JSON");
     assert!(active.next_or_release().is_none());
 }
 

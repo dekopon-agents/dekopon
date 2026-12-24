@@ -19,11 +19,15 @@ fn a_lowered_gate_admits_again_once_held_permits_repay_the_debt() {
     };
     gate.resize(1);
     drop(a);
-    assert!(matches!(admit("c"), crate::session::Admit::Saturated(..)));
-    drop(b);
-    let crate::session::Admit::Admitted(..) = admit("c") else {
-        panic!("the lowered limit admits once the debt is repaid, without a raise");
+    let crate::session::Admit::Waiting(mut waiting) = admit("c") else {
+        panic!("the lowered limit has no place for c");
     };
+    assert!(!waiting.has_place());
+    drop(b);
+    assert!(
+        waiting.has_place(),
+        "the lowered limit admits once the debt is repaid, without a raise"
+    );
 }
 
 #[tokio::test]
@@ -70,17 +74,9 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
     document["sessions"] = json!({"maxConcurrent": 1});
     write_config(root.path(), &document);
     reconcile_to_observe(&mut gateway, &mut broker).await;
-    assert!(matches!(
-        admit("second"),
-        crate::session::Admit::Saturated(..)
-    ));
-    let refusal = runner.gate.refusal();
-    assert!(refusal.is_some());
-    assert!(
-        runner.gate.refusal().is_none(),
-        "the refusal budget follows the lowered limit"
-    );
-    drop(refusal);
+    let crate::session::Admit::Waiting(mut second) = admit("second") else {
+        panic!("the lowered limit has no place for a second conversation");
+    };
 
     let digest = gateway.digest_for_test();
     document["sessions"] = json!({"maxConcurrent": tokio::sync::Semaphore::MAX_PERMITS + 1});
@@ -93,17 +89,18 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
     write_config(root.path(), &document);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(
-        matches!(admit("second"), crate::session::Admit::Saturated(..)),
+        !second.has_place(),
         "the first session and the probe still hold both permits of the raised limit"
     );
     drop(probe);
-    let crate::session::Admit::Admitted(second, _, _) = admit("second") else {
-        panic!("the raised limit admits a distinct conversation while the first is held");
+    assert!(
+        second.has_place(),
+        "the raised limit admits a distinct conversation while the first is held"
+    );
+    let crate::session::Admit::Waiting(third) = admit("third") else {
+        panic!("the raised limit has no place for a third conversation");
     };
-    assert!(matches!(
-        admit("third"),
-        crate::session::Admit::Saturated(..)
-    ));
+    drop(third);
     let applied = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
     assert_eq!(applied.len(), 2);
     assert!(
