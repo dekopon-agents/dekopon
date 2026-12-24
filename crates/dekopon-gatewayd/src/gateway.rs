@@ -268,12 +268,12 @@ impl CurrentGeneration {
         conversation: &Conversation,
         subject: &Subject,
         event: GithubEvent,
-    ) -> bool {
+    ) -> Option<config::GithubRunsWithoutPullRequest> {
         self.0
             .load()
             .routes
             .github_route(transport, conversation, subject, event)
-            .is_some()
+            .map(|route| route.github_runs_without_pull_request)
     }
 }
 
@@ -1391,7 +1391,7 @@ impl Gateway {
             || !self.drivers.contains_key(&message.transport)
             || message.addressed == Some(false)
         {
-            session::record_admission(&message, "ignored", 0, None);
+            session::record_admission(&message, "ignored", 0, Some("not-listed"));
             ticket.answer(crate::transport::github::Acked::Ignored);
             return;
         }
@@ -1467,7 +1467,7 @@ impl Gateway {
                 drop(waiting);
                 if !delivery.matched && closed
                 {
-                    session::record_admission(&message, "ignored", 0, None);
+                    session::record_admission(&message, "ignored", 0, Some("subscription-ended"));
                     ticket.answer(transport::github::Acked::Ignored);
                     return;
                 }
@@ -1507,7 +1507,7 @@ impl Gateway {
                 .as_ref()
                 .is_some_and(|action| action.as_str() == "closed")
         {
-            session::record_admission(&message, "ignored", 0, None);
+            session::record_admission(&message, "ignored", 0, Some("pull-request-closed"));
             ticket.answer(transport::github::Acked::Ignored);
             return;
         }
