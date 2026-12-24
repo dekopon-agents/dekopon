@@ -641,6 +641,10 @@ async fn a_login_whose_material_is_gone_stops_that_service_only() {
 
     assert_eq!(broken.result.outcome, Failed);
     assert_eq!(broken.result.error.as_deref(), Some("secret-resolution"));
+    assert_eq!(
+        broken.result.detail.expect("what to do next").message,
+        dekopon_broker::LoginFailure::Permanent.to_string()
+    );
     assert_eq!(b.authorizations(), []);
     assert_eq!(visit(&broker, FETCH, &a.authority).await, (Succeeded, None));
     assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
