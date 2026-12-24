@@ -5,8 +5,8 @@ use dekopon_core::Redacted;
 use futures_util::future::BoxFuture;
 
 use super::{
-    Credential, Failure, LockedStore, Refresh, RefreshOutcome, RefreshRequest, Selection,
-    Subscription, document, needs_refresh, unix_time,
+    Contention, Credential, Failure, LockedStore, Refresh, RefreshOutcome, RefreshRequest,
+    Selection, Subscription, document, needs_refresh, unix_time,
 };
 
 type Persist =
@@ -152,6 +152,10 @@ impl<S: Subscription> LockedStore<S> for CredentialMemory<S> {
         }
     }
 
+    fn contention(&self, _rejected: Option<&Redacted<String>>) -> Result<Contention, S::Error> {
+        Ok(Contention::Wait)
+    }
+
     fn recover(
         &self,
         _rejected: Option<&Redacted<String>>,
@@ -160,7 +164,12 @@ impl<S: Subscription> LockedStore<S> for CredentialMemory<S> {
         Err(error)
     }
 
-    async fn acquire_lock(&self, _permit: &Arc<Permit>, _timeout: Duration) -> Result<(), Failure> {
+    async fn acquire_lock(
+        &self,
+        _permit: &Arc<Permit>,
+        _contention: Contention,
+        _timeout: Duration,
+    ) -> Result<(), Failure> {
         Ok(())
     }
 

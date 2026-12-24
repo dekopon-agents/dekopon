@@ -624,14 +624,17 @@ async fn an_unsaved_login_is_saved_on_the_next_use_once_the_folder_is_writable()
     let path = temp.path().join("auth.json");
     let holder = refresh_fixture(&path, &server);
     let client = refresh_client();
-    credential::tests::unsaved_until_the_folder_is_writable(
+    for resolved in credential::tests::unsaved_until_the_folder_is_writable(
         &holder,
         &client,
         accepted,
         release,
         "chatgpt_credential_save_failed",
     )
-    .await;
+    .await
+    {
+        assert_eq!(resolved.access.expose(), &fake_access("acct-rotated"));
+    }
 
     assert_eq!(
         load_credentials(&path).unwrap().refresh.expose(),
@@ -642,6 +645,32 @@ async fn an_unsaved_login_is_saved_on_the_next_use_once_the_folder_is_writable()
     );
     let resolved = restarted.current(&client).await.unwrap();
     assert_eq!(resolved.access.expose(), &fake_access("acct-rotated"));
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn an_unsaved_login_does_not_spend_a_turn_waiting_for_its_busy_file() {
+    let (response, accepted, release) = rotation_response().held_before_headers();
+    let server = MockServer::start(vec![response]);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let holder = refresh_fixture(&path, &server);
+    let client = refresh_client();
+    credential::tests::rotate_into_a_read_only_folder(&holder, &client, accepted, release).await;
+    credential::tests::set_mode(temp.path(), credential::tests::WRITABLE);
+
+    for resolved in credential::tests::used_in_a_turn_while_busy(&holder, &client).await {
+        assert_eq!(resolved.access.expose(), &fake_access("acct-rotated"));
+    }
+    assert_eq!(
+        load_credentials(&path).unwrap().refresh.expose(),
+        "refresh-old"
+    );
+    holder.current(&client).await.unwrap();
+    assert_eq!(
+        load_credentials(&path).unwrap().refresh.expose(),
+        "refresh-rotated"
+    );
     assert_eq!(server.connections(), 1);
 }
 
@@ -667,7 +696,7 @@ async fn a_first_rotation_that_cannot_be_saved_is_kept_and_spent_next() {
     );
     let client = refresh_client();
     credential::tests::rotate_into_a_read_only_folder(&holder, &client, accepted, release).await;
-    credential::tests::set_writable(temp.path(), true);
+    credential::tests::set_mode(temp.path(), credential::tests::WRITABLE);
 
     let rotated = holder.current(&client).await.unwrap();
     assert_eq!(rotated.refresh, Some(RefreshOutcome::Rotated));

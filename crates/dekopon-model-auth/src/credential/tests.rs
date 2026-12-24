@@ -1,4 +1,4 @@
-use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
+use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc, time::Duration};
 
 use dekopon_core::Redacted;
 
@@ -66,9 +66,29 @@ pub(crate) async fn interrupted_drain<S: Subscription>(
     assert!(pending.try_recv().is_err());
 }
 
-pub(crate) fn set_writable(folder: &Path, writable: bool) {
-    let mode = if writable { 0o700 } else { 0o500 };
+pub(crate) const WRITABLE: u32 = 0o700;
+pub(crate) const READ_ONLY: u32 = 0o500;
+// A file here can be replaced, but the folder cannot be opened, so the sync after the rename fails.
+pub(crate) const UNSYNCABLE: u32 = 0o300;
+
+pub(crate) fn set_mode(folder: &Path, mode: u32) {
     fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+pub(crate) async fn rotate_as_the_folder_turns_read_only<S: Subscription>(
+    holder: &Arc<CredentialFile<S>>,
+    client: &RefreshClient,
+    accepted: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+) -> S::Resolved {
+    let mut rotation = Box::pin(holder.current(client));
+    tokio::select! {
+        _ = &mut rotation => panic!("returned before the token endpoint answered"),
+        ready = accepted => ready.unwrap(),
+    }
+    set_mode(holder.path().parent().unwrap(), READ_ONLY);
+    release.send(()).unwrap();
+    rotation.await.unwrap()
 }
 
 pub(crate) async fn rotate_into_a_read_only_folder<S: Subscription>(
@@ -78,14 +98,7 @@ pub(crate) async fn rotate_into_a_read_only_folder<S: Subscription>(
     release: std::sync::mpsc::Sender<()>,
 ) {
     let spent = load::<S>(holder.path()).unwrap();
-    let mut rotation = Box::pin(holder.current(client));
-    tokio::select! {
-        _ = &mut rotation => panic!("returned before the token endpoint answered"),
-        ready = accepted => ready.unwrap(),
-    }
-    set_writable(holder.path().parent().unwrap(), false);
-    release.send(()).unwrap();
-    rotation.await.unwrap();
+    rotate_as_the_folder_turns_read_only(holder, client, accepted, release).await;
     assert!(load::<S>(holder.path()).unwrap() == spent);
     assert!(holder.snapshot().unwrap() != spent);
 }
@@ -96,7 +109,7 @@ pub(crate) async fn unsaved_until_the_folder_is_writable<S: Subscription>(
     accepted: tokio::sync::oneshot::Receiver<()>,
     release: std::sync::mpsc::Sender<()>,
     save_failed: &str,
-) {
+) -> [S::Resolved; 2] {
     use tracing_subscriber::prelude::*;
 
     let capture = dekopon_test_support::CaptureLayer::new();
@@ -116,13 +129,41 @@ pub(crate) async fn unsaved_until_the_folder_is_writable<S: Subscription>(
     let rotated = holder.snapshot().unwrap();
     assert_eq!(failures(), 1);
 
-    holder.current(client).await.unwrap();
+    let unsaved = holder.current(client).await.unwrap();
     assert!(load::<S>(path).unwrap() == spent);
     assert!(holder.snapshot().unwrap() == rotated);
     assert_eq!(failures(), 2);
 
-    set_writable(path.parent().unwrap(), true);
-    holder.current(client).await.unwrap();
+    set_mode(path.parent().unwrap(), WRITABLE);
+    let saved = holder.current(client).await.unwrap();
     assert!(load::<S>(path).unwrap() == rotated);
     assert_eq!(failures(), 2);
+    [unsaved, saved]
+}
+
+pub(crate) async fn used_in_a_turn_while_busy<S: Subscription>(
+    holder: &Arc<CredentialFile<S>>,
+    client: &RefreshClient,
+) -> [S::Resolved; 2] {
+    tokio::time::pause();
+    let turn = async || {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(client.timeout) => panic!("the turn's deadline came first"),
+            resolved = holder.current(client) => resolved.unwrap(),
+        }
+    };
+
+    let (file, _) = dekopon_core::private_file::open_lock_file(holder.path()).unwrap();
+    let other_process = dekopon_concurrency::FileLock::new("test.holder", Duration::ZERO, None)
+        .try_acquire(file, None)
+        .unwrap();
+    let locked = turn().await;
+    drop(other_process);
+
+    let other_use = holder.admission.acquire().await.unwrap();
+    let queued = turn().await;
+    drop(other_use);
+    tokio::time::resume();
+    [locked, queued]
 }
