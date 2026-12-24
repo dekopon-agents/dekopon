@@ -34,7 +34,7 @@ use dekopon_model::{
 use dekopon_process::{
     CallBudget, CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads,
 };
-use dekopon_shell::CapabilityInvoker as _;
+use dekopon_shell::{CapabilityInvoker as _, HostActionAnswer};
 use futures_util::StreamExt as _;
 use thiserror::Error;
 use tracing::Instrument as _;
@@ -63,7 +63,7 @@ use crate::{
     metering::{ChatProviderGovernor, Reports},
     progress::{
         CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause, Terminal,
-        UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
+        UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
     },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
@@ -72,7 +72,7 @@ use crate::{
         ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
         credential_from,
     },
-    wake::{Anchor, SessionWakes},
+    wake::{Anchor, DeliveryDisposition, SessionWakes},
 };
 
 mod arrivals;
@@ -682,16 +682,17 @@ impl Mailbox {
         }
         turn.cancellation.rearm_model();
         let mut taken = Vec::new();
-        for (entry, choice) in std::mem::take(&mut self.line).into_iter().zip(selected) {
+        for (mut entry, choice) in std::mem::take(&mut self.line).into_iter().zip(selected) {
             if choice != Selection::Take {
                 self.line.push_back(entry);
                 continue;
             }
+            let deliveries = std::mem::take(&mut entry.receipts.deliveries);
             entry.receipts.finish(MessageOutcome::Steered);
             if entry.plan.post() {
                 turn.remember(&entry.message);
             }
-            taken.push(entry.plan.take(entry.message));
+            taken.push(entry.plan.take(entry.message, deliveries));
         }
         Taken::Steers(taken)
     }
@@ -708,6 +709,7 @@ fn independent(route: &BoundRoute, message: &InboundMessage) -> bool {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Attendance {
     Person,
+    Followed,
     Unattended,
 }
 
@@ -718,8 +720,8 @@ impl Attendance {
             MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
-            | MessageId::Subagent { .. }
-            | MessageId::Follow(..) => Self::Unattended,
+            | MessageId::Subagent { .. } => Self::Unattended,
+            MessageId::Follow(..) => Self::Followed,
         }
     }
 }
@@ -749,7 +751,7 @@ struct TurnId {
 
 pub(crate) enum Queued {
     Request(InboundMessage),
-    Notice(InboundMessage),
+    Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Enrichment(InboundMessage, Subject),
     Speech(InboundMessage),
     Mail,
@@ -760,7 +762,7 @@ impl Queued {
     pub(crate) fn message(&self) -> &InboundMessage {
         match self {
             Self::Request(message)
-            | Self::Notice(message)
+            | Self::Notice(message, _)
             | Self::Enrichment(message, _)
             | Self::Speech(message) => message,
             Self::Mail => panic!("a mail notice is written when it is shown"),
@@ -1158,7 +1160,7 @@ impl SessionGate {
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
-        let plan = Plan::request(route, &mut message, &receipts);
+        let plan = Plan::request(route, &mut message);
         let refusable = refused_when_full(&message);
         let takes_place = takes_a_waiting_place(&message) && !refusable;
         let blocked = mailbox.blocks(route, &message);
@@ -1364,26 +1366,41 @@ impl SessionGate {
                 continue;
             };
             for running in &mailbox.active {
-                if running.attendance == Attendance::Person {
-                    running.cancellation.cancel(CancelSource::Operator);
+                match running.attendance {
+                    Attendance::Person | Attendance::Followed => {
+                        running.cancellation.cancel(CancelSource::Operator);
+                    }
+                    Attendance::Unattended => {}
                 }
             }
-            let mut stopping = false;
+            let mut ended = false;
             for queued in std::mem::take(&mut mailbox.line) {
                 if queued.scope == JoinScope::WithPost {
-                    if stopping {
+                    if ended {
                         queued.message.unheld();
                     } else {
                         mailbox.line.push_back(queued);
                     }
                     continue;
                 }
-                stopping = queued.plan.starts().is_some()
-                    && Attendance::of(&queued.message) == Attendance::Person;
-                if stopping {
-                    stopped.push(queued);
-                } else {
-                    mailbox.line.push_back(queued);
+                let attendance = queued
+                    .plan
+                    .starts()
+                    .map_or(Attendance::Unattended, |_| Attendance::of(&queued.message));
+                match attendance {
+                    Attendance::Person => {
+                        ended = true;
+                        stopped.push(queued);
+                    }
+                    // Nobody asked for an answer to a followed line, so it is dropped on purpose.
+                    Attendance::Followed => {
+                        ended = true;
+                        crate::collection::disposition(&queued.message.receive_span, "stopped");
+                    }
+                    Attendance::Unattended => {
+                        ended = false;
+                        mailbox.line.push_back(queued);
+                    }
                 }
             }
         }
@@ -1581,7 +1598,7 @@ impl SessionAdmission {
             .receive_span
             .in_scope(|| crate::collection::record_received(&message));
         let receipts = Dispositions::new(vec![message.receive_span.clone()]);
-        let plan = Plan::request(route, &mut message, &receipts);
+        let plan = Plan::request(route, &mut message);
         if let Some(Holder::Session(mailbox)) = self
             .lease
             .gate
@@ -1744,7 +1761,7 @@ impl SessionGate {
             let Some(mut next) = mailbox.line.remove(index) else {
                 break;
             };
-            next.plan = Plan::request(&route, &mut next.message, &next.receipts);
+            next.plan = Plan::request(&route, &mut next.message);
             let Some(running) = Running::new(&route, &next.message, &next.plan, place) else {
                 next.message.unheld();
                 continue;
@@ -2099,6 +2116,10 @@ impl SessionRunner {
         }
         self.gate.cancel_invitation(key, invitation, stop);
         Some(self.jobs.cancel_invitation(key, invitation, stop))
+    }
+
+    pub(crate) fn offers(&self) -> Option<&Arc<crate::wake::WakeStore>> {
+        self.wakes.as_ref().or_else(|| self.jobs.ended_jobs())
     }
 }
 
@@ -2521,11 +2542,9 @@ async fn turn_away(
     for (message, mut receipts) in entries {
         let notice = crate::jobs::Notice::of(&message);
         if let Some(notice) = &notice {
-            notice.record("dropped");
+            notice.record(runner.jobs.unheard());
         }
-        receipts
-            .settle(crate::wake::DeliveryDisposition::Rejected)
-            .await;
+        receipts.settle(DeliveryDisposition::Rejected).await;
         tracing::info!(
             event = "gateway_session_rejected",
             reason = "busy",
@@ -2825,13 +2844,14 @@ struct Ended {
     stopped_by: Option<CancelSource>,
     span_failure: Option<&'static str>,
     deferred: Deferred,
-    delivery: crate::wake::DeliveryDisposition,
+    delivery: DeliveryDisposition,
 }
 
 impl Ended {
     fn failed(class: &'static str) -> Self {
         Self {
             failure: Some(class),
+            delivery: DeliveryDisposition::Rejected,
             ..MessageOutcome::Failed.into()
         }
     }
@@ -2845,7 +2865,7 @@ impl From<MessageOutcome> for Ended {
             stopped_by: None,
             span_failure: None,
             deferred: Deferred::default(),
-            delivery: crate::wake::DeliveryDisposition::Handled,
+            delivery: DeliveryDisposition::Handled,
         }
     }
 }
@@ -2968,7 +2988,9 @@ impl SessionSteers {
             },
             Queued::Enrichment(late, by) => participants::Authorized::Preview(late, by),
             Queued::Speech(message) => participants::Authorized::Speech(message),
-            Queued::Notice(notice) => participants::Authorized::Notice(notice),
+            Queued::Notice(notice, deliveries) => {
+                participants::Authorized::Notice(notice, deliveries)
+            }
             Queued::Mail => participants::Authorized::Mail,
         }))
     }
@@ -3003,7 +3025,14 @@ impl SessionSteers {
                     self.raw_texts.lock().push(TakenSteer::Notice);
                     shown.push(Shown::new(message.text));
                 }
-                participants::Authorized::Notice(notice) => {
+                participants::Authorized::Notice(notice, deliveries) => {
+                    for ticket in deliveries {
+                        if let Err(crate::store::StoreFailed) =
+                            ticket.settle(DeliveryDisposition::Handled)
+                        {
+                            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
+                        }
+                    }
                     if let MessageId::Job {
                         receipt: Some(receipt),
                         ..
@@ -3270,6 +3299,7 @@ async fn session_turn(
         )
         | None => false,
     };
+    let reminder = message.message_id.reminder();
     let follow = runner.follow.as_ref().filter(|_| route.follow);
     if message.is_slack_room()
         && matches!(
@@ -3450,18 +3480,14 @@ async fn session_turn(
                 class: error.category(),
                 error: &error
             );
-            if !is_follow && !is_space_wake && answer(driver, message, FAILURE_REPLY).await {
+            if !is_follow
+                && !is_space_wake
+                && !message.message_id.is_reoffered()
+                && answer(driver, message, FAILURE_REPLY).await
+            {
                 reply_delivered(MessageOutcome::Failed);
             }
-            return Ended {
-                // The outage that failed the check can still be on, and only this note reports it.
-                delivery: if failed_digest {
-                    crate::wake::DeliveryDisposition::Rejected
-                } else {
-                    crate::wake::DeliveryDisposition::Handled
-                },
-                ..Ended::failed(error.category())
-            };
+            return Ended::failed(error.category());
         }
     };
     let identifiers = IdSequence::for_session();
@@ -3488,21 +3514,29 @@ async fn session_turn(
                 threads,
             )
             .with_cancel(leg.cancel_signals());
-            let allowed = dekopon_shell::authorize_host_action(
+            let answer = dekopon_shell::authorize_host_action(
                 &leg,
                 crate::wake::DELIVER_WAKE_CAPABILITY,
                 serde_json::json!({}),
                 &tree,
             );
-            allowed.then_some(leg)
+            (answer, leg)
         };
         match runner
             .thread_owner
             .run(&runner.shell_threads, crate::threads::Work::Turn, authorize)
             .await
         {
-            Ok(Some(leg)) => leg,
-            Ok(None) => {
+            Ok((HostActionAnswer::Allowed, leg)) => leg,
+            Ok((HostActionAnswer::Unanswered { cause }, _)) => {
+                dekopon_core::warn_event!(
+                    event: "gateway_session_failed",
+                    class: "wake-delivery-authorization-unanswered",
+                    cause
+                );
+                return Ended::failed("wake-delivery-authorization-unanswered");
+            }
+            Ok((HostActionAnswer::Denied, _)) => {
                 tracing::info!(
                     event = "gateway_session_rejected",
                     reason = "wake-delivery-not-authorized",
@@ -3595,6 +3629,12 @@ async fn session_turn(
         }
         return MessageOutcome::Unauthorized.into();
     }
+    if let Some(text) = message.message_id.owed_post() {
+        return Ended {
+            delivery: post_failure(driver, message, text).await,
+            ..MessageOutcome::Failed.into()
+        };
+    }
     if let Some(waiting) = &message.waiting {
         message.tracking.absorb(waiting.tracking.clone());
     }
@@ -3624,6 +3664,7 @@ async fn session_turn(
             Err(crate::store::StoreFailed) => {
                 return Ended {
                     span_failure: Some("store"),
+                    delivery: DeliveryDisposition::Rejected,
                     ..MessageOutcome::Failed.into()
                 };
             }
@@ -4193,6 +4234,9 @@ async fn session_turn(
         visibility,
         sign,
     });
+    if let Some(note) = reminder {
+        progress.remind(note);
+    }
     // A digest reply is posted as text alone, so its turn offers no attachment sends.
     let attachments = ReplyAttachments::new(
         if is_digest {
@@ -4998,6 +5042,7 @@ async fn session_turn(
                             participant: participant.as_ref(),
                             seal_key: &seal_key,
                             deferred,
+                            delivery: unposted_reminder(&progress),
                         },
                     )
                     .await;
@@ -5011,7 +5056,10 @@ async fn session_turn(
                 error: &failure,
                 failure = failure.category()
             );
-            let terminal = if room_follow {
+            let offer_again = failure.never_ran() && message.message_id.is_reoffered();
+            let terminal = if offer_again {
+                Terminal::Silent
+            } else if room_follow {
                 Terminal::Failed(follow_failure(SESSION_TASK_REPLY))
             } else if is_follow {
                 Terminal::Silent
@@ -5046,7 +5094,11 @@ async fn session_turn(
                 stopped_by: None,
                 span_failure: delivery.failure(),
                 deferred,
-                delivery: crate::wake::DeliveryDisposition::Handled,
+                delivery: if offer_again {
+                    DeliveryDisposition::Rejected
+                } else {
+                    unposted_reminder(&progress)
+                },
             };
         }
     };
@@ -5195,6 +5247,7 @@ async fn session_turn(
                 participant: participant.as_ref(),
                 seal_key: &seal_key,
                 deferred,
+                delivery: unposted_reminder(&progress),
             },
         )
         .await;
@@ -5341,7 +5394,7 @@ async fn session_turn(
                 remember(runner, &key, StopCause::MaxSteps.notice());
             }
             (
-                if (is_follow && !room_follow) || is_space_wake {
+                if (is_follow && !room_follow) || (is_space_wake && reminder.is_none()) {
                     Terminal::Answered(OutboundReply::text(UNREPORTED_WORK_REPLY.to_owned()))
                 } else {
                     Terminal::Failed(UNREPORTED_WORK_REPLY.to_owned())
@@ -5473,6 +5526,7 @@ async fn session_turn(
         runner.pending_notices.lock().insert(key.clone(), notice);
     }
     let delivered = delivery.accepted();
+    let landed = delivery.may_have_landed();
     if delivered {
         reply_delivered(completed_outcome);
     }
@@ -5517,6 +5571,8 @@ async fn session_turn(
     .await;
     let stopped = matches!(delivery, Delivery::Stopped { .. });
     let turn_failure = outcome.as_ref().err().map(SessionError::category);
+    let model_away =
+        !progress.model_answered() && outcome.as_ref().is_err_and(SessionError::model_unavailable);
     let reply_failure = delivery.failure();
     attachments.finish(match (&outcome, delivery) {
         (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
@@ -5620,7 +5676,7 @@ async fn session_turn(
             stopped_by: None,
             span_failure: None,
             deferred,
-            delivery: crate::wake::DeliveryDisposition::Handled,
+            delivery: DeliveryDisposition::Handled,
         }
     } else {
         Ended {
@@ -5635,7 +5691,15 @@ async fn session_turn(
             // ask in, still names why the span is red.
             span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
             deferred,
-            delivery: crate::wake::DeliveryDisposition::Handled,
+            delivery: match reminder {
+                Some(note) if answered && !landed && !stopped => DeliveryDisposition::Unposted(
+                    crate::wake::reminder_text(note, UNDELIVERED_REPLY),
+                ),
+                Some(_) | None => match unposted_reminder(&progress) {
+                    DeliveryDisposition::Unposted(_) if model_away => DeliveryDisposition::Rejected,
+                    delivery => delivery,
+                },
+            },
         }
     }
 }
@@ -5925,6 +5989,13 @@ struct StoppedTurn<'a> {
     participant: Option<&'a SessionParticipant>,
     seal_key: &'a ConversationKey,
     deferred: Deferred,
+    delivery: DeliveryDisposition,
+}
+
+fn unposted_reminder(progress: &ProgressPolicy) -> DeliveryDisposition {
+    progress
+        .take_unposted_reminder()
+        .map_or(DeliveryDisposition::Handled, DeliveryDisposition::Unposted)
 }
 
 async fn stopped(
@@ -5940,6 +6011,7 @@ async fn stopped(
         participant,
         seal_key,
         mut deferred,
+        delivery,
     } = turn;
     slack_history::keep_reply(
         runner,
@@ -5963,6 +6035,7 @@ async fn stopped(
     }
     Ended {
         stopped_by: Some(by),
+        delivery,
         ..MessageOutcome::Cancelled.into()
     }
 }
@@ -6331,11 +6404,31 @@ pub(crate) async fn answer_outside_session(
 }
 
 async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> bool {
+    post(driver, message, text).await == Delivery::Delivered
+}
+
+async fn post(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> Delivery {
     message.tracking.set(Stage::Answering);
     let result = driver
         .reply(&message.reply, OutboundReply::text(bound_outbound(text)))
         .await;
-    Delivery::of(result) == Delivery::Delivered
+    Delivery::of(result)
+}
+
+async fn post_failure(
+    driver: &Arc<dyn ChatDriver>,
+    message: &InboundMessage,
+    text: &str,
+) -> DeliveryDisposition {
+    let posted = post(driver, message, text).await;
+    if posted == Delivery::Delivered {
+        reply_delivered(MessageOutcome::Failed);
+    }
+    if posted.may_have_landed() {
+        DeliveryDisposition::Handled
+    } else {
+        DeliveryDisposition::Rejected
+    }
 }
 
 #[derive(Debug, Error)]
@@ -6364,6 +6457,30 @@ pub enum SessionError {
 }
 
 impl SessionError {
+    fn model_unavailable(&self) -> bool {
+        use dekopon_model::error::InferenceErrorKind;
+        match self {
+            Self::Model(error) | Self::Prompt(PromptError::Model(error)) => match error.kind() {
+                InferenceErrorKind::Provider
+                | InferenceErrorKind::Transport
+                | InferenceErrorKind::Authentication
+                | InferenceErrorKind::RateLimited => true,
+                InferenceErrorKind::InvalidRequest
+                | InferenceErrorKind::Declined
+                | InferenceErrorKind::Protocol
+                | InferenceErrorKind::Attachment
+                | InferenceErrorKind::DeadlineExceeded
+                | InferenceErrorKind::Cancelled
+                | InferenceErrorKind::OverBudget => false,
+            },
+            Self::BrokerClient(_)
+            | Self::BrokerLeg(_)
+            | Self::TransportId(_)
+            | Self::ModelCredential(_)
+            | Self::Prompt(_) => false,
+        }
+    }
+
     pub fn category(&self) -> &'static str {
         match self {
             Self::BrokerClient(_) => "broker-client",

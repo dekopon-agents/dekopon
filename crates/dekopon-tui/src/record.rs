@@ -55,7 +55,8 @@ impl From<&CapabilityCallResult> for CallOutcome {
                 status: status.get(),
                 stderr: stderr.clone(),
             },
-            CapabilityCallResult::Denied { reason } => Self::Denied(reason.clone()),
+            CapabilityCallResult::Denied { reason }
+            | CapabilityCallResult::Unanswered { reason } => Self::Denied(reason.clone()),
             CapabilityCallResult::Failed { error, .. } => Self::Failed(error.clone()),
             CapabilityCallResult::NotFound => Self::NotFound,
         }

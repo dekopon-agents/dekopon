@@ -137,7 +137,7 @@ fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option
             None
         }
         Ok(wake::TickEnd {
-            result: wake::TickResult::Rearmed | wake::TickResult::Cut | wake::TickResult::Gone,
+            result: wake::TickResult::Rearmed | wake::TickResult::Skipped | wake::TickResult::Gone,
             ..
         }) => None,
         Err(error) => {
@@ -669,7 +669,7 @@ impl Gateway {
                 },
                 // take_due holds the state lock across its commit, so even next_at must wait.
                 Some(store) = async {
-                    let store = self.runner.wakes.as_ref()?;
+                    let store = self.runner.offers()?;
                     let at = store.next_at()?;
                     if let Ok(delay) = at.duration_since(SystemTime::now()) {
                         tokio::time::sleep(delay).await;
@@ -730,14 +730,7 @@ impl Gateway {
                     }
                 },
                 Some(arrived) = arrivals.recv() => match arrived {
-                    jobs::Arrived::Finished(message) => {
-                        let generation = self.active.load();
-                        if answers(&generation, &message) && self.drivers.contains_key(&message.transport) {
-                            self.start_session(&mut sessions, &generation, message);
-                        } else if let Some(notice) = jobs::Notice::of(&message) {
-                            notice.record("dropped");
-                        }
-                    }
+                    jobs::Arrived::Finished(message, ticket) => self.start_notice(&mut sessions, message, ticket),
                     jobs::Arrived::Asked(question) => self.start_question(&mut sessions, question),
                 },
                 event = receiver.recv(), if controls.len() < crate::INBOUND_BUFFER => {
@@ -799,7 +792,7 @@ impl Gateway {
             }
         }
 
-        if let Some(store) = &self.runner.wakes {
+        if let Some(store) = self.runner.offers() {
             store.stop_checks();
         }
         self.runner.gate.close_line();
@@ -1608,31 +1601,60 @@ impl Gateway {
     }
 
     fn start_job_notice(&self, sessions: &mut JoinSet<()>, notice: wake::JobNotice) {
-        let wake::JobNotice { row, ticket } = notice;
-        let Some(anchor) = wake::Anchor::restored(row.anchor) else {
+        let wake::JobNotice { report, ticket } = notice;
+        let job = match report {
+            wake::JobReport::Finished(job) => {
+                self.start_notice(sessions, job.message(), Some(ticket));
+                return;
+            }
+            wake::JobReport::Restored(job) => job,
+        };
+        let row = &job.row;
+        let Some(anchor) = &job.anchor else {
             sessions.spawn(async move {
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             });
             return;
         };
-        let deadline = humantime::format_rfc3339_seconds(
-            std::time::UNIX_EPOCH + Duration::from_millis(row.deadline_ms),
-        );
-        let message = anchor.job_inbound(
-            row.id,
-            format!(
-                "[gateway: job {} was interrupted by a gateway restart before it finished; its deadline was {deadline}]\n{}",
-                row.id, row.script_head
+        let headline = match row.phase {
+            crate::store::JobPhase::Running => {
+                let deadline = humantime::format_rfc3339_seconds(
+                    std::time::UNIX_EPOCH + Duration::from_millis(row.deadline_ms),
+                );
+                format!(
+                    "job {} was interrupted by a gateway restart before it finished; its deadline was {deadline}",
+                    row.id
+                )
+            }
+            crate::store::JobPhase::Ended => format!(
+                "job {} ended, but the gateway restarted before it could tell you; its output is gone",
+                row.id
             ),
+        };
+        let mut message = anchor.job_inbound(
+            row.id,
+            format!("[gateway: {headline}]\n{}", row.script_head),
             None,
         );
+        job.withdrawal.covers(&mut message);
+        self.start_notice(sessions, message, Some(ticket));
+    }
+
+    fn start_notice(
+        &self,
+        sessions: &mut JoinSet<()>,
+        message: InboundMessage,
+        ticket: Option<wake::DeliveryTicket>,
+    ) {
         let generation = self.active.load();
         if answers(&generation, &message) && self.drivers.contains_key(&message.transport) {
-            self.start_session_with_ticket(sessions, &generation, message, None, Some(ticket));
-        } else {
-            if let Some(notice) = jobs::Notice::of(&message) {
-                notice.record("dropped");
-            }
+            self.start_session_with_ticket(sessions, &generation, message, None, ticket);
+            return;
+        }
+        if let Some(notice) = jobs::Notice::of(&message) {
+            notice.record("dropped");
+        }
+        if let Some(ticket) = ticket {
             sessions.spawn(async move {
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             });
