@@ -1,6 +1,6 @@
 use dekopon_agent::prompt::Question;
 use dekopon_core::AgentId;
-use dekopon_process::CancelSignal;
+use dekopon_process::{CancelHandle, CancelSignal};
 
 use super::{
     AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
@@ -25,7 +25,10 @@ pub(crate) struct Pending {
 }
 
 pub(super) enum State {
-    Posting(Box<Pending>),
+    Posting {
+        task: Box<Pending>,
+        stop: CancelHandle,
+    },
     Open {
         timestamp: String,
         task: Box<Pending>,
@@ -191,14 +194,13 @@ impl SlackReplier {
             body["thread_ts"] = json!(thread);
         }
         let key = format!("{channel_id}:{source}");
+        let (stop, stopped) = CancelSignal::pair();
         self.questions
             .lock()
-            .insert(key.clone(), State::Posting(task));
-        // A stop closes the pending entry instead of cancelling the send, which may already have
-        // reached Slack with live buttons.
-        let posted = self
-            .post_message(channel_id, &body, &CancelSignal::never())
-            .await;
+            .insert(key.clone(), State::Posting { task, stop });
+        // A stop ends only the waits between tries: a try already on its way may reach Slack with
+        // live buttons, so it is followed to its end and the closed entry has it edited.
+        let posted = self.post_message(channel_id, &body, &stopped).await;
         let cancelled = {
             let mut questions = self.questions.lock();
             let state = questions.take(&key);
@@ -209,7 +211,7 @@ impl SlackReplier {
                         && let Some(state) = state
                     {
                         let kept = match state {
-                            State::Posting(task) => State::Unconfirmed(task),
+                            State::Posting { task, .. } => State::Unconfirmed(task),
                             State::Open { .. }
                             | State::Unconfirmed(_)
                             | State::Stopped
@@ -221,7 +223,7 @@ impl SlackReplier {
                 }
             };
             match state {
-                Some(State::Posting(task)) => {
+                Some(State::Posting { task, .. }) => {
                     questions.insert(key, State::Open { timestamp, task });
                     None
                 }
@@ -248,7 +250,9 @@ impl SlackReplier {
         let mut edits = None;
         for (_, state) in &mut self.questions.lock().entries {
             let task = match state {
-                State::Posting(task) | State::Open { task, .. } | State::Unconfirmed(task) => task,
+                State::Posting { task, .. }
+                | State::Open { task, .. }
+                | State::Unconfirmed(task) => task,
                 State::Stopped | State::Closed => continue,
             };
             if !request.is_from(&task.subject, &task.conversation)
@@ -257,15 +261,21 @@ impl SlackReplier {
                 continue;
             }
             let edits = edits.get_or_insert_with(Vec::new);
-            *state = if let State::Open { timestamp, task } = state {
-                edits.push(closed(
-                    &task.conversation.id.to_ascii_uppercase(),
-                    timestamp,
-                    CANCELLED,
-                ));
-                State::Closed
-            } else {
-                State::Stopped
+            *state = match state {
+                State::Open { timestamp, task } => {
+                    edits.push(closed(
+                        &task.conversation.id.to_ascii_uppercase(),
+                        timestamp,
+                        CANCELLED,
+                    ));
+                    State::Closed
+                }
+                State::Posting { stop, .. } => {
+                    stop.cancel();
+                    State::Stopped
+                }
+                State::Unconfirmed(_) => State::Stopped,
+                State::Stopped | State::Closed => continue,
             };
         }
         edits
@@ -283,7 +293,7 @@ impl SlackReplier {
                     *timestamp == press.timestamp && press.answers(task)
                 }
                 Some(State::Unconfirmed(task)) => press.answers(task),
-                Some(State::Posting(_) | State::Closed) => false,
+                Some(State::Posting { .. } | State::Closed) => false,
                 Some(State::Stopped) | None => true,
             };
             if !takes {
@@ -299,7 +309,7 @@ impl SlackReplier {
                         message: None,
                     });
                 }
-                Some(State::Posting(_) | State::Closed) | None => None,
+                Some(State::Posting { .. } | State::Closed) | None => None,
             }
         };
         let Some(task) = task.filter(|task| {
