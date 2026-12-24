@@ -119,7 +119,7 @@ x509-parser = { version = "0.18.1", default-features = false }
 #   Cargo.toml wasmtime, wit-bindgen, and the seven examples/providers/*/Cargo.toml wit-bindgen pins
 #   dekopon-provider-sdk-testkit and dekopon-broker-host: their exact wasmparser pins,
 #                                the version wit-bindgen's wit-component uses
-#   ci/toolchain.env               wasm-tools and wkg, with their sha256
+#   ci/toolchain.env               wasm-tools, with its sha256
 #   deny.toml [[skip]]             wasm-encoder / wasmparser / wit-parser versions
 # then rebuild every examples/providers/*.wasm on the pinned CI image.
 # wit-bindgen's generated code must agree with the wasm-tools CLI and with Wasmtime's component
