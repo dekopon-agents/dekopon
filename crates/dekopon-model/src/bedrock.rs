@@ -128,7 +128,9 @@ impl BedrockClient {
             .post(&url)
             .header("content-type", "application/json")
             .body(reqwest::Body::wrap(
-                SliceBody::new(&chunks).map_err(TransportFailure::Body)?,
+                SliceBody::new(&chunks)
+                    .map_err(TransportFailure::Body)?
+                    .marking(&progress.request),
             ));
         let access;
         let session;
@@ -191,7 +193,7 @@ async fn credentials(
 }
 
 async fn payload_hash(chunks: &[Chunk]) -> Result<String, TransportFailure> {
-    let mut body = SliceBody::new(chunks).map_err(TransportFailure::Body)?;
+    let mut body = SliceBody::untracked(chunks).map_err(TransportFailure::Body)?;
     let mut hash = Sha256::new();
     while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
         if let Some(data) = frame.map_err(TransportFailure::Body)?.data_ref() {

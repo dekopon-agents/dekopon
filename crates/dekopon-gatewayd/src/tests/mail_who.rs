@@ -5,7 +5,7 @@ use crate::{
         Children,
         tests::{SUBJECT, direct, route, routes},
     },
-    control::tests::{ISSUER, RSA_FIXTURE, key_list, verifier},
+    control::tests::{ISSUER, RSA_FIXTURE, key_list, stores, verifier},
     gateway::CurrentGeneration,
     session::{MailRoom, run_session_serving},
     store::MailAddress,
@@ -202,7 +202,7 @@ impl Rig {
         let app = crate::control::router(
             generation.clone(),
             verifier(&jwks, &format!("https://{gateway}")),
-            None,
+            stores(None),
             room.clone(),
             (Arc::clone(&calls), Arc::clone(&children)),
         )
