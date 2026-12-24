@@ -23,7 +23,7 @@ pub(crate) const HELP: &str = "wake COMMAND
 
 WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
 
-The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. It skips any it missed.
+The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
 SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other exit wakes you with the error, so let a failed read through: hidden behind `exit 1`, it waits in silence until the time runs out. The script runs once now, and one that fails isn't set. A watch that's already ready prints its result and isn't set either. For a pull request's checks:
 
