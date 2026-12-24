@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Fetch exact standalone provider release assets for tests, packaging, or image staging.
-# Each provider pins its own release tag, checksum, and size below.
-# Source and generated Wasm are intentionally not tracked in the Dekopon core repository.
+# Provide the provider components that tests, packaging, or image staging read and Git does not track.
+# Each standalone provider pins its own release tag, checksum, and size below.
+# The gateway's own two providers build from this checkout, only when an input is newer than the component.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 DESTINATION [jsonplaceholder|gh|follow ...]" >&2
+  echo "usage: $0 DESTINATION [jsonplaceholder|gh|follow|gateway-actions|gateway-control ...]" >&2
   exit 2
 fi
 
@@ -18,20 +18,24 @@ tracked=$(git -C "$root" ls-files -- \
   examples/providers/jsonplaceholder-provider.wasm.sha256 \
   examples/providers/gh examples/providers/gh-provider.wasm \
   examples/providers/gh-provider.wasm.sha256 \
-  examples/providers/follow-provider.wasm examples/providers/follow-provider.wasm.sha256)
+  examples/providers/follow-provider.wasm examples/providers/follow-provider.wasm.sha256 \
+  examples/providers/gateway-actions-provider.wasm examples/providers/gateway-control-provider.wasm)
 [[ -z "$tracked" ]] || {
   echo 'error: standalone provider source or generated Wasm is tracked in core:' >&2
   printf '%s\n' "$tracked" >&2
   exit 1
 }
 if [[ ${#providers[@]} -eq 0 ]]; then
-  providers=(jsonplaceholder gh follow)
+  providers=(jsonplaceholder gh follow gateway-actions gateway-control)
 fi
 
 seen=' '
+released=()
+built=()
 for provider in "${providers[@]}"; do
   case "$provider" in
-    jsonplaceholder|gh|follow) ;;
+    jsonplaceholder|gh|follow) released+=("$provider") ;;
+    gateway-actions|gateway-control) built+=("$provider") ;;
     *)
       echo "error: unknown external provider: $provider" >&2
       exit 2
@@ -178,11 +182,72 @@ publish_provider() {
   mv -f -- "$component_temp" "$destination/$asset"
 }
 
+# Put the pinned wasm-tools on PATH for build.sh when the machine has another version or none.
+use_pinned_wasm_tools() {
+  # shellcheck source=/dev/null
+  source "$root/ci/toolchain.env"
+  local installed="$root/target/component-tools/wasm-tools-$WASM_TOOLS_VERSION"
+  local pinned="wasm-tools $WASM_TOOLS_VERSION"
+  if [[ "$(wasm-tools --version 2>/dev/null) " == "$pinned "* ]]; then
+    return
+  fi
+  if [[ "$("$installed/wasm-tools" --version 2>/dev/null) " != "$pinned "* ]]; then
+    local platform expected
+    case "$(uname -s)-$(uname -m)" in
+      Linux-x86_64) platform=x86_64-linux expected=$WASM_TOOLS_SHA256 ;;
+      Linux-aarch64) platform=aarch64-linux expected=$WASM_TOOLS_SHA256_AARCH64_LINUX ;;
+      Darwin-arm64) platform=aarch64-macos expected=$WASM_TOOLS_SHA256_AARCH64_MACOS ;;
+      # build.sh names the version to install.
+      *) return ;;
+    esac
+    local archive="wasm-tools-$WASM_TOOLS_VERSION-$platform.tar.gz"
+    curl --user-agent dekopon-fixture-fetch --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+      "https://github.com/bytecodealliance/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/$archive" \
+      --output "$work/$archive"
+    local actual
+    actual=$(digest_of "$work/$archive")
+    [[ "$actual" == "$expected" ]] || {
+      echo "error: $archive digest mismatch: expected $expected, got $actual" >&2
+      exit 1
+    }
+    mkdir -p "$work/wasm-tools" "$installed"
+    tar -xzf "$work/$archive" -C "$work/wasm-tools" --strip-components 1
+    install -m 0755 "$work/wasm-tools/wasm-tools" "$installed/wasm-tools"
+  fi
+  PATH="$installed:$PATH"
+}
+
+build_provider() {
+  local provider=$1
+  local directory="$root/examples/providers/$provider"
+  local component="$directory-provider.wasm"
+  local changed=missing
+  if [[ -f "$component" ]]; then
+    # Wider than what the build reads; Cargo settles whether a newer file changes anything.
+    changed=$(find "$directory" "$root/crates" "$root/Cargo.toml" "$root/rust-toolchain.toml" \
+      "$root/ci/toolchain.env" "$root/examples/providers/build-component.sh" \
+      -path "$directory/target" -prune -o -newer "$component" -print -quit)
+  fi
+  if [[ -n "$changed" ]]; then
+    use_pinned_wasm_tools
+    "$directory/build.sh"
+  else
+    printf '%s is up to date\n' "$component"
+  fi
+  if [[ ! "$component" -ef "$destination/$provider-provider.wasm" ]]; then
+    install -m 0644 "$component" "$destination/$provider-provider.wasm"
+  fi
+}
+
 # Do not change the destination until every requested asset has downloaded and verified.
-for provider in "${providers[@]}"; do
+# Bash 3.2, macOS's own, calls an empty array unbound.
+for provider in ${released[@]+"${released[@]}"}; do
   fetch_provider "$provider"
 done
 mkdir -p "$destination"
-for provider in "${providers[@]}"; do
+for provider in ${released[@]+"${released[@]}"}; do
   publish_provider "$provider"
+done
+for provider in ${built[@]+"${built[@]}"}; do
+  build_provider "$provider"
 done

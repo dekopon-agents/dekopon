@@ -63,7 +63,7 @@ jobs:
           set -euo pipefail
           spec=$(python3 -c 'import tomllib; p = tomllib.load(open(".cargo/wasmtime-optimization.toml", "rb"))["patch"]["crates-io"]["wasmtime"]; print("git+" + p["git"] + "?rev=" + p["rev"] + "#wasmtime")')
           cargo --config .cargo/wasmtime-optimization.toml tree --locked -p "$spec"
-      - name: Fetch exact standalone-provider test fixtures
+      - name: Fetch released provider fixtures and build the gateway's two
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Test optimized broker and component host
         run: cargo --config .cargo/wasmtime-optimization.toml test --locked -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd --all-features

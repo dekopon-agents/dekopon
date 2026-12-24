@@ -26,6 +26,8 @@ FIXTURE_ENV = {
     "DEKOPON_TEST_ASSET_WASM": "examples/providers/http-probe-provider.wasm",
 }
 EXTERNAL_FIXTURES = {"follow", "gh", "jsonplaceholder"}
+BUILT_FIXTURES = {f"examples/providers/{name}-provider.wasm" for name in ("gateway-actions", "gateway-control")}
+FETCH_COMMAND = "ci/fetch-external-provider-components.sh examples/providers"
 PROFILE_ENV = (
     "RUST_TEST_THREADS", "RUSTUP_TOOLCHAIN", "RUSTC", "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
@@ -219,8 +221,13 @@ def fixtures(root, broker):
     expected_assets = {f"{provider}-provider.wasm" for provider in EXTERNAL_FIXTURES}
     if len(pins) != len(expected_assets) or {asset for asset, _ in pins} != expected_assets:
         raise ProfileError(f"expected one digest for every CI provider fixture in {fetch_script}")
+    checked = len(errors)
     for asset, pin in pins:
         check(asset, root / "examples/providers" / asset, pin)
+    for name in sorted(BUILT_FIXTURES):
+        check(Path(name).name, root / name)
+    if len(errors) > checked:
+        errors.append(f"run {FETCH_COMMAND}")
 
     bash_path = shutil.which("bash")
     bash = None
@@ -748,7 +755,7 @@ def parser():
     cli = argparse.ArgumentParser(
         description="Inventory and time Dekopon's native Rust test harnesses from the workspace root.",
         epilog="Requires Python 3.11 or later. Use the pinned Rust toolchain, Bash 5.2 on PATH, and run "
-               "ci/fetch-external-provider-components.sh examples/providers. "
+               f"{FETCH_COMMAND}. "
                "Cargo keeps the workspace's target directory and compiler cache settings. "
                "The profiler installs a host Cargo runner for each invocation.")
     modes = cli.add_subparsers(dest="command", required=True)
