@@ -6,7 +6,7 @@ use std::{
 use dekopon_agent::{
     BrokerLeg, IdSequence, current_trace_parent,
     prompt::ReviewProgress,
-    wake::{WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, Conversation, TraceParent, Trigger,
@@ -44,13 +44,11 @@ const WHATSAPP_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) fn space_wake(message: &InboundMessage) -> bool {
     message.subject.name().principal_kind() == dekopon_core::PrincipalKind::Space
         && match message.message_id {
-            MessageId::Wake { .. } => true,
+            MessageId::Wake { .. } | MessageId::Subagent { .. } | MessageId::Job { .. } => true,
             MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
-            | MessageId::Follow(..)
-            | MessageId::Subagent { .. }
-            | MessageId::Job { .. } => false,
+            | MessageId::Follow(..) => false,
         }
 }
 
@@ -217,11 +215,24 @@ impl Anchor {
     }
 
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        self.same_chat(other) && self.subject == other.subject
+    }
+
+    pub(crate) fn same_chat(&self, other: &Self) -> bool {
         self.agent == other.agent
             && self.transport == other.transport
-            && self.subject == other.subject
             && self.conversation.container == other.conversation.container
             && self.conversation.id == other.conversation.id
+    }
+
+    pub(crate) const fn is_direct_message(&self) -> bool {
+        use dekopon_broker_protocol::ConversationKind;
+        match self.conversation.kind {
+            ConversationKind::DirectMessage => true,
+            ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel
+            | ConversationKind::Thread => false,
+        }
     }
 
     #[cfg(test)]
@@ -256,6 +267,11 @@ impl Anchor {
             level: route.claim_level(),
             room: SlackRoom::of(message),
         })
+    }
+
+    pub(crate) fn unstored(mut self) -> Self {
+        self.durability = Durability::Memory;
+        self
     }
 
     pub(crate) const fn durability(&self) -> Durability {
@@ -398,6 +414,7 @@ impl Anchor {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Default::default(),
         }
     }
@@ -641,14 +658,18 @@ impl SessionWakes {
                 .with_cancel_signal(invitation.signal.clone())
                 .with_send_gate(invitation.gate.clone());
         }
-        if let Some((jobs, limits)) = self.job_control.as_ref() {
+        let run = self
+            .job_control
+            .as_ref()
+            .map(|(jobs, limits)| (crate::jobs::ReadOnlyRun::begin(Arc::clone(jobs)), limits));
+        if let Some((run, limits)) = &run {
             leg = leg.with_job_control(Arc::new(
                 crate::jobs::JobContext::from_probe(
-                    Arc::clone(jobs),
+                    run,
                     anchor.clone(),
                     self.broker.clone(),
                     self.runtime.clone(),
-                    *limits,
+                    **limits,
                     self.turn_received_at,
                 )
                 .with_invitation(self.invitation.clone())
@@ -797,15 +818,20 @@ impl WakeRegistrar for SessionWakes {
         Ok(summary)
     }
 
-    fn list(&self) -> Vec<WakeSummary> {
-        self.store.list_for(
+    fn list(&self) -> WakeList {
+        let summaries = self.store.list_for(
             &self.anchor,
             self.space_access
                 .then(|| self.anchor.as_space())
                 .flatten()
                 .as_ref(),
             SystemTime::now(),
-        )
+        );
+        if self.anchor.is_direct_message() {
+            WakeList::AllChats(summaries)
+        } else {
+            WakeList::ThisChat(summaries)
+        }
     }
 
     fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
@@ -878,18 +904,23 @@ pub(crate) fn run_tick(
     TickEnd { wake, result }
 }
 
-pub(crate) fn digest_reply(text: &str) -> String {
+pub(crate) fn digest_reply(text: &str, limit: Option<&str>) -> String {
     const MAXIMUM: usize = 1_900;
     const MARKER: &str = "\n[truncated]";
+    if let Some(line) = limit {
+        let room = MAXIMUM.saturating_sub(line.len() + "\n\n".len());
+        return dekopon_agent::prompt::line_under(&digest_text(text, room, MARKER), line);
+    }
+    digest_text(text, MAXIMUM, MARKER)
+}
+
+fn digest_text(text: &str, maximum: usize, marker: &str) -> String {
     let escaped = text.replace('<', "&lt;").replace('>', "&gt;");
-    if escaped.len() <= MAXIMUM {
+    if escaped.len() <= maximum {
         return escaped;
     }
-    let mut end = MAXIMUM - MARKER.len();
-    while !escaped.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{MARKER}", &escaped[..end])
+    let end = escaped.floor_char_boundary(maximum.saturating_sub(marker.len()));
+    format!("{}{marker}", &escaped[..end])
 }
 
 pub(crate) fn fired_text(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> String {

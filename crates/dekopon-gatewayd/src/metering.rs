@@ -489,7 +489,7 @@ impl ChatModel for ChatProviderGovernor {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        let seen = self.seen.swap(messages.len(), Ordering::Relaxed);
+        let seen = self.seen.load(Ordering::Relaxed);
         let fresh = messages.get(seen..).unwrap_or(messages);
         let estimate = Estimate::from_sizes(
             Sizes {
@@ -535,8 +535,10 @@ impl ChatModel for ChatProviderGovernor {
         if let Ok(AssistantTurn {
             usage: Some(usage), ..
         }) = &result
+            && usage.input_tokens.is_some()
         {
             self.hint.observe(usage);
+            self.seen.store(messages.len(), Ordering::Relaxed);
         }
         result
     }
@@ -968,6 +970,97 @@ mod tests {
             InferenceError::OverBudget(ref refusal) if refusal.retry == Retry::Never
         ));
         assert_eq!(inner.emitted(), 0);
+    }
+
+    #[test]
+    fn a_call_after_a_refused_one_still_counts_everything_the_refused_one_added() {
+        use dekopon_model::model::Spending;
+
+        struct ReportsOnce(AtomicUsize);
+        impl ChatModel for ReportsOnce {
+            fn complete(
+                &self,
+                _: &[ModelMessage],
+                _: &[ModelTool],
+                _: &CompletionOptions,
+                _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+            ) -> Result<AssistantTurn, InferenceError> {
+                let first = self.0.fetch_add(1, Ordering::Relaxed) == 0;
+                Ok(turn(first.then(|| ModelUsage {
+                    input_tokens: Some(50_000),
+                    output_tokens: Some(0),
+                    ..ModelUsage::default()
+                })))
+            }
+        }
+
+        let meter = metering(LIMIT);
+        let model = governed(Arc::new(ReportsOnce(AtomicUsize::new(0))), &meter);
+        let ask = |messages: &[ModelMessage], spending| {
+            model.complete(
+                messages,
+                &[],
+                &CompletionOptions::default().with_spending(spending),
+                &mut |_| ControlFlow::Continue(()),
+            )
+        };
+        let mut messages = vec![ModelMessage::user("review")];
+        ask(&messages, Spending::WithinBudget).unwrap();
+        messages.push(ModelMessage::user("x".repeat(120_000)));
+        let Err(InferenceError::OverBudget(refusal)) = ask(&messages, Spending::WithinBudget)
+        else {
+            panic!("the second call does not fit")
+        };
+        messages.push(ModelMessage::user("wrap up"));
+        ask(&messages, Spending::PastLimit).unwrap();
+        let input = refusal.requested.0 - super::tests::model().output_reserve().0;
+        assert!(used(&meter) >= 50_000 + input, "{} {input}", used(&meter));
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_call_past_the_limit_is_charged_and_not_refused() {
+        use dekopon_model::{
+            blocking::BlockingModel, inference::ModelClient, model::Spending, openai::OpenAiClient,
+        };
+        use dekopon_test_support::LoopbackServer;
+
+        let server = LoopbackServer::sequence(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"found\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9}}\n\n",
+                "data: [DONE]\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ]);
+        let timeout = Duration::from_secs(30);
+        let client = OpenAiClient::new(server.url(), "fixture", None, timeout, &[]).unwrap();
+        let inner = BlockingModel::new(
+            Arc::new(ModelClient::OpenAiCompatible(client)),
+            tokio::runtime::Handle::current(),
+            tokio::sync::watch::channel(false).1,
+            timeout,
+        );
+        let meter = metering(10);
+        let model = governed(Arc::new(inner), &meter);
+        let turn = tokio::task::spawn_blocking(move || {
+            model.complete(
+                &[ModelMessage::user("wrap up")],
+                &[],
+                &CompletionOptions::default().with_spending(Spending::PastLimit),
+                &mut |_| ControlFlow::Continue(()),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(turn.content.as_deref(), Some("found"));
+        assert!(used(&meter) >= 109);
+        assert_eq!(server.recorded().len(), 2);
+        server.join();
     }
 
     #[tokio::test(start_paused = true)]

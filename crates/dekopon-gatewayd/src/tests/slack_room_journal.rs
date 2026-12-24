@@ -1478,9 +1478,6 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => panic!("unexpected broker request {observed:?}"),
         }
     }
@@ -5063,7 +5060,7 @@ async fn a_job_notice_can_send_its_room_images_without_importing_the_room() {
     ] {
         let directory = temporary();
         let journal = temporary();
-        let (broker, _) = stub_with_host_actions(
+        let (broker, _) = stub_broker_assets(
             directory.path(),
             [alice()]
                 .into_iter()
@@ -5075,7 +5072,6 @@ async fn a_job_notice_can_send_its_room_images_without_importing_the_room() {
                 .chain(send(1))
                 .chain(send(2))
                 .collect(),
-            FIXTURE_JOB_ACTIONS,
         )
         .await;
         let models = ModelScript::new([

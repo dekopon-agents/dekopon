@@ -5,7 +5,7 @@ use crate::{
         InferenceError, InferenceErrorKind, ProtocolFailure, RateLimitError, TransportFailure,
     },
     http::StreamEnd,
-    model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool},
+    model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool, Spending},
     openai::OpenAiClient,
     stream::{ModelText, TurnEvent},
 };
@@ -41,15 +41,17 @@ pub enum AttemptOutcome {
 
 impl CallBudget<'_> {
     pub(crate) fn admit(&self, options: &CompletionOptions) -> Result<Admission, InferenceError> {
-        self.metering
-            .admit(
-                Call {
-                    effort: options.effort,
-                    ..self.call.clone()
-                },
-                self.estimate,
-            )
-            .map_err(InferenceError::OverBudget)
+        let call = Call {
+            effort: options.effort,
+            ..self.call.clone()
+        };
+        match options.spending {
+            Spending::WithinBudget => self
+                .metering
+                .admit(call, self.estimate)
+                .map_err(InferenceError::OverBudget),
+            Spending::PastLimit => Ok(self.metering.admit_past_limit(call, self.estimate)),
+        }
     }
 }
 
@@ -300,17 +302,18 @@ impl ModelClient {
     ) -> Result<AssistantTurn, InferenceError> {
         let mut backoffs = [2, 5].into_iter().map(Duration::from_secs);
         let mut retry: Option<Retry> = None;
+        let options = request.options;
         loop {
             let attempt_control = control.for_attempt(retry.as_ref().map(|retry| retry.deadline));
             let admission = budget
                 .as_ref()
-                .map(|budget| budget.admit(request.options))
+                .map(|budget| budget.admit(options))
                 .transpose()?;
-            let mut emitted_text = false;
+            let mut received_text = false;
             let mut forward = |event: TurnEvent| {
                 match &event {
                     TurnEvent::TextDelta(text) => {
-                        emitted_text = true;
+                        received_text = true;
                         if let Some(admission) = &admission {
                             admission.observe_text(text.len());
                         }
@@ -363,7 +366,7 @@ impl ModelClient {
                     control.check()?;
                     return Err(retry.map_or(InferenceError::DeadlineExceeded, |retry| retry.cause));
                 }
-                Err(error) if emitted_text => return Err(error),
+                Err(error) if received_text && options.shows_live_text() => return Err(error),
                 Err(error) => error,
             };
             let Some(delay) = retry_delay(&error, attempt.stream) else {
@@ -390,6 +393,10 @@ impl ModelClient {
             }
             let deadline = (retry.map_or(now + RETRY_BUDGET, |retry| retry.deadline) + delay)
                 .min(control.deadline());
+            // An answering retry may outlive the limit, so a later failure can find it already spent.
+            if now >= deadline {
+                return Err(error);
+            }
             if observe(TurnEvent::Retrying { deadline }).is_break() {
                 return Err(InferenceError::Cancelled);
             }

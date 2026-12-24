@@ -21,9 +21,9 @@ use crate::{
     progress::FooterTemplates,
     session::{ModelFactory, SessionError, SessionRunner, SharedModel, run_session},
     tests::{
-        DISCORD_CHANNEL, FIXTURE_JOB_ACTIONS, HttpMock, answer, discord, discord_handler,
-        host_action_responses, listings, message, model_config, route, runner_with, script_call,
-        slack, slack_handler, spawn_http_mock, temporary,
+        DISCORD_CHANNEL, HttpMock, answer, discord, discord_handler, listings, message,
+        model_config, route, runner_with, script_call, slack, slack_handler, spawn_http_mock,
+        stub_broker, temporary,
     },
     transport::{Arrival, ChatDriver, ChatTransport as _, InboundMessage, MessageId, ReplyTarget},
 };
@@ -249,10 +249,9 @@ impl Fixture {
     }
 
     async fn runner(&self, models: &Arc<Paced>, turns: usize) -> Arc<SessionRunner> {
-        let (broker, _requests) = host_action_responses(
+        let (broker, _requests) = stub_broker(
             self.directory.path(),
             listings(turns + 4, &["cli-probe.upper"]),
-            FIXTURE_JOB_ACTIONS,
         )
         .await;
         let mut runner = runner_with(broker, Arc::new(PacedFactory(Arc::clone(models))), 4);

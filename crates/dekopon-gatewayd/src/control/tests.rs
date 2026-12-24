@@ -1715,7 +1715,7 @@ async fn a_signed_message_needs_only_its_owners_scope_and_a_steer_interrupts_the
         listener.message(&sender, "1", message.clone()).await,
         (
             409,
-            "the subagent in job 1 has finished; job 1 is still running".into()
+            "the subagent in job 1 has finished or is writing its last reply; job 1 is still running".into()
         )
     );
     job.stop().await;

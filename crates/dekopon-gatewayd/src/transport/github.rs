@@ -302,6 +302,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         native_group: None,
         constituents: Vec::new(),
         earlier: Vec::new(),
+        waiting: None,
         tracking: Default::default(),
     };
     let (permit, ticket, receiver) = {

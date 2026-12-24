@@ -58,13 +58,6 @@ pub(crate) fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::R
     }
 }
 
-fn generation_response(reply: Generation) -> ResponseEnvelope {
-    ResponseEnvelope {
-        api_version: ProtocolVersion::V1Alpha3,
-        response: dekopon_broker_protocol::BrokerResponse::Generation(reply),
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct MappedPeer {
     pub context: AuthenticatedContext,
@@ -384,7 +377,6 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
         ProtocolError::UnknownAssetIndex => "unknown-asset-index",
         ProtocolError::UnreferencedAsset => "unreferenced-asset",
         ProtocolError::DuplicateAssetRow => "duplicate-asset-row",
-        ProtocolError::InvalidGenerationDigest => "invalid-generation-digest",
     }
 }
 
@@ -536,11 +528,7 @@ async fn handle(
     };
     let management_request = matches!(
         request.request,
-        BrokerRequest::ManageSpools { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
-            | BrokerRequest::ObserveGeneration
+        BrokerRequest::ManageSpools { .. } | BrokerRequest::ObserveGeneration
     );
     if management_request != (request.api_version == ProtocolVersion::V1Alpha3) {
         return refuse_invalid_claim(&mut stream, limits).await;
@@ -960,22 +948,17 @@ async fn handle(
             },
             Err(error) => ResponseEnvelope::error(ERROR_STORAGE_IO, error.to_string()),
         },
-        BrokerRequest::PrepareGeneration { digest } => generation_response(match coordination {
-            Some(owner) => owner.prepare(&digest, uid).await,
-            None => crate::refused_generation(&digest),
-        }),
-        BrokerRequest::CommitGeneration { digest } => generation_response(match coordination {
-            Some(owner) => owner.commit(&digest, uid),
-            None => crate::refused_generation(&digest),
-        }),
-        BrokerRequest::AbortGeneration { digest } => generation_response(match coordination {
-            Some(owner) => owner.abort(&digest, uid),
-            None => crate::refused_generation(&digest),
-        }),
-        BrokerRequest::ObserveGeneration => generation_response(match coordination {
-            Some(owner) => owner.state.lock().generation(GenerationOutcome::Active),
-            None => crate::refused_generation(""),
-        }),
+        BrokerRequest::ObserveGeneration => ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha3,
+            response: dekopon_broker_protocol::BrokerResponse::Generation(match coordination {
+                Some(owner) => owner.observed(),
+                None => Generation {
+                    digest: String::new(),
+                    files: Vec::new(),
+                    outcome: GenerationOutcome::Refused,
+                },
+            }),
+        },
         BrokerRequest::UpcallResult { .. } => {
             dekopon_core::warn_event!(
                 event: "broker_request_frame_invalid",
@@ -1314,9 +1297,6 @@ impl Upcaller<'_> {
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => Err(UpcallError::UnexpectedRequest),
         }
     }
@@ -1476,9 +1456,6 @@ impl ReceivedRequest {
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => {
                 if !descriptors.is_empty() {
                     return Err(ProtocolError::UnexpectedDescriptors);
@@ -1758,25 +1735,7 @@ mod generation_tests {
             crate::tests::candidate_or_refusal(&fixture.config(), Mode::Boot).await;
         assert!(report.problems.is_empty(), "{report:?}");
         let coordination = Coordination::new(fixture.config(), active.unwrap());
-        let old = coordination.active().digest.clone();
-        write_owner_only(
-            &fixture.directory.path().join("policies.cedar"),
-            format!(
-                "{}\n@id(\"new\") permit(principal, action, resource);\n",
-                POLICIES.replace(
-                    "context.via == \"gateway\"",
-                    "context.via == \"dekopon-gatewayd\""
-                ),
-            )
-            .as_bytes(),
-        );
-        let (next, report) = crate::tests::candidate_or_refusal(
-            &fixture.config(),
-            Mode::Reload(&coordination.active()),
-        )
-        .await;
-        assert!(report.problems.is_empty(), "{report:?}");
-        let next = next.unwrap().digest;
+        let active = coordination.active().digest.clone();
         let owner = coordination.active().ready.identities[&crate::current_uid()].clone();
         let strangers = [
             peer("caller", None),
@@ -1793,40 +1752,20 @@ mod generation_tests {
                 for request in [
                     BrokerRequest::ManageSpools { action: dekopon_broker_protocol::SpoolOperation::List { before: std::time::SystemTime::now(), after: None } },
                     BrokerRequest::ManageSpools { action: dekopon_broker_protocol::SpoolOperation::Remove { id: "example".into() } },
-                    BrokerRequest::PrepareGeneration { digest: old.clone() },
-                    BrokerRequest::CommitGeneration { digest: next.clone() },
-                    BrokerRequest::AbortGeneration { digest: next.clone() },
                     BrokerRequest::ObserveGeneration,
                 ] {
                     unauthenticated(exchange(&coordination, stranger.clone(), owner.clone(), request).await);
                 }
-                assert_eq!(coordination.active().digest, old);
-                assert!(matches!(exchange(&coordination, owner.clone(), stranger.clone(),
-                    BrokerRequest::CommitGeneration { digest: next.clone() }).await,
-                    BrokerResponse::Generation(Generation { outcome: GenerationOutcome::Refused, .. })));
             }
-            assert!(matches!(exchange(&coordination, owner.clone(), strangers[0].clone(),
-                BrokerRequest::PrepareGeneration { digest: old.clone() }).await,
-                BrokerResponse::Generation(Generation { digest, outcome: GenerationOutcome::Prepared, .. }) if digest == next));
-            for stranger in &strangers {
-                unauthenticated(exchange(&coordination, stranger.clone(), owner.clone(),
-                    BrokerRequest::CommitGeneration { digest: next.clone() }).await);
-                unauthenticated(exchange(&coordination, stranger.clone(), owner.clone(),
-                    BrokerRequest::AbortGeneration { digest: next.clone() }).await);
-            }
-            assert_eq!(coordination.active().digest, old);
-            assert!(matches!(exchange(&coordination, owner.clone(), strangers[0].clone(),
-                BrokerRequest::CommitGeneration { digest: next.clone() }).await,
-                BrokerResponse::Generation(Generation { outcome: GenerationOutcome::Applied, .. })));
             assert!(matches!(exchange(&coordination, owner.clone(), strangers[0].clone(),
                 BrokerRequest::ObserveGeneration).await,
-                BrokerResponse::Generation(Generation { digest, outcome: GenerationOutcome::Active, .. }) if digest == next));
+                BrokerResponse::Generation(Generation { digest, outcome: GenerationOutcome::Active, .. }) if digest == active));
         }.with_subscriber(tracing_subscriber::registry().with(capture.clone())).await;
         let refused = capture.events_where(
             "dekopon_brokerd::server",
             &[("event", "broker_generation_refused")],
         );
-        assert_eq!(refused.len(), 16);
+        assert_eq!(refused.len(), 6);
         for record in refused {
             assert_eq!(record.field("error.type"), Some("not-reconciliation-owner"));
             assert_eq!(
@@ -1902,9 +1841,8 @@ mod generation_tests {
         assert!(report.problems.is_empty(), "{report:?}");
         let coordination = Coordination::new(fixture.config(), active.unwrap());
         let pinned = coordination.active();
-        let old_digest = pinned.digest.clone();
         let uid = crate::current_uid();
-        let sockets = (0..5)
+        let sockets = (0..2)
             .map(|_| UnixStream::pair().unwrap())
             .collect::<Vec<_>>();
 
@@ -1930,55 +1868,24 @@ mod generation_tests {
                 )
                 .as_bytes(),
         );
-        let (candidate, report) =
-            crate::tests::candidate_or_refusal(&fixture.config(), Mode::Reload(&pinned)).await;
-        assert!(report.problems.is_empty(), "{report:?}");
-        let next = candidate.unwrap().digest;
-        let owner = pinned.ready.identities[&uid].clone();
-        let stranger = peer("caller", None);
-        assert!(
-            matches!(exchange(&coordination, owner.clone(), stranger.clone(),
-            BrokerRequest::PrepareGeneration { digest: old_digest }).await,
-            BrokerResponse::Generation(Generation { digest, outcome: GenerationOutcome::Prepared, .. }) if digest == next)
-        );
-        assert!(matches!(
-            exchange(
-                &coordination,
-                owner,
-                stranger,
-                BrokerRequest::CommitGeneration {
-                    digest: next.clone()
-                }
-            )
-            .await,
-            BrokerResponse::Generation(Generation {
-                outcome: GenerationOutcome::Applied,
-                ..
-            })
-        ));
-        let committed = coordination.active();
-        assert_eq!(committed.digest, next);
-        assert!(!committed.ready.identities[&uid].is_reconciliation_owner());
+        let (next, outcome) = crate::tests::reloaded(&coordination).await;
+        assert_eq!(outcome, crate::tests::Reload::Applied);
+        let reloaded = coordination.active();
+        assert_eq!(reloaded.digest, next);
+        assert!(!reloaded.ready.identities[&uid].is_reconciliation_owner());
 
         let capture = dekopon_test_support::CaptureLayer::new();
         async {
             let mut held = sockets.into_iter();
-            for request in [
-                BrokerRequest::PrepareGeneration {
-                    digest: next.clone(),
-                },
-                BrokerRequest::CommitGeneration {
-                    digest: next.clone(),
-                },
-                BrokerRequest::AbortGeneration {
-                    digest: next.clone(),
-                },
-                BrokerRequest::ObserveGeneration,
-            ] {
-                unauthenticated(
-                    held_exchange(&coordination, &pinned, held.next().unwrap(), request).await,
-                );
-            }
+            unauthenticated(
+                held_exchange(
+                    &coordination,
+                    &pinned,
+                    held.next().unwrap(),
+                    BrokerRequest::ObserveGeneration,
+                )
+                .await,
+            );
             held_invocation(&coordination, &pinned, held.next().unwrap()).await;
         }
         .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
@@ -1987,18 +1894,11 @@ mod generation_tests {
             "dekopon_brokerd::server",
             &[("event", "broker_generation_refused")],
         );
-        assert_eq!(refused.len(), 4);
+        assert_eq!(refused.len(), 1);
         for record in refused {
             assert_eq!(record.field("error.type"), Some("not-reconciliation-owner"));
             assert_eq!(record.field("peer.uid"), Some(uid.to_string().as_str()));
         }
-        assert_eq!(
-            crate::tests::digest_outcome(coordination.prepare(&next, uid).await),
-            (next, GenerationOutcome::Refused)
-        );
-        let state = coordination.state.lock();
-        assert!(Arc::ptr_eq(&state.active, &committed));
-        assert!(state.prepared.is_none());
     }
 }
 
