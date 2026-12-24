@@ -836,10 +836,6 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => None,
         })
         .collect();

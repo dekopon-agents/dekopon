@@ -239,6 +239,112 @@ async fn slack_uploads_svg_with_its_extension_and_media_type() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn files_sent_without_words_at_the_step_limit_leave_the_next_turn_a_notice() {
+    for (last, line, told) in [
+        (answer(""), crate::session::MAX_STEPS_REPLY.to_owned(), true),
+        (
+            answer("Chart source."),
+            format!("Chart source.\n\n{}", crate::session::MAX_STEPS_REPLY),
+            false,
+        ),
+    ] {
+        let slack = SlackStandIn::start(None);
+        let directory = temporary();
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        let (broker, _) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(probe_listing()),
+                plain_response(upper_proposal("chart")),
+                asset_response(svg, "image/svg+xml"),
+                plain_response(upper_proposal("send")),
+                queued_response_of(vec![1]),
+                plain_response(probe_listing()),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("probe upper --text chart"),
+            script_call("probe upper --text send"),
+            last,
+            answer("carried on"),
+        ]);
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = 2;
+        let transport = crate::tests::slack(&slack.mock.base);
+        for _ in 0..2 {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run_session(
+                    Arc::clone(&runner),
+                    route.clone(),
+                    slack_inbound(),
+                    transport.driver(),
+                ),
+            )
+            .await
+            .expect("the session finishes");
+        }
+        assert_eq!(shared_answer(&slack.completions()[0]), line);
+        let asked = models.prompt(3).last().unwrap().1.clone();
+        assert_eq!(asked.contains("it reached its step limit"), told, "{asked}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_sent_in_two_turns_of_one_chat_arrive_under_their_own_numbers() {
+    let slack = SlackStandIn::start(None);
+    let directory = temporary();
+    let sent = |id: u64, bytes: &[u8]| {
+        [
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("make")),
+            asset_response(bytes, "text/csv"),
+            plain_response(upper_proposal("send")),
+            queued_response_of(vec![id]),
+        ]
+    };
+    let (broker, _) = stub_broker_assets(
+        directory.path(),
+        sent(1, b"draft")
+            .into_iter()
+            .chain(sent(2, b"final"))
+            .collect(),
+    )
+    .await;
+    let turn = || {
+        [
+            script_call("probe upper --text make"),
+            script_call("probe upper --text send"),
+            answer("Your budget."),
+        ]
+    };
+    let runner = runner(
+        broker,
+        ModelScript::new(turn().into_iter().chain(turn())),
+        4,
+    );
+    for id in ["1712345678.000100", "1712345678.000200"] {
+        let mut inbound = slack_inbound();
+        inbound.message_id = MessageId::Native(id.to_owned());
+        run_session(
+            Arc::clone(&runner),
+            persistent_route(model_config(), window()),
+            inbound,
+            crate::tests::slack(&slack.mock.base).driver(),
+        )
+        .await;
+    }
+    let names: Vec<_> = slack
+        .completions()
+        .iter()
+        .map(|share| share["files"][0]["title"].clone())
+        .collect();
+    assert_eq!(names, ["asset-1.csv", "asset-2.csv"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn five_images_are_one_slack_share_with_the_answer() {
     let (capture, _guard) = capture_spans();
     let slack = SlackStandIn::start(None);
@@ -989,6 +1095,82 @@ async fn each_chat_driver_declares_its_attachments_per_reply() {
     for (name, driver, limit) in cases {
         assert_eq!(driver.attachments_per_reply(), limit, "{name}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_saves_the_file_an_agent_sends_whole() {
+    let (code, files, png) = plot_in_a_terminal(false).await;
+    assert_eq!(code, 0);
+    assert_eq!(files.len(), 1);
+    assert!(files[0] == png, "the file arrived whole");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_terminal_cannot_save_fails_the_command() {
+    let (code, files, _) = plot_in_a_terminal(true).await;
+    assert_eq!(code, 1);
+    assert!(files.is_empty());
+}
+
+async fn plot_in_a_terminal(read_only: bool) -> (u8, Vec<Vec<u8>>, Vec<u8>) {
+    let directory = temporary();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend((0..300_000_u32).map(|byte| byte as u8));
+    let (broker, _) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("plot")),
+            asset_response(&png, "image/png"),
+            plain_response(upper_proposal("send")),
+            queued_response_of(vec![1]),
+        ],
+    )
+    .await;
+    let model = ModelScript::new([
+        script_call("probe upper --text plot"),
+        script_call("probe upper --text send"),
+        answer("Here it is."),
+    ]);
+    let socket = directory.path().join("dev.sock");
+    let mut transport = crate::transport::local::LocalTransport::new(
+        "dev".to_owned(),
+        socket.clone(),
+        [subject()].into(),
+        LivenessSettings::default(),
+    );
+    transport.connect().await.unwrap();
+    let saved = directory.path().join("out");
+    let args = crate::cli::ChatArgs {
+        subject: Some(subject()),
+        conversation: "review".to_owned(),
+        files: Vec::new(),
+        out: Some(saved.clone()),
+        json: false,
+        stop: false,
+        pipe: false,
+        socket: Some(socket),
+        message: Some("plot it".to_owned()),
+    };
+    let chat = tokio::spawn(async move { crate::chat::run(&args).await });
+    let inbound = next_message(&mut transport).await;
+    if read_only {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    run_session(
+        runner(broker, model, 4),
+        route(model_config()),
+        inbound,
+        transport.driver(),
+    )
+    .await;
+    let code = chat.await.unwrap();
+    let files: Vec<_> = std::fs::read_dir(saved)
+        .unwrap()
+        .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+        .collect();
+    (code, files, png)
 }
 
 fn receipts(tool: &str) -> Vec<Value> {

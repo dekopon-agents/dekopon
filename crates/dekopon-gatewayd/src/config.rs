@@ -402,6 +402,23 @@ pub struct GatewaydConfig {
     pub control_api: Option<crate::control::ControlConfig>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub probe: ProbeConfig,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub agent_mail: AgentMailConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgentMailConfig {
+    #[serde(default)]
+    pub notices: MailNotices,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum MailNotices {
+    #[default]
+    Gateway,
+    Command,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -605,6 +622,19 @@ impl TransportConfig {
             Self::CheckWebhook { .. } => "checkWebhook",
             Self::TelegramLongPoll { .. } => "telegramLongPoll",
             Self::Local { .. } => "local",
+        }
+    }
+
+    pub(crate) fn local_socket(&self) -> Option<&Path> {
+        match self {
+            Self::Local { socket_path, .. } => Some(socket_path),
+            Self::Fauxlack { .. }
+            | Self::SlackSocketMode { .. }
+            | Self::DiscordGateway { .. }
+            | Self::TelegramLongPoll { .. }
+            | Self::WhatsappCloudApi { .. }
+            | Self::GithubWebhook { .. }
+            | Self::CheckWebhook { .. } => None,
         }
     }
 
@@ -1608,6 +1638,7 @@ pub struct ResolvedConfig {
     pub proxy: Option<crate::proxy::ResolvedProxy>,
     pub control_api: Option<crate::control::ResolvedControl>,
     pub probe: ProbeConfig,
+    pub agent_mail: AgentMailConfig,
 }
 
 impl ResolvedConfig {
@@ -2038,6 +2069,7 @@ impl GatewaySources {
             ("privatePromptOverrides", "routes"),
             ("privateThreadModels", "routes"),
             ("listenModels", "routes"),
+            ("agentMail", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -2210,7 +2242,7 @@ fn journal_projection_changes_reload_without_restarting_session_infrastructure()
 
 #[cfg(test)]
 #[test]
-fn private_prompt_and_thread_model_settings_reload_without_a_restart() {
+fn private_prompt_thread_model_and_mail_settings_reload_without_a_restart() {
     let snapshot = |yaml: &str| GatewaySources {
         config: SourceSnapshot(BTreeMap::from([(
             PathBuf::from("gateway.yaml"),
@@ -2225,11 +2257,13 @@ fn private_prompt_and_thread_model_settings_reload_without_a_restart() {
     let choices =
         snapshot("systemInstructions: Shared.\nprivateThreadModels: {reviewer: [alternate]}");
     let listening = snapshot("systemInstructions: Shared.\nlistenModels: {reviewer: ears}");
+    let counting = snapshot("systemInstructions: Shared.\nagentMail: {notices: command}");
     for (before, after) in [
         (&omitted, &enabled),
         (&enabled, &disabled),
         (&choices, &omitted),
         (&omitted, &listening),
+        (&omitted, &counting),
     ] {
         let changes = before.changes(after).unwrap();
         assert_eq!(changes.swap, ["routes"]);
@@ -3692,6 +3726,7 @@ fn resolve_with_service(
                 proxy,
                 control_api,
                 probe: config.probe,
+                agent_mail: config.agent_mail,
             })
         }
         _ => Err(ConfigError::Invalid {
@@ -4379,7 +4414,7 @@ fn refuse_route_wakes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::E
 
 fn refuse_job_timeout<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(
-        "limits.jobTimeoutMs was renamed to backgroundJobMaxRuntimeMs; register and grant gateway-actions job capabilities in Cedar to enable jobs",
+        "limits.jobTimeoutMs was renamed to backgroundJobMaxRuntimeMs",
     ))
 }
 

@@ -273,6 +273,23 @@ impl Metering {
         })
     }
 
+    pub fn admit_past_limit(self: &Arc<Self>, call: Call, estimate: Estimate) -> Admission {
+        let reservation = self.budgets.get(&call.agent).and_then(|budget| {
+            let mut budget = budget.lock();
+            budget
+                .covers(&call.model)
+                .then(|| budget.reserve_past_limit(estimate.total()))
+        });
+        Admission {
+            call,
+            estimate,
+            reservation,
+            observed: Mutex::new("tokens.observed", Observed::default()),
+            metering: Arc::clone(self),
+            settled: false,
+        }
+    }
+
     pub fn admit_up_to(self: &Arc<Self>, call: Call, want: Tokens) -> Result<Admission, Refusal> {
         let asked = Estimate {
             input: want,
