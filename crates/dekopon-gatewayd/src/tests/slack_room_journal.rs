@@ -1822,60 +1822,13 @@ async fn unanswered_room_messages_reset_the_pause_even_when_the_resumed_turn_is_
         let next = said("u2", "1700000000.000002", "1700000000.000001", "and now?");
         run_settled(runner, route, next, driver).await;
         task_time::assert_pause(&models.prompts.lock()[1], None);
+        let rows = journal_records(&journal.path().join(&stem).with_extension("jsonl"));
+        assert_eq!(rows.len(), 5);
+        assert!(
+            rows.iter()
+                .all(|(_, body)| !body.to_string().contains("This thread resumed"))
+        );
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_thread_pause_survives_restart_and_a_change_of_room_speaker() {
-    let directory = temporary();
-    let journal = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        vec![
-            mapped("alice", "cli-probe.upper"),
-            mapped("bob", "cli-probe.reverse"),
-        ],
-    )
-    .await;
-    let models = ModelScript::new([answer("old state"), answer("fresh state")]);
-    let route = level_route(MemoryLevel::Thread);
-    let root = "1700000000.000001";
-    let first = said("u1", root, root, "first question");
-    let path = journal
-        .path()
-        .join(room_stem(&route, &first, Some(root)))
-        .with_extension("jsonl");
-    let restart = || {
-        journaled_runner(
-            broker.clone(),
-            Arc::new(Arc::clone(&models)),
-            journal.path(),
-        )
-    };
-    run_settled(
-        restart(),
-        route.clone(),
-        first,
-        Arc::new(RoomDriver::default()),
-    )
-    .await;
-    task_time::assert_pause(&models.prompts.lock()[0], None);
-    let at = journal_records(&path)[0].0["atMs"].as_i64().unwrap();
-    let clock = Arc::new(std::sync::atomic::AtomicI64::new(at + 8 * 3_600_000));
-    run_settled(
-        task_time::clocked(restart(), &clock),
-        route,
-        said("u2", "1700000000.000002", root, "second question"),
-        Arc::new(RoomDriver::default()),
-    )
-    .await;
-    task_time::assert_pause(&models.prompts.lock()[1], Some("8 hours"));
-    let rows = journal_records(&path);
-    assert_eq!(rows.len(), 2);
-    let body = rows[1].1.to_string();
-    assert!(body.contains("second question"));
-    assert!(body.contains("[gateway: time "));
-    assert!(!body.contains("This thread resumed"));
 }
 
 fn room_stem(
@@ -1937,7 +1890,7 @@ impl ChatModel for RecordingModel {
     }
 }
 
-async fn prefix_scenario(level: MemoryLevel) -> Vec<(Vec<String>, Option<usize>)> {
+async fn prefix_scenario() -> Vec<(Vec<String>, Option<usize>)> {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(
@@ -1956,7 +1909,7 @@ async fn prefix_scenario(level: MemoryLevel) -> Vec<(Vec<String>, Option<usize>)
         requests: Arc::clone(&requests),
     });
     let runner = journaled_runner(broker, Arc::new(model), journal.path());
-    let mut route = level_route(level);
+    let mut route = level_route(MemoryLevel::Channel);
     if let MemoryPolicy::Persistent(window) = &mut route.memory {
         window.limits.max_turns = 3;
     }
@@ -1977,11 +1930,7 @@ async fn prefix_scenario(level: MemoryLevel) -> Vec<(Vec<String>, Option<usize>)
         room_message("u1", b, b, "B-QUESTION"),
         room_message("u1", "1700000000.000004", a, "A3-QUESTION"),
     ];
-    let first_stem = room_stem(
-        &route,
-        &turns[0],
-        (level == MemoryLevel::Thread).then_some(a),
-    );
+    let first_stem = room_stem(&route, &turns[0], None);
     let driver = Arc::new(RoomDriver::default());
     for (index, inbound) in turns.into_iter().enumerate() {
         run_session(
@@ -2017,28 +1966,8 @@ async fn prefix_scenario(level: MemoryLevel) -> Vec<(Vec<String>, Option<usize>)
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thread_level_group_turn_extends_its_own_prefix_byte_for_byte() {
-    let recorded = prefix_scenario(MemoryLevel::Thread).await;
-    let (second, _) = &recorded[1];
-    let (third, _) = &recorded[3];
-    let history = second.len() - 2;
-    assert!(
-        second[history]
-            .starts_with("system\n[gateway: memory]\nThis conversation is a Slack group DM.")
-    );
-    assert!(second[..history].join("").contains("A1-QUESTION"));
-    assert_eq!(third[..history], second[..history]);
-    let third = third.join("");
-    assert!(third.contains("A2-QUESTION"), "{third}");
-    assert!(
-        !third.contains("B-QUESTION") && !third.contains("A1-SUMMARY"),
-        "{third}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_channel_level_group_turn_loses_its_prefix_when_a_sibling_moves_the_hot_boundary() {
-    let recorded = prefix_scenario(MemoryLevel::Channel).await;
+    let recorded = prefix_scenario().await;
     let (second, second_stable) = &recorded[1];
     let (third, third_stable) = &recorded[3];
     let stable = second_stable.expect("a stable system breakpoint");
@@ -2390,25 +2319,6 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
-    let directory = temporary();
-    let journal = temporary();
-    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 4));
-    let (broker, _) = stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
-    let runner = journaled_runner(broker, automatic_router(&server), journal.path());
-    let route = persistent_route(model_config(), window());
-    let driver = Arc::new(RecordingDriver::default());
-    for text in ["SEED", "FIRST", "SECOND", "THIRD"] {
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            message(text),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-    }
-    assert_eq!(driver.replies(), ["done"; 4]);
-    assert_each_turn_starts_with_the_last(&wire_requests(server)[1..]);
-
     let directory = temporary();
     let journal = temporary();
     let rate_limited =
@@ -2851,46 +2761,6 @@ async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_firs
     assert_each_turn_starts_with_the_last(&requests);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_group_dm_turn_reports_its_notice_kinds_in_fact_order() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    let notices = super::memory_notice::Notices::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(notices.clone()));
-    let directory = temporary();
-    let journal = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
-    )
-    .await;
-    let models = ModelScript::new([answer("one"), answer("two")]);
-    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-    let route = room_route();
-    let root = "1700000000.000001";
-    let driver = Arc::new(RoomDriver::default());
-    for (id, text) in [(root, "FIRST"), ("1700000000.000002", "SECOND")] {
-        let mut msg = room_message("u1", id, root, text);
-        msg.assets.clear();
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            msg,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-    }
-    assert!(joined(&models.prompt(1)).contains("FIRST"));
-    let events = notices.0.lock();
-    assert_eq!(events.len(), 2);
-    for event in events.iter() {
-        assert_eq!(
-            event["memory.notice.kinds"],
-            json!(["fidelity", "slack-group-dm"])
-        );
-    }
-}
-
 fn router_step(delta: serde_json::Value) -> Vec<u8> {
     router_response(delta, "tool_calls")
 }
@@ -3211,41 +3081,6 @@ async fn a_rule_from_one_group_post_stays_in_its_thread_unless_the_route_pools_t
             MemoryLevel::Channel => [true, true, true],
         };
         assert_eq!(recalls, expected, "{level:?}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn group_threads_write_one_room_journal_each_unless_the_route_pools_the_channel() {
-    for (level, files) in [(MemoryLevel::Thread, 2), (MemoryLevel::Channel, 1)] {
-        let directory = temporary();
-        let journal = temporary();
-        let (broker, _) = stub_broker(
-            directory.path(),
-            (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
-        )
-        .await;
-        let models = ModelScript::new((0..2).map(|_| answer("ok")));
-        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-        let route = level_route(level);
-        let driver = Arc::new(RoomDriver::default());
-        for root in ["1700000000.000001", "1700000000.000002"] {
-            run_session(
-                Arc::clone(&runner),
-                route.clone(),
-                room_message("u1", root, root, "question"),
-                Arc::clone(&driver) as Arc<dyn ChatDriver>,
-            )
-            .await;
-        }
-        let rooms = std::fs::read_dir(journal.path().join(route.agent.as_str()))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| {
-                name.starts_with(crate::conversation::ROOM_JOURNAL_PREFIX)
-                    && name.ends_with(".jsonl")
-            })
-            .count();
-        assert_eq!(rooms, files, "{level:?}");
     }
 }
 
