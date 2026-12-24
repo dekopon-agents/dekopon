@@ -814,7 +814,6 @@ async fn a_stalled_history_read_ends_as_a_timeout_at_the_turns_own_deadline() {
         vec![capability("cli-probe.upper")],
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     );
     let (broker, _observed) = stub_broker(directory.path(), vec![registered]).await;

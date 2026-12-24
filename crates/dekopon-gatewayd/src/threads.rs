@@ -37,6 +37,13 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
+    pub(crate) const fn never_ran(&self) -> bool {
+        match self {
+            Self::Limit(_) | Self::Spawn { .. } => true,
+            Self::Task(_) => false,
+        }
+    }
+
     pub(crate) fn category(&self) -> &'static str {
         match self {
             Self::Limit(_) => "shell-threads",

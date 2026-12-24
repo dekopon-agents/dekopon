@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use dekopon_broker::{CapabilityRoute, ConstraintSet, EgressProfile};
+use dekopon_broker::{ConstraintSet, EgressProfile};
 use dekopon_capability::{
     AssetConstraints, EffectKind, ExecutionConstraints, HttpConstraints, RequestTemplate,
     SecretUseGrant, StorageConstraints,
@@ -19,7 +19,6 @@ pub struct ProviderCapabilities {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct CapabilityConfig {
-    pub route: CapabilityRoute,
     pub egress_profile: Option<EgressProfile>,
     pub constraints: ConstraintsPatch,
 }
@@ -201,7 +200,6 @@ pub fn constraint_sets<'a>(
                         capability.id.clone(),
                         ConstraintSet {
                             egress_profile: listed.egress_profile.clone(),
-                            route: listed.route,
                             provider: provider.clone(),
                             effect: capability.effect,
                             risk: capability.risk,

@@ -44,6 +44,7 @@ pub(crate) fn switch(to: &str, from: &str) -> String {
 pub(crate) const DEFAULT_KEEP_ALIVE_AT: [u64; 2] = [15, 45];
 pub(crate) const DEFAULT_KEEP_ALIVE_EVERY: u64 = 60;
 pub(crate) const DEFAULT_KEEP_ALIVE_MAX: u32 = 10;
+pub(crate) const UNDELIVERED_REPLY: &str = "I couldn't deliver my answer.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct KeepAlive {
@@ -76,6 +77,9 @@ pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
         CancelSource::User {
             via: CancelVia::StopReply,
         } => "user:stop-reply",
+        CancelSource::User {
+            via: CancelVia::MainBox,
+        } => "user:main-box",
         CancelSource::Operator => "operator",
         CancelSource::Budget {
             limit: BudgetLimit::WallClock,
@@ -122,7 +126,7 @@ impl UndeliveredAnswer {
 
     pub(crate) const fn line(&self) -> &'static str {
         match (self.fate, self.rest) {
-            (PostFate::Refused, false) => "I couldn't deliver my answer.",
+            (PostFate::Refused, false) => UNDELIVERED_REPLY,
             (PostFate::Refused, true) => "I couldn't deliver the rest of my answer.",
             (PostFate::Unconfirmed, false) => "I may not have delivered my answer.",
             (PostFate::Unconfirmed, true) => "I may not have delivered the rest of my answer.",

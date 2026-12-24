@@ -167,3 +167,14 @@ pub(crate) fn journal_files(journal: &Path, route: &crate::routes::BoundRoute) -
     files.sort();
     files
 }
+
+pub(crate) fn only_saved_turn(journal: &Path, route: &crate::routes::BoundRoute) -> String {
+    let [file] = &journal_files(journal, route)[..] else {
+        panic!("expected one journal");
+    };
+    let records = journal_records(&journal.join(route.agent.as_str()).join(file));
+    let [(_, turn)] = &records[..] else {
+        panic!("expected one saved turn, found {}", records.len());
+    };
+    turn.to_string()
+}

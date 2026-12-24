@@ -123,7 +123,7 @@ mod tests {
     use std::fs;
 
     use dekopon_capability::{StorageAccess, StorageInterface, StorageRetention, StorageScope};
-    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest, StorageLimits};
+    use dekopon_storage_host::{StorageGrantRequest, StorageLimits};
     use tokio::sync::oneshot;
 
     use super::*;
@@ -141,12 +141,10 @@ mod tests {
             StorageAccess::ReadWrite,
             StorageScope::Agent,
             "assistant".parse().unwrap(),
-            dekopon_core::Subject::slack_user("T123", "U123").unwrap(),
             "slack",
             "work",
             "c123",
             "c123:123.456",
-            GrantContinuity::Relaxed,
         );
         drop(host.grant(request).unwrap());
         let namespaces = root.join("namespaces");

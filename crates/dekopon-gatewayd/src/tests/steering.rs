@@ -446,6 +446,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
     let mut job = owned_slack_message("finished", false);
     job.conversation.kind = ConversationKind::Channel;
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
@@ -648,6 +649,7 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
     ));
     let mut job = message("finished");
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
@@ -755,6 +757,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Repeat,
+        owed: crate::wake::Owed::Turn,
     };
     let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
         panic!("check admitted")
@@ -780,6 +783,7 @@ fn a_withdrawn_question_starts_no_turn_and_the_message_behind_it_does() {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Repeat,
+        owed: crate::wake::Owed::Turn,
     };
     let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
         panic!("check admitted")
@@ -877,6 +881,7 @@ fn a_check_shares_its_turn_with_nothing() {
             id: dekopon_agent::wake::WakeId(id),
             notice: String::new(),
             origin: crate::wake::WakeOrigin::Repeat,
+            owed: crate::wake::Owed::Turn,
         };
         assert!(matches!(admit(&gate, &route, check), Admit::Queued));
     }
