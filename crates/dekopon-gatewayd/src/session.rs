@@ -6946,7 +6946,7 @@ mod inventory_prompt_tests {
             "[gateway: authenticated participant: mapped-participant-with-a-longer-name]\n"
         ));
         assert!(prompt.contains(
-            "chat-asset:200 — file-200.png (image/png, 1 KB) — attached to this message"
+            "chat-asset:199 — file-199.png (image/png, 1 KB) — attached to this message\n  chat-asset:200 — file-200.png (image/png, 1 KB) — attached to this message"
         ));
         assert!(
             prompt.ends_with(
@@ -6974,7 +6974,7 @@ mod inventory_prompt_tests {
             principal: "mapped-participant".parse().unwrap(),
             github_login: Some(dekopon_core::github::GithubLogin::new("alice-dev").unwrap()),
         };
-        let expected_note = "\n  chat-asset:200 — file-200.png (image/png, 1 KB) — attached to this message\n  199 older files, chat-asset:1 to chat-asset:199, are not listed for space; each number still works.";
+        let expected_note = "\n  199 older files, chat-asset:1 to chat-asset:199, are not listed for space; each number still works.\n  chat-asset:200 — file-200.png (image/png, 1 KB) — attached to this message";
         let text = "x".repeat(
             MAX_INBOUND_TEXT_BYTES
                 - attribution_header(Some(&participant)).len()
