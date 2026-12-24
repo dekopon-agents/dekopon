@@ -43,7 +43,6 @@ fn acquire(path: &Path) -> Acquired {
 
 fn bounds() -> WakeBounds {
     WakeBounds {
-        max_per_subject: 8,
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
         min_interval: Duration::from_secs(1),

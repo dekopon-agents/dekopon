@@ -1389,8 +1389,6 @@ pub struct ResolvedRoute {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct WakesConfig {
-    #[serde(default = "default_wake_max_per_subject")]
-    pub max_per_subject: usize,
     #[serde(default = "default_wake_min_interval_ms")]
     #[serde(rename = "minWatchIntervalMs")]
     pub min_interval_ms: u64,
@@ -1418,10 +1416,6 @@ const fn default_subscription_expiry_ms() -> u64 {
     14 * 24 * 60 * 60 * 1_000
 }
 
-const fn default_wake_max_per_subject() -> usize {
-    20
-}
-
 const fn default_wake_min_interval_ms() -> u64 {
     5 * 60 * 1_000
 }
@@ -1432,7 +1426,6 @@ const fn default_wake_max_horizon_ms() -> u64 {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WakeBounds {
-    pub max_per_subject: usize,
     pub min_interval: Duration,
     pub watch_probe_max_runtime: Duration,
     pub max_horizon: Duration,
@@ -1443,7 +1436,6 @@ pub struct WakeBounds {
 impl Default for WakeBounds {
     fn default() -> Self {
         Self {
-            max_per_subject: default_wake_max_per_subject(),
             min_interval: Duration::from_millis(default_wake_min_interval_ms()),
             watch_probe_max_runtime: Duration::from_millis(
                 DEFAULT_SCRIPT_TIMEOUT_MS.min(default_wake_min_interval_ms()),
@@ -3585,8 +3577,7 @@ fn resolve_with_service(
         problems.push(ConfigProblem::InvalidMaxJobs);
     }
     let wakes = config.sessions.wakes.as_ref().map(|wakes| {
-        if wakes.max_per_subject == 0
-            || wakes.min_interval_ms == 0
+        if wakes.min_interval_ms == 0
             || wakes.watch_probe_max_runtime_ms == Some(0)
             || wakes.max_horizon_ms == 0
             || wakes.max_subscriptions_per_agent == 0
@@ -3596,7 +3587,6 @@ fn resolve_with_service(
         }
         ResolvedWakes {
             bounds: WakeBounds {
-                max_per_subject: wakes.max_per_subject,
                 min_interval: Duration::from_millis(wakes.min_interval_ms),
                 watch_probe_max_runtime: Duration::from_millis(
                     wakes
@@ -4350,7 +4340,7 @@ pub enum ConfigProblem {
     )]
     InvalidMaxConversations,
     #[error(
-        "sessions.wakes.maxPerSubject, minWatchIntervalMs, watchProbeMaxRuntimeMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
+        "sessions.wakes.minWatchIntervalMs, watchProbeMaxRuntimeMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
     )]
     InvalidWakeBounds,
     #[error(
