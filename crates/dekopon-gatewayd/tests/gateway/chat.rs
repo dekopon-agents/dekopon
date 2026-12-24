@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead as _, BufReader, Write as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     path::Path,
     process::{Command, Output, Stdio},
     sync::atomic::Ordering,
@@ -17,9 +17,15 @@ use super::{
 const STRANGER: &str = "drn:tel:number::15550000009";
 
 fn command(socket: &Path, subject: &str, conversation: &str) -> Command {
+    let mut command = unnamed(socket, conversation);
+    command.args(["--as", subject]);
+    command
+}
+
+fn unnamed(socket: &Path, conversation: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
     command
-        .args(["chat", "--as", subject, "-c", conversation, "--socket"])
+        .args(["chat", "-c", conversation, "--socket"])
         .arg(socket)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -373,6 +379,13 @@ async fn a_refused_message_says_why_and_asks_no_model() {
         .expect("the refusal is logged");
     assert_eq!(field(&rejected, "subject"), Some(STRANGER));
     assert_eq!(trace(&unlisted).len(), 32);
+
+    for word in ["hello", "--stop"] {
+        let mut nobody = unnamed(&socket, "review");
+        nobody.arg(word);
+        let nobody = refused(&fixture, nobody, "say who you are: --as SUBJECT").await;
+        assert!(!err(&nobody).contains(MAPPED_SUBJECT), "{}", err(&nobody));
+    }
 
     let mut unmapped = command(&socket, UNMAPPED_SUBJECT, "review");
     unmapped.arg("hello");
@@ -803,6 +816,189 @@ async fn each_result_is_named_by_its_own_trace_beside_the_message_that_was_sent(
         assert_eq!(ended.status.code(), Some(code));
         assert_eq!(out(&ended), said);
         assert_eq!(err(&ended), named);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_names_nobody_comes_from_the_only_person_listed() {
+    let audit = Audit::exclusive().await;
+    let fixture = boot_with(
+        temporary(),
+        vec![final_answer("Hello.")],
+        "plain",
+        false,
+        &Timing {
+            only_person: true,
+            ..Timing::default()
+        },
+    )
+    .await;
+    let mut asked = unnamed(&fixture.socket(), "review");
+    asked.arg("hello");
+    let answered = finish(asked).await;
+    assert_eq!(answered.status.code(), Some(0), "{}", err(&answered));
+    assert_eq!(out(&answered), "Hello.\n");
+    assert!(
+        audit
+            .find("gateway.message.received", &[("subject", MAPPED_SUBJECT)])
+            .is_some()
+    );
+    fixture.shutdown().await;
+}
+
+fn interrupt(child: &std::process::Child) {
+    let pid = rustix::process::Pid::from_child(child);
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("the chat is running");
+}
+
+fn read_until(child: &mut std::process::Child, wanted: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut stdout = BufReader::new(child.stdout.as_mut().expect("a stdout"));
+    let mut seen = Vec::new();
+    loop {
+        let mut line = String::new();
+        let read = stdout.read_line(&mut line).expect("a line");
+        assert!(read > 0, "the chat ended early: {seen:?}");
+        seen.push(serde_json::from_str(&line).expect("every line is JSON"));
+        if wanted(&seen[seen.len() - 1]) {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_the_turn_the_chat_was_waiting_for() {
+    let audit = Audit::exclusive().await;
+    let fixture = boot(vec![
+        bash_tool_call("call-1", "probe upper --text go; sleep 100; echo done"),
+        final_answer("never sent"),
+    ])
+    .await;
+    let mut asked = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+    let mut asked = asked
+        .args(["--json", "wait for it"])
+        .spawn()
+        .expect("the chat starts");
+    read_until(&mut asked, |line| line["call"]["state"] == "done");
+    interrupt(&asked);
+    let stopped = wait(asked).await;
+    assert_eq!(stopped.status.code(), Some(4), "{}", err(&stopped));
+    assert_eq!(err(&stopped), "");
+    assert_eq!(endings(&json_lines(&stopped)), ["stopped"]);
+    assert!(
+        audit
+            .wait_for_gateway_event("gateway_session_cancelled")
+            .await
+    );
+    let output = audit
+        .find("agent.tool.output", &[])
+        .expect("the command's output is logged");
+    assert!(output.contains("script cancelled"), "{output}");
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 1);
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_ends_the_background_job_only_of_a_listener_that_sent_a_message() {
+    let _audit = Audit::exclusive().await;
+    let fixture = boot_with_jobs(vec![
+        bash_tool_call("call-1", "sleep 15 && probe upper --text green &"),
+        final_answer("Started."),
+    ])
+    .await;
+    let mut asked = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+    let mut asked = asked
+        .args(["--json", "--listen", "check it"])
+        .spawn()
+        .expect("the chat starts");
+    let seen = read_until(&mut asked, |line| line["outcome"].is_string());
+    assert_eq!(endings(&seen), ["answered"]);
+    let listeners = [None, Some("-"), Some(" ")].map(|blank| {
+        let mut listening = command(&fixture.socket(), MAPPED_SUBJECT, "review");
+        listening.arg("--listen").args(blank);
+        listening.spawn().expect("a listener")
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for listening in &listeners {
+        interrupt(listening);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ended = asked.try_wait().expect("the chat is a child");
+    assert!(ended.is_none(), "the job still runs: {ended:?}");
+    interrupt(&asked);
+    let stopped = wait(asked).await;
+    assert_eq!(stopped.status.code(), Some(4), "{}", err(&stopped));
+    assert_eq!(err(&stopped), "");
+    let lines = json_lines(&stopped);
+    assert_eq!(
+        lines.last().expect("a last line")["listen"],
+        json!({"ended": true}),
+        "{lines:?}"
+    );
+    // A shell's background job ignores Ctrl-C, and so does what it starts.
+    for listening in listeners {
+        assert!(matches!(
+            wait(listening).await.status.code(),
+            None | Some(0)
+        ));
+    }
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_ctrl_c_a_chat_prints_a_finished_answer_or_leaves() {
+    enum Then {
+        Answer,
+        Nothing,
+        SecondInterrupt,
+    }
+    for (then, code, said, told) in [
+        (Then::Answer, 0, "Just done.\n", "Asked the gateway to stop"),
+        (Then::Nothing, 4, "", "has not said that the work ended"),
+        (Then::SecondInterrupt, 4, "", ""),
+    ] {
+        let directory = temporary();
+        let socket = directory.path().join("dev.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+        let mut asked = command(&socket, MAPPED_SUBJECT, "review");
+        let asked = asked.arg("hello").spawn().expect("the chat starts");
+        let (asked, stop) = tokio::task::spawn_blocking(move || {
+            let (mut asking, _) = listener.accept().expect("the chat connects");
+            // The chat closes its side only once it answers Ctrl-C itself.
+            asking
+                .read_to_string(&mut String::new())
+                .expect("the whole request");
+            interrupt(&asked);
+            let (mut stopping, _) = listener.accept().expect("the stop connects");
+            let mut stop = String::new();
+            BufReader::new(&stopping)
+                .read_line(&mut stop)
+                .expect("a stop");
+            match then {
+                Then::Answer => {
+                    stopping
+                        .write_all(b"{\"cancel\":{\"acked\":true}}\n")
+                        .expect("the stop is acknowledged");
+                    asking
+                        .write_all(b"{\"reply\":\"Just done.\"}\n{\"outcome\":\"answered\"}\n")
+                        .expect("the answer is written");
+                }
+                Then::Nothing => {}
+                Then::SecondInterrupt => interrupt(&asked),
+            }
+            let output = asked.wait_with_output().expect("the chat is reaped");
+            (output, stop)
+        })
+        .await
+        .expect("the gateway joins");
+        let stop: Value = serde_json::from_str(&stop).expect("a request");
+        assert_eq!(stop["stop"], true);
+        assert_eq!(stop["subject"], MAPPED_SUBJECT);
+        assert_eq!(stop["conversation"]["id"], "review");
+        assert_eq!(asked.status.code(), Some(code), "{}", err(&asked));
+        assert_eq!(out(&asked), said);
+        assert!(err(&asked).contains(told), "{}", err(&asked));
+        assert_eq!(told.is_empty(), err(&asked).is_empty(), "{}", err(&asked));
     }
 }
 

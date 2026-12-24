@@ -1615,6 +1615,8 @@ mod unit_tests {
             for request in [
                 json!({ "subject": SUBJECT, "text": "hello" }),
                 json!({ "subject": SUBJECT, "stop": true }),
+                json!({ "text": "hello" }),
+                json!({ "stop": true }),
             ] {
                 writer
                     .write_all(format!("{request}\n").as_bytes())
@@ -1629,7 +1631,11 @@ mod unit_tests {
                 let refusal: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(
                     refusal["reply"],
-                    "This subject is not listed in allowedSubjects. The gateway's owner can add it."
+                    if request["subject"].is_null() {
+                        "This connection does not list exactly one person, so say who you are: --as SUBJECT, or \"subject\" in a request."
+                    } else {
+                        "This subject is not listed in allowedSubjects. The gateway's owner can add it."
+                    }
                 );
                 serde_json::from_value::<dekopon_core::TraceId>(refusal["traceId"].clone())
                     .unwrap();
