@@ -298,7 +298,7 @@ async fn missing_bootstrap_and_invalid_ca_fail_before_issuance() {
             .await
             .expect_err("missing bootstrap")
             .category,
-        "io"
+        "missing"
     );
     projection(root.path(), "..two", BOOTSTRAP, b"not a CA");
     assert!(matches!(
@@ -312,6 +312,22 @@ async fn missing_bootstrap_and_invalid_ca_fail_before_issuance() {
             source: SourceError::Config
         })
     ));
+    let checked = super::check_material(
+        drn(),
+        source(root.path(), "https://127.0.0.1:9"),
+        resolver.expected_uid,
+    )
+    .await
+    .expect_err("the check refuses the CA that startup refuses");
+    assert_eq!(
+        checked.to_string(),
+        format!(
+            "{} caKey {}: {}",
+            drn(),
+            root.path().join("ca.crt").display(),
+            SourceError::Config
+        )
+    );
 }
 
 #[tokio::test]
