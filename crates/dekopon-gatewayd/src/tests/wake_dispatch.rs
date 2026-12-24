@@ -1056,7 +1056,7 @@ async fn a_digest_due_while_every_place_is_taken_is_posted_once_a_place_frees() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_channel_reminder_waits_for_the_broker_and_is_posted_once() {
+async fn a_reminder_waits_for_the_broker_and_is_posted_once() {
     let personal = |kind| {
         let mut inbound = owned_slack_message("remind me", false);
         inbound.transport = "dev".to_owned();
@@ -1067,6 +1067,7 @@ async fn a_channel_reminder_waits_for_the_broker_and_is_posted_once() {
         channel_anchor(),
         personal(ConversationKind::Channel),
         personal(ConversationKind::GroupDirectMessage),
+        anchor(),
     ] {
         let directory = temporary();
         let broker = socket(directory.path());
@@ -1347,6 +1348,55 @@ async fn a_note_still_owed_is_not_posted_once_the_broker_denies_the_reminder() {
     room.posted_once_and_settled(&[]).await;
     assert_eq!(models.requests(), 1);
     serving.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_message_gets_no_saved_text_from_a_broker_that_was_away_and_then_denies() {
+    let reminder = |store: &WakeStore| {
+        once(store, anchor(), "call mom", Room::past());
+    };
+    let finished_watch = |store: &WakeStore| {
+        watch(store, "echo ready");
+        let tick = store.take_due(SystemTime::now()).unwrap().ticks.remove(0);
+        let verdict = crate::wake::Verdict::Fire {
+            output: "probe output".to_owned(),
+        };
+        drop(tick.resolve(store, verdict, SystemTime::now()).unwrap());
+    };
+    let owed_note = |store: &WakeStore| {
+        once(store, anchor(), "call mom", Room::past());
+        let delivery = store.take_due(SystemTime::now()).unwrap().fired.remove(0);
+        let text = "Reminder: call mom".to_owned();
+        let owed = crate::wake::DeliveryDisposition::Unposted(text);
+        delivery.ticket.settle(owed).unwrap();
+    };
+    let cases: [&dyn Fn(&WakeStore); 3] = [&reminder, &finished_watch, &owed_note];
+    for pending in cases {
+        let directory = temporary();
+        let broker = socket(directory.path());
+        let models = ModelScript::new([answer("told")]);
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        pending(&room.store);
+        let serving = room.serve().await;
+        room.offered(3).await;
+        assert!(room.chat.posted().is_empty(), "{:?}", room.chat.posted());
+        assert_eq!(wakes::stored_wakes(&room.store).len(), 1);
+        let denied = ResponseEnvelope::invocation(
+            record_result(InvocationOutcome::Denied, Some("not granted")),
+            vec![],
+            vec![],
+            vec![],
+        );
+        broker_back(
+            room.directory.path(),
+            vec![("gateway-actions.deliver-wake", denied)],
+        );
+        room.until(|| wakes::stored_wakes(&room.store).is_empty())
+            .await;
+        room.posted_once_and_settled(&[]).await;
+        assert_eq!(models.requests(), 0);
+        serving.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

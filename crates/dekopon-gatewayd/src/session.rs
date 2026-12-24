@@ -3466,41 +3466,14 @@ async fn session_turn(
                 class: error.category(),
                 error: &error
             );
-            let offer_again = is_space_wake
-                || match &message.message_id {
-                    MessageId::Job { .. } => true,
-                    // Only a direct message may hear that a wake failed without the broker's yes.
-                    MessageId::Wake { .. } => match message.conversation.kind {
-                        ConversationKind::DirectMessage => false,
-                        ConversationKind::Channel
-                        | ConversationKind::Thread
-                        | ConversationKind::GroupDirectMessage => true,
-                    },
-                    MessageId::Native(_)
-                    | MessageId::QuestionAnswer(_)
-                    | MessageId::Github(_)
-                    | MessageId::Follow(..)
-                    | MessageId::Subagent { .. } => false,
-                };
-            if offer_again {
-                return Ended::failed(error.category());
+            if !is_follow
+                && !is_space_wake
+                && !message.message_id.is_reoffered()
+                && answer(driver, message, FAILURE_REPLY).await
+            {
+                reply_delivered(MessageOutcome::Failed);
             }
-            let mut delivery = DeliveryDisposition::Handled;
-            if !is_follow {
-                let text = match (message.message_id.owed_post(), reminder) {
-                    (Some(owed), _) => owed.to_owned(),
-                    (None, Some(note)) => crate::wake::reminder_text(note, FAILURE_REPLY),
-                    (None, None) => FAILURE_REPLY.to_owned(),
-                };
-                let posted = post_failure(driver, message, &text).await;
-                if reminder.is_some() {
-                    delivery = posted;
-                }
-            }
-            return Ended {
-                delivery,
-                ..Ended::failed(error.category())
-            };
+            return Ended::failed(error.category());
         }
     };
     let identifiers = IdSequence::for_session();
@@ -5082,15 +5055,7 @@ async fn session_turn(
                 error: &failure,
                 failure = failure.category()
             );
-            let offer_again = failure.never_ran()
-                && match &message.message_id {
-                    MessageId::Wake { .. } | MessageId::Job { .. } => true,
-                    MessageId::Native(_)
-                    | MessageId::QuestionAnswer(_)
-                    | MessageId::Github(_)
-                    | MessageId::Follow(..)
-                    | MessageId::Subagent { .. } => false,
-                };
+            let offer_again = failure.never_ran() && message.message_id.is_reoffered();
             let terminal = if offer_again {
                 Terminal::Silent
             } else if room_follow {

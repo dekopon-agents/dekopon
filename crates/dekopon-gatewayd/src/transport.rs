@@ -295,6 +295,17 @@ impl MessageId {
         }
     }
 
+    pub(crate) const fn is_reoffered(&self) -> bool {
+        match self {
+            Self::Wake { .. } | Self::Job { .. } => true,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. } => false,
+        }
+    }
+
     pub(crate) fn owed_post(&self) -> Option<&str> {
         match self {
             Self::Wake {
