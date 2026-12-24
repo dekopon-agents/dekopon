@@ -650,12 +650,9 @@ impl TryFrom<&SecretUseGrant> for AssertionScope {
                 reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
             });
         };
-        if grant.sink != SecretSinkKind::HttpBearer
-            || grant.max_injections != 1
-            || grant.allow_query
-        {
+        if grant.sink != SecretSinkKind::HttpBearer || grant.allow_query {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one injection without a query",
+                reason: "an attested bearer requires an httpBearer sink without a query",
             });
         }
         Ok(Self {
