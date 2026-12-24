@@ -895,7 +895,6 @@ async fn replacing_a_model_ca_at_the_same_path_activates_new_client_trust() {
     config["extraCABundles"] = json!([ca]);
     let path = write_config(root.path(), &config);
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
-    let sources = gateway_sources(&candidate.config).await;
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
     let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
     let original = gateway.generation_for_test();
@@ -911,16 +910,6 @@ async fn replacing_a_model_ca_at_the_same_path_activates_new_client_trust() {
     assert_eq!(original_model.ca_bundles()[0].expose(), &first);
     let (capture, _guard) = capture_spans();
     fs::write(&ca, &second).unwrap();
-    assert!(
-        !sources
-            .still_current(
-                &path,
-                &root.path().join("dekopon.yaml"),
-                crate::current_uid()
-            )
-            .await
-            .unwrap()
-    );
     let mut broker = BrokerFixture::answering(
         root.path(),
         [ResponseEnvelope {

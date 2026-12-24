@@ -285,26 +285,14 @@ async fn malformed_fragment_reports_only_its_file_without_inventing_model_or_rou
             stage: crate::Stage::Routes
         }
     )));
-    let bad = config::source_snapshot(&directory, None, crate::current_uid())
-        .await
-        .unwrap();
-    assert_eq!(
-        bad,
-        config::source_snapshot(&directory, None, crate::current_uid())
-            .await
-            .unwrap()
-    );
+    let bad = settings_sources(&directory).unwrap();
+    assert_eq!(bad, settings_sources(&directory).unwrap());
     fs::write(
         &path,
         format!("apiVersion: {}\n", config::CONFIG_API_VERSION),
     )
     .unwrap();
-    assert_ne!(
-        bad,
-        config::source_snapshot(&directory, None, crate::current_uid())
-            .await
-            .unwrap()
-    );
+    assert_ne!(bad, settings_sources(&directory).unwrap());
     let repaired = crate::check(&directory, None, None).await;
     assert!(repaired.problems.is_empty(), "{repaired:?}");
 }

@@ -103,9 +103,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     let path = write_config(root.path(), &document(root.path()));
     let before = config::GatewaySources {
         ca_bundles: Default::default(),
-        config: config::source_snapshot(&path, None, crate::current_uid())
-            .await
-            .unwrap(),
+        config: settings_sources(&path).unwrap(),
         catalog: config::SourceSnapshot(Default::default()),
     };
     let mut edited = document(root.path());
@@ -116,9 +114,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     write_config(root.path(), &edited);
     let after = config::GatewaySources {
         ca_bundles: Default::default(),
-        config: config::source_snapshot(&path, None, crate::current_uid())
-            .await
-            .unwrap(),
+        config: settings_sources(&path).unwrap(),
         catalog: config::SourceSnapshot(Default::default()),
     };
     let changes = before.changes(&after).unwrap();
@@ -131,9 +127,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     write_config(root.path(), &edited);
     let equivalent = config::GatewaySources {
         ca_bundles: Default::default(),
-        config: config::source_snapshot(&path, None, crate::current_uid())
-            .await
-            .unwrap(),
+        config: settings_sources(&path).unwrap(),
         catalog: config::SourceSnapshot(Default::default()),
     };
     assert_eq!(
@@ -144,9 +138,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     write_config(root.path(), &edited);
     let explicit_default = config::GatewaySources {
         ca_bundles: Default::default(),
-        config: config::source_snapshot(&path, None, crate::current_uid())
-            .await
-            .unwrap(),
+        config: settings_sources(&path).unwrap(),
         catalog: config::SourceSnapshot(Default::default()),
     };
     assert_eq!(
@@ -157,9 +149,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     write_config(root.path(), &edited);
     let unknown = config::GatewaySources {
         ca_bundles: Default::default(),
-        config: config::source_snapshot(&path, None, crate::current_uid())
-            .await
-            .unwrap(),
+        config: settings_sources(&path).unwrap(),
         catalog: config::SourceSnapshot(Default::default()),
     };
     assert!(matches!(
@@ -174,9 +164,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
         .expect("05 indicator schema resolves");
     let indicators = config::GatewaySources {
         ca_bundles: Default::default(),
-        config: config::source_snapshot(&path, None, crate::current_uid())
-            .await
-            .unwrap(),
+        config: settings_sources(&path).unwrap(),
         catalog: config::SourceSnapshot(Default::default()),
     };
     let changes = before.changes(&indicators).unwrap();
@@ -206,89 +194,8 @@ async fn instruction_source_change_is_part_of_the_prepared_catalog_snapshot() {
         Some(b"use current evidence".as_slice())
     );
     fs::write(&instructions, "use older evidence").unwrap();
-    assert!(
-        !snapshot
-            .still_current(&path, &catalog_path, crate::current_uid())
-            .await
-            .unwrap()
-    );
-}
-
-#[tokio::test]
-async fn catalog_snapshot_refuses_sources_changed_after_catalog_load() {
-    for changed in [
-        "instructions",
-        "skill",
-        "resource",
-        "new resource",
-        "new catalog file",
-    ] {
-        let root = temporary();
-        let directory = root.path().join("catalog");
-        fs::create_dir(&directory).unwrap();
-        let skill = mounted_skill(&directory.join("skills"), "counting");
-        let text = catalog_text(true, Some("reasoning")).replace(
-            "instructions: Answer briefly and never claim authority.",
-            "instructionsFile: instructions.txt",
-        );
-        fs::write(
-            directory.join("agent.yaml"),
-            format!("{text}  skills:\n    - skills/counting\n"),
-        )
-        .unwrap();
-        let instructions = directory.join("instructions.txt");
-        fs::write(&instructions, "original instructions").unwrap();
-        let catalog = LocalCatalog::load(&directory).unwrap();
-        match changed {
-            "instructions" => fs::write(&instructions, "new instructions").unwrap(),
-            "skill" => fs::write(
-                skill.source().join("SKILL.md"),
-                format!(
-                    "{}\nNew body.\n",
-                    fs::read_to_string(skill.source().join("SKILL.md")).unwrap()
-                ),
-            )
-            .unwrap(),
-            "resource" => fs::write(
-                skill.source().join("references/table.md"),
-                "changed resource",
-            )
-            .unwrap(),
-            "new resource" => fs::write(
-                skill.source().join("references/more.md"),
-                "another resource",
-            )
-            .unwrap(),
-            "new catalog file" => fs::write(
-                directory.join("second.yaml"),
-                text.replace("name: reviewer", "name: second"),
-            )
-            .unwrap(),
-            _ => unreachable!("test cases are closed"),
-        }
-        assert!(
-            matches!(
-                config::source_snapshot(&directory, Some(&catalog), crate::current_uid()).await,
-                Err(ConfigError::ChangedDuringLoad)
-            ),
-            "{changed}"
-        );
-        let repaired = LocalCatalog::load(&directory).unwrap();
-        let snapshot = config::source_snapshot(&directory, Some(&repaired), crate::current_uid())
-            .await
-            .unwrap();
-        let id = "reviewer".parse().unwrap();
-        assert_eq!(
-            snapshot.0.get(&instructions).map(Vec::as_slice),
-            repaired
-                .agent(&id)
-                .unwrap()
-                .spec
-                .instructions
-                .as_ref()
-                .map(String::as_bytes)
-        );
-    }
+    let edited = gateway_sources(&active).await;
+    assert_eq!(snapshot.changes(&edited).unwrap().swap, ["catalog"]);
 }
 
 #[tokio::test]
@@ -314,11 +221,6 @@ async fn catalog_snapshot_includes_skill_resource_membership() {
     );
     let added = skill.source().join("references/more.md");
     fs::write(&added, "new reference").unwrap();
-    assert!(
-        !old.still_current(&path, &catalog_path, crate::current_uid())
-            .await
-            .unwrap()
-    );
     let new = gateway_sources(&active).await;
     assert!(new.catalog.0.contains_key(&added));
     assert_eq!(old.changes(&new).unwrap().swap, ["catalog"]);
@@ -328,9 +230,7 @@ async fn catalog_snapshot_includes_skill_resource_membership() {
 async fn gateway_source_snapshot_changes_for_bytes_and_directory_membership() {
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
-    let first = config::source_snapshot(&directory, None, crate::current_uid())
-        .await
-        .unwrap();
+    let first = settings_sources(&directory).unwrap();
     let path = directory.join("host.yaml");
     let mtime = fs::metadata(&path).unwrap().modified().unwrap();
     let mut bytes = fs::read(&path).unwrap();
@@ -338,23 +238,14 @@ async fn gateway_source_snapshot_changes_for_bytes_and_directory_membership() {
     fs::write(&path, bytes).unwrap();
     fs::File::open(&path).unwrap().set_modified(mtime).unwrap();
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
-    let second = config::source_snapshot(&directory, None, crate::current_uid())
-        .await
-        .unwrap();
+    let second = settings_sources(&directory).unwrap();
     assert_ne!(first, second);
     let added = directory.join("more.yaml");
     fs::write(&added, b"apiVersion: dekopon/v1\n").unwrap();
-    let third = config::source_snapshot(&directory, None, crate::current_uid())
-        .await
-        .unwrap();
+    let third = settings_sources(&directory).unwrap();
     assert_ne!(second, third);
     fs::remove_file(added).unwrap();
-    assert_eq!(
-        second,
-        config::source_snapshot(&directory, None, crate::current_uid())
-            .await
-            .unwrap()
-    );
+    assert_eq!(second, settings_sources(&directory).unwrap());
 }
 
 #[tokio::test]
@@ -363,7 +254,7 @@ async fn a_changed_gateway_source_permission_or_missing_file_cannot_prepare() {
     let path = write_config(root.path(), &document(root.path()));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
     assert!(matches!(
-        config::source_snapshot(&path, None, crate::current_uid()).await,
+        settings_sources(&path),
         Err(ConfigError::InsecureFile {
             source: dekopon_core::FileHygieneError::InsecureMode { .. },
             ..
@@ -371,7 +262,7 @@ async fn a_changed_gateway_source_permission_or_missing_file_cannot_prepare() {
     ));
     fs::remove_file(&path).unwrap();
     assert!(matches!(
-        config::source_snapshot(&path, None, crate::current_uid()).await,
+        settings_sources(&path),
         Err(ConfigError::Read { .. })
     ));
 }
@@ -404,10 +295,7 @@ async fn regular_gateway_source_read_checks_injected_root_and_mount_ownership() 
         })
     ));
     assert_eq!(read_as(65533, false).unwrap(), bytes);
-    assert_eq!(
-        config::read_config_file(path.clone(), uid).await.unwrap(),
-        bytes
-    );
+    assert_eq!(settings_sources(&path).unwrap().0[&path], bytes);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
     assert!(matches!(
         read_as(0, true),
@@ -415,10 +303,324 @@ async fn regular_gateway_source_read_checks_injected_root_and_mount_ownership() 
     ));
 }
 
-fn read_projection(path: &Path, after_read: impl FnOnce()) -> Result<Vec<u8>, ConfigError> {
-    let projection = dekopon_config::Projection::verify(path, crate::current_uid(), true)
-        .map_err(config::projection_refusal)?;
-    config::read_projected_file(path, &projection, after_read)
+fn untrusted_file(problem: &crate::GatewaydError) -> &dekopon_core::FileHygieneError {
+    let crate::GatewaydError::Config(ConfigError::InsecureFile { source, .. }) = problem else {
+        panic!("refused for another reason: {problem:?}");
+    };
+    source
+}
+
+fn catalog_with_instructions_and_skill(root: &Path) -> PathBuf {
+    mounted_skill(&root.join("skills"), "counting");
+    fs::write(root.join("instructions.txt"), "use current evidence").unwrap();
+    let text = catalog_text(true, Some("reasoning")).replace(
+        "instructions: Answer briefly and never claim authority.",
+        "instructionsFile: instructions.txt",
+    );
+    fs::write(
+        root.join("dekopon.yaml"),
+        format!("{text}  skills:\n    - skills/counting\n"),
+    )
+    .unwrap();
+    write_config(root, &document(root))
+}
+
+#[tokio::test]
+async fn a_catalog_source_another_user_can_write_is_refused_by_name_at_start_and_on_reload() {
+    use dekopon_core::FileHygieneError;
+    let foreign = crate::current_uid().wrapping_add(1);
+    for file in [
+        "dekopon.yaml",
+        "instructions.txt",
+        "skills/counting/SKILL.md",
+        "skills/counting/references/table.md",
+    ] {
+        for owned_by_another in [false, true] {
+            let root = temporary();
+            let path = catalog_with_instructions_and_skill(root.path());
+            let service = config::InProcess::default();
+            let (active, _) = crate::boot_candidate_with_service(&path, &service)
+                .await
+                .unwrap();
+            let file = root.path().join(file);
+            if owned_by_another {
+                service.disk.owned_by(&file, foreign);
+            } else {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+            }
+            let Err(started) = crate::boot_candidate_with_service(&path, &service).await else {
+                panic!("{} is refused at start", file.display());
+            };
+            let (reloaded, report) = crate::load_candidate_with_service(
+                &path,
+                None,
+                config::LoadMode::Boot,
+                None,
+                Some((&active.config, &active.sources, &active.routes)),
+                &service,
+            )
+            .await;
+            assert!(reloaded.is_none(), "{} on a reload", file.display());
+            let [reload] = report.problems.as_slice() else {
+                panic!("one refusal: {report:?}");
+            };
+            for problem in [&started, reload] {
+                let refusal = untrusted_file(problem);
+                assert_eq!(refusal.path(), file);
+                assert!(if owned_by_another {
+                    matches!(refusal, FileHygieneError::WrongOwner { owner, .. } if *owner == foreign)
+                } else {
+                    matches!(refusal, FileHygieneError::InsecureMode { mode: 0o664, .. })
+                });
+            }
+        }
+    }
+}
+
+fn untrusted_folder(problem: &crate::GatewaydError) -> &Path {
+    let crate::GatewaydError::Config(ConfigError::Fragments(
+        dekopon_core::fragments::FragmentError::InsecureDirectory { path },
+    )) = problem
+    else {
+        panic!("refused for another reason: {problem:?}");
+    };
+    path
+}
+
+#[tokio::test]
+async fn a_catalog_or_skill_folder_another_user_can_write_is_refused_by_name() {
+    let foreign = crate::current_uid().wrapping_add(1);
+    for (folder, owned_by_another) in [
+        ("catalog", false),
+        ("catalog/skills/counting", false),
+        ("catalog/skills/counting", true),
+        ("catalog/skills/counting/references", false),
+        ("catalog/skills/counting/references", true),
+    ] {
+        let root = temporary();
+        let catalog = root.path().join("catalog");
+        fs::create_dir(&catalog).unwrap();
+        fs::rename(
+            catalog_with_instructions_and_skill(&catalog),
+            root.path().join("moved.json"),
+        )
+        .unwrap();
+        let mut config = document(root.path());
+        config["catalogPath"] = json!(catalog);
+        let path = write_config(root.path(), &config);
+        let service = config::InProcess::default();
+        crate::boot_candidate_with_service(&path, &service)
+            .await
+            .unwrap();
+        let folder = root.path().join(folder);
+        if owned_by_another {
+            service.disk.owned_by(&folder, foreign);
+        } else {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let Err(refused) = crate::boot_candidate_with_service(&path, &service).await else {
+            panic!("{} is refused", folder.display());
+        };
+        assert_eq!(untrusted_folder(&refused), folder);
+    }
+}
+
+#[tokio::test]
+async fn one_reload_reads_each_source_once_even_when_two_agents_share_it() {
+    let root = temporary();
+    let path = catalog_with_instructions_and_skill(root.path());
+    let catalog = root.path().join("dekopon.yaml");
+    let first = fs::read_to_string(&catalog).unwrap();
+    let second = first.replace("name: reviewer", "name: second");
+    fs::write(&catalog, format!("{first}---\n{second}")).unwrap();
+    let service = config::InProcess::default();
+    let mut expected = [
+        "dekopon-gatewayd.json",
+        "dekopon.yaml",
+        "instructions.txt",
+        "skills/counting/SKILL.md",
+        "skills/counting/references/table.md",
+    ]
+    .map(|file| root.path().join(file));
+    expected.sort();
+    let (active, _) = crate::boot_candidate_with_service(&path, &service)
+        .await
+        .unwrap();
+    let mut started = service.disk.take_reads();
+    started.sort();
+    assert_eq!(started, expected);
+    let (reloaded, report) = crate::load_candidate_with_service(
+        &path,
+        None,
+        config::LoadMode::Boot,
+        None,
+        Some((&active.config, &active.sources, &active.routes)),
+        &service,
+    )
+    .await;
+    assert!(reloaded.is_some(), "{report:?}");
+    let mut reads = service.disk.take_reads();
+    reads.sort();
+    assert_eq!(reads, expected);
+}
+
+fn publish_version(mount: &Path, version: &str, files: &[(&str, &str)]) {
+    fs::create_dir_all(mount.join(version)).unwrap();
+    for (name, text) in files {
+        fs::write(mount.join(version).join(name), text).unwrap();
+        let link = mount.join(name);
+        if fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(Path::new("..data").join(name), link).unwrap();
+        }
+    }
+    let next = mount.join("..next");
+    std::os::unix::fs::symlink(version, &next).unwrap();
+    fs::rename(next, mount.join("..data")).unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_swapped_between_two_reads_never_mixes_its_versions() {
+    let agent = |name: &str| {
+        catalog_text(true, Some("reasoning"))
+            .replace("name: reviewer", &format!("name: {name}"))
+            .replace(
+                "instructions: Answer briefly and never claim authority.",
+                "instructionsFile: instructions.txt",
+            )
+    };
+    for (mounted, single, read_first) in [
+        ("settings", false, "chat.yaml"),
+        ("catalog", false, "a.yaml"),
+        ("catalog", true, "a.yaml"),
+    ] {
+        let root = temporary();
+        let settings = check_fixture(root.path(), "reviewer", &[]);
+        let mount = root.path().join("mount");
+        fs::create_dir(&mount).unwrap();
+        let (path, catalog, files) = if mounted == "settings" {
+            let files = ["chat.yaml", "host.yaml"].map(|name| {
+                let text = fs::read_to_string(settings.join(name)).unwrap();
+                (name, text)
+            });
+            (mount.clone(), None, files.to_vec())
+        } else {
+            let catalog = if single {
+                mount.join("a.yaml")
+            } else {
+                mount.clone()
+            };
+            let files = vec![
+                ("a.yaml", agent("reviewer")),
+                ("b.yaml", agent("second")),
+                ("instructions.txt", "use current evidence".to_owned()),
+            ];
+            (settings, Some(catalog), files)
+        };
+        let files = files
+            .iter()
+            .map(|(name, text)| (*name, text.as_str()))
+            .collect::<Vec<_>>();
+        publish_version(&mount, "..first", &files);
+        let service = config::InProcess::default();
+        service.disk.mounted_read_only(&mount);
+        let load = || {
+            crate::load_candidate_with_service(
+                &path,
+                catalog.as_deref(),
+                config::LoadMode::Check,
+                None,
+                None,
+                &service,
+            )
+        };
+        let (steady, report) = load().await;
+        assert!(steady.is_some(), "{mounted}: {report:?}");
+
+        let next = files
+            .iter()
+            .map(|(name, text)| ((*name).to_owned(), format!("{text}\n")))
+            .collect::<Vec<_>>();
+        let swapped = mount.clone();
+        service
+            .disk
+            .after_reading(&mount.join("..first").join(read_first), move || {
+                let next = next
+                    .iter()
+                    .map(|(name, text)| (name.as_str(), text.as_str()))
+                    .collect::<Vec<_>>();
+                publish_version(&swapped, "..second", &next);
+            });
+        let (mixed, report) = load().await;
+        assert!(mixed.is_none(), "{mounted}, single file {single}");
+        assert!(
+            matches!(
+                report.problems.as_slice(),
+                [crate::GatewaydError::Config(ConfigError::ChangedDuringLoad)]
+            ),
+            "{mounted}, single file {single}: {report:?}"
+        );
+        let (settled, report) = load().await;
+        assert!(settled.is_some(), "{mounted}: {report:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_skill_mounted_as_a_folder_loads_its_version_and_a_new_file_in_the_next_is_a_change() {
+    let root = temporary();
+    let path = catalog_with_instructions_and_skill(root.path());
+    let skill = root.path().join("skills/counting");
+    let text = fs::read_to_string(skill.join("SKILL.md")).unwrap();
+    fs::remove_dir_all(&skill).unwrap();
+    publish_version(&skill, "..first", &[("SKILL.md", &text)]);
+    let service = config::InProcess::default();
+    let Err(refused) = crate::boot_candidate_with_service(&path, &service).await else {
+        panic!("a writable mount is refused");
+    };
+    assert!(matches!(refused, crate::GatewaydError::Catalog(_)));
+
+    service.disk.mounted_read_only(&skill);
+    let (active, _) = crate::boot_candidate_with_service(&path, &service)
+        .await
+        .unwrap();
+    let files = |sources: &config::GatewaySources| {
+        let paths = sources.catalog.0.keys();
+        paths
+            .filter_map(|path| path.strip_prefix(&skill).ok().map(Path::to_path_buf))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(files(&active.sources), [Path::new("SKILL.md")]);
+    publish_version(
+        &skill,
+        "..second",
+        &[("SKILL.md", &text), ("notes.md", "count again")],
+    );
+    let (next, _) = crate::boot_candidate_with_service(&path, &service)
+        .await
+        .unwrap();
+    assert_eq!(
+        files(&next.sources),
+        [Path::new("SKILL.md"), Path::new("notes.md")]
+    );
+    assert_eq!(
+        active.sources.changes(&next.sources).unwrap().swap,
+        ["catalog"]
+    );
+}
+
+fn read_projection(
+    path: &Path,
+    after_read: impl FnOnce() + Send + 'static,
+) -> Result<Vec<u8>, ConfigError> {
+    let service = config::InProcess::default();
+    let root = path.parent().unwrap();
+    service.disk.mounted_read_only(root);
+    let version = fs::read_link(root.join("..data")).unwrap();
+    service.disk.after_reading(
+        &root.join(version).join(path.file_name().unwrap()),
+        after_read,
+    );
+    let mut read = service.reader(crate::current_uid()).settings(path)?;
+    Ok(read.0.remove(path).unwrap())
 }
 
 #[test]
@@ -433,9 +635,10 @@ fn a_projection_switch_during_read_is_a_changed_candidate() {
     let path = root.path().join("gateway.yaml");
     std::os::unix::fs::symlink("..old", &data).unwrap();
     std::os::unix::fs::symlink("..data/gateway.yaml", &path).unwrap();
+    let mount = root.path().to_path_buf();
     assert!(matches!(
-        read_projection(&path, || {
-            let next = root.path().join("..next");
+        read_projection(&path, move || {
+            let next = mount.join("..next");
             std::os::unix::fs::symlink("..new", &next).unwrap();
             fs::rename(next, &data).unwrap();
         }),
@@ -470,83 +673,6 @@ fn a_read_only_projection_follows_the_replaced_data_generation() {
     assert!(matches!(
         read_projection(&key, || {}),
         Err(ConfigError::InsecureProjection { .. })
-    ));
-}
-
-#[test]
-fn a_projected_skill_directory_snapshots_the_listing_of_its_data_generation() {
-    let root = temporary();
-    let skill = root.path().join("..2026_10_16/pull-request-review");
-    fs::create_dir_all(skill.join("references")).unwrap();
-    fs::write(skill.join("SKILL.md"), b"skill").unwrap();
-    std::os::unix::fs::symlink("..2026_10_16", root.path().join("..data")).unwrap();
-    let entry = root.path().join("pull-request-review");
-    std::os::unix::fs::symlink("..data/pull-request-review", &entry).unwrap();
-    let projection =
-        dekopon_config::Projection::verify(&entry, crate::current_uid(), true).unwrap();
-    let mut expected = Vec::new();
-    for name in ["SKILL.md", "references"] {
-        expected.extend_from_slice(&u32::try_from(name.len()).unwrap().to_be_bytes());
-        expected.extend_from_slice(name.as_bytes());
-    }
-    assert_eq!(
-        config::read_projected_listing(&entry, &projection).unwrap(),
-        expected
-    );
-    fs::create_dir(root.path().join("..2026_10_17")).unwrap();
-    std::os::unix::fs::symlink("..2026_10_17", root.path().join("..next")).unwrap();
-    fs::rename(root.path().join("..next"), root.path().join("..data")).unwrap();
-    assert!(matches!(
-        config::read_projected_listing(&entry, &projection),
-        Err(ConfigError::ChangedDuringLoad)
-    ));
-}
-
-#[tokio::test]
-async fn a_whole_configmap_skill_root_snapshots_its_data_generation_and_sees_the_next() {
-    let root = temporary();
-    let skill = root.path().join("pull-request-review");
-    let publish = |generation: &str, names: &[&str]| {
-        let directory = skill.join(generation);
-        fs::create_dir_all(&directory).unwrap();
-        for name in names {
-            fs::write(directory.join(name), name.as_bytes()).unwrap();
-        }
-        std::os::unix::fs::symlink(generation, skill.join("..next")).unwrap();
-        fs::rename(skill.join("..next"), skill.join("..data")).unwrap();
-    };
-    let listing = |names: &[&str]| {
-        let mut bytes = Vec::new();
-        for name in names {
-            bytes.extend_from_slice(&u32::try_from(name.len()).unwrap().to_be_bytes());
-            bytes.extend_from_slice(name.as_bytes());
-        }
-        bytes
-    };
-    publish("..2026_10_16", &["SKILL.md"]);
-    std::os::unix::fs::symlink("..data/SKILL.md", skill.join("SKILL.md")).unwrap();
-    let verify = || dekopon_config::Projection::verify_root(&skill, crate::current_uid(), true);
-
-    let first = verify().unwrap();
-    for _ in 0..2 {
-        assert_eq!(
-            config::read_projected_listing(&skill, &first).unwrap(),
-            listing(&["SKILL.md"])
-        );
-    }
-
-    publish("..2026_10_17", &["SKILL.md", "notes.md"]);
-    assert!(matches!(
-        config::read_projected_listing(&skill, &first),
-        Err(ConfigError::ChangedDuringLoad)
-    ));
-    assert_eq!(
-        config::read_projected_listing(&skill, &verify().unwrap()).unwrap(),
-        listing(&["SKILL.md", "notes.md"])
-    );
-    assert!(matches!(
-        config::read_source_entry(skill.clone(), crate::current_uid()).await,
-        Err(ConfigError::InsecureProjection { path }) if path == skill
     ));
 }
 

@@ -426,7 +426,9 @@ fn catalog_diff_problem(error: &dekopon_config::ConfigError) -> String {
                 .collect::<Vec<_>>();
             format!("{path}: {}", details.join("\n"))
         }
-        ConfigError::Empty { .. } | ConfigError::NotFound { .. } => error.to_string(),
+        ConfigError::Empty { .. } | ConfigError::NotFound { .. } | ConfigError::Refused(_) => {
+            error.to_string()
+        }
         ConfigError::CurrentDirectory(source) => {
             format!(
                 "could not resolve the catalog's working directory ({})",
@@ -456,6 +458,7 @@ fn catalog_validation_problem(problem: &dekopon_config::CatalogProblem) -> Strin
                 source.kind()
             )
         }
+        CatalogProblem::InstructionsRefused { source, .. } => source.to_string(),
         CatalogProblem::InstructionsTooLarge {
             length, maximum, ..
         } => {
@@ -516,7 +519,8 @@ fn catalog_skill_problem(error: &dekopon_config::SkillError) -> String {
         SkillError::MetadataValue { path, .. } => {
             format!("{}: skill metadata must be a scalar value", path.display())
         }
-        SkillError::NotADirectory { .. }
+        SkillError::Refused(_)
+        | SkillError::NotADirectory { .. }
         | SkillError::TooLarge { .. }
         | SkillError::NotUtf8 { .. }
         | SkillError::NameNotUtf8 { .. }

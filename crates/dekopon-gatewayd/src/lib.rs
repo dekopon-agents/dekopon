@@ -174,22 +174,12 @@ async fn boot_candidate_with_service(
         service,
     )
     .await;
-    let Some((candidate, prepared)) = candidate.and_then(|mut candidate| {
-        candidate
-            .prepared
-            .take()
-            .map(|prepared| (candidate, prepared))
-    }) else {
-        return Err(GatewaydError::from_problems(report.problems));
-    };
-    if !candidate
-        .sources
-        .still_current(config_path, &candidate.config.catalog_path, current_uid())
-        .await?
-    {
-        return Err(config::ConfigError::ChangedDuringLoad.into());
-    }
-    Ok((candidate, prepared))
+    candidate
+        .and_then(|mut candidate| {
+            let prepared = candidate.prepared.take()?;
+            Some((candidate, prepared))
+        })
+        .ok_or_else(|| GatewaydError::from_problems(report.problems))
 }
 
 pub async fn run<F>(
@@ -224,6 +214,8 @@ where
         shutdown,
         &config::InProcess {
             fauxlack: Some(fauxlack),
+            #[cfg(test)]
+            disk: tests::ScriptedDisk::default(),
         },
         shell_threads,
     )
@@ -1018,22 +1010,37 @@ pub(crate) async fn load_candidate_against(
     load_candidate_with_service(config_path, catalog_path, mode, probe, active, &service).await
 }
 
-async fn load_candidate_with_service(
+struct ReadSources {
+    settings: config::SourceSnapshot,
+    catalog_sources: config::SourceSnapshot,
+    config: Option<ResolvedConfig>,
+    catalog: Option<LocalCatalog>,
+    report: CheckReport,
+}
+
+fn read_sources(
     config_path: &Path,
     catalog_path: Option<&Path>,
     mode: config::LoadMode,
-    probe: Option<(&ProbeScope, &probe::Vendor)>,
-    active: Option<(&ResolvedConfig, &config::GatewaySources, &RoutingTable)>,
+    probing: bool,
     service: &config::InProcess,
-) -> (Option<Candidate>, CheckReport) {
+) -> ReadSources {
+    let uid = current_uid();
+    let mut reader = service.reader(uid);
     let mut report = CheckReport::default();
-    let before_config = config::source_snapshot(config_path, None, current_uid()).await;
-    let (mut config, refusals) =
-        config::load_reporting_with_service(config_path, current_uid(), mode, service).await;
-    report
-        .problems
-        .extend(refusals.into_iter().map(GatewaydError::from));
-    if probe.is_some()
+    let settings = reader.settings(config_path);
+    let mut config = match &settings {
+        Ok(sources) => {
+            let (config, refusals) =
+                config::load_settings(config_path, sources, uid, mode, service);
+            report
+                .problems
+                .extend(refusals.into_iter().map(GatewaydError::from));
+            config
+        }
+        Err(_) => None,
+    };
+    if probing
         && mode == config::LoadMode::Check
         && let Some(candidate) = &mut config
         && let Err(error) = candidate.load_model_ca_bundles()
@@ -1042,30 +1049,118 @@ async fn load_candidate_with_service(
         config = None;
     }
     let catalog_path = catalog_path.or(config.as_ref().map(|config| config.catalog_path.as_path()));
-    let catalog = match catalog_path {
-        Some(path) => match LocalCatalog::load(path) {
-            Ok(catalog) => Some(catalog),
-            Err(error) => {
-                report.problems.push(GatewaydError::Catalog(error));
-                None
-            }
-        },
+    let catalog = match catalog_path.map(|path| LocalCatalog::load_with(path, &mut reader)) {
+        Some(Ok(catalog)) => Some(catalog),
+        Some(Err(error)) => {
+            report.problems.extend(catalog_problems(error));
+            None
+        }
         None => {
             report.skipped(Stage::Catalog);
             None
         }
     };
-    let raw_catalog = match (&catalog, catalog_path) {
-        (Some(catalog), _) => {
-            Some(config::source_snapshot(catalog.source(), Some(catalog), current_uid()).await)
-        }
-        (None, Some(path)) => Some(config::source_snapshot(path, None, current_uid()).await),
-        (None, None) => None,
+    let catalog_sources = reader.take();
+    report.raw = config::RawCandidate::of(settings.as_ref(), &catalog_sources);
+    let settings = settings.unwrap_or_else(|error| {
+        report.problems.insert(0, error.into());
+        config::SourceSnapshot::default()
+    });
+    ReadSources {
+        settings,
+        catalog_sources,
+        config,
+        catalog,
+        report,
+    }
+}
+
+// A refused source is reported as the gateway's own refusal, which names the file wherever it is
+// shown; a catalog error is logged without its text.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only refused sources are taken out; every other problem stays as the catalog reported it"
+)]
+fn catalog_problems(error: dekopon_config::ConfigError) -> Vec<GatewaydError> {
+    use dekopon_config::{CatalogProblem, ConfigError, SkillError};
+    let refused = |refusal| GatewaydError::Config(config::ConfigError::from(refusal));
+    let (path, problems) = match error {
+        ConfigError::Refused(refusal) => return vec![refused(refusal)],
+        ConfigError::Invalid { path, problems } => (path, problems),
+        other => return vec![GatewaydError::Catalog(other)],
     };
-    report.raw = config::RawCandidate::of(
-        before_config.as_ref(),
-        raw_catalog.as_ref().map(Result::as_ref),
-    );
+    let mut reported = Vec::new();
+    let mut kept = Vec::new();
+    for problem in problems {
+        match problem {
+            CatalogProblem::InstructionsRefused { source, .. } => reported.push(refused(source)),
+            CatalogProblem::Skill {
+                agent,
+                path,
+                source,
+            } => match *source {
+                SkillError::Refused(refusal) => reported.push(refused(refusal)),
+                other => kept.push(CatalogProblem::Skill {
+                    agent,
+                    path,
+                    source: Box::new(other),
+                }),
+            },
+            other => kept.push(other),
+        }
+    }
+    if !kept.is_empty() {
+        reported.push(GatewaydError::Catalog(ConfigError::Invalid {
+            path,
+            problems: kept,
+        }));
+    }
+    reported
+}
+
+async fn load_candidate_with_service(
+    config_path: &Path,
+    catalog_path: Option<&Path>,
+    mode: config::LoadMode,
+    probe: Option<(&ProbeScope, &probe::Vendor)>,
+    active: Option<(&ResolvedConfig, &config::GatewaySources, &RoutingTable)>,
+    service: &config::InProcess,
+) -> (Option<Candidate>, CheckReport) {
+    let refused = |error: config::ConfigError| {
+        let mut report = CheckReport::default();
+        report.problems.push(error.into());
+        (None, report)
+    };
+    let config_path = match config::absolute(config_path) {
+        Ok(path) => path,
+        Err(error) => return refused(error),
+    };
+    let read = offload({
+        let config_path = config_path.clone();
+        let catalog_path = catalog_path.map(Path::to_path_buf);
+        let probing = probe.is_some();
+        let service = service.clone();
+        move || {
+            read_sources(
+                &config_path,
+                catalog_path.as_deref(),
+                mode,
+                probing,
+                &service,
+            )
+        }
+    })
+    .await;
+    let ReadSources {
+        settings,
+        catalog_sources,
+        config,
+        catalog,
+        mut report,
+    } = match read {
+        Ok(read) => read,
+        Err(join) => return refused(config::ConfigError::interrupted(&config_path, join)),
+    };
     let routes = match (&config, &catalog) {
         (Some(config), Some(catalog)) => match RoutingTable::bind(config, catalog) {
             Ok(routes) => Some(routes),
@@ -1124,43 +1219,31 @@ async fn load_candidate_with_service(
     }
     let candidate = match (config, routes, catalog) {
         (Some(config), Some(routes), Some(catalog)) if report.problems.is_empty() => {
-            let loaded =
-                config::serving_sources(config_path, &catalog, &config.ca_sources, current_uid())
-                    .await;
-            match (before_config, loaded) {
-                (Ok(before), Ok((sources, files))) if before == sources.config => {
-                    let changes = active.map(|(_, old, _)| old.changes(&sources)).transpose();
-                    match changes {
-                        Ok(Some(changes)) if !changes.restart_required.is_empty() => {
-                            report.problems.push(
-                                config::ConfigError::RestartRequired {
-                                    categories: changes.restart_required,
-                                }
-                                .into(),
-                            );
-                            None
+            let sources = config::GatewaySources {
+                config: settings,
+                catalog: catalog_sources,
+                ca_bundles: config.ca_sources.clone(),
+            };
+            let changes = active.map(|(_, old, _)| old.changes(&sources)).transpose();
+            match (changes, config::serving_files(&sources.config, &catalog)) {
+                (Ok(Some(changes)), _) if !changes.restart_required.is_empty() => {
+                    report.problems.push(
+                        config::ConfigError::RestartRequired {
+                            categories: changes.restart_required,
                         }
-                        Ok(_) => Some(Candidate {
-                            files,
-                            sources,
-                            config,
-                            routes,
-                            prepared,
-                        }),
-                        Err(error) => {
-                            report.problems.push(error.into());
-                            None
-                        }
-                    }
-                }
-                (Err(error), _) | (_, Err(error)) => {
-                    report.problems.push(error.into());
+                        .into(),
+                    );
                     None
                 }
-                _ => {
-                    report
-                        .problems
-                        .push(config::ConfigError::ChangedDuringLoad.into());
+                (Ok(_), Ok(files)) => Some(Candidate {
+                    files,
+                    sources,
+                    config,
+                    routes,
+                    prepared,
+                }),
+                (Err(error), _) | (_, Err(error)) => {
+                    report.problems.push(error.into());
                     None
                 }
             }
