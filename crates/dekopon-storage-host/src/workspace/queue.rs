@@ -669,7 +669,7 @@ fn reserve_writes(
     let reserve = || pool.shared.ledger.reserve_bytes(&pool.ledger, total);
     if let Err(refusal) = reserve() {
         // Making room deletes another workspace for good, so a queue that already fails stops here.
-        if refusal.limit == QuotaLimit::TotalBytes {
+        if refusal.limit.spans_all_pools() {
             plan_all(
                 pool,
                 &Roots::new(),

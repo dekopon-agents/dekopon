@@ -2700,13 +2700,8 @@ mod tests {
         let victim = channel_pool(&workspace, "old");
         victim.touch();
         put(&victim, "f", b"old");
-        let call = WorkspaceSession::begin(
-            writer,
-            "queue".parse().unwrap(),
-            StorageAccess::ReadWrite,
-            String::new(),
-            limits,
-        );
+        let call =
+            WorkspaceSession::begin(writer, "queue".parse().unwrap(), StorageAccess::ReadWrite);
         (root, workspace, call)
     }
 
@@ -2724,7 +2719,7 @@ mod tests {
             };
             let refusal = call.queue(&[Op::Write {
                 path: "x",
-                bytes: b"mine",
+                bytes: b"two",
                 expect,
             }]);
             let victim = channel_pool(&workspace, "old");
