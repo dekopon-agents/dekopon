@@ -44,7 +44,7 @@ impl Arrival for FromParent {
 
 struct FromSubagent {
     who: RunsAs,
-    job: dekopon_process::JobId,
+    asker: dekopon_process::SubagentId,
     text: String,
 }
 
@@ -55,7 +55,7 @@ impl Arrival for FromSubagent {
 
     fn words(self) -> Words {
         Words::Said {
-            by: Speaker::Subagent(self.job),
+            by: Speaker::Subagent(self.asker),
             text: self.text,
         }
     }
@@ -312,30 +312,23 @@ impl Plan {
         Self { lands, voice }
     }
 
-    pub(super) fn request(
-        route: &BoundRoute,
-        message: &mut InboundMessage,
-        receipts: &Dispositions,
-    ) -> Self {
+    pub(super) fn request(route: &BoundRoute, message: &mut InboundMessage) -> Self {
         let mut who = runs_as(route, message);
         let text = std::mem::take(&mut message.text);
         match &message.message_id {
             MessageId::Github(_) => Self::of(Delivery { who }, &mut message.text),
             MessageId::Job { agent, origin, .. } => {
                 who.agent = agent.clone();
-                if let JobOrigin::Live { .. } = origin
-                    && receipts.deliveries.is_empty()
-                    && !message.slack_private_follow
-                {
+                if let JobOrigin::Live { .. } = origin {
                     Self::of(JobFinished { who, text }, &mut message.text)
                 } else {
                     Self::of(Separate { who, text }, &mut message.text)
                 }
             }
-            MessageId::Subagent { agent, job, .. } => {
+            MessageId::Subagent { agent, asker, .. } => {
                 who.agent = agent.clone();
-                let job = *job;
-                Self::of(FromSubagent { who, job, text }, &mut message.text)
+                let asker = *asker;
+                Self::of(FromSubagent { who, asker, text }, &mut message.text)
             }
             MessageId::Wake { .. } | MessageId::QuestionAnswer(_) => {
                 Self::of(Separate { who, text }, &mut message.text)
@@ -431,7 +424,11 @@ impl Plan {
         }
     }
 
-    pub(super) fn take(self, mut message: InboundMessage) -> Queued {
+    pub(super) fn take(
+        self,
+        mut message: InboundMessage,
+        deliveries: Vec<crate::wake::DeliveryTicket>,
+    ) -> Queued {
         match self.voice {
             Voice::Said(Speaker::Person(ref by)) if self.post() && by == message.subject.name() => {
                 Queued::Request(message)
@@ -441,7 +438,7 @@ impl Plan {
                 message.text = by.render(&message.text);
                 Queued::Speech(message)
             }
-            Voice::Result | Voice::Fact => Queued::Notice(message),
+            Voice::Result | Voice::Fact => Queued::Notice(message, deliveries),
             Voice::Mail => Queued::Mail,
         }
     }
@@ -481,7 +478,7 @@ impl SessionGate {
             return Err(late);
         };
         let mut entries = self.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = entries.get_mut(&admission_key(&late)) else {
+        let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&admission_key(&late)) else {
             return Err(late);
         };
         let waiting = mailbox.line.iter().enumerate().find(|(_, entry)| {
@@ -548,7 +545,7 @@ mod tests {
         let mut other = crate::tests::owned_slack_message("overheard", false);
         {
             let mut entries = gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&key) else {
                 panic!("active")
             };
             mailbox
@@ -583,7 +580,7 @@ mod tests {
         };
         let ride = |target| {
             let mut entries = gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&key) else {
                 panic!("active")
             };
             mailbox.ride(
@@ -601,10 +598,12 @@ mod tests {
         for id in [1, 2] {
             let mut receipt = message(&format!("output {id}"));
             receipt.message_id = MessageId::Job {
+                withdrawn: dekopon_process::CancelSignal::never(),
                 origin: crate::session::JobOrigin::live(&route, &receipt),
                 receipt: None,
                 id: dekopon_process::JobId::new(id),
                 agent: route.agent.clone(),
+                ended: SystemTime::now(),
             };
             assert!(matches!(admit(receipt), Admit::Steered));
         }

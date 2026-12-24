@@ -5,14 +5,14 @@ use std::{
     io,
     os::unix::fs::FileExt,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
-    time::Instant,
 };
 
 use bytes::{Bytes, BytesMut};
 use dekopon_concurrency::offload;
 use http_body::{Body, Frame, SizeHint};
+use tokio::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
 #[error("journal slice read failed: {kind:?}")]
@@ -116,9 +116,23 @@ pub struct SliceBody {
     timer: Option<SendTimer>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RequestStart(Arc<OnceLock<Instant>>);
+
+impl RequestStart {
+    fn mark(&self, at: Instant) {
+        self.0.get_or_init(|| at);
+    }
+
+    pub(crate) fn at(&self) -> Option<Instant> {
+        self.0.get().copied()
+    }
+}
+
 struct SendTimer {
     created: Instant,
     started: bool,
+    request: RequestStart,
     span: tracing::Span,
 }
 
@@ -130,9 +144,17 @@ impl SliceBody {
         body.timer = Some(SendTimer {
             created: Instant::now(),
             started: false,
+            request: RequestStart::default(),
             span,
         });
         Ok(body)
+    }
+
+    pub(crate) fn marking(mut self, request: &RequestStart) -> Self {
+        if let Some(timer) = &mut self.timer {
+            timer.request = request.clone();
+        }
+        self
     }
 
     pub(crate) fn untracked(chunks: &[Chunk]) -> io::Result<Self> {
@@ -181,10 +203,12 @@ impl Body for SliceBody {
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         let this = self.get_mut();
         if let Some(timer) = this.timer.as_mut().filter(|timer| !timer.started) {
+            let now = Instant::now();
             timer.started = true;
+            timer.request.mark(now);
             timer.span.record(
                 "timing.body_started_ms",
-                crate::http::millis(timer.created.elapsed()),
+                crate::http::millis(now.duration_since(timer.created)),
             );
         }
         loop {

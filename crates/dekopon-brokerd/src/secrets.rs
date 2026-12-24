@@ -2339,10 +2339,9 @@ fn entry_bindings(
                 )
                 .is_none()
                 || operation.is_none()
-                || binding.max_injections != 1
                 || binding.allow_query
             {
-                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with one httpBearer injection and no query", drn, position + 1));
+                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with an httpBearer sink and no query", drn, position + 1));
             }
             if let Some(operation) = operation {
                 config

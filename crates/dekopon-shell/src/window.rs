@@ -195,6 +195,7 @@ pub(crate) struct Window {
     head: String,
     tail: String,
     long: Option<u64>,
+    stopped: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -253,7 +254,13 @@ impl Window {
             head: head.into(),
             tail: tail.into(),
             long,
+            stopped: String::new(),
         }
+    }
+
+    pub(crate) fn with_stopped(mut self, calls: &str) -> Self {
+        self.stopped = calls.to_owned();
+        self
     }
 
     pub(crate) fn render(&self, path: Option<&str>) -> String {
@@ -292,7 +299,7 @@ impl Window {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.head.len() + self.tail.len()
+        self.head.len() + self.tail.len() + self.stopped.len()
     }
 
     fn render_at(&self, path: Option<&str>, width: usize) -> String {
@@ -350,6 +357,13 @@ impl Window {
         }
         if !footer.is_empty() {
             parts.push(footer.as_str());
+        }
+        // The cut may drop the end of the output, but never which command may have gone through.
+        if !self.stopped.is_empty()
+            && !head.contains(&self.stopped)
+            && !tail.contains(&self.stopped)
+        {
+            parts.push(&self.stopped);
         }
         parts.join("\n")
     }

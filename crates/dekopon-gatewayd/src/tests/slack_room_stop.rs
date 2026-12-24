@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    collection::Collector,
     follow::{FollowHome, FollowTable, FollowTicket, LEAVE},
     gateway::{CurrentGeneration, Gateway},
 };
@@ -220,7 +219,6 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
@@ -338,7 +336,6 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
                     vec![capability(LEAVE)],
                     vec!["follow".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ),
                 ResponseEnvelope::command_run(
@@ -435,7 +432,6 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
@@ -446,7 +442,6 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
                     vec![capability("cli-probe.upper")],
                     vec!["probe".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ))
                 .await;
@@ -805,12 +800,7 @@ fn start_gateway(
         Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), driver)])),
     );
     let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
-    let task = tokio::spawn(gateway.serve(
-        receiver,
-        std::future::pending(),
-        TIMEOUT,
-        Collector::new(&[], 4),
-    ));
+    let task = tokio::spawn(gateway.serve(receiver, std::future::pending(), TIMEOUT));
     (sender, task)
 }
 
@@ -854,7 +844,6 @@ fn listing(who: &str, capabilities: Vec<AvailableCapability>) -> ResponseEnvelop
         capabilities,
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(who.parse().unwrap()),
     )
 }
@@ -924,7 +913,7 @@ async fn pending_room_stop(stop: Stop) {
     table.stay_and_write(&key, FollowHome::Memory, now).unwrap();
     let old = invitation(&table, &key);
     running.follow = Some(Arc::clone(&table));
-    let _refusals_full = running.gate.refusal().unwrap();
+    let _refusals_full: Vec<_> = std::iter::from_fn(|| running.gate.refusal()).collect();
     let generation = CurrentGeneration::boot(routes, Arc::new(vec!["stop".to_owned()]));
     let (sender, task) = start_gateway(
         Arc::new(running),
@@ -1413,7 +1402,6 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
                 vec![capability(stay)],
                 vec!["follow".to_owned()],
                 BTreeMap::new(),
-                None,
                 Some("alice".parse().unwrap()),
             ),
             ResponseEnvelope::command_run(
@@ -1459,7 +1447,6 @@ async fn answer_stay(listener: &UnixListener) {
         vec![capability(stay)],
         vec!["follow".into()],
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     ))
     .await;

@@ -55,7 +55,8 @@ impl From<&CapabilityCallResult> for CallOutcome {
                 status: status.get(),
                 stderr: stderr.clone(),
             },
-            CapabilityCallResult::Denied { reason } => Self::Denied(reason.clone()),
+            CapabilityCallResult::Denied { reason }
+            | CapabilityCallResult::Unanswered { reason } => Self::Denied(reason.clone()),
             CapabilityCallResult::Failed { error, .. } => Self::Failed(error.clone()),
             CapabilityCallResult::NotFound => Self::NotFound,
         }
@@ -337,6 +338,8 @@ impl ProgressSink for RecordingProgress {
             | ProgressEvent::Steered { .. }
             | ProgressEvent::Answered { .. }
             | ProgressEvent::TextDelta { .. }
+            | ProgressEvent::StepStarted { .. }
+            | ProgressEvent::StepFinished { .. }
             | ProgressEvent::Attachment { .. }
             | ProgressEvent::KeepAlive { .. } => return,
         };

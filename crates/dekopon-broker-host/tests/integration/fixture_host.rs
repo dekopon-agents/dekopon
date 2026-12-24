@@ -11,24 +11,6 @@ use fixture::{
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fetched_0_3_0_memory_chat_component_is_refused_at_load() {
-    let error = FixtureHost::builder()
-        .component(provider_fixture("memory-chat-provider.wasm"))
-        .provider("memory-chat")
-        .storage(StorageInterface::Jsonl, StorageAccess::ReadWrite)
-        .build()
-        .await
-        .expect_err("0.3.0 invoke returns a string, not an exit status");
-    assert!(
-        matches!(
-            error,
-            FixtureHostError::Host(BrokerHostError::Instantiate { .. })
-        ),
-        "{error:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn runs_a_storage_backed_component_against_a_real_storage_host() {
     let broker = FixtureHost::builder()
         .component(provider_fixture("storage-probe-provider.wasm"))

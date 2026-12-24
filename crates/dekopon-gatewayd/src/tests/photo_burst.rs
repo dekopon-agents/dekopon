@@ -1,337 +1,321 @@
 use super::*;
+use crate::transport::whatsapp::tests_media::{PNG, SignedCallback, message_webhook};
 
-#[test]
-fn whatsapp_debounce_is_unsigned_strict_and_defaults_to_five_seconds() {
-    use crate::collection::Offered;
-    for (configured, expected) in [(None, 5000), (Some(900), 900), (Some(0), 0)] {
-        let mut collector = burst_collector(configured);
-        let photo = burst_photo("");
-        let start = photo.received_at;
-        let result = collector.offer(crate::collection::tests::route("a"), photo);
-        if expected == 0 {
-            assert!(matches!(result, Offered::Immediate(_)));
-            assert!(collector.deadline().is_none());
-        } else {
-            assert!(matches!(result, Offered::Pending));
-            assert_eq!(
-                collector.deadline(),
-                Some(start + Duration::from_millis(expected))
-            );
-        }
-    }
-    for malformed in [
-        json!(-1),
-        json!(1.5),
-        json!("3000"),
-        json!(null),
-        json!(u64::from(u32::MAX) + 1),
-        json!(u64::MAX),
-    ] {
-        let value = json!({"kind":"whatsappCloudApi", "name":"wa", "appSecretEnv":"APP", "verifyTokenEnv":"VERIFY", "accessTokenEnv":"ACCESS", "bind":"127.0.0.1:9080", "callbackPath":"/wa", "wabaId":"123", "phoneNumberId":"456", "graphApiVersion":"v25.0", "debounceMs":malformed});
-        assert!(serde_json::from_value::<crate::TransportConfig>(value).is_err());
+const TOO_MUCH: &str = "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece.";
+
+struct PhotoFetcher(Mutex<Vec<String>>);
+
+impl AssetFetcher for PhotoFetcher {
+    fn fetch(
+        &self,
+        source: &AssetSourceRef,
+        _max_bytes: u64,
+    ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+        let AssetSourceRef::WhatsApp { media_id, .. } = source else {
+            panic!("a WhatsApp photo is fetched from WhatsApp: {source:?}");
+        };
+        self.0.lock().push(media_id.clone());
+        Box::pin(async { Ok(PNG.to_vec()) })
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn photo_burst_three_references_and_edit_prompt_make_one_authorized_model_turn() {
-    let directory = temporary();
-    let (broker, mut observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("Edited together.")]);
-    let driver = Arc::new(RecordingDriver::default());
-    let mut collector = burst_collector(None);
-    for (index, caption) in ["first reference", "", "third reference"]
-        .into_iter()
-        .enumerate()
-    {
-        let mut photo = burst_photo(caption);
-        photo.assets = vec![pending(&format!("reference-{index}.png"), "image/png", 12)];
-        assert!(matches!(
-            collector.offer(crate::collection::tests::route("a"), photo),
-            crate::collection::Offered::Pending
-        ));
-    }
-    let mut prompt = burst_photo("edit these three together");
-    prompt.assets.clear();
-    assert!(matches!(
-        collector.offer(crate::collection::tests::route("a"), prompt),
-        crate::collection::Offered::Pending
-    ));
-    assert_eq!(models.requests(), 0);
-    assert!(
-        observed.try_recv().is_err(),
-        "collection performs no broker work"
-    );
-    let ready = collector.take_due(collector.deadline().unwrap());
-    assert_eq!(ready.len(), 1);
-    let mut model = model_config();
-    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
-        *modalities = vec![crate::config::Modality::Image];
-    }
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route(model),
-        ready.into_iter().next().unwrap(),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(models.requests(), 1);
-    assert_eq!(driver.replies(), ["Edited together."]);
-    let prompt = models
-        .prompt(0)
-        .into_iter()
-        .map(|(_, text)| text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    for needle in [
-        "chat-asset:1 — reference-0.png (image/png, 12 B) — attached to this message\n  chat-asset:2 — reference-1.png (image/png, 12 B) — attached to this message\n  chat-asset:3 — reference-2.png (image/png, 12 B) — attached to this message\n",
-        "edit these three together",
-        "first reference",
-        "third reference",
-    ] {
-        assert!(prompt.contains(needle), "missing {needle}: {prompt}");
+async fn whatsapp_routes(directory: &Path) -> Arc<RoutingTable> {
+    let mut doc = document(directory);
+    doc["transports"][0] = json!({
+        "name": "wa", "kind": "whatsappCloudApi", "appSecretEnv": "APP",
+        "verifyTokenEnv": "VERIFY", "accessTokenEnv": "ACCESS", "bind": "127.0.0.1:9080",
+        "callbackPath": "/wa", "wabaId": "123", "phoneNumberId": "456", "graphApiVersion": "v25.0"
+    });
+    doc["routes"][0]["transport"] = json!("wa");
+    doc["models"][0]["modalities"] = json!(["image"]);
+    let config = resolved(directory, &doc).await;
+    Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())
+}
+
+fn speak_from(message: &mut InboundMessage, kind: dekopon_broker_protocol::ChatTransportKind) {
+    message.transport_kind = kind;
+    if kind == dekopon_broker_protocol::ChatTransportKind::Telegram {
+        message.subject =
+            dekopon_core::AttestedSubject::one(Subject::telegram_user("123").unwrap()).unwrap();
+        message.conversation.id = "123".into();
+        message.message_id = MessageId::Native("7".into());
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn photo_burst_refreshes_authorization_at_admission_and_registers_no_refused_assets() {
-    let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            Vec::new(),
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
-    let models = ModelScript::forbidden();
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let mut collector = burst_collector(None);
-    assert!(matches!(
-        collector.offer(crate::collection::tests::route("a"), burst_photo("edit")),
-        crate::collection::Offered::Pending
-    ));
-    assert!(observed.try_recv().is_err());
-    let ready = collector.take_due(collector.deadline().unwrap()).remove(0);
-    let driver = Arc::new(RecordingDriver::default());
-    run_session(
-        runner,
-        route(model_config()),
-        ready,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.replies(), [UNAUTHORIZED_REPLY]);
-    assert_eq!(models.requests(), 0);
-    assert!(matches!(
-        observed.recv().await.unwrap().request,
-        BrokerRequest::Capabilities { .. }
-    ));
+fn webhook(id: &str, kind: &str, body: serde_json::Value) -> serde_json::Value {
+    let mut webhook = message_webhook(kind, body);
+    webhook["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = json!(id);
+    webhook
 }
 
 #[tokio::test(start_paused = true)]
-async fn photo_burst_serve_flushes_after_quiet_interval_with_one_lead_reply() {
+async fn three_signed_photos_and_a_question_share_one_turn_that_fetches_every_file() {
+    let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let mut doc = document(directory.path());
-    doc["models"][0]["modalities"] = json!(["image"]);
-    let config = resolved(directory.path(), &doc).await;
-    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let routes = whatsapp_routes(directory.path()).await;
     let (broker, _observed) =
         stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("One answer.")]);
+    let models = InterruptibleModel::new([
+        answer("What about it?"),
+        fetch_asset_call(1),
+        fetch_asset_call(2),
+        fetch_asset_call(3),
+        answer("They match."),
+    ]);
+    let fetcher = Arc::new(PhotoFetcher(Mutex::new(Vec::new())));
+    let mut runner =
+        Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 4)).unwrap();
+    runner.asset_fetchers.insert(
+        "wa".to_owned(),
+        Arc::clone(&fetcher) as Arc<dyn AssetFetcher>,
+    );
     let driver = Arc::new(RecordingDriver::default());
-    let drivers = Arc::new(BTreeMap::from([(
-        "dev".to_owned(),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )]));
     let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 8);
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
     let service = tokio::spawn(crate::serve(
-        runner(broker, Arc::clone(&models), 4),
+        Arc::new(runner),
         routes,
-        Arc::new(BTreeMap::new()),
-        drivers,
-        Arc::new(vec!["stop".into()]),
+        Arc::default(),
+        Arc::new(BTreeMap::from([(
+            "wa".to_owned(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )])),
+        Arc::default(),
         receiver,
         async move {
             stopped.await.unwrap();
         },
         Duration::from_secs(5),
-        burst_collector(None),
     ));
-    for index in 0..3 {
-        let mut photo = burst_photo("");
-        photo.assets = vec![pending(&format!("reference-{index}.png"), "image/png", 12)];
+    let steered = || {
+        capture
+            .events_where(
+                "dekopon_gatewayd::audit",
+                &[("audit.event", "gateway.admission"), ("outcome", "steered")],
+            )
+            .len()
+    };
+    let mut callback = SignedCallback::new();
+    for index in 0..4 {
+        let id = format!("wamid.{index}");
+        let webhook = if index < 3 {
+            let media = json!({"id": format!("{}", index + 1), "mime_type": "image/png"});
+            webhook(&id, "image", media)
+        } else {
+            webhook(&id, "text", json!({"body": "do these match?"}))
+        };
+        let message = callback.deliver(&webhook).await;
         sender
-            .send(TransportEvent::Message(Box::new(photo)))
+            .send(TransportEvent::Message(Box::new(message)))
             .await
             .unwrap();
+        if index == 0 {
+            yield_until("the first photo reaches the model", || {
+                models.requests() == 1
+            })
+            .await;
+        } else {
+            yield_until("the message joins the running turn", || steered() == index).await;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
     }
-    while sender.capacity() != 8 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::advance(Duration::from_millis(4999)).await;
-    let mut prompt = burst_photo("please edit all three");
-    prompt.assets.clear();
-    sender
-        .send(TransportEvent::Message(Box::new(prompt)))
-        .await
-        .unwrap();
-    while sender.capacity() != 8 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(models.requests(), 0);
-    tokio::time::advance(Duration::from_millis(4999)).await;
-    assert_eq!(models.requests(), 0);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    let bound = std::time::Instant::now() + Duration::from_secs(10);
-    while driver.replies().is_empty() {
-        assert!(
-            std::time::Instant::now() < bound,
-            "shared session did not answer"
-        );
-        tokio::task::yield_now().await;
-    }
+    assert_eq!(models.requests(), 1, "the model is still held");
+    models.release();
+    yield_until("the turn answers", || !driver.replies().is_empty()).await;
     shutdown.send(()).unwrap();
     assert!(matches!(
         service.await.unwrap(),
         crate::ServeOutcome::Shutdown
     ));
-    assert_eq!(models.requests(), 1);
-    assert_eq!(driver.replies(), ["One answer."]);
-    let prompt = models
-        .prompt(0)
-        .into_iter()
-        .map(|(_, text)| text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(prompt.contains("chat-asset:3"));
-    assert!(prompt.contains("please edit all three"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn photo_burst_dispatch_stop_disposes_owned_pending_input_without_starting_a_session() {
-    let directory = temporary();
-    let (runner, routes) = halting_routing_loop(directory.path()).await;
-    let driver = Arc::new(RecordingDriver::default());
-    let drivers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes)
-        .with_drivers(drivers)
-        .with_collector(burst_collector(None));
-    let stop_words = vec!["stop".to_owned()];
-    dispatcher.dispatch(&stop_words, burst_photo(""));
-    assert!(dispatcher.collector.deadline().is_some());
-    assert!(dispatcher.sessions.is_empty());
-    let mut stop = burst_photo("stop");
-    stop.assets.clear();
-    dispatcher.dispatch(&stop_words, stop);
-    assert!(dispatcher.collector.deadline().is_none());
-    while let Some(result) = dispatcher.sessions.join_next().await {
-        result.unwrap();
+    assert_eq!(driver.replies(), ["They match."]);
+    assert_eq!(models.requests(), 5);
+    assert_eq!(*fetcher.0.lock(), ["1", "2", "3"]);
+    let joined = models.prompt(1);
+    for needle in [
+        "chat-asset:1",
+        "chat-asset:2",
+        "chat-asset:3",
+        "do these match?",
+    ] {
+        assert!(
+            joined.iter().any(|(_, text)| text.contains(needle)),
+            "missing {needle}: {joined:?}"
+        );
     }
-    assert_eq!(driver.replies(), [HALTED]);
-    assert!(
-        dispatcher
-            .collector
-            .take_due(tokio::time::Instant::now() + Duration::from_secs(60))
-            .is_empty()
-    );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn pending_batch_stop_acknowledges_normal_completion_but_not_an_owned_stopped_ending() {
-    for already_cancelled in [false, true] {
+async fn telegram_album_photo() -> InboundMessage {
+    let http = spawn_http_mock(telegram_handler(vec![
+        json!({"update_id": 300, "message": {
+            "message_id": 9, "media_group_id": "album-1",
+            "from": {"id": 123, "is_bot": false},
+            "chat": {"id": 123, "type": "private"},
+            "photo": [{"file_id": "full", "file_size": 12}]
+        }}),
+    ]));
+    let mut transport = telegram(&http.base);
+    transport.connect().await.unwrap();
+    next_message(&mut transport).await
+}
+
+#[tokio::test]
+async fn a_photo_alone_is_answered_without_the_clock_moving() {
+    let photos = [burst_photo(""), telegram_album_photo().await];
+    tokio::time::pause();
+    for mut photo in photos {
+        let kind = photo.transport_kind;
+        photo.transport = "dev".to_owned();
         let directory = temporary();
         let config = resolved(directory.path(), &document(directory.path())).await;
         let routes =
             Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
         let (broker, _observed) =
             stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-        let model = BlockedModel::new("the earlier answer");
-        let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
-        let earlier = Arc::new(ParkedReplyDriver::default());
-        let session = tokio::spawn(run_session(
-            Arc::clone(&runner),
-            route(model_config()),
-            message("answer me"),
-            Arc::clone(&earlier) as Arc<dyn ChatDriver>,
+        let models = ModelScript::new([answer("A cat.")]);
+        let driver = Arc::new(RecordingDriver::default());
+        let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 8);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let service = tokio::spawn(crate::serve(
+            runner(broker, Arc::clone(&models), 4),
+            routes,
+            Arc::default(),
+            Arc::new(BTreeMap::from([(
+                "dev".to_owned(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )])),
+            Arc::default(),
+            receiver,
+            async move {
+                stopped.await.unwrap();
+            },
+            Duration::from_secs(5),
         ));
-        model.wait_until_entered().await;
-        if already_cancelled {
-            assert_eq!(
-                runner
-                    .gate
-                    .cancel(&cancel(SUBJECT, CancelVia::StopReply))
-                    .running,
-                CancelOutcome::Cancelled
-            );
-        } else {
-            model.release();
-        }
-        tokio::time::timeout(Duration::from_secs(10), earlier.delivering.notified())
+        let arrived = tokio::time::Instant::now();
+        sender
+            .send(TransportEvent::Message(Box::new(photo)))
             .await
-            .expect("earlier terminal delivery is blocked");
-
-        let acknowledgments = Arc::new(RecordingDriver::default());
-        let drivers = BTreeMap::from([(
-            "dev".to_owned(),
-            Arc::clone(&acknowledgments) as Arc<dyn ChatDriver>,
-        )]);
-        let mut dispatcher = Dispatcher::new(&runner, &routes)
-            .with_drivers(drivers)
-            .with_collector(burst_collector(None));
-        for text in ["", "stop", "stop"] {
-            let mut input = burst_photo(text);
-            if !text.is_empty() {
-                input.assets.clear();
-            }
-            dispatcher.dispatch(&["stop".into()], input);
-        }
-        assert!(dispatcher.collector.deadline().is_none());
-        while let Some(result) = dispatcher.sessions.join_next().await {
-            result.unwrap();
-        }
-        assert_eq!(
-            acknowledgments.replies(),
-            if already_cancelled {
-                vec![]
-            } else {
-                vec![crate::session::STOPPED_REPLY]
-            }
-        );
-        if already_cancelled {
-            model.release();
-        }
-        earlier.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), session)
-            .await
-            .expect("earlier session drains")
             .unwrap();
-        assert_eq!(
-            wait_for_delivery(&earlier).await,
-            [if already_cancelled {
-                crate::session::STOPPED_REPLY
-            } else {
-                "the earlier answer"
-            }]
-        );
-        assert!(
-            dispatcher
-                .collector
-                .take_due(tokio::time::Instant::now() + Duration::from_secs(60))
-                .is_empty()
-        );
+        yield_until("the photo is answered", || !driver.replies().is_empty()).await;
+        assert_eq!(arrived.elapsed(), Duration::ZERO, "{kind:?}");
+        assert_eq!(driver.replies(), ["A cat."]);
+        shutdown.send(()).unwrap();
+        assert!(matches!(
+            service.await.unwrap(),
+            crate::ServeOutcome::Shutdown
+        ));
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
+struct Outcome {
+    replies: Vec<String>,
+    prompts: Vec<String>,
+    received: usize,
+    dispositions: Vec<String>,
+}
+
+async fn dispatched(
+    capture: &dekopon_test_support::CaptureLayer,
+    mut message: InboundMessage,
+) -> Outcome {
+    let received = || {
+        capture
+            .events_where(
+                "dekopon_gatewayd::audit",
+                &[("audit.event", "gateway.message.received")],
+            )
+            .len()
+    };
+    let dispositions = || {
+        capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_input_disposition")],
+        )
+    };
+    let (received_before, disposed_before) = (received(), dispositions().len());
+    let directory = temporary();
+    let config = resolved(directory.path(), &document(directory.path())).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("Seen.")]);
+    let runner = runner(broker, Arc::clone(&models), 4);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(BTreeMap::from([(
+        "dev".to_owned(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )]));
+    message.transport = "dev".to_owned();
+    dispatcher.dispatch(NO_STOP_WORDS, message);
+    while let Some(result) = dispatcher.sessions.join_next().await {
+        result.unwrap();
+    }
+    Outcome {
+        replies: driver.replies(),
+        prompts: (0..models.requests())
+            .map(|index| {
+                models
+                    .prompt(index)
+                    .into_iter()
+                    .map(|(_, text)| text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect(),
+        received: received() - received_before,
+        dispositions: dispositions()
+            .iter()
+            .skip(disposed_before)
+            .filter_map(|event| event.field("outcome").map(str::to_owned))
+            .collect(),
+    }
+}
+
+fn assert_refused(outcome: &Outcome) {
+    assert_eq!(outcome.replies, [TOO_MUCH]);
+    assert!(outcome.prompts.is_empty());
+    assert_eq!(outcome.received, 1);
+    assert_eq!(outcome.dispositions, ["input-limit"]);
+}
+
+#[tokio::test]
+async fn a_thirty_third_attachment_in_one_message_is_refused_input_limit() {
+    let (capture, _guard) = capture_spans();
+    let mut message = burst_photo("files");
+    message.assets = vec![pending("photo.png", "image/png", 12); 33];
+    assert_refused(&dispatched(&capture, message).await);
+}
+
+#[tokio::test]
+async fn truncated_text_is_answered_with_or_without_files_but_never_excuses_native_overflow() {
+    let (capture, _guard) = capture_spans();
+    let text = bound_inbound(&"é".repeat(crate::transport::MAX_INBOUND_TEXT_BYTES));
+    for kind in [
+        dekopon_broker_protocol::ChatTransportKind::Local,
+        dekopon_broker_protocol::ChatTransportKind::Fauxlack,
+        dekopon_broker_protocol::ChatTransportKind::Slack,
+        dekopon_broker_protocol::ChatTransportKind::Discord,
+        dekopon_broker_protocol::ChatTransportKind::Telegram,
+        dekopon_broker_protocol::ChatTransportKind::Whatsapp,
+    ] {
+        for files in [0, 3] {
+            let mut message = burst_photo(&text);
+            speak_from(&mut message, kind);
+            message.assets = vec![pending("photo.png", "image/png", 12); files];
+            let outcome = dispatched(&capture, message.clone()).await;
+            assert_eq!(outcome.replies, ["Seen."], "{kind:?} with {files} files");
+            assert_eq!(outcome.received, 1);
+            assert_eq!(outcome.dispositions, ["answered"]);
+            assert!(outcome.prompts[0].contains("[message truncated by the gateway]"));
+
+            message.asset_overflow = true;
+            assert_refused(&dispatched(&capture, message).await);
+        }
+    }
+}
+
+#[tokio::test]
 async fn photo_burst_native_slack_and_discord_arrays_are_atomic_or_wholly_refused() {
-    use crate::collection::Offered;
+    let (capture, _guard) = capture_spans();
     for count in [3, 11] {
         let files: Vec<_> = (0..count).map(|index| json!({
             "id": format!("F{index}"), "name": format!("reference-{index}.png"), "mimetype":"image/png", "size":12,
@@ -347,13 +331,7 @@ async fn photo_burst_native_slack_and_discord_arrays_are_atomic_or_wholly_refuse
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
         let mut slack = slack(&http.base);
         slack.connect().await.unwrap();
-        let message = next_message(&mut slack).await;
-        let mut collector = burst_collector(None);
-        match collector.offer(crate::collection::tests::route("a"), message) {
-            Offered::Immediate(message) if count == 3 => assert_eq!(message.assets.len(), 3),
-            Offered::Refused(_, "input-limit") if count == 11 => {}
-            _ => panic!("Slack native array was split or queued"),
-        }
+        let from_slack = next_message(&mut slack).await;
 
         let mut event = discord_message(
             "300000000000000099",
@@ -379,127 +357,42 @@ async fn photo_burst_native_slack_and_discord_arrays_are_atomic_or_wholly_refuse
         )
         .unwrap();
         discord.connect().await.unwrap();
-        let message = next_message(&mut discord).await;
-        match collector.offer(crate::collection::tests::route("a"), message) {
-            Offered::Immediate(message) if count == 3 => assert_eq!(message.assets.len(), 3),
-            Offered::Refused(_, "input-limit") if count == 11 => {}
-            _ => panic!("Discord native array was split or queued"),
+        let from_discord = next_message(&mut discord).await;
+
+        for message in [from_slack, from_discord] {
+            let outcome = dispatched(&capture, message).await;
+            if count == 3 {
+                assert_eq!(outcome.replies, ["Seen."]);
+                assert_eq!(outcome.prompts.len(), 1);
+                for index in 0..count {
+                    assert!(outcome.prompts[0].contains(&format!("reference-{index}.png")));
+                }
+            } else {
+                assert_refused(&outcome);
+            }
         }
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn photo_burst_telegram_topic_members_continue_only_their_addressed_native_lead() {
-    let directory = temporary();
-    let mut doc = document(directory.path());
-    doc["transports"][0] =
-        json!({"kind":"telegramLongPoll", "name":"dev", "botTokenEnv":"TELEGRAM_TEST_TOKEN"});
-    doc["routes"][0]["conversation"]["kind"] = json!(["channel"]);
-    let config = resolved(directory.path(), &doc).await;
-    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
-    let runner = runner(broker, ModelScript::forbidden(), 4);
-    let drivers = BTreeMap::from([(
-        "dev".to_owned(),
-        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
-    )]);
-    let identities = BTreeMap::from([(
-        "dev".to_owned(),
-        TransportIdentity {
-            user_id: Some("123".into()),
-            handle: Some("test_bot".into()),
-        },
-    )]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes)
-        .with_identities(identities)
-        .with_drivers(drivers);
-    let mut member = burst_photo("");
-    member.transport_kind = dekopon_broker_protocol::ChatTransportKind::Telegram;
-    member.subject = dekopon_core::AttestedSubject::one(Subject::telegram_user("123456").unwrap())
-        .expect("one-form subject");
-    member.conversation = Conversation {
-        kind: ConversationKind::Thread,
-        container: None,
-        id: "-100123".into(),
-        thread: Some("42".into()),
-    };
-    member.native_group = Some("native-group".into());
-    member.reply = ReplyTarget::Telegram {
-        chat_id: -100123,
-        reply_to: Some(1),
-        message_thread_id: Some(42),
-    };
-    dispatcher.dispatch(&[], member.clone());
-    assert!(dispatcher.collector.deadline().is_none());
-    let mut lead = member.clone();
-    lead.text = "@test_bot edit these references".into();
-    dispatcher.dispatch(&[], lead);
-    assert!(dispatcher.collector.deadline().is_some());
-    let route = routes.route(&member).expect("bound topic route").clone();
-    let identity = |message: &InboundMessage| crate::collection::RouteIdentity::of(&route, message);
-    assert!(
-        dispatcher
-            .collector
-            .is_native_continuation(&identity(&member), &member)
-    );
-    let mut other = route.clone();
-    other.agent = "other".parse().unwrap();
-    assert!(
-        !dispatcher.collector.is_native_continuation(
-            &crate::collection::RouteIdentity::of(&other, &member),
-            &member
-        ),
-        "different bound route"
-    );
-    for axis in 0..3 {
-        let mut outsider = member.clone();
-        match axis {
-            0 => {
-                outsider.subject =
-                    dekopon_core::AttestedSubject::one(Subject::telegram_user("654321").unwrap())
-                        .expect("one-form subject")
-            }
-            1 => outsider.native_group = Some("other-group".into()),
-            _ => outsider.conversation.thread = Some("43".into()),
-        }
-        assert!(
-            !dispatcher
-                .collector
-                .is_native_continuation(&identity(&outsider), &outsider)
-        );
-        dispatcher.dispatch(&[], outsider);
+#[tokio::test(start_paused = true)]
+async fn a_busy_gateway_answers_a_photo_only_when_reply_on_busy_is_set() {
+    for reply_on_busy in [true, false] {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+        let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+        runner.reply_on_busy = reply_on_busy;
+        let _held = runner
+            .gate
+            .admit_probe(("other".to_owned(), "other".to_owned()))
+            .expect("the only place is taken");
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            Arc::new(runner),
+            route(model_config()),
+            burst_photo(""),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(driver.replies().len(), usize::from(reply_on_busy));
     }
-    for id in [2, 3] {
-        member.message_id = MessageId::Native(id.to_string());
-        member.reply = ReplyTarget::Telegram {
-            chat_id: -100123,
-            reply_to: Some(id),
-            message_thread_id: Some(42),
-        };
-        dispatcher.dispatch(&[], member.clone());
-    }
-    assert!(
-        dispatcher.sessions.is_empty(),
-        "collection starts no effects"
-    );
-    let ready = dispatcher
-        .collector
-        .take_due(dispatcher.collector.deadline().unwrap());
-    assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].assets.len(), 3);
-    assert_eq!(ready[0].constituents.len(), 3);
-    assert_eq!(
-        ready[0].reply,
-        ReplyTarget::Telegram {
-            chat_id: -100123,
-            reply_to: Some(1),
-            message_thread_id: Some(42)
-        }
-    );
-    assert!(
-        !dispatcher
-            .collector
-            .is_native_continuation(&identity(&member), &member),
-        "sealed group cannot lend addressing"
-    );
 }

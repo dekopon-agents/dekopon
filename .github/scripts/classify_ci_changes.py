@@ -41,6 +41,7 @@ BROAD_CI_INPUTS = {
 
 RUST_ROOT_INPUTS = {
     ".clippy.toml",
+    ".github/scripts/optimized_lock.py",
     ".rustfmt.toml",
     "Cargo.lock",
     "Cargo.toml",
@@ -48,6 +49,7 @@ RUST_ROOT_INPUTS = {
     "rust-toolchain.toml",
     "rustfmt.toml",
     "ci/fetch-external-provider-components.sh",
+    "ci/toolchain.env",
     "scripts/profile-tests.py",
     "scripts/shard-tests.py",
     "scripts/shard-weights.json",
@@ -68,7 +70,9 @@ COPIED_CONFIG_INPUTS = {
 
 PACKAGE_ROOT_INPUTS = {
     ".github/release-crates.txt",
+    ".github/scripts/optimized_lock.py",
     ".github/scripts/prepare-package-cache.sh",
+    ".github/scripts/test_optimized_lock.py",
     ".github/scripts/test_verify_release_metadata.py",
     ".github/scripts/verify-release-metadata.py",
     "Cargo.lock",
@@ -94,7 +98,7 @@ CRATE_INPUT = re.compile(
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )
 PROVIDER_INPUT = re.compile(
-    r"^examples/providers/[^/]+/(Cargo\.lock|Cargo\.toml|build\.rs|"
+    r"^examples/providers/[^/]+/(Cargo\.lock|Cargo\.toml|build\.rs|build\.sh|"
     r"(?:src|tests|examples|benches|wit)/.+|"
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )
@@ -144,9 +148,9 @@ def _classify_path(path: str) -> dict[str, bool]:
     if path in PACKAGE_ROOT_INPUTS or PACKAGE_INPUT.fullmatch(path):
         flags["run_package"] = True
 
-    if path in {"Cargo.lock", "Cargo.toml", "deny.toml", "rust-toolchain.toml"} or path.startswith(
-        ".cargo/"
-    ):
+    if path in {
+        ".github/scripts/optimized_lock.py", "Cargo.lock", "Cargo.toml", "deny.toml", "rust-toolchain.toml",
+    } or path.startswith(".cargo/"):
         flags["run_dependencies"] = True
 
     if crate and crate.group(2) in {"Cargo.toml", "build.rs"}:

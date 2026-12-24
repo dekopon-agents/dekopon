@@ -1,27 +1,17 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_recording() {
+async fn a_native_stop_wins_the_race_and_suppresses_the_answer_and_journals_the_stop() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![
-            memory_surface_response(),
-            ResponseEnvelope::invocation(
-                record_result(InvocationOutcome::Succeeded, None),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        ],
-    )
-    .await;
+    let (broker, mut observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = BlockedModel::new("stale answer");
     let driver = Arc::new(RecordingDriver::default().with_status());
-    let runner = runner_with(
+    let journal = temporary();
+    let runner = journaled_runner(
         broker,
         Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
-        4,
+        journal.path(),
     );
     let mut inbound = message("stop this");
     inbound.liveness = Some(LivenessTarget::Slack {
@@ -32,16 +22,10 @@ async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_r
         conversation_id: inbound.conversation.key(),
     });
     let route = persistent_route(model_config(), window());
-    let key = ConversationKey::of(
-        &route.agent,
-        &route.transport,
-        &inbound.conversation,
-        Some(inbound.subject.name()),
-    );
     let session_runner = Arc::clone(&runner);
     let session = tokio::spawn(run_session(
         session_runner,
-        route,
+        route.clone(),
         inbound,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     ));
@@ -92,29 +76,14 @@ async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_r
     );
     assert!(!events.iter().any(|event| event.contains("stale answer")));
     assert_eq!(runner.conversations.tracked(), 1);
-    let remembered = begin_owned(
-        &runner.conversations,
-        &key,
-        &granted(&["memory.chat.recent", "memory.chat.search"]),
-        Instant::now(),
+    assert_eq!(capability_listings(&mut observed), 1);
+    let saved = only_saved_turn(journal.path(), &route);
+    assert!(saved.contains("stop this"), "{saved}");
+    assert!(saved.contains(crate::session::STOPPED_REPLY), "{saved}");
+    assert!(
+        !saved.contains("stale answer"),
+        "a stopped turn keeps its stop notice, never the stale answer: {saved}"
     );
-    assert_eq!(
-        remembered.history().turns()[0].answer(),
-        Some(crate::session::STOPPED_REPLY),
-        "a stopped turn keeps its stop notice, never the stale answer"
-    );
-    assert!(matches!(
-        observed.recv().await.expect("surface request").request,
-        BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. }),
-            ..
-        }
-    ));
-    let record = observed.recv().await.expect("one durable record").request;
-    let BrokerRequest::RecordDeliveredTurn { turn, .. } = record else {
-        panic!("expected the durable record: {record:?}");
-    };
-    assert_eq!(turn.assistant().as_str(), crate::session::STOPPED_REPLY);
 }
 
 #[tokio::test(flavor = "multi_thread")]

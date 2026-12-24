@@ -59,7 +59,6 @@ fn listing(name: &str, grants: &[&str]) -> ResponseEnvelope {
         grants.iter().map(|id| capability(id)).collect(),
         vec!["turso".to_owned()],
         BTreeMap::new(),
-        None,
         Some(name.parse().unwrap()),
     )
 }

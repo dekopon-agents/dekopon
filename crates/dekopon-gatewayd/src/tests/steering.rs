@@ -8,7 +8,7 @@ use crate::{
 use dekopon_agent::prompt::CancellationProbe;
 
 fn admit(gate: &SessionGate, route: &BoundRoute, message: InboundMessage) -> Admit {
-    let receipts = Dispositions::new(message.constituents.clone());
+    let receipts = Dispositions::new(vec![message.receive_span.clone()]);
     gate.admit(route, message, receipts)
 }
 
@@ -349,8 +349,7 @@ fn a_deleted_queued_route_disposes_its_receipt_without_starting_a_turn() {
     let gate = SessionGate::new(1);
     let old = route(model_config());
     let admission = held(&gate, &old);
-    let mut queued = message_from("drn:tel:number::999", "orphan");
-    queued.constituents.push(queued.receive_span.clone());
+    let queued = message_from("drn:tel:number::999", "orphan");
     assert!(matches!(admit(&gate, &old, queued), Admit::Queued));
     assert!(
         admission
@@ -447,10 +446,12 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
     let mut job = owned_slack_message("finished", false);
     job.conversation.kind = ConversationKind::Channel;
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
+        ended: SystemTime::now(),
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     assert_eq!(gate.take_steers(&key)[0].message().text, "finished");
@@ -649,10 +650,12 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
     ));
     let mut job = message("finished");
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
+        ended: SystemTime::now(),
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     let stopped = gate.stop_for_shutdown();
@@ -728,7 +731,7 @@ fn question(from: &InboundMessage, job: u64) -> InboundMessage {
 fn question_until(from: &InboundMessage, job: u64, stopped: CancelSignal) -> InboundMessage {
     let anchor = crate::wake::Anchor::for_job(from, &journal_route()).unwrap();
     anchor.question_inbound(
-        dekopon_process::JobId::new(job),
+        dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
         "which release?".to_owned(),
         None,
         stopped,
@@ -750,12 +753,13 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     assert_eq!(gate.take_steers(&key).len(), 1);
     assert!(active.next_or_release().is_none());
 
-    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3 \"...\"`]\nwhich release?";
+    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3.1 \"...\"`]\nwhich release?";
     let mut check = message("scheduled");
     check.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Repeat,
+        owed: crate::wake::Owed::Turn,
     };
     let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
         panic!("check admitted")
@@ -772,8 +776,36 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     assert!(active.next_or_release().is_none());
 }
 
+#[test]
+fn a_withdrawn_question_starts_no_turn_and_the_message_behind_it_does() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let mut check = message("scheduled");
+    check.message_id = MessageId::Wake {
+        id: dekopon_agent::wake::WakeId(1),
+        notice: String::new(),
+        origin: crate::wake::WakeOrigin::Repeat,
+        owed: crate::wake::Owed::Turn,
+    };
+    let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
+        panic!("check admitted")
+    };
+    let (end, ended) = CancelSignal::pair();
+    for entry in [
+        question_until(&message(""), 3, ended),
+        message_from("drn:tel:number::999", "mine"),
+    ] {
+        assert!(matches!(admit(&gate, &route, entry), Admit::Queued));
+    }
+    end.cancel();
+    let (active, next) = active.next_or_release().unwrap();
+    assert_eq!(next.message.text, "mine");
+    assert!(active.next_or_release().is_none());
+}
+
 #[tokio::test]
 async fn a_stopped_jobs_question_reaches_no_turn() {
+    let (capture, _guard) = capture_spans();
     let gate = SessionGate::new(1);
     let bound = route(model_config());
     let key = (message("").transport, message("").conversation.key());
@@ -785,11 +817,23 @@ async fn a_stopped_jobs_question_reaches_no_turn() {
         Admit::Steered
     ));
     kill.cancel();
+    let outcomes = || {
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_input_disposition")],
+            )
+            .iter()
+            .filter_map(|event| event.field("outcome").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let before = outcomes().len();
     assert!(matches!(
         gate.seal_or_take(&key, &active.cancellation()),
         crate::session::Taken::Sealed(dekopon_agent::prompt::Seal::Sealed { leftover: 0 })
     ));
     assert!(active.next_or_release().is_none());
+    assert_eq!(outcomes()[before..], ["stopped"]);
 
     let directory = temporary();
     let (broker, mut observed) = stub_broker(directory.path(), Vec::new()).await;
@@ -822,7 +866,7 @@ fn a_stop_takes_back_only_the_stoppers_questions() {
     let (active, next) = active.next_or_release().unwrap();
     assert!(matches!(
         &next.message.message_id,
-        MessageId::Subagent { job, .. } if job.get() == 2
+        MessageId::Subagent { asker, .. } if asker.job().get() == 2
     ));
     assert!(active.next_or_release().is_none());
 }
@@ -839,6 +883,7 @@ fn a_check_shares_its_turn_with_nothing() {
             id: dekopon_agent::wake::WakeId(id),
             notice: String::new(),
             origin: crate::wake::WakeOrigin::Repeat,
+            owed: crate::wake::Owed::Turn,
         };
         assert!(matches!(admit(&gate, &route, check), Admit::Queued));
     }

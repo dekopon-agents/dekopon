@@ -452,7 +452,6 @@ async fn an_idle_finished_job_starts_a_notice_turn_with_its_output() {
             stopped.await.ok();
         },
         Duration::from_secs(2),
-        crate::collection::Collector::new(&[], 4),
     ));
     sender
         .send(TransportEvent::Message(Box::new(message("start"))))
@@ -647,7 +646,6 @@ async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_out
                 stopped.await.ok();
             },
             Duration::from_secs(2),
-            crate::collection::Collector::new(&[], 4),
         )
         .with_current_subscriber(),
     );
@@ -759,17 +757,8 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
     ] {
         let directory = temporary();
         let journal = temporary();
-        let delivered = [
-            memory_surface_response(),
-            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-        ];
-        let (broker, mut observed) = host_stub_broker(
-            directory.path(),
-            std::iter::once(memory_surface_response())
-                .chain(delivered.into_iter().cycle().take(4))
-                .collect(),
-        )
-        .await;
+        let (broker, mut observed) =
+            host_stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
         let models = InterruptibleModel::at_request(
             [
                 script_call("echo finished &"),
@@ -808,17 +797,9 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
             0
         );
         assert_eq!(driver.replies(), ["finished"]);
-        for _ in 0..2 {
-            assert!(matches!(
-                observed.recv().await.expect("surface request").request,
-                BrokerRequest::Capabilities { .. }
-            ));
-        }
-        let record = observed.recv().await.expect("the delivered turn's record");
-        let BrokerRequest::RecordDeliveredTurn { turn, .. } = record.request else {
-            panic!("expected a delivered turn: {record:?}");
-        };
-        assert_eq!(turn.user(), "person said this");
+        assert_eq!(capability_listings(&mut observed), 2);
+        let saved = only_saved_turn(journal.path(), &route);
+        assert!(saved.contains("person said this"), "{saved}");
 
         let live = models.prompt(2);
         let (role, previous) = &live[live.len() - 2];
@@ -850,13 +831,26 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_busy_notice_drops_without_a_busy_reply() {
+async fn a_busy_notice_is_offered_again_without_a_busy_reply() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, _observed) =
         host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = BlockedModel::new("done");
-    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let mut runner =
+        Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 1)).unwrap();
+    let (store, _replay) = crate::wake::WakeStore::restored(
+        None,
+        Vec::new(),
+        None,
+        Vec::new(),
+        crate::config::WakeBounds::default(),
+    );
+    runner.jobs = Arc::new(
+        Jobs::new(1, Arc::clone(&runner.thread_owner)).with_ended_jobs(Arc::clone(&store)),
+    );
+    let mut arrivals = runner.jobs.take_arrivals();
+    let runner = Arc::new(runner);
     let driver = Arc::new(RecordingDriver::default());
     let held = tokio::spawn(run_session(
         Arc::clone(&runner),
@@ -867,19 +861,40 @@ async fn a_busy_notice_drops_without_a_busy_reply() {
     models.wait_until_entered().await;
     let mut foreign = message("foreign");
     foreign.conversation.id = "different".to_owned();
-    run_session(
+    let admitted = runner.jobs.admit(
+        (JobOwner::of(&foreign), foreign.received_at.into_std()),
+        crate::wake::Anchor::for_job(&foreign, &journal_route()).unwrap(),
+        None,
+        Arc::from("make build"),
+        &runner.shell_threads,
+    );
+    drop(admitted.unwrap());
+    let Some(crate::jobs::Arrived::Finished(notice, ticket)) = arrivals.recv().await else {
+        panic!("the job announces its end");
+    };
+    assert!(store.next_at().is_none());
+    let room_id = notice.message_id.room_id();
+    crate::session::run_session_resolving(
         Arc::clone(&runner),
         job_route(Duration::from_secs(10), Duration::from_secs(10)),
-        notice_for(&foreign, 9),
+        notice,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        (String::new(), None, ticket),
+        |_, queued| Some((queued.clone(), String::new())),
     )
     .await;
     assert!(driver.replies().is_empty());
+    let again = store.next_at().expect("the notice is offered again");
+    let mut offered = store.take_due(again).unwrap().jobs;
+    let crate::wake::JobReport::Finished(job) = offered.pop().unwrap().report else {
+        panic!("the job ended in this process");
+    };
+    assert_eq!(job.message().message_id.room_id(), room_id);
     let records = capture.events_where(
         "job",
         &[
             ("message", "job.notice"),
-            ("job.notice.delivery", "dropped"),
+            ("job.notice.delivery", "reoffered"),
         ],
     );
     assert_eq!(records.len(), 1, "{records:?}");
@@ -917,7 +932,6 @@ async fn a_job_with_no_matching_route_drops_the_notice_once() {
                 stopped.await.ok();
             },
             Duration::from_secs(2),
-            crate::collection::Collector::new(&[], 4),
         )
         .with_current_subscriber(),
     );
@@ -983,6 +997,7 @@ fn leftover_notices_and_person_steers_become_separate_followups() {
         crate::session::Admit::Admitted(admission, _, _) => admission,
         crate::session::Admit::Steered
         | crate::session::Admit::Queued
+        | crate::session::Admit::Waiting(_)
         | crate::session::Admit::Full(..)
         | crate::session::Admit::Saturated(..) => panic!("original admitted"),
     };
@@ -1032,6 +1047,7 @@ fn another_persons_notice_queues_behind_the_running_turn() {
         crate::session::Admit::Admitted(admission, _, _) => admission,
         crate::session::Admit::Steered
         | crate::session::Admit::Queued
+        | crate::session::Admit::Waiting(_)
         | crate::session::Admit::Full(..)
         | crate::session::Admit::Saturated(..) => panic!("first person admitted"),
     };
@@ -1865,7 +1881,11 @@ async fn a_question_no_turn_can_take_is_let_go() {
             .map(|admitted| admitted.run)
             .expect("job admitted");
         let id = runner.jobs.list(&owner)[0].id;
-        let answer = runner.jobs.ask(id, "which release?".to_owned(), None);
+        let (asker, _subagent) =
+            crate::children::tests::attached(&runner.jobs, crate::calls::Caller::Job(id));
+        let answer = runner
+            .jobs
+            .ask(asker.subagent().unwrap(), "which release?".to_owned(), None);
         match why {
             Unanswerable::JobKilled => runner.jobs.kill(&owner, id).unwrap(),
             Unanswerable::NoRoute | Unanswerable::InvitationLapsed => {}
@@ -1882,7 +1902,6 @@ async fn a_question_no_turn_can_take_is_let_go() {
                 receiver,
                 dekopon_test_support::shutdown_on(stopped),
                 Duration::from_secs(1),
-                crate::collection::Collector::new(&[], 4),
             )
             .with_current_subscriber(),
         );
@@ -2217,7 +2236,6 @@ fn serve_shutdown_cancels_a_sleeping_job_whose_thread_exits_within_two_seconds()
                 stopped.await.ok();
             },
             Duration::from_secs(5),
-            crate::collection::Collector::new(&[], 4),
         ));
         transport
             .send(TransportEvent::Message(Box::new(message("start"))))
@@ -2288,7 +2306,6 @@ pub(super) fn attested(
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
@@ -2624,6 +2641,7 @@ async fn a_digests_job_reads_only_lasts_across_its_steps_and_ends_with_its_turn(
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
+        owed: crate::wake::Owed::Turn,
     };
     let route = job_route(Duration::from_secs(10), Duration::from_secs(60));
     tool_output_of(&runner, &models, route, inbound).await;
@@ -2890,7 +2908,6 @@ async fn a_job_started_after_shutdown_runs_in_the_turn_or_probe() {
             stopped.await.ok();
         },
         Duration::from_secs(10),
-        crate::collection::Collector::new(&[], 4),
     ));
     transport
         .send(TransportEvent::Message(Box::new(message("late"))))

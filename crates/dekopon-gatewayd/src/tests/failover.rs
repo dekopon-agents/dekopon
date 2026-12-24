@@ -711,7 +711,7 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
                         .inbound(
                             dekopon_agent::wake::WakeId(1),
                             "reminder".into(),
-                            "scheduled".into(),
+                            ("scheduled".into(), crate::wake::Owed::Turn),
                             crate::wake::WakeOrigin::Scheduled,
                         ),
                 ),
