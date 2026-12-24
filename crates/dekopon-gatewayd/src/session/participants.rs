@@ -128,6 +128,10 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
         self.spool.is_granted("asset.cat") && self.spool.has_command_word("asset")
     }
 
+    fn fs_put_available(&self) -> bool {
+        self.asker.fs_put_available()
+    }
+
     fn keep_output(
         &self,
         whole: &dekopon_shell::WholeOutput,

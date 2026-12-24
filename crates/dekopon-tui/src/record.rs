@@ -256,6 +256,10 @@ impl<R> RecordingRuntime<R> {
 }
 
 impl<R: ScriptRuntime> ScriptRuntime for RecordingRuntime<R> {
+    fn fs_put_available(&self) -> bool {
+        self.inner.fs_put_available()
+    }
+
     fn capability_calls_used(&self) -> u32 {
         self.inner.capability_calls_used()
     }

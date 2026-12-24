@@ -400,6 +400,18 @@ impl Fed {
             ))),
         }
     }
+
+    fn abandon(self) {
+        match self {
+            Self::Unstarted(error) => dekopon_core::warn_event!(
+                event: "shell_stdin_feeder_unstarted",
+                class: error.kind(),
+                error: &error,
+                errno = error.raw_os_error()
+            ),
+            Self::Unpiped | Self::Joined(_) => {}
+        }
+    }
 }
 
 struct StageSetup {
@@ -511,6 +523,7 @@ struct StageOutcome {
     targets: BTreeMap<JobId, Started>,
     status: Result<ExitCode, FatalError>,
     diagnostics: CapturedBytes,
+    stopped_calls: Vec<String>,
     enclosing: Option<PipeReader<StageObservation>>,
 }
 
@@ -802,6 +815,7 @@ fn execute(
         last_status: ExitCode::SUCCESS,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs::default(),
+        stopped_calls: Vec::new(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&program)
@@ -886,6 +900,7 @@ fn evaluate_seed(
             local: scope.local,
             ..Default::default()
         },
+        stopped_calls: Vec::new(),
     };
     let (exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
         evaluator.adopt()?;
@@ -946,6 +961,9 @@ fn conclude(
                     let targets = std::mem::take(&mut evaluator.jobs.targets);
                     evaluator.collect_finished_jobs(targets);
                 }
+                evaluator
+                    .output
+                    .push_stopped(&std::mem::take(&mut evaluator.stopped_calls));
                 match (execution, limit) {
                     (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
                     (Execution::Root, _) | (Execution::Foreground(_), None) => {
@@ -1063,6 +1081,8 @@ struct Evaluator<'a> {
     last_status: ExitCode,
     last_substitution_status: ExitCode,
     jobs: ScriptJobs,
+    // Reported beside the fatal message: a redirect must not hide a write that may have happened.
+    stopped_calls: Vec<String>,
 }
 
 pub(crate) struct JobScope {
@@ -1965,7 +1985,7 @@ impl<'a> Evaluator<'a> {
                 .flatten()
                 .map(StderrCapture::finish)
                 .unwrap_or_default();
-            let outcomes = running.into_iter().map(Stage::join).collect::<Vec<_>>();
+            let outcomes = self.join_stages(running);
             (outcomes, diagnostics, executed, last_trace)
         });
         self.shared_charges.clear();
@@ -2033,6 +2053,14 @@ impl<'a> Evaluator<'a> {
         self.emit(last)?;
         drop(last_trace);
         Ok((status, None))
+    }
+
+    fn join_stages(&mut self, running: Vec<Stage<'_>>) -> Vec<Result<StageOutcome, StageFailure>> {
+        let mut outcomes = running.into_iter().map(Stage::join).collect::<Vec<_>>();
+        for outcome in outcomes.iter_mut().flatten() {
+            self.stopped_calls.append(&mut outcome.stopped_calls);
+        }
+        outcomes
     }
 
     fn spawn_stage<'scope, 'env>(
@@ -2133,6 +2161,7 @@ impl<'a> Evaluator<'a> {
                     targets,
                     status,
                     diagnostics,
+                    stopped_calls: stage.stopped_calls,
                     enclosing,
                 }
             })
@@ -2230,6 +2259,7 @@ impl<'a> Evaluator<'a> {
                 forwarded: Some(Vec::new()),
                 ..Default::default()
             },
+            stopped_calls: Vec::new(),
         })
     }
 
@@ -3439,6 +3469,10 @@ impl<'a> Evaluator<'a> {
                 )));
             }
         };
+        let stopped = self.budget.check_deadline().err();
+        if stopped.is_some() {
+            self.stopped_calls.push(stopped_call(&capability, &result));
+        }
         let result = match result {
             crate::RunResult::Invoked {
                 capability: reported,
@@ -3454,10 +3488,13 @@ impl<'a> Evaluator<'a> {
                 result
             }
         };
+        if let Some(limit) = stopped {
+            fed.abandon();
+            return Err(limit.into());
+        }
         if let (Some(slot), Some(reader)) = (self.stdin.last_mut(), fed.settle(&capability)?) {
             *slot = reader;
         }
-        self.budget.check_deadline()?;
         let mut copied = copied?;
         let status = ExitCode::from(&result);
         match result {
@@ -5753,6 +5790,43 @@ fn unopened(capability: &str, error: &std::io::Error) -> CommandFailure {
 
 fn denied(capability: &str, reason: &str) -> String {
     format!("{capability}: denied: {reason}")
+}
+
+fn stopped_call(word: &str, result: &crate::RunResult) -> String {
+    use crate::RunResult;
+    match result {
+        RunResult::Returned(
+            CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason },
+        ) => {
+            format!("{word}: did not run: {reason}")
+        }
+        RunResult::Uncertain(
+            CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason },
+        ) => {
+            format!("{word}: {reason}")
+        }
+        RunResult::Invoked {
+            capability, result, ..
+        } => ended_call(capability, result),
+        RunResult::Returned(result) | RunResult::Uncertain(result) => ended_call(word, result),
+    }
+}
+
+fn ended_call(name: &str, result: &CapabilityCallResult) -> String {
+    match result {
+        CapabilityCallResult::Succeeded => format!("{name}: completed"),
+        CapabilityCallResult::SucceededWithStderr(stderr) => {
+            format!("{name}: completed: {}", stderr.trim_end())
+        }
+        CapabilityCallResult::Exited { status, stderr } => {
+            format!("{name}: exited {status}: {}", stderr.trim_end())
+        }
+        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
+            denied(name, reason)
+        }
+        CapabilityCallResult::Failed { error, detail } => call_failed(name, error, detail.as_ref()),
+        CapabilityCallResult::NotFound => call_not_found(name),
+    }
 }
 
 fn call_failed(
