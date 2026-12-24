@@ -972,7 +972,7 @@ fn script_a_question(
         }
     };
     writer
-        .then(|_| script_call("dekopon agent message 1 'r-7313'"))
+        .then(|_| script_call("dekopon agent message 1.1 'r-7313'"))
         .then(|_| answer("Told it."))
         .then(|_| answer("Posted."));
     reviewer
@@ -1040,7 +1040,7 @@ async fn assert_replays_after_restart(
     assert!(
         commands
             .iter()
-            .any(|command| command.contains("dekopon agent message 1 'r-7313'")),
+            .any(|command| command.contains("dekopon agent message 1.1 'r-7313'")),
         "{commands:?}"
     );
 }
@@ -1156,7 +1156,7 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
                 .any(|(role, text)| role == "tool" && text == landed),
             "{parent:?} {told:?}"
         );
-        let question = "[message from your subagent in job 1; answer with `dekopon agent message 1 \"...\"`]\nwhich release?";
+        let question = "[message from your subagent in job 1; answer with `dekopon agent message 1.1 \"...\"`]\nwhich release?";
         assert!(
             writer
                 .prompt(2)
@@ -1167,7 +1167,7 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
         );
         assert_eq!(
             writer.last(3),
-            "job 1: 1 subagent accepted the message\n[exit code: 0]"
+            "subagent 1.1 accepted the message\n[exit code: 0]"
         );
         let finished = writer.last(4);
         assert!(finished.contains("Notes for r-7313."), "{finished}");
@@ -1184,7 +1184,7 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
             .finish(&[
                 ("POST", "/v1/subagents/local-qwen"),
                 ("POST", "/v1/arrivals/message/0"),
-                ("POST", "/v1/arrivals/message/1"),
+                ("POST", "/v1/arrivals/message/1.1"),
             ])
             .await;
     }
@@ -1238,7 +1238,7 @@ async fn a_question_sent_while_the_script_waits_for_another_subagent_is_read_aft
         .unwrap_or_else(|| panic!("{after:?}"));
     assert!(
         after[ended + 1..].iter().any(|(_, text)| text.ends_with(
-            "[message from your subagent in job 2; answer with `dekopon agent message 2 \"...\"`]\nwhich release?"
+            "[message from your subagent in job 2; answer with `dekopon agent message 2.1 \"...\"`]\nwhich release?"
         )),
         "{after:?}"
     );
@@ -1249,6 +1249,136 @@ async fn a_question_sent_while_the_script_waits_for_another_subagent_is_read_aft
             ("POST", "/v1/arrivals/message/0"),
         ])
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_reaches_only_the_subagent_that_asked_and_a_job_message_reaches_both() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Write the notes.").await;
+    writer
+        .then(|_| {
+            script_call(
+                "dekopon agent spawn --model local-qwen 'Draft the fixes.' | dekopon agent spawn --model local-qwen 'Draft the features.' <<EOF &\nv2\nEOF",
+            )
+        })
+        .then(|_| answer("Started."))
+        .then(|prompt| {
+            let (_, question) = prompt.last().unwrap();
+            let shown = question
+                .split_once("answer with `")
+                .and_then(|(_, rest)| rest.split_once(" \"...\"`]\nwhich release?"))
+                .unwrap_or_else(|| panic!("{question}"))
+                .0;
+            script_call(&format!(
+                "{shown} 'yes, r-7313'\ndekopon agent message 1 'be brief'"
+            ))
+        })
+        .then(|_| answer("Told it."))
+        .then(|_| answer("Posted."));
+    let (settled, told) = (room.settled(), Arc::clone(&writer));
+    let (opened, heard) = (Arc::clone(&reviewer), Arc::new(Mutex::new(Vec::new())));
+    for _ in 0..5 {
+        let (settled, told) = (settled.clone(), Arc::clone(&told));
+        let (opened, heard) = (Arc::clone(&opened), Arc::clone(&heard));
+        reviewer.then(move |prompt| {
+            let asker = prompt
+                .iter()
+                .any(|(_, text)| text.starts_with("Draft the fixes."));
+            let results = prompt.iter().filter(|(role, _)| role == "tool").count();
+            match (asker, results) {
+                (true, 0) => {
+                    wait_for("both subagents run", || opened.asked() == 2);
+                    settled(1);
+                    script_call("dekopon agent message 0 'which release?'")
+                }
+                (true, 1) | (false, 0) => {
+                    wait_for("the parent answers", || told.asked() == 4);
+                    script_call("true")
+                }
+                (true | false, _) => {
+                    heard.lock().push((asker, prompt.to_vec()));
+                    answer("Drafted.")
+                }
+            }
+        });
+    }
+    room.converse(3).await;
+
+    let sent = writer.last(3);
+    assert!(
+        sent.starts_with("subagent 1.")
+            && sent.contains(" accepted the message\njob 1: 2 subagents accepted the message\n"),
+        "{sent}"
+    );
+    let heard = heard.lock();
+    assert_eq!(heard.len(), 2);
+    for (asker, prompt) in heard.iter() {
+        let says = |said: &str| prompt.iter().any(|(_, text)| text.contains(said));
+        assert_eq!(says("yes, r-7313"), *asker, "{prompt:?}");
+        assert!(says("be brief"), "{prompt:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_waiting_behind_a_results_turn_goes_when_its_subagent_ends() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Write the notes.").await;
+    let (ended, asked) = (Arc::clone(&reviewer), Arc::clone(&writer));
+    writer
+        .then(|_| {
+            script_call(
+                "dekopon agent spawn --model local-qwen 'Check the build.' &\n{ dekopon agent spawn --model local-qwen 'Draft the notes.'; dekopon agent spawn --model local-qwen 'Proofread them.'; } &",
+            )
+        })
+        .then(|_| answer("Started."))
+        .then(move |_| {
+            wait_for("the next subagent of the job runs", || ended.asked() == 4);
+            answer("The build is fine.")
+        })
+        .then(|_| answer("Posted."));
+    for _ in 0..4 {
+        let (settled, asked) = (room.settled(), Arc::clone(&asked));
+        reviewer.then(move |prompt| {
+            let opened = |task: &str| prompt.iter().any(|(_, text)| text.starts_with(task));
+            if opened("Check the build.") {
+                settled(1);
+                return answer("It builds.");
+            }
+            if opened("Proofread them.") {
+                settled(2);
+                return answer("Proofread.");
+            }
+            if prompt.last().unwrap().0 == "tool" {
+                return answer("Drafted.");
+            }
+            wait_for("the result's turn runs", || asked.asked() == 3);
+            script_call("dekopon agent message 0 'which release?'")
+        });
+    }
+    room.converse(3).await;
+
+    assert!(
+        reviewer
+            .prompts
+            .lock()
+            .iter()
+            .flatten()
+            .any(|(role, text)| {
+                role == "tool" && text.starts_with("your parent agent reads this in its next turn")
+            }),
+        "the question waited"
+    );
+    let prompts = writer.prompts.lock();
+    assert_eq!(prompts.len(), 4);
+    assert!(
+        !prompts
+            .iter()
+            .flatten()
+            .any(|(_, text)| text.contains("which release?")),
+        "{prompts:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

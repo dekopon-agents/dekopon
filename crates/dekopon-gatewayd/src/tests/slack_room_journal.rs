@@ -6249,7 +6249,7 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
             }
         };
         let question = anchor.question_inbound(
-            dekopon_process::JobId::new(1),
+            dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
             "which release?".into(),
             None,
             CancelSignal::never(),
@@ -6271,7 +6271,7 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
         asked.await.unwrap();
         run(later).await;
 
-        let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1 \"...\"`]\nwhich release?";
+        let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1.1 \"...\"`]\nwhich release?";
         let recalled = joined(&models.prompt(1));
         assert!(recalled.contains("r-7313"), "{case}: {recalled}");
         assert!(recalled.contains(shown), "{case}: {recalled}");
@@ -6294,7 +6294,7 @@ fn a_questions_room_id_sorts_among_the_posts_around_it() {
     let asked = crate::wake::Anchor::for_job(&started, &room_route())
         .unwrap()
         .question_inbound(
-            dekopon_process::JobId::new(1),
+            dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
             "which release?".into(),
             None,
             CancelSignal::never(),

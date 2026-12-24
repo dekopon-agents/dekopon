@@ -728,7 +728,7 @@ fn question(from: &InboundMessage, job: u64) -> InboundMessage {
 fn question_until(from: &InboundMessage, job: u64, stopped: CancelSignal) -> InboundMessage {
     let anchor = crate::wake::Anchor::for_job(from, &journal_route()).unwrap();
     anchor.question_inbound(
-        dekopon_process::JobId::new(job),
+        dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
         "which release?".to_owned(),
         None,
         stopped,
@@ -750,7 +750,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     assert_eq!(gate.take_steers(&key).len(), 1);
     assert!(active.next_or_release().is_none());
 
-    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3 \"...\"`]\nwhich release?";
+    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3.1 \"...\"`]\nwhich release?";
     let mut check = message("scheduled");
     check.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
@@ -822,7 +822,7 @@ fn a_stop_takes_back_only_the_stoppers_questions() {
     let (active, next) = active.next_or_release().unwrap();
     assert!(matches!(
         &next.message.message_id,
-        MessageId::Subagent { job, .. } if job.get() == 2
+        MessageId::Subagent { asker, .. } if asker.job().get() == 2
     ));
     assert!(active.next_or_release().is_none());
 }

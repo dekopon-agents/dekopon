@@ -27,6 +27,8 @@ pub(crate) struct Subagent {
     state: Mutex<State>,
     interrupt: watch::Sender<bool>,
     stop: CancelHandle,
+    end: CancelHandle,
+    ended: CancelSignal,
 }
 
 pub(super) struct Running {
@@ -43,6 +45,7 @@ impl Drop for Running {
 impl Subagent {
     pub(super) fn start(model: &str, cutoff: Instant) -> Running {
         let (stop, signal) = CancelSignal::pair();
+        let (end, ended) = CancelSignal::pair();
         Running {
             child: Arc::new(Self {
                 model: model.to_owned(),
@@ -56,9 +59,15 @@ impl Subagent {
                 ),
                 interrupt: watch::channel(false).0,
                 stop,
+                end,
+                ended,
             }),
             signal,
         }
+    }
+
+    pub(crate) fn ended(&self) -> CancelSignal {
+        self.ended.clone()
     }
 
     pub(super) fn model_watch(&self) -> watch::Receiver<bool> {
@@ -101,6 +110,7 @@ impl Subagent {
             State::Open { .. } => {
                 *state = State::Stopped;
                 self.stop.cancel();
+                self.end.cancel();
                 self.interrupt.send_replace(true);
             }
             State::Stopped | State::Sealed => {}
@@ -112,11 +122,12 @@ impl Subagent {
         std::mem::take(waiting)
     }
 
-    fn close(state: &mut State) -> Seal {
+    fn close(&self, state: &mut State) -> Seal {
         match state {
             State::Open { waiting, .. } => {
                 let leftover = waiting.len();
                 *state = State::Sealed;
+                self.end.cancel();
                 if leftover > 0 {
                     tracing::info!(
                         subagent.messages.unread = leftover,
@@ -146,13 +157,13 @@ impl ArrivalSource for Subagent {
                 Handoff::Steers(self.drain(waiting))
             }
             State::Open { .. } | State::Sealed | State::Stopped => {
-                Handoff::Sealed(Self::close(&mut state))
+                Handoff::Sealed(self.close(&mut state))
             }
         }
     }
 
     fn seal(&self) -> Seal {
-        Self::close(&mut self.state.lock())
+        self.close(&mut self.state.lock())
     }
 }
 

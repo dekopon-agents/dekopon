@@ -1850,8 +1850,8 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
             assert_eq!(question.message.subject.name(), &child.scope.subject);
             assert!(matches!(
                 &question.message.message_id,
-                MessageId::Subagent { job, agent, .. }
-                    if job.get() == 1 && *agent == child.scope.agent
+                MessageId::Subagent { asker, agent, .. }
+                    if asker.job().get() == 1 && *agent == child.scope.agent
             ));
             question.landed.send(landed).unwrap();
         });
@@ -1913,6 +1913,67 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
         listener.message(&child.scope, "0", ask).await,
         (429, busy.to_owned())
     );
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_subagent_takes_its_question_with_it_and_its_answer_reaches_no_other() {
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let mut questions = job.fixture.children.jobs.take_notices();
+    let listener = Subagents::serve(&job.fixture).await;
+    let sender = scope("writer", "second");
+    let (first, second) = (
+        job.fixture.subagent_of(&parent),
+        job.fixture.subagent_of(&parent),
+    );
+    let mut asked = Vec::new();
+    for child in [&first, &second] {
+        let ask = json!({"text":"which release?"});
+        let (reply, question) = tokio::join!(listener.message(&child.scope, "0", ask), async {
+            let question = questions.question().await;
+            question.landed.send(crate::jobs::Landed::NextTurn).unwrap();
+            question.message.message_id
+        });
+        assert_eq!(reply.0, 200);
+        asked.push(question);
+    }
+    let withdrawn = || asked.iter().map(|id| id.withdrawn()).collect::<Vec<_>>();
+    assert_eq!(withdrawn(), [false, false]);
+    drop(first);
+    assert_eq!(withdrawn(), [true, false]);
+
+    let answer = json!({"text":"r-7313"});
+    for (to, status, report) in [
+        (
+            "1.1",
+            409,
+            "subagent 1.1 has finished; job 1 is still running",
+        ),
+        (
+            "1.3",
+            404,
+            "job 1 has no subagent 1.3; use the number its question showed, or 1 for all of the job's subagents",
+        ),
+    ] {
+        assert_eq!(
+            listener.message(&sender, to, answer.clone()).await,
+            (status, report.to_owned())
+        );
+    }
+    for _ in 0..crate::session::MAILBOX_CAPACITY {
+        assert_eq!(
+            listener.message(&sender, "1.2", answer.clone()).await,
+            (200, "subagent 1.2 accepted the message".to_owned())
+        );
+    }
+    assert_eq!(
+        listener.message(&sender, "1.2", answer).await,
+        (
+            429,
+            "subagent 1.2 has too many messages waiting; send this again in a moment".to_owned()
+        )
+    );
+    drop(second);
     job.stop().await;
 }
 
@@ -2059,7 +2120,9 @@ async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
             .unwrap();
         assert_eq!(result.status().as_u16(), status);
     }
-    for id in ["00", "01", "%30", "%31", "+1", "invalid"] {
+    for id in [
+        "00", "01", "%30", "%31", "+1", "invalid", "0.1", "1.", ".1", "1.0", "1.01", "1.1.1",
+    ] {
         assert_eq!(
             listener
                 .message(&sender, id, json!({"text":"test"}))
