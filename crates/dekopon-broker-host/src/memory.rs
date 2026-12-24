@@ -1,9 +1,11 @@
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicUsize, Ordering},
 };
 
 use crate::host::StoreLimits;
+use dekopon_http_host::{BodyRefused, BodyReserve};
+use thiserror::Error;
 use wasmtime::ResourceLimiter;
 
 pub(super) struct MemoryBudget {
@@ -19,18 +21,42 @@ impl MemoryBudget {
         }
     }
 
-    fn charge(&self, bytes: usize) -> Result<usize, usize> {
+    fn charge(&self, requested: usize) -> Result<(), BudgetRefusal> {
         self.used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current
-                    .checked_add(bytes)
+                    .checked_add(requested)
                     .filter(|next| *next <= self.maximum)
             })
+            .map(|_| ())
+            .map_err(|used| BudgetRefusal {
+                requested,
+                maximum: self.maximum,
+                used,
+            })
+    }
+}
+
+#[derive(Default)]
+struct ResponseCharge {
+    held: AtomicUsize,
+    refusal: OnceLock<BudgetRefusal>,
+}
+
+impl ResponseCharge {
+    fn grow(&self, budget: &MemoryBudget, bytes: usize) -> Result<(), BodyRefused> {
+        budget.charge(bytes).map_err(|refusal| {
+            self.refusal.get_or_init(|| refusal);
+            BodyRefused
+        })?;
+        self.held.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
     }
 }
 
 struct MemoryCharge {
     budget: Option<Arc<MemoryBudget>>,
+    responses: Arc<ResponseCharge>,
     peak: usize,
     released: Option<(usize, usize)>,
 }
@@ -39,25 +65,25 @@ impl MemoryCharge {
     fn new(budget: Option<Arc<MemoryBudget>>) -> Self {
         Self {
             budget,
+            responses: Arc::default(),
             peak: 0,
             released: None,
         }
     }
 
-    fn grow(&mut self, desired: usize) -> Result<(), BudgetRefusal> {
-        if desired <= self.peak {
-            return Ok(());
-        }
+    fn grow(&mut self, added: usize) -> Result<(), BudgetRefusal> {
         if let Some(budget) = &self.budget {
-            let requested = desired - self.peak;
-            budget.charge(requested).map_err(|used| BudgetRefusal {
-                requested,
-                maximum: budget.maximum,
-                used,
-            })?;
+            budget.charge(added)?;
         }
-        self.peak = desired;
+        self.peak = self.peak.saturating_add(added);
         Ok(())
+    }
+
+    fn release_responses(&self) {
+        if let Some(budget) = &self.budget {
+            let held = self.responses.held.swap(0, Ordering::Relaxed);
+            budget.used.fetch_sub(held, Ordering::Relaxed);
+        }
     }
 
     fn usage(&self) -> Option<(usize, usize)> {
@@ -70,7 +96,8 @@ impl MemoryCharge {
 
     fn release(&mut self) {
         if let Some(budget) = self.budget.take() {
-            let used = budget.used.fetch_sub(self.peak, Ordering::Relaxed);
+            let held = self.responses.held.swap(0, Ordering::Relaxed);
+            let used = budget.used.fetch_sub(self.peak + held, Ordering::Relaxed);
             self.released = Some((budget.maximum, used));
         }
     }
@@ -82,7 +109,10 @@ impl Drop for MemoryCharge {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Error)]
+#[error(
+    "{requested} more bytes do not fit the {maximum}-byte memory budget with {used} already in use"
+)]
 pub(super) struct BudgetRefusal {
     pub(super) requested: usize,
     pub(super) maximum: usize,
@@ -169,6 +199,43 @@ impl MemoryLimiter {
     pub(super) fn release_memory(&mut self) {
         self.charge.release();
     }
+
+    pub(super) fn body_reserve(&self) -> Option<BodyReserve> {
+        let budget = Arc::clone(self.charge.budget.as_ref()?);
+        let responses = Arc::clone(&self.charge.responses);
+        Some(Arc::new(move |bytes| responses.grow(&budget, bytes)))
+    }
+
+    pub(super) fn release_responses(&self) {
+        self.charge.release_responses();
+    }
+
+    pub(super) fn check_responses(&mut self) -> Result<(), BudgetRefusal> {
+        match self.charge.responses.refusal.get().copied() {
+            Some(refusal) => {
+                self.record_refusal(refusal);
+                Err(refusal)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn record_refusal(&mut self, refusal: BudgetRefusal) {
+        if self.refusal.is_none() {
+            self.refusal = Some(refusal);
+            dekopon_core::warn_event!(
+                target: "memory",
+                event: "memory_refused",
+                class: "memory-budget",
+                telemetry.detail = detail(),
+                provider = %self.report.provider,
+                capability = self.report.capability.as_deref(),
+                memory.request.bytes = recorded(refusal.requested),
+                memory.budget.bytes = recorded(refusal.maximum),
+                memory.budget.used.bytes = recorded(refusal.used)
+            );
+        }
+    }
 }
 
 impl ResourceLimiter for MemoryLimiter {
@@ -181,21 +248,8 @@ impl ResourceLimiter for MemoryLimiter {
         if !self.limits.memory_growing(current, desired, maximum)? {
             return Ok(false);
         }
-        if let Err(refusal) = self.charge.grow(desired) {
-            if self.refusal.is_none() {
-                self.refusal = Some(refusal);
-                dekopon_core::warn_event!(
-                    target: "memory",
-                    event: "memory_refused",
-                    class: "memory-budget",
-                    telemetry.detail = detail(),
-                    provider = %self.report.provider,
-                    capability = self.report.capability.as_deref(),
-                    memory.request.bytes = recorded(refusal.requested),
-                    memory.budget.bytes = recorded(refusal.maximum),
-                    memory.budget.used.bytes = recorded(refusal.used)
-                );
-            }
+        if let Err(refusal) = self.charge.grow(desired.saturating_sub(current)) {
+            self.record_refusal(refusal);
             return Ok(false);
         }
         Ok(true)
@@ -254,6 +308,9 @@ impl Drop for MemoryLimiter {
         });
     }
 }
+
+#[cfg(test)]
+mod response_tests;
 
 #[cfg(test)]
 mod tests {
@@ -357,14 +414,38 @@ mod tests {
     }
 
     #[test]
-    fn smaller_second_memory_does_not_increase_high_water() {
+    fn every_memory_in_a_store_counts() {
         let engine = Engine::default();
         let budget = Arc::new(MemoryBudget::new(4 * PAGE));
         let mut store = store(&engine, Some(Arc::clone(&budget)));
         instantiate(&mut store, "(module (memory 2))");
         instantiate(&mut store, "(module (memory 1))");
-        assert_eq!(budget.used.load(Ordering::Relaxed), 2 * PAGE);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 3 * PAGE);
+        assert_eq!(store.data().peak_bytes(), 3 * PAGE as u64);
         drop(store);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_response_shares_the_budget_with_the_stores_memory() {
+        let budget = Arc::new(MemoryBudget::new(4 * PAGE));
+        let mut limiter =
+            MemoryLimiter::new(StoreLimits::default(), Some(Arc::clone(&budget)), "probe");
+        assert!(limiter.memory_growing(0, PAGE, None).unwrap());
+        let reserve = limiter.body_reserve().unwrap();
+        reserve(0).unwrap();
+        reserve(3 * PAGE).unwrap();
+        assert_eq!(budget.used.load(Ordering::Relaxed), 4 * PAGE);
+        assert!(limiter.check_responses().is_ok());
+        reserve(1).unwrap_err();
+        assert_eq!(budget.used.load(Ordering::Relaxed), 4 * PAGE);
+        assert_eq!(limiter.check_responses().unwrap_err().requested, 1);
+        assert_eq!(limiter.refusal().map(|refusal| refusal.requested), Some(1));
+        assert_eq!(limiter.peak_bytes(), PAGE as u64);
+        limiter.release_responses();
+        assert_eq!(budget.used.load(Ordering::Relaxed), PAGE);
+        reserve(PAGE).unwrap();
+        limiter.release_memory();
         assert_eq!(budget.used.load(Ordering::Relaxed), 0);
     }
 

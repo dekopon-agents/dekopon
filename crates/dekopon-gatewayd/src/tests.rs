@@ -38,6 +38,7 @@ use dekopon_model::{
         ModelToolCall,
     },
 };
+use dekopon_process::CancelSignal;
 use dekopon_test_support::{
     FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver, RecordingProgress,
     RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream, RecordingTyping,
@@ -134,6 +135,7 @@ mod local_transport;
 #[path = "tests/lost_task.rs"]
 mod lost_task;
 mod mail;
+mod mail_count;
 mod mail_who;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;

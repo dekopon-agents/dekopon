@@ -1,7 +1,9 @@
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
+use dekopon_process::JobId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    num::NonZeroU32,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,9 +39,16 @@ pub enum Lands {
     Rides,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnswerBy {
+    Message,
+    FinalAnswer,
+}
+
 #[derive(Eq, PartialEq)]
 pub enum Speaker {
-    ParentAgent,
+    ParentAgent(AnswerBy),
+    Subagent(JobId),
     Person(Subject),
     PreviewOf(Subject),
 }
@@ -53,7 +62,15 @@ pub enum Words {
 impl Speaker {
     pub fn render(&self, text: &str) -> String {
         match self {
-            Self::ParentAgent => format!("[message from your parent agent]\n{text}"),
+            Self::ParentAgent(AnswerBy::Message) => format!(
+                "[message from your parent agent; answer with `dekopon agent message 0 \"...\"`]\n{text}"
+            ),
+            Self::ParentAgent(AnswerBy::FinalAnswer) => {
+                format!("[message from your parent agent]\n{text}")
+            }
+            Self::Subagent(job) => format!(
+                "[message from your subagent in job {job}; answer with `dekopon agent message {job} \"...\"`]\n{text}"
+            ),
             Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
             Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
         }
@@ -169,6 +186,7 @@ impl UnreadMail {
 pub enum PreviousTurn {
     TimedOut,
     Stopped { reason: String },
+    StoppedPartway { rest: bool, reason: String },
     Refused { rest: bool, said: String },
     Unconfirmed { rest: bool, said: String },
 }
@@ -190,6 +208,15 @@ impl PreviousTurn {
         match self {
             Self::TimedOut => stopped("it reached its time limit"),
             Self::Stopped { reason } => stopped(&reason),
+            Self::StoppedPartway { rest: true, reason } => format!(
+                "[gateway: your previous answer was stopped partway: {reason}. The person saw only the part kept above.]"
+            ),
+            Self::StoppedPartway {
+                rest: false,
+                reason,
+            } => format!(
+                "[gateway: your previous answer was stopped before any of it was delivered: {reason}. The person has not seen it.]"
+            ),
             Self::Refused { rest, said } => format!(
                 "[gateway: {} was not delivered ({said}). The person has not seen it.]",
                 answer(rest)
@@ -217,6 +244,9 @@ pub enum Opening {
     AssetSendFailed(Vec<String>),
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
+    MailWaiting {
+        unread: NonZeroU32,
+    },
 }
 
 impl Arrival for Opening {
@@ -270,6 +300,9 @@ impl Opening {
             }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
+            Self::MailWaiting { unread } => {
+                format!("[gateway: {unread} unread mail; see `mail list`]")
+            }
         }
     }
 }
