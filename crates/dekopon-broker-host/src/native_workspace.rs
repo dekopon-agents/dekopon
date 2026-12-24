@@ -5,7 +5,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{CapabilityId, ProviderId};
 use dekopon_provider_sdk::provider::{NativeWorkspace, workspace as sdk};
-use dekopon_storage_host::{GrantContinuity, StorageGrantRequest, StorageHost, StorageLimits};
+use dekopon_storage_host::{StorageGrantRequest, StorageHost, StorageLimits};
 use tokio::runtime::Handle;
 use wasmtime::component::Resource;
 
@@ -62,14 +62,10 @@ impl TestWorkspace {
             access,
             StorageScope::SharedConversation,
             "native-agent".parse().expect("a constant agent ID"),
-            "drn:slack:user:t0123abc:u0123abc"
-                .parse()
-                .expect("a constant subject"),
             "slack",
             "t0123abc",
             "c0123abc",
             "c0123abc:1700000000.000100",
-            GrantContinuity::Relaxed,
         )
         .with_workspace(
             ConversationLevel::Thread,

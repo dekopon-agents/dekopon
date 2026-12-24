@@ -89,6 +89,10 @@ impl ScriptRuntime for FixedRuntime<'_> {
     fn command_words(&self) -> Vec<String> {
         vec!["gh".to_owned()]
     }
+
+    fn fs_put_available(&self) -> bool {
+        true
+    }
 }
 
 fn tree() -> TreeContext {
@@ -121,6 +125,18 @@ fn reports_bounded_model_progress_without_an_inference_payload() {
     assert!(
         matches!(receiver.try_recv(), Ok(SessionEvent::Progress(message)) if message == "model turn 2/8")
     );
+}
+
+#[test]
+fn a_recorded_session_still_offers_fs_put() {
+    let (sender, _receiver) = unbounded_channel();
+    let invoker = FixedInvoker;
+    let runtime = RecordingRuntime::new(
+        FixedRuntime { invoker: &invoker },
+        sender,
+        Sequence::default(),
+    );
+    assert!(runtime.fs_put_available());
 }
 
 #[test]

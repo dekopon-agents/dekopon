@@ -93,6 +93,7 @@ pub(super) fn delivered(end: crate::wake::TickEnd) -> Option<crate::wake::Delive
     match end.result {
         crate::wake::TickResult::Fired(delivery) => Some(*delivery),
         crate::wake::TickResult::Rearmed
+        | crate::wake::TickResult::Skipped
         | crate::wake::TickResult::Gone
         | crate::wake::TickResult::Panicked => None,
     }
@@ -593,6 +594,7 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
@@ -1067,6 +1069,75 @@ async fn a_wake_refused_busy_posts_nothing_and_stays_pending() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wake_for_a_thread_that_waits_for_a_place_is_offered_again_and_not_kept() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(directory.path(), Vec::new()).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    once(&store, "check the PR", now);
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let _held = runner
+        .gate
+        .admit_probe(("other".to_owned(), "other".to_owned()))
+        .unwrap();
+    let mut fired = store
+        .take_due(now + Duration::from_secs(2))
+        .expect("readable")
+        .fired;
+    let delivery = fired.pop().expect("due");
+    let wake = delivery.fired.into_inbound();
+    let person = InboundMessage {
+        message_id: MessageId::Native("asked".into()),
+        ..wake.clone()
+    };
+    let waiting = runner.gate.admit(
+        &wake_route(),
+        person,
+        crate::collection::Dispositions::new(Vec::new()),
+    );
+    assert!(matches!(waiting, crate::session::Admit::Waiting(_)));
+    assert!(store.next_at().is_none());
+    crate::session::run_session_resolving(
+        Arc::clone(&runner),
+        wake_route(),
+        wake,
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+    assert!(store.next_at().is_some(), "the refused wake is scheduled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_arrives_while_the_gateway_stops_starts_no_turn_and_is_not_offered_again() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(directory.path(), Vec::new()).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    once(&store, "check the PR", now);
+    let later = now + Duration::from_secs(2);
+    let delivery = store.take_due(later).unwrap().fired.pop().unwrap();
+    let models = ModelScript::new([answer("too early")]);
+    let driver = Arc::new(RecordingDriver::default());
+    store.stop_checks();
+
+    crate::session::run_session_resolving(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        wake_route(),
+        delivery.fired.into_inbound(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+
+    assert_eq!(models.requests(), 0);
+    assert!(driver.replies().is_empty());
+    assert!(store.next_at().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
     let directory = temporary();
     let store = wake_store(directory.path());
@@ -1083,6 +1154,7 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         ModelScript::forbidden(),
         &store,
@@ -1100,7 +1172,6 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
             shutdown_rx.await.expect("shutdown signal");
         },
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     ));
     tokio::time::timeout(Duration::from_secs(3), async {
         while !store.list(anchor().subject(), SystemTime::now()).is_empty() {
@@ -1609,7 +1680,6 @@ async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
             vec![capability("cli-probe.upper")],
             vec![],
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -1766,6 +1836,100 @@ async fn the_help_example_reaches_its_first_check_where_the_shortest_interval_is
         let result = tool_message(&models, 1);
         assert!(result.contains(feedback), "{command}: {result}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_direct_message_lists_the_reminders_set_in_other_chats() {
+    let chat = |kind, id: &str, thread: Option<&str>| {
+        let mut message = owned_slack_message("remind me", false);
+        message.conversation.kind = kind;
+        message.conversation.id = id.to_owned();
+        message.conversation.thread = thread.map(str::to_owned);
+        message.thread_continuation = None;
+        message.reply = ReplyTarget::Slack {
+            channel: id.to_owned(),
+            thread_ts: thread.map(str::to_owned),
+        };
+        message
+    };
+    let first = || chat(ConversationKind::Channel, "c0first", None);
+    let second = || chat(ConversationKind::Channel, "c0second", None);
+    let empty = || chat(ConversationKind::Channel, "c0empty", None);
+    let thread = || {
+        chat(
+            ConversationKind::Thread,
+            "c0first",
+            Some("1700000000.000001"),
+        )
+    };
+    let group = || {
+        let root = Some("1700000000.000001");
+        chat(ConversationKind::GroupDirectMessage, "g0group", root)
+    };
+    let direct = || chat(ConversationKind::DirectMessage, "d0direct", None);
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let run = async |message: InboundMessage, script: &str| {
+        let directory = temporary();
+        let listing = ResponseEnvelope::chat_capabilities(
+            vec![],
+            vec![],
+            BTreeMap::new(),
+            Some("alice".parse().unwrap()),
+        );
+        let (broker, _observed) = host_stub_broker(directory.path(), vec![listing]).await;
+        let models = ModelScript::new([script_call(script), answer("done")]);
+        run_session(
+            runner_with_wakes(broker, Arc::clone(&models), &store),
+            journal_route(),
+            message,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        tool_message(&models, 1)
+    };
+    for (message, note) in [
+        (first(), "note-first"),
+        (second(), "note-second"),
+        (group(), "note-group"),
+        (direct(), "note-direct"),
+    ] {
+        let set = run(message, &format!("wake at 'in 30m' {note}")).await;
+        assert!(set.contains("Scheduled."), "{set}");
+    }
+
+    let elsewhere = "\n\nReminders set in other chats aren't listed here.\n[exit code: 0]";
+    for (message, note) in [
+        (first(), "note-first"),
+        (thread(), "note-first"),
+        (second(), "note-second"),
+        (group(), "note-group"),
+    ] {
+        let listed = run(message, "wake list").await;
+        assert_eq!(listed.matches("note-").count(), 1, "{listed}");
+        assert!(
+            listed.ends_with(&format!("note: {note}{elsewhere}")),
+            "{listed}"
+        );
+    }
+    assert_eq!(
+        run(empty(), "wake list").await,
+        format!("No pending wakes.{elsewhere}")
+    );
+    let everywhere = run(direct(), "wake list").await;
+    for note in ["note-first", "note-second", "note-group", "note-direct"] {
+        assert!(everywhere.contains(note), "{everywhere}");
+    }
+    assert!(!everywhere.contains("other chats"), "{everywhere}");
+
+    let direct_id = stored_wakes(&store)
+        .iter()
+        .find(|row| row["note"] == "note-direct")
+        .unwrap()["id"]
+        .clone();
+    let cancelled = run(first(), &format!("wake cancel {direct_id}")).await;
+    assert!(cancelled.contains("Cancelled wake"), "{cancelled}");
+    assert_eq!(stored_wakes(&store).len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

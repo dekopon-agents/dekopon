@@ -5,7 +5,7 @@ use crate::{
         Children,
         tests::{SUBJECT, direct, route, routes},
     },
-    control::tests::{ISSUER, RSA_FIXTURE, key_list, verifier},
+    control::tests::{ISSUER, RSA_FIXTURE, key_list, stores, verifier},
     gateway::CurrentGeneration,
     session::{MailRoom, run_session_serving},
     store::MailAddress,
@@ -19,12 +19,9 @@ use axum::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dekopon_agent::arrival::MailId;
-use dekopon_broker_protocol::{
-    GenerationOutcome,
-    gateway_control::{
-        MAIL_SEND_ACROSS_OPERATION, MAIL_SEND_ACROSS_PATH, MAIL_SEND_OPERATION, MAIL_SEND_PATH,
-        MAIL_WHO_OPERATION, MAIL_WHO_PATH,
-    },
+use dekopon_broker_protocol::gateway_control::{
+    MAIL_SEND_ACROSS_OPERATION, MAIL_SEND_ACROSS_PATH, MAIL_SEND_OPERATION, MAIL_SEND_PATH,
+    MAIL_WHO_OPERATION, MAIL_WHO_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_test_support::{provider_fixture, shutdown_on};
@@ -71,8 +68,7 @@ struct Rig {
 
 fn write(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = root.join(name);
-    fs::write(&path, bytes).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    publish_file(&path, bytes);
     path
 }
 
@@ -206,7 +202,7 @@ impl Rig {
         let app = crate::control::router(
             generation.clone(),
             verifier(&jwks, &format!("https://{gateway}")),
-            None,
+            stores(None),
             room.clone(),
             (Arc::clone(&calls), Arc::clone(&children)),
         )
@@ -273,13 +269,10 @@ impl Rig {
     }
 
     async fn reload(&self, policy: &str) {
-        write(&self.root, "policies.cedar", policy.as_bytes());
         let client = self.children.client().unwrap();
         let active = client.observe_generation().await.unwrap();
-        let next = client.prepare_generation(active.digest).await.unwrap();
-        assert_eq!(next.outcome, GenerationOutcome::Prepared);
-        let committed = client.commit_generation(next.digest).await.unwrap();
-        assert_eq!(committed.outcome, GenerationOutcome::Applied);
+        write(&self.root, "policies.cedar", policy.as_bytes());
+        broker_polled(&client, |observed| observed.digest != active.digest).await;
     }
 
     async fn run(&self, script: &str) -> String {
@@ -552,7 +545,7 @@ async fn a_mail_servers_recipients_in_the_body_are_listed_as_a_send_reaches_them
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_about_another_providers_capability_is_refused_without_saying_it_exists() {
     let rig = Rig::new(Some(SAME), &policy(ANYONE, "")).await;
-    for capability in ["gateway-actions.start-job", "nobody.has-this"] {
+    for capability in ["gateway-actions.ask", "nobody.has-this"] {
         assert_eq!(
             rig.ask(&rig.question(Store::Gateway, capability)).await,
             (

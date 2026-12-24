@@ -244,6 +244,21 @@ pub enum Refresh<C> {
     Exchange(C),
 }
 
+#[derive(Clone, Copy)]
+pub enum Contention {
+    Wait,
+    Refuse,
+}
+
+impl Contention {
+    fn budget(self, timeout: Duration) -> Duration {
+        match self {
+            Self::Wait => timeout,
+            Self::Refuse => Duration::ZERO,
+        }
+    }
+}
+
 type Selection<S, L> =
     Result<(L, Refresh<<S as Subscription>::Credentials>), <S as Subscription>::Error>;
 
@@ -251,9 +266,16 @@ pub trait LockedStore<S: Subscription>: Send + Sync + 'static {
     type Lock: Send + 'static;
 
     fn ready(&self) -> Option<S::Credentials>;
+    fn contention(&self, rejected: Option<&Redacted<String>>) -> Result<Contention, S::Error>;
+    fn recover(
+        &self,
+        rejected: Option<&Redacted<String>>,
+        error: S::Error,
+    ) -> Result<S::Credentials, S::Error>;
     fn acquire_lock(
         &self,
         permit: &Arc<Permit>,
+        contention: Contention,
         timeout: Duration,
     ) -> impl Future<Output = Result<Self::Lock, Failure>> + Send;
     fn read(
@@ -366,30 +388,9 @@ impl<S: Subscription> CredentialFile<S> {
 
     fn select(
         &self,
-        read: Result<Option<S::Credentials>, S::Error>,
+        stored: Option<S::Credentials>,
         rejected: Option<&Redacted<String>>,
     ) -> Result<Refresh<S::Credentials>, S::Error> {
-        let stored = match read {
-            Ok(stored) => stored,
-            Err(error) => {
-                let login = self.store.login.lock();
-                if let Login::Unsaved { current, .. } = &*login
-                    && rejected.is_some_and(|token| token != S::access(current))
-                    && !needs_refresh::<S>(current)?
-                {
-                    let current = current.clone();
-                    drop(login);
-                    dekopon_core::warn_event!(
-                        event: "credential_read_failed",
-                        class: "read",
-                        error: &error,
-                        path = %self.path().display()
-                    );
-                    return Ok(Refresh::Use(current, RefreshOutcome::Adopted));
-                }
-                return Err(error);
-            }
-        };
         let mut login = self.store.login.lock();
         let changed = match (&*login, stored) {
             (Login::Document(_), None) => false,
@@ -420,6 +421,59 @@ impl<S: Subscription> CredentialFile<S> {
         }
     }
 
+    fn read_after_retry(&self, store: &LockedFile) -> Result<Option<S::Credentials>, S::Error> {
+        let read = store.read::<S>()?;
+        let unsaved = match &*self.store.login.lock() {
+            Login::Unsaved { stored, current } if read.as_ref() == Some(stored) => current.clone(),
+            Login::Unsaved { .. } | Login::Document(_) | Login::Stored(_) | Login::SignedOut => {
+                return Ok(read);
+            }
+        };
+        match self.save(store, &unsaved) {
+            RefreshOutcome::Rotated => Ok(Some(unsaved)),
+            RefreshOutcome::RotatedUnsaved | RefreshOutcome::Adopted => {
+                // A save whose directory sync failed has still replaced the file, and a renewal
+                // measured against the old one would later be dropped as someone else's sign-in.
+                let published = store.read::<S>()?;
+                if published.as_ref() == Some(&unsaved) {
+                    *self.store.login.lock() = Login::Stored(unsaved);
+                }
+                Ok(published)
+            }
+        }
+    }
+
+    fn usable(
+        &self,
+        rejected: Option<&Redacted<String>>,
+    ) -> Result<Option<S::Credentials>, S::Error> {
+        match self.snapshot() {
+            Some(current)
+                if rejected != Some(S::access(&current)) && !needs_refresh::<S>(&current)? =>
+            {
+                Ok(Some(current))
+            }
+            Some(_) | None => Ok(None),
+        }
+    }
+
+    fn save(&self, store: &LockedFile, credentials: &S::Credentials) -> RefreshOutcome {
+        match store.write::<S>(credentials) {
+            Ok(()) => {
+                *self.store.login.lock() = Login::Stored(credentials.clone());
+                RefreshOutcome::Rotated
+            }
+            Err(error) => {
+                S::report(Report::SaveFailed {
+                    path: self.path(),
+                    error: &error,
+                });
+                self.retain_unsaved(credentials);
+                RefreshOutcome::RotatedUnsaved
+            }
+        }
+    }
+
     fn retain_unsaved(&self, credentials: &S::Credentials) {
         let mut login = self.store.login.lock();
         match &mut *login {
@@ -441,16 +495,49 @@ impl<S: Subscription> LockedStore<S> for CredentialFile<S> {
     type Lock = LockedFile;
 
     fn ready(&self) -> Option<S::Credentials> {
-        self.snapshot()
+        match &*self.store.login.lock() {
+            Login::Document(current) | Login::Stored(current) => Some(current.clone()),
+            Login::Unsaved { .. } | Login::SignedOut => None,
+        }
+    }
+
+    // A turn's deadline can equal the refresh timeout, so waiting here would end a turn whose
+    // token is already in memory.
+    fn contention(&self, rejected: Option<&Redacted<String>>) -> Result<Contention, S::Error> {
+        Ok(match self.usable(rejected)? {
+            Some(_) => Contention::Refuse,
+            None => Contention::Wait,
+        })
+    }
+
+    fn recover(
+        &self,
+        rejected: Option<&Redacted<String>>,
+        error: S::Error,
+    ) -> Result<S::Credentials, S::Error> {
+        match self.usable(rejected)? {
+            Some(current) => {
+                dekopon_core::warn_event!(
+                    event: "credential_read_failed",
+                    class: "read",
+                    error: &error,
+                    path = %self.path().display()
+                );
+                Ok(current)
+            }
+            None => Err(error),
+        }
     }
 
     async fn acquire_lock(
         &self,
         permit: &Arc<Permit>,
+        contention: Contention,
         timeout: Duration,
     ) -> Result<LockedFile, Failure> {
+        let file = self.store.file.clone();
         tokio::select! {
-            result = self.store.file.clone().acquire(Arc::clone(permit), timeout) => result,
+            result = file.acquire(Arc::clone(permit), contention, timeout) => result,
             () = self.admission.closed() => Err(shut_down()),
         }
     }
@@ -461,9 +548,14 @@ impl<S: Subscription> LockedStore<S> for CredentialFile<S> {
         request: RefreshRequest<S::Credentials>,
     ) -> Selection<S, LockedFile> {
         let owner = Arc::clone(self);
+        let trace = OffloadTrace::capture(Some(tracing::Span::current()));
         let (store, refresh) = offload(move || {
-            let refresh = owner.select(store.read::<S>(), request.rejected());
-            (store, refresh)
+            trace.in_scope(|| {
+                let refresh = owner
+                    .read_after_retry(&store)
+                    .and_then(|stored| owner.select(stored, request.rejected()));
+                (store, refresh)
+            })
         })
         .await
         .map_err(offload_failure)?;
@@ -480,20 +572,7 @@ impl<S: Subscription> LockedStore<S> for CredentialFile<S> {
         let trace = OffloadTrace::capture(Some(tracing::Span::current()));
         let rotated = offload(move || {
             trace.in_scope(|| {
-                let outcome = match store.write::<S>(&credentials) {
-                    Ok(()) => {
-                        *owner.store.login.lock() = Login::Stored(credentials.clone());
-                        RefreshOutcome::Rotated
-                    }
-                    Err(error) => {
-                        S::report(Report::SaveFailed {
-                            path: owner.path(),
-                            error: &error,
-                        });
-                        owner.retain_unsaved(&credentials);
-                        RefreshOutcome::RotatedUnsaved
-                    }
-                };
+                let outcome = owner.save(&store, &credentials);
                 (credentials, outcome)
             })
         })
@@ -556,12 +635,33 @@ where
         client: &RefreshClient,
         request: RefreshRequest<S::Credentials>,
     ) -> Result<S::Resolved, S::Error> {
-        let permit = tokio::time::timeout(client.timeout, self.admission.acquire())
+        let rejected = request.rejected().cloned();
+        let contention = self.contention(rejected.as_ref())?;
+        let (credentials, outcome) = match self.locked(client, contention, request).await {
+            Ok(refreshed) => refreshed,
+            Err(error) => (
+                self.recover(rejected.as_ref(), error)?,
+                RefreshOutcome::Adopted,
+            ),
+        };
+        Ok(S::resolved(credentials, Some(outcome)))
+    }
+
+    async fn locked(
+        self: &Arc<Self>,
+        client: &RefreshClient,
+        contention: Contention,
+        request: RefreshRequest<S::Credentials>,
+    ) -> Result<(S::Credentials, RefreshOutcome), S::Error> {
+        let admission = contention.budget(client.timeout);
+        let permit = tokio::time::timeout(admission, self.admission.acquire())
             .await
             .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))?
             .map_err(|source| Failure::Task(io::Error::other(source)))?;
         let permit = Arc::new(permit);
-        let lock = self.acquire_lock(&permit, client.timeout).await?;
+        let lock = self
+            .acquire_lock(&permit, contention, client.timeout)
+            .await?;
         let (reply, wait) = oneshot::channel();
         {
             let mut tasks = self.tasks.lock();
@@ -576,18 +676,18 @@ where
             let span = tracing::Span::current();
             tasks.spawn(
                 async move {
-                    let _permit = permit;
                     let result = owner.refresh_locked(lock, client, request).await;
+                    // Released before the reply, or the caller's next use could find it busy.
+                    drop(permit);
                     let _waiter_dropped = reply.send(result);
                 }
                 .instrument(span)
                 .with_current_subscriber(),
             );
         }
-        let (credentials, outcome) = dekopon_concurrency::wait("credential.refresh_reply", wait)
+        dekopon_concurrency::wait("credential.refresh_reply", wait)
             .await
-            .map_err(|source| Failure::Task(io::Error::other(source)))??;
-        Ok(S::resolved(credentials, Some(outcome)))
+            .map_err(|source| Failure::Task(io::Error::other(source)))?
     }
 
     async fn refresh_locked(

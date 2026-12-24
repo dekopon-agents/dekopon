@@ -443,42 +443,6 @@ impl NonPublicHttpsAuthority {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ReachableDestinationSettings {
-    pub plaintext_hosts: BTreeSet<String>,
-    pub non_public_https: BTreeSet<String>,
-}
-
-// Matches `plaintext_permitted` (bare host, any port) and `authority_matches` (bare allowed host is
-// HTTPS port 443), so a setting enters the projection whenever enforcement could consult it.
-#[must_use]
-pub fn reachable_destination_settings<'a>(
-    allowed: impl IntoIterator<Item = &'a str>,
-    plaintext_hosts: &PlaintextHosts,
-    non_public_https: &[NonPublicHttpsAuthority],
-) -> ReachableDestinationSettings {
-    let mut reachable = ReachableDestinationSettings::default();
-    for entry in allowed {
-        let entry = entry.trim().to_ascii_lowercase();
-        let (host, authority) = match entry.rsplit_once(':') {
-            Some((host, port)) if !host.ends_with(':') && port.parse::<u16>().is_ok() => {
-                (host.to_owned(), entry.clone())
-            }
-            Some(_) | None => (entry.clone(), format!("{entry}:{DEFAULT_HTTPS_PORT}")),
-        };
-        if plaintext_hosts.contains(&host) {
-            reachable.plaintext_hosts.insert(host);
-        }
-        if non_public_https
-            .iter()
-            .any(|configured| configured.authority == authority)
-        {
-            reachable.non_public_https.insert(authority);
-        }
-    }
-    reachable
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoopbackHttpsPin {
     authority: String,
@@ -560,6 +524,42 @@ pub enum ConfigurationError {
     InvalidCredential { reason: &'static str },
 }
 
+#[allow(
+    clippy::map_err_ignore,
+    reason = "Utf8Error carries the secret-derived invalid byte offset and valid prefix \
+              length; the fixed structural refusal must not expose either"
+)]
+pub fn check_token_secret(secret: &[u8]) -> Result<&str, ConfigurationError> {
+    let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+    let token = std::str::from_utf8(secret).map_err(|_| invalid("token secret must be UTF-8"))?;
+    if token.len() < MIN_CREDENTIAL_BYTES {
+        return Err(invalid("token secret is shorter than the 16-byte minimum"));
+    }
+    if token.len() > MAX_CREDENTIAL_BYTES
+        || token
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(invalid(
+            "token secret must be bounded and free of whitespace or controls",
+        ));
+    }
+    Ok(token)
+}
+
+pub fn check_basic_secret(password: &[u8]) -> Result<(), ConfigurationError> {
+    let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+    if password.len() < MIN_CREDENTIAL_BYTES {
+        return Err(invalid("Basic secret is shorter than the 16-byte minimum"));
+    }
+    if password.len() > MAX_CREDENTIAL_BYTES
+        || password.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        return Err(invalid("Basic secret must be bounded and on one line"));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct BoundCredential {
     header_name: HeaderName,
@@ -614,12 +614,9 @@ impl TryFrom<&SecretUseGrant> for AssertionScope {
                 reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
             });
         };
-        if grant.sink != SecretSinkKind::HttpBearer
-            || grant.max_injections != 1
-            || grant.allow_query
-        {
+        if grant.sink != SecretSinkKind::HttpBearer || grant.allow_query {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one injection without a query",
+                reason: "an attested bearer requires an httpBearer sink without a query",
             });
         }
         Ok(Self {
@@ -845,31 +842,7 @@ impl BoundCredential {
                 reason: "token material does not match the secret-use sink",
             });
         }
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "Utf8Error carries the secret-derived invalid byte offset and valid prefix \
-                      length; the fixed structural refusal must not expose either"
-        )]
-        let token = std::str::from_utf8(secret.expose()).map_err(|_| {
-            ConfigurationError::InvalidCredential {
-                reason: "token secret must be UTF-8",
-            }
-        })?;
-        if token.len() < MIN_CREDENTIAL_BYTES {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "token secret is shorter than the 16-byte minimum",
-            });
-        }
-        if token.len() > MAX_CREDENTIAL_BYTES
-            || token
-                .bytes()
-                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "token secret must be bounded and free of whitespace or controls",
-            });
-        }
-        let rendered = format!("{prefix}{token}");
+        let rendered = format!("{prefix}{}", check_token_secret(secret.expose())?);
         Ok(Self {
             header_name: AUTHORIZATION,
             header_value: Redacted::new(rendered),
@@ -894,18 +867,11 @@ impl BoundCredential {
                 reason: "Basic secret use requires a fixed username",
             });
         };
-        if password.expose().len() < MIN_CREDENTIAL_BYTES {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "Basic secret is shorter than the 16-byte minimum",
-            });
-        }
+        check_basic_secret(password.expose())?;
         if grant.sink != SecretSinkKind::HttpBasic
             || username.is_empty()
             || username.contains(':')
             || username.bytes().any(|byte| byte.is_ascii_control())
-            || password.expose().len() > MAX_CREDENTIAL_BYTES
-            || password.expose().contains(&b'\n')
-            || password.expose().contains(&b'\r')
         {
             return Err(ConfigurationError::InvalidCredential {
                 reason: "Basic credential fields are structurally invalid",
@@ -1402,6 +1368,9 @@ impl BufferedHttpClient {
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
             "url.full" = tracing::field::Empty,
+            "agent.message.route" = tracing::field::Empty,
+            "agent.message.to" = tracing::field::Empty,
+            "agent.message.bytes" = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
@@ -3343,26 +3312,6 @@ mod tests {
         assert!(!is_forbidden_public_destination(
             "2606:4700:4700::1111".parse().expect("valid fixture")
         ));
-    }
-
-    #[test]
-    fn reachable_settings_follow_the_enforcing_destination_rules() {
-        let plaintext = PlaintextHosts::new(["rpi.lan", "other.lan"]).expect("plaintext hosts");
-        let non_public = ["api.example:8443", "other.example:8443"]
-            .map(|authority| super::NonPublicHttpsAuthority::new(authority).expect("authority"));
-        let reachable = super::reachable_destination_settings(
-            ["rpi.lan:8080", " API.example:8443 ", "bare.example"],
-            &plaintext,
-            &non_public,
-        );
-        assert_eq!(
-            reachable.plaintext_hosts.into_iter().collect::<Vec<_>>(),
-            ["rpi.lan"]
-        );
-        assert_eq!(
-            reachable.non_public_https.into_iter().collect::<Vec<_>>(),
-            ["api.example:8443"]
-        );
     }
 
     #[test]

@@ -155,14 +155,20 @@ CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
   DEKOPON_BUILD_METADATA_DOMAIN="$metadata_domain" \
   RUSTC="$rustc_proxy" \
   rustup run "$rust_toolchain" cargo build \
-  --locked --manifest-path "$manifest" --target wasm32-unknown-unknown --release
-wasm-tools component new "$core" -o "$component"
+  --locked --manifest-path "$manifest" --target-dir "$target_root" \
+  --target wasm32-unknown-unknown --release
+# A stopped or refused build must not leave a component that looks newer than its sources.
+staged="$core.component"
+wasm-tools component new "$core" -o "$staged"
 
 for local_path in "$root" "$cargo_home" "$sysroot"; do
-  if LC_ALL=C grep -aF -- "$local_path" "$component" >/dev/null; then
+  if LC_ALL=C grep -aF -- "$local_path" "$staged" >/dev/null; then
     echo "error: generated component embeds local build path: $local_path" >&2
     exit 1
   fi
 done
+# Dated at the build's start, so an edit made during it still counts as newer.
+touch -r "$rustc_proxy" "$staged"
+mv -f -- "$staged" "$component"
 
 printf 'generated %s with Rust %s and remapped build paths\n' "$component" "$rust_toolchain"

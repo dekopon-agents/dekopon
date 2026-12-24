@@ -67,6 +67,13 @@ pub(crate) enum CommandFailure {
 }
 
 impl CommandFailure {
+    pub(crate) fn cause(self) -> String {
+        match self {
+            Self::Status { message, .. } => message,
+            Self::Fatal(fatal) => crate::interp::fatal_message(&fatal),
+        }
+    }
+
     pub(crate) fn usage(message: impl Into<String>) -> Self {
         Self::Status {
             message: message.into(),
@@ -83,6 +90,16 @@ impl CommandFailure {
 }
 
 impl CommandFailure {
+    pub(crate) fn failed_as(self, failed: ExitCode) -> Self {
+        match self {
+            Self::Status { message, status } if status == ExitCode::FAILURE => Self::Status {
+                message,
+                status: failed,
+            },
+            other @ (Self::Status { .. } | Self::Fatal(_)) => other,
+        }
+    }
+
     pub(crate) fn naming(self, command: &str, path: &str) -> Self {
         let (message, status) = match self {
             Self::Status { message, status } => (message, status),
@@ -142,6 +159,7 @@ impl BuiltinContext<'_> {
             serde_json::json!({}),
             self.budget.tree(),
         )
+        .map_err(CommandFailure::from)
     }
 }
 
@@ -152,6 +170,25 @@ macro_rules! operands {
             $example,
             "`. Each names a buffer from `> NAME` in this script, else a workspace path, read \
              through `fs cat PATH` under `fs.read` for one capability call."
+        )
+    };
+}
+
+macro_rules! one_operand {
+    () => {
+        "An input operand names a buffer from `> NAME` in this script, else a workspace path, read \
+         through `fs cat PATH` under `fs.read`."
+    };
+}
+
+macro_rules! patterns {
+    ($example:literal) => {
+        concat!(
+            "\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and \
+             `\\{` are operators, and the bare characters are text. Where alternatives overlap, the \
+             first one written wins: `",
+            $example,
+            "`."
         )
     };
 }
@@ -195,15 +232,16 @@ because each extra step costs more than a read.
 Costs: jobs share this turn's capability calls, and all chats share the slots. With no slot free the
 job runs in the foreground: same output, no time saved. It ends with the script and sends no notice.
 A background job you don't wait for keeps running after your reply, with the same permissions and only the calls
-that are left. Its output starts another turn for you.";
+that are left. Its output starts another turn for you.
+In a watch's script or a digest, jobs can only read, and any still running when it ends are stopped.";
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
 The exit status is the last one's. Files a job wrote with `> NAME` can be read after its wait.
 If the script's time runs out first, a background job keeps going and reports back later.";
-    Kill => "kill", "stop jobs by number. What a job already did stays done.";
+    Kill => "kill", "stop jobs by number, and any it started. What a job already did stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";
-    Grep => "grep", "-v -i -c -n -E -F -o -q -l -m N -A N -B N -C N";
+    Grep => "grep", "-v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N";
     Sed => "sed", "-n -e -E";
     Cut => "cut", "-d -f -c";
     Uniq => "uniq", "-c -d -u";
@@ -226,13 +264,17 @@ impl Builtin {
             Self::Cat => Some(operands!("cat a.txt b.txt")),
             Self::Head => Some(operands!("head -n 5 a.txt b.txt")),
             Self::Tail => Some(operands!("tail -n 5 a.txt b.txt")),
-            Self::Grep => Some(operands!("grep -n TODO a.rs b.rs")),
+            Self::Grep => Some(concat!(
+                operands!("grep -n TODO a.rs b.rs"),
+                patterns!("echo ab | grep -oE 'a|ab'` prints `a")
+            )),
             Self::Wc => Some(operands!("wc -l a.txt b.txt")),
             Self::Jq => Some(operands!("jq -s length a.json b.json")),
-            Self::Awk | Self::Sed | Self::Cut | Self::Uniq | Self::Sort => Some(
-                "An input operand names a buffer from `> NAME` in this script, else a workspace \
-                 path, read through `fs cat PATH` under `fs.read`.",
-            ),
+            Self::Sed => Some(concat!(
+                one_operand!(),
+                patterns!("echo ab | sed -E 's/a|ab/X/'` prints `Xb")
+            )),
+            Self::Awk | Self::Cut | Self::Uniq | Self::Sort => Some(one_operand!()),
             Self::Echo
             | Self::Printf
             | Self::Test
@@ -694,7 +736,11 @@ mod tests {
 
         assert_eq!(
             run("grep --help").output,
-            "grep: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N\nInput operands are read in order, as many as you name: `grep -n TODO a.rs b.rs`. Each names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read` for one capability call."
+            "grep: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N\nInput operands are read in order, as many as you name: `grep -n TODO a.rs b.rs`. Each names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read` for one capability call.\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and `\\{` are operators, and the bare characters are text. Where alternatives overlap, the first one written wins: `echo ab | grep -oE 'a|ab'` prints `a`."
+        );
+        assert_eq!(
+            run("sed --help").output,
+            "sed: -n -e -E\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`.\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and `\\{` are operators, and the bare characters are text. Where alternatives overlap, the first one written wins: `echo ab | sed -E 's/a|ab/X/'` prints `Xb`."
         );
         assert_eq!(run("true --help").output, "true: no flags");
         assert_eq!(
@@ -739,7 +785,7 @@ mod tests {
         assert_eq!(result.exit_code, ExitCode::SYNTAX);
         assert!(
             result.output.contains(
-                "grep: option not yet supported: -w (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
+                "grep: option not yet supported: -w (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)"
             ),
             "{result:?}"
         );

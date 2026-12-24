@@ -27,15 +27,8 @@ pub(crate) struct Admission {
     pub sealed_at_ms: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Durable {
-    Absent,
-    Present,
-}
-
 pub(crate) struct ForgetGrant<'a> {
     pub summaries: Option<&'a Sender>,
-    pub durable: Durable,
 }
 
 #[derive(Clone, Copy)]
@@ -700,14 +693,6 @@ impl MemoryTools for JournalMemoryTools<'_> {
             ));
         }
         text.push_str(" Slack and the trace keep their own copies of these messages.");
-        match self
-            .forget
-            .as_ref()
-            .map_or(Durable::Absent, |grant| grant.durable)
-        {
-            Durable::Absent => {}
-            Durable::Present => text.push_str(" Durable memory was not changed."),
-        }
         text.push_str(" Older record numbers have shifted; call find_memory_records again before another removal.");
         Ok(Forgotten {
             text,

@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation,
-    ConversationKind, DeliveryIdentity, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, Trigger,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ChatScopeClaim,
+    ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation, ConversationKind,
+    DeliveryIdentity, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, Trigger,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints};
@@ -69,7 +68,6 @@ async fn broker_fixture(broker: &str) -> Broker {
             "cli-probe.reverse".parse().expect("capability"),
             ConstraintSet {
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 provider: "cli-probe".parse().expect("provider"),
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,
