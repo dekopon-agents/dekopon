@@ -66,7 +66,7 @@ use crate::{
         Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
     },
     routes::BoundRoute,
-    settings::{Overrides, PrivateThread, ThreadTurn},
+    settings::{Overrides, Owner, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
         ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
@@ -4169,8 +4169,8 @@ async fn session_turn(
         .cloned()
         .unwrap_or_default();
     let leg = leg.with_cancel_signal(cancellation.signal());
-    let detail = personalization
-        .progress_detail()
+    let detail = saved_progress_detail(runner, route, message, principal)
+        .await
         .unwrap_or(route.progress_detail);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
     let reply_optional = is_follow
@@ -4179,7 +4179,7 @@ async fn session_turn(
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
-    let unaddressed = reply_optional
+    let unaddressed = is_follow
         || match &message.trigger_instructions {
             Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
             Some(crate::transport::slack::SlackTrigger::ThumbsUp(_)) | None => false,
@@ -6204,6 +6204,33 @@ async fn personal_settings(
         ))
     } else {
         Ok(result.unwrap_or_default())
+    }
+}
+
+// Apart from the other saved settings, because a finished job's turn draws a card too.
+async fn saved_progress_detail(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+) -> Option<crate::progress::ProgressDetail> {
+    if message.transport_kind != ChatTransportKind::Slack {
+        return None;
+    }
+    let owner = Owner::of(&message.transport, &message.conversation, principal)?;
+    let store = Arc::clone(runner.durable.as_ref()?);
+    let agent = route.agent.clone();
+    match offload(move || store.settings(owner, &agent)).await {
+        Ok(Ok(overrides)) => overrides.progress_detail(),
+        // The store has already reported its failure, which stops the gateway.
+        Ok(Err(crate::store::StoreFailed)) => None,
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "progress_detail_read_task_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            );
+            None
+        }
     }
 }
 

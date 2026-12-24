@@ -654,10 +654,10 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    raw(&path).pragma_update(None, "user_version", 7).unwrap();
+    raw(&path).pragma_update(None, "user_version", 8).unwrap();
     assert!(matches!(
         DurableStore::acquire(&settings(&path), &LegacyInputs::default()),
-        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(7) && known == SchemaVersion::CURRENT
+        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(8) && known == SchemaVersion::CURRENT
     ));
     raw(&path)
         .pragma_update(None, "user_version", SchemaVersion::CURRENT.number())
