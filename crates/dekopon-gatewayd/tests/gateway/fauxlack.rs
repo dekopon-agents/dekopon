@@ -396,7 +396,7 @@ async fn manifest_files_reach_the_model_and_an_authorized_image_reaches_the_comp
         "tool result: {}",
         fixture.tool_result("send-image")
     );
-    assert_eq!(answer.files[0].name, "asset-1.png");
+    assert_eq!(answer.files[0].name, "asset-2.png");
     assert_eq!(answer.files[0].mime, "image/png");
     assert_eq!(
         answer.files[0].bytes,

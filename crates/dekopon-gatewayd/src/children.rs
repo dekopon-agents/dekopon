@@ -687,7 +687,6 @@ pub(crate) mod tests {
                     | BrokerRequest::Invoke { .. }
                     | BrokerRequest::RecordDeliveredTurn { .. }
                     | BrokerRequest::UpcallResult { .. }
-                    | BrokerRequest::Settle { .. }
                     | BrokerRequest::PrepareGeneration { .. }
                     | BrokerRequest::CommitGeneration { .. }
                     | BrokerRequest::AbortGeneration { .. }

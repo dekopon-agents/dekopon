@@ -414,6 +414,36 @@ fn boot_resets_a_damaged_middle_even_with_a_torn_tail() {
 }
 
 #[test]
+fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker() {
+    let other = "reviewer/".to_owned() + &"e".repeat(64);
+    for marked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        let now = SystemTime::now();
+        append_user(&journal, STEM, now, "damaged");
+        append_user(&journal, &other, now, "good");
+        let (damaged, good) = (journal.path(STEM), journal.path(&other));
+        drop(journal);
+        fs::write(&damaged, b"{\"b\":[]}\n{broken\n").unwrap();
+        if marked {
+            fs::write(dir.path().join("loading.marker"), STEM).unwrap();
+        }
+        let (_journal, boot) = Journal::boot(
+            dir.path(),
+            Limits::of_age(RETENTION),
+            RETENTION,
+            RETENTION,
+            NonZeroUsize::MIN,
+            now,
+        )
+        .unwrap();
+        assert_eq!(boot.reset, 1, "marked: {marked}");
+        assert!(!damaged.exists(), "marked: {marked}");
+        assert_eq!(users(&good), ["good"], "marked: {marked}");
+    }
+}
+
+#[test]
 fn an_unlocked_reader_never_resets_a_journal() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());

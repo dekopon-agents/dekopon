@@ -46,6 +46,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 mime = "0.3.17"
+mime_guess = { version = "2", default-features = false }
 pty-process = "0.5.4"
 reqwest = { workspace = true, features = ["multipart"] }
 rusqlite.workspace = true
@@ -59,7 +60,7 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["io-std", "signal"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

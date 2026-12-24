@@ -336,6 +336,7 @@ impl AssetFetcher for Driver {
             }
             AssetSourceRef::Fauxlack { .. }
             | AssetSourceRef::Generated { .. }
+            | AssetSourceRef::Local { .. }
             | AssetSourceRef::Slack { .. }
             | AssetSourceRef::Discord { .. }
             | AssetSourceRef::WhatsApp { .. }
