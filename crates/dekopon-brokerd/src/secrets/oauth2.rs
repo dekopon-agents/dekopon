@@ -14,12 +14,13 @@ use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
-use super::{SourceError, classified, classify_http_failure};
+use super::{MaterialError, SourceError, classified, classify_http_failure};
 
 const RECORD_BYTES: usize = 64 * 1024;
 const CYCLE: u64 = 22 * 60 * 60;
 const BUFFER: u64 = 2 * 60 * 60;
 const RETRY: u64 = 5 * 60;
+const NO_RECORD: &str = "neither the record nor a seed file exists";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(
@@ -253,16 +254,7 @@ fn read_locked(path: PathBuf, uid: u32, timeout: Duration) -> Result<OpenedRecor
             FileLockError::Refused(refused) => classified(SourceError::Io, &refused),
             FileLockError::Io(source) => classified(SourceError::Io, &source),
         })?;
-    let record = match read_record(&path, uid) {
-        Ok(record) => Some(record),
-        Err(SourceError::Io)
-            if std::fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            None
-        }
-        Err(error) => return Err(error),
-    };
+    let record = stored_record(&path, uid)?;
     Ok(OpenedRecord { lock, record })
 }
 
@@ -326,6 +318,57 @@ fn read_record(path: &Path, uid: u32) -> Result<OAuth2Record, SourceError> {
     Ok(record)
 }
 
+fn stored_record(path: &Path, uid: u32) -> Result<Option<OAuth2Record>, SourceError> {
+    match read_record(path, uid) {
+        Ok(record) => Ok(Some(record)),
+        Err(SourceError::Io) if absent(path) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub(super) async fn read_seed(
+    path: Option<&Path>,
+    uid: u32,
+) -> Result<Option<Redacted<String>>, SourceError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => super::read_token(path, uid).await.map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(classified(SourceError::Io, &error)),
+    }
+}
+
+fn seed_digest(seed: &Redacted<String>) -> String {
+    super::hex_sha256(seed.expose().as_bytes())
+}
+
+pub(super) async fn check_record(
+    path: &Path,
+    seed: Option<&Redacted<String>>,
+    uid: u32,
+) -> Result<(), MaterialError> {
+    let path = path.to_path_buf();
+    let record = offload(move || stored_record(&path, uid))
+        .await
+        .map_err(|source| classified(SourceError::Internal, &source))??;
+    match record {
+        None if seed.is_none() => Err(MaterialError::Config(NO_RECORD)),
+        Some(OAuth2Record::Sealed {
+            adopted_seed_sha256,
+            ..
+        }) if seed.is_none_or(|seed| Some(seed_digest(seed)) == adopted_seed_sha256) => {
+            Err(SourceError::ReauthorizationRequired.into())
+        }
+        None | Some(OAuth2Record::Live { .. } | OAuth2Record::Sealed { .. }) => Ok(()),
+    }
+}
+
 async fn run(inputs: RefreshInputs, span: tracing::Span) -> Result<Vec<u8>, SourceError> {
     let started = std::time::Instant::now();
     let locked_path = inputs.path.clone();
@@ -382,10 +425,6 @@ async fn run(inputs: RefreshInputs, span: tracing::Span) -> Result<Vec<u8>, Sour
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one lock-held transaction serializes seed adoption, HTTP refresh, sealing and persistence"
-)]
 async fn refresh(
     opened: OpenedRecord,
     inputs: RefreshInputs,
@@ -402,17 +441,8 @@ async fn refresh(
         clock,
         scheduled,
     } = inputs;
-    let seed = match seed_path {
-        Some(seed_path) => match tokio::fs::symlink_metadata(&seed_path).await {
-            Ok(_) => Some(super::read_token(&seed_path, uid).await?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(classified(SourceError::Io, &error)),
-        },
-        None => None,
-    };
-    let digest = seed
-        .as_ref()
-        .map(|value| super::hex_sha256(value.expose().as_bytes()));
+    let seed = read_seed(seed_path.as_deref(), uid).await?;
+    let digest = seed.as_ref().map(seed_digest);
     let previous_digest = opened.record.as_ref().and_then(|record| match record {
         OAuth2Record::Live {
             adopted_seed_sha256,
@@ -667,16 +697,27 @@ pub(super) enum RecordInspection {
     Valid,
 }
 
-pub(super) fn inspect_boot(path: &Path, uid: u32, credential: &SecretDrn) -> RecordInspection {
-    match read_record(path, uid) {
-        Ok(OAuth2Record::Sealed { since, cause, .. }) => {
+pub(super) fn inspect_boot(
+    path: &Path,
+    seed_path: Option<&Path>,
+    uid: u32,
+    credential: &SecretDrn,
+) -> RecordInspection {
+    match stored_record(path, uid) {
+        Ok(Some(OAuth2Record::Sealed { since, cause, .. })) => {
             tracing::info!(target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential, since, cause = cause.label(), instruction = "provide a new seed" }, "broker.credential.sealed");
             RecordInspection::Valid
         }
-        Err(SourceError::Io)
-            if std::fs::symlink_metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
+        Ok(None) => {
+            if seed_path.is_none_or(absent) {
+                dekopon_core::warn_event!(
+                    event: "broker_credential_record_missing",
+                    class: SourceError::Missing.category(),
+                    credential = %credential,
+                    reason = NO_RECORD,
+                    instruction = "provide a seed"
+                );
+            }
             RecordInspection::Missing
         }
         Err(error) => {
@@ -689,7 +730,7 @@ pub(super) fn inspect_boot(path: &Path, uid: u32, credential: &SecretDrn) -> Rec
             );
             RecordInspection::Invalid
         }
-        Ok(OAuth2Record::Live { .. }) => RecordInspection::Valid,
+        Ok(Some(OAuth2Record::Live { .. })) => RecordInspection::Valid,
     }
 }
 
@@ -700,21 +741,14 @@ fn scheduled_due_at(last_refresh: u64, expires_at: u64) -> u64 {
 }
 
 pub(crate) fn due_at(path: &Path, uid: u32) -> Result<Option<u64>, SourceError> {
-    match read_record(path, uid) {
-        Ok(OAuth2Record::Live {
+    Ok(match stored_record(path, uid)? {
+        Some(OAuth2Record::Live {
             expires_at,
             last_refresh,
             ..
-        }) => Ok(Some(scheduled_due_at(last_refresh, expires_at))),
-        Ok(OAuth2Record::Sealed { .. }) => Ok(None),
-        Err(SourceError::Io)
-            if std::fs::symlink_metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+        }) => Some(scheduled_due_at(last_refresh, expires_at)),
+        Some(OAuth2Record::Sealed { .. }) | None => None,
+    })
 }
 
 pub(crate) const fn retry_seconds() -> u64 {
