@@ -713,6 +713,7 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
                             "reminder".into(),
                             ("scheduled".into(), crate::wake::Owed::Turn),
                             crate::wake::WakeOrigin::Scheduled,
+                            crate::wake::WakeTurn::default(),
                         ),
                 ),
                 _ => None,

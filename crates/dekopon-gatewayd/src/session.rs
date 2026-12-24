@@ -3304,7 +3304,7 @@ async fn session_turn(
             .wait_for_group_stop(&route.follow_key(&message.conversation))
             .await;
     }
-    if message.message_id.withdrawn() {
+    if !message.message_id.starts_its_turn() {
         return MessageOutcome::Cancelled.into();
     }
     let invited = match &message.message_id {
