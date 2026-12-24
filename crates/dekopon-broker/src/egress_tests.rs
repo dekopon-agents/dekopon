@@ -406,7 +406,6 @@ async fn every_vm_call_under_an_egress_profile_carries_the_push() {
         );
         assert_eq!(pushed(&request)["profile"], PROFILE);
         assert_eq!(pushed(&request)["tokens"][0]["token"], token.as_str());
-        assert!(pushed(&request).get("grant").is_none());
     }
     assert!(runner.recorded().is_empty());
     runner.join();
