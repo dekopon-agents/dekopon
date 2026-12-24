@@ -217,6 +217,7 @@ pub(crate) async fn scripted_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         receiver,
     )
@@ -363,6 +364,7 @@ pub(crate) async fn parked_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         reached,
         release,
@@ -424,6 +426,7 @@ pub(crate) async fn serve_chat_broker(
         socket_path: socket,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     (broker, broker_task)
 }
@@ -486,6 +489,7 @@ pub(crate) async fn naming_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         asked,
     )

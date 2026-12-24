@@ -1746,6 +1746,7 @@ pub(crate) mod tests {
             socket_path: broker.socket.clone(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         }
     }
 

@@ -93,6 +93,7 @@ mod config_check;
 mod config_defaults;
 mod config_inspection;
 mod config_refusals;
+mod connect_window;
 mod conversation_store;
 mod delivery_records;
 mod derived_assets;

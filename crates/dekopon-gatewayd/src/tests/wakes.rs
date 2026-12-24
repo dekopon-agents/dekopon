@@ -594,6 +594,7 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
@@ -1112,6 +1113,7 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         ModelScript::forbidden(),
         &store,
