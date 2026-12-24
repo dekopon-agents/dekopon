@@ -395,6 +395,7 @@ permit(principal == Dekopon::Principal::"alice",
             preconditions: vec![dekopon_core::VmPrecondition {
                 name: "site".into(),
                 secret: secret.clone(),
+                site: None,
             }],
         },
         SecretUseProposal::HttpBearer {

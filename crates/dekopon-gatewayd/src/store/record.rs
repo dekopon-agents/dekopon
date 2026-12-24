@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::{
     memory::journal::FollowMarker,
-    pr_subscription::PullRequestLinkTarget,
+    pr_subscription::Subscription,
     transport::{ReplyTarget, ThreadClaim},
 };
 
@@ -137,7 +137,7 @@ impl Snapshot {
             WakeRowKind::Once
             | WakeRowKind::Watch(_)
             | WakeRowKind::Digest(_)
-            | WakeRowKind::Subscription { .. } => kept(wake.next_at_ms),
+            | WakeRowKind::Subscription(_) => kept(wake.next_at_ms),
         });
         self.jobs.retain(|job| kept(job.deadline_ms));
         self.follows
@@ -205,7 +205,7 @@ pub(crate) enum WakeRowKind {
     Watch(WatchRow),
     Repeat(RepeatRow),
     Digest(WatchRow),
-    Subscription { target: PullRequestLinkTarget },
+    Subscription(Subscription),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

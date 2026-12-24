@@ -13,8 +13,7 @@ use dekopon_agent::{
     prompt::{
         ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Limit, Listener,
         MemoryFact, MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition,
-        ReviewProgress, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under,
-        run_prompt_session,
+        Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under, run_prompt_session,
     },
     receipt::ReadReceipt,
 };
@@ -66,11 +65,11 @@ use crate::{
         AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
         Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
     },
-    routes::BoundRoute,
+    routes::{BoundRoute, RoutingTable},
     settings::{Overrides, Owner, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
-        ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
+        PostFate, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
         credential_from, same_conversation,
     },
     wake::{Anchor, DeliveryDisposition, SessionWakes},
@@ -1586,6 +1585,7 @@ struct TurnStart {
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     calls: Option<TurnCalls>,
+    routes: Arc<RoutingTable>,
     questions: Arc<TurnQuestions>,
     sign: Option<WaitingSign>,
     arriving: Vec<crate::asset::PendingAsset>,
@@ -1594,6 +1594,7 @@ struct TurnStart {
 pub(crate) struct Serving {
     pub(crate) digest: String,
     pub(crate) calls: Option<TurnCalls>,
+    pub(crate) routes: Arc<RoutingTable>,
 }
 
 pub(crate) struct SessionAdmission {
@@ -2385,6 +2386,7 @@ pub(crate) fn run_session_resolving(
             Serving {
                 digest,
                 calls: None,
+                routes: Arc::default(),
             },
             ticket.map(Asker::Github),
             delivery,
@@ -2396,6 +2398,7 @@ pub(crate) fn run_session_resolving(
                     Serving {
                         digest,
                         calls: None,
+                        routes: Arc::default(),
                     },
                 )
             })
@@ -2835,6 +2838,7 @@ async fn run_admitted(
             cancellation,
             timing,
             calls: serving.calls.clone(),
+            routes: Arc::clone(&serving.routes),
             questions: Arc::clone(&questions),
             sign,
             arriving,
@@ -3260,6 +3264,17 @@ async fn session(
             }
         };
     }
+    if let MessageId::Wake {
+        notice,
+        origin: crate::wake::WakeOrigin::Subscription,
+        turn,
+        ..
+    } = &mut message.message_id
+        && let Some(words) = turn.start_retold()
+    {
+        *notice = words.notice;
+        message.text = words.text;
+    }
     let cancellation = start.cancellation.clone();
     runner.assets.finish_publications().await;
     let mut publication = None;
@@ -3305,6 +3320,7 @@ async fn session_turn(
         timing,
         cancellation,
         calls: turn_calls,
+        routes,
         questions,
         sign,
         arriving,
@@ -3352,7 +3368,7 @@ async fn session_turn(
         Some(
             crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed))
-            | crate::wake::WakeOrigin::Subscription(_)
+            | crate::wake::WakeOrigin::Subscription
             | crate::wake::WakeOrigin::Digest(_),
         )
         | None => false,
@@ -3367,7 +3383,7 @@ async fn session_turn(
             crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
             | crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(_)
-            | crate::wake::WakeOrigin::Subscription(_),
+            | crate::wake::WakeOrigin::Subscription,
         )
         | None => false,
     };
@@ -4008,7 +4024,23 @@ async fn session_turn(
     let text_reader = leg.text_reader();
     let journal_access = asset_access.clone();
     let asked_in = asset_access.clone();
-    let delivery_notice = runner.assets.take_delivery_notice(&asset_access);
+    let (recalled_files, recalled_notice) = match recalled_notice {
+        Some(PreviousTurn::UndeliveredFiles(files)) => (Some(files), None),
+        answer @ (None
+        | Some(
+            PreviousTurn::TimedOut
+            | PreviousTurn::Stopped { .. }
+            | PreviousTurn::StoppedPartway { .. }
+            | PreviousTurn::Refused { .. }
+            | PreviousTurn::Unconfirmed { .. },
+        )) => (None, answer),
+    };
+    // A running gateway holds the same files in the store and in the last record, so only one is told.
+    let delivery_notice = runner
+        .assets
+        .take_undelivered_files(&asset_access)
+        .or(recalled_files)
+        .and_then(|files| companion(Opening::Previous(PreviousTurn::UndeliveredFiles(files))));
     let previous_stop = runner
         .pending_notices
         .lock()
@@ -4466,31 +4498,16 @@ async fn session_turn(
         ));
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
-    let review_progress = message
-        .message_id
-        .wake_origin()
-        .is_some_and(|origin| match origin {
-            crate::wake::WakeOrigin::Subscription(_) => true,
-            crate::wake::WakeOrigin::Scheduled
-            | crate::wake::WakeOrigin::Repeat(_)
-            | crate::wake::WakeOrigin::Digest(_) => false,
-        })
-        .then(|| Arc::new(ReviewProgress::default()));
-    let subscriptions = if let (
-        Some(progress),
-        MessageId::Wake {
-            origin: crate::wake::WakeOrigin::Subscription(target),
-            ..
-        },
-    ) = (&review_progress, &message.message_id)
-    {
-        Some(crate::wake::ReviewSubscriptions::Refresh {
-            target: target.clone(),
-            progress: Arc::clone(progress),
-        })
-    } else {
-        None
-    };
+    let follows_pull_request =
+        message
+            .message_id
+            .wake_origin()
+            .is_some_and(|origin| match origin {
+                crate::wake::WakeOrigin::Subscription => true,
+                crate::wake::WakeOrigin::Scheduled
+                | crate::wake::WakeOrigin::Repeat(_)
+                | crate::wake::WakeOrigin::Digest(_) => false,
+            });
     let wakes = runner
         .wakes
         .as_ref()
@@ -4500,7 +4517,7 @@ async fn session_turn(
                 (anchor, message.asked_at().into_std()),
                 identifiers.clone(),
                 Arc::clone(store),
-                runner.broker.clone(),
+                (runner.broker.clone(), routes),
                 dekopon_shell::Interpreter::new(
                     ShellLimits {
                         timeout: store.bounds().watch_probe_max_runtime,
@@ -4644,8 +4661,7 @@ async fn session_turn(
             None
         },
     )
-    .with_admission(invitation.as_ref().map(|invitation| invitation.id))
-    .with_subscriptions(subscriptions);
+    .with_admission(invitation.as_ref().map(|invitation| invitation.id));
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -5065,8 +5081,8 @@ async fn session_turn(
             if is_follow {
                 inputs = inputs.without_closing_answer();
             }
-            if let Some(progress) = review_progress.as_deref() {
-                inputs = inputs.with_quiet_review(progress);
+            if follows_pull_request {
+                inputs = inputs.with_quiet_follow();
             } else if is_digest && !failed_digest {
                 inputs = inputs.with_quiet_digest();
             } else if repeating_check {
@@ -5320,11 +5336,18 @@ async fn session_turn(
                     next_notice: if shared_room {
                         None
                     } else {
-                        runner
+                        let answer = runner
                             .pending_notices
                             .lock()
                             .get(&key)
-                            .map(|notice| notice.told_to(&journal_access))
+                            .map(|notice| notice.told_to(&journal_access));
+                        answer.or_else(|| {
+                            // Only Slack says which files may have arrived; a file another service
+                            // took without answering is still called failed.
+                            let files = slack_turn
+                                .then(|| runner.assets.undelivered_files(&journal_access))?;
+                            files.map(PreviousTurn::UndeliveredFiles)
+                        })
                     },
                     access: journal_access,
                     retirements_told: told,
@@ -5691,6 +5714,42 @@ async fn session_turn(
         Ok(outcome) => Some(outcome.answer.as_str()),
         Err(_) => posts.as_deref(),
     };
+    let stopped = matches!(delivery, Delivery::Stopped { .. });
+    let turn_failure = outcome.as_ref().err().map(SessionError::category);
+    let model_away =
+        !progress.model_answered() && outcome.as_ref().is_err_and(SessionError::model_unavailable);
+    let reply_failure = delivery.failure();
+    // The turn's record saves the files this leaves undelivered.
+    attachments.finish(match (&outcome, delivery) {
+        (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
+        (Ok(_), Delivery::MissingAttachments(failed))
+        | (
+            Ok(_),
+            Delivery::Partial {
+                failed_attachments: failed,
+                ..
+            },
+        ) => AssetDeliveryDisposition::Partial { failed },
+        (
+            Ok(_),
+            Delivery::UnconfirmedAttachments
+            | Delivery::Undelivered {
+                files: PostFate::Unconfirmed,
+                ..
+            },
+        ) => AssetDeliveryDisposition::Unconfirmed,
+        (
+            Ok(_),
+            Delivery::Stopped { .. }
+            | Delivery::Undelivered {
+                files: PostFate::Refused,
+                ..
+            }
+            | Delivery::Failed { .. }
+            | Delivery::NotDelivered,
+        ) => AssetDeliveryDisposition::Failed,
+        (Err(_), _) => AssetDeliveryDisposition::Abandoned,
+    });
     commit_turn(&mut deferred, captured, answer);
     slack_history::keep_reply(
         runner,
@@ -5705,30 +5764,6 @@ async fn session_turn(
         accepted.as_deref(),
     )
     .await;
-    let stopped = matches!(delivery, Delivery::Stopped { .. });
-    let turn_failure = outcome.as_ref().err().map(SessionError::category);
-    let model_away =
-        !progress.model_answered() && outcome.as_ref().is_err_and(SessionError::model_unavailable);
-    let reply_failure = delivery.failure();
-    attachments.finish(match (&outcome, delivery) {
-        (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
-        (Ok(_), Delivery::MissingAttachments(failed))
-        | (
-            Ok(_),
-            Delivery::Partial {
-                failed_attachments: failed,
-                ..
-            },
-        ) => AssetDeliveryDisposition::Partial { failed },
-        (
-            Ok(_),
-            Delivery::Stopped { .. }
-            | Delivery::Undelivered { .. }
-            | Delivery::Failed { .. }
-            | Delivery::NotDelivered,
-        ) => AssetDeliveryDisposition::Failed,
-        (Err(_), _) => AssetDeliveryDisposition::Abandoned,
-    });
     if delivered {
         let answered = completed_outcome.is_answer();
         if let Some((table, key, target)) = leave {
@@ -6676,6 +6711,7 @@ mod answer_record_tests {
                 rest: false,
                 said: "deadline".to_owned(),
             },
+            files: PostFate::Refused,
         };
         assert!(only_confirmed_text(&lost, true, false));
         assert!(only_confirmed_text(&lost, true, true));
@@ -7043,11 +7079,14 @@ mod inventory_prompt_tests {
             principal: "mapped-participant-with-a-longer-name".parse().unwrap(),
             github_login: None,
         };
-        let delivery = companion(Opening::AssetSendFailed(
-            (1..=11)
-                .map(|n| format!("asset-{n}.png (chat-asset:{n})"))
-                .collect(),
-        ))
+        let delivery = companion(Opening::Previous(PreviousTurn::UndeliveredFiles(
+            dekopon_agent::arrival::UndeliveredFiles {
+                failed: (1..=11)
+                    .map(|n| format!("asset-{n}.png (chat-asset:{n})"))
+                    .collect(),
+                unconfirmed: Vec::new(),
+            },
+        )))
         .unwrap();
         assert!(delivery.contains("asset-10.png (chat-asset:10) and 1 more. Sent"));
         let stop = companion(Opening::Previous(StopCause::MaxSteps.notice())).unwrap();
