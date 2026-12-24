@@ -472,6 +472,8 @@ pub enum SecretUseProposal {
 pub struct VmPrecondition {
     pub name: String,
     pub secret: SecretDrn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 impl SecretUseProposal {
@@ -639,6 +641,20 @@ mod tests {
             "drn:slack:user:t1:u1",
         ] {
             assert!(value.parse::<SecretDrn>().is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn a_vm_login_carries_a_site_only_when_one_is_named() {
+        for proposal in [
+            r#"{"kind":"vmPreconditions","secret":"drn:secret:vm/runner","preconditions":[{"name":"site","secret":"drn:secret:site/buyer"}]}"#,
+            r#"{"kind":"vmPreconditions","secret":"drn:secret:vm/runner","preconditions":[{"name":"site","secret":"drn:secret:site/buyer","site":"https://pr-1.site.example"}]}"#,
+        ] {
+            let decoded = serde_json::from_str::<SecretUseProposal>(proposal).expect("proposal");
+            assert_eq!(
+                serde_json::to_string(&decoded).expect("proposal JSON"),
+                proposal
+            );
         }
     }
 

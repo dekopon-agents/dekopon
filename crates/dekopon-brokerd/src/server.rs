@@ -1506,6 +1506,7 @@ fn vm_work_keeps_only_the_runner_login_for_stop() {
         preconditions: vec![dekopon_core::VmPrecondition {
             name: "site".into(),
             secret: "drn:secret:farm/site".parse().unwrap(),
+            site: None,
         }],
     };
     assert_eq!(

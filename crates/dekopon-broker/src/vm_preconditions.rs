@@ -9,8 +9,10 @@ use dekopon_broker_host::{
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrant};
 use dekopon_core::{
-    CapabilityId, InvocationId, ProviderFailureDetail, SecretBytes, SecretSinkKind, VmPrecondition,
+    BoundedDisplay, CapabilityId, InvocationId, ProviderFailureDetail, SecretBytes, SecretDrn,
+    SecretSinkKind, SecretUseProposal, VmPrecondition,
     base64::{Engine as _, URL_SAFE_NO_PAD},
+    bounded_display,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -38,6 +40,26 @@ pub enum VmLoginError {
     Permanent(&'static str),
     #[error("{0} (retryable=true)")]
     Retry(&'static str),
+    #[error(
+        "{secret} is good for one site of https://*.{domain} at a time. Name it: {secret}@https://NAME.{domain}"
+    )]
+    NoSite { secret: SecretDrn, domain: String },
+    #[error(
+        "{secret} is good only for a site of https://*.{domain}. Name one, with no port or path: {secret}@https://NAME.{domain}"
+    )]
+    OutsideFamily { secret: SecretDrn, domain: String },
+    #[error("{secret} is good only for {aud}. Leave the site out: {secret}")]
+    OtherSite { secret: SecretDrn, aud: String },
+}
+
+pub(super) fn named_sites(secret_use: Option<&SecretUseProposal>) -> Vec<(&str, BoundedDisplay)> {
+    let Some(SecretUseProposal::VmPreconditions { preconditions, .. }) = secret_use else {
+        return Vec::new();
+    };
+    preconditions
+        .iter()
+        .filter_map(|slot| Some((slot.secret.as_str(), bounded_display(slot.site.as_ref()?))))
+        .collect()
 }
 
 #[derive(Debug, Error, Eq, Ord, PartialEq, PartialOrd)]
@@ -249,6 +271,19 @@ impl Broker {
                 .slots
                 .insert(Problem::Disjoint, (0..slots.len()).collect());
         }
+        for (index, slot) in slots.iter().enumerate() {
+            if let Err(error) = self
+                .secrets
+                .resolver
+                .check_vm_site(&slot.secret, slot.site.as_deref())
+            {
+                failures
+                    .slots
+                    .entry(Problem::Signing(error))
+                    .or_default()
+                    .push(index);
+            }
+        }
         if let Some(detail) = failures.detail(slots) {
             return Err(CredentialFailure::Preconditions(detail));
         }
@@ -256,16 +291,18 @@ impl Broker {
         let mut logins = BTreeMap::new();
         let mut json = vec![b'['];
         for (index, (slot, binding)) in slots.iter().zip(bindings).enumerate() {
+            let site = slot.site.as_ref().map(bounded_display);
             let span = tracing::info_span!(
                 "broker.vm_login",
                 secret = %slot.secret,
                 secret.jti = tracing::field::Empty,
                 slot = %slot.name,
+                site = site.as_ref().map(BoundedDisplay::text),
             );
             let IssuedToken { token, jti, exp } = match self
                 .secrets
                 .resolver
-                .vm_login(&slot.secret)
+                .vm_login(&slot.secret, slot.site.as_deref())
                 .instrument(span.clone())
                 .await
             {

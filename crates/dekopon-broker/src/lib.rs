@@ -627,7 +627,16 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
         None
     }
 
-    async fn vm_login(&self, _secret: &SecretDrn) -> Result<IssuedToken, VmLoginError> {
+    // Every slot of a command passes this before any of them is signed.
+    fn check_vm_site(&self, _secret: &SecretDrn, _site: Option<&str>) -> Result<(), VmLoginError> {
+        Err(VmLoginError::Unavailable)
+    }
+
+    async fn vm_login(
+        &self,
+        _secret: &SecretDrn,
+        _site: Option<&str>,
+    ) -> Result<IssuedToken, VmLoginError> {
         Err(VmLoginError::Unavailable)
     }
 
@@ -3038,7 +3047,7 @@ impl Broker {
         authority.github_denial = evaluation
             .as_ref()
             .and_then(|evaluation| evaluation.github_denial.clone());
-        emit_audit_event(&AuditEvent::Decision {
+        let decision = AuditEvent::Decision {
             authority,
             invocation: request.id.clone(),
             principal: Some(context.principal().clone()),
@@ -3062,7 +3071,8 @@ impl Broker {
             reason: Some(reason.to_owned()),
             storage_scope_commitment: None,
             storage: None,
-        });
+        };
+        emit_invocation_decision(&decision, request.secret_use.as_ref());
         InvocationResult {
             invocation: request.id.clone(),
             outcome: InvocationOutcome::Denied,
@@ -3366,7 +3376,7 @@ impl Broker {
             .authorize(proposal, set.provider.clone(), set.constraints.clone())
             .map_err(|source| BrokerError::Authorization { source })?;
 
-        emit_audit_event(&AuditEvent::Decision {
+        let decision = AuditEvent::Decision {
             authority,
             invocation: invocation_id.clone(),
             principal: Some(context.principal().clone()),
@@ -3397,7 +3407,8 @@ impl Broker {
             reason: None,
             storage_scope_commitment: storage_scope_commitment.clone(),
             storage: None,
-        });
+        };
+        emit_invocation_decision(&decision, authorized.proposal().secret_use.as_ref());
 
         let egress = self.egress_decision(context, &capability, &set);
         if let Some(egress) = &egress {
@@ -4078,6 +4089,22 @@ fn denial_reason(decision: &EvaluatedDecision, denied: &'static str) -> &'static
     } else {
         denied
     }
+}
+
+fn emit_invocation_decision(event: &AuditEvent, secret_use: Option<&SecretUseProposal>) {
+    let sites = vm_preconditions::named_sites(secret_use);
+    if sites.is_empty() {
+        return emit_audit_event(event);
+    }
+    let (logins, sites): (Vec<_>, Vec<_>) = sites
+        .iter()
+        .map(|(login, site)| (*login, site.text()))
+        .unzip();
+    dekopon_telemetry::with_event_string_array("vm_login.secret", &logins, || {
+        dekopon_telemetry::with_event_string_array("vm_login.site", &sites, || {
+            emit_audit_event(event);
+        });
+    });
 }
 
 fn emit_audit_event(event: &AuditEvent) {

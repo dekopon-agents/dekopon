@@ -703,6 +703,7 @@ fn vm_proposal(runner: &str) -> SecretUseProposal {
         preconditions: vec![dekopon_core::VmPrecondition {
             name: "site".into(),
             secret: drn(LOGIN),
+            site: None,
         }],
     }
 }
