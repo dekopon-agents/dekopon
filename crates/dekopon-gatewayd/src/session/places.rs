@@ -281,7 +281,6 @@ impl Line {
         self.waiters.remove(at)
     }
 
-    // Takes a waiter that no place was given to, with everything its thread sent.
     fn withdraw(
         &mut self,
         id: WaiterId,
@@ -421,7 +420,11 @@ impl Waiting {
                 self.span.in_scope(|| record_wait(outcome, self.since));
                 next
             }
-            Some(Spot::SubscriptionCheck) | None => Vec::new(),
+            Some(Spot::SubscriptionCheck) => Vec::new(),
+            None => {
+                self.span.in_scope(|| record_wait("stopped", self.since));
+                Vec::new()
+            }
         }
     }
 }
@@ -510,33 +513,47 @@ impl SessionGate {
         }
     }
 
-    pub(super) fn leave_stopped(floor: &mut Floor, key: &AdmissionKey) {
+    pub(super) fn leave_stopped(
+        floor: &mut Floor,
+        key: &AdmissionKey,
+        unheard: &mut Vec<InboundMessage>,
+    ) {
         let emptied: Vec<_> = floor
             .line
             .waiters
             .iter()
-            .filter(|waiter| match (&waiter.spot, &waiter.call) {
-                (Spot::Thread(thread), Call::Pending(_)) => {
-                    thread.key == *key && !floor.asks(thread)
-                }
-                (Spot::SubscriptionCheck, Call::Pending(_)) | (_, Call::Made) => false,
+            .filter(|waiter| match &waiter.spot {
+                Spot::Thread(thread) => thread.key == *key && !floor.asks(thread),
+                Spot::SubscriptionCheck => false,
             })
             .map(|waiter| waiter.id)
             .collect();
         let Floor { holders, line } = floor;
         for id in emptied {
-            if let Some((Call::Pending(call), riders)) = line.withdraw(id, holders) {
-                for rider in &riders {
-                    if let Some(notice) = crate::jobs::Notice::of(&rider.message) {
-                        // Dropping the rider drops its ticket, which offers the notice again.
-                        notice.record(if rider.receipts.deliveries.is_empty() {
-                            "dropped"
-                        } else {
-                            "reoffered"
-                        });
+            if let Some((call, riders)) = line.withdraw(id, holders) {
+                for mut rider in riders {
+                    match Attendance::of(&rider.message) {
+                        Attendance::Followed => {
+                            rider.receipts.spans.clear();
+                            unheard.push(rider.message);
+                        }
+                        Attendance::Person | Attendance::Unattended => {
+                            if let Some(notice) = crate::jobs::Notice::of(&rider.message) {
+                                // Dropping the rider drops its ticket, which offers the notice again.
+                                notice.record(if rider.receipts.deliveries.is_empty() {
+                                    "dropped"
+                                } else {
+                                    "reoffered"
+                                });
+                            }
+                        }
                     }
                 }
-                drop(call.send(Called::Stopped));
+                match call {
+                    Call::Pending(call) => drop(call.send(Called::Stopped)),
+                    // Its place goes back when the task it was given to finds the waiter gone.
+                    Call::Made => {}
+                }
             }
         }
     }

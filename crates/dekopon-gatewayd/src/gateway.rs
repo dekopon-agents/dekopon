@@ -958,7 +958,7 @@ impl Gateway {
             } else {
                 transport::OwnerStop::All
             };
-            let mut stopped = self.stop(&request, scope);
+            let mut stopped = self.stop(follow_pending, &request, scope);
             let edits = std::mem::take(&mut stopped.edits);
             if main_box {
                 if let Some((count, quiet)) = stopped.by_thread() {
@@ -1153,14 +1153,7 @@ impl Gateway {
         follow_pending: &mut follow::Debounce,
         request: &CancelRequest,
     ) {
-        let mut stopped = self.stop(request, transport::OwnerStop::All);
-        for held in stopped
-            .dropped
-            .iter_mut()
-            .filter_map(|message| message.waiting.take())
-        {
-            self.give_back(follow_pending, *held);
-        }
+        let mut stopped = self.stop(follow_pending, request, transport::OwnerStop::All);
         let edits = std::mem::take(&mut stopped.edits);
         if stopped.needs_answer()
             && let Some(message) = stopped.answer_under()
@@ -1185,17 +1178,28 @@ impl Gateway {
                 .admits(&held.message_id)
             {
                 hold_reply(follow_pending, key, invitation, held, route.route_index);
+                return;
             }
         }
+        collection::disposition(&held.receive_span, "follow-inactive");
     }
 
-    fn stop(&self, request: &CancelRequest, scope: transport::OwnerStop) -> Stopped {
+    fn stop(
+        &self,
+        follow_pending: &mut follow::Debounce,
+        request: &CancelRequest,
+        scope: transport::OwnerStop,
+    ) -> Stopped {
         // The turn goes first: once it's cancelled it starts no more jobs, so the jobs found next are all of them.
         let session::StopOutcome {
             running,
             cancelled,
             dropped,
+            unheard,
         } = self.runner.gate.cancel_owner_work(request, scope);
+        for reply in unheard {
+            self.give_back(follow_pending, reply);
+        }
         let dropped = dropped.into_iter().map(|queued| queued.message).collect();
         let jobs = self.runner.jobs.cancel_owner_work(request, scope);
         self.runner.jobs.tell_agent(&jobs);

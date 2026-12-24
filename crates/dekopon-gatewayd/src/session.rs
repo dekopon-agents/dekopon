@@ -1009,6 +1009,7 @@ pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
     pub cancelled: BTreeSet<String>,
     pub dropped: Vec<FollowUp>,
+    pub unheard: Vec<InboundMessage>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1440,6 +1441,7 @@ impl SessionGate {
             running: CancelOutcome::NoSession,
             cancelled: BTreeSet::new(),
             dropped: Vec::new(),
+            unheard: Vec::new(),
         };
         let mut floor = self.in_flight.lock();
         let mut stopped = Vec::new();
@@ -1456,7 +1458,7 @@ impl SessionGate {
             }
         }
         for key in &stopped {
-            Self::leave_stopped(&mut floor, key);
+            Self::leave_stopped(&mut floor, key, &mut outcome.unheard);
         }
         outcome
     }
@@ -1488,6 +1490,9 @@ impl Mailbox {
                     crate::collection::disposition(&followup.message.receive_span, "stopped");
                 }
                 followup.receipts.stopped();
+                outcome
+                    .unheard
+                    .extend(followup.message.waiting.take().map(|held| *held));
                 outcome.dropped.push(followup);
             } else {
                 self.line.push_back(followup);

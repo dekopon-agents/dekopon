@@ -312,6 +312,23 @@ fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_po
 }
 
 #[test]
+fn a_batch_held_after_another_reply_keeps_its_own_lines_in_order() {
+    let mut batch = crate::follow::Debounce::default();
+    let now = tokio::time::Instant::now();
+    for text in ["two", "three"] {
+        assert!(batch.offer("key".into(), 1, message(text), now));
+    }
+    let [later] = batch.due(now + Duration::from_secs(30)).try_into().unwrap();
+    assert!(batch.offer("key".into(), 1, message("one"), now));
+    assert!(batch.offer("key".into(), 1, later, now));
+    let [fired] = batch.due(now + Duration::from_secs(30)).try_into().unwrap();
+    assert_eq!(fired.text, "three");
+    assert_eq!(fired.earlier.len(), 2);
+    assert!(fired.earlier[0].ends_with("\none"));
+    assert!(fired.earlier[1].ends_with("\ntwo"));
+}
+
+#[test]
 fn a_mention_after_a_full_batch_drops_only_the_oldest_line() {
     let mut batch = crate::follow::Debounce::default();
     let now = tokio::time::Instant::now();

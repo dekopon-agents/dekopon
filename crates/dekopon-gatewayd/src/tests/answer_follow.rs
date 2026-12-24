@@ -324,6 +324,11 @@ impl Room {
     }
 
     async fn press_stop(&mut self) {
+        let request = self.pressed().await;
+        self.stop(&request).await;
+    }
+
+    async fn pressed(&mut self) -> crate::transport::CancelRequest {
         let event = tokio::time::timeout(Duration::from_secs(5), self.transport.next())
             .await
             .unwrap()
@@ -331,8 +336,12 @@ impl Room {
         let TransportEvent::CancelRequested(request) = event else {
             panic!("Slack's own Stop is a cancel request");
         };
+        request
+    }
+
+    async fn stop(&mut self, request: &crate::transport::CancelRequest) {
         self.gateway
-            .stop_by_button(&mut self.stops, &mut self.pending, &request);
+            .stop_by_button(&mut self.stops, &mut self.pending, request);
         while let Some(told) = self.stops.join_next().await {
             told.unwrap();
         }
@@ -1054,6 +1063,162 @@ async fn a_pressed_stop_on_a_waiting_request_puts_the_held_reply_back_while_the_
         let prompt = room.models.prompt(1);
         let said = |text: &str| prompt.iter().any(|(_, line)| line.contains(text));
         assert!(said("we saw a 412 too"), "{prompt:?}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Seat {
+    Waiting,
+    JustGiven,
+}
+
+// One thread, so a place given just before the stop is still unclaimed when the stop lands.
+#[tokio::test]
+async fn a_pressed_stop_on_a_waiting_request_keeps_the_replies_that_came_after_it() {
+    let requests = [
+        (Place::Public, "so which one?"),
+        (Place::Public, "<@u0botbot> so which one?"),
+        (Place::Private, "so which one?"),
+        (Place::Private, "<@u0botbot> so which one?"),
+        (Place::Group, "<@u0botbot> so which one?"),
+    ];
+    for ((place, text), seat) in requests
+        .into_iter()
+        .flat_map(|request| [Seat::Waiting, Seat::JustGiven].map(|seat| (request, seat)))
+    {
+        let case = format!("{place:?} {text} {seat:?}");
+        let directory = temporary();
+        let mut frames = vec![place.tag(ALICE, ASKED)];
+        // Only a public thread holds a reply back before the request.
+        if place == Place::Public {
+            frames.push(place.reply(BOB, "1700000000.0000015", "we saw a 412 too"));
+        }
+        frames.extend([
+            place.reply(ALICE, SECOND, text),
+            place.reply(BOB, THIRD, "it was on the upload"),
+            place.reply("u0carol", FOURTH, "and once on the delete"),
+            events_envelope(
+                "pressed",
+                json!({"type": "agent_session_stopped", "channel": match place {
+                    Place::Public => "c0123abc",
+                    Place::Private | Place::Group => "g0123abc",
+                }, "thread_ts": ASKED, "user": ALICE}),
+            ),
+        ]);
+        let mut room = Room::open(
+            directory.path(),
+            SlackExperience::Agent,
+            frames,
+            (0..2).map(|_| listing(STAY)).collect(),
+            ModelScript::new([answer("409."), answer("412 then.")]),
+        )
+        .await;
+        room.turn().await;
+        if place == Place::Public {
+            room.hear().await;
+        }
+        room.running.gate.resize(1);
+        let taken = room
+            .running
+            .gate
+            .admit_probe(("other".to_owned(), "other".to_owned()))
+            .expect("the only place is free");
+        let asked = room.hear().await;
+        assert!(room.running.gate.waits_in_line(&asked), "{case}");
+        room.hear().await;
+        let last = room.hear().await;
+        assert!(room.pending.deadline().is_none(), "{case}: both joined it");
+        let request = room.pressed().await;
+        let taken = match seat {
+            Seat::Waiting => Some(taken),
+            Seat::JustGiven => {
+                drop(taken);
+                None
+            }
+        };
+        room.stop(&request).await;
+        room.settle().await;
+        assert!(!room.running.gate.has_session(&asked), "{case}");
+        drop(taken);
+        assert_eq!(
+            room.driver.replies(),
+            ["409.", crate::session::STOPPED_REPLY],
+            "{case}"
+        );
+        room.after_the_quiet_time().await;
+        assert_eq!(room.models.requests(), 2, "{case}");
+        assert_eq!(room.last_asker(), last.subject, "{case}");
+        let prompt = room.models.prompt(1);
+        let at = |text: &str| {
+            let said: Vec<_> = prompt
+                .iter()
+                .enumerate()
+                .flat_map(|(line, (_, words))| {
+                    words.match_indices(text).map(move |(at, _)| (line, at))
+                })
+                .collect();
+            assert_eq!(said.len(), 1, "{case}: {text}: {prompt:?}");
+            said[0]
+        };
+        let (upload, delete) = (at("on the upload"), at("once on the delete"));
+        assert!(upload < delete, "{case}: {prompt:?}");
+        if place == Place::Public {
+            assert!(at("we saw a 412 too") < upload, "{case}: {prompt:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_typed_stop_that_may_not_end_the_follow_keeps_a_teammates_queued_reply() {
+    for (outcome, kept) in [
+        (InvocationOutcome::Denied, true),
+        (InvocationOutcome::Succeeded, false),
+    ] {
+        let directory = temporary();
+        let place = Place::Group;
+        let mut room = Room::open(
+            directory.path(),
+            SlackExperience::Agent,
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(ALICE, SECOND, "<@u0botbot> so which one?"),
+                place.reply(BOB, THIRD, "we saw a 412 too"),
+                place.reply(ALICE, FOURTH, "stop"),
+            ],
+            vec![
+                listing(STAY),
+                ResponseEnvelope::invocation(
+                    record_result(outcome, None),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                listing(STAY),
+            ],
+            ModelScript::new([answer("409."), answer("412 then.")]),
+        )
+        .await;
+        let tag = room.turn().await;
+        room.running.gate.resize(1);
+        let taken = room
+            .running
+            .gate
+            .admit_probe(("other".to_owned(), "other".to_owned()))
+            .expect("the only place is free");
+        room.hear().await;
+        let teammate = room.hear().await;
+        room.hear().await;
+        while let Some(told) = room.stops.join_next().await {
+            told.unwrap();
+        }
+        room.settle().await;
+        drop(taken);
+        assert_eq!(room.follows(&tag), kept);
+        if kept {
+            room.after_the_quiet_time().await;
+            assert_eq!(room.last_asker(), teammate.subject);
+        }
+        assert_eq!(room.models.requests(), if kept { 2 } else { 1 });
     }
 }
 

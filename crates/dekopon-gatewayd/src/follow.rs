@@ -93,8 +93,10 @@ fn carry(from: &mut InboundMessage, to: &mut InboundMessage) -> bool {
     let Some(line) = companion(Overheard(from)) else {
         return false;
     };
+    let own = std::mem::take(&mut to.earlier);
     to.earlier = std::mem::take(&mut from.earlier);
     to.earlier.push(line);
+    to.earlier.extend(own);
     true
 }
 
@@ -119,7 +121,9 @@ impl Debounce {
             self.pending.remove(&key);
         }
         if let Some(pending) = self.pending.get_mut(&key) {
-            if pending.message.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
+            if pending.message.earlier.len() + message.earlier.len()
+                >= crate::session::MAILBOX_CAPACITY - 1
+            {
                 return false;
             }
             if !carry(&mut pending.message, &mut message) {
