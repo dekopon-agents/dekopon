@@ -1,6 +1,6 @@
 use std::{
-    io::{BufRead, BufReader, Write as _},
-    os::unix::fs::symlink,
+    io::{self, BufRead, BufReader, Write as _},
+    os::unix::{ffi::OsStrExt as _, fs::symlink},
     process::{Command, Stdio},
     time::SystemTime,
 };
@@ -16,7 +16,7 @@ use crate::{
     store::{
         Acquired, Change, ConversationKey, DurableSettings, DurableStore, FollowConversion,
         FollowRow, JobRow, LegacyInputs, Persistence, StoreError, StoreFailed, SyncMode,
-        testing::{MigrationStep, STEPS, SchemaVersion, acquire_with},
+        testing::{MigrationStep, STEPS, SchemaVersion, acquire_with, backup},
     },
     transport::ThreadClaim,
     wake::{
@@ -775,6 +775,90 @@ fn a_saved_row_whose_known_field_is_missing_or_mistyped_refuses_boot() {
         };
         assert_eq!(records, [anchor().key()]);
     }
+}
+
+#[test]
+fn an_upgrade_that_meets_an_unreadable_record_leaves_the_store_at_its_old_schema_at_every_start() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    let before = &STEPS[..STEPS.len() - 1];
+    let old = {
+        let prior = acquire_with(&settings(&path), &LegacyInputs::default(), before).unwrap();
+        let (store, _replay) = restored(&prior, now);
+        once(&store, anchor(), "unreadable", now);
+        once(&store, anchor_in("d0456def"), "readable", now);
+        prior.report.schema
+    };
+    let changed = raw(&path)
+        .execute(
+            "UPDATE conversations SET snapshot = '{\"wakes\": 7}' WHERE key = ?1",
+            [anchor().key().to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let copy = |schema| {
+        directory
+            .path()
+            .join(format!("state.sqlite.schema-{schema}.bak"))
+    };
+    for _start in 0..2 {
+        let Err(StoreError::UpgradeUndone {
+            from,
+            records,
+            backup,
+        }) = DurableStore::acquire(&settings(&path), &LegacyInputs::default())
+        else {
+            panic!("an unreadable record undoes the upgrade");
+        };
+        assert_eq!(from, old);
+        assert_eq!(records, [anchor().key()]);
+        assert_eq!(backup, copy(old));
+        for file in [&path, &backup] {
+            assert_eq!(SchemaVersion::read(&raw(file)).unwrap(), old);
+        }
+        assert!(!copy(SchemaVersion::CURRENT).exists());
+    }
+}
+
+#[test]
+fn a_backup_is_as_private_as_the_store_whatever_an_interrupted_one_left() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let before = &STEPS[..STEPS.len() - 1];
+    let prior = acquire_with(&settings(&path), &LegacyInputs::default(), before).unwrap();
+    let old = prior.report.schema;
+    drop(prior);
+    let partial = directory
+        .path()
+        .join(format!("state.sqlite.schema-{old}.bak.partial"));
+    fs::write(&partial, b"torn").unwrap();
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o644)).unwrap();
+    let backup = acquire(&path).report.migration.unwrap().backup;
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(SchemaVersion::read(&raw(&backup)).unwrap(), old);
+    assert!(!partial.exists());
+}
+
+#[test]
+fn a_backup_whose_path_sqlite_cannot_take_as_text_is_refused_before_any_file_is_made() {
+    let directory = temporary();
+    let path = directory
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff.sqlite"));
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let Err(StoreError::Io {
+        path: Some(refused),
+        kind: io::ErrorKind::InvalidFilename,
+    }) = backup(&connection, &path, SchemaVersion::CURRENT)
+    else {
+        panic!("a path that is not UTF-8 is refused");
+    };
+    assert_eq!(refused.parent(), Some(directory.path()));
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 #[test]
