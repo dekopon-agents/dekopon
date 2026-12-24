@@ -185,17 +185,17 @@ pub(crate) enum MessageId {
     },
     Subagent {
         origin: crate::session::JobOrigin,
-        job: dekopon_process::JobId,
+        asker: dekopon_process::SubagentId,
         agent: dekopon_core::AgentId,
         asked: std::time::SystemTime,
-        stopped: dekopon_process::CancelSignal,
+        ended: dekopon_process::CancelSignal,
     },
 }
 
 impl MessageId {
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
-            Self::Subagent { stopped, .. } => stopped.is_cancelled(),
+            Self::Subagent { ended, .. } => ended.is_cancelled(),
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
@@ -228,15 +228,16 @@ impl MessageId {
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id.clone()),
-            Self::Subagent { job, asked, .. } => {
+            Self::Subagent { asker, asked, .. } => {
                 // A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
                 let at = asked
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
                 Some(format!(
-                    "{}.{:06}-job-{job}",
+                    "{}.{:06}-job-{}",
                     at.as_secs(),
-                    at.subsec_micros()
+                    at.subsec_micros(),
+                    asker.job()
                 ))
             }
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
@@ -289,7 +290,7 @@ impl fmt::Display for MessageId {
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
-            Self::Subagent { job, .. } => write!(formatter, "job-{job}-question"),
+            Self::Subagent { asker, .. } => write!(formatter, "job-{asker}-question"),
         }
     }
 }
