@@ -281,12 +281,8 @@ impl Gateway {
             tokio::select! {
                 biased;
                 () = sleep_until(until) => return TurnsEnd::TimeUp,
-                // A tick that fires here has already retired its row, so its wake must still start.
-                Some(result) = stopping.ticks.join_next() => {
-                    if let Some(fired) = observe_tick(result) {
-                        self.start_wake(&mut stopping.sessions, fired);
-                    }
-                }
+                // The store keeps a fired wake pending and offers it again at the next start.
+                Some(result) = stopping.ticks.join_next() => drop(observe_tick(result)),
                 Some(result) = stopping.sessions.join_next() => observe_session(result),
                 Some(result) = stopping.controls.join_next() => observe_session(result),
                 Some(event) = stopping.receiver.recv(), if stopping.store.is_some() => {
@@ -305,14 +301,6 @@ impl Gateway {
         stopping.controls.abort_all();
         while let Some(result) = stopping.controls.join_next().await {
             observe_session(result);
-        }
-        while let Some(result) = stopping.sessions.join_next().await {
-            observe_session(result);
-        }
-        while let Some(result) = stopping.ticks.join_next().await {
-            if let Some(fired) = observe_tick(result) {
-                self.start_wake(&mut stopping.sessions, fired);
-            }
         }
         while let Some(result) = stopping.sessions.join_next().await {
             observe_session(result);

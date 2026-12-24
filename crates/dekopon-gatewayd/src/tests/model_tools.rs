@@ -198,6 +198,50 @@ async fn a_final_turn_decline_after_capability_work_warns_against_blind_retry() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_step_stop_that_ends_in_a_decline_after_work_is_told_to_the_next_turn() {
+    let work = || script_call("probe upper --text maybe");
+    for (last_step, runs, line) in [
+        (work(), 2, crate::session::MAX_STEPS_REPLY),
+        (decline_reply(), 1, UNREPORTED_WORK_REPLY),
+    ] {
+        let directory = temporary();
+        let run = || {
+            [
+                upper_proposal("maybe"),
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            ]
+        };
+        let responses = std::iter::once(probe_listing())
+            .chain(std::iter::repeat_with(run).take(runs).flatten())
+            .chain([probe_listing()])
+            .collect();
+        let (broker, _observed) = stub_broker(directory.path(), responses).await;
+        let models = ModelScript::new([work(), last_step, decline_reply(), answer("carried on")]);
+        let driver = Arc::new(RecordingDriver::default());
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = 2;
+        for text in ["maybe do this", "carry on"] {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                owned_slack_message(text, true),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        assert_eq!(driver.replies(), [line, "carried on"]);
+        let asked = models.prompt(3).last().unwrap().1.clone();
+        assert!(
+            asked.contains(
+                "[gateway: the previous turn stopped before answering: it reached its step limit."
+            ),
+            "{asked}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_bound_route_opens_only_selected_skills_and_keeps_their_files_readable() {
     let directory = temporary();
     let skills = directory.path().join("skills");

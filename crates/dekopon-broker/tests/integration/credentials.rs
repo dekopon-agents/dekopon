@@ -391,11 +391,7 @@ async fn an_unlisted_credential_is_refused_exactly_as_an_unknown_one_under_an_an
         assert_secret_denied(&result, secret);
         let mut refusal = serde_json::to_value(&result.result).expect("result serializes");
         assert_eq!(refusal["invocation"], id);
-        assert_eq!(refusal["decision"]["decisionId"], format!("deny-{id}"));
-        assert_eq!(refusal["evidence"].as_array().map(Vec::len), Some(1));
-        for identity in ["/invocation", "/decision/decisionId", "/evidence/0/digest"] {
-            *refusal.pointer_mut(identity).expect("an identity field") = json!(null);
-        }
+        refusal["invocation"] = json!(null);
         refusals.push(refusal);
     }
     assert_eq!(refusals[0], refusals[1]);

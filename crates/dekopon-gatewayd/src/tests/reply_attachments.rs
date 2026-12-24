@@ -239,6 +239,60 @@ async fn slack_uploads_svg_with_its_extension_and_media_type() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn files_sent_without_words_at_the_step_limit_leave_the_next_turn_a_notice() {
+    for (last, line, told) in [
+        (answer(""), crate::session::MAX_STEPS_REPLY.to_owned(), true),
+        (
+            answer("Chart source."),
+            format!("Chart source.\n\n{}", crate::session::MAX_STEPS_REPLY),
+            false,
+        ),
+    ] {
+        let slack = SlackStandIn::start(None);
+        let directory = temporary();
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        let (broker, _) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(probe_listing()),
+                plain_response(upper_proposal("chart")),
+                asset_response(svg, "image/svg+xml"),
+                plain_response(upper_proposal("send")),
+                queued_response_of(vec![1]),
+                plain_response(probe_listing()),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("probe upper --text chart"),
+            script_call("probe upper --text send"),
+            last,
+            answer("carried on"),
+        ]);
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = 2;
+        let transport = crate::tests::slack(&slack.mock.base);
+        for _ in 0..2 {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run_session(
+                    Arc::clone(&runner),
+                    route.clone(),
+                    slack_inbound(),
+                    transport.driver(),
+                ),
+            )
+            .await
+            .expect("the session finishes");
+        }
+        assert_eq!(shared_answer(&slack.completions()[0]), line);
+        let asked = models.prompt(3).last().unwrap().1.clone();
+        assert_eq!(asked.contains("it reached its step limit"), told, "{asked}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn files_sent_in_two_turns_of_one_chat_arrive_under_their_own_numbers() {
     let slack = SlackStandIn::start(None);
     let directory = temporary();

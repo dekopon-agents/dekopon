@@ -15,7 +15,7 @@ use dekopon_broker_host::{
     Streams, ZERO_FAILURE_STATUS_NOTE,
 };
 use dekopon_capability::{AuthorizedInvocation, ExecutionConstraints, broker::AuthorizationGate};
-use dekopon_core::{Actor, AgentId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, InvocationId, TraceId};
 use serde_json::json;
 
 const BUFFER: u32 = 4096;
@@ -175,9 +175,6 @@ fn authorized(timeout_ms: u64) -> AuthorizedInvocation {
         .authorize(
             proposal,
             "stdio-probe".parse().unwrap(),
-            "decision-test".to_owned(),
-            "broker-test".parse::<PrincipalId>().unwrap(),
-            "a".repeat(64),
             ExecutionConstraints {
                 timeout_ms,
                 ..ExecutionConstraints::default()

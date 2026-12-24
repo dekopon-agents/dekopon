@@ -83,8 +83,8 @@ pub use workspace::{
 };
 
 use key::{
-    DOMAIN_AUDIT_SCOPE, DOMAIN_CONTENT, DOMAIN_DECISION_EVIDENCE, DOMAIN_NAMESPACE_PATH,
-    DOMAIN_RECORD_ID, commitment, random_bytes, token,
+    DOMAIN_AUDIT_SCOPE, DOMAIN_CONTENT, DOMAIN_NAMESPACE_PATH, DOMAIN_RECORD_ID, commitment,
+    random_bytes, token,
 };
 use layout::{Layout, scan_root_usage, scan_usage, usage_with_directory_entry};
 use namespace::{ContinuityOutcome, Namespace, NamespacePlan, Reset, deadline_after};
@@ -189,7 +189,6 @@ pub struct StorageEvidence {
     pub quota_denials: u64,
     pub read_bytes: u64,
     pub write_bytes: u64,
-    pub evidence_commitment: String,
 }
 
 pub struct StorageGrantRequest {
@@ -398,14 +397,6 @@ impl StorageGrantPreparation {
     }
 
     #[must_use]
-    pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
-        commitment(
-            DOMAIN_DECISION_EVIDENCE,
-            &[self.base_token.as_bytes(), label.as_bytes(), bytes],
-        )
-    }
-
-    #[must_use]
     pub fn content_commitment(&self, user: &str, assistant: &str) -> String {
         content_commitment(&self.base_token, user, assistant)
     }
@@ -498,13 +489,6 @@ impl StorageGrant {
     pub fn record_id(&self, delivery: &[u8]) -> String {
         record_id(self.target.base_token(), delivery)
     }
-    #[must_use]
-    pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
-        commitment(
-            DOMAIN_DECISION_EVIDENCE,
-            &[self.target.base_token().as_bytes(), label.as_bytes(), bytes],
-        )
-    }
 
     #[must_use]
     pub fn content_commitment(&self, user: &str, assistant: &str) -> String {
@@ -589,14 +573,6 @@ impl StorageHost {
                 workspace,
             }),
         })
-    }
-
-    #[must_use]
-    pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
-        commitment(
-            DOMAIN_DECISION_EVIDENCE,
-            &[b"denied-storage", label.as_bytes(), bytes],
-        )
     }
 
     pub fn prepare_grant(
@@ -832,17 +808,13 @@ impl StorageHost {
         if grant.host_id != self.inner.id {
             return Err(StorageHostError::GrantHostMismatch);
         }
-        let GrantTarget::Pool {
-            pool, base_token, ..
-        } = grant.target
-        else {
+        let GrantTarget::Pool { pool, .. } = grant.target else {
             return Err(StorageHostError::InvalidArgument);
         };
         Ok(WorkspaceSession::begin(
             pool,
             grant.invocation,
             grant.access,
-            base_token,
             grant.limits,
         ))
     }

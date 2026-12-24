@@ -141,9 +141,6 @@ impl Host {
                     json!({ "text": text }),
                 ),
                 PROVIDER.parse().unwrap(),
-                "commit-decision".to_owned(),
-                "commit-broker".parse().unwrap(),
-                "a".repeat(64),
                 ExecutionConstraints {
                     asset: None,
                     timeout_ms,

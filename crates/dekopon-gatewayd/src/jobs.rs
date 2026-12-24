@@ -927,7 +927,9 @@ pub(crate) enum MessageRefusal {
     JobEnded(JobId),
     #[error("job {0} has not started a subagent yet; send this again in a moment")]
     NotStarted(JobId),
-    #[error("the subagent in job {0} has finished; job {0} is still running")]
+    #[error(
+        "the subagent in job {0} has finished or is writing its last reply; job {0} is still running"
+    )]
     SubagentEnded(JobId),
     #[error("the subagent in job {0} has too many messages waiting; send this again in a moment")]
     Full(JobId),
@@ -1744,6 +1746,7 @@ pub(crate) mod tests {
             socket_path: broker.socket.clone(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         }
     }
 

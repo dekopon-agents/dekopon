@@ -6205,6 +6205,69 @@ mod driver_tests {
         }
     }
 
+    async fn question_stopped_while_waiting_out_a_429(
+        stopped_by: &str,
+    ) -> (crate::progress::Delivery, SlackTransport, SlackMock) {
+        use crate::progress::{ProgressPolicy, Terminal};
+        let mock = spawn_slack_mock(first_post_answered(429, json!({ "ok": false })));
+        let transport = asking_transport(&mock);
+        let (mut policy, _sink) =
+            ProgressPolicy::start(reaction_progress_inputs(&transport, INBOUND_TS));
+        let (delivery, ()) =
+            tokio::join!(policy.terminal(Terminal::Question(which_format())), async {
+                while answer_posts(&mock).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                transport.replier.cancel_questions(
+                    &super::CancelRequest {
+                        transport: "scientist-slack".to_owned(),
+                        place: crate::transport::StopPlace::Key(CONVERSATION.to_owned()),
+                        subject: stopped_by.to_owned(),
+                        via: CancelVia::Button,
+                    },
+                    crate::transport::OwnerStop::All,
+                );
+            });
+        (delivery, transport, mock)
+    }
+
+    #[tokio::test]
+    async fn a_question_stopped_while_it_waits_for_slack_never_appears() {
+        let (delivery, transport, mock) = question_stopped_while_waiting_out_a_429(SUBJECT).await;
+        let posts = answer_posts(&mock);
+        let questions = posts
+            .iter()
+            .filter(|post| post["blocks"][1]["type"] == "actions")
+            .count();
+        assert_eq!(questions, 1, "only the try Slack refused: {posts:?}");
+        assert!(
+            matches!(
+                delivery,
+                crate::progress::Delivery::Stopped { confirmed: 0 }
+            ),
+            "{delivery:?}"
+        );
+        assert_eq!(posts.len(), 2, "the stopped line follows: {posts:?}");
+        assert!(transport.replier.questions.lock().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_persons_stop_leaves_a_question_waiting_for_slack_alone() {
+        let (delivery, transport, mock) =
+            question_stopped_while_waiting_out_a_429("drn:slack:user:t0123abc:uother").await;
+        assert!(delivery.accepted(), "{delivery:?}");
+        assert_eq!(answer_posts(&mock).len(), 2);
+        assert!(matches!(
+            transport
+                .replier
+                .questions
+                .lock()
+                .get(&format!("{CHANNEL}:{INBOUND_TS}")),
+            Some(super::question::State::Open { .. })
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_question_outlasts_a_slow_post_a_429_and_another_calls_cooldown_and_its_buttons_work()
     {

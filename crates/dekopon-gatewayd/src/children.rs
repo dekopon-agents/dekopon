@@ -3,7 +3,9 @@ use std::{sync::Arc, time::Duration};
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     arrival::AnswerBy,
-    prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
+    prompt::{
+        PromptError, PromptLimits, PromptOutcome, SessionInputs, line_under, run_prompt_session,
+    },
 };
 use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_core::{Effort, RemoteText};
@@ -263,7 +265,7 @@ impl Children {
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     outcome
-                        .map(|outcome| (bounded(outcome.answer), upstream))
+                        .map(|outcome| (reported(outcome), upstream))
                         .map_err(|error| refusal(error, options.effort))
                 })
             })
@@ -288,7 +290,9 @@ fn failed(error: impl std::fmt::Display) -> ChildRefusal {
 }
 
 fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
-    if let PromptError::Model(InferenceError::OverBudget(refusal)) = error {
+    if let PromptError::Model(InferenceError::OverBudget(refusal))
+    | PromptError::OutOfTokens(refusal) = error
+    {
         ChildRefusal::OverBudget(refusal)
     } else if matches!(
         error,
@@ -329,9 +333,20 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     )
 }
 
-fn bounded(mut answer: String) -> String {
-    if answer.len() > ANSWER_LIMIT {
-        answer.truncate(answer.floor_char_boundary(ANSWER_LIMIT - ANSWER_CUT.len()));
+fn reported(outcome: PromptOutcome) -> String {
+    match outcome.limit {
+        Some(limit) => {
+            let line = limit.to_string();
+            let room = ANSWER_LIMIT.saturating_sub(line.len() + "\n\n".len());
+            line_under(&bounded(outcome.answer, room), &line)
+        }
+        None => bounded(outcome.answer, ANSWER_LIMIT),
+    }
+}
+
+fn bounded(mut answer: String, limit: usize) -> String {
+    if answer.len() > limit {
+        answer.truncate(answer.floor_char_boundary(limit.saturating_sub(ANSWER_CUT.len())));
         answer.push_str(ANSWER_CUT);
     }
     answer
@@ -348,7 +363,7 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
+    use dekopon_agent::{CallStart, CallWatch as _, IdSequence, prompt::Limit};
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
@@ -834,6 +849,7 @@ pub(crate) mod tests {
                     socket_path: broker.socket.clone(),
                     server_uid: crate::current_uid(),
                     frame: FrameLimits::default(),
+                    connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
                 },
                 models: Arc::new(ModelCache::new(Arc::new(Arc::clone(&script)))),
                 metering: Arc::clone(&metering),
@@ -987,6 +1003,7 @@ pub(crate) mod tests {
                 socket_path: PathBuf::from("/nonexistent/broker.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             models: Arc::new(ModelCache::new(Arc::new(Arc::new(Script::default())))),
             metering: Arc::new(Metering::new(Vec::new(), Metering::system_clock())),
@@ -1047,6 +1064,62 @@ pub(crate) mod tests {
 
         assert_eq!(answer, "child answer");
         assert_eq!(used(), dekopon_model_token_governor::Tokens(1234));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_runs_out_of_tokens_hands_its_parent_the_findings() {
+        let spends = |turn: AssistantTurn| {
+            let usage = Some(ModelUsage {
+                input_tokens: Some(1_000),
+                output_tokens: Some(989_000),
+                ..ModelUsage::default()
+            });
+            AssistantTurn::new(turn.content.clone(), turn.tool_calls.clone(), usage)
+        };
+        let budget = Budget::new(
+            "writer".parse().unwrap(),
+            None,
+            &[dekopon_model_token_governor::MeterSpec::Session {
+                limit: dekopon_model_token_governor::Tokens(1_000_000),
+                length: Duration::from_secs(3600),
+            }],
+            (Metering::system_clock())(),
+        );
+        let mut fixture = Fixture::new(false, vec![budget], 1).await;
+        let model = crate::tests::ModelScript::new([
+            spends(crate::tests::script_call("true")),
+            crate::tests::answer("two files read"),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+
+        let answer = fixture
+            .writer(Duration::from_secs(60), task("count the files"))
+            .await
+            .unwrap();
+
+        assert!(
+            answer.starts_with("two files read\n\nI'm at 99% of my token budget"),
+            "{answer}"
+        );
+        assert_eq!(model.requests(), 2);
+    }
+
+    #[test]
+    fn an_oversized_answer_is_cut_above_its_limit_line() {
+        let answer = reported(PromptOutcome {
+            answer: "€".repeat(30_000),
+            limit: Some(Limit::Steps { maximum: 8 }),
+            disposition: dekopon_agent::prompt::ReplyDisposition::Send,
+            model_turns: 9,
+            script_calls: 8,
+            capability_invocations: 8,
+            suggestions: Vec::new(),
+        });
+        assert!(answer.len() <= ANSWER_LIMIT);
+        assert!(answer.ends_with(&format!(
+            "{ANSWER_CUT}\n\nStopped at the limit of 8 steps before finishing."
+        )));
     }
 
     #[tokio::test(flavor = "multi_thread")]

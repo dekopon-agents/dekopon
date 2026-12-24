@@ -59,6 +59,9 @@ pub(crate) struct Gateway {
     restart: Restart,
 }
 
+// Aborting a turn at the deadline only tells its thread to stop, so the thread needs time to end.
+const THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
+
 fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option<wake::Delivery> {
     match result {
         Ok(wake::TickEnd {
@@ -77,7 +80,7 @@ fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option
             None
         }
         Ok(wake::TickEnd {
-            result: wake::TickResult::Rearmed | wake::TickResult::Gone,
+            result: wake::TickResult::Rearmed | wake::TickResult::Cut | wake::TickResult::Gone,
             ..
         }) => None,
         Err(error) => {
@@ -742,6 +745,9 @@ impl Gateway {
             }
         }
 
+        if let Some(store) = &self.runner.wakes {
+            store.stop_checks();
+        }
         drop(wake_query);
         let deadline = tokio::time::Instant::now() + grace;
         let reply_budget = (grace / 5).min(Duration::from_secs(5));
@@ -784,7 +790,15 @@ impl Gateway {
         if let Some(summaries) = &self.runner.summaries {
             summaries.stop();
         }
-        self.runner.thread_owner.shutdown().await;
+        if timeout_at(
+            deadline + THREAD_EXIT_TIMEOUT,
+            self.runner.thread_owner.shutdown(),
+        )
+        .await
+        .is_err()
+        {
+            dekopon_core::warn_event!(event: "gateway_threads_abandoned", class: "shutdown-timeout");
+        }
         if timeout_at(deadline, self.runner.jobs.left_work.drain())
             .await
             .is_err()
