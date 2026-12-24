@@ -3135,7 +3135,7 @@ async fn the_stop_word_ends_a_job_and_its_child_while_killing_the_child_leaves_i
 }
 
 #[derive(Clone, Copy, Debug)]
-enum StopBy {
+pub(super) enum StopBy {
     Button,
     Word,
 }

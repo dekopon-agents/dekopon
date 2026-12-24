@@ -4112,6 +4112,7 @@ async fn session_turn(
             route: route.clone(),
             gate: runner.gate.clone(),
             key: admission_key(message),
+            conversation: key.clone(),
             cancellation: cancellation.clone(),
             asker: message.subject.name().clone(),
             identifiers: identifiers.clone(),

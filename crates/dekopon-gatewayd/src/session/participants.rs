@@ -339,6 +339,7 @@ pub(super) struct Inputs {
     pub route: BoundRoute,
     pub gate: SessionGate,
     pub key: AdmissionKey,
+    pub conversation: ConversationKey,
     pub cancellation: SessionCancellation,
     pub asker: Subject,
     pub table: Option<Arc<Mutex<Table>>>,
@@ -600,6 +601,10 @@ fn with_jobs(
                 inputs.broker.clone(),
                 inputs.route.job_limits(),
             )
+            .with_history(crate::jobs::History {
+                key: inputs.conversation.of_speaker(message.subject.name()),
+                access: inputs.assets.access().clone(),
+            })
             .with_assets(
                 Arc::clone(&inputs.assets),
                 inputs.thread_asset_import.clone(),
@@ -672,12 +677,11 @@ mod tests {
         let route = route(&routes, "writer");
         let (_, message) = asked(PARTICIPANT);
         let identifiers = IdSequence::for_session();
+        let conversation =
+            ConversationKey::private(&route.agent, "dev", "second", message.subject.name());
         let assets = Arc::new(SessionAssets::new(
             Arc::new(AssetStore::new(8, crate::ONE_SHOT_ASSET_IDLE)),
-            AssetAccess::one_shot(
-                ConversationKey::private(&route.agent, "dev", "second", message.subject.name()),
-                "grant".to_owned(),
-            ),
+            AssetAccess::one_shot(conversation.clone(), "grant".to_owned()),
             None,
             tokio::runtime::Handle::current(),
             crate::asset::NativeInputs::ALL,
@@ -687,6 +691,7 @@ mod tests {
             route: route.clone(),
             gate: SessionGate::new(1),
             key: ("dev".to_owned(), "second".to_owned()),
+            conversation,
             cancellation: SessionCancellation::new(),
             asker: SUBJECT.parse().unwrap(),
             table: None,
