@@ -179,35 +179,6 @@ fn an_asset_slot_does_not_change_record_slots_in_the_walk() {
 }
 
 #[test]
-fn unknown_header_and_slot_fields_are_corrupt() {
-    let (_dir, journal) = journal();
-    let record = fixture();
-    journal
-        .append_record("reviewer/record", &record, Vec::new())
-        .unwrap();
-    let path = journal.path("reviewer/record");
-    let raw = std::fs::read(&path).unwrap();
-    let mut changed = String::from_utf8(raw.clone()).unwrap();
-    changed = changed.replace("\"bodyLen\":", "\"unknown\":true,\"bodyLen\":");
-    std::fs::write(&path, changed).unwrap();
-    assert!(matches!(
-        journal.record_snapshot("reviewer/record", true),
-        Err(JournalError::Corrupt)
-    ));
-    std::fs::write(&path, raw).unwrap();
-    let mut file = OpenOptions::new().append(true).open(path).unwrap();
-    writeln!(
-        file,
-        "{{\"s\":{{\"atMs\":2,\"record\":1,\"part\":1,\"slot\":\"Running\",\"unknown\":true}}}}"
-    )
-    .unwrap();
-    assert!(matches!(
-        journal.record_snapshot("reviewer/record", true),
-        Err(JournalError::Corrupt)
-    ));
-}
-
-#[test]
 fn a_torn_tail_is_skipped_by_an_unlocked_reader() {
     let (_dir, journal) = journal();
     journal
@@ -561,22 +532,6 @@ fn an_arrival_with_empty_summaries_round_trips() {
 }
 
 #[test]
-fn an_unknown_pin_field_is_corrupt() {
-    let (_dir, journal) = journal();
-    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(journal.path(STEM))
-        .unwrap();
-    file.write_all(b"{\"p\":{\"atMs\":2,\"record\":1,\"pin\":null,\"unknown\":true}}\n")
-        .unwrap();
-    assert!(matches!(
-        journal.record_snapshot(STEM, true),
-        Err(JournalError::Corrupt)
-    ));
-}
-
-#[test]
 fn a_pin_survives_restart_without_rewriting_the_file() {
     use dekopon_agent::memory_tools::Rung;
     use std::os::unix::fs::MetadataExt as _;
@@ -768,7 +723,7 @@ fn boot_requeues_asset_slots_without_enqueuing_them() {
 }
 
 #[test]
-fn a_record_lookup_retains_only_its_header_but_refuses_unknown_side_fields() {
+fn a_record_lookup_retains_only_its_header_and_ignores_unknown_side_fields() {
     let (_dir, journal) = journal();
     for number in 1..=3 {
         let mut record = fixture();
@@ -809,13 +764,11 @@ fn a_record_lookup_retains_only_its_header_but_refuses_unknown_side_fields() {
         .open(journal.path(STEM))
         .unwrap();
     file.write_all(
-        b"{\"s\":{\"atMs\":6,\"record\":3,\"part\":1,\"slot\":\"Queued\",\"unknown\":true}}\n",
+        b"{\"s\":{\"atMs\":6,\"record\":2,\"part\":1,\"slot\":\"Queued\",\"unknown\":true}}\n",
     )
     .unwrap();
-    assert!(matches!(
-        journal.record_lookup(STEM, record),
-        Err(JournalError::Corrupt)
-    ));
+    let snapshot = journal.record_lookup(STEM, record).unwrap().unwrap();
+    assert_eq!(snapshot.records[0].header.summaries[0], Slot::Queued);
 }
 
 #[test]
@@ -1066,37 +1019,102 @@ fn generated(id: u64) -> AssetRow {
 }
 
 #[test]
-fn unknown_nested_span_slot_and_asset_source_fields_are_corrupt() {
+fn fields_a_newer_release_added_anywhere_in_a_journal_are_ignored() {
     let (_dir, journal) = journal();
     let mut record = fixture();
-    record.assets.push(generated(1));
-    record.next_asset_id = 2;
-    journal.append_record(STEM, &record, Vec::new()).unwrap();
+    record.next_notice = Some(dekopon_agent::arrival::PreviousTurn::Stopped {
+        reason: "fixture".to_owned(),
+    });
+    record.retirements_told.push(RetirementTold {
+        grant: GrantDigest([0; 8]),
+        provider: None,
+        generation: "fixture".to_owned(),
+    });
+    record.room_message = Some(RoomMessage {
+        author: dekopon_core::Subject::new(
+            dekopon_core::SubjectKind::SlackUser,
+            "t0123abc",
+            "u0123abc",
+        )
+        .unwrap(),
+        message_id: "1".to_owned(),
+        native_root: "1".to_owned(),
+    });
+    record.assets.push(AssetRow {
+        source: Some(
+            serde_json::from_value(serde_json::json!({
+                "kind": "generated", "capability": "fixture", "invocation": "fixture",
+                "derivation": {
+                    "derivation": {"source": 1, "key": "fixture", "stdout": "fixture"},
+                    "sourceSha256": "fixture",
+                },
+            }))
+            .unwrap(),
+        ),
+        ..generated(1)
+    });
+    journal
+        .append_record(STEM, &record, vec![arrival(1, 1)])
+        .unwrap();
     let path = journal.path(STEM);
-    let raw = std::fs::read_to_string(&path).unwrap();
-    let bad_span = raw.replacen("\"User\":{", "\"User\":{\"futureField\":7,", 1);
-    let bad_source = raw.replacen(
-        "\"kind\":\"generated\",",
-        "\"kind\":\"generated\",\"futureField\":7,",
-        1,
+    let known = std::fs::read_to_string(&path).unwrap();
+    let side_lines = [
+        r#"{"s":{"atMs":2,"record":1,"part":1,"slot":{"Error":{"kind":{"Io":{"kind":"NotFound"}},"detail":"x"}}}}"#,
+        r#"{"p":{"atMs":2,"record":1,"pin":"metadata"}}"#,
+        r#"{"c":{"atMs":2,"record":1,"choice":"native"}}"#,
+    ];
+    let newer = known
+        .lines()
+        .chain(side_lines)
+        .map(|line| {
+            if line.starts_with("{\"b\":") {
+                return format!("{line}\n");
+            }
+            let mut line = serde_json::from_str(line).unwrap();
+            crate::tests::add_unknown_fields(&mut line);
+            format!("{line}\n")
+        })
+        .collect::<String>();
+    std::fs::write(&path, newer).unwrap();
+
+    let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
+    let header = &snapshot.records[0].header;
+    assert!(matches!(&header.summaries[0], Slot::Error(error) if error.detail == "x"));
+    assert_eq!(
+        header.pin,
+        Some(dekopon_agent::memory_tools::Rung::Metadata)
     );
-    let bad_slot = format!(
-        "{raw}{}\n",
-        r#"{"s":{"atMs":2,"record":1,"part":1,"slot":{"Error":{"kind":{"Io":{"kind":"NotFound","futureField":1}},"detail":"x"}}}}"#
+    assert_eq!(
+        header.choice,
+        Some(dekopon_agent::memory_tools::Rung::Native)
     );
-    for changed in [bad_span, bad_source, bad_slot] {
-        assert_ne!(changed, raw);
-        std::fs::write(&path, &changed).unwrap();
-        assert!(matches!(
-            journal.record_snapshot(STEM, true),
-            Err(JournalError::Corrupt)
-        ));
-        assert!(matches!(
-            journal.rewrite_records(STEM, |_| true),
-            Err(JournalError::Corrupt)
-        ));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+
+    let mut original: serde_json::Value =
+        serde_json::from_str(known.lines().nth(1).unwrap()).unwrap();
+    let mut read = serde_json::json!({ "h": header });
+    for line in [&mut original, &mut read] {
+        let header = line["h"].as_object_mut().unwrap();
+        for joined in ["summaries", "pin", "choice"] {
+            header.remove(joined);
+        }
     }
+    assert_eq!(read, original);
+    journal.rewrite_records(STEM, |_| true).unwrap();
+    assert!(journal.record_snapshot(STEM, true).is_ok());
+
+    std::fs::write(journal.seal_path(STEM), r#"{"atMs":1,"unknown":[1]}"#).unwrap();
+    assert!(
+        journal
+            .sealed(STEM, Duration::from_secs(3600))
+            .unwrap()
+            .is_some()
+    );
+    std::fs::write(
+        path.with_extension("moved"),
+        r#"{"through":"1","unknown":[1]}"#,
+    )
+    .unwrap();
+    assert_eq!(journal.moved_through(STEM).unwrap().as_deref(), Some("1"));
 }
 
 #[test]

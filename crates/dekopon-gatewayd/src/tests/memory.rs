@@ -2134,6 +2134,40 @@ async fn a_saved_turn_replays_its_tool_result_from_the_configured_memory_path() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_chat_memory_with_a_field_from_a_newer_release_is_kept_at_boot_and_remembered() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("Two things broke."), answer("The database.")]);
+    let path = journal_path(journal.path(), &dev_stem());
+    for text in ["what broke?", "and the second one?"] {
+        let restarted = journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&models)) as Arc<dyn ModelFactory>,
+            journal.path(),
+        );
+        assert_eq!(path.exists(), text == "and the second one?");
+        run_session(
+            restarted,
+            persistent_route(model_config(), window()),
+            message(text),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let saved = fs::read_to_string(&path).unwrap();
+        let newer = saved.replacen("{\"h\":{", "{\"h\":{\"unknown\":[1],", 1);
+        assert_ne!(newer, saved);
+        fs::write(&path, newer).unwrap();
+    }
+    assert!(
+        models
+            .prompt(1)
+            .contains(&("assistant".to_owned(), "Two things broke.".to_owned()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_memory_recent_id_explains_how_to_pin_a_conversation_record() {
     let directory = temporary();
     let journal = temporary();

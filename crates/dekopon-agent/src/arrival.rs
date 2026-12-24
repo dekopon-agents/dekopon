@@ -182,7 +182,7 @@ impl UnreadMail {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub enum PreviousTurn {
     TimedOut,
     Stopped { reason: String },
