@@ -362,13 +362,13 @@ fn converted_builtin_argv_keeps_clusters_values_and_refusals_local() {
     let result = run("grep --bogus; echo after");
     assert_eq!(
         result.output,
-        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)\nafter"
+        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)\nafter"
     );
     assert_eq!(result.exit_code.get(), 0);
     let result = run("printf 'unread\\n' | { grep --bogus; cat; }");
     assert_eq!(
         result.output,
-        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
+        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)"
     );
     let result = run("head -n 3 --help; echo after");
     assert!(result.output.contains("--help"), "{result:?}");
@@ -1933,12 +1933,12 @@ fn help_interception_decides_on_the_unexpanded_word_not_the_expanded_string() {
     assert_eq!(output(r#"x=--help; echo "$x""#), "--help");
     assert_eq!(
         output(r#"pat=--help; grep "$pat""#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)"
     );
     assert_eq!(output(r#"printf 'a\n--help\n' | xargs echo"#), "a\n--help");
     assert_eq!(
         output(r#"f() { "$@" --help; }; f grep -v"#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)"
     );
 }
 
@@ -2823,6 +2823,33 @@ fn comparison_operands_inside_double_brackets_stay_literal() {
     let outcome = run("[[ abc =~ a.c ]]");
     assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
     assert!(outcome.output.contains("regex matching"), "{outcome:?}");
+}
+
+#[test]
+fn a_pattern_without_the_e_flag_gives_the_answer_of_gnu_grep_and_sed() {
+    for (script, expected, status) in [
+        (r"printf 'foo\nbar\n' | grep 'foo\|bar'", "foo\nbar", 0),
+        ("echo abc | grep 'a.c'", "abc", 0),
+        (r"printf 'abc\nx\n' | grep -v 'a.c'", "x", 0),
+        ("echo abc | sed 's/a.c/X/'", "X", 0),
+        (r"echo ab | sed 's/a\|b/X/'", "Xb", 0),
+        (
+            "echo 'fn main() {' > main.rs; grep 'fn main()' main.rs",
+            "fn main() {",
+            0,
+        ),
+        ("echo abc | grep 'a.d'", "", 1),
+        ("echo ab | grep -oE 'a|ab'", "a", 0),
+        ("echo ab | sed -E 's/a|ab/X/'", "Xb", 0),
+        ("echo 'a;b' | grep -e 'a;' -e x", "a;b", 0),
+    ] {
+        let outcome = run(script);
+        assert_eq!(
+            (outcome.output.as_str(), outcome.exit_code.get()),
+            (expected, status),
+            "{script}"
+        );
+    }
 }
 
 #[test]

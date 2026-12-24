@@ -198,6 +198,22 @@ impl ParsedStream<'_> {
         }
     }
 
+    fn failure_status(&self) -> ExitCode {
+        match self {
+            Self::Text(operation) => operation.failure_status(),
+            Self::TextIn(operation, _) => operation.failure_status(),
+            Self::Cat(_)
+            | Self::Base64(_)
+            | Self::Lines(_)
+            | Self::Headed(..)
+            | Self::Extra(_)
+            | Self::WcRow(..)
+            | Self::Jq(_)
+            | Self::Awk(_)
+            | Self::Number(_) => ExitCode::FAILURE,
+        }
+    }
+
     fn slice(&self) -> Vec<String> {
         use builtins::text::lines::Selection;
         match self {
@@ -3178,7 +3194,8 @@ impl<'a> Evaluator<'a> {
         input: StageInput,
         output: &mut StageOut,
     ) -> Result<ExitCode, CommandFailure> {
-        match self.text_input(command, operand, input)? {
+        let failure_status = parsed.failure_status();
+        let ran = match self.text_input(command, operand, input)? {
             TextInput::File(path) => self.run_on_file(command, path, parsed, output),
             TextInput::Stream(input, charge) => {
                 use builtins::awk::StageReader;
@@ -3192,7 +3209,8 @@ impl<'a> Evaluator<'a> {
                     output.write(&mut target, bytes)
                 })
             }
-        }
+        };
+        ran.map_err(|failure| failure.failed_as(failure_status))
     }
 
     fn finish_stream(

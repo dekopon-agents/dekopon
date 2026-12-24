@@ -85,7 +85,7 @@ opentelemetry-appender-tracing = "0.33.0"
 opentelemetry-http = { version = "0.33.0", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "internal-logs", "logs", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["internal-logs", "logs", "trace"] }
-# The engine `jaq-std`'s `regex` feature already links into `dekopon-shell`. `grep -E`/`sed -E` use
+# The engine `jaq-std`'s `regex` feature already links into `dekopon-shell`. `grep` and `sed` use
 # that one directly rather than adding a second regex engine to the graph.
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 regex-bites = "0.1.6"
