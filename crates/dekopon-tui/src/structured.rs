@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dekopon_agent::prompt::History;
 use dekopon_broker_protocol::BrokerClient;
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, BufReader},
@@ -13,7 +12,6 @@ use tokio::{
 
 use crate::{
     App, ConsoleExit,
-    record::SessionEvent,
     redact::sanitize_line,
     run::{Action, RunningTurn, dispatch, settle_turn},
     session::{ConsoleOptions, SessionError, StopFlag},
@@ -99,11 +97,9 @@ async fn read_line<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> io::Resul
 async fn complete(
     app: &mut App,
     turn: &mut RunningTurn,
-) -> Result<Result<History, SessionError>, JoinError> {
-    while let Some(event) = turn.events.recv().await {
-        if let SessionEvent::ShellFinished(entry) = event {
-            app.finish_shell(entry);
-        }
+) -> Result<Result<(), SessionError>, JoinError> {
+    while let Some(entry) = turn.events.recv().await {
+        app.finish_shell(entry);
     }
     (&mut turn.handle).await
 }
@@ -157,7 +153,6 @@ async fn run_with_limits<R: AsyncRead + Unpin, W: io::Write>(
     let nonce = nonce().map_err(ConsoleExit::Terminal)?;
     let stop = StopFlag::default();
     let mut running: Option<RunningTurn> = None;
-    let mut history = History::new(options.history_limits);
     tokio::time::timeout(
         Duration::from_secs(120),
         dispatch(
@@ -166,7 +161,6 @@ async fn run_with_limits<R: AsyncRead + Unpin, W: io::Write>(
             &client,
             &mut options,
             &mut running,
-            &mut history,
             &stop,
         ),
     )
@@ -203,7 +197,6 @@ async fn run_with_limits<R: AsyncRead + Unpin, W: io::Write>(
                     &client,
                     &mut options,
                     &mut running,
-                    &mut history,
                     &stop,
                 )
                 .await;
@@ -216,8 +209,8 @@ async fn run_with_limits<R: AsyncRead + Unpin, W: io::Write>(
         .await;
         match finished {
             Ok(Some(joined)) => {
-                let shell = running.take().expect("turn").shell;
-                settle_turn(&mut app, shell, joined, &mut history, &stop);
+                running = None;
+                settle_turn(&mut app, joined, &stop);
             }
             Ok(None) => {}
             Err(_elapsed) => {
@@ -344,11 +337,7 @@ mod tests {
         };
         let socket = fixture.dir.path().join("broker.sock");
         let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
-        let mut options = ConsoleOptions::new(
-            subject,
-            "unused".into(),
-            dekopon_test_support::shell_threads(),
-        );
+        let mut options = ConsoleOptions::new(subject, dekopon_test_support::shell_threads());
         options.initial_agent = Some("reviewer".parse().unwrap());
         let agent = Agent {
             api_version: ApiVersion::V1Alpha1,
@@ -369,7 +358,6 @@ mod tests {
             vec![agent],
             "drn:slack:user:t0123abc:u9xyz".into(),
             socket.display().to_string(),
-            "none".into(),
         );
         let client = BrokerClient::new(
             socket,
@@ -421,11 +409,7 @@ mod tests {
             };
             let socket = fixture.dir.path().join("broker.sock");
             let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
-            let mut options = ConsoleOptions::new(
-                subject,
-                "unused".into(),
-                dekopon_test_support::shell_threads(),
-            );
+            let mut options = ConsoleOptions::new(subject, dekopon_test_support::shell_threads());
             options.initial_agent = Some("reviewer".parse().unwrap());
             let agent = Agent {
                 api_version: ApiVersion::V1Alpha1,
@@ -446,7 +430,6 @@ mod tests {
                 vec![agent],
                 "drn:slack:user:t0123abc:u9xyz".into(),
                 socket.display().to_string(),
-                "none".into(),
             );
             let client = BrokerClient::new(
                 socket,
@@ -506,13 +489,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             drop(sender);
-            Ok(History::default())
+            Ok(())
         });
-        let mut running = Some(RunningTurn {
-            events,
-            handle,
-            shell: true,
-        });
+        let mut running = Some(RunningTurn { events, handle });
         cancel_turn(&mut running, &stop, Duration::from_millis(100)).await;
         assert!(
             signal.is_cancelled(),
@@ -566,14 +545,10 @@ mod tests {
             let _keep_channel_open = sender;
             std::future::pending::<()>().await;
             #[allow(unreachable_code)]
-            Ok(History::default())
+            Ok(())
         });
         ready.await.unwrap();
-        let mut running = Some(RunningTurn {
-            events,
-            handle,
-            shell: true,
-        });
+        let mut running = Some(RunningTurn { events, handle });
         cancel_turn(&mut running, &stop, Duration::from_millis(10)).await;
         assert!(signal.is_cancelled());
         assert!(

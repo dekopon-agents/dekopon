@@ -106,6 +106,7 @@ fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
         "Higher effort can cost more",
         "Not every model accepts every level",
         "none, minimal, low, medium, high, xhigh, max",
+        "A subagent that runs out of time answers with what it has",
         "dekopon agent spawn --model reviewer --effort high",
     ] {
         assert!(help.contains(phrase), "{help}");
@@ -367,7 +368,7 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
     println!("{stdout}");
     assert!(
         stdout.trim_end().ends_with(
-            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'"
+            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
         ),
         "{stdout}"
     );

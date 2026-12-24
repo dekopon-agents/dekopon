@@ -444,7 +444,7 @@ impl ChatDriver for TestDriver {
     ) -> Result<(), TransportError> {
         self.recorder.stalled(&self.recorder.stall_reply).await;
         if !self.offers.slack {
-            assert!(matches!(target, ReplyTarget::Local { connection: 1 }));
+            assert!(matches!(target, ReplyTarget::Local { connection: 1, .. }));
             self.recorder.push(Call::Reply(reply.text));
             return Ok(());
         }
@@ -623,7 +623,10 @@ fn inputs(
         tracking: Default::default(),
         driver,
         target: Some(LivenessTarget::Local { connection: 1 }),
-        reply: ReplyTarget::Local { connection: 1 },
+        reply: ReplyTarget::Local {
+            connection: 1,
+            place: Default::default(),
+        },
         transport: "local".to_owned(),
         detail,
         settings: liveness.settings,
@@ -1332,6 +1335,11 @@ fn note_adapter() -> (
         ProgressAdapter::new(
             Default::default(),
             "local".to_owned(),
+            super::adapter::CallLines {
+                driver: Arc::new(crate::transport::local::LocalDriver::default()),
+                reply: ReplyTarget::Check,
+                trace: dekopon_agent::session_trace_parent().trace(),
+            },
             events,
             text,
             Arc::clone(&counters),

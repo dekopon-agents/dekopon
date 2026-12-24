@@ -27,7 +27,7 @@ struct Control;
     name = "dekopon",
     version,
     about = Control::DESCRIPTION,
-    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'"
+    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
 )]
 struct Command {
     #[command(subcommand)]
@@ -59,7 +59,7 @@ enum AgentOperation {
     Models,
     /// Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = format!(
-        "Start it with & to message it while it runs. Use jobs to find its job number.\nEnd your script, and it can ask you a question. A script that waits for it has the answer sooner, but can't be asked anything.\n\nExample: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\n{MODELS_HINT}"
+        "Start it with & to message it while it runs. Use jobs to find its job number.\nEnd your script, and it can ask you a question. A script that waits for it has the answer sooner, but can't be asked anything.\nA subagent that runs out of time answers with what it has, and its last line says so.\n\nExample: dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
     /// Send a message to a running subagent, or to the agent that started you

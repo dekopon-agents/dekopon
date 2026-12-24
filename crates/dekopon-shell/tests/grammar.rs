@@ -47,6 +47,9 @@ mod failures;
 #[path = "grammar/pipe_files.rs"]
 mod pipe_files;
 
+#[path = "grammar/subagents.rs"]
+mod subagents;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
@@ -4742,18 +4745,18 @@ impl StubJobs {
     }
 
     fn run(&self, seed: JobSeed) {
-        let tree = seed.tree().clone();
-        let outcome = Interpreter::new(Limits::default(), shell_threads()).run_seed(
-            seed,
-            &Fixture::default(),
-            &tree,
-        );
-        self.outputs
-            .lock()
-            .push(outcome.output.settle_job(|_| dekopon_shell::Kept::Spooled {
-                id: "sample".into(),
-            }));
+        self.outputs.lock().push(run_job(seed, &Fixture::default()));
     }
+}
+
+fn run_job(seed: JobSeed, invoker: &dyn CapabilityInvoker) -> dekopon_shell::JobOutput {
+    let tree = seed.tree().clone();
+    Interpreter::new(Limits::default(), shell_threads())
+        .run_seed(seed, invoker, &tree)
+        .output
+        .settle_job(|_| dekopon_shell::Kept::Spooled {
+            id: "sample".into(),
+        })
 }
 
 impl JobControl for StubJobs {

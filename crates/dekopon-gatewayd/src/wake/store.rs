@@ -31,7 +31,7 @@ use crate::{
         JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
         WatchRow, millis,
     },
-    transport::{InboundMessage, ReplyTarget},
+    transport::{InboundMessage, ReplyTarget, local},
 };
 
 const REOFFER: Duration = Duration::from_secs(30);
@@ -85,6 +85,7 @@ struct Wake {
     kind: WakeKind,
     run_as: Option<RunAs>,
     pending: Option<Pending>,
+    _owed: Option<Arc<local::Owed>>,
 }
 
 #[derive(Clone, Debug)]
@@ -372,6 +373,7 @@ impl Wake {
                 offer,
                 turn: WakeTurn::default(),
             }),
+            _owed: None,
         };
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -680,6 +682,7 @@ struct EndedJob {
     key: ConversationKey,
     report: JobReport,
     offer: Offer,
+    _owed: Option<local::Owed>,
 }
 
 impl EndedJob {
@@ -763,6 +766,7 @@ impl WakeStore {
                 key,
                 report: JobReport::Restored(Box::new(row.into())),
                 offer: Offer::InFlight,
+                _owed: None,
             })
             .collect();
         let (stop, stopping) = CancelSignal::pair();
@@ -837,6 +841,7 @@ impl WakeStore {
     pub(crate) fn hold_job(&self, job: FinishedJob) -> DeliveryTicket {
         let held = EndedJob {
             key: job.key(),
+            _owed: job.anchor().owe(),
             report: JobReport::Finished(Box::new(job)),
             offer: Offer::InFlight,
         };
@@ -925,6 +930,7 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
+                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note: format!("PR subscription {}#{}", target.repository, target.number),
                     next_at: now + expiry,
@@ -1189,6 +1195,7 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
+                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note,
                     next_at,

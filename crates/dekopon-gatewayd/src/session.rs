@@ -70,7 +70,7 @@ use crate::{
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
         ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
-        credential_from,
+        credential_from, same_conversation,
     },
     wake::{Anchor, DeliveryDisposition, SessionWakes},
 };
@@ -530,9 +530,7 @@ impl Mailbox {
     fn waiting(&self, message: &InboundMessage) -> usize {
         self.line
             .iter()
-            .filter(|queued| {
-                same_native_conversation(&queued.message.conversation, &message.conversation)
-            })
+            .filter(|queued| same_conversation(&queued.message.conversation, &message.conversation))
             .count()
     }
 
@@ -554,7 +552,7 @@ impl Mailbox {
             && let Lands::NextTurn(who) = &entry.plan.lands
             && tail.plan.starts() == Some(who)
             && tail.route.route_index == entry.route.route_index
-            && same_native_conversation(&tail.message.conversation, &entry.message.conversation)
+            && same_conversation(&tail.message.conversation, &entry.message.conversation)
             && arrivals::merge(tail, &entry.message)
         {
             tail.receipts.absorb(&mut entry.receipts);
@@ -803,17 +801,13 @@ pub(crate) fn session_conversation(conversation: &Conversation) -> SessionConver
     }
 }
 
-fn same_native_conversation(left: &Conversation, right: &Conversation) -> bool {
-    left.container == right.container && left.id == right.id && left.thread == right.thread
-}
-
 impl Running {
     fn owns(&self, cancellation: &SessionCancellation) -> bool {
         Arc::ptr_eq(&self.cancellation.state, &cancellation.state)
     }
 
     fn matches(&self, message: &InboundMessage) -> bool {
-        same_native_conversation(&self.native_conversation, &message.conversation)
+        same_conversation(&self.native_conversation, &message.conversation)
     }
 
     fn remember(&mut self, message: &InboundMessage) {
@@ -2987,8 +2981,9 @@ impl ArrivalSource for SessionSteers {
         }
     }
 
-    fn begin_last_call(&self) {
+    fn begin_last_call(&self) -> Vec<Shown> {
         self.gate.hold_interrupts(&self.key, &self.cancellation);
+        Vec::new()
     }
 
     fn seal(&self) -> Seal {
@@ -3059,6 +3054,7 @@ impl SessionSteers {
                     {
                         self.spools.notice(&receipt.result.output.receipt);
                     }
+                    self.tracking.absorb(notice.tracking);
                     self.raw_texts.lock().push(TakenSteer::Notice);
                     shown.push(Shown::new(notice.text));
                 }
@@ -5360,6 +5356,7 @@ async fn session_turn(
             let limit = outcome.limit.as_ref().map(|limit| match limit {
                 Limit::Tokens(refusal) => refusal.to_string(),
                 Limit::Steps { .. } => MAX_STEPS_REPLY.to_owned(),
+                Limit::Time { .. } => WALL_CLOCK_REPLY.to_owned(),
             });
             if let Some(limit) = &outcome.limit
                 && outcome.answer.is_empty()
@@ -5560,6 +5557,7 @@ async fn session_turn(
                     | PromptError::UnexpectedSkillArguments { .. }
                     | PromptError::InvalidSuggestion { .. }
                     | PromptError::OutOfTokens(_)
+                    | PromptError::OutOfTime { .. }
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };
@@ -5938,6 +5936,7 @@ fn limit_notice(limit: &Limit) -> PreviousTurn {
             reason: "it reached its token budget".to_owned(),
         },
         Limit::Steps { .. } => StopCause::MaxSteps.notice(),
+        Limit::Time { .. } => PreviousTurn::TimedOut,
     }
 }
 

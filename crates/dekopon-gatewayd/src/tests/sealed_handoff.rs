@@ -65,8 +65,9 @@ impl ArrivalSource for GateMailbox {
         }
     }
 
-    fn begin_last_call(&self) {
+    fn begin_last_call(&self) -> Vec<Shown> {
         self.gate.hold_interrupts(&key(), &self.cancellation);
+        Vec::new()
     }
 
     fn seal(&self) -> Seal {
