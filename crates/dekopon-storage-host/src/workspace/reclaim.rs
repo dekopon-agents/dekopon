@@ -125,7 +125,9 @@ impl Workspace {
                 open();
             }
             match self.retire(prefix, Reason::Budget) {
-                Ok(Retirement::InUse) if started.elapsed() < self.shared.lock_timeout => continue,
+                Ok(Retirement::InUse) if started.elapsed() < self.shared.bounds.lock_timeout => {
+                    continue;
+                }
                 Ok(Retirement::InUse | Retirement::Removed) => {}
                 Err(error) => crate::trace_io_failure(&error),
             }
