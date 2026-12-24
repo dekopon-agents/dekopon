@@ -10,6 +10,7 @@ mod case_pattern;
 mod ifs;
 use case_pattern::PatternChar;
 mod file_operand;
+pub(crate) use file_operand::reads_workspace;
 mod nesting;
 mod several_files;
 pub(crate) mod stage_out;
@@ -358,7 +359,7 @@ impl Builtin {
                 .map(|(selection, files)| Several::Lines(selection).over(files)),
             Self::Grep => builtins::text::stream::grep(arguments, evaluator.directory_search())
                 .map(|(operation, files)| Several::Grep(operation).over(files)),
-            Self::Sed => builtins::text::stream::sed(arguments)
+            Self::Sed => builtins::text::stream::sed(arguments, evaluator.file_edit())
                 .map(|(operation, operand)| Reading::One(ParsedStream::Text(operation), operand)),
             Self::Cut => builtins::text::extra::cut(arguments)
                 .map(|(operation, operand)| Reading::One(ParsedStream::Extra(operation), operand)),
@@ -3438,7 +3439,7 @@ impl<'a> Evaluator<'a> {
             if let Some(executed) = self.run_control_word(command, arguments, input)? {
                 return Ok(executed);
             }
-            self.write_line(&format!("dekopon-shell: {command}: command not found"));
+            self.write_line(&crate::command_not_found(command));
             return Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)));
         };
 
@@ -3484,7 +3485,7 @@ impl<'a> Evaluator<'a> {
                         error @ LimitExceeded::ShellThreads { .. },
                     ))) => {
                         tracing::debug!(?error, "shell.command.unresolved.thread_limit");
-                        self.write_line(&format!("dekopon-shell: {command}: command not found"));
+                        self.write_line(&crate::command_not_found(command));
                         Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)))
                     }
                     outcome => self.completed(outcome),
@@ -3789,7 +3790,7 @@ impl<'a> Evaluator<'a> {
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         let Some(body) = self.functions.get(name).cloned() else {
-            self.write_line(&format!("dekopon-shell: {name}: command not found"));
+            self.write_line(&crate::command_not_found(name));
             return Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)));
         };
 
@@ -5415,7 +5416,7 @@ impl<'a> Evaluator<'a> {
         {
             return Err(CommandFailure::usage(expanded_pattern(character)));
         }
-        Ok(builtins::misc::evaluate_test("[[", &operands)?.status)
+        Ok(builtins::misc::evaluate_test("[[", &operands, self.invoker)?.status)
     }
 
     fn run_substitution(&mut self, program: &Program) -> Result<RetainedText, CommandFailure> {

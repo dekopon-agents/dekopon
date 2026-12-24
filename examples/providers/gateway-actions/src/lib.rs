@@ -132,15 +132,21 @@ host_action!(
     LocalWrite
 );
 host_action!(
+    Subscribe,
+    "subscribe",
+    "Follow a pull request's workflow runs in this conversation",
+    LocalWrite
+);
+host_action!(
     ListSubscriptions,
     "list-subscriptions",
-    "List existing subscriptions in the caller's space",
+    "List followed pull requests in the caller's scope",
     ReadOnly
 );
 host_action!(
     CancelSubscription,
     "cancel-subscription",
-    "Cancel an existing subscription in the caller's space",
+    "Stop following a pull request in the caller's scope",
     LocalWrite
 );
 
@@ -172,6 +178,7 @@ impl Provider for GatewayActions {
         ScheduleDigest,
         ListWakes,
         CancelWake,
+        Subscribe,
         ListSubscriptions,
         CancelSubscription,
         CheckWatch,

@@ -91,6 +91,7 @@ pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.schedule-digest",
     "gateway-actions.list-wakes",
     "gateway-actions.cancel-wake",
+    "gateway-actions.subscribe",
     "gateway-actions.list-subscriptions",
     "gateway-actions.cancel-subscription",
     "gateway-actions.check-watch",

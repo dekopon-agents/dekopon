@@ -13,8 +13,7 @@ use dekopon_agent::{
     prompt::{
         ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Limit, Listener,
         MemoryFact, MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition,
-        ReviewProgress, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under,
-        run_prompt_session,
+        Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under, run_prompt_session,
     },
 };
 use dekopon_broker_protocol::{
@@ -65,7 +64,7 @@ use crate::{
         AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
         Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
     },
-    routes::BoundRoute,
+    routes::{BoundRoute, RoutingTable},
     settings::{Overrides, Owner, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
@@ -1585,6 +1584,7 @@ struct TurnStart {
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     calls: Option<TurnCalls>,
+    routes: Arc<RoutingTable>,
     questions: Arc<TurnQuestions>,
     sign: Option<WaitingSign>,
     arriving: Vec<crate::asset::PendingAsset>,
@@ -1593,6 +1593,7 @@ struct TurnStart {
 pub(crate) struct Serving {
     pub(crate) digest: String,
     pub(crate) calls: Option<TurnCalls>,
+    pub(crate) routes: Arc<RoutingTable>,
 }
 
 pub(crate) struct SessionAdmission {
@@ -2384,6 +2385,7 @@ pub(crate) fn run_session_resolving(
             Serving {
                 digest,
                 calls: None,
+                routes: Arc::default(),
             },
             ticket.map(Asker::Github),
             delivery,
@@ -2395,6 +2397,7 @@ pub(crate) fn run_session_resolving(
                     Serving {
                         digest,
                         calls: None,
+                        routes: Arc::default(),
                     },
                 )
             })
@@ -2828,6 +2831,7 @@ async fn run_admitted(
             cancellation,
             timing,
             calls: serving.calls.clone(),
+            routes: Arc::clone(&serving.routes),
             questions: Arc::clone(&questions),
             sign,
             arriving,
@@ -3252,6 +3256,17 @@ async fn session(
             }
         };
     }
+    if let MessageId::Wake {
+        notice,
+        origin: crate::wake::WakeOrigin::Subscription,
+        turn,
+        ..
+    } = &mut message.message_id
+        && let Some(words) = turn.start_retold()
+    {
+        *notice = words.notice;
+        message.text = words.text;
+    }
     let cancellation = start.cancellation.clone();
     runner.assets.finish_publications().await;
     let mut publication = None;
@@ -3297,6 +3312,7 @@ async fn session_turn(
         timing,
         cancellation,
         calls: turn_calls,
+        routes,
         questions,
         sign,
         arriving,
@@ -3343,7 +3359,7 @@ async fn session_turn(
         Some(
             crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed))
-            | crate::wake::WakeOrigin::Subscription(_)
+            | crate::wake::WakeOrigin::Subscription
             | crate::wake::WakeOrigin::Digest(_),
         )
         | None => false,
@@ -3358,7 +3374,7 @@ async fn session_turn(
             crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
             | crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(_)
-            | crate::wake::WakeOrigin::Subscription(_),
+            | crate::wake::WakeOrigin::Subscription,
         )
         | None => false,
     };
@@ -4481,31 +4497,16 @@ async fn session_turn(
         ));
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
-    let review_progress = message
-        .message_id
-        .wake_origin()
-        .is_some_and(|origin| match origin {
-            crate::wake::WakeOrigin::Subscription(_) => true,
-            crate::wake::WakeOrigin::Scheduled
-            | crate::wake::WakeOrigin::Repeat(_)
-            | crate::wake::WakeOrigin::Digest(_) => false,
-        })
-        .then(|| Arc::new(ReviewProgress::default()));
-    let subscriptions = if let (
-        Some(progress),
-        MessageId::Wake {
-            origin: crate::wake::WakeOrigin::Subscription(target),
-            ..
-        },
-    ) = (&review_progress, &message.message_id)
-    {
-        Some(crate::wake::ReviewSubscriptions::Refresh {
-            target: target.clone(),
-            progress: Arc::clone(progress),
-        })
-    } else {
-        None
-    };
+    let follows_pull_request =
+        message
+            .message_id
+            .wake_origin()
+            .is_some_and(|origin| match origin {
+                crate::wake::WakeOrigin::Subscription => true,
+                crate::wake::WakeOrigin::Scheduled
+                | crate::wake::WakeOrigin::Repeat(_)
+                | crate::wake::WakeOrigin::Digest(_) => false,
+            });
     let wakes = runner
         .wakes
         .as_ref()
@@ -4515,7 +4516,7 @@ async fn session_turn(
                 (anchor, message.asked_at().into_std()),
                 identifiers.clone(),
                 Arc::clone(store),
-                runner.broker.clone(),
+                (runner.broker.clone(), routes),
                 dekopon_shell::Interpreter::new(
                     ShellLimits {
                         timeout: store.bounds().watch_probe_max_runtime,
@@ -4659,8 +4660,7 @@ async fn session_turn(
             None
         },
     )
-    .with_admission(invitation.as_ref().map(|invitation| invitation.id))
-    .with_subscriptions(subscriptions);
+    .with_admission(invitation.as_ref().map(|invitation| invitation.id));
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -5079,8 +5079,8 @@ async fn session_turn(
             if is_follow {
                 inputs = inputs.without_closing_answer();
             }
-            if let Some(progress) = review_progress.as_deref() {
-                inputs = inputs.with_quiet_review(progress);
+            if follows_pull_request {
+                inputs = inputs.with_quiet_follow();
             } else if is_digest && !failed_digest {
                 inputs = inputs.with_quiet_digest();
             } else if repeating_check {
