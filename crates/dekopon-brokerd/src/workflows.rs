@@ -251,7 +251,7 @@ impl fmt::Display for Refused {
                 write!(formatter, "{reason}: login {}", logins.join(", "))?;
                 match detail {
                     Some(detail) if detail.code == *reason => {
-                        write!(formatter, ": {}", detail.message)?;
+                        write!(formatter, ": {}", detail.message.trim_end_matches('.'))?;
                     }
                     Some(detail) => write!(formatter, ": {detail}")?,
                     None => {}

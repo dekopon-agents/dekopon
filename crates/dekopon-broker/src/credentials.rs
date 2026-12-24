@@ -5,7 +5,7 @@ use std::{
 
 use dekopon_capability::EffectKind;
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUse,
+    Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUse, SecretUseForm,
 };
 use dekopon_policy::{
     DEFAULT_SECRET_USE_POLICY_ID, SecretSelection, SecretUseEffect, SecretUsePolicy,
@@ -190,7 +190,7 @@ fn refused_cause(capabilities: &[CapabilityId], gap: &LoginGap) -> String {
     match gap {
         LoginGap::EveryHost => format!("has no login bound for {commands}; {fix}"),
         LoginGap::Unnamed => format!(
-            "has no default login for {commands}, only logins to name with --secret; a call that names none is refused: name one, or list a default or a `sink: none` entry"
+            "has no default login for {commands}, only picks; a call that names none uses the one pick open to the person asking, and is refused when that is none or several: list a default or a `sink: none` entry, or permit each person one"
         ),
         LoginGap::Hosts(hosts) => {
             format!(
@@ -296,7 +296,7 @@ impl UnnamedCall {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Anonymous => "no credential",
-            Self::NeedsName => "refused without --secret",
+            Self::NeedsName => "the one pick open to the person, else refused without --secret",
             Self::Refused => "refused, no login bound",
         }
     }
@@ -445,7 +445,7 @@ impl ConstraintCatalog {
 }
 
 impl SecretCatalog {
-    fn default_bindings<'a>(
+    pub(crate) fn default_bindings<'a>(
         &'a self,
         list: &ProviderCredentials,
         capability: &CapabilityId,
@@ -468,7 +468,7 @@ impl SecretCatalog {
         })
     }
 
-    fn unnamed_login<'a>(
+    pub(crate) fn unnamed_login<'a>(
         &'a self,
         list: &'a ProviderCredentials,
         capability: &CapabilityId,
@@ -478,7 +478,10 @@ impl SecretCatalog {
         match defaults.as_slice() {
             [] if set.constraints.http.is_none() => CommandLogin::Anonymous,
             [] if !list.default.is_empty() => CommandLogin::Unbound(&list.default),
-            [] if !list.pick.is_empty() => CommandLogin::NeedsName(&list.pick),
+            [] if !list.pick.is_empty() => CommandLogin::NeedsName {
+                listed: &list.pick,
+                open: Vec::new(),
+            },
             [] => CommandLogin::Anonymous,
             [only] if !only.sends_nothing() => CommandLogin::One {
                 binding: only,
@@ -489,6 +492,20 @@ impl SecretCatalog {
                 listed: &list.default,
             },
         }
+    }
+
+    pub(crate) fn sendable_picks<'a>(
+        &'a self,
+        list: &ProviderCredentials,
+        capability: &CapabilityId,
+        kind: CommandKind,
+    ) -> Vec<&'a SecretUseBinding> {
+        let defaults = self.default_bindings(list, capability);
+        list.pick
+            .iter()
+            .filter_map(|secret| self.http_binding(capability, secret))
+            .filter(|binding| kind.sends(binding) && !defaults.contains(binding))
+            .collect()
     }
 
     fn can_use(
@@ -655,9 +672,51 @@ fn shared_hosts(defaults: &[&SecretUseBinding]) -> BTreeMap<Vec<SecretDrn>, Vec<
     shared
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommandKind {
+    Http,
+    Vm,
+}
+
+impl CommandKind {
+    pub(crate) const fn of(secret_use: Option<&SecretUse>) -> Self {
+        match secret_use {
+            Some(SecretUse {
+                form: SecretUseForm::VmPreconditions { .. },
+                ..
+            }) => Self::Vm,
+            Some(SecretUse {
+                form:
+                    SecretUseForm::HttpBearer
+                    | SecretUseForm::HttpBasic { .. }
+                    | SecretUseForm::HttpBot
+                    | SecretUseForm::HttpHeader,
+                ..
+            })
+            | None => Self::Http,
+        }
+    }
+
+    pub(crate) const fn sends(self, binding: &SecretUseBinding) -> bool {
+        match binding.sink {
+            SecretSinkKind::HttpBearer => true,
+            SecretSinkKind::HttpBasic | SecretSinkKind::HttpBot | SecretSinkKind::HttpHeader => {
+                match self {
+                    Self::Http => true,
+                    Self::Vm => false,
+                }
+            }
+            SecretSinkKind::Nothing
+            | SecretSinkKind::VmPrecondition
+            | SecretSinkKind::VmEgressProfile => false,
+        }
+    }
+}
+
 pub(crate) enum CommandLogin<'a> {
     Named,
     Anonymous,
+    LonePick(&'a SecretUseBinding),
     One {
         binding: &'a SecretUseBinding,
         listed: &'a BTreeSet<SecretDrn>,
@@ -667,8 +726,14 @@ pub(crate) enum CommandLogin<'a> {
         listed: &'a BTreeSet<SecretDrn>,
     },
     Unbound(&'a BTreeSet<SecretDrn>),
-    NeedsName(&'a BTreeSet<SecretDrn>),
-    NeedsRunner(Option<&'a BTreeSet<SecretDrn>>),
+    NeedsName {
+        listed: &'a BTreeSet<SecretDrn>,
+        open: Vec<&'a SecretDrn>,
+    },
+    NeedsRunner {
+        listed: Option<&'a BTreeSet<SecretDrn>>,
+        open: Vec<&'a SecretDrn>,
+    },
 }
 
 pub(crate) struct SelectedSecret<'a> {
@@ -677,36 +742,6 @@ pub(crate) struct SelectedSecret<'a> {
 }
 
 impl Broker {
-    pub(crate) fn default_logins(
-        &self,
-        actor: &Actor,
-        capability: &CapabilityId,
-    ) -> Vec<SecretUse> {
-        self.constraints
-            .get(capability)
-            .and_then(|set| self.constraints.listed(actor, &set.provider))
-            .map(|list| self.secrets.default_bindings(list, capability))
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(SecretUseBinding::secret_use)
-            .collect()
-    }
-
-    pub(crate) fn unnamed_login(
-        &self,
-        actor: &Actor,
-        capability: &CapabilityId,
-    ) -> CommandLogin<'_> {
-        let Some((set, list)) = self
-            .constraints
-            .get(capability)
-            .and_then(|set| Some((set, self.constraints.listed(actor, &set.provider)?)))
-        else {
-            return CommandLogin::Anonymous;
-        };
-        self.secrets.unnamed_login(list, capability, set)
-    }
-
     pub(crate) fn select_secret(
         &self,
         actor: &Actor,
@@ -779,20 +814,22 @@ impl Broker {
                     CommandLogin::Named | CommandLogin::Anonymous => {
                         (Some(UnnamedCall::Anonymous), None)
                     }
-                    CommandLogin::NeedsName(picks)
-                        if picks.iter().any(|pick| {
-                            self.secrets
-                                .can_use(CredentialRole::Pick, pick, capability, set)
-                        }) =>
+                    CommandLogin::NeedsName { .. }
+                        if !self
+                            .secrets
+                            .sendable_picks(list, capability, CommandKind::Http)
+                            .is_empty() =>
                     {
                         (Some(UnnamedCall::NeedsName), Some(LoginGap::Unnamed))
                     }
-                    CommandLogin::NeedsName(_)
-                    | CommandLogin::NeedsRunner(_)
+                    CommandLogin::NeedsName { .. }
+                    | CommandLogin::NeedsRunner { .. }
                     | CommandLogin::Unbound(_) => {
                         (Some(UnnamedCall::Refused), Some(LoginGap::EveryHost))
                     }
-                    CommandLogin::One { binding, .. } => (None, uncovered(&[binding], http)),
+                    CommandLogin::One { binding, .. } | CommandLogin::LonePick(binding) => {
+                        (None, uncovered(&[binding], http))
+                    }
                     CommandLogin::ByHost { bindings, .. } => (None, uncovered(&bindings, http)),
                 };
                 if let Some(call) = call {

@@ -1,6 +1,4 @@
 #![allow(clippy::disallowed_methods)]
-use std::collections::BTreeMap;
-
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_process::{Limits, TreeContext};
 use dekopon_shell::{
@@ -25,10 +23,6 @@ impl CapabilityInvoker for HelpHost {
         self.registry.command_words()
     }
 
-    fn command_word_help(&self) -> BTreeMap<String, String> {
-        self.registry.command_word_help()
-    }
-
     fn run(&self, call: RunCall, streams: Streams, _tree: &TreeContext) -> RunResult {
         let argv = call
             .argv
@@ -36,7 +30,6 @@ impl CapabilityInvoker for HelpHost {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         assert_eq!(call.word, "gh");
-        assert_eq!(argv, ["pr", "--help"], "root help must use the host cache");
         let outcome = self
             .runtime
             .block_on(self.registry.run_command(&call.word, &argv, false))

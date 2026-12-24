@@ -765,6 +765,10 @@ impl SecretResolver for MapResolver {
         }
     }
 
+    fn vm_sites(&self, secret: &SecretDrn) -> Option<String> {
+        self.vm_issuer(secret).ok().map(SelfSignedIssuer::sites)
+    }
+
     fn check_vm_site(
         &self,
         secret: &SecretDrn,

@@ -1,13 +1,15 @@
+use std::fmt;
+
 use dekopon_capability::SecretUseGrant;
 use dekopon_concurrency::{Backpressure, Queue, Receiver, Sender};
-use dekopon_core::ProviderFailureDetail;
+use dekopon_core::{ProviderFailureDetail, SecretDrn};
 use reqwest::Method;
 use tokio::{sync::oneshot, time::timeout};
 
 use super::{
     AssertionScope, BoundCredential, BufferedHttpClient, DEFAULT_HTTPS_PORT, ErrorCode, HttpError,
     PreparedRequest, authority_matches, canonical_host, destination_denied, http_error,
-    secret_allows_request, secret_raw_path_is_ambiguous, single_content_type,
+    secret_raw_path_is_ambiguous, single_content_type,
 };
 
 pub const SECRET_UNBOUND: &str = "secret-unbound";
@@ -18,8 +20,21 @@ pub const LOGIN_CLOSED: &str = "this login isn't open to the person asking";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoginRefusal {
     Unbound { host: String },
+    Outside { login: AskedLogin, only_query: bool },
     Closed,
     Failed(UnusableLogin),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AskedLogin {
+    Sends(SecretDrn),
+    SendsNothing,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RefusedLogin {
+    pub(super) refusal: LoginRefusal,
+    pub(super) asked: AskedScope,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,6 +49,7 @@ pub enum HostLogin {
     Nothing(Box<SecretUseGrant>),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Destination {
     host: String,
     port: u16,
@@ -60,6 +76,61 @@ impl Destination {
             ("https", 443) | ("http", 80) => host.into_owned(),
             (_, port) => format!("{host}:{port}"),
         }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct AskedScope {
+    method: String,
+    destination: Destination,
+    path: String,
+    query: bool,
+}
+
+// The path is as the guest sent it, so it can hold a key it was never meant to.
+impl fmt::Debug for AskedScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("AskedScope").finish_non_exhaustive()
+    }
+}
+
+impl AskedScope {
+    pub(super) fn new(request: &PreparedRequest) -> Self {
+        Self {
+            method: request.method.as_str().to_owned(),
+            destination: Destination::new(request),
+            path: request.url.path().to_owned(),
+            query: request.url.query().is_some(),
+        }
+    }
+
+    #[must_use]
+    pub fn covered_by(&self, login: &SecretUseGrant) -> bool {
+        self.covered_but_for_query(login) && (login.allow_query || !self.query)
+    }
+
+    fn within(self, scope: &SecretUseGrant, login: AskedLogin) -> Result<(), HttpError> {
+        if self.covered_by(scope) {
+            return Ok(());
+        }
+        let only_query = self.covered_but_for_query(scope);
+        Err(refused(LoginRefusal::Outside { login, only_query }, self))
+    }
+
+    fn covered_but_for_query(&self, login: &SecretUseGrant) -> bool {
+        login
+            .allowed_paths
+            .iter()
+            .any(|rule| rule.matches(&self.path))
+            && login.allowed_methods.contains(&self.method)
+            && self.reaches(login)
+    }
+
+    fn reaches(&self, login: &SecretUseGrant) -> bool {
+        login
+            .allowed_hosts
+            .iter()
+            .any(|allowed| self.destination.reaches(allowed))
     }
 }
 
@@ -108,11 +179,20 @@ impl HostLogins {
     }
 }
 
-pub(super) fn refused(refusal: LoginRefusal) -> HttpError {
+fn refused(refusal: LoginRefusal, asked: AskedScope) -> HttpError {
     let error = match &refusal {
         LoginRefusal::Unbound { host } => {
             destination_denied(format!("{LOGIN_UNBOUND} for {host}"), LOGIN_UNBOUND)
         }
+        LoginRefusal::Outside { login, .. } => http_error(
+            ErrorCode::Denied,
+            match login {
+                AskedLogin::Sends(_) => "request is outside this secret's authorized HTTP scope",
+                AskedLogin::SendsNothing => {
+                    "request is outside what this host's `sink: none` binding allows"
+                }
+            },
+        ),
         LoginRefusal::Closed => http_error(ErrorCode::Denied, LOGIN_CLOSED),
         LoginRefusal::Failed(_) => http_error(
             ErrorCode::Internal,
@@ -120,7 +200,7 @@ pub(super) fn refused(refusal: LoginRefusal) -> HttpError {
         ),
     };
     HttpError {
-        login: Some(Box::new(refusal)),
+        login: Some(Box::new(RefusedLogin { refusal, asked })),
         ..error
     }
 }
@@ -182,7 +262,7 @@ impl BufferedHttpClient {
                     "this command's login took longer than the request may",
                 )
             })??
-            .map_err(refused)?;
+            .map_err(|refusal| refused(refusal, AskedScope::new(prepared)))?;
         match login {
             HostLogin::Credential(credential) => {
                 self.secret_grant = credential
@@ -204,11 +284,9 @@ impl BufferedHttpClient {
                 )?;
                 check_scope(self.secret_grant.as_ref(), assertion, prepared, streamed)
             }
-            HostLogin::Nothing(scope) if secret_allows_request(&scope, prepared) => Ok(()),
-            HostLogin::Nothing(_) => Err(http_error(
-                ErrorCode::Denied,
-                "request is outside what this host's `sink: none` binding allows",
-            )),
+            HostLogin::Nothing(scope) => {
+                AskedScope::new(prepared).within(&scope, AskedLogin::SendsNothing)
+            }
         }
     }
 }
@@ -240,22 +318,12 @@ pub(super) fn check_scope(
     streamed: bool,
 ) -> Result<(), HttpError> {
     if let Some(secret) = secret {
-        let destination = Destination::new(request);
-        if !secret
-            .allowed_hosts
-            .iter()
-            .any(|allowed| destination.reaches(allowed))
-        {
-            return Err(refused(LoginRefusal::Unbound {
-                host: destination.label(),
-            }));
+        let asked = AskedScope::new(request);
+        if !asked.reaches(secret) {
+            let host = asked.destination.label();
+            return Err(refused(LoginRefusal::Unbound { host }, asked));
         }
-        if !secret_allows_request(secret, request) {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "request is outside this secret's authorized HTTP scope",
-            ));
-        }
+        asked.within(secret, AskedLogin::Sends(secret.secret.clone()))?;
     }
     let Some(scope) = assertion else {
         return Ok(());

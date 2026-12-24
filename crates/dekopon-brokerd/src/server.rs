@@ -23,7 +23,7 @@ use dekopon_broker_protocol::{
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, ProviderFailureDetail,
-    SecretDrn, SecretUseProposal, retryable_accept_error,
+    retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
@@ -903,8 +903,8 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
+                broker,
                 parent: &parent,
-                secret_use: reported.2.as_ref(),
                 span: &span,
                 limits,
                 call: &call,
@@ -946,7 +946,6 @@ async fn handle(
             let span = invocation_span(&invocation, attestation.as_ref());
             adopt_trace_parent(&span, invocation.trace_parent);
             let parent = invocation.id.clone();
-            let secret_use = invocation.secret_use.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
             let operation = broker
@@ -967,8 +966,8 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
+                broker,
                 parent: &parent,
-                secret_use: secret_use.as_ref(),
                 span: &span,
                 limits,
                 call: &call,
@@ -1185,28 +1184,11 @@ async fn handle(
 }
 
 struct Upcaller<'a> {
+    broker: &'a Broker,
     parent: &'a InvocationId,
-    secret_use: Option<&'a SecretUseProposal>,
     span: &'a tracing::Span,
     limits: FrameLimits,
     call: &'a OpenCall,
-}
-
-fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
-    WorkLogin::Named(match proposal {
-        None | Some(SecretUseProposal::VmPreconditionsWithDefault { .. }) => {
-            return WorkLogin::Default(secret);
-        }
-        Some(SecretUseProposal::HttpBearer { .. } | SecretUseProposal::VmPreconditions { .. }) => {
-            SecretUseProposal::HttpBearer { secret }
-        }
-        Some(SecretUseProposal::HttpBot { .. }) => SecretUseProposal::HttpBot { secret },
-        Some(SecretUseProposal::HttpHeader { .. }) => SecretUseProposal::HttpHeader { secret },
-        Some(SecretUseProposal::HttpBasic { username, .. }) => SecretUseProposal::HttpBasic {
-            secret,
-            username: username.clone(),
-        },
-    })
 }
 
 impl Upcaller<'_> {
@@ -1275,8 +1257,10 @@ impl Upcaller<'_> {
                 let frame = ResponseEnvelope {
                     api_version: ProtocolVersion::V1Alpha2,
                     response: dekopon_broker_protocol::BrokerResponse::LeftWork {
+                        login: login.map(|secret| {
+                            WorkLogin::Named(self.broker.stop_login(&work.capability, secret))
+                        }),
                         work,
-                        login: login.map(|secret| work_login(secret, self.secret_use)),
                     },
                 };
                 stream
@@ -1520,39 +1504,6 @@ impl ReceivedRequest {
             streams,
         })
     }
-}
-
-#[test]
-fn vm_work_keeps_only_the_runner_login_for_stop() {
-    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
-    let proposal = SecretUseProposal::VmPreconditions {
-        secret: secret.clone(),
-        preconditions: vec![dekopon_core::VmPrecondition {
-            name: "site".into(),
-            secret: "drn:secret:farm/site".parse().unwrap(),
-            site: None,
-        }],
-    };
-    assert_eq!(
-        work_login(secret.clone(), Some(&proposal)),
-        WorkLogin::Named(SecretUseProposal::HttpBearer { secret })
-    );
-}
-
-#[test]
-fn vm_work_started_with_the_default_runner_login_is_stopped_with_the_default() {
-    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
-    let proposal = SecretUseProposal::VmPreconditionsWithDefault {
-        preconditions: vec![dekopon_core::VmPrecondition {
-            name: "site".into(),
-            secret: "drn:secret:farm/site".parse().unwrap(),
-            site: None,
-        }],
-    };
-    assert_eq!(
-        work_login(secret.clone(), Some(&proposal)),
-        WorkLogin::Default(secret)
-    );
 }
 
 #[cfg(test)]

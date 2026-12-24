@@ -32,7 +32,9 @@ pub use access::{ClosedLogins, LoginProblem, SessionAccess, ToolAccess};
 pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod credentials;
 mod egress;
+mod login_help;
 mod logins;
+use logins::LoginNaming;
 mod question;
 mod signed_login;
 pub use signed_login::SignedLogin;
@@ -40,12 +42,12 @@ mod vm_preconditions;
 pub use vm_preconditions::{IssuedToken, VmLoginError, is_exact_https_origin};
 use vm_preconditions::{LoginAccess, NamedSite};
 
-use credentials::CommandLogin;
 pub use credentials::{
     AgentCredentials, BoundCapability, CredentialAccess, CredentialListing, CredentialProblem,
     CredentialRole, CredentialRow, CredentialWarning, LoginGap, ProviderCredentials,
     UncredentialedRow, UnnamedCall,
 };
+use credentials::{CommandKind, CommandLogin};
 pub use egress::{
     CookieEntry, CookieSet, EgressError, EgressHeaderValue, EgressProfile, EgressProfileMaterial,
     EgressPush, EgressReturn, PushedToken, TokenTarget,
@@ -92,7 +94,7 @@ use dekopon_concurrency::{Mutex, offload};
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
     ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
-    SecretUse, SecretUseForm, Subject, SubjectKind, SubjectScope,
+    SecretUse, SecretUseForm, SecretUseProposal, Subject, SubjectKind, SubjectScope,
 };
 pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
 use dekopon_policy::{
@@ -561,6 +563,19 @@ impl SecretUseBinding {
         })
     }
 
+    fn proposal(&self) -> Option<SecretUseProposal> {
+        let SecretUse { secret, form } = self.secret_use()?;
+        match form {
+            SecretUseForm::HttpBearer => Some(SecretUseProposal::HttpBearer { secret }),
+            SecretUseForm::HttpBasic { username } => {
+                Some(SecretUseProposal::HttpBasic { secret, username })
+            }
+            SecretUseForm::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
+            SecretUseForm::HttpHeader => Some(SecretUseProposal::HttpHeader { secret }),
+            SecretUseForm::VmPreconditions { .. } => None,
+        }
+    }
+
     const fn sends_nothing(&self) -> bool {
         match self.sink {
             SecretSinkKind::Nothing => true,
@@ -639,6 +654,10 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
         _site: Option<&str>,
     ) -> Result<IssuedToken, VmLoginError> {
         Err(VmLoginError::Unavailable)
+    }
+
+    fn vm_sites(&self, _secret: &SecretDrn) -> Option<String> {
+        None
     }
 
     async fn egress_profile(
@@ -1633,12 +1652,13 @@ impl Broker {
         })
     }
 
-    pub fn bind_secret_use(
+    pub(crate) fn bind_secret_use(
         &self,
         context: &AuthenticatedContext,
         capability: &CapabilityId,
         decision: &mut CapabilityDecision,
         secret_use: Option<&SecretUse>,
+        naming: LoginNaming,
     ) -> Result<(), Refusal> {
         let Some(secret_use) = secret_use else {
             decision.set.constraints.secret_use = None;
@@ -1654,7 +1674,7 @@ impl Broker {
         let mut closed = BTreeSet::new();
         let mut check = |selected: Option<&credentials::SelectedSecret<'_>>| {
             let Some(selected) = selected else {
-                return LoginAccess::Unlisted;
+                return LoginAccess::Refused;
             };
             let binding = selected.binding;
             let evaluated = self.authorize_secret_sink(
@@ -1674,11 +1694,20 @@ impl Broker {
             }
             denied = Some(evaluated.github_denial);
             closed.insert(binding.secret.clone());
-            LoginAccess::Closed
+            LoginAccess::Refused
         };
         let access = check(selected.as_ref());
+        let refused = match (access, naming) {
+            (LoginAccess::Open, _) => None,
+            (LoginAccess::Refused, LoginNaming::Named) => {
+                Some(self.unusable_login(context, capability, secret_use))
+            }
+            (LoginAccess::Refused, LoginNaming::Unnamed) => {
+                Some(dekopon_broker_host::LOGIN_CLOSED.to_owned())
+            }
+        };
         let detail = if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
-            vm_preconditions::Failures::check(access, preconditions, |login| {
+            vm_preconditions::Failures::check(refused, preconditions, |login| {
                 let binding = self.secrets.binding_for_sink(
                     capability,
                     &login.secret,
@@ -1694,14 +1723,17 @@ impl Broker {
             })
             .detail(preconditions)
         } else {
-            match (access, &selected) {
-                (LoginAccess::Closed, Some(selected)) => {
-                    Some(self.closed_login(context.actor(), capability, selected))
-                }
-                (LoginAccess::Open | LoginAccess::Unlisted, _) | (LoginAccess::Closed, None) => {
-                    None
-                }
-            }
+            let end = match naming {
+                LoginNaming::Named => ".",
+                LoginNaming::Unnamed => "",
+            };
+            refused.map(|sentence| {
+                logins::told(
+                    dekopon_broker_host::SECRET_DENIED,
+                    capability,
+                    sentence + end,
+                )
+            })
         };
         decision.policy_ids.sort();
         decision.policy_ids.dedup();
@@ -1925,13 +1957,14 @@ impl Broker {
     pub fn command_word_help(&self, context: &AuthenticatedContext) -> BTreeMap<String, String> {
         let authorized = self.authorized_sets(context);
         let words = self.reachable_command_words(context, &authorized);
-        self.command_word_help_for(&words, &authorized)
+        self.command_word_help_for(&words, &authorized, Some(context.actor()))
     }
 
     fn command_word_help_for(
         &self,
         words: &[String],
         authorized: &[(&CapabilityId, &ConstraintSet)],
+        actor: Option<&Actor>,
     ) -> BTreeMap<String, String> {
         let mut all = self.registry.command_word_help();
         let mut pages = words
@@ -1946,10 +1979,15 @@ impl Broker {
             {
                 continue;
             }
-            if let Some(line) = missing_grant_line(manifest, &granted) {
+            let missing = missing_grant_line(manifest, &granted);
+            // Read from the agent's list and never the person's, so a speaker change keeps the prompt cache.
+            let logins = self
+                .lists_picks(actor, &manifest.id)
+                .then_some(login_help::LISTS_LOGINS);
+            for line in missing.as_deref().into_iter().chain(logins) {
                 for word in manifest.command_names() {
                     if let Some(page) = pages.get_mut(word) {
-                        append_help_line(page, &line);
+                        append_help_line(page, line);
                     }
                 }
             }
@@ -2047,7 +2085,9 @@ impl Broker {
             .ok_or_else(|| BrokerHostError::UnknownCommandWord {
                 word: word.to_owned(),
             })?;
+        let only_help = matches!(argv, [only] if only == "--help");
         let argv = target.argv(argv);
+        let typed = word;
         let (word, argv) = (target.word, argv.as_ref());
         let sets = || {
             owner
@@ -2076,6 +2116,14 @@ impl Broker {
             });
         }
         let mut outcome = self.registry.run_command(word, argv, stdin_piped).await?;
+        // A provider with no help page may read `--help` as work to do.
+        if only_help && matches!(&outcome, CommandRunOutcome::Proposed { .. }) {
+            return Ok(CommandRunOutcome::Rendered {
+                stdout: String::new(),
+                stderr: format!("{typed}: help is unavailable\n"),
+                status: 2,
+            });
+        }
         if let Some(first) = first_grant
             && let CommandRunOutcome::Rendered {
                 stdout, status: 0, ..
@@ -2089,7 +2137,13 @@ impl Broker {
                 .chain(remaining.filter(granted))
                 .map(|capability| &capability.id)
                 .collect();
-            if let Some(line) = missing_grant_line(owner, &authorized) {
+            for line in [
+                missing_grant_line(owner, &authorized),
+                self.held_logins(context, typed, &authorized),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 append_help_line(stdout, &line);
             }
         }
@@ -2127,7 +2181,7 @@ impl Broker {
     ) {
         let authorized = self.authorized_sets(context);
         let words = self.reachable_command_words(context, &authorized);
-        let help = self.command_word_help_for(&words, &authorized);
+        let help = self.command_word_help_for(&words, &authorized, Some(context.actor()));
         (self.available_capabilities(&authorized), words, help)
     }
 
@@ -2877,8 +2931,7 @@ impl Broker {
                 ));
             }
             // Before the decision: a denial still records the defaulted secret it refused.
-            let (login, secret_use) =
-                self.command_login(context.actor(), &request.capability, proposal);
+            let (login, secret_use) = self.command_login(context, &request.capability, proposal);
             let mut decision = match self.authorize_invocation(context, &request.capability) {
                 Ok(authorized) => authorized,
                 Err(refusal) => {
@@ -3227,6 +3280,7 @@ impl Broker {
         let storage_scope_commitment = storage_preparation
             .as_ref()
             .map(StorageGrantPreparation::scope_commitment);
+        let kind = CommandKind::of(secret_use.as_ref());
         let decision_id = format!("allow-{}", request.id);
         let invocation_id = request.id.clone();
         let trace = request.trace_parent.trace();
@@ -3410,9 +3464,10 @@ impl Broker {
                 CommandLogin::Named
                 | CommandLogin::Anonymous
                 | CommandLogin::One { .. }
+                | CommandLogin::LonePick(_)
                 | CommandLogin::Unbound(_)
-                | CommandLogin::NeedsName(_)
-                | CommandLogin::NeedsRunner(_) => {}
+                | CommandLogin::NeedsName { .. }
+                | CommandLogin::NeedsRunner { .. } => {}
             }
             let credential = self
                 .resolve_credential(
@@ -3491,9 +3546,10 @@ impl Broker {
             CommandLogin::Named
             | CommandLogin::Anonymous
             | CommandLogin::One { .. }
+            | CommandLogin::LonePick(_)
             | CommandLogin::Unbound(_)
-            | CommandLogin::NeedsName(_)
-            | CommandLogin::NeedsRunner(_) => (None, None),
+            | CommandLogin::NeedsName { .. }
+            | CommandLogin::NeedsRunner { .. } => (None, None),
         };
         let started = Instant::now();
         let invocation = self.registry.invoke_with_storage(
@@ -3582,7 +3638,16 @@ impl Broker {
                             host,
                         );
                     }
-                    (InvocationOutcome::Denied, Some(denial.detail()))
+                    (
+                        InvocationOutcome::Denied,
+                        Some(self.denied_request(
+                            context,
+                            &capability,
+                            &set,
+                            (&login, kind),
+                            denial,
+                        )),
+                    )
                 } else {
                     (
                         InvocationOutcome::Failed,

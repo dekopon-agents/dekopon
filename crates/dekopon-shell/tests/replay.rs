@@ -61,10 +61,6 @@ impl CapabilityInvoker for Replay {
             .collect()
     }
 
-    fn command_word_help(&self) -> std::collections::BTreeMap<String, String> {
-        std::collections::BTreeMap::from([("python".to_owned(), "ok\n".to_owned())])
-    }
-
     fn has_command_word(&self, word: &str) -> bool {
         matches!(word, "gh" | "python" | "ssh" | "turso" | "date" | "fs")
     }
@@ -198,7 +194,10 @@ fn recipes_1_to_5() -> [Recipe; 6] {
         Recipe {
             name: "R5 python help and code",
             script: "python --help; python -c 'result = 1'",
-            calls: vec![call("python", &["-c", "result = 1"], None)],
+            calls: vec![
+                call("python", &["--help"], None),
+                call("python", &["-c", "result = 1"], None),
+            ],
             output: "ok\nok",
         },
     ]

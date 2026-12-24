@@ -4,8 +4,8 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    BoundCredential, HttpConfigurationError, LOGIN_CLOSED, VmLogin, VmLoginRefusal,
-    is_vm_exec_path, vm_login_message,
+    BoundCredential, HttpConfigurationError, VmLogin, VmLoginRefusal, is_vm_exec_path,
+    vm_login_message,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrant};
 use dekopon_core::{
@@ -93,10 +93,8 @@ enum Problem {
     Name,
     #[error("duplicate slot (retryable=false)")]
     Duplicate,
-    #[error("secret-denied (retryable=false)")]
-    Denied,
-    #[error("{} (retryable=false)", LOGIN_CLOSED)]
-    Closed,
+    #[error("this login can't be used here (retryable=false)")]
+    Unusable,
     #[error(transparent)]
     Signing(VmLoginError),
     #[error("no shared exec scope with runner bearer (retryable=false)")]
@@ -109,10 +107,8 @@ enum Problem {
 
 #[derive(Debug, Error)]
 enum RunnerFailure {
-    #[error("secret-denied (retryable=false)")]
-    Denied,
-    #[error("{} (retryable=false)", LOGIN_CLOSED)]
-    Closed,
+    #[error("{0} (retryable=false)")]
+    Refused(String),
     #[error("{}", .0.failure)]
     Resolution(#[from] SecretResolutionError),
     #[error("use a runner bearer (retryable=false)")]
@@ -126,8 +122,7 @@ enum RunnerFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LoginAccess {
     Open,
-    Closed,
-    Unlisted,
+    Refused,
 }
 
 #[derive(Debug, Default)]
@@ -138,16 +133,12 @@ pub(super) struct Failures {
 
 impl Failures {
     pub(super) fn check(
-        runner: LoginAccess,
+        runner: Option<String>,
         slots: &[VmPrecondition],
         mut access: impl FnMut(&VmPrecondition) -> LoginAccess,
     ) -> Self {
         let mut failures = Self {
-            runner: match runner {
-                LoginAccess::Open => None,
-                LoginAccess::Closed => Some(RunnerFailure::Closed),
-                LoginAccess::Unlisted => Some(RunnerFailure::Denied),
-            },
+            runner: runner.map(RunnerFailure::Refused),
             ..Self::default()
         };
         if slots.is_empty() {
@@ -173,8 +164,7 @@ impl Failures {
             }
             let problem = match access(slot) {
                 LoginAccess::Open => continue,
-                LoginAccess::Closed => Problem::Closed,
-                LoginAccess::Unlisted => Problem::Denied,
+                LoginAccess::Refused => Problem::Unusable,
             };
             failures.slots.entry(problem).or_default().push(index);
         }

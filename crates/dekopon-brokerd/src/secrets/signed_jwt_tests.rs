@@ -837,6 +837,8 @@ fn vm_component() -> Vec<u8> {
         ]}
     })
     .to_string();
+    let help =
+        json!({"outcome":"rendered","stdout":"Usage: ssh\n","stderr":"","status":0}).to_string();
     let create_uri = format!("https://{RUNNER}/prefix/v1/sessions");
     let exec_uri = format!("{create_uri}/{SESSION}/exec");
     let create = r#"{"profile":"fixture","name":"default"}"#;
@@ -854,6 +856,7 @@ fn vm_component() -> Vec<u8> {
         (proposal.len() as u32).to_le_bytes(),
     ]
     .concat());
+    let help_ptr = hex(&[6144_u32.to_le_bytes(), (help.len() as u32).to_le_bytes()].concat());
     let header = hex(&[
         5332_u32.to_le_bytes(),
         12_u32.to_le_bytes(),
@@ -896,6 +899,7 @@ fn vm_component() -> Vec<u8> {
         (import "host" "stdout" (func $stdout (result i32)))
         (import "host" "write" (func $write (param i32 i32 i32 i32)))
         (data (i32.const 0) "{manifest_ptr}{proposal_ptr}")
+        (data (i32.const 24) "{help_ptr}")
         (data (i32.const 256) "{manifest}")
         (data (i32.const 2048) "{proposal}")
         (data (i32.const 4096) "{create_uri}")
@@ -906,8 +910,10 @@ fn vm_component() -> Vec<u8> {
         (data (i32.const 5312) "{header}")
         (data (i32.const 5332) "content-type")
         (data (i32.const 5350) "application/json")
+        (data (i32.const 6144) "{help}")
         (func (export "describe") (result i32) i32.const 0)
-        (func (export "run-command") (param i32 i32 i32) (result i32) i32.const 8)
+        (func (export "run-command") (param i32 i32 i32) (result i32)
+            i32.const 24 i32.const 8 local.get 0 i32.load offset=4 i32.const {help_flag_len} i32.eq select)
         (func (export "invoke") (param i32 i32 i32 i32) (result i32)
             i32.const 5120 i32.const 4 i32.const 4096 i32.const {create_uri_len}
             i32.const 5312 i32.const 1 i32.const 4608 i32.const {create_len} i32.const 5504 call $send
@@ -928,10 +934,88 @@ fn vm_component() -> Vec<u8> {
 )"#,
         manifest = hex(manifest.as_bytes()), proposal = hex(proposal.as_bytes()),
         create_uri = hex(create_uri.as_bytes()), exec_uri = hex(exec_uri.as_bytes()),
+        help = hex(help.as_bytes()), help_flag_len = "--help".len(),
         create = hex(create.as_bytes()), exec = hex(exec.as_bytes()),
         create_uri_len = create_uri.len(), exec_uri_len = exec_uri.len(),
         create_len = create.len(), exec_len = exec.len(),
     )).unwrap()
+}
+
+async fn typed_help(broker: &Broker) -> String {
+    let attestation = Attestation::for_subject(
+        AttestedSubject::one(subject("u123")).unwrap(),
+        "agent".parse().unwrap(),
+    );
+    let gateway = AuthenticatedContext::new(
+        "gateway".parse().unwrap(),
+        Actor::Service {
+            principal: "gateway".parse().unwrap(),
+        },
+    )
+    .unwrap();
+    let outcome = broker
+        .run_command(
+            &gateway,
+            Some(&AttestorGrant { namespaces: None }),
+            Some(&attestation),
+            "ssh",
+            &["--help".into()],
+            false,
+        )
+        .await
+        .unwrap();
+    let CommandRunOutcome::Rendered { stdout, .. } = outcome else {
+        panic!("expected the help page")
+    };
+    stdout
+}
+
+#[tokio::test]
+async fn help_says_which_sites_a_vm_login_is_for_and_shows_no_other_persons_runner() {
+    let directory = tempfile::tempdir().unwrap();
+    let exact = vm_broker(
+        directory.path(),
+        UNREACHABLE_JWKS,
+        &format!(
+            r#"@id("one-site") forbid(principal, action == Dekopon::Action::"secret.use",
+                resource == Dekopon::Secret::"{SECOND_PERSONA}");"#
+        ),
+    )
+    .await
+    .0;
+    let family_directory = tempfile::tempdir().unwrap();
+    let family = family_broker(family_directory.path(), UNREACHABLE_JWKS)
+        .await
+        .0;
+    let row = |secret: &str, use_it: &str| {
+        let width = RUNNER_DRN.len().max(PERSONA.len());
+        format!("  {secret:<width$}  {use_it}\n")
+    };
+    let runner = format!("used when you name none    POST {RUNNER}/prefix/v1/sessions");
+    let mine = format!(
+        "Usage: ssh\nLogins you hold for `ssh`. The broker sends them; you never see a key.\n{}",
+        row(RUNNER_DRN, &runner)
+    );
+    assert_eq!(
+        typed_help(&exact).await,
+        format!(
+            "{mine}{}",
+            row(
+                PERSONA,
+                "put in a VM when it starts, for https://alpha.example.test"
+            )
+        )
+    );
+    let page = typed_help(&family).await;
+    assert!(page.starts_with(&mine), "{page}");
+    assert!(
+        page.contains(&row(
+            PERSONA,
+            "put in a VM when it starts, for one site of https://*.site.example"
+        )),
+        "{page}"
+    );
+    assert!(!page.contains(SECOND_RUNNER), "{page}");
 }
 
 #[tokio::test]
@@ -1257,7 +1341,7 @@ async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
     assert_eq!(result.outcome, InvocationOutcome::Denied);
     assert_eq!(
         result.detail.unwrap().message,
-        "admin: this login isn't open to the person asking (retryable=false)"
+        "admin: this login can't be used here (retryable=false)"
     );
     assert!(stdout.is_empty());
     let (result, _) = boot(&broker, "u123", SECOND_RUNNER, |slots| {
@@ -1267,7 +1351,7 @@ async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
     assert_eq!(result.outcome, InvocationOutcome::Denied);
     assert_eq!(
         result.detail.unwrap().message,
-        "runner bearer: this login isn't open to the person asking (retryable=false); site: duplicate slot (retryable=false); site: this login isn't open to the person asking (retryable=false)"
+        "runner bearer: drn:secret:login/other-runner can't be used here. Leave out --secret: this chat has a login for ssh (retryable=false); site: duplicate slot (retryable=false); site: this login can't be used here (retryable=false)"
     );
     let (long, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
         slots.clear();
@@ -1282,7 +1366,7 @@ async fn a_denied_bearer_or_login_and_duplicate_slots_stop_before_signing() {
     .await;
     assert_eq!(
         long.detail.unwrap().message,
-        "this login isn't open to the person asking (retryable=false): #1-#200"
+        "this login can't be used here (retryable=false): #1-#200"
     );
     assert!(transport.requests().is_empty());
     assert!(server.recorded().is_empty());
@@ -1323,7 +1407,7 @@ async fn invalid_or_duplicate_slots_and_a_foreign_bearer_each_block_an_otherwise
     assert_eq!(foreign.outcome, InvocationOutcome::Denied);
     assert_eq!(
         foreign.detail.unwrap().message,
-        "runner bearer: this login isn't open to the person asking (retryable=false)"
+        "runner bearer: drn:secret:login/other-runner can't be used here. Leave out --secret: this chat has a login for ssh (retryable=false)"
     );
     let (unknown, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
         slots[1].secret = "drn:secret:login/nowhere".parse().unwrap();
@@ -1331,7 +1415,7 @@ async fn invalid_or_duplicate_slots_and_a_foreign_bearer_each_block_an_otherwise
     .await;
     assert_eq!(
         unknown.detail.unwrap().message,
-        "admin: secret-denied (retryable=false)"
+        "admin: this login can't be used here (retryable=false)"
     );
     for (name, reason) in [
         ("site", "site: duplicate slot (retryable=false)"),
