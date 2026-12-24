@@ -2,12 +2,16 @@
     clippy::disallowed_types,
     reason = "tests record calls in a plain lock; production sites carry their own expectation"
 )]
-use std::{num::NonZeroU8, sync::Barrier};
+use std::{
+    num::NonZeroU8,
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
 
 use dekopon_process::{CancelHandle, CancelSignal, ExitCode, Limits, TreeContext};
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, CommandProposal, HeldCommit, Interpreter, RunCall,
-    RunResult, Settle, Streams,
+    CapabilityCallResult, CapabilityInvoker, CommandProposal, HeldCommit, Interpreter, Kept,
+    RunCall, RunResult, Settle, Streams,
 };
 use dekopon_test_support::shell_threads;
 use parking_lot::Mutex;
@@ -17,7 +21,7 @@ struct StopDuringCall {
     signal: CancelSignal,
     calls: Mutex<Vec<String>>,
     settled: Mutex<Vec<Settle>>,
-    both: Barrier,
+    arrived: AtomicU32,
 }
 
 impl StopDuringCall {
@@ -28,7 +32,16 @@ impl StopDuringCall {
             signal,
             calls: Mutex::default(),
             settled: Mutex::default(),
-            both: Barrier::new(2),
+            arrived: AtomicU32::new(0),
+        }
+    }
+
+    fn meet(&self) {
+        self.arrived.fetch_add(1, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.arrived.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "the other stage never called");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -55,7 +68,7 @@ impl CapabilityInvoker for StopDuringCall {
         let result = match verb.as_str() {
             "cut" | "both" => {
                 if verb == "both" {
-                    self.both.wait();
+                    self.meet();
                 }
                 self.stop.cancel();
                 return RunResult::Uncertain(denied("it may have completed"));
@@ -76,7 +89,10 @@ impl CapabilityInvoker for StopDuringCall {
             "warned" => CapabilityCallResult::SucceededWithStderr("rate limit near\n".to_owned()),
             _ => CapabilityCallResult::Succeeded,
         };
-        self.stop.cancel();
+        match verb.as_str() {
+            "commit-cut" | "commit-done" | "held-first" => {}
+            _ => self.stop.cancel(),
+        }
         RunResult::Invoked {
             capability: "gh.issues.comment".to_owned(),
             input: serde_json::json!({}),
@@ -91,10 +107,22 @@ impl CapabilityInvoker for StopDuringCall {
         streams: Streams,
         tree: &TreeContext,
     ) -> (RunResult, Option<HeldCommit<'_>>) {
-        let held = (call.argv[0].to_string() == "held").then(|| {
-            HeldCommit::new(|settle| {
+        let verb = call.argv[0].to_string();
+        let held = matches!(
+            verb.as_str(),
+            "held" | "held-first" | "commit-cut" | "commit-done"
+        )
+        .then(|| {
+            HeldCommit::new(move |settle| {
                 self.settled.lock().push(settle);
-                CapabilityCallResult::Succeeded
+                self.stop.cancel();
+                if verb == "commit-cut" {
+                    CapabilityCallResult::Denied {
+                        reason: "it may have saved".to_owned(),
+                    }
+                } else {
+                    CapabilityCallResult::Succeeded
+                }
             })
         });
         (self.run(call, streams, tree), held)
@@ -117,11 +145,15 @@ fn a_call_that_ends_as_the_script_is_stopped_says_how_it_ended() {
         ("gh post", "gh.issues.comment: completed"),
         (
             "echo note | gh held",
-            "gh.issues.comment: stopped before it saved; nothing was written",
+            "gh.issues.comment: stopped before its file was saved",
         ),
         (
             "gh both | gh both",
             "gh: it may have completed\ngh: it may have completed",
+        ),
+        (
+            "printf pending; gh cut",
+            "pending\ngh: it may have completed",
         ),
     ] {
         let invoker = StopDuringCall::new();
@@ -155,5 +187,65 @@ fn nothing_after_the_stopped_call_runs_and_no_redirect_hides_it() {
             "{script}"
         );
         assert_eq!(*invoker.calls.lock(), ["cut"], "{script}");
+    }
+}
+
+#[test]
+fn a_stop_during_a_piped_writes_commit_reports_it_past_a_redirect_and_ends_the_script() {
+    for (verb, said) in [
+        ("commit-cut", "gh.issues.comment: it may have saved"),
+        ("commit-done", "gh.issues.comment: completed"),
+    ] {
+        for script in [
+            format!("echo note | gh {verb} 2>/dev/null; gh later"),
+            format!("{{ echo note | gh {verb}; gh later; }} >/dev/null 2>&1 || gh later"),
+        ] {
+            let invoker = StopDuringCall::new();
+            let outcome =
+                Interpreter::new(Limits::default(), shell_threads()).run(&script, &invoker);
+            assert_eq!(
+                outcome.output,
+                format!("{said}\ndekopon-shell: script cancelled"),
+                "{script}"
+            );
+            assert_eq!(*invoker.settled.lock(), [Settle::Commit], "{script}");
+            assert_eq!(*invoker.calls.lock(), [verb], "{script}");
+        }
+    }
+}
+
+#[test]
+fn a_held_write_whose_producer_runs_out_of_time_is_reported_unsaved() {
+    let invoker = StopDuringCall::new();
+    let limits = Limits {
+        timeout: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let outcome = Interpreter::new(limits, shell_threads())
+        .run("sleep 300 | gh held-first 2>/dev/null", &invoker);
+    assert_eq!(
+        outcome.output,
+        "gh.issues.comment: stopped before its file was saved\ndekopon-shell: script exceeded its 1000ms deadline"
+    );
+    assert!(invoker.settled.lock().is_empty());
+}
+
+#[test]
+fn a_cut_output_keeps_the_stopped_call_once_under_every_strategy() {
+    let long = r#"awk 'BEGIN { for (i = 0; i < 3000; i++) printf "%033d\n", i }'; gh"#;
+    for (name, strategy) in dekopon_core::tool_output::builtins() {
+        for (verb, said) in [
+            ("cut", "\ngh: it may have completed"),
+            ("exited", "\ngh.issues.comment: exited 1: HTTP 422: locked"),
+        ] {
+            let outcome = Interpreter::new(Limits::default(), shell_threads())
+                .with_tool_output(std::sync::Arc::new(strategy.clone()))
+                .run(&format!("{long} {verb}"), &StopDuringCall::new());
+            let (preview, _) = outcome
+                .whole
+                .expect("the output is cut")
+                .settle(Kept::Nowhere);
+            assert_eq!(preview.matches(said).count(), 1, "{name}: {preview}");
+        }
     }
 }

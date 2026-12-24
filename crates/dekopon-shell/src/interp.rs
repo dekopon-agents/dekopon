@@ -400,6 +400,18 @@ impl Fed {
             ))),
         }
     }
+
+    fn abandon(self) {
+        match self {
+            Self::Unstarted(error) => dekopon_core::warn_event!(
+                event: "shell_stdin_feeder_unstarted",
+                class: error.kind(),
+                error: &error,
+                errno = error.raw_os_error()
+            ),
+            Self::Unpiped | Self::Joined(_) => {}
+        }
+    }
 }
 
 struct StageSetup {
@@ -951,9 +963,9 @@ fn conclude(
                     let targets = std::mem::take(&mut evaluator.jobs.targets);
                     evaluator.collect_finished_jobs(targets);
                 }
-                for call in std::mem::take(&mut evaluator.stopped_calls) {
-                    evaluator.output.push_block(&call);
-                }
+                evaluator
+                    .output
+                    .push_stopped(&std::mem::take(&mut evaluator.stopped_calls));
                 match (execution, limit) {
                     (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
                     (Execution::Root, _) | (Execution::Foreground(_), None) => {
@@ -2067,15 +2079,7 @@ impl<'a> Evaluator<'a> {
             self.collect_waited(ready, executed.as_ref().err())?;
         }
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
-        let executed = executed.inspect_err(|error| {
-            // A fatal stage abandons the write without sending a settlement frame.
-            if let TailHold::Held(held) = &tail {
-                let status = telemetry::fatal_exit_code(error);
-                held.span.record("shell.command.exit_code", status.get());
-                held.span.record("outcome", telemetry::fatal_outcome(error));
-                self.counters.record_status(status);
-            }
-        })?;
+        let executed = self.end_held(&tail, executed)?;
         let mut last = match executed {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
             Executed::Result(result) => result,
@@ -2102,6 +2106,30 @@ impl<'a> Evaluator<'a> {
         self.emit(last)?;
         drop(last_trace);
         Ok((status, None))
+    }
+
+    fn end_held(
+        &mut self,
+        tail: &TailHold<'_>,
+        executed: Result<Executed, FatalError>,
+    ) -> Result<Executed, FatalError> {
+        let held = match tail {
+            TailHold::Held(held) => held,
+            TailHold::Off | TailHold::Armed => return executed,
+        };
+        let stopped = self.budget.check_deadline();
+        executed
+            .and_then(|executed| Ok(stopped.map(|()| executed)?))
+            .inspect_err(|error| {
+                // A fatal stage abandons the write without sending a settlement frame.
+                if stopped.is_err() {
+                    self.stopped_calls.push(unsaved(&held.capability));
+                }
+                let status = telemetry::fatal_exit_code(error);
+                held.span.record("shell.command.exit_code", status.get());
+                held.span.record("outcome", telemetry::fatal_outcome(error));
+                self.counters.record_status(status);
+            })
     }
 
     fn join_stages(&mut self, running: Vec<Stage<'_>>) -> Vec<Result<StageOutcome, StageFailure>> {
@@ -3546,8 +3574,10 @@ impl<'a> Evaluator<'a> {
         let (result, held) = result;
         let stopped = self.budget.check_deadline().err();
         if stopped.is_some() {
-            self.stopped_calls
-                .push(stopped_call(&capability, &result, held.is_some()));
+            self.stopped_calls.push(match (&result, &held) {
+                (crate::RunResult::Invoked { capability, .. }, Some(_)) => unsaved(capability),
+                (result, _) => stopped_call(&capability, result),
+            });
         }
         let result = match result {
             crate::RunResult::Invoked {
@@ -3565,6 +3595,7 @@ impl<'a> Evaluator<'a> {
             }
         };
         if let Some(limit) = stopped {
+            fed.abandon();
             return Err(limit.into());
         }
         if let (Some(slot), Some(reader)) = (self.stdin.last_mut(), fed.settle(&capability)?) {
@@ -3639,15 +3670,26 @@ impl<'a> Evaluator<'a> {
             span,
         } = held;
         let upstream = producers.iter().all(|stage| *stage == ExitCode::SUCCESS);
-        let result = commit.settle(if upstream {
+        let settle = if upstream {
             crate::Settle::Commit
         } else {
             crate::Settle::Discard
-        });
+        };
+        let result = commit.settle(settle);
         last.status = ExitCode::from(&result);
         span.record("shell.command.exit_code", last.status.get());
         span.record("outcome", telemetry::outcome_label(last.status));
         self.counters.record_status(last.status);
+        if let Err(limit) = self.budget.check_deadline() {
+            self.stopped_calls.push(match (settle, &result) {
+                (crate::Settle::Discard, _) => unsaved(&capability),
+                (crate::Settle::Commit, CapabilityCallResult::Denied { reason }) => {
+                    format!("{capability}: {reason}")
+                }
+                (crate::Settle::Commit, result) => ended_call(&capability, result),
+            });
+            return Err(limit.into());
+        }
 
         // Resolve and open redirects once, at command start. Only the late diagnostics
         // arrive here, after the producers have joined and the broker has replied.
@@ -5912,23 +5954,27 @@ fn denied(capability: &str, reason: &str) -> String {
     format!("{capability}: denied: {reason}")
 }
 
-fn stopped_call(word: &str, result: &crate::RunResult, held: bool) -> String {
+fn unsaved(capability: &str) -> String {
+    format!("{capability}: stopped before its file was saved")
+}
+
+fn stopped_call(word: &str, result: &crate::RunResult) -> String {
     use crate::RunResult;
-    let (name, result) = match result {
-        RunResult::Invoked { capability, .. } if held => {
-            return format!("{capability}: stopped before it saved; nothing was written");
-        }
+    match result {
         RunResult::Returned(CapabilityCallResult::Denied { reason }) => {
-            return format!("{word}: did not run: {reason}");
+            format!("{word}: did not run: {reason}")
         }
         RunResult::Uncertain(CapabilityCallResult::Denied { reason }) => {
-            return format!("{word}: {reason}");
+            format!("{word}: {reason}")
         }
         RunResult::Invoked {
             capability, result, ..
-        } => (capability.as_str(), result),
-        RunResult::Returned(result) | RunResult::Uncertain(result) => (word, result),
-    };
+        } => ended_call(capability, result),
+        RunResult::Returned(result) | RunResult::Uncertain(result) => ended_call(word, result),
+    }
+}
+
+fn ended_call(name: &str, result: &CapabilityCallResult) -> String {
     match result {
         CapabilityCallResult::Succeeded => format!("{name}: completed"),
         CapabilityCallResult::SucceededWithStderr(stderr) => {

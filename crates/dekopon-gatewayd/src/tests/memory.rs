@@ -3762,52 +3762,41 @@ async fn unanswered_write(directory: &Path) -> (ResolvedBroker, Arc<HeldRun>) {
     (broker, write)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_script_names_the_command_that_may_have_gone_through() {
-    for script in [
-        "probe save note-1",
-        "probe save note-1 2>/dev/null",
-        "probe save note-1 2>&1 | tail -n 1",
-        "{ probe save note-1 | cat; } >/dev/null 2>&1",
-    ] {
-        let directory = temporary();
-        let journal = temporary();
-        let (broker, write) = unanswered_write(directory.path()).await;
-        let vendor = vendor(vec![
-            router_call("cut-off", script),
-            router_answer("recalled"),
-        ])
-        .await;
-        let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
-        let route = router_route(window());
-        stop_first_turn(
-            &runner,
-            &route,
-            message("save a note"),
-            write.reached.notified(),
-        )
-        .await
-        .await
-        .unwrap();
-        write.release.notify_one();
-        run_session(
-            runner,
-            route,
-            message("go on"),
-            Arc::new(RecordingDriver::default()),
-        )
-        .await;
-        assert_eq!(
-            replayed_output(&vendor, script),
-            "probe: stopped while running; it may have completed\ndekopon-shell: script cancelled\n[exit code: 130]",
-            "{script}"
-        );
-    }
+const LONG_THEN_SAVE: &str =
+    r#"awk 'BEGIN { for (i = 0; i < 3000; i++) printf "%033d\n", i }'; probe save note-1"#;
+
+async fn next_turn_after_a_stopped_write(script: &str, strategy: &str) -> String {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, write) = unanswered_write(directory.path()).await;
+    let vendor = vendor(vec![
+        router_call("cut-off", script),
+        router_answer("recalled"),
+    ])
+    .await;
+    let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
+    let mut route = router_route(window());
+    route.tool_output = Arc::new(dekopon_core::tool_output::builtins()[strategy].clone());
+    stop_first_turn(&runner, &route, message("save a note"), async {
+        tokio::time::timeout(Duration::from_secs(20), write.reached.notified())
+            .await
+            .expect("the write reaches the broker");
+    })
+    .await
+    .await
+    .unwrap();
+    write.release.notify_one();
+    run_session(
+        runner,
+        route,
+        message("go on"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    replayed_output(&vendor, script)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_script_out_of_time_names_the_command_that_may_have_gone_through() {
-    let script = "probe save note-1";
+async fn next_request_after_a_write_out_of_time(script: &str, strategy: &str) -> String {
     let directory = temporary();
     let journal = temporary();
     let (broker, _write) = unanswered_write(directory.path()).await;
@@ -3818,7 +3807,8 @@ async fn a_script_out_of_time_names_the_command_that_may_have_gone_through() {
     .await;
     let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
     let mut route = router_route(window());
-    route.script_timeout = Duration::from_millis(500);
+    route.tool_output = Arc::new(dekopon_core::tool_output::builtins()[strategy].clone());
+    route.script_timeout = Duration::from_secs(2);
     run_session(
         runner,
         route,
@@ -3826,10 +3816,50 @@ async fn a_script_out_of_time_names_the_command_that_may_have_gone_through() {
         Arc::new(RecordingDriver::default()),
     )
     .await;
+    replayed_output(&vendor, script)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_script_names_the_command_that_may_have_gone_through() {
+    for script in [
+        "probe save note-1",
+        "probe save note-1 2>/dev/null",
+        "probe save note-1 2>&1 | tail -n 1",
+        "{ probe save note-1 | cat; } >/dev/null 2>&1",
+    ] {
+        assert_eq!(
+            next_turn_after_a_stopped_write(script, "codex").await,
+            "probe: stopped while running; it may have completed\ndekopon-shell: script cancelled\n[exit code: 130]",
+            "{script}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_out_of_time_names_the_command_that_may_have_gone_through() {
     assert_eq!(
-        replayed_output(&vendor, script),
-        "probe: stopped while running; it may have completed\ndekopon-shell: script exceeded its 500ms deadline\n[exit code: 124]"
+        next_request_after_a_write_out_of_time("probe save note-1", "codex").await,
+        "probe: stopped while running; it may have completed\ndekopon-shell: script exceeded its 2000ms deadline\n[exit code: 124]"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn output_cut_to_its_beginning_still_names_the_command_that_may_have_gone_through() {
+    let said =
+        "\n</persisted-output>\nprobe: stopped while running; it may have completed\n[incomplete: ";
+    for (output, exit) in [
+        (
+            next_turn_after_a_stopped_write(LONG_THEN_SAVE, "claude").await,
+            "\n[exit code: 130]",
+        ),
+        (
+            next_request_after_a_write_out_of_time(LONG_THEN_SAVE, "claude").await,
+            "\n[exit code: 124]",
+        ),
+    ] {
+        assert!(output.contains(said), "{output}");
+        assert!(output.ends_with(exit), "{output}");
+    }
 }
 
 struct StoppedAtBuild {

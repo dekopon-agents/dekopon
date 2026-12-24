@@ -1541,7 +1541,7 @@ impl BrokerLeg {
                 reason: "the broker may already have published this write. Verify the file before retrying".to_owned(),
             },
             None => CapabilityCallResult::Denied {
-                reason: "script-cancelled".to_owned(),
+                reason: "stopped before its file was saved".to_owned(),
             },
             Some(Err(error)) => match run_failure(error) {
                 dekopon_shell::RunResult::Invoked { result, .. }
@@ -2948,7 +2948,7 @@ mod tests {
                     resume.send(()).unwrap();
                     assert!(
                         matches!(run.await.unwrap(), CapabilityCallResult::Denied {reason}
-                        if reason == "script-cancelled")
+                        if reason == "stopped before its file was saved")
                     );
                     assert!(
                         stream.read_frame::<RequestEnvelope>(limits).await.is_err(),
@@ -2956,6 +2956,55 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_script_stopped_while_its_piped_write_commits_says_it_may_be_published() {
+            use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, RunOutcome};
+
+            let directory = private_broker_directory();
+            let socket = directory.path().join("broker.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let (handle, signal) = CancelSignal::pair();
+            let mut leg = leg_with(&socket, None).with_cancel_signal(signal);
+            leg.command_words.insert("probe".to_owned());
+            let run = tokio::task::spawn_blocking(move || {
+                dekopon_shell::Interpreter::new(
+                    Limits::default(),
+                    dekopon_test_support::shell_threads(),
+                )
+                .run("echo note | probe 2>/dev/null; echo later", &leg)
+            });
+            let limits = FrameLimits::default();
+            let _stream = tokio::time::timeout(Duration::from_secs(20), async {
+                let mut stream = DescriptorStream::new(listener.accept().await.unwrap().0);
+                stream.read_frame::<RequestEnvelope>(limits).await.unwrap();
+                let held = ResponseEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    response: BrokerResponse::Ran {
+                        outcome: RunOutcome::Held {
+                            capability: CAPABILITY.parse().unwrap(),
+                            input: json!({}),
+                            secret_use: None,
+                            usage: None,
+                        },
+                    },
+                };
+                stream.write_frame(&held, &[], limits).await.unwrap();
+                let (request, _) = stream.read_frame::<RequestEnvelope>(limits).await.unwrap();
+                assert!(matches!(request.request, BrokerRequest::Settle { .. }));
+                stream
+            })
+            .await
+            .expect("the write is held, then committed");
+            handle.cancel();
+            assert_eq!(
+                run.await.unwrap().output,
+                format!(
+                    "{CAPABILITY}: the broker may already have published this write. Verify the file before retrying\ndekopon-shell: script cancelled"
+                )
+            );
         }
 
         #[tokio::test(flavor = "multi_thread")]
