@@ -4208,8 +4208,8 @@ fn user_mentions(raw: &str) -> impl Iterator<Item = &str> {
 }
 
 fn mentions_another_user(raw: &str, bot: Option<&str>) -> bool {
-    let body = if let Some((body, footer)) = raw.trim_end().rsplit_once('\n')
-        && let Some(mention) = footer.strip_prefix("*Sent using* <@")
+    let body = if let Some((body, mention)) = raw.trim_end().rsplit_once("*Sent using* <@")
+        && body.ends_with(char::is_whitespace)
         && let Some(inner) = mention.strip_suffix('>')
         && !inner.contains(['<', '>'])
     {
@@ -9290,6 +9290,14 @@ mod driver_tests {
             ("ask <@UAPP>\n*Sent using* <@UAPP|connector>", None),
             ("done\n*Sent using* <@UAPP|connector> <@UOTHER>", None),
             ("*Sent using* <@UOTHER|other>\nplease review", None),
+            ("done *Sent using* <@UAPP>", Some((false, true))),
+            (
+                "first line\nsecond line. *Sent using* <@UAPP>",
+                Some((false, true)),
+            ),
+            ("thanks <@UOTHER> *Sent using* <@UAPP>", None),
+            ("done *Sent using* <@UAPP> <@UOTHER>", None),
+            ("done*Sent using* <@UAPP>", None),
         ];
         for (index, (text, expected)) in rows.into_iter().enumerate() {
             let event = json!({
