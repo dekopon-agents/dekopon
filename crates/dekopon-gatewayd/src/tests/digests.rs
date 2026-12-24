@@ -656,7 +656,6 @@ impl QuietGateway {
             receiver,
             async move { drop(stopped.await) },
             Duration::from_secs(1),
-            crate::collection::Collector::new(&[], 4),
         ));
         Self {
             serving,

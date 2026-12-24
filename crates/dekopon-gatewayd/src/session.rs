@@ -639,14 +639,14 @@ impl Mailbox {
         if !turn.cancellation.running() {
             return Taken::Sealed(Seal::Stopped);
         }
-        self.line.retain(|part| {
+        self.line.retain_mut(|part| {
             let withdrawn = match part.plan.voice {
                 // Its message is a copy of the turn's opening, which can be a stopped job's question.
                 Voice::Mail => false,
                 Voice::Said(_) | Voice::Result | Voice::Fact => part.message.message_id.withdrawn(),
             };
             if withdrawn {
-                crate::collection::disposition(&part.message.receive_span, "stopped");
+                part.receipts.stopped();
             }
             !withdrawn
         });
@@ -1087,6 +1087,7 @@ impl SessionGate {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn max_concurrent(&self) -> usize {
         self.permits.capacity()
     }
@@ -1415,9 +1416,7 @@ impl Mailbox {
                 if followup.plan.starts().is_none() {
                     crate::collection::disposition(&followup.message.receive_span, "stopped");
                 }
-                for receipt in followup.receipts.spans.drain(..) {
-                    crate::collection::disposition(&receipt, "stopped");
-                }
+                followup.receipts.stopped();
                 outcome.dropped.push(followup);
             } else {
                 self.line.push_back(followup);
@@ -1526,7 +1525,7 @@ impl SessionAdmission {
         message
             .receive_span
             .in_scope(|| crate::collection::record_received(&message));
-        let receipts = Dispositions::new(message.constituents.clone());
+        let receipts = Dispositions::new(vec![message.receive_span.clone()]);
         let plan = Plan::request(route, &mut message);
         if let Some(Holder::Session(mailbox)) =
             self.lease.gate.in_flight.lock().get_mut(&self.lease.key)
@@ -2225,16 +2224,7 @@ pub(crate) fn run_session_serving(
     (serving, asker, delivery): (Serving, Option<Asker>, Option<crate::wake::DeliveryTicket>),
     resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
-    let receipts = match &message.message_id {
-        MessageId::Github(_) => Dispositions::new(vec![message.receive_span.clone()]),
-        MessageId::Native(_)
-        | MessageId::QuestionAnswer(_)
-        | MessageId::Follow(..)
-        | MessageId::Wake { .. }
-        | MessageId::Subagent { .. }
-        | MessageId::Job { .. } => Dispositions::new(message.constituents.clone()),
-    }
-    .with_delivery(delivery);
+    let receipts = Dispositions::new(vec![message.receive_span.clone()]).with_delivery(delivery);
     // Admission runs before the task is spawned, so a later event for this message finds it in
     // the gate instead of racing the task's first poll.
     let span = message_span(&route, &message, &receipts);
@@ -2355,9 +2345,7 @@ fn admit(
     receipts: Dispositions,
     asker: Option<Asker>,
 ) -> Admitting {
-    if message.constituents.is_empty() {
-        crate::collection::record_received(&message);
-    }
+    crate::collection::record_received(&message);
     let liveness = message.liveness.clone();
     let message_kind = message.conversation.kind;
     let attendance = Attendance::of(&message);
@@ -2446,7 +2434,7 @@ async fn execute(
             };
             if can_reply
                 && notice.is_none()
-                && (runner.reply_on_busy || !message.constituents.is_empty())
+                && runner.reply_on_busy
                 && let Some(_reply) = runner.gate.refusal()
             {
                 answer(driver, &message, BUSY_REPLY).await;

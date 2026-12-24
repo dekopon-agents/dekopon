@@ -8,7 +8,7 @@ use crate::{
 use dekopon_agent::prompt::CancellationProbe;
 
 fn admit(gate: &SessionGate, route: &BoundRoute, message: InboundMessage) -> Admit {
-    let receipts = Dispositions::new(message.constituents.clone());
+    let receipts = Dispositions::new(vec![message.receive_span.clone()]);
     gate.admit(route, message, receipts)
 }
 
@@ -349,8 +349,7 @@ fn a_deleted_queued_route_disposes_its_receipt_without_starting_a_turn() {
     let gate = SessionGate::new(1);
     let old = route(model_config());
     let admission = held(&gate, &old);
-    let mut queued = message_from("drn:tel:number::999", "orphan");
-    queued.constituents.push(queued.receive_span.clone());
+    let queued = message_from("drn:tel:number::999", "orphan");
     assert!(matches!(admit(&gate, &old, queued), Admit::Queued));
     assert!(
         admission
@@ -777,6 +776,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
 
 #[tokio::test]
 async fn a_stopped_jobs_question_reaches_no_turn() {
+    let (capture, _guard) = capture_spans();
     let gate = SessionGate::new(1);
     let bound = route(model_config());
     let key = (message("").transport, message("").conversation.key());
@@ -788,11 +788,23 @@ async fn a_stopped_jobs_question_reaches_no_turn() {
         Admit::Steered
     ));
     kill.cancel();
+    let outcomes = || {
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_input_disposition")],
+            )
+            .iter()
+            .filter_map(|event| event.field("outcome").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let before = outcomes().len();
     assert!(matches!(
         gate.seal_or_take(&key, &active.cancellation()),
         crate::session::Taken::Sealed(dekopon_agent::prompt::Seal::Sealed { leftover: 0 })
     ));
     assert!(active.next_or_release().is_none());
+    assert_eq!(outcomes()[before..], ["stopped"]);
 
     let directory = temporary();
     let (broker, mut observed) = stub_broker(directory.path(), Vec::new()).await;
