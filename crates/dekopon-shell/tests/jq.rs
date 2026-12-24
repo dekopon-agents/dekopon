@@ -87,6 +87,62 @@ fn numbers_and_standard_filters_keep_their_json_values() {
 }
 
 #[test]
+fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_written() {
+    worker();
+    for (input, arguments, expected) in [
+        ("10", "'./5'", "2"),
+        ("[2,4]", "add/length", "3"),
+        ("[4]", "'map(-./2)'", "[-2]"),
+        (r#"{"a":4}"#, "'{b:(.a/2)}'", r#"{"b":2}"#),
+        (r#"{"a":4}"#, r#"-r '"n=\(.a/2)"'"#, "n=2"),
+        (r#"{"a":4}"#, r#"-r '"\("\(.a/2)")é\(.a/8)"'"#, "2é0.5"),
+        (r#"{"a2":7}"#, r#"'."a\(4/2)"'"#, "7"),
+        (
+            "[4]",
+            "-r '.[0]/2 | tostring, tojson, @text, @json'",
+            "2\n2\n2\n2",
+        ),
+        (
+            "[4]",
+            r#"-r '@sh "\(.[0]/2)", @base64 "\(.[0]/2)"'"#,
+            "2\nMg==",
+        ),
+        (
+            "[4,3]",
+            "-r 'map(./2) | join(\"-\"), tojson'",
+            "2-1.5\n[2,1.5]",
+        ),
+        ("1e17", "'.+0, .*10'", "100000000000000000\n1e+18"),
+        (
+            "100000000000000018",
+            r#"-r './2, "\(./2)"'"#,
+            "50000000000000010\n50000000000000010",
+        ),
+        ("-0.0", "'., 1.5'", "-0.0\n1.5"),
+        ("100000000000000000000", ".", "1e+20"),
+        ("9007199254740993", ".", "9007199254740993"),
+        (r#"{"v":1.0}"#, "-c .", r#"{"v":1.0}"#),
+        ("1.0", r#"-r '., "\(.)", tojson, .+0'"#, "1.0\n1.0\n1.0\n1"),
+    ] {
+        let outcome = Interpreter::new(Limits::default(), shell_threads())
+            .run(&format!("echo '{input}' | jq {arguments}"), &Invoker);
+        assert_eq!(outcome.output, expected, "{input} | {arguments}");
+        assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_refused_filter_is_quoted_as_it_was_written() {
+    let outcome = filter(r#"1 "\(4/2)""#, json!(null));
+    assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+    assert!(
+        outcome.output.contains("expected nothing near"),
+        "{outcome:?}"
+    );
+    assert!(!outcome.output.contains("@text"), "{outcome:?}");
+}
+
+#[test]
 fn an_empty_filter_result_does_not_supply_a_null_document() {
     let outcome = filter("empty", json!(1));
     assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
@@ -778,7 +834,7 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
             Saying("jq: \"x\""),
         ),
         (
-            "one FILE operand after the filter",
+            "the FILE operands after the filter",
             "echo '{\"a\": 3}' > doc; jq .a doc",
             0,
             Exactly("3"),

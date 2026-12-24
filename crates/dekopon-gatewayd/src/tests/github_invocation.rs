@@ -93,12 +93,11 @@ async fn github_report_claim_requires_a_fresh_prompt_grant_and_never_posts() {
     let mut broker = BrokerFixture::answering(
         directory.path(),
         [
-            ResponseEnvelope::chat_capabilities(vec![], vec![], BTreeMap::new(), None, None),
+            ResponseEnvelope::chat_capabilities(vec![], vec![], BTreeMap::new(), None),
             ResponseEnvelope::chat_capabilities(
                 vec![capability("repo.read")],
                 vec![],
                 BTreeMap::new(),
-                None,
                 Some("repo-principal".parse().unwrap()),
             ),
         ],
@@ -115,6 +114,7 @@ async fn github_report_claim_requires_a_fresh_prompt_grant_and_never_posts() {
             socket_path: broker.socket().to_path_buf(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         Arc::clone(&models),
         4,
@@ -161,7 +161,7 @@ async fn github_report_claim_requires_a_fresh_prompt_grant_and_never_posts() {
 }
 
 #[tokio::test]
-async fn github_unmapped_and_busy_deliveries_never_infer_or_post() {
+async fn github_unmapped_and_waiting_deliveries_never_infer_or_post() {
     let directory = temporary();
     let mut broker = BrokerFixture::answering(
         directory.path(),
@@ -177,6 +177,7 @@ async fn github_unmapped_and_busy_deliveries_never_infer_or_post() {
             socket_path: broker.socket().to_path_buf(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         Arc::clone(&models),
         1,
@@ -193,16 +194,21 @@ async fn github_unmapped_and_busy_deliveries_never_infer_or_post() {
         .gate
         .admit_probe(("other".into(), "other".into()))
         .unwrap();
-    run_session(
-        runner,
+    let waiting = run_session(
+        Arc::clone(&runner),
         github_route(),
-        github_message("owner", "repo", "busy", 7),
+        github_message("owner", "repo", "waiting", 7),
         driver,
-    )
-    .await;
+    );
+    tokio::time::pause();
+    waiting.await;
     assert_eq!(models.requests(), 0);
     let requests = broker.recorded();
-    assert_eq!(requests.len(), 1, "busy never connects to the broker");
+    assert_eq!(
+        requests.len(),
+        1,
+        "a delivery that never got a place never connects to the broker"
+    );
     assert!(matches!(
         requests[0].request,
         BrokerRequest::Capabilities { .. }
@@ -218,7 +224,6 @@ async fn github_model_failure_does_not_post_or_invoke_a_fix() {
             vec![capability("repo.read")],
             vec![],
             BTreeMap::new(),
-            None,
             Some("repo-principal".parse().unwrap()),
         )],
     );
@@ -229,6 +234,7 @@ async fn github_model_failure_does_not_post_or_invoke_a_fix() {
                 socket_path: broker.socket().to_path_buf(),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             Arc::clone(&models),
             1,

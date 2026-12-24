@@ -94,6 +94,8 @@ impl Fixture {
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility: Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
+            sign: None,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".into(),
@@ -197,6 +199,7 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
         received: std::time::Instant::now(),
         conversation: message.conversation.clone(),
         subject: message.subject.name().clone(),
+        user_id: None,
         room: false,
         private_follow: false,
     }));

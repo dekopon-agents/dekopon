@@ -202,7 +202,10 @@ async fn github_webhook_and_local_answers_carry_no_footer() {
     let driver = Arc::new(RecordingDriver::default());
     for target in [
         ReplyTarget::GithubTrace,
-        ReplyTarget::Local { connection: 1 },
+        ReplyTarget::Local {
+            connection: 1,
+            place: Default::default(),
+        },
     ] {
         let mut incoming = message("answer");
         incoming.reply = target;

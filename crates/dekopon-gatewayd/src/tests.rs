@@ -24,9 +24,9 @@ use dekopon_agent::{
     },
 };
 use dekopon_broker_protocol::{
-    Attestation, AvailableCapability, BrokerRequest, BrokerSocketDiscovery, ChatMemorySurface,
-    Conversation, ConversationKind, ConversationKindMatch, ConversationMatch, DescriptorStream,
-    FrameLimits, InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
+    Attestation, AvailableCapability, BrokerRequest, BrokerSocketDiscovery, Conversation,
+    ConversationKind, ConversationKindMatch, ConversationMatch, DescriptorStream, FrameLimits,
+    InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
 };
 use dekopon_config::LocalCatalog;
 use dekopon_core::{AgentId, Subject};
@@ -61,9 +61,9 @@ use crate::{
     progress::{KeepAlive, ProgressDetail, ProgressText},
     routes::{RouteError, RouteProblem, RoutingTable},
     session::{
-        BUSY_REPLY, CancelOutcome, FAILURE_REPLY, ModelCache, ModelFactory, SessionError,
+        CAPACITY_REPLY, CancelOutcome, FAILURE_REPLY, ModelCache, ModelFactory, SessionError,
         SessionGate, SessionRunner, SharedModel, UNAUTHORIZED_REPLY, UNREPORTED_WORK_REPLY,
-        memory_record_outcome_category, model_bearer_token, model_credential, run_session,
+        model_bearer_token, model_credential, run_session,
     },
     transport::{
         AssetFetcher, CancelButton, CancelPress, ChatDriver, ChatTransport, InboundMessage,
@@ -93,6 +93,7 @@ mod config_check;
 mod config_defaults;
 mod config_inspection;
 mod config_refusals;
+mod connect_window;
 mod conversation_store;
 mod delivery_records;
 mod derived_assets;
@@ -120,6 +121,7 @@ mod grant_holds;
 mod group_turns;
 mod help;
 mod history_replay;
+mod job_turn_liveness;
 #[path = "tests/jobs_burn_in.rs"]
 mod jobs_burn_in;
 #[path = "tests/jobs_e2e.rs"]
@@ -135,7 +137,9 @@ mod local_transport;
 #[path = "tests/lost_task.rs"]
 mod lost_task;
 mod mail;
+mod mail_count;
 mod mail_who;
+mod main_box_stop;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
 mod memory_continuity;
@@ -173,11 +177,13 @@ mod session_answers;
 mod session_cancel;
 mod shared_history;
 mod slack_agent_status;
+mod slack_card;
 mod slack_delivery;
 mod slack_downloads;
 mod slack_follow_route;
 mod slack_forwards;
 mod slack_plan;
+mod slack_question_restart;
 mod slack_reactions;
 mod slack_removals;
 mod slack_requests;
@@ -204,10 +210,12 @@ mod text_bounds;
 #[path = "tests/thread_budget.rs"]
 mod thread_budget;
 mod thread_claims;
+mod token_budgets;
 mod transport_config;
 mod transport_startup;
 mod transport_supervision;
 mod voice_notes;
+mod waiting_line;
 #[path = "tests/wakes.rs"]
 mod wakes;
 mod wall_clock_stop;

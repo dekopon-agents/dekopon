@@ -6,10 +6,9 @@ use std::{
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -104,7 +103,9 @@ pub(super) async fn routes_with_authored_prompt(
     let mut model = document["models"][0].clone();
     model["name"] = json!("second-model");
     document["models"].as_array_mut().unwrap().push(model);
-    document["routes"][0]["conversation"]["ids"] = json!(["first"]);
+    document["routes"][0]["conversation"] = json!({
+        "kind": ["directMessage", "groupDirectMessage", "channel"], "ids": ["first"]
+    });
     document["routes"].as_array_mut().unwrap().push(json!({
         "transport": "dev",
         "conversation": {"kind": ["directMessage"], "ids": ["second"]},
@@ -165,6 +166,13 @@ async fn response(router: &Router, token: &str, target: &str, duplicate: bool) -
         .unwrap()
 }
 
+pub(crate) fn stores(durable: Option<Arc<crate::store::DurableStore>>) -> Stores {
+    Stores {
+        durable,
+        templates: Arc::new(crate::progress::FooterTemplates::new(8)),
+    }
+}
+
 pub(crate) async fn inspect_config(
     root: &Path,
     generation: CurrentGeneration,
@@ -173,7 +181,7 @@ pub(crate) async fn inspect_config(
     let router = router(
         generation,
         verifier,
-        None,
+        stores(None),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
@@ -205,7 +213,7 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
     let router = router(
         routes().await,
         verifier,
-        None,
+        stores(None),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
@@ -354,8 +362,7 @@ impl SecretResolver for FixtureResolver {
 
 #[tokio::test]
 async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_gateway_route() {
-    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/gateway-control-provider.wasm");
+    let artifact = dekopon_test_support::provider_fixture("gateway-control-provider.wasm");
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -580,7 +587,17 @@ fn assert_inspect_outcome(
             (InvocationOutcome::Failed, Some("provider-failure"))
         }
         Expected::Echo => {
-            assert!(result.evidence.iter().any(|item| item.kind == "http-calls"));
+            let records = capture.events_where(
+                "dekopon_broker::audit",
+                &[
+                    ("audit.event", "broker.execution"),
+                    ("invocation.id", result.invocation.as_str()),
+                ],
+            );
+            assert_eq!(records.len(), 1, "{records:?}");
+            let calls: Vec<serde_json::Value> =
+                serde_json::from_str(records[0].field("http.calls").unwrap()).unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
             (InvocationOutcome::Denied, Some("denied"))
         }
     };
@@ -645,7 +662,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
     let app = router(
         routes().await,
         verifier,
-        None,
+        stores(None),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     )
@@ -705,6 +722,7 @@ async fn mounted_broker(
     pin: LoopbackHttpsPin,
     signer: ConfirmedKey,
 ) -> Broker {
+    dekopon_broker_host::enable_test_component_memoization();
     let capability: CapabilityId = CAPABILITY.parse().unwrap();
     let actor = "alice".parse::<PrincipalId>().unwrap();
     let provider = "gateway-control"
@@ -749,7 +767,6 @@ async fn mounted_broker(
         capability.clone(),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider,
             effect: dekopon_capability::EffectKind::ReadOnly,
             risk: dekopon_core::RiskLevel::Low,
@@ -797,6 +814,7 @@ async fn mounted_broker(
                 capabilities: [capability.clone()].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
+                header: None,
                 allowed_hosts: vec![authority],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {
@@ -848,7 +866,7 @@ impl Subagents {
         let router = router(
             routes().await,
             verifier,
-            None,
+            stores(None),
             crate::session::MailRoom::idle(),
             (Arc::clone(&fixture.live), Arc::clone(&fixture.children)),
         );
@@ -929,6 +947,7 @@ fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
 
 #[tokio::test]
 async fn the_spawn_command_accepts_the_same_effort_levels_as_the_listener() {
+    dekopon_broker_host::enable_test_component_memoization();
     let provider = BrokerProviderRegistry::load(
         [dekopon_test_support::provider_fixture(
             "gateway-control-provider.wasm",
@@ -946,7 +965,7 @@ async fn the_spawn_command_accepts_the_same_effort_levels_as_the_listener() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
-    let parent = fixture.register(&local_claim("writer"), &tree, None);
+    let parent = fixture.register(&local_claim("writer"), &tree);
     let scope = parent_scope("writer", &parent);
     for level in levels.into_iter().chain(["default", "", "HIGH", "unknown"]) {
         let args = [
@@ -1024,7 +1043,7 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
         .set_default();
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
-    let parent = fixture.register(&local_claim("writer"), &tree, None);
+    let parent = fixture.register(&local_claim("writer"), &tree);
     let scope = parent_scope("writer", &parent);
     let advice = "; if that is about the level, try another or leave out --effort";
     for effort in ["none", "max"] {
@@ -1101,7 +1120,7 @@ async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
     let fixture = crate::children::tests::Fixture::new(false, vec![budget], 1).await;
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
-    let reviewer = fixture.register(&local_claim("reviewer"), &tree, None);
+    let reviewer = fixture.register(&local_claim("reviewer"), &tree);
     let scope = parent_scope("reviewer", &reviewer);
     let url = format!("{}{SUBAGENTS_PATH}", listener.origin);
     let request = |method, operation: &str, hash| {
@@ -1196,9 +1215,9 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
     let subagents = Subagents::serve(&fixture).await;
     let long = fixture.tree(Duration::from_secs(60));
     let short = fixture.tree(Duration::from_secs(5));
-    let writer = fixture.register(&local_claim("writer"), &long, None);
-    let reviewer = fixture.register(&local_claim("reviewer"), &long, None);
-    let late = fixture.register(&local_claim("writer"), &short, None);
+    let writer = fixture.register(&local_claim("writer"), &long);
+    let reviewer = fixture.register(&local_claim("reviewer"), &long);
+    let late = fixture.register(&local_claim("writer"), &short);
     let writer_scope = parent_scope("writer", &writer);
 
     assert_eq!(
@@ -1340,7 +1359,7 @@ async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent
     let tree = fixture
         .tree(Duration::from_secs(60))
         .with_cancel(vec![signal]);
-    let writer = fixture.register(&local_claim("writer"), &tree, None);
+    let writer = fixture.register(&local_claim("writer"), &tree);
     let scope = parent_scope("writer", &writer);
 
     let waiting = subagents.spawn(scope.clone(), "local-qwen", "[wait]");
@@ -1385,7 +1404,7 @@ async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_ke
         .unwrap()
         .listen(
             routes().await,
-            None,
+            stores(None),
             crate::session::MailRoom::idle(),
             crate::children::tests::idle(),
             &mut tasks,
@@ -1703,7 +1722,7 @@ async fn a_signed_message_needs_only_its_owners_scope_and_a_steer_interrupts_the
         listener.message(&sender, "1", message.clone()).await,
         (
             409,
-            "the subagent in job 1 has finished; job 1 is still running".into()
+            "the subagent in job 1 has finished or is writing its last reply; job 1 is still running".into()
         )
     );
     job.stop().await;
@@ -1824,7 +1843,7 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
     let child = job.fixture.subagent_of(&parent);
     let nested = job.fixture.subagent_of(&child.scope);
     let tree = job.fixture.tree(Duration::from_secs(60));
-    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
+    let turn = job.fixture.register(&local_claim("writer"), &tree);
     let foreground = job.fixture.subagent_of(&turn.scope);
 
     for (landed, report) in [
@@ -1847,8 +1866,8 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
             assert_eq!(question.message.subject.name(), &child.scope.subject);
             assert!(matches!(
                 &question.message.message_id,
-                MessageId::Subagent { job, agent, .. }
-                    if job.get() == 1 && *agent == child.scope.agent
+                MessageId::Subagent { asker, agent, .. }
+                    if asker.job().get() == 1 && *agent == child.scope.agent
             ));
             question.landed.send(landed).unwrap();
         });
@@ -1914,6 +1933,87 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_ended_subagent_takes_its_question_with_it_and_its_answer_reaches_no_other() {
+    use crate::transport::MessageId;
+
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let mut questions = job.fixture.children.jobs.take_notices();
+    let listener = Subagents::serve(&job.fixture).await;
+    let sender = scope("writer", "second");
+    let (first, second) = (
+        job.fixture.subagent_of(&parent),
+        job.fixture.subagent_of(&parent),
+    );
+    let mut asked = Vec::new();
+    for child in [&first, &second] {
+        let ask = json!({"text":"which release?"});
+        let (reply, question) = tokio::join!(listener.message(&child.scope, "0", ask), async {
+            let question = questions.question().await;
+            question.landed.send(crate::jobs::Landed::NextTurn).unwrap();
+            question.message.message_id
+        });
+        assert_eq!(reply.0, 200);
+        asked.push(question);
+    }
+    let [first_id, second_id] = [0, 1].map(|index| {
+        let MessageId::Subagent { asker, .. } = &asked[index] else {
+            panic!("{} is not a question", asked[index])
+        };
+        *asker
+    });
+    let unknown = dekopon_process::SubagentId::new(second_id.job(), second_id.number() + 1);
+    let withdrawn = || asked.iter().map(|id| id.withdrawn()).collect::<Vec<_>>();
+    assert_eq!(withdrawn(), [false, false]);
+    drop(first);
+    assert_eq!(withdrawn(), [true, false]);
+
+    let answer = json!({"text":"r-7313"});
+    for (to, status, report) in [
+        (
+            first_id,
+            409,
+            format!(
+                "subagent {first_id} has finished or is writing its last reply; job 1 is still running"
+            ),
+        ),
+        (
+            unknown,
+            404,
+            format!(
+                "job 1 has no subagent {unknown}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now"
+            ),
+        ),
+    ] {
+        assert_eq!(
+            listener
+                .message(&sender, &to.to_string(), answer.clone())
+                .await,
+            (status, report)
+        );
+    }
+    let second_address = second_id.to_string();
+    for _ in 0..crate::session::MAILBOX_CAPACITY {
+        assert_eq!(
+            listener
+                .message(&sender, &second_address, answer.clone())
+                .await,
+            (200, format!("subagent {second_id} accepted the message"))
+        );
+    }
+    assert_eq!(
+        listener.message(&sender, &second_address, answer).await,
+        (
+            429,
+            format!(
+                "subagent {second_id} has too many messages waiting; send this again in a moment"
+            )
+        )
+    );
+    drop(second);
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn every_question_is_recorded_with_where_it_landed_or_why_not() {
     let (job, parent) = crate::jobs::tests::Job::with_call().await;
     let mut questions = job.fixture.children.jobs.take_notices();
@@ -1921,7 +2021,7 @@ async fn every_question_is_recorded_with_where_it_landed_or_why_not() {
     let child = job.fixture.subagent_of(&parent);
     let nested = job.fixture.subagent_of(&child.scope);
     let tree = job.fixture.tree(Duration::from_secs(60));
-    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
+    let turn = job.fixture.register(&local_claim("writer"), &tree);
     let foreground = job.fixture.subagent_of(&turn.scope);
     let waiting =
         "the script that started you is waiting for you to finish; put this in your final answer";
@@ -1990,7 +2090,7 @@ async fn the_opening_note_offers_a_question_only_while_an_answer_can_come() {
     let listener = Subagents::serve(&job.fixture).await;
     let child = job.fixture.subagent_of(&parent);
     let tree = job.fixture.tree(Duration::from_secs(60));
-    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
+    let turn = job.fixture.register(&local_claim("writer"), &tree);
     let offered = async |sender: &Scope| {
         assert_eq!(
             listener.spawn(sender.clone(), "local-qwen", "say hi").await,
@@ -2056,7 +2156,9 @@ async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
             .unwrap();
         assert_eq!(result.status().as_u16(), status);
     }
-    for id in ["00", "01", "%30", "%31", "+1", "invalid"] {
+    for id in [
+        "00", "01", "%30", "%31", "+1", "invalid", "0.1", "1.", ".1", "1.0", "1.01", "1.1.1",
+    ] {
         assert_eq!(
             listener
                 .message(&sender, id, json!({"text":"test"}))

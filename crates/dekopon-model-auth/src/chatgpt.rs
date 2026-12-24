@@ -24,7 +24,7 @@ use crate::{
 
 pub use crate::credential::{
     AuthStatus as ChatGptAuthStatus, CredentialExport as ChatGptCredentialExport,
-    LOGIN_REQUEST_TIMEOUT, MemoryStatus, RefreshClient, RefreshOutcome,
+    LOGIN_REQUEST_TIMEOUT, MemoryStatus, RefreshClient, RefreshOutcome, RequestFailure,
 };
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -383,7 +383,9 @@ async fn start_device_login(
         .body(json!({"client_id": CLIENT_ID}).to_string())
         .send()
         .await
-        .map_err(|error| ChatGptError::Request(error.to_string()))?;
+        .map_err(|error| {
+            ChatGptError::Request(RequestFailure::new(&error, DiagnosticSecrets::default()))
+        })?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let body = read_error_body(response, DiagnosticSecrets::default()).await;
@@ -422,7 +424,7 @@ async fn poll_device_login(
     let secrets =
         DiagnosticSecrets::new(Some(&device.user_code)).with_previous(&device.device_auth_id);
     let mut interval = device.interval;
-    let mut transport_failure: Option<String> = None;
+    let mut transport_failure = None;
     while started.elapsed() < DEVICE_LOGIN_TIMEOUT {
         let remaining = DEVICE_LOGIN_TIMEOUT.saturating_sub(started.elapsed());
         tokio::time::sleep(interval.min(remaining)).await;
@@ -447,7 +449,7 @@ async fn poll_device_login(
                     class: "request",
                     error: &error
                 );
-                transport_failure = Some(error.to_string());
+                transport_failure = Some(RequestFailure::new(&error, secrets));
                 interval = backed_off(interval);
                 continue;
             }
@@ -680,7 +682,7 @@ pub enum ChatGptError {
     #[error("ChatGPT credential refresh task failed")]
     RefreshTask(#[source] io::Error),
     #[error("ChatGPT authentication request failed: {0}")]
-    Request(String),
+    Request(RequestFailure),
     #[error("invalid ChatGPT authentication response: {0}")]
     Protocol(String),
     #[error("ChatGPT login failed: {0}")]

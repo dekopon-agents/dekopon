@@ -5,14 +5,17 @@ use dekopon_process::{
     TreeContext,
 };
 mod array;
-use array::Binding;
+use array::{Binding, TextAccess, TextIndex};
 mod case_pattern;
 mod ifs;
 use case_pattern::PatternChar;
 mod file_operand;
 mod nesting;
+mod several_files;
 pub(crate) mod stage_out;
+mod unset;
 use ifs::{Action, Boundary, Ifs, Kind};
+use several_files::{Reading, Several, status_of};
 use stage_out::{Destination, OutputMode, StageOut, WriteTarget};
 
 use std::{
@@ -41,7 +44,10 @@ use crate::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
         Resolution, xargs,
     },
-    job::{Collection, ReturnedFiles, ScriptJobs, Started},
+    job::{
+        Change, Collection, Files, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Writer,
+        WrittenFiles,
+    },
     limits::{Budget, OutputBuffer},
     parser::{
         ParseError, Refusal, expanded_pattern, parse, parse_subscript, pattern_metacharacter,
@@ -107,8 +113,21 @@ enum ParsedStream<'a> {
     Cat(&'a [String]),
     Base64(&'a [String]),
     Lines(builtins::text::lines::Selection),
+    Headed(
+        builtins::text::lines::Selection,
+        builtins::text::lines::Heading<'a>,
+    ),
     Text(builtins::text::stream::Operation),
+    TextIn(
+        &'a builtins::text::stream::Operation,
+        builtins::text::stream::InFile<'a>,
+    ),
     Extra(builtins::text::extra::Operation),
+    WcRow(
+        builtins::text::extra::WcColumns,
+        &'a str,
+        &'a mut builtins::text::extra::WcCounts,
+    ),
     Jq(builtins::jq::Options),
     Awk(builtins::awk::Options),
     Number(&'a mut builtins::misc::LineNumbers),
@@ -129,8 +148,11 @@ impl ParsedStream<'_> {
             Self::Cat(_)
             | Self::Base64(_)
             | Self::Lines(_)
+            | Self::Headed(..)
             | Self::Text(_)
+            | Self::TextIn(..)
             | Self::Extra(_)
+            | Self::WcRow(..)
             | Self::Jq(_)
             | Self::Number(_) => {}
         }
@@ -140,8 +162,19 @@ impl ParsedStream<'_> {
                 builtins::text::lines::run(selection, &mut reader, budget, emit)
                     .map(|()| ExitCode::SUCCESS)
             }
+            Self::Headed(selection, heading) => {
+                builtins::text::lines::run_headed(selection, heading, &mut reader, budget, emit)
+                    .map(|()| ExitCode::SUCCESS)
+            }
             Self::Text(operation) => {
-                builtins::text::stream::run_parsed(operation, &mut reader, budget, emit)
+                builtins::text::stream::run_parsed(&operation, None, &mut reader, budget, emit)
+            }
+            Self::TextIn(operation, file) => {
+                builtins::text::stream::run_parsed(operation, Some(file), &mut reader, budget, emit)
+            }
+            Self::WcRow(columns, name, total) => {
+                builtins::text::extra::wc_row(columns, (name, total), &mut reader, budget, emit)
+                    .map(|()| ExitCode::SUCCESS)
             }
             Self::Extra(operation) => {
                 builtins::text::extra::run_parsed(operation, &mut reader, budget, emit)
@@ -169,13 +202,30 @@ impl ParsedStream<'_> {
         }
     }
 
+    fn failure_status(&self) -> ExitCode {
+        match self {
+            Self::Text(operation) => operation.failure_status(),
+            Self::TextIn(operation, _) => operation.failure_status(),
+            Self::Cat(_)
+            | Self::Base64(_)
+            | Self::Lines(_)
+            | Self::Headed(..)
+            | Self::Extra(_)
+            | Self::WcRow(..)
+            | Self::Jq(_)
+            | Self::Awk(_)
+            | Self::Number(_) => ExitCode::FAILURE,
+        }
+    }
+
     fn slice(&self) -> Vec<String> {
         use builtins::text::lines::Selection;
         match self {
-            Self::Lines(Selection::First(count)) => {
+            Self::Lines(Selection::First(count)) | Self::Headed(Selection::First(count), _) => {
                 vec!["--lines".to_owned(), format!("1:{count}")]
             }
-            Self::Lines(Selection::FirstBytes(count)) => {
+            Self::Lines(Selection::FirstBytes(count))
+            | Self::Headed(Selection::FirstBytes(count), _) => {
                 vec!["--limit".to_owned(), count.to_string()]
             }
             Self::Lines(
@@ -184,10 +234,19 @@ impl ParsedStream<'_> {
                 | Selection::From(_)
                 | Selection::FromByte(_),
             )
+            | Self::Headed(
+                Selection::Last(_)
+                | Selection::LastBytes(_)
+                | Selection::From(_)
+                | Selection::FromByte(_),
+                _,
+            )
             | Self::Cat(_)
             | Self::Base64(_)
             | Self::Text(_)
+            | Self::TextIn(..)
             | Self::Extra(_)
+            | Self::WcRow(..)
             | Self::Jq(_)
             | Self::Awk(_)
             | Self::Number(_) => Vec::new(),
@@ -294,34 +353,36 @@ impl Builtin {
             }
             Self::Cap => return evaluator.run_simple_builtin(builtins::cap::cap, arguments, input),
             Self::Head => builtins::text::lines::head(arguments)
-                .map(|(operation, operand)| (ParsedStream::Lines(operation), operand)),
+                .map(|(selection, files)| Several::Lines(selection).over(files)),
             Self::Tail => builtins::text::lines::tail(arguments)
-                .map(|(operation, operand)| (ParsedStream::Lines(operation), operand)),
-            Self::Grep => builtins::text::stream::grep(arguments)
-                .map(|(operation, operand)| (ParsedStream::Text(operation), operand)),
+                .map(|(selection, files)| Several::Lines(selection).over(files)),
+            Self::Grep => builtins::text::stream::grep(arguments, evaluator.directory_search())
+                .map(|(operation, files)| Several::Grep(operation).over(files)),
             Self::Sed => builtins::text::stream::sed(arguments)
-                .map(|(operation, operand)| (ParsedStream::Text(operation), operand)),
+                .map(|(operation, operand)| Reading::One(ParsedStream::Text(operation), operand)),
             Self::Cut => builtins::text::extra::cut(arguments)
-                .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
+                .map(|(operation, operand)| Reading::One(ParsedStream::Extra(operation), operand)),
             Self::Uniq => builtins::text::extra::uniq(arguments)
-                .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
+                .map(|(operation, operand)| Reading::One(ParsedStream::Extra(operation), operand)),
             Self::Wc => builtins::text::extra::wc(arguments)
-                .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
+                .map(|(columns, files)| Several::Wc(columns).over(files)),
             Self::Sort => builtins::text::extra::sort(arguments)
-                .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
+                .map(|(operation, operand)| Reading::One(ParsedStream::Extra(operation), operand)),
             Self::Jq => builtins::jq::options(arguments)
-                .map(|(options, operand)| (ParsedStream::Jq(options), operand)),
+                .map(|(options, files)| Several::Jq(options).over(files)),
             Self::Awk => builtins::awk::parse(arguments, &evaluator.budget)
-                .map(|(options, operand)| (ParsedStream::Awk(options), operand))
+                .map(|(options, operand)| Reading::One(ParsedStream::Awk(options), operand))
                 .map_err(CommandFailure::from),
             Self::Cat => match builtins::misc::cat_mode(arguments) {
-                Ok(builtins::misc::CatMode::Copy) => Ok((ParsedStream::Cat(arguments), None)),
+                Ok(builtins::misc::CatMode::Copy) => {
+                    Ok(Reading::One(ParsedStream::Cat(arguments), None))
+                }
                 Ok(builtins::misc::CatMode::Number(names)) => {
                     return evaluator.cat_numbered(&names, input, stdout_sink);
                 }
                 Err(failure) => Err(failure),
             },
-            Self::Base64 => Ok((ParsedStream::Base64(arguments), None)),
+            Self::Base64 => Ok(Reading::One(ParsedStream::Base64(arguments), None)),
             Self::Xargs => return evaluator.run_xargs(arguments, input, stdout_sink),
         };
         evaluator.run_stream(self.name(), parsed, input, stdout_sink)
@@ -357,6 +418,18 @@ impl Fed {
             Self::Unstarted(error) => Err(CommandFailure::failed(format!(
                 "{capability}: failed: its stdin feeder could not start: {error}"
             ))),
+        }
+    }
+
+    fn abandon(self) {
+        match self {
+            Self::Unstarted(error) => dekopon_core::warn_event!(
+                event: "shell_stdin_feeder_unstarted",
+                class: error.kind(),
+                error: &error,
+                errno = error.raw_os_error()
+            ),
+            Self::Unpiped | Self::Joined(_) => {}
         }
     }
 }
@@ -467,9 +540,11 @@ fn record_compound_outcome(span: Option<&tracing::Span>, executed: &Result<Execu
 
 struct StageOutcome {
     forwarded: Vec<crate::job::Waited>,
+    files: Result<Files, LimitExceeded>,
     targets: BTreeMap<JobId, Started>,
     status: Result<ExitCode, FatalError>,
     diagnostics: CapturedBytes,
+    stopped_calls: Vec<String>,
     enclosing: Option<PipeReader<StageObservation>>,
 }
 
@@ -761,7 +836,7 @@ fn execute(
         last_status: ExitCode::SUCCESS,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs::default(),
-        tail: TailHold::Off,
+        stopped_calls: Vec::new(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&program)
@@ -846,30 +921,14 @@ fn evaluate_seed(
             local: scope.local,
             ..Default::default()
         },
-        tail: TailHold::Off,
+        stopped_calls: Vec::new(),
     };
     let (exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
         evaluator.adopt()?;
         evaluator.execute_statement(&statement)
     });
-    if let Some(files) = scope.files.upgrade()
-        && !evaluator.jobs.written.is_empty()
-    {
-        let mut buffers = Arc::unwrap_or_clone(evaluator.buffers);
-        drop(evaluator.buffer_charges);
-        let written = evaluator
-            .jobs
-            .written
-            .into_iter()
-            .filter_map(|name| {
-                let bytes = buffers.remove(&name)?;
-                Some(
-                    parent
-                        .retain(bytes.prefix.len() as u64)
-                        .map(|charge| (name, (bytes, charge))),
-                )
-            })
-            .collect();
+    if let Some(files) = scope.files.upgrade() {
+        let written = evaluator.take_written(&parent);
         files.get_or_init(|| written);
     }
     (
@@ -907,6 +966,9 @@ fn conclude(
                     let targets = std::mem::take(&mut evaluator.jobs.targets);
                     evaluator.collect_finished_jobs(targets);
                 }
+                evaluator
+                    .output
+                    .push_stopped(&std::mem::take(&mut evaluator.stopped_calls));
                 match (execution, limit) {
                     (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
                     (Execution::Root, _) | (Execution::Foreground(_), None) => {
@@ -945,6 +1007,15 @@ enum ExpansionOutput {
     Value,
 }
 
+impl ExpansionOutput {
+    fn joins(self) -> bool {
+        match self {
+            Self::Fields => false,
+            Self::Legacy | Self::Unsplit | Self::Value => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PreservedExpansion {
     Legacy,
@@ -954,8 +1025,18 @@ enum PreservedExpansion {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum FieldContext {
     Fields,
+    Quoted,
     CasePattern,
     QuotedCasePattern,
+}
+
+impl FieldContext {
+    fn quoted(self) -> Self {
+        match self {
+            Self::Fields | Self::Quoted => Self::Quoted,
+            Self::CasePattern | Self::QuotedCasePattern => Self::QuotedCasePattern,
+        }
+    }
 }
 
 struct FieldExpansion<'a> {
@@ -1024,36 +1105,8 @@ struct Evaluator<'a> {
     last_status: ExitCode,
     last_substitution_status: ExitCode,
     jobs: ScriptJobs,
-    tail: TailHold<'a>,
-}
-
-fn dispatch<'a>(
-    invoker: &'a dyn CapabilityInvoker,
-    hold: bool,
-    call: crate::RunCall,
-    streams: crate::Streams,
-    tree: &TreeContext,
-) -> (crate::RunResult, Option<crate::HeldCommit<'a>>) {
-    if hold {
-        invoker.run_holding_commit(call, streams, tree)
-    } else {
-        (invoker.run(call, streams, tree), None)
-    }
-}
-
-#[derive(Default)]
-enum TailHold<'a> {
-    #[default]
-    Off,
-    Armed,
-    Held(Box<HeldTail<'a>>),
-}
-
-struct HeldTail<'a> {
-    capability: String,
-    commit: crate::HeldCommit<'a>,
-    stderr: Sink,
-    span: tracing::Span,
+    // Reported beside the fatal message: a redirect must not hide a write that may have happened.
+    stopped_calls: Vec<String>,
 }
 
 pub(crate) struct JobScope {
@@ -1888,18 +1941,6 @@ impl<'a> Evaluator<'a> {
         let Some((last, producers)) = pipeline.commands.split_last() else {
             return Ok((ExitCode::SUCCESS, None));
         };
-        let outer = std::mem::take(&mut self.tail);
-        let executed = self.execute_stages(pipeline, last, producers);
-        self.tail = outer;
-        executed
-    }
-
-    fn execute_stages(
-        &mut self,
-        pipeline: &Pipeline,
-        last: &Command,
-        producers: &[Command],
-    ) -> Result<(ExitCode, Option<Flow>), FatalError> {
         let permits = self
             .budget
             .tree()
@@ -1907,6 +1948,8 @@ impl<'a> Evaluator<'a> {
             .reserve_many(producers.len())?;
         let pipeline_id = telemetry::next_pipeline();
         let parent_join = (!producers.is_empty()).then(|| self.jobs.at_join.replace(Vec::new()));
+        let written_before =
+            (!producers.is_empty()).then(|| std::mem::take(&mut self.jobs.written));
         let meters = (0..pipeline.commands.len())
             .map(|_| Arc::new(telemetry::StageMeter::default()))
             .collect::<Vec<_>>();
@@ -1957,10 +2000,6 @@ impl<'a> Evaluator<'a> {
                 telemetry::record_compound_stage(span);
             }
             let _entered_compound = compound_span.as_ref().map(tracing::Span::enter);
-            self.tail = match (producers.is_empty(), last) {
-                (false, Command::Simple(_)) => TailHold::Armed,
-                (true, _) | (false, Command::Compound { .. }) => TailHold::Off,
-            };
             let executed = self.tested(pipeline.negated, |evaluator| {
                 evaluator.execute_command(last, input)
             });
@@ -1972,11 +2011,13 @@ impl<'a> Evaluator<'a> {
                 .flatten()
                 .map(StderrCapture::finish)
                 .unwrap_or_default();
-            let outcomes = running.into_iter().map(Stage::join).collect::<Vec<_>>();
+            let outcomes = self.join_stages(running);
             (outcomes, diagnostics, executed, last_trace)
         });
         self.shared_charges.clear();
-        let tail = std::mem::take(&mut self.tail);
+        if let Some(before) = written_before {
+            self.protect_last_writes(before);
+        }
         let deferred =
             parent_join.and_then(|parent| std::mem::replace(&mut self.jobs.at_join, parent));
 
@@ -2005,7 +2046,9 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                     let pending = fatal.as_ref().or(executed.as_ref().err());
-                    self.collect_waited(outcome.forwarded, pending)?;
+                    let landed = self.land_stage(outcome.forwarded, outcome.files, pending);
+                    let failure = landing_failure(pending, landed);
+                    fatal = fatal.or(failure);
                 }
                 Err(StageFailure::Refused(message)) => {
                     self.write_line(&message);
@@ -2014,26 +2057,16 @@ impl<'a> Evaluator<'a> {
             }
         }
         let executed = fatal.map_or(executed, Err);
-        if let Some(ready) = deferred {
-            self.collect_waited(ready, executed.as_ref().err())?;
-        }
+        let collected = deferred.map_or(Ok(()), |ready| {
+            self.collect_waited(ready, executed.as_ref().err())
+        });
+        self.jobs.last_command_wrote = WrittenFiles::default();
+        let executed = landing_failure(executed.as_ref().err(), collected).map_or(executed, Err);
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
-        let executed = executed.inspect_err(|error| {
-            // A fatal stage abandons the write without sending a settlement frame.
-            if let TailHold::Held(held) = &tail {
-                let status = telemetry::fatal_exit_code(error);
-                held.span.record("shell.command.exit_code", status.get());
-                held.span.record("outcome", telemetry::fatal_outcome(error));
-                self.counters.record_status(status);
-            }
-        })?;
-        let mut last = match executed {
+        let last = match executed? {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
             Executed::Result(result) => result,
         };
-        if let TailHold::Held(held) = tail {
-            self.settle_tail(*held, &stages, &mut last)?;
-        }
         stages.push(last.status);
 
         let mut status = last.status;
@@ -2053,6 +2086,34 @@ impl<'a> Evaluator<'a> {
         self.emit(last)?;
         drop(last_trace);
         Ok((status, None))
+    }
+
+    fn protect_last_writes(&mut self, before: WrittenFiles) {
+        let by_last = std::mem::replace(&mut self.jobs.written, before);
+        for (name, written) in by_last.iter() {
+            self.jobs.written.mark(name, *written);
+        }
+        self.jobs.last_command_wrote = by_last;
+    }
+
+    fn land_stage(
+        &mut self,
+        forwarded: Vec<crate::job::Waited>,
+        files: Result<Files, LimitExceeded>,
+        pending: Option<&FatalError>,
+    ) -> Result<(), FatalError> {
+        // A command's own writes land on top of the files of the jobs it waited for.
+        self.collect_waited(forwarded, pending)?;
+        self.keep_files(files?, None)?;
+        Ok(())
+    }
+
+    fn join_stages(&mut self, running: Vec<Stage<'_>>) -> Vec<Result<StageOutcome, StageFailure>> {
+        let mut outcomes = running.into_iter().map(Stage::join).collect::<Vec<_>>();
+        for outcome in outcomes.iter_mut().flatten() {
+            self.stopped_calls.append(&mut outcome.stopped_calls);
+        }
+        outcomes
     }
 
     fn spawn_stage<'scope, 'env>(
@@ -2148,11 +2209,15 @@ impl<'a> Evaluator<'a> {
                         false
                     }
                 });
+                stage.jobs.written.drop_files_of_jobs();
+                let tree = stage.budget.tree().clone();
                 StageOutcome {
+                    files: stage.take_written(&tree),
                     forwarded: stage.jobs.forwarded.unwrap_or_default(),
                     targets,
                     status,
                     diagnostics,
+                    stopped_calls: stage.stopped_calls,
                     enclosing,
                 }
             })
@@ -2250,7 +2315,7 @@ impl<'a> Evaluator<'a> {
                 forwarded: Some(Vec::new()),
                 ..Default::default()
             },
-            tail: TailHold::Off,
+            stopped_calls: Vec::new(),
         })
     }
 
@@ -2303,19 +2368,6 @@ impl<'a> Evaluator<'a> {
     fn start_job(&mut self, background: &Background) -> Result<ExitCode, FatalError> {
         let local = Arc::clone(&self.jobs.local);
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
-        if control.requires_authorization()
-            && !crate::authorize_host_action(
-                self.invoker,
-                control.start_capability(),
-                serde_json::json!({}),
-                self.budget.tree(),
-            )
-        {
-            self.write_line(
-                "Starting background jobs is not authorized. Run the command without `&`.",
-            );
-            return Ok(ExitCode::FAILURE);
-        }
         let files = Arc::default();
         let completion = crate::JobCompletion::default();
         let started = control
@@ -2521,27 +2573,71 @@ impl<'a> Evaluator<'a> {
                     return Ok(());
                 };
                 let mut copied = BTreeMap::new();
-                for (name, (bytes, _)) in files.as_ref().map_err(|error| *error)? {
-                    let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
-                    copied.insert(name.clone(), (bytes.clone(), charge));
+                for (name, file) in files.as_ref().map_err(|error| *error)? {
+                    let size = file.bytes.prefix.len() as u64;
+                    let copy = ReturnedFile {
+                        written: file.written,
+                        charge: self.budget.charge_value_bytes(size)?,
+                        bytes: file.bytes.clone(),
+                    };
+                    copied.insert(name.clone(), copy);
                 }
                 copied
             }
         };
-        for (name, (bytes, charge)) in files {
-            if self
-                .jobs
-                .published
-                .get(&name)
-                .is_some_and(|newer| *newer > id)
-            {
+        self.keep_files(files, Some(id))
+    }
+
+    fn take_written(&mut self, tree: &TreeContext) -> Result<Files, LimitExceeded> {
+        if self.jobs.written.is_empty() {
+            return Ok(Files::new());
+        }
+        self.buffer_charges.clear();
+        self.shared_charges.clear();
+        let mut buffers = Arc::unwrap_or_clone(std::mem::take(&mut self.buffers));
+        std::mem::take(&mut self.jobs.written)
+            .into_files()
+            .filter_map(|(name, written)| {
+                let bytes = buffers.remove(&name)?;
+                Some(tree.retain(bytes.prefix.len() as u64).map(|charge| {
+                    let file = ReturnedFile {
+                        written,
+                        bytes,
+                        charge,
+                    };
+                    (name, file)
+                }))
+            })
+            .collect()
+    }
+
+    fn keep_files(&mut self, files: Files, job: Option<JobId>) -> Result<(), LimitExceeded> {
+        for (name, file) in files {
+            let mut written = file.written;
+            if let Some(id) = job {
+                written.by = Writer::Jobs;
+                match written.change {
+                    Change::Created => {}
+                    Change::Appended | Change::Replaced => {
+                        let published = &mut self.jobs.published;
+                        if published.get(&name).is_some_and(|newer| *newer > id) {
+                            continue;
+                        }
+                        published.insert(name.clone(), id);
+                    }
+                }
+            }
+            match written.change {
+                Change::Created if self.buffers.contains_key(&name) => continue,
+                Change::Created | Change::Appended | Change::Replaced => {}
+            }
+            if self.jobs.last_command_outranks_file(&name, job) {
                 continue;
             }
             self.unshare_buffers()?;
-            self.jobs.published.insert(name.clone(), id);
-            self.jobs.written.insert(name.clone());
-            self.buffer_charges.insert(name.clone(), vec![charge]);
-            Arc::make_mut(&mut self.buffers).insert(name, bytes);
+            self.jobs.written.mark(&name, written);
+            self.buffer_charges.insert(name.clone(), vec![file.charge]);
+            Arc::make_mut(&mut self.buffers).insert(name, file.bytes);
         }
         Ok(())
     }
@@ -2694,7 +2790,9 @@ impl<'a> Evaluator<'a> {
                     Some(WordPart::Literal(text)) if text.split_once('=').is_some_and(|(name, _)| is_variable_name(name))
                 );
             let expanded = if assignment {
-                self.expand_word_with(word, ExpansionOutput::Unsplit)?
+                let RetainedText { text, retained } = self.expanded_assignment(word)?;
+                self.expansion_charges.extend(retained);
+                vec![text]
             } else {
                 self.expand_word(word)?
             };
@@ -2802,9 +2900,6 @@ impl<'a> Evaluator<'a> {
             self.active_buffer = Some((name.clone(), self.captures.len()));
         }
         let executed = self.run_argv(&mut argv, input, literal_help, &stdout);
-        if let TailHold::Held(held) = &mut self.tail {
-            held.stderr = stderr.clone();
-        }
         if stdout != Sink::Value {
             self.active_buffer = active_buffer;
         }
@@ -2852,12 +2947,14 @@ impl<'a> Evaluator<'a> {
     fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), LimitExceeded> {
         for sink in sinks {
             if let Sink::Buffer { name, append } = sink {
-                self.jobs.written.insert(name.clone());
-                if *append && self.buffers.contains_key(name) {
-                    continue;
-                }
+                let change = match (*append, self.buffers.contains_key(name)) {
+                    (true, true) => continue,
+                    (true, false) => Change::Created,
+                    (false, _) => Change::Replaced,
+                };
                 self.unshare_buffers()?;
                 Arc::make_mut(&mut self.buffers).insert(name.clone(), CapturedBytes::default());
+                self.jobs.written.mark_command(name, change);
                 self.buffer_charges.remove(name);
             }
         }
@@ -2985,6 +3082,7 @@ impl<'a> Evaluator<'a> {
         } else {
             buffer.append(&bytes.prefix, bytes.omitted);
         }
+        self.jobs.written.mark_command(name, Change::Appended);
         Ok(())
     }
 
@@ -3000,6 +3098,7 @@ impl<'a> Evaluator<'a> {
                 buffers: &mut self.buffers,
                 charges: &mut self.buffer_charges,
                 shared_charges: &mut self.shared_charges,
+                written: &mut self.jobs.written,
             },
             name,
             bytes,
@@ -3078,14 +3177,9 @@ impl<'a> Evaluator<'a> {
                 telemetry::fatal_outcome(fatal),
             ),
         };
-        if let TailHold::Held(held) = &mut self.tail {
-            // The stage owns the command's terminal status until the broker replies.
-            held.span = span.clone();
-        } else {
-            span.record("shell.command.exit_code", status.get());
-            span.record("outcome", outcome);
-            self.counters.record_status(status);
-        }
+        span.record("shell.command.exit_code", status.get());
+        span.record("outcome", outcome);
+        self.counters.record_status(status);
         if traced && let Ok(Executed::Result(result)) = &executed {
             telemetry::record_output(&span, &result.value);
         }
@@ -3098,12 +3192,15 @@ impl<'a> Evaluator<'a> {
     fn run_stream(
         &mut self,
         name: &str,
-        parsed: Result<(ParsedStream<'_>, Option<String>), CommandFailure>,
+        parsed: Result<Reading<'_>, CommandFailure>,
         input: StageInput,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         let (parsed, operand) = match parsed {
-            Ok(parsed) => parsed,
+            Ok(Reading::One(parsed, operand)) => (parsed, operand),
+            Ok(Reading::Several(several, files)) => {
+                return self.run_several(name, (several, &files), input, stdout_sink);
+            }
             Err(failure) => return self.failed(failure),
         };
         let mode = match &parsed {
@@ -3118,21 +3215,39 @@ impl<'a> Evaluator<'a> {
             ParsedStream::Base64(_) => OutputMode::Base64,
             ParsedStream::Awk(_) => OutputMode::Awk,
             ParsedStream::Lines(_)
+            | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
+            | ParsedStream::TextIn(..)
             | ParsedStream::Extra(_)
+            | ParsedStream::WcRow(..)
             | ParsedStream::Jq(_)
             | ParsedStream::Number(_) => OutputMode::Lines,
         };
         let mut output = StageOut::new(self, stdout_sink, mode);
         let outcome = match parsed {
             ParsedStream::Cat(arguments) => {
-                builtins::misc::cat_stream(arguments, |name| output.named(self, name, stdout_sink))
-                    .map(|()| ExitCode::SUCCESS)
+                let mut failed = None;
+                builtins::misc::cat_stream(arguments, |file| {
+                    match output.named(self, file, stdout_sink) {
+                        Err(failure) if arguments.len() > 1 => {
+                            let status = self
+                                .absorb(failure.naming(name, file))
+                                .map_err(CommandFailure::Fatal)?;
+                            failed.get_or_insert(status);
+                            Ok(!self.reader_gone)
+                        }
+                        outcome => outcome,
+                    }
+                })
+                .map(|()| status_of(failed))
             }
             parsed @ (ParsedStream::Base64(_)
             | ParsedStream::Lines(_)
+            | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
+            | ParsedStream::TextIn(..)
             | ParsedStream::Extra(_)
+            | ParsedStream::WcRow(..)
             | ParsedStream::Jq(_)
             | ParsedStream::Awk(_)
             | ParsedStream::Number(_)) => {
@@ -3150,25 +3265,14 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Executed, FatalError> {
         let mut output = StageOut::new(self, stdout_sink, OutputMode::Lines);
         let mut numbers = builtins::misc::LineNumbers::default();
-        let mut input = Some(input);
-        let mut outcome = Ok(ExitCode::SUCCESS);
-        for name in if names.is_empty() { &["-"] } else { names } {
-            let stage = match *name {
-                "-" => input.take(),
-                _ => None,
-            }
-            .unwrap_or_else(|| StageInput::Piped(PipeReader::default()));
-            outcome = self.run_operand(
-                "cat",
-                Some(name),
-                ParsedStream::Number(&mut numbers),
-                stage,
-                &mut output,
-            );
-            if outcome.is_err() || self.reader_gone {
-                break;
-            }
-        }
+        let names = if names.is_empty() { &["-"] } else { names };
+        let outcome = self
+            .each_file("cat", names, input, |evaluator, file, input| {
+                let parsed = ParsedStream::Number(&mut numbers);
+                evaluator.run_one_of("cat", file, parsed, input, &mut output)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .map(status_of);
         self.finish_stream(outcome, output)
     }
 
@@ -3180,7 +3284,8 @@ impl<'a> Evaluator<'a> {
         input: StageInput,
         output: &mut StageOut,
     ) -> Result<ExitCode, CommandFailure> {
-        match self.text_input(command, operand, input)? {
+        let failure_status = parsed.failure_status();
+        let ran = match self.text_input(command, operand, input)? {
             TextInput::File(path) => self.run_on_file(command, path, parsed, output),
             TextInput::Stream(input, charge) => {
                 use builtins::awk::StageReader;
@@ -3194,7 +3299,8 @@ impl<'a> Evaluator<'a> {
                     output.write(&mut target, bytes)
                 })
             }
-        }
+        };
+        ran.map_err(|failure| failure.failed_as(failure_status))
     }
 
     fn finish_stream(
@@ -3285,6 +3391,11 @@ impl<'a> Evaluator<'a> {
             }
             buffers.insert(destination.to_owned(), target);
         }
+        if length > 0 {
+            self.jobs
+                .written
+                .mark_command(destination, Change::Appended);
+        }
         Ok(())
     }
 
@@ -3319,8 +3430,6 @@ impl<'a> Evaluator<'a> {
         literal_help: bool,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
-        // The pipeline's hold belongs to this dispatch, before a builtin or function can run nested commands.
-        let hold = self.take_armed();
         let Some(resolution) = resolution else {
             if let Some(executed) = self.run_control_word(command, arguments, input)? {
                 return Ok(executed);
@@ -3358,7 +3467,7 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                let outcome = self.run_provider(call, input, stdout_sink, hold);
+                let outcome = self.run_provider(call, input, stdout_sink);
                 self.completed(outcome)
             }
             Resolution::NotFound => {
@@ -3366,7 +3475,7 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                match self.run_provider(call, input, stdout_sink, hold) {
+                match self.run_provider(call, input, stdout_sink) {
                     Err(CommandFailure::Fatal(FatalError::Limit(
                         error @ LimitExceeded::ShellThreads { .. },
                     ))) => {
@@ -3385,7 +3494,6 @@ impl<'a> Evaluator<'a> {
         call: crate::RunCall,
         input: StageInput,
         sink: &Sink,
-        hold: bool,
     ) -> Result<CommandResult, CommandFailure> {
         self.budget.check_deadline()?;
         let mut capability = call.word.clone();
@@ -3442,7 +3550,7 @@ impl<'a> Evaluator<'a> {
         let joined = thread::scope(|scope| {
             let call = call_permit.spawn(scope, CALL_THREAD, || {
                 tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| dispatch(invoker, hold, call, streams, &tree))
+                    span.in_scope(|| invoker.run(call, streams, &tree))
                 })
             })?;
             let feeder = feed.map(|((mut reader, socket, inherited), permit)| {
@@ -3474,7 +3582,10 @@ impl<'a> Evaluator<'a> {
                 )));
             }
         };
-        let (result, held) = result;
+        let stopped = self.budget.check_deadline().err();
+        if stopped.is_some() {
+            self.stopped_calls.push(stopped_call(&capability, &result));
+        }
         let result = match result {
             crate::RunResult::Invoked {
                 capability: reported,
@@ -3490,10 +3601,13 @@ impl<'a> Evaluator<'a> {
                 result
             }
         };
+        if let Some(limit) = stopped {
+            fed.abandon();
+            return Err(limit.into());
+        }
         if let (Some(slot), Some(reader)) = (self.stdin.last_mut(), fed.settle(&capability)?) {
             *slot = reader;
         }
-        self.budget.check_deadline()?;
         let mut copied = copied?;
         let status = ExitCode::from(&result);
         match result {
@@ -3504,7 +3618,8 @@ impl<'a> Evaluator<'a> {
                     self.write_line(line);
                 }
             }
-            CapabilityCallResult::Denied { reason } => {
+            CapabilityCallResult::Denied { reason }
+            | CapabilityCallResult::Unanswered { reason } => {
                 return Err(CommandFailure::Status {
                     message: denied(&capability, &reason),
                     status,
@@ -3523,89 +3638,8 @@ impl<'a> Evaluator<'a> {
                 });
             }
         }
-        self.hold_tail(capability, held);
         copied.status = status;
         Ok(copied)
-    }
-
-    fn hold_tail(&mut self, capability: String, held: Option<crate::HeldCommit<'a>>) {
-        if let Some(commit) = held {
-            self.tail = TailHold::Held(Box::new(HeldTail {
-                capability,
-                commit,
-                stderr: Sink::Diagnostics,
-                span: tracing::Span::none(),
-            }));
-        }
-    }
-
-    fn take_armed(&mut self) -> bool {
-        match std::mem::take(&mut self.tail) {
-            TailHold::Armed => true,
-            TailHold::Off => false,
-            held @ TailHold::Held(_) => {
-                self.tail = held;
-                false
-            }
-        }
-    }
-
-    fn settle_tail(
-        &mut self,
-        held: HeldTail<'_>,
-        producers: &[ExitCode],
-        last: &mut CommandResult,
-    ) -> Result<(), FatalError> {
-        let HeldTail {
-            capability,
-            commit,
-            stderr,
-            span,
-        } = held;
-        let upstream = producers.iter().all(|stage| *stage == ExitCode::SUCCESS);
-        let result = commit.settle(if upstream {
-            crate::Settle::Commit
-        } else {
-            crate::Settle::Discard
-        });
-        last.status = ExitCode::from(&result);
-        span.record("shell.command.exit_code", last.status.get());
-        span.record("outcome", telemetry::outcome_label(last.status));
-        self.counters.record_status(last.status);
-
-        // Resolve and open redirects once, at command start. Only the late diagnostics
-        // arrive here, after the producers have joined and the broker has replied.
-        let mut capture = self.capture_stderr(&stderr);
-        if !upstream {
-            capture.push(&format!(
-                "{capability}: write discarded: an earlier stage of the pipeline failed"
-            ));
-        }
-        match result {
-            CapabilityCallResult::Succeeded => {}
-            CapabilityCallResult::SucceededWithStderr(stderr)
-            | CapabilityCallResult::Exited { stderr, .. } => {
-                for line in stderr.lines() {
-                    capture.push(line);
-                }
-            }
-            CapabilityCallResult::Denied { reason } => {
-                capture.push(&denied(&capability, &reason));
-            }
-            CapabilityCallResult::Failed { error, detail } => {
-                capture.push(&call_failed(&capability, &error, detail.as_ref()));
-            }
-            CapabilityCallResult::NotFound => {
-                capture.push(&call_not_found(&capability));
-            }
-        }
-        let diagnostics = capture.finish();
-        if stderr == Sink::Value {
-            merge_diagnostics(last, diagnostics);
-            Ok(())
-        } else {
-            self.route_diagnostics(diagnostics, &stderr)
-        }
     }
 
     fn call_permits<F>(
@@ -3734,32 +3768,10 @@ impl<'a> Evaluator<'a> {
                     Executed::Result(CommandResult::status(ExitCode::SUCCESS))
                 }
             }
-            ControlWord::Unset => {
-                for name in arguments {
-                    if let Some(index) = self
-                        .frames
-                        .iter()
-                        .rposition(|frame| frame.locals.contains_key(name))
-                    {
-                        let current = self.frames[index].kind == FrameKind::Function
-                            && !self.frames[index + 1..]
-                                .iter()
-                                .any(|frame| frame.kind == FrameKind::Function);
-                        let frame = &mut self.frames[index];
-                        if current {
-                            frame.locals.insert(name.clone(), None);
-                        } else {
-                            frame.locals.remove(name);
-                        }
-                        frame.local_charges.remove(name);
-                    } else {
-                        self.unshare_globals()?;
-                        Arc::make_mut(&mut self.globals).remove(name);
-                        self.global_charges.remove(name);
-                    }
-                }
-                Executed::Result(CommandResult::status(ExitCode::SUCCESS))
-            }
+            ControlWord::Unset => match self.run_unset(arguments) {
+                Ok(result) => Executed::Result(result),
+                Err(failure) => self.failed(failure)?,
+            },
             ControlWord::Colon => Executed::Result(CommandResult::status(ExitCode::SUCCESS)),
         };
         Ok(Some(executed))
@@ -3856,43 +3868,57 @@ impl<'a> Evaluator<'a> {
             StageInput::Inherited => None,
         };
         let mut status = ExitCode::SUCCESS;
+        let mut pieces = template.pieces();
+        let mut open_charge = self.budget.charge_value_bytes(0)?;
+        let mut calls_on_line = 0_usize;
         loop {
             let line = match piped.as_mut().or_else(|| self.stdin.last_mut()) {
                 Some(reader) => reader.read_line(self.budget.tree())?,
                 None => None,
             };
-            let Some(line) = line else { break };
-            self.budget.charge_step()?;
-            let (mut bytes, _charges) = line.into_parts();
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            let text = match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => {
-                    status = self.absorb(CommandFailure::failed(
-                        "xargs: standard input is not valid UTF-8 text",
-                    ))?;
-                    break;
+            let ended = line.is_none();
+            let (bytes, _charges) = match line {
+                Some(line) => {
+                    self.budget.charge_step()?;
+                    calls_on_line = 0;
+                    line.into_parts()
                 }
+                None => (b"\n".to_vec(), Vec::new()),
             };
-            if text.trim_start_matches([' ', '\t']).is_empty() {
-                continue;
-            }
-            let Some(bytes) = template.expanded_bytes(&text) else {
+            let Ok(text) = String::from_utf8(bytes) else {
                 status = self.absorb(CommandFailure::failed(
-                    "xargs: expanded arguments exceed the retained budget",
+                    "xargs: standard input is not valid UTF-8 text",
                 ))?;
                 break;
             };
-            let _argv_charge = self.budget.charge_value_bytes(bytes)?;
-            let invocation = template.expand(&text);
-            {
+            let mut rest = text.chars();
+            loop {
+                let piece = match pieces.next(&mut rest) {
+                    Ok(Some(piece)) => piece,
+                    Ok(None) => break,
+                    Err(failure) => {
+                        let status = self.absorb(failure)?;
+                        return Ok(Executed::Result(CommandResult::status(status)));
+                    }
+                };
+                if calls_on_line > 0 {
+                    self.budget.charge_step()?;
+                }
+                calls_on_line += 1;
+                let Some(bytes) = template.expanded_bytes(&piece) else {
+                    let status = self.absorb(CommandFailure::failed(
+                        "xargs: expanded arguments exceed the retained budget",
+                    ))?;
+                    return Ok(Executed::Result(CommandResult::status(status)));
+                };
+                let _argv_charge = self.budget.charge_value_bytes(bytes)?;
+                let mut invocation = template
+                    .expand(piece)
+                    .into_iter()
+                    .map(crate::Arg::Text)
+                    .collect::<Vec<_>>();
                 match self.run_argv(
-                    &mut invocation
-                        .into_iter()
-                        .map(crate::Arg::Text)
-                        .collect::<Vec<_>>(),
+                    &mut invocation,
                     StageInput::Piped(PipeReader::default()),
                     false,
                     stdout_sink,
@@ -3909,6 +3935,11 @@ impl<'a> Evaluator<'a> {
                     }
                 }
             }
+            if ended {
+                break;
+            }
+            open_charge.shrink(open_charge.bytes());
+            open_charge.grow(pieces.open_bytes())?;
         }
         Ok(Executed::Result(CommandResult::status(status)))
     }
@@ -4231,7 +4262,7 @@ impl<'a> Evaluator<'a> {
             FieldContext::CasePattern => {
                 self.record_text(spans, &quoted_text(value), Protection::Unquoted)
             }
-            FieldContext::QuotedCasePattern => {
+            FieldContext::Quoted | FieldContext::QuotedCasePattern => {
                 self.record_text(spans, &quoted_text(value), Protection::Quoted)
             }
         }
@@ -4318,7 +4349,7 @@ impl<'a> Evaluator<'a> {
                     FieldContext::CasePattern => {
                         self.record_text(spans, text, Protection::Unquoted)?
                     }
-                    FieldContext::QuotedCasePattern => {
+                    FieldContext::Quoted | FieldContext::QuotedCasePattern => {
                         self.record_text(spans, text, Protection::Quoted)?
                     }
                 }
@@ -4335,17 +4366,16 @@ impl<'a> Evaluator<'a> {
             }
             WordPart::Arithmetic(expression) => {
                 let text = render_number(self.evaluate_arithmetic(expression)?);
-                let protection = if context == FieldContext::QuotedCasePattern {
-                    Protection::Quoted
-                } else {
-                    Protection::Unquoted
+                let protection = match context {
+                    FieldContext::Quoted | FieldContext::QuotedCasePattern => Protection::Quoted,
+                    FieldContext::Fields | FieldContext::CasePattern => Protection::Unquoted,
                 };
                 self.record_text(spans, &text, protection)?;
                 Ok(Value::String(text))
             }
             WordPart::DoubleQuoted(parts) => {
                 let start = spans.len();
-                self.collect_quoted_parts(parts, spans, context)?;
+                self.collect_quoted_parts(parts, spans, context.quoted())?;
                 match output {
                     ExpansionOutput::Value => {
                         let bytes = spans[start..]
@@ -4378,6 +4408,7 @@ impl<'a> Evaluator<'a> {
                     Parameter::AllPositionalJoined => true,
                     Parameter::Named { .. }
                     | Parameter::Positional(_)
+                    | Parameter::PositionalDefault { .. }
                     | Parameter::AllPositional
                     | Parameter::PositionalCount
                     | Parameter::LastStatus
@@ -4431,30 +4462,7 @@ impl<'a> Evaluator<'a> {
                 }
                 WordPart::Parameter(parameter) => {
                     let mark = self.expansion_charges.len();
-                    if context != FieldContext::Fields {
-                        self.expand_parameter_fields(
-                            parameter,
-                            spans,
-                            FieldContext::QuotedCasePattern,
-                        )?;
-                        self.expansion_charges.truncate(mark);
-                        continue;
-                    }
-                    let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
-                    if splits_inside_quotes(parameter) {
-                        let protection = match parameter {
-                            Parameter::Named { .. } => Protection::Checked,
-                            Parameter::Positional(_)
-                            | Parameter::AllPositional
-                            | Parameter::AllPositionalJoined
-                            | Parameter::PositionalCount
-                            | Parameter::LastStatus
-                            | Parameter::LastJob => Protection::Quoted,
-                        };
-                        self.record_quoted_elements(spans, &value, protection, context)?;
-                    } else {
-                        self.record_text(spans, &quoted_text(&value), Protection::Quoted)?;
-                    }
+                    self.expand_parameter_fields(parameter, spans, context)?;
                     self.expansion_charges.truncate(mark);
                 }
                 WordPart::CommandSubstitution(program) => {
@@ -4661,17 +4669,34 @@ impl<'a> Evaluator<'a> {
                     Some(FieldExpansion {
                         spans,
                         context,
-                        quoted_elements: context == FieldContext::QuotedCasePattern
+                        quoted_elements: context == context.quoted()
                             && splits_inside_quotes(parameter),
                     }),
+                    ExpansionOutput::Unsplit,
+                )
+            }),
+            Parameter::PositionalDefault {
+                position,
+                colon,
+                word,
+            } => self.nested(|this| {
+                let split = FieldExpansion {
+                    spans,
+                    context,
+                    quoted_elements: false,
+                };
+                this.argument_or(
+                    *position,
+                    *colon,
+                    word,
+                    Some(split),
                     ExpansionOutput::Unsplit,
                 )
             }),
             Parameter::AllPositional | Parameter::AllPositionalJoined => {
                 if context != FieldContext::Fields {
                     let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
-                    if context == FieldContext::QuotedCasePattern && splits_inside_quotes(parameter)
-                    {
+                    if context == context.quoted() && splits_inside_quotes(parameter) {
                         self.record_quoted_elements(spans, &value, Protection::Quoted, context)?;
                     } else {
                         self.record_expanded_value(spans, &value, context)?;
@@ -4716,7 +4741,7 @@ impl<'a> Evaluator<'a> {
                 self.record_quoted_elements(
                     split.spans,
                     &value,
-                    Protection::Quoted,
+                    Protection::Checked,
                     split.context,
                 )?;
             } else {
@@ -4732,20 +4757,21 @@ impl<'a> Evaluator<'a> {
         spans: &mut Vec<ExpansionSpan>,
         context: FieldContext,
     ) -> Result<Value, CommandFailure> {
+        if context == context.quoted() {
+            let start = spans.len();
+            self.collect_quoted_parts(&word.parts, spans, context)?;
+            if spans.len() == start {
+                self.record_text(spans, "", Protection::Quoted)?;
+            }
+            return Ok(Value::Null);
+        }
         let mut text = String::new();
         for part in &word.parts {
             let start = spans.len();
             let mark = self.expansion_charges.len();
             let value = match part {
                 WordPart::Literal(literal) => {
-                    match context {
-                        FieldContext::Fields | FieldContext::CasePattern => {
-                            self.record_split_text(spans, literal)?
-                        }
-                        FieldContext::QuotedCasePattern => {
-                            self.record_text(spans, literal, Protection::Quoted)?
-                        }
-                    }
+                    self.record_split_text(spans, literal)?;
                     self.expansion_text(literal, ExpansionOutput::Value)?
                 }
                 WordPart::Asset(_)
@@ -5015,12 +5041,16 @@ impl<'a> Evaluator<'a> {
                     })?
                 }
             }
-            Parameter::Positional(0) => Value::String("dekopon-shell".to_owned()),
-            Parameter::Positional(position) => self
-                .positional()
-                .get(position - 1)
-                .cloned()
-                .unwrap_or(Value::Null),
+            Parameter::Positional(position) => match self.argument(*position) {
+                Some(value) => value,
+                None if self.options.nounset => return Err(unbound(&position.to_string())),
+                None => Value::Null,
+            },
+            Parameter::PositionalDefault {
+                position,
+                colon,
+                word,
+            } => self.nested(|this| this.argument_or(*position, *colon, word, None, output))?,
             Parameter::AllPositional => Value::Array(self.positional().to_vec()),
             Parameter::AllPositionalJoined => {
                 let values = self.positional().to_vec();
@@ -5035,6 +5065,29 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    fn argument(&self, position: usize) -> Option<Value> {
+        match position.checked_sub(1) {
+            None => Some(Value::String("dekopon-shell".to_owned())),
+            Some(index) => self.positional().get(index).cloned(),
+        }
+    }
+
+    fn argument_or(
+        &mut self,
+        position: usize,
+        colon: bool,
+        word: &Word,
+        split: Option<FieldExpansion<'_>>,
+        output: ExpansionOutput,
+    ) -> Result<Value, CommandFailure> {
+        match self.argument(position) {
+            Some(value) if !(colon && value.as_str() == Some("")) => {
+                self.finish_parameter(value, split)
+            }
+            Some(_) | None => self.expand_selected_word(word, split, output),
+        }
+    }
+
     fn named_parameter_value(
         &mut self,
         name: &str,
@@ -5044,16 +5097,29 @@ impl<'a> Evaluator<'a> {
         output: ExpansionOutput,
     ) -> Result<Value, CommandFailure> {
         let mark = self.expansion_charges.len();
+        let selection = if split
+            .as_ref()
+            .is_some_and(|split| split.context == FieldContext::Fields)
+        {
+            ExpansionOutput::Fields
+        } else {
+            output
+        };
+        let edits_items = match modifier {
+            Modifier::StripPrefix(_) | Modifier::StripSuffix(_) | Modifier::Replace { .. } => true,
+            Modifier::None
+            | Modifier::Default { .. }
+            | Modifier::Assign { .. }
+            | Modifier::Require { .. }
+            | Modifier::Alternate { .. } => false,
+        };
         let (value, bound) = self.select_parameter(
             name,
             index,
-            if split
-                .as_ref()
-                .is_some_and(|split| split.context == FieldContext::Fields)
-            {
+            if edits_items {
                 ExpansionOutput::Fields
             } else {
-                output
+                selection
             },
         )?;
         if self.options.nounset && !bound && *modifier == Modifier::None {
@@ -5124,23 +5190,25 @@ impl<'a> Evaluator<'a> {
                 let source = self.charge_uncovered(&value, mark)?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
                 drop(source);
-                let mut text = into_text(value);
-                if text.starts_with(&pattern) {
-                    text.drain(..pattern.len());
-                    text.shrink_to_fit();
-                }
-                Value::String(text)
+                edit_items(value, |mut text| {
+                    if text.starts_with(&pattern) {
+                        text.drain(..pattern.len());
+                        text.shrink_to_fit();
+                    }
+                    Ok(text)
+                })?
             }
             Modifier::StripSuffix(pattern) => {
                 let source = self.charge_uncovered(&value, mark)?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
                 drop(source);
-                let mut text = into_text(value);
-                if text.ends_with(&pattern) {
-                    text.truncate(text.len() - pattern.len());
-                    text.shrink_to_fit();
-                }
-                Value::String(text)
+                edit_items(value, |mut text| {
+                    if text.ends_with(&pattern) {
+                        text.truncate(text.len() - pattern.len());
+                        text.shrink_to_fit();
+                    }
+                    Ok(text)
+                })?
             }
             Modifier::Replace {
                 all,
@@ -5152,34 +5220,54 @@ impl<'a> Evaluator<'a> {
                 let replacement = self.expand_preserved_fields(&replacement.parts, output)?;
                 let (replacement, _replacement_charge) = self.joined(replacement)?;
                 drop(source);
-                let text = into_text(value);
                 if pattern.is_empty() {
                     return Err(CommandFailure::usage(format!(
                         "${{{name}/...}} needs text to replace; an empty pattern matches everywhere"
                     )));
                 }
-                let matches = if *all {
-                    text.match_indices(pattern.as_str()).count()
-                } else {
-                    usize::from(text.contains(pattern.as_str()))
-                };
-                let bytes = replaced_bytes(
-                    self.budget.max_value_bytes(),
-                    &text,
-                    matches,
-                    &pattern,
-                    &replacement,
-                )?;
-                self.expansion_charges
-                    .push(self.budget.charge_value_bytes(bytes)?);
-                Value::String(if *all {
-                    text.replace(&pattern, &replacement)
-                } else {
-                    text.replacen(&pattern, &replacement, 1)
-                })
+                self.replace_in_items(value, *all, &pattern, &replacement)?
             }
         };
+        let value = if edits_items
+            && index == Some(&Index::AllJoined)
+            && selection.joins()
+            && let Value::Array(items) = &value
+        {
+            Value::String(self.ifs_join(items)?)
+        } else {
+            value
+        };
         self.finish_parameter(value, split)
+    }
+
+    fn replace_in_items(
+        &mut self,
+        value: Value,
+        all: bool,
+        pattern: &str,
+        replacement: &str,
+    ) -> Result<Value, LimitExceeded> {
+        edit_items(value, |text| {
+            let matches = if all {
+                text.match_indices(pattern).count()
+            } else {
+                usize::from(text.contains(pattern))
+            };
+            let bytes = replaced_bytes(
+                self.budget.max_value_bytes(),
+                &text,
+                matches,
+                pattern,
+                replacement,
+            )?;
+            self.expansion_charges
+                .push(self.budget.charge_value_bytes(bytes)?);
+            Ok(if all {
+                text.replace(pattern, replacement)
+            } else {
+                text.replacen(pattern, replacement, 1)
+            })
+        })
     }
 
     fn select_parameter(
@@ -5188,10 +5276,6 @@ impl<'a> Evaluator<'a> {
         index: Option<&Index>,
         output: ExpansionOutput,
     ) -> Result<(Value, bool), CommandFailure> {
-        let joins = match output {
-            ExpansionOutput::Fields => false,
-            ExpansionOutput::Legacy | ExpansionOutput::Unsplit | ExpansionOutput::Value => true,
-        };
         if let (Some(Binding::Indexed(array)), Some(all @ (Index::All | Index::AllJoined))) =
             (self.binding(name), index)
         {
@@ -5203,7 +5287,7 @@ impl<'a> Evaluator<'a> {
                 .map(Value::String)
                 .collect();
             if let Index::AllJoined = all
-                && joins
+                && output.joins()
             {
                 return Ok((Value::String(self.ifs_join(&values)?), true));
             }
@@ -5242,7 +5326,7 @@ impl<'a> Evaluator<'a> {
                     Some(Binding::Indexed(array)) => array.items.len(),
                     Some(Binding::Scalar(_)) | None => 0,
                 };
-                let position = self.subscript(name, word)?;
+                let position = self.subscript(name, word, Some(TextAccess::Read))?;
                 array::resolve(name, position, length)?
             }
             Some(Index::All | Index::AllJoined) | None => 0,
@@ -5344,13 +5428,9 @@ impl<'a> Evaluator<'a> {
             this.options.errexit = false;
             this.captures.push(Substitution::default());
             let flow = this.execute_program(program);
-            let flow = match flow {
-                Ok(Flow::Exit(status)) if this.options.errexit => {
-                    this.last_status = status;
-                    Ok(Flow::Normal)
-                }
-                flow => flow,
-            };
+            if let Ok(Flow::Exit(status) | Flow::Return(status)) = flow {
+                this.last_status = status;
+            }
             let captured = this.captures.pop().unwrap_or_default().values;
             let status = this.last_status;
             this.frames = saved_frames;
@@ -5366,13 +5446,7 @@ impl<'a> Evaluator<'a> {
         });
         self.status_origin = origin;
         let (flow, mut captured) = nested?;
-        let flow = flow.map_err(CommandFailure::Fatal)?;
-
-        if let Flow::Exit(status) = flow {
-            return Err(CommandFailure::Fatal(FatalError::Unsupported(format!(
-                "exit {status} inside $( ) is not supported"
-            ))));
-        }
+        flow.map_err(CommandFailure::Fatal)?;
 
         let mut retained = capture_charges(&mut captured);
         let mut text = reduce_charged(&self.budget, captured, &mut retained)?;
@@ -5382,19 +5456,31 @@ impl<'a> Evaluator<'a> {
         Ok(RetainedText { text, retained })
     }
 
-    fn arithmetic_name(&self, name: &str) -> Result<&str, CommandFailure> {
+    fn arithmetic_name(
+        &self,
+        name: &str,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<&str, CommandFailure> {
         match self.binding(name) {
             Some(binding) => Ok(binding.element(0).unwrap_or_default()),
             None if self.options.nounset => Err(unbound(name)),
-            None => Ok(""),
+            None => text_index.map_or(Ok(""), |index| Err(index.refusal(name))),
         }
+    }
+
+    fn evaluate_arithmetic(&mut self, expression: &ArithExpr) -> Result<Number, CommandFailure> {
+        self.evaluate_arithmetic_with(expression, None)
     }
 
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    fn evaluate_arithmetic(&mut self, expression: &ArithExpr) -> Result<Number, CommandFailure> {
+    fn evaluate_arithmetic_with(
+        &mut self,
+        expression: &ArithExpr,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<Number, CommandFailure> {
         self.budget.charge_step()?;
         Ok(match expression.node() {
             crate::ast::ArithNode::Integer(value) => Number::Integer(*value),
@@ -5405,7 +5491,7 @@ impl<'a> Evaluator<'a> {
                         let value = self.parameter_value(&Parameter::Positional(position))?;
                         to_number(name, &into_text(value))?
                     }
-                    Err(_) => to_number(name, self.arithmetic_name(name)?)?,
+                    Err(_) => to_number(name, self.arithmetic_name(name, text_index)?)?,
                 };
                 let mut hops = 0;
                 loop {
@@ -5418,13 +5504,13 @@ impl<'a> Evaluator<'a> {
                                     "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
                                 )));
                             }
-                            operand = to_number(&next, self.arithmetic_name(&next)?)?;
+                            operand = to_number(&next, self.arithmetic_name(&next, text_index)?)?;
                         }
                     }
                 }
             }
             crate::ast::ArithNode::Unary(operator, operand) => {
-                let operand = self.evaluate_arithmetic(operand)?;
+                let operand = self.evaluate_arithmetic_with(operand, text_index)?;
                 match operator {
                     ArithUnaryOp::Negate => match operand {
                         Number::Integer(value) => Number::Integer(value.wrapping_neg()),
@@ -5436,26 +5522,26 @@ impl<'a> Evaluator<'a> {
             crate::ast::ArithNode::Binary(operator, left, right) => {
                 match operator {
                     ArithBinaryOp::And => {
-                        let left = self.evaluate_arithmetic(left)?;
+                        let left = self.evaluate_arithmetic_with(left, text_index)?;
                         if !left.is_truthy() {
                             return Ok(Number::Integer(0));
                         }
-                        let right = self.evaluate_arithmetic(right)?;
+                        let right = self.evaluate_arithmetic_with(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     ArithBinaryOp::Or => {
-                        let left = self.evaluate_arithmetic(left)?;
+                        let left = self.evaluate_arithmetic_with(left, text_index)?;
                         if left.is_truthy() {
                             return Ok(Number::Integer(1));
                         }
-                        let right = self.evaluate_arithmetic(right)?;
+                        let right = self.evaluate_arithmetic_with(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     _ => {}
                 }
 
-                let left = self.evaluate_arithmetic(left)?;
-                let right = self.evaluate_arithmetic(right)?;
+                let left = self.evaluate_arithmetic_with(left, text_index)?;
+                let right = self.evaluate_arithmetic_with(right, text_index)?;
                 arithmetic(*operator, left, right)?
             }
         })
@@ -5527,6 +5613,19 @@ struct BufferStorage<'a> {
     buffers: &'a mut Arc<BTreeMap<String, CapturedBytes>>,
     charges: &'a mut BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     shared_charges: &'a mut Vec<dekopon_process::RetainedBytes>,
+    written: &'a mut WrittenFiles,
+}
+
+fn landing_failure(
+    pending: Option<&FatalError>,
+    landed: Result<(), FatalError>,
+) -> Option<FatalError> {
+    let error = landed.err()?;
+    if pending.is_some() {
+        tracing::debug!(?error, "shell.pipeline.landing_failed");
+        return None;
+    }
+    Some(error)
 }
 
 fn append_buffer_bytes(
@@ -5570,6 +5669,7 @@ fn append_charged_buffer(
         }
     }
     buffer.append(bytes, Omitted::default());
+    storage.written.mark_command(name, Change::Appended);
     Ok(())
 }
 
@@ -5776,25 +5876,43 @@ fn value_bytes(value: &Value) -> u64 {
         }
 }
 
+pub(crate) enum HostActionFailure {
+    Denied(CommandFailure),
+    Unanswered(CommandFailure),
+}
+
+impl From<HostActionFailure> for CommandFailure {
+    fn from(failure: HostActionFailure) -> Self {
+        match failure {
+            HostActionFailure::Denied(failure) | HostActionFailure::Unanswered(failure) => failure,
+        }
+    }
+}
+
+impl From<LimitExceeded> for HostActionFailure {
+    fn from(limit: LimitExceeded) -> Self {
+        Self::Unanswered(limit.into())
+    }
+}
+
 pub(crate) fn check_host_action(
     invoker: &dyn crate::CapabilityInvoker,
     capability: &str,
     input: Value,
     tree: &dekopon_process::TreeContext,
-) -> Result<(), CommandFailure> {
+) -> Result<(), HostActionFailure> {
     tree.check_active()?;
     let denied = |reason: &str| CommandFailure::Status {
         message: format!("Not authorized: {capability}.{reason} Report this in your reply."),
         status: ExitCode::DENIED,
     };
     if !invoker.is_granted(capability) {
-        return Err(denied(""));
+        return Err(HostActionFailure::Denied(denied("")));
     }
-    let (sink, stdout) =
-        crate::Streams::socket_pair().map_err(|error| unopened(capability, &error))?;
+    let unopened = |error| HostActionFailure::Unanswered(unopened(capability, &error));
+    let (sink, stdout) = crate::Streams::socket_pair().map_err(unopened)?;
     // These capabilities do not return data. Do not let an unexpected writer block.
-    sink.shutdown(std::net::Shutdown::Read)
-        .map_err(|error| unopened(capability, &error))?;
+    sink.shutdown(std::net::Shutdown::Read).map_err(unopened)?;
     tree.calls().charge()?;
     let result = invoker.invoke(
         crate::CommandProposal::new(capability, input, None),
@@ -5810,7 +5928,12 @@ pub(crate) fn check_host_action(
         CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
             return Ok(());
         }
-        CapabilityCallResult::Denied { reason } => return Err(denied(&format!(" {reason}"))),
+        CapabilityCallResult::Denied { reason } => {
+            return Err(HostActionFailure::Denied(denied(&format!(" {reason}"))));
+        }
+        CapabilityCallResult::Unanswered { reason } => {
+            return Err(HostActionFailure::Unanswered(denied(&format!(" {reason}"))));
+        }
         CapabilityCallResult::Exited { stderr, .. } => {
             format!("{capability}: exited {}: {stderr}", status.get())
         }
@@ -5819,10 +5942,10 @@ pub(crate) fn check_host_action(
         }
         CapabilityCallResult::NotFound => call_not_found(capability),
     };
-    Err(CommandFailure::Status {
+    Err(HostActionFailure::Unanswered(CommandFailure::Status {
         message: format!("{message}\nReport this in your reply."),
         status,
-    })
+    }))
 }
 
 fn unopened(capability: &str, error: &std::io::Error) -> CommandFailure {
@@ -5836,12 +5959,50 @@ fn denied(capability: &str, reason: &str) -> String {
     format!("{capability}: denied: {reason}")
 }
 
+fn stopped_call(word: &str, result: &crate::RunResult) -> String {
+    use crate::RunResult;
+    match result {
+        RunResult::Returned(
+            CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason },
+        ) => {
+            format!("{word}: did not run: {reason}")
+        }
+        RunResult::Uncertain(
+            CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason },
+        ) => {
+            format!("{word}: {reason}")
+        }
+        RunResult::Invoked {
+            capability, result, ..
+        } => ended_call(capability, result),
+        RunResult::Returned(result) | RunResult::Uncertain(result) => ended_call(word, result),
+    }
+}
+
+fn ended_call(name: &str, result: &CapabilityCallResult) -> String {
+    match result {
+        CapabilityCallResult::Succeeded => format!("{name}: completed"),
+        CapabilityCallResult::SucceededWithStderr(stderr) => {
+            format!("{name}: completed: {}", stderr.trim_end())
+        }
+        CapabilityCallResult::Exited { status, stderr } => {
+            format!("{name}: exited {status}: {}", stderr.trim_end())
+        }
+        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
+            denied(name, reason)
+        }
+        CapabilityCallResult::Failed { error, detail } => call_failed(name, error, detail.as_ref()),
+        CapabilityCallResult::NotFound => call_not_found(name),
+    }
+}
+
 fn call_failed(
     capability: &str,
     error: &str,
     detail: Option<&crate::ProviderFailureDetail>,
 ) -> String {
     match detail {
+        Some(detail) if detail.code == error => format!("{capability}: failed: {detail}"),
         Some(detail) => format!("{capability}: failed: {error}: {detail}"),
         None => format!("{capability}: failed: {error}"),
     }
@@ -6062,6 +6223,24 @@ fn append_rendered(
         }
     }
     Ok(())
+}
+
+fn edit_items(
+    value: Value,
+    mut edit: impl FnMut(String) -> Result<String, LimitExceeded>,
+) -> Result<Value, LimitExceeded> {
+    Ok(match value {
+        Value::Null => Value::Null,
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| edit(into_text(item)).map(Value::String))
+                .collect::<Result<_, _>>()?,
+        ),
+        scalar @ (Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
+            Value::String(edit(into_text(scalar))?)
+        }
+    })
 }
 
 fn into_text(value: Value) -> String {

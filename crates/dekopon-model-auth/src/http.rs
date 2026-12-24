@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    credential::{Failure, TokenRefusal},
+    credential::{Failure, RequestFailure, TokenRefusal},
     diagnostic::{DiagnosticSecrets, MAX_ERROR_BODY_BYTES, sanitize_diagnostic},
 };
 
@@ -36,7 +36,7 @@ pub(crate) async fn token_answer<T: DeserializeOwned>(
     let response = request
         .send()
         .await
-        .map_err(|error| Failure::Request(secrets.sanitize(&error.to_string())))?;
+        .map_err(|error| Failure::Request(RequestFailure::new(&error, secrets)))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let retry_after = retry_after(&response);
@@ -64,7 +64,7 @@ pub(crate) async fn read_json<T: DeserializeOwned>(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|source| Failure::Protocol(secrets.sanitize(&source.to_string())))?
+        .map_err(|source| Failure::Request(RequestFailure::new(&source, secrets)))?
     {
         if bytes.len().saturating_add(chunk.len()) > MAX_BUFFERED_BYTES {
             return Err(Failure::Protocol(
