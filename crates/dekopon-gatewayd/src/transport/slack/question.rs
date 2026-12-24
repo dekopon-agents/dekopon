@@ -1,11 +1,13 @@
 use dekopon_agent::prompt::Question;
+use dekopon_broker_protocol::ConversationKind;
 use dekopon_core::AgentId;
 use dekopon_process::{CancelHandle, CancelSignal};
+use serde::{Deserialize, Serialize};
 
 use super::{
     AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
     LivenessTarget, MessageId, PostFailure, PostFate, ReplyTarget, SlackReplier, SlackTransport,
-    Span, Subject, TransportError, Value, bound_inbound, canonical_timestamp, json,
+    Span, Subject, TransportError, Value, bound_inbound, canonical_timestamp, json, push_decoded,
     record_conversation,
 };
 
@@ -39,6 +41,25 @@ pub(super) enum State {
     Closed,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Origin {
+    agent: AgentId,
+    kind: ConversationKind,
+    room: bool,
+    private_follow: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Unreadable {
+    #[error("the button does not say who asked")]
+    NoOrigin,
+    #[error("the button's origin does not parse")]
+    Origin(#[from] serde_json::Error),
+    #[error("the message does not show a question")]
+    Blocks,
+}
+
 #[derive(Debug)]
 pub(crate) struct Press {
     pub transport: String,
@@ -51,6 +72,7 @@ pub(crate) struct Press {
     action_ts: String,
     user: String,
     index: usize,
+    shown: Result<Box<Pending>, Unreadable>,
 }
 
 impl Press {
@@ -92,7 +114,8 @@ impl SlackTransport {
         else {
             return Ok(None);
         };
-        let Some((owner, source)) = value.split_once(':') else {
+        let mut parts = value.splitn(3, ':');
+        let (Some(owner), Some(source), origin) = (parts.next(), parts.next(), parts.next()) else {
             return Ok(None);
         };
         let Some(index) = id
@@ -115,22 +138,98 @@ impl SlackTransport {
         let subject = Subject::slack_user(team, user).map_err(TransportError::Subject)?;
         received.record("subject", tracing::field::display(&subject));
         received.record("message.id", action_ts);
+        let thread = message["thread_ts"]
+            .as_str()
+            .filter(|root| *root != ts)
+            .map(str::to_owned);
+        let place = |kind| Conversation {
+            kind,
+            container: Some(team.to_ascii_lowercase()),
+            id: channel.to_ascii_lowercase(),
+            thread: thread.clone(),
+        };
+        let shown = pending(origin, &message["blocks"], &subject, place);
         Ok(Some(Press {
             transport: self.name.clone(),
             received: received.clone(),
             key: format!("{channel}:{source}"),
             subject: AttestedSubject::one(subject).map_err(TransportError::Subject)?,
             channel: channel.to_owned(),
-            thread: message["thread_ts"]
-                .as_str()
-                .filter(|root| *root != ts)
-                .map(str::to_owned),
+            thread,
             timestamp: ts.to_owned(),
             action_ts: action_ts.to_owned(),
             user: user.to_owned(),
             index,
+            shown,
         }))
     }
+}
+
+fn pending(
+    origin: Option<&str>,
+    blocks: &Value,
+    subject: &Subject,
+    place: impl FnOnce(ConversationKind) -> Conversation,
+) -> Result<Box<Pending>, Unreadable> {
+    let origin: Origin = serde_json::from_str(origin.ok_or(Unreadable::NoOrigin)?)?;
+    Ok(Box::new(Pending {
+        question: shown_question(blocks).ok_or(Unreadable::Blocks)?,
+        request: String::new(),
+        agent: origin.agent,
+        received: std::time::Instant::now(),
+        conversation: place(origin.kind),
+        subject: subject.clone(),
+        room: origin.room,
+        private_follow: origin.private_follow,
+    }))
+}
+
+// Slack returns plain_text with its three entities escaped, and rich_text as it was sent.
+fn plain_text(holder: &Value) -> Option<String> {
+    let raw = holder["text"]["text"].as_str()?;
+    let mut text = String::with_capacity(raw.len());
+    push_decoded(&mut text, raw);
+    Some(text)
+}
+
+fn shown_question(blocks: &Value) -> Option<Question> {
+    let [question, extras @ .., buttons] = blocks.as_array()?.as_slice() else {
+        return None;
+    };
+    let mut shown = Question {
+        question: plain_text(question)?,
+        choices: buttons["elements"]
+            .as_array()?
+            .iter()
+            .map(plain_text)
+            .collect::<Option<_>>()?,
+        snippet: None,
+        diff_url: None,
+    };
+    for extra in extras {
+        let [element] = extra["elements"].as_array()?.as_slice() else {
+            return None;
+        };
+        let parts = element["elements"].as_array()?.iter();
+        match element["type"].as_str()? {
+            "rich_text_preformatted" => {
+                shown.snippet = Some(
+                    parts
+                        .map(|part| part["text"].as_str())
+                        .collect::<Option<_>>()?,
+                );
+            }
+            "rich_text_section" => {
+                shown.diff_url = Some(
+                    parts
+                        .map(|part| part["url"].as_str())
+                        .collect::<Option<_>>()?,
+                );
+            }
+            _ => return None,
+        }
+    }
+    Some(shown)
 }
 
 fn section(text: &str) -> Value {
@@ -167,6 +266,12 @@ impl SlackReplier {
         else {
             return Err(TransportError::Response);
         };
+        let origin = json!(Origin {
+            agent: task.agent.clone(),
+            kind: task.conversation.kind,
+            room: task.room,
+            private_follow: task.private_follow,
+        });
         let mut content = blocks(&task.question);
         let buttons = task
             .question
@@ -177,7 +282,7 @@ impl SlackReplier {
                 json!({
                     "type":"button", "action_id":format!("{ACTION}{index}"),
                     "text":{"type":"plain_text","text":label,"emoji":false},
-                    "value":format!("{initiator_user_id}:{message_ts}")
+                    "value":format!("{initiator_user_id}:{message_ts}:{origin}")
                 })
             })
             .collect::<Vec<_>>();
@@ -280,7 +385,7 @@ impl SlackReplier {
         press: Press,
         routes: &crate::routes::RoutingTable,
     ) -> Option<Resolution> {
-        let task = {
+        let known = {
             let mut questions = self.questions.lock();
             let takes = match questions.get(&press.key) {
                 Some(State::Open { timestamp, task }) => {
@@ -306,6 +411,19 @@ impl SlackReplier {
                 Some(State::Posting { .. } | State::Closed) | None => None,
             }
         };
+        let task = match known {
+            Some(task) => Some(task),
+            None => press
+                .shown
+                .inspect_err(|error| {
+                    tracing::info!(
+                        event = "slack_question_unreadable",
+                        error = dekopon_core::error_chain(error),
+                        "slack.question.unreadable"
+                    );
+                })
+                .ok(),
+        };
         let Some(task) = task.filter(|task| {
             routes
                 .find(&press.transport, &task.conversation, press.subject.name())
@@ -328,11 +446,15 @@ impl SlackReplier {
             "channel": press.channel, "ts": press.timestamp, "mrkdwn": false,
             "text": format!("{}\n{answer}", task.question.text()), "blocks": content,
         });
-        let text = bound_inbound(&format!(
-            "Continue the original task with this decision.\nQuestion: {}\n{answer}\nOriginal request:\n{}",
-            task.question.text(),
-            task.request
-        ));
+        let mut text = format!(
+            "Continue the original task with this decision.\nQuestion: {}\n{answer}",
+            task.question.text()
+        );
+        if !task.request.is_empty() {
+            text.push_str("\nOriginal request:\n");
+            text.push_str(&task.request);
+        }
+        let text = bound_inbound(&text);
         let conversation_id = task.conversation.key();
         record_conversation(&press.received, &task.conversation);
         let message = InboundMessage {
