@@ -737,20 +737,46 @@ async fn a_refused_non_public_https_entry_is_named() {
         .expect("one host may be listed on two ports, 443 among them");
     assert_eq!(resolved.host_options.non_public_https.len(), 2);
 
-    listed["http"]["nonPublicHttps"][1] = json!("files.internal.example");
-    write_config(&path, &listed);
-    let error = config::load(&path, uid)
-        .await
-        .expect_err("an entry without a port must refuse startup");
-    assert!(
-        matches!(&error, config::ConfigError::InvalidNonPublicHttps { entry, .. }
-            if entry == "files.internal.example"),
-        "{error}"
-    );
-    assert!(
-        error.to_string().contains("`files.internal.example`"),
-        "the refusal names the entry: {error}"
-    );
+    for (entry, label) in [
+        ("files.internal.example", "`files.internal.example`"),
+        (
+            "files.internal.example:https",
+            "`files.internal.example:https`",
+        ),
+        ("10.43.0.1:443", "`10.43.0.1:443`"),
+        (
+            "https://files.internal.example:443",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "alice:hunter2@files.internal.example:443",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "https://alice:hunter2@files.internal.example:443/",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "files.internal.example:443/hunter2?token=hunter2#hunter2",
+            "number 2, for host `files.internal.example`,",
+        ),
+        ("hunter2/x@files.internal.example:443", "number 2"),
+        ("alice:hunter2/x@files.internal.example:443", "number 2"),
+        ("alice:hunter2%40files.internal.example:443", "number 2"),
+    ] {
+        listed["http"]["nonPublicHttps"][1] = json!(entry);
+        write_config(&path, &listed);
+        let error = config::load(&path, uid)
+            .await
+            .expect_err("a malformed entry must refuse startup");
+        let reason = dekopon_broker_host::NonPublicHttpsAuthority::new(entry)
+            .expect_err("the entry is malformed");
+        assert_eq!(
+            error.to_string(),
+            format!("http.nonPublicHttps entry {label} is invalid: {reason}")
+        );
+        assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
+    }
 
     listed["http"]["nonPublicHttps"][1] = json!("MAIL.internal.example:443");
     write_config(&path, &listed);
@@ -760,6 +786,12 @@ async fn a_refused_non_public_https_entry_is_named() {
     assert!(
         matches!(&error, config::ConfigError::DuplicateNonPublicHttps { entry }
             if entry == "MAIL.internal.example:443"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .ends_with("`MAIL.internal.example:443` is a duplicate"),
         "{error}"
     );
 

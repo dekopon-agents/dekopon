@@ -35,6 +35,7 @@ use serde::Deserialize;
 
 use crate::{capabilities::ProviderCapabilities, lock_watch::LoadedLock};
 use thiserror::Error;
+use url::{Position, Url};
 
 pub use crate::HARD_MAX_PROVIDERS;
 use crate::provider_manager;
@@ -1525,10 +1526,10 @@ async fn resolve(
         extra_ca_bundles.push(pem);
     }
     let mut non_public_https = Vec::new();
-    for authority in &config.http.non_public_https {
+    for (index, authority) in config.http.non_public_https.iter().enumerate() {
         let entry = NonPublicHttpsAuthority::new(authority).map_err(|reason| {
             ConfigError::InvalidNonPublicHttps {
-                entry: authority.clone(),
+                entry: refused_authority_label(index, authority),
                 reason,
             }
         })?;
@@ -1689,6 +1690,32 @@ async fn resolve(
         chat_memory: config.chat_memory,
         telemetry,
     })
+}
+
+// A pasted URL can carry a password or token, and this label reaches the start-up error and telemetry.
+fn refused_authority_label(index: usize, entry: &str) -> String {
+    if entry
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._:*[]".contains(c))
+    {
+        return format!("`{entry}`");
+    }
+    let number = index + 1;
+    let url = if entry.contains("://") {
+        Url::parse(entry)
+    } else {
+        Url::parse(&format!("https://{entry}"))
+    };
+    // An `@` after the authority means an unescaped password ended it early, so the host is part of the secret.
+    match url
+        .as_ref()
+        .ok()
+        .filter(|url| !url[Position::AfterPort..].contains('@'))
+        .and_then(Url::host_str)
+    {
+        Some(host) => format!("number {number}, for host `{host}`,"),
+        None => format!("number {number}"),
+    }
 }
 
 fn managed_artifacts_absent(lock_path: &Path, store_path: &Path) -> Result<bool, ConfigError> {
@@ -1854,7 +1881,7 @@ pub enum ConfigError {
     InvalidHttpsConfiguration,
     #[error("http.nonPublicHttps has too many entries; maximum is {maximum}")]
     TooManyNonPublicHttps { maximum: usize },
-    #[error("http.nonPublicHttps entry `{entry}` is invalid: {reason}")]
+    #[error("http.nonPublicHttps entry {entry} is invalid: {reason}")]
     InvalidNonPublicHttps { entry: String, reason: &'static str },
     #[error("http.nonPublicHttps entry `{entry}` is a duplicate")]
     DuplicateNonPublicHttps { entry: String },
