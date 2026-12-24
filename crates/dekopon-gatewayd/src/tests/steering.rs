@@ -451,6 +451,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
+        ended: SystemTime::now(),
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     assert_eq!(gate.take_steers(&key)[0].message().text, "finished");
@@ -655,6 +656,7 @@ fn shutdown_takes_unread_requests_before_requeue_and_leaves_live_job_notices_alo
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
+        ended: SystemTime::now(),
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered));
     let stopped = gate.stop_for_shutdown();

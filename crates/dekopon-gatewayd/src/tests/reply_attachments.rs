@@ -1440,6 +1440,45 @@ async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_queued_for_a_post_that_is_too_long_goes_with_the_next_post() {
+    let (capture, _guard) = capture_spans();
+    let service = SlackStandIn::start(None);
+    let directory = temporary();
+    let mut replies = three_image_broker_replies();
+    replies[0] = plain_response(post_listing());
+    for text in ["x".repeat(MAX_OUTBOUND_TEXT_BYTES + 1), "short".to_owned()] {
+        replies.push(plain_response(post_proposal(&text)));
+        replies.push(queued_response_of(vec![]));
+    }
+    let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+    let model = ModelScript::new([
+        script_call("probe upper --text a; probe upper --text b; probe upper --text c"),
+        script_call(
+            "probe upper --text send; chat slack message post long; chat slack message post short",
+        ),
+        answer("done"),
+    ]);
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route(model_config()),
+        slack_inbound(),
+        slack(&service.mock.base).driver(),
+    )
+    .await;
+    let tool = tool_message(&model, 2);
+    assert!(
+        tool.contains("the post is too long for one message"),
+        "{tool}"
+    );
+    let shares = service.completions();
+    assert_eq!(shares.len(), 1, "{tool}");
+    assert_eq!(shares[0]["initial_comment"], "short");
+    assert_eq!(shares[0]["files"].as_array().unwrap().len(), 3);
+    assert_eq!(dispatched(&capture, "true"), ids(1..=3));
+    assert!(dispatched(&capture, "false").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_chat_driver_declares_its_attachments_per_reply() {
     use crate::transport::HELD_REPLY;
     use dekopon_agent::attachment::{AttachmentLimit, Holding};
