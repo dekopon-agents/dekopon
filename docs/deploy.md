@@ -21,7 +21,7 @@ For each limit, raise for wiggle room, lower to tighten the leash.
 For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`. The default
 `maxTokens` uses the field Ollama accepts.
 
-`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime. It grants no permission.
+`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime.
 Nested jobs inherit their root deadline and share its budgets.
 
 ## Configure chat actions
@@ -56,9 +56,9 @@ and credentials shown in [`examples/conditional-write`](../examples/conditional-
   grant. Inline configuration writes it into the broker's `identities` itself and sets the gateway's
   `broker.socketPath: /run/dekopon/broker.sock` and `broker.serverUid: 65532`; otherwise the broker
   refuses the gateway.
-- **Broker file updates.** The gateway drives reloads of projected configuration (including
-  `broker.d`), policy and secret maps. Restart the pod for restart-required changes, credentials
-  copied by init or any edit with the gateway disabled. `prepare-files` needs
+- **Broker file updates.** The broker reloads its own projected configuration (including
+  `broker.d`), policy and secret maps. Restart the pod for restart-required changes and credentials
+  copied by init. `prepare-files` needs
   `CHOWN` and `FOWNER` to create owner-only credential files. Admit it with Pod Security `baseline`.
 - **The image's providers belong to `65532`**, and the broker loads only components it owns.
 - **A hook Job syncs the provider set.** With `broker.providerSet` and `broker.providerSync`, a
@@ -93,9 +93,9 @@ brew pin dekopon
 The pin keeps `brew upgrade` away from running services. Anything running as your login can replace
 Homebrew's binaries; the release archives can be installed root-owned instead. Dekopon creates no
 accounts or services. Start each daemon with `--log-file`, since launchd never rotates stdout, and
-keep the Mac awake. While the gateway is connected, the broker reloads an edited secret map, policy
-file or `broker.yaml` key listed in `SWAP` ([`config.rs`](../crates/dekopon-brokerd/src/config.rs))
-within seconds, and refuses any other change until a restart.
+keep the Mac awake. The broker reloads an edited secret map, policy file or `broker.yaml` key listed
+in `SWAP` ([`config.rs`](../crates/dekopon-brokerd/src/config.rs)) within seconds, and refuses any
+other change until a restart.
 
 ### One account
 

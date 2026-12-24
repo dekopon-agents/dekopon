@@ -21,7 +21,7 @@ use dekopon_capability::{
     ProposedInvocation, RequestTemplate, StorageAccess, broker::AuthorizationGate,
 };
 use dekopon_concurrency::offload;
-use dekopon_core::{Actor, AgentId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, InvocationId, TraceId};
 use dekopon_http_host::{LoopbackHttpsPin, PolicyViolation, test_transport::Transport};
 use dekopon_provider_sdk::provider::{
     self, Exit, Header, HttpError, HttpErrorCode, NativeChild, NativeChildStdin, NativeExit,
@@ -421,9 +421,6 @@ impl<P: Provider> Run<P> {
         let authorized = AuthorizationGate::new().authorize(
             proposal,
             P::ID.parse()?,
-            "testkit-decision".to_owned(),
-            "testkit-broker".parse::<PrincipalId>()?,
-            "a".repeat(64),
             ExecutionConstraints {
                 asset: self.assets,
                 timeout_ms: self

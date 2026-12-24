@@ -73,12 +73,22 @@ fn store(budget: usize) -> Arc<AssetStore> {
 }
 
 fn register(store: &AssetStore, access: &AssetAccess, size: Option<u64>) -> u64 {
+    register_as(store, access, "input.png", "image/png", size)
+}
+
+fn register_as(
+    store: &AssetStore,
+    access: &AssetAccess,
+    name: &str,
+    mime: &str,
+    size: Option<u64>,
+) -> u64 {
     store
         .assets_for_access(
             access,
             vec![PendingAsset {
-                name: "input.png".into(),
-                mime: "image/png".into(),
+                name: name.into(),
+                mime: mime.into(),
                 size,
                 source: Some(AssetSourceRef::Telegram {
                     file_id: "file".into(),
@@ -1635,6 +1645,59 @@ async fn a_picture_too_large_to_look_at_still_reaches_a_command() {
             )]
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gif_is_refused_for_looking_before_any_download_and_still_reaches_a_command() {
+    const GIF: &[u8] = include_bytes!("../../tests/fixtures/media/cat-gallop-animated.gif");
+    let document = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
+    for (reported, size) in [
+        (Some(GIF.len() as u64), kibibytes(GIF.len() as u64)),
+        (Some(MAX_VIEWED_IMAGE_BYTES + 1), "8.0 MB".to_owned()),
+        (None, "size unknown".to_owned()),
+    ] {
+        let store = store(1 << 30);
+        let access = access("gif");
+        let id = register_as(&store, &access, "input.gif", "image/gif", reported);
+        let gate = Gate::open(GIF);
+        let session = Arc::new(session(&store, &access, &gate));
+        let look = || {
+            let viewer = Arc::clone(&session);
+            tokio::task::spawn_blocking(move || viewer.fetch(id).unwrap_err())
+        };
+        let refused = format!(
+            "chat-asset:{id} cannot be opened: a GIF can't be looked at while it moves. Have a command make a still of its frames, then open that."
+        );
+        assert_eq!(look().await.unwrap(), refused);
+        assert_eq!(gate.fetches(), 0);
+        assert_eq!(
+            session.list(TextReader::Absent).collect::<Vec<_>>(),
+            [format!(
+                "chat-asset:{id} — input.gif (image/gif, {size}) — a GIF can't be looked at while it moves; a command can take it as chat-asset:{id}"
+            )]
+        );
+        let input = session.resolve_input(id).await.unwrap();
+        assert_eq!(input.blob.read().unwrap(), GIF);
+        assert_eq!(gate.fetches(), 1);
+        assert_eq!(look().await.unwrap(), refused);
+    }
+    let store = store(1 << 30);
+    let access = access("gif-no-command-can-take");
+    let id = register_as(
+        &store,
+        &access,
+        "input.gif",
+        "image/gif",
+        Some(document + 1),
+    );
+    let gate = Gate::open(GIF);
+    let session = session(&store, &access, &gate);
+    let input = session.resolve_input(id).await.err().unwrap().note();
+    let looked = tokio::task::spawn_blocking(move || session.fetch(id).unwrap_err())
+        .await
+        .unwrap();
+    assert_eq!(looked, input);
+    assert_eq!(gate.fetches(), 0);
 }
 
 #[test]

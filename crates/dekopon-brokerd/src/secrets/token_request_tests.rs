@@ -87,6 +87,7 @@ async fn resolver(root: &Path, endpoint: &str) -> MapResolver {
             },
         )]),
         expected_uid: rustix::process::geteuid().as_raw(),
+        rotations: Default::default(),
     }
 }
 

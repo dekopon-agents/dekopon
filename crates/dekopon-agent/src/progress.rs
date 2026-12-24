@@ -235,7 +235,8 @@ impl FailureClass {
     pub fn of(error: &PromptError) -> Option<Self> {
         match error {
             PromptError::Cancelled
-            | PromptError::Model(InferenceError::Cancelled | InferenceError::OverBudget(_)) => None,
+            | PromptError::Model(InferenceError::Cancelled | InferenceError::OverBudget(_))
+            | PromptError::OutOfTokens(_) => None,
             PromptError::MaxSteps { .. } => Some(Self::StepBudget),
             PromptError::ZeroSteps => Some(Self::Internal),
             PromptError::Model(_)

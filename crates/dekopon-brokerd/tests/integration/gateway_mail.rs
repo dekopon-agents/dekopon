@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
 use dekopon_broker::{PolicyEngine, PolicyWorld};
+use dekopon_broker_protocol::ConversationKind;
 use dekopon_capability::EffectKind;
 use dekopon_core::{RiskLevel, SecretSinkKind};
 use dekopon_policy::{
-    HttpRequestFacts, PolicyContext, PolicyRequest, PolicyTarget, RequestBody, SecretSelection,
+    HttpRequestFacts, PolicyContext, PolicyConversation, PolicyRequest, PolicyTarget, RequestBody,
+    SecretSelection,
 };
 
 const CAPABILITIES: [&str; 5] = [
@@ -30,6 +32,15 @@ fn engine() -> PolicyEngine {
     .unwrap()
 }
 
+fn conversation(kind: ConversationKind) -> PolicyConversation {
+    PolicyConversation {
+        kind: kind.to_string(),
+        container: Some("t0123abc".to_owned()),
+        id: "c0123abc".to_owned(),
+        thread: None,
+    }
+}
+
 fn request(principal: &str, agent: &str, target: PolicyTarget) -> PolicyRequest {
     PolicyRequest {
         principal: principal.parse().unwrap(),
@@ -37,6 +48,7 @@ fn request(principal: &str, agent: &str, target: PolicyTarget) -> PolicyRequest 
         context: PolicyContext {
             via: Some("dekopon-gatewayd".to_owned()),
             agent: Some(agent.to_owned()),
+            conversation: Some(conversation(ConversationKind::DirectMessage)),
             ..PolicyContext::default()
         },
     }
@@ -118,4 +130,20 @@ fn the_example_policy_signs_mail_for_the_agents_that_may_read_it() {
         assert!(CAPABILITIES.iter().all(|name| signs(agent, name)));
     }
     assert!(!signs("writer", "mail.read"));
+}
+
+#[test]
+fn the_example_policy_lets_mail_be_read_in_a_direct_message_only() {
+    let engine = engine();
+    for kind in ConversationKind::ALL {
+        for name in ["mail.list", "mail.read", "mail.who"] {
+            let mut asked = request("alice", "planner", capability(name));
+            asked.context.conversation = Some(conversation(kind));
+            assert_eq!(
+                engine.authorize(asked).allowed,
+                kind == ConversationKind::DirectMessage,
+                "{name} in {kind}"
+            );
+        }
+    }
 }

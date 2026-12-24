@@ -23,7 +23,7 @@ use dekopon_capability::{
     AuthorizedInvocation, ExecutionConstraints, HttpConstraints, ProposedInvocation, StorageAccess,
     StorageConstraints, StorageInterface, StorageScope, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, TraceId};
 use dekopon_storage_host::{
     GrantContinuity, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
 };
@@ -134,11 +134,6 @@ fn authorized_for(
         .authorize(
             proposal,
             provider.parse().expect("valid provider fixture"),
-            "decision-test".to_owned(),
-            "broker-test"
-                .parse::<PrincipalId>()
-                .expect("valid principal fixture"),
-            "a".repeat(64),
             constraints,
         )
         .expect("test broker authorizes bounded fixture")
@@ -2369,6 +2364,7 @@ async fn real_guest_streams_one_and_five_eight_mib_assets_and_attaches_a_read_on
             sends_remaining: 0,
             streams: piped.streams,
             cancel: None,
+            call: Default::default(),
             upcalls: None,
         };
         let mut constraints = http_constraints(server.authority().to_owned(), "POST");
