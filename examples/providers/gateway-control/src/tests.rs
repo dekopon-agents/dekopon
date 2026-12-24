@@ -266,16 +266,26 @@ fn a_refused_settings_patch_prints_the_gateways_reason() {
 }
 
 #[test]
-fn settings_help_shows_how_to_set_clear_and_preview_a_line_template() {
+fn settings_help_shows_how_to_change_progress_and_the_line_and_whom_each_reaches() {
     for (args, phrases) in [
         (
             &["settings", "--help"][..],
-            &["the line under your answers in this conversation"][..],
+            &[
+                "Show your commands while you work",
+                "the line under your answers in this conversation",
+            ][..],
         ),
-        (&["settings", "show", "--help"], &["variables", "sample"]),
+        (
+            &["settings", "show", "--help"],
+            &["variables", "sample", "progressDetail"],
+        ),
         (
             &["settings", "patch", "--help"],
             &[
+                "In a direct message it is that person's own choice",
+                "one choice for everyone there, in every thread",
+                r#"'{"set":{"progressDetail":"detailed"}}'"#,
+                r#"'{"reset":["progressDetail"]}'"#,
                 "until the gateway restarts",
                 r#"'{"set":{"footerTemplate":"#,
                 r#"'{"reset":["footerTemplate"]}'"#,
@@ -293,6 +303,7 @@ fn settings_help_shows_how_to_set_clear_and_preview_a_line_template() {
         for phrase in phrases {
             assert!(stdout.contains(phrase), "{stdout}");
         }
+        assert!(stdout.len() < 2048, "{} bytes", stdout.len());
     }
 }
 

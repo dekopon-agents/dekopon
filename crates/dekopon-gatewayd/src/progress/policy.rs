@@ -194,6 +194,13 @@ impl Visibility {
         }
     }
 
+    fn draws_card(self) -> bool {
+        match self {
+            Self::Normal | Self::FollowWork => true,
+            Self::Quiet | Self::FollowActivity | Self::QuietFollowWork => false,
+        }
+    }
+
     fn keeps_partial_on_silent(self) -> bool {
         match self {
             Self::Normal => true,
@@ -374,6 +381,27 @@ pub(crate) fn active_stream<'a>(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProgressShown {
+    Card,
+    Line,
+    Nothing,
+}
+
+impl ProgressShown {
+    pub(crate) fn of(settings: &LivenessSettings) -> Self {
+        match (settings.mode, settings.progress) {
+            (LivenessMode::Off, _) => Self::Nothing,
+            (LivenessMode::Native, ProgressSurface::Card) => Self::Card,
+            // With progress off, the agent's own progress notes still show as a line.
+            (
+                LivenessMode::Native,
+                ProgressSurface::Auto | ProgressSurface::Message | ProgressSurface::Off,
+            ) => Self::Line,
+        }
+    }
+}
+
 // The card is all a transport set to it draws, so nothing shows where this says no.
 pub(crate) fn shows_card(
     driver: &dyn ChatDriver,
@@ -385,7 +413,7 @@ pub(crate) fn shows_card(
     settings.mode == LivenessMode::Native
         && settings.progress == ProgressSurface::Card
         && detail != ProgressDetail::Off
-        && visibility == Visibility::Normal
+        && visibility.draws_card()
         && target.is_some()
         && driver.slack().is_some()
 }
@@ -407,7 +435,7 @@ impl ProgressPolicy {
             inputs.detail,
             inputs.visibility,
         ) {
-            let (steps, taken) = watch::channel(Steps::default());
+            let (steps, taken) = watch::channel(Steps::new(inputs.detail));
             (Some(steps), Some(Cards::new(taken)))
         } else {
             (None, None)
@@ -1719,12 +1747,17 @@ impl Live {
             self.cancellation.start_delivery();
         }
         let ending = match &terminal {
-            Terminal::Silent if self.cancellation.source().is_some() => Phase::Stopped,
-            Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent => Phase::Finished,
-            Terminal::Failed(_) | Terminal::Stopped(_) => Phase::Stopped,
+            Terminal::Silent if self.cancellation.source().is_some() => Some(Phase::Stopped),
+            // A turn that declined to answer leaves nothing in the chat.
+            Terminal::Silent => None,
+            Terminal::Answered(_) | Terminal::Question(_) => Some(Phase::Finished),
+            Terminal::Failed(_) | Terminal::Stopped(_) => Some(Phase::Stopped),
         };
-        self.deliver_with_status(async |live| live.finish_cards(ending).await)
-            .await;
+        self.deliver_with_status(async |live| match ending {
+            Some(ending) => live.finish_cards(ending).await,
+            None => live.remove_cards().await,
+        })
+        .await;
         self.finish_plan().await;
         let delivered = self.deliver_terminal(terminal).await;
         if let Some(text) = reminder
@@ -2338,6 +2371,12 @@ impl Live {
             self.edits = self
                 .edits
                 .saturating_add(cards.finish(surface, ending).await);
+        }
+    }
+
+    async fn remove_cards(&mut self) {
+        if let (Some(cards), Some(slack)) = (self.cards.take(), self.driver.slack()) {
+            cards.remove(slack).await;
         }
     }
 

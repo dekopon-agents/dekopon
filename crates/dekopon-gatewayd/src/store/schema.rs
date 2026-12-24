@@ -102,12 +102,21 @@ pub(crate) const STEPS: &[Step] = &[
             meters TEXT NOT NULL
         ) STRICT;",
     },
+    Step {
+        to: SchemaVersion(7),
+        sql: "CREATE TABLE room_settings (
+            room TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            overrides TEXT NOT NULL CHECK (json_type(overrides) = 'object'),
+            PRIMARY KEY (room, agent)
+        ) STRICT;",
+    },
 ];
 
 const PRIVATE_PROMPT_FENCE: &str = "";
 
 impl SchemaVersion {
-    pub(crate) const CURRENT: Self = Self(6);
+    pub(crate) const CURRENT: Self = Self(7);
     pub(super) const EMPTY: Self = Self(0);
 
     pub(crate) fn read(connection: &rusqlite::Connection) -> Result<Self, StoreError> {

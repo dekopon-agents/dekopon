@@ -248,6 +248,16 @@ impl Cards {
             .unwrap_or(self.last + CLOCK_EVERY);
     }
 
+    pub(super) async fn remove(self, slack: &SlackReplier) {
+        for posted in &self.posted {
+            match within(CALL_DEADLINE, slack.delete(&posted.message)).await {
+                Ok(Ok(())) => rendered("removed", None),
+                Ok(Err(error)) => rendered("error", Some(error.category())),
+                Err(_elapsed) => rendered("error", Some("deadline")),
+            }
+        }
+    }
+
     pub(super) async fn finish(mut self, surface: Surface<'_>, ending: Phase) -> u32 {
         let surface = Surface {
             stop_button: false,

@@ -29,7 +29,7 @@ use crate::{
     milliseconds,
     progress::{
         CancelSource, FailureClass, ProgressEvent, ProgressNote, ProgressSink,
-        STREAMED_TEXT_BOUND_BYTES, SessionOutcome, StepOutcome,
+        STREAMED_TEXT_BOUND_BYTES, SessionOutcome, StepCommand, StepOutcome,
     },
     skills::{self, SkillReads},
 };
@@ -1564,7 +1564,13 @@ where
                         "agent.tool.script"
                     );
                     check_cancelled(cancellation)?;
-                    emit(progress, ProgressEvent::StepStarted { doing });
+                    emit(
+                        progress,
+                        ProgressEvent::StepStarted {
+                            doing,
+                            command: StepCommand::of(&script),
+                        },
+                    );
                     let outcome = runtime.run_script(&script, arguments.participant.as_deref());
                     tracing::info!(
                         target: "dekopon_agent::audit",
@@ -3199,10 +3205,11 @@ mod tests {
             ProgressEvent::ToolFinished { word, outcome, .. } => {
                 format!("tool-finished {} {outcome:?}", word.as_str())
             }
-            ProgressEvent::StepStarted { doing } => {
+            ProgressEvent::StepStarted { doing, command } => {
                 format!(
-                    "step-started {:?}",
-                    doing.as_ref().map(crate::ProgressNote::as_str)
+                    "step-started {:?} {:?}",
+                    doing.as_ref().map(crate::ProgressNote::as_str),
+                    command.as_ref().map(crate::StepCommand::as_str)
                 )
             }
             ProgressEvent::StepFinished { outcome } => format!("step-finished {}", outcome.label()),
@@ -3765,7 +3772,7 @@ mod tests {
             vec![
                 "model-turn 1/4",
                 "answered 1 calls=1",
-                "step-started None",
+                "step-started None Some(\"echo one\")",
                 "step-finished finished",
                 "model-turn 2/4",
                 "answered 2 calls=0",
@@ -3972,7 +3979,7 @@ mod tests {
             vec![
                 "model-turn 1/1",
                 "answered 1 calls=1",
-                "step-started None",
+                "step-started None Some(\"echo one\")",
                 "step-finished finished",
                 "model-turn 1/1",
                 "failed StepBudget",
@@ -5234,10 +5241,15 @@ mod tests {
             let ends = ["finished", "finished", "refused", "timed-out"];
             let expected: Vec<_> = words
                 .into_iter()
+                .zip(["a", "b", "c", "d"])
                 .zip(ends)
-                .flat_map(|(words, end)| {
+                .flat_map(|((words, command), end)| {
                     [
-                        format!("step-started {:?}", words.filter(|_| offered)),
+                        format!(
+                            "step-started {:?} {:?}",
+                            words.filter(|_| offered),
+                            Some(command)
+                        ),
                         format!("step-finished {end}"),
                     ]
                 })
