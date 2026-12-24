@@ -3179,6 +3179,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
             record::GrantDigest,
         },
     };
+    let (capture, _guard) = capture_spans();
     let directory = temporary();
     let journal_dir = temporary();
     let (broker, mut frames) =
@@ -3260,7 +3261,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
     assert!(journal.record_snapshot(&stem, true).unwrap().is_none());
     drain(&runner, post(Some(plan), vec![registered.arrived], None)).await;
     for part in 0..2 {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        let generated = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let joined = counts.joined.notified();
                 let snapshot = journal.record_snapshot(&stem, true).unwrap().unwrap();
@@ -3273,8 +3274,21 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
                 joined.await;
             }
         })
-        .await
-        .unwrap();
+        .await;
+        if generated.is_err() {
+            let snapshot = journal.record_snapshot(&stem, true).unwrap().unwrap();
+            let head = &snapshot.records[0];
+            panic!(
+                "the file's part {} was not summarized\nfile: {:?}\nrecord: {:?}\nfiles enqueued: {:?}, deferred: {:?}; summaries evicted: {:?}\n{}",
+                part + 1,
+                head.header.arrived[0].join(&head.asset_lines).summaries,
+                head.slots(crate::memory::record::Subject::Record),
+                counts.asset_enqueued,
+                counts.asset_deferred,
+                counts.evicted,
+                capture.text(),
+            );
+        }
         runner.summaries.as_ref().unwrap().wait_assets().await;
         if part == 0 {
             let recalled = journal.record_snapshot(&stem, true).unwrap();
