@@ -2376,11 +2376,26 @@ impl Read for SummaryReader {
     }
 }
 
+fn check_readable(
+    kind: dekopon_core::asset::AssetKind,
+    mime: &str,
+    bytes: usize,
+) -> Result<(), NotReadable> {
+    use dekopon_core::asset::AssetKind;
+    match kind {
+        AssetKind::Image if mime == GIF_MIME => Err(NotReadable::Gif),
+        AssetKind::Image if bytes as u64 > MAX_VIEWED_IMAGE_BYTES => Err(NotReadable::LargeImage),
+        AssetKind::Image | AssetKind::TextDocument | AssetKind::BinaryDocument => Ok(()),
+        AssetKind::Audio | AssetKind::Video | AssetKind::Other => Err(NotReadable::NotResident),
+    }
+}
+
 impl AssetStore {
-    pub(crate) fn is_resident(
+    pub(crate) fn is_readable(
         &self,
         access: &AssetAccess,
         number: dekopon_core::AssetNumber,
+        kind: dekopon_core::asset::AssetKind,
     ) -> bool {
         access
             .with_active(|key| {
@@ -2395,7 +2410,12 @@ impl AssetStore {
                     Some(Row {
                         asset,
                         state: Attachment::Resident(digest),
-                    }) => retention.is_bound(key, asset, digest),
+                    }) => {
+                        retention.is_bound(key, asset, digest)
+                            && retention.resident_len(digest).is_some_and(|bytes| {
+                                check_readable(kind, &asset.mime, bytes).is_ok()
+                            })
+                    }
                     Some(Row {
                         state:
                             Attachment::Registered
@@ -2443,11 +2463,8 @@ impl AssetStore {
             })
             .ok_or(NotReadable::Revoked)?
             .ok_or(NotReadable::NotResident)?;
+        check_readable(kind, &mime, blob.len())?;
         match kind {
-            AssetKind::Image if mime == GIF_MIME => Err(NotReadable::Gif),
-            AssetKind::Image if blob.len() as u64 > MAX_VIEWED_IMAGE_BYTES => {
-                Err(NotReadable::LargeImage)
-            }
             AssetKind::Image => Ok(SummaryInput::Image { mime, blob }),
             AssetKind::BinaryDocument => Ok(SummaryInput::Binary { mime, blob }),
             AssetKind::TextDocument => {
