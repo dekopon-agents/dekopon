@@ -1382,11 +1382,7 @@ pub enum TransportError {
     Entropy(#[source] getrandom::Error),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PostFate {
-    Refused,
-    Unconfirmed,
-}
+pub use dekopon_agent::attachment::PostFate;
 
 fn request_failed(source: reqwest::Error) -> TransportError {
     TransportError::Request(Box::new(source.without_url()))

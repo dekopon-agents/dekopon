@@ -2202,17 +2202,24 @@ enum Lost {
     ShareWithTheWords,
     ShareAfterLongText,
     AnswerEdit,
+    PostShare,
+    PostTextAfterRefusedShare,
+    DiscordFile,
 }
 
-fn slack_losing(lost: Lost) -> String {
+fn chat_losing(lost: Lost) -> String {
     let base = Arc::new(Mutex::new(String::new()));
     let own = Arc::clone(&base);
-    let endpoint = serve_http(move |path, _, _| {
+    let endpoint = serve_http(move |path, _, body| {
         let no_answer = match lost {
-            Lost::Share | Lost::ShareWithTheWords | Lost::ShareAfterLongText => {
+            Lost::Share | Lost::ShareWithTheWords | Lost::ShareAfterLongText | Lost::PostShare => {
                 path == "/api/files.completeUploadExternal"
             }
             Lost::AnswerEdit => path == "/api/chat.update",
+            Lost::PostTextAfterRefusedShare => {
+                path == "/api/chat.postMessage" && body.contains("unsure")
+            }
+            Lost::DiscordFile => path.ends_with("/messages"),
             Lost::ShareRefused => false,
         };
         if no_answer {
@@ -2253,22 +2260,37 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
         (Lost::ShareAfterLongText, Between::Restart, &[MAY]),
         (Lost::AnswerEdit, Between::Nothing, &[DID_NOT, WORDS]),
         (Lost::AnswerEdit, Between::Restart, &[WORDS]),
+        (Lost::PostShare, Between::Nothing, &[MAY]),
+        (Lost::PostShare, Between::Restart, &[MAY]),
+        (
+            Lost::PostTextAfterRefusedShare,
+            Between::Nothing,
+            &[DID_NOT],
+        ),
+        (
+            Lost::PostTextAfterRefusedShare,
+            Between::Restart,
+            &[DID_NOT],
+        ),
+        (Lost::DiscordFile, Between::Nothing, &[DID_NOT]),
+        (Lost::DiscordFile, Between::Restart, &[]),
     ] {
         let directory = temporary();
         let journal = temporary();
-        let (broker, _observed) = stub_broker_assets(
-            directory.path(),
-            vec![
-                plain_response(probe_listing()),
-                plain_response(upper_proposal("create")),
-                asset_response(b"%PDF-1.7", "application/pdf"),
-                plain_response(upper_proposal("send")),
-                queued_response(1),
-                plain_response(probe_listing()),
-                plain_response(probe_listing()),
-            ],
-        )
-        .await;
+        let posts = matches!(lost, Lost::PostShare | Lost::PostTextAfterRefusedShare);
+        let mut replies = vec![
+            plain_response(post_listing()),
+            plain_response(upper_proposal("create")),
+            asset_response(b"%PDF-1.7", "application/pdf"),
+            plain_response(upper_proposal("send")),
+            queued_response(1),
+        ];
+        if posts {
+            replies.push(plain_response(post_proposal("unsure")));
+            replies.push(queued_response_of(vec![]));
+        }
+        replies.extend([post_listing(), post_listing()].map(plain_response));
+        let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
         let over_budget = InferenceError::OverBudget(dekopon_model_token_governor::Refusal {
             agent: "reviewer".parse().unwrap(),
             meter: dekopon_model_token_governor::MeterKind::Credit,
@@ -2279,12 +2301,20 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
         });
         let models = ModelScript::results([
             Ok(script_call("probe upper --text create")),
-            Ok(script_call("probe upper --text send")),
+            Ok(script_call(if posts {
+                "probe upper --text send; chat slack message post unsure"
+            } else {
+                "probe upper --text send"
+            })),
             Ok(match lost {
                 Lost::ShareAfterLongText => answer(&"word ".repeat(2_600)),
-                Lost::Share | Lost::ShareRefused | Lost::ShareWithTheWords | Lost::AnswerEdit => {
-                    answer("Here is the report.")
-                }
+                Lost::Share
+                | Lost::ShareRefused
+                | Lost::ShareWithTheWords
+                | Lost::AnswerEdit
+                | Lost::PostShare
+                | Lost::PostTextAfterRefusedShare
+                | Lost::DiscordFile => answer("Here is the report."),
             }),
             match between {
                 Between::RefusedTurn => Err(over_budget),
@@ -2296,9 +2326,25 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
             |broker| journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
         let first = start(broker.clone());
         let route = persistent_route(model_config(), window());
-        let endpoint = slack_losing(lost);
-        let mut inbound = slack_inbound();
-        if !matches!(lost, Lost::ShareWithTheWords | Lost::ShareAfterLongText) {
+        let endpoint = chat_losing(lost);
+        let (mut inbound, driver) = match lost {
+            Lost::DiscordFile => {
+                let mut inbound = message("draw a report");
+                inbound.reply = ReplyTarget::Discord {
+                    channel_id: "c0123abc".into(),
+                    reply_to: None,
+                };
+                (inbound, discord(&endpoint).driver())
+            }
+            Lost::Share
+            | Lost::ShareRefused
+            | Lost::ShareWithTheWords
+            | Lost::ShareAfterLongText
+            | Lost::AnswerEdit
+            | Lost::PostShare
+            | Lost::PostTextAfterRefusedShare => (slack_inbound(), slack(&endpoint).driver()),
+        };
+        if matches!(lost, Lost::Share | Lost::ShareRefused | Lost::AnswerEdit) {
             inbound.liveness = Some(LivenessTarget::Slack {
                 channel_id: "d0123abc".into(),
                 thread_ts: "1712345678.000100".into(),
@@ -2307,13 +2353,7 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
                 conversation_id: inbound.conversation.key(),
             });
         }
-        run_session(
-            Arc::clone(&first),
-            route.clone(),
-            inbound,
-            slack(&endpoint).driver(),
-        )
-        .await;
+        run_session(Arc::clone(&first), route.clone(), inbound, driver).await;
         let quiet = || Arc::new(RecordingDriver::default());
         let turn = |id: &str| {
             let mut inbound = slack_inbound();
@@ -2331,8 +2371,10 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
                 first
             }
         };
+        let before = models.requests();
         run_session(runner, route, turn("next"), quiet()).await;
 
+        assert_eq!(models.requests(), before + 1, "{lost:?}, {between:?}");
         let prompt = models.prompt(models.requests() - 1);
         for notice in [MAY, DID_NOT, WORDS] {
             let told: usize = prompt

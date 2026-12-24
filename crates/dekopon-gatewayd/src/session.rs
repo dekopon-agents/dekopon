@@ -5328,10 +5328,11 @@ async fn session_turn(
                             .get(&key)
                             .map(|notice| notice.told_to(&journal_access));
                         answer.or_else(|| {
-                            runner
-                                .assets
-                                .undelivered_files(&journal_access)
-                                .map(PreviousTurn::UndeliveredFiles)
+                            // Only Slack says which files may have arrived; a file another service
+                            // took without answering is still called failed.
+                            let files = slack_turn
+                                .then(|| runner.assets.undelivered_files(&journal_access))?;
+                            files.map(PreviousTurn::UndeliveredFiles)
                         })
                     },
                     access: journal_access,

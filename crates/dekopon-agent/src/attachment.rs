@@ -300,6 +300,13 @@ enum SendOutcome {
     AlreadyMarkedSent,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PostFate {
+    #[default]
+    Refused,
+    Unconfirmed,
+}
+
 #[derive(Debug, Error)]
 pub enum PostError {
     #[error("posting is unavailable in this conversation")]
@@ -313,7 +320,10 @@ pub enum PostError {
     #[error("Slack refused the post ({code})")]
     Refused { code: String },
     #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
-    Unclear { cause: &'static str },
+    Unclear {
+        cause: &'static str,
+        files: PostFate,
+    },
     #[error(
         "Slack confirmed the post except for file indices {failed:?} (zero-based). Do not repeat the post."
     )]
@@ -466,11 +476,19 @@ impl ReplyAttachments {
             Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
                 failed: failed.clone(),
             },
-            Err(PostError::Unclear { .. } | PostError::FilesUnclear) => {
-                AssetDeliveryDisposition::Unconfirmed
-            }
             Err(
-                PostError::Refused { .. }
+                PostError::Unclear {
+                    files: PostFate::Unconfirmed,
+                    ..
+                }
+                | PostError::FilesUnclear,
+            ) => AssetDeliveryDisposition::Unconfirmed,
+            Err(
+                PostError::Unclear {
+                    files: PostFate::Refused,
+                    ..
+                }
+                | PostError::Refused { .. }
                 | PostError::Stopped
                 | PostError::TooLong
                 | PostError::Empty

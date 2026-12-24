@@ -591,9 +591,15 @@ impl ProgressPolicy {
                         tree.remaining(),
                         slack.post_now(&target, reply, &stop, &mut sent),
                     ) => {
-                        result.unwrap_or(Err(PostError::Unclear { cause: "deadline" }))
+                        result.unwrap_or(Err(PostError::Unclear {
+                            cause: "deadline",
+                            files: sent.files,
+                        }))
                     }
-                    () = tree.cancelled() => Err(PostError::Unclear { cause: "cancelled" }),
+                    () = tree.cancelled() => Err(PostError::Unclear {
+                        cause: "cancelled",
+                        files: sent.files,
+                    }),
                 }
             });
             coordination.record_post(text, files, &outcome);
