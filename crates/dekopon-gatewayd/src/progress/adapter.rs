@@ -120,6 +120,16 @@ impl ProgressAdapter {
         }
     }
 
+    pub(crate) fn listened(
+        &self,
+        outcome: dekopon_model::inference::AttemptOutcome,
+        timing: dekopon_model::inference::AttemptTiming,
+    ) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.listened(outcome, timing);
+        }
+    }
+
     pub(crate) fn switched(&self, from: &str, to: &str) {
         self.models.lock().switched = Some(Switch {
             from: from.to_owned(),

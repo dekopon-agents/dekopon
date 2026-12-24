@@ -1,4 +1,4 @@
-use dekopon_model_token_governor::ModelUsage;
+use dekopon_model_token_governor::{Cost, ModelUsage};
 mod prefix;
 pub mod settings;
 use prefix::Prefix;
@@ -513,6 +513,13 @@ struct RouterUsage {
 }
 
 impl RouterUsage {
+    fn into_usage(self) -> ModelUsage {
+        ModelUsage {
+            cost: self.cost.as_f64().and_then(Cost::from_dollars),
+            ..self.tokens.into_openrouter()
+        }
+    }
+
     fn record(&self) {
         let span = tracing::Span::current();
         let detail = |name| self.cost_details.get(name).and_then(Value::as_f64);
@@ -637,6 +644,10 @@ impl RouterStream {
         observe: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
         secrets: DiagnosticSecrets<'_>,
     ) -> Result<(), InferenceError> {
+        if let Some(usage) = chunk.usage {
+            usage.record();
+            self.usage = Some(usage.into_usage());
+        }
         if let Some(error) = chunk.error {
             return Err(stream_failure(error, secrets));
         }
@@ -656,10 +667,6 @@ impl RouterStream {
                 tracing::Span::current().record(field, secrets.sanitize(&value));
                 *slot = Some(value);
             }
-        }
-        if let Some(usage) = chunk.usage {
-            usage.record();
-            self.usage = Some(usage.tokens.into_openrouter());
         }
         for choice in chunk.choices {
             self.choices_seen = true;

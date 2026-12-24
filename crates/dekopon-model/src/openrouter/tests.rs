@@ -793,6 +793,7 @@ async fn an_odd_cost_is_skipped_and_never_fails_the_turn() {
             .unwrap();
         assert_eq!(turn.content.as_deref(), Some("ok"));
         assert_eq!(turn.usage.and_then(|usage| usage.total_tokens), Some(4));
+        assert_eq!(turn.usage.and_then(|usage| usage.cost), None);
         assert!(capture.field("usage.cost").is_none());
         assert!(
             capture
@@ -802,6 +803,40 @@ async fn an_odd_cost_is_skipped_and_never_fails_the_turn() {
         assert_eq!(
             capture.field("usage.upstream_inference_cost").as_deref(),
             recorded
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_calls_price_reaches_its_usage_even_from_the_chunk_that_fails_it() {
+    let usage = json!({"prompt_tokens":3,"completion_tokens":1,"total_tokens":4,"cost":0.077_595});
+    for (last, succeeds) in [
+        (json!({"choices":[],"usage":usage}), true),
+        (
+            json!({"error":{"code":500,"message":"broke"},"usage":usage}),
+            false,
+        ),
+    ] {
+        let body = format!(
+            "data: {}\n\ndata: {last}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+        );
+        let server = MockServer::start(vec![MockResponse::sse(&body)]);
+        let attempt = client(&server, Settings::default())
+            .attempt(
+                GenerateRequest {
+                    messages: &[],
+                    tools: &[],
+                    options: &CompletionOptions::default(),
+                },
+                &mut |_| ControlFlow::Continue(()),
+                &control(),
+            )
+            .await;
+        assert_eq!(attempt.result.is_ok(), succeeds);
+        assert_eq!(
+            attempt.usage.unwrap().cost,
+            dekopon_model_token_governor::Cost::from_dollars(0.077_595)
         );
     }
 }

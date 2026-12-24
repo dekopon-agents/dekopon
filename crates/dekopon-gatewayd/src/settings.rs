@@ -90,7 +90,7 @@ struct Values {
     #[schemars(
         with = "FooterFields",
         skip_serializing_if = "Option::is_none",
-        description = "One ordered line under Slack and Discord answers. Choose each field once. Cache shows 🔥 for a first-attempt hit, ☃️ for a miss and ? for unknown, with retries shown separately. Add the boolean preview alongside set or reset and set it to true to see effective.footerPreview without saving."
+        description = "One ordered line under Slack and Discord answers. Choose each field once. Cache shows 🔥 for a first-attempt hit, ☃️ for a miss and ? for unknown, with retries shown separately. Cost is in dollars, subagents included, with + when a call had no price. Add the boolean preview alongside set or reset and set it to true to see effective.footerPreview without saving."
     )]
     footer: Option<FooterFields>,
     #[serde(default, deserialize_with = "present_template")]

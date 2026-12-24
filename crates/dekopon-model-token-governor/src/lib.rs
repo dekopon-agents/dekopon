@@ -23,4 +23,4 @@ pub use metering::{
     Admission, Call, Clock, DEFAULT_OUTPUT_RESERVE, Estimate, HistoryRow, IMAGE_TOKENS, InputHint,
     Metering, Outcome, REASONING_OUTPUT_RESERVE, Sizes, Unadmitted, Via,
 };
-pub use usage::ModelUsage;
+pub use usage::{Cost, ModelUsage};

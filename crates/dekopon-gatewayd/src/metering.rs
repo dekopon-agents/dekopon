@@ -438,7 +438,11 @@ impl ModelConfig {
 
 pub(crate) enum Reports {
     Answering(Arc<crate::progress::ProgressAdapter>),
-    Helping(Arc<dyn dekopon_agent::ProgressSink>),
+    Listening(Arc<crate::progress::ProgressAdapter>),
+    Helping {
+        progress: Option<Arc<dyn dekopon_agent::ProgressSink>>,
+        tally: Arc<crate::progress::Tally>,
+    },
 }
 
 pub(crate) struct ChatProviderGovernor {
@@ -527,7 +531,13 @@ impl ChatModel for ChatProviderGovernor {
                     Some(Reports::Answering(progress)) => {
                         progress.attempt(outcome, timing, wait, options.effort);
                     }
-                    Some(Reports::Helping(progress)) => progress.helper_model(timing.duration),
+                    Some(Reports::Listening(progress)) => progress.listened(outcome, timing),
+                    Some(Reports::Helping { progress, tally }) => {
+                        tally.call(outcome, timing);
+                        if let Some(progress) = progress {
+                            progress.helper_model(timing.duration);
+                        }
+                    }
                     None => {}
                 },
             },

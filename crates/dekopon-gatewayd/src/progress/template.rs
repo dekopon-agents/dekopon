@@ -104,6 +104,16 @@ const VARIABLES: &[Variable] = &[
         means: "chat service's timestamp to the line",
         read: |line| measured(line.total),
     },
+    Variable {
+        name: "cost",
+        means: "dollars for all model calls that have a price, finished subagents included",
+        read: |line| optional(line.bill.total.dollars()),
+    },
+    Variable {
+        name: "helper_cost",
+        means: "the finished subagents' part of cost",
+        read: |line| optional(line.bill.helpers.dollars()),
+    },
 ];
 
 const EXAMPLE: &str = "{% if first_token > 5 %}🐌{% else %}⚡{% endif %} {{ first_token|default('?') }} s to first token · {{ cache }}";
@@ -453,10 +463,10 @@ mod tests {
             template(&all).unwrap().sample,
             "model=model-a;effort=high;steps=2;tokens=1234;work_time=10.0;queue_wait=180.0;retries=1;\
              failed_attempts=1;retry_wait=2.0;cache=🔥 (retry ☃️);arrival=0.4;prepare=1.2;\
-             first_token=2.1;model_time=6.5;tool_time=2.0;total=190.4"
+             first_token=2.1;model_time=6.5;tool_time=2.0;total=190.4;cost=0.12;helper_cost=0.09"
         );
         let measured = template(
-            "{% if first_token is defined %}{{ first_token }}{% else %}?{% endif %} {{ tool_time }} {{ total|default('?') }} {{ first_token > 5 }}",
+            "{% if first_token is defined %}{{ first_token }}{% else %}?{% endif %} {{ tool_time }} {{ total|default('?') }} {{ first_token > 5 }} {{ cost|default('?') }}",
         )
         .unwrap();
         let unmeasured = Reading::sample(|line| {
@@ -471,9 +481,10 @@ mod tests {
                 first_token: None,
                 tools: Duration::ZERO,
                 total: None,
+                bill: Default::default(),
             })
         });
-        assert_eq!(unmeasured.unwrap(), "? 0.0 ? False");
+        assert_eq!(unmeasured.unwrap(), "? 0.0 ? False ?");
     }
 
     #[test]

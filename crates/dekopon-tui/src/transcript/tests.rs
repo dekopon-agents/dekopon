@@ -152,6 +152,7 @@ fn token_accounting_distinguishes_unreported_from_zero() {
         output_tokens: Some(20),
         reasoning_output_tokens: None,
         total_tokens: Some(120),
+        cost: None,
     })));
     transcript.absorb(SessionEvent::ModelUsage(None));
     transcript.absorb(SessionEvent::ModelUsage(Some(ModelUsage {
@@ -161,6 +162,7 @@ fn token_accounting_distinguishes_unreported_from_zero() {
         output_tokens: None,
         reasoning_output_tokens: None,
         total_tokens: None,
+        cost: None,
     })));
 
     let tokens = transcript.turns()[0].tokens;

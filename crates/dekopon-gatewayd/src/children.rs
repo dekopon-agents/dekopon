@@ -182,6 +182,7 @@ impl Children {
         ticket: Ticket,
         running: &subagent::Running,
     ) -> Result<String, ChildRefusal> {
+        let helper = parent.origin.tally.helper();
         let mut client = self.client().map_err(failed)?;
         if let Some(gate) = &parent.gate {
             client.set_send_gate(gate.clone());
@@ -204,6 +205,7 @@ impl Children {
                 Arc::clone(&self.calls),
                 Arc::new(Origin {
                     caller,
+                    tally: Arc::clone(&helper.tally),
                     ..(*parent.origin).clone()
                 }),
                 Arc::clone(&config),
@@ -246,17 +248,27 @@ impl Children {
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
         }
-        let reports = parent.origin.progress.clone().map(Reports::Helping);
+        let reports = Reports::Helping {
+            progress: parent.origin.progress.clone(),
+            tally: Arc::clone(&helper.tally),
+        };
         let jobs = Arc::clone(&self.jobs);
         let child = Arc::clone(&running.child);
         let (answer, upstream) = ticket
             .spawn(Work::Turn, move || {
+                // A stopped helper's last call reports after its caller has given up, so its thread holds this.
+                let _helper = helper;
                 span.in_scope(|| {
                     let model = models
                         .client_bound(&config, model_runtime, child.model_watch())
                         .map_err(failed)?;
-                    let model =
-                        ChatProviderGovernor::wrap(model, &metering, &agent, &config, reports);
+                    let model = ChatProviderGovernor::wrap(
+                        model,
+                        &metering,
+                        &agent,
+                        &config,
+                        Some(reports),
+                    );
                     let upstream = model.model_key().upstream().to_owned();
                     let answers = jobs.attach(caller, &child, &may_ask);
                     let prompt = prompt(task, answers);
