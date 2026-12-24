@@ -2723,6 +2723,81 @@ mod tests {
         }
     }
 
+    fn full_budget() -> (tempfile::TempDir, Arc<Workspace>, WorkspaceSession) {
+        let root = tempfile::tempdir().unwrap();
+        let limits = reclaim_limits();
+        let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
+        let writer = pool(&workspace);
+        put(&writer, "x", b"new");
+        let victim = channel_pool(&workspace, "old");
+        victim.touch();
+        put(&victim, "f", b"old");
+        let call = WorkspaceSession::begin(
+            writer,
+            "queue".parse().unwrap(),
+            StorageAccess::ReadWrite,
+            String::new(),
+            limits,
+        );
+        (root, workspace, call)
+    }
+
+    #[test]
+    fn a_write_whose_condition_already_fails_leaves_idle_workspaces_alone() {
+        for changed in [false, true] {
+            let (_root, workspace, mut call) = full_budget();
+            let opened = call.open("x").unwrap();
+            fs::remove_file(host(&call.pool, "x")).unwrap();
+            fs::write(host(&call.pool, "x"), b"new").unwrap();
+            let (expect, failure) = if changed {
+                (Expect::Unchanged(&opened), Failure::Changed)
+            } else {
+                (Expect::Absent, Failure::AlreadyExists)
+            };
+            let refusal = call.queue(&[Op::Write {
+                path: "x",
+                bytes: b"mine",
+                expect,
+            }]);
+            let victim = channel_pool(&workspace, "old");
+            assert_eq!(victim.open("f").unwrap().read_at(0, 3).unwrap(), b"old");
+            let Err(QueueError::Entry(error)) = refusal else {
+                panic!("expected {failure:?}, got {refusal:?}");
+            };
+            assert_eq!((error.path.as_str(), error.failure), ("/x", failure));
+            assert!(!workspace.records.exists());
+            assert_eq!(workspace.used_bytes(), 6);
+            assert_eq!((call.pool.ledger.used(), call.pool.ledger.files()), (3, 1));
+        }
+    }
+
+    #[test]
+    fn a_remove_queued_before_a_create_still_makes_room_for_it() {
+        let remove = || Op::Remove {
+            path: "x",
+            unchanged: None,
+        };
+        let create = || Op::Write {
+            path: "x",
+            bytes: b"two",
+            expect: Expect::Absent,
+        };
+        for calls in [
+            vec![vec![remove(), create()]],
+            vec![vec![remove()], vec![create()]],
+        ] {
+            let (_root, workspace, mut call) = full_budget();
+            for ops in &calls {
+                call.queue(ops).unwrap();
+            }
+            let writer = call.pool();
+            call.finish(true).unwrap();
+            assert_eq!(writer.open("x").unwrap().read_at(0, 3).unwrap(), b"two");
+            let victim = channel_pool(&workspace, "old");
+            assert!(victim.stat("f").unwrap().is_none());
+        }
+    }
+
     #[test]
     fn a_short_spool_source_cannot_retire_idle_workspaces() {
         for existing in [false, true] {
