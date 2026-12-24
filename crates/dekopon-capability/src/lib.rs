@@ -455,7 +455,8 @@ impl SecretUseGrant {
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
                     | SecretSinkKind::HttpHeader
-                    | SecretSinkKind::VmPrecondition,
+                    | SecretSinkKind::VmPrecondition
+                    | SecretSinkKind::Nothing,
                     HttpPathRule::Exact { .. } | HttpPathRule::SegmentPrefix { .. },
                 ) => {}
             }
@@ -471,7 +472,8 @@ impl SecretUseGrant {
                 | SecretSinkKind::HttpBot
                 | SecretSinkKind::HttpHeader
                 | SecretSinkKind::VmPrecondition
-                | SecretSinkKind::VmEgressProfile,
+                | SecretSinkKind::VmEgressProfile
+                | SecretSinkKind::Nothing,
                 None,
             ) => {}
             _ => return Err(SecretUseGrantError::InvalidUsername),
@@ -485,7 +487,8 @@ impl SecretUseGrant {
                 | SecretSinkKind::HttpBasic
                 | SecretSinkKind::HttpBot
                 | SecretSinkKind::VmPrecondition
-                | SecretSinkKind::VmEgressProfile,
+                | SecretSinkKind::VmEgressProfile
+                | SecretSinkKind::Nothing,
                 None,
             ) => Ok(()),
             (
@@ -493,7 +496,8 @@ impl SecretUseGrant {
                 | SecretSinkKind::HttpBasic
                 | SecretSinkKind::HttpBot
                 | SecretSinkKind::VmPrecondition
-                | SecretSinkKind::VmEgressProfile,
+                | SecretSinkKind::VmEgressProfile
+                | SecretSinkKind::Nothing,
                 Some(_),
             ) => Err(SecretUseGrantError::UnexpectedHeader),
         }

@@ -1571,6 +1571,7 @@ async fn plot_in_a_terminal(read_only: bool) -> (u8, Vec<Vec<u8>>, Vec<u8>) {
         files: Vec::new(),
         out: Some(saved.clone()),
         json: false,
+        listen: false,
         stop: false,
         pipe: false,
         socket: Some(socket),

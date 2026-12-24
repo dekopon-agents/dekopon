@@ -15,9 +15,9 @@ dekopon-gatewayd chat --as drn:tel:number::15550000001 -c trial-1 'shout hello'
 
 Repeat `-c` to continue a conversation, or choose a fresh name to compare prompts without
 earlier turns. Each message is a real, paid model turn. `dekopon-gatewayd chat --help` covers
-files, stopping and exit codes.
+files, commands as they run, background results, stopping and exit codes.
 
-Stderr begins `trace <id>`. Follow it with
+Stderr names your message's trace on a line that begins `trace <id>`. Follow it with
 `grep -F -- '<id>' logs/gatewayd.log logs/brokerd.log`, even on failure. A daemon started
 without `--log-file` logs to its terminal instead. A local list refusal stops at the gateway.
 Keep logs private.

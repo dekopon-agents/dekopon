@@ -793,6 +793,31 @@ impl ModelHold {
 }
 
 #[derive(Default)]
+enum Indicators {
+    #[default]
+    Transport,
+    RouteSeenOnly,
+    Off,
+}
+
+impl Indicators {
+    fn configure(&self, config: &mut Value) {
+        match self {
+            Self::Transport => return,
+            Self::RouteSeenOnly => {
+                config["routes"][0]["indicators"] =
+                    json!({"mode": "native", "reaction": {"seen": "on"}});
+            }
+            Self::Off => {}
+        }
+        config["transports"][0]
+            .as_object_mut()
+            .expect("transport")
+            .remove("indicators");
+    }
+}
+
+#[derive(Default)]
 struct Timing {
     #[cfg(feature = "fauxlack")]
     subscriptions: Option<subscriptions::Settings>,
@@ -812,8 +837,8 @@ struct Timing {
     spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
+    indicators: Indicators,
     fetch_host: Option<String>,
-    route_seen_only: bool,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
@@ -919,7 +944,7 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
         settings.configure_broker(&mut broker_document, &mut policies);
     }
     #[cfg(feature = "fauxlack")]
-    if timing.wakes.is_some() {
+    if timing.wakes.is_some() && timing.fauxlack.is_some() {
         digests::configure_broker(
             &mut broker_document,
             &mut policies,
@@ -1048,6 +1073,9 @@ async fn boot_with(
     #[cfg(feature = "fauxlack")]
     if let Some(rows) = &timing.wakes {
         configure_wakes(directory.path(), rows, &mut config);
+        if timing.fauxlack.is_none() {
+            config["sessions"]["wakes"]["minWatchIntervalMs"] = json!(4_000);
+        }
     }
     if let Some(keep_alive) = &timing.keep_alive {
         config["transports"][0]["indicators"]["keepAlive"] = keep_alive.clone();
@@ -1061,13 +1089,7 @@ async fn boot_with(
     if timing.jobs {
         config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
     }
-    if timing.route_seen_only {
-        config["transports"][0]
-            .as_object_mut()
-            .expect("transport")
-            .remove("indicators");
-        config["routes"][0]["indicators"] = json!({"mode": "native", "reaction": {"seen": "on"}});
-    }
+    timing.indicators.configure(&mut config);
     write_owner_only(
         &gateway_path,
         &serde_json::to_vec(&config).expect("gateway config serializes"),
@@ -1654,7 +1676,7 @@ fn kinds(lines: &[Value]) -> Vec<String> {
                 return "progress-deleted".to_owned();
             }
             for key in [
-                "progress", "delta", "typing", "status", "reaction", "cancel",
+                "progress", "delta", "typing", "status", "reaction", "cancel", "call",
             ] {
                 if line.get(key).is_some() {
                     return key.to_owned();
@@ -1986,7 +2008,7 @@ async fn route_only_seen_reaches_the_local_steer_frame() {
         false,
         &Timing {
             model_hold: Some(hold.clone()),
-            route_seen_only: true,
+            indicators: Indicators::RouteSeenOnly,
             ..Timing::default()
         },
     )
@@ -2323,7 +2345,10 @@ async fn the_trace_carries_one_progress_record_per_event_and_no_prompt_script_or
             "a progress record carried {planted}: {progress:#?}"
         );
         assert!(
-            !lines.iter().any(|line| line.to_string().contains(planted)),
+            !lines
+                .iter()
+                .filter(|line| line["call"].is_null() || planted != PLANTED_RESULT)
+                .any(|line| line.to_string().contains(planted)),
             "a rendered line carried {planted}: {lines:?}"
         );
     }

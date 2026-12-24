@@ -1129,13 +1129,27 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         (Err(_), Some(_)) => report.skipped(Stage::Workflows),
         (Ok(_) | Err(_), None) => {}
     }
-    report.problems.extend(
-        report
-            .credential_access
-            .iter()
-            .flat_map(|access| access.warnings.iter().cloned())
-            .map(BrokerdError::CredentialAccess),
-    );
+    let found = report
+        .credential_access
+        .iter()
+        .flat_map(|access| access.warnings.iter().cloned())
+        .collect::<Vec<_>>();
+    for warning in found {
+        match warning {
+            CredentialWarning::Refused { .. } => {
+                report
+                    .warnings
+                    .push(StartupWarning::RefusedCommand(warning));
+            }
+            CredentialWarning::Unlisted { .. }
+            | CredentialWarning::Unbound { .. }
+            | CredentialWarning::UnknownAgent { .. } => {
+                report
+                    .problems
+                    .push(BrokerdError::CredentialAccess(warning));
+            }
+        }
+    }
     match prepared {
         Ok(ready) if report.problems.is_empty() => {
             let digest = match digest {
@@ -2079,6 +2093,8 @@ pub enum StartupWarning {
     SecretRequired { policy: String, secret: String },
     #[error("{0}")]
     SecretLint(String),
+    #[error("{0}")]
+    RefusedCommand(CredentialWarning),
     #[error("no identities; boot requires them, from a fragment or the chart's peers.yaml")]
     IdentitiesRequired,
     #[error("{stage} not checked: a stage it needs failed")]
@@ -2128,6 +2144,11 @@ impl StartupWarning {
             Self::SecretLint(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "secret-lint" },
+                "{warning}"
+            ),
+            Self::RefusedCommand(warning) => dekopon_core::warn_event!(
+                target: "dekopon_brokerd::audit",
+                { audit.event = "config.startup.warning", reason = warning.reason() },
                 "{warning}"
             ),
             Self::ScopeKinds { .. } => dekopon_core::warn_event!(
@@ -2419,6 +2440,8 @@ fn render_errors(problems: &[BrokerdError]) -> String {
 mod control_reload_tests;
 #[cfg(test)]
 mod credential_tests;
+#[cfg(test)]
+mod login_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]

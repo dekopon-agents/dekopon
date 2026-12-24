@@ -79,14 +79,14 @@ impl Thread {
     }
 
     pub(super) fn owns(&self, message: &InboundMessage) -> bool {
-        same_native_conversation(&self.conversation, &message.conversation)
+        same_conversation(&self.conversation, &message.conversation)
     }
 
     // Threads that share one history run one at a time.
     fn excludes(&self, key: &AdmissionKey, independent: bool, conversation: &Conversation) -> bool {
         self.key == *key
             && (!(self.independent && independent)
-                || same_native_conversation(&self.conversation, conversation))
+                || same_conversation(&self.conversation, conversation))
     }
 }
 
@@ -260,7 +260,7 @@ impl Line {
         let running = match holders.get(&thread.key) {
             Some(Holder::Session(mailbox)) => mailbox.active.iter().any(|turn| {
                 !thread.independent
-                    || same_native_conversation(&thread.conversation, &turn.native_conversation)
+                    || same_conversation(&thread.conversation, &turn.native_conversation)
             }),
             Some(Holder::Probe) | None => false,
         };

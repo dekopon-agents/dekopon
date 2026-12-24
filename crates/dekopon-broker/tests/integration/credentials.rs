@@ -4,8 +4,8 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use dekopon_broker::{
     AssetInvocationResult, Broker, BrokerBuildError, BrokerLimits, ConstraintSet,
-    CredentialProblem, CredentialRole, CredentialWarning, PolicyEngine, PolicyWorld, SecretCatalog,
-    SecretUseBinding,
+    CredentialProblem, CredentialRole, CredentialWarning, LoginGap, PolicyEngine, PolicyWorld,
+    SecretCatalog, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry};
 use dekopon_capability::{
@@ -116,6 +116,23 @@ impl Setup {
     }
 
     async fn build(self, authority: &str) -> Result<Broker, BrokerBuildError> {
+        self.build_allowing(authority, &[authority]).await
+    }
+
+    async fn build_allowing(
+        self,
+        authority: &str,
+        hosts: &[&str],
+    ) -> Result<Broker, BrokerBuildError> {
+        let constraints = || {
+            let mut constraints = loopback_constraints(authority);
+            constraints
+                .http
+                .as_mut()
+                .expect("HTTP constraints")
+                .allowed_hosts = hosts.iter().map(|host| (*host).to_owned()).collect();
+            constraints
+        };
         dekopon_broker_host::enable_test_component_memoization();
         let registry = BrokerProviderRegistry::load(
             [provider_fixture("http-probe-provider.wasm")],
@@ -123,7 +140,7 @@ impl Setup {
         )
         .await
         .expect("HTTP provider fixture loads");
-        let mut purge = loopback_constraints(authority);
+        let mut purge = constraints();
         purge
             .http
             .as_mut()
@@ -134,7 +151,7 @@ impl Setup {
                 .profile
                 .clone()
                 .map(|drn| dekopon_broker::EgressProfile { drn }),
-            ..set("http-probe", loopback_constraints(authority))
+            ..set("http-probe", constraints())
         };
         self.over(
             registry,
@@ -228,6 +245,19 @@ fn assert_secret_denied(result: &AssetInvocationResult, case: &str) {
         result.result.error.as_deref(),
         Some("secret-denied"),
         "{case}"
+    );
+}
+
+fn assert_unbound(result: &AssetInvocationResult, told: &str) {
+    assert_eq!(result.result.outcome, Denied, "{result:?}");
+    assert_eq!(result.result.error.as_deref(), Some("secret-unbound"));
+    assert_eq!(
+        result
+            .result
+            .detail
+            .as_ref()
+            .map(|detail| detail.message.as_str()),
+        Some(told)
     );
 }
 
@@ -404,7 +434,7 @@ async fn an_unlisted_credential_is_refused_exactly_as_an_unknown_one_under_an_an
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pick_is_spent_only_when_the_call_names_it() {
-    let upstream = private_upstream(2, r#"{"ok":true}"#);
+    let upstream = private_upstream(1, r#"{"ok":true}"#);
     let authority = upstream.authority().to_owned();
     let broker = Setup::new(
         &authority,
@@ -418,21 +448,21 @@ async fn a_pick_is_spent_only_when_the_call_names_it() {
     .await
     .expect("broker");
 
-    let (_, unnamed) = call(&broker, "archivist", FETCH, &authority, None).await;
-    assert_eq!(status(&unnamed), 401);
+    let (unnamed, _) = call(&broker, "archivist", FETCH, &authority, None).await;
+    assert_unbound(&unnamed, "name a login with --secret");
     let (_, named) = call(&broker, "archivist", FETCH, &authority, Some(bearer(APP_A))).await;
     assert_eq!(status(&named), 200);
     for secret in [APP_A, APP_B, NOWHERE] {
         let (refused, _) = call(&broker, "reader", FETCH, &authority, Some(bearer(secret))).await;
         assert_secret_denied(&refused, secret);
     }
-    assert_eq!(upstream.recorded().len(), 2);
+    assert_eq!(upstream.recorded().len(), 1);
     upstream.join();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_the_default_does_not_bind_never_falls_through_to_a_pick() {
-    let upstream = private_upstream(2, r#"{"ok":true}"#);
+    let upstream = private_upstream(1, r#"{"ok":true}"#);
     let authority = upstream.authority().to_owned();
     let mut setup = Setup::new(
         &authority,
@@ -448,11 +478,122 @@ async fn a_call_the_default_does_not_bind_never_falls_through_to_a_pick() {
     ];
     let broker = setup.build(&authority).await.expect("broker");
 
-    let (_, unnamed) = call(&broker, "reader", FETCH, &authority, None).await;
-    assert_eq!(status(&unnamed), 401);
+    let (unnamed, _) = call(&broker, "reader", FETCH, &authority, None).await;
+    assert_unbound(&unnamed, "this command's login isn't set up here");
     let (_, named) = call(&broker, "reader", FETCH, &authority, Some(bearer(APP_B))).await;
     assert_eq!(status(&named), 200);
+    assert_eq!(upstream.recorded().len(), 1);
     upstream.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_naming_a_login_not_open_to_them_reads_so_and_the_log_names_the_login() {
+    const CLOSED: &str = "this login isn't open to the person asking";
+    let upstream = LoopbackServer::stalled();
+    let authority = upstream.authority().to_owned();
+    for (list, told) in [
+        (json!({ "pick": [APP_B] }), CLOSED.to_owned()),
+        (
+            json!({ "default": [APP_A], "pick": [APP_B] }),
+            format!("{CLOSED}; this command has a default login: leave out `--secret` to use it"),
+        ),
+        (
+            json!({ "default": [LOGIN], "pick": [APP_B] }),
+            format!("{CLOSED}; this command has a default login: leave out `--secret` to use it"),
+        ),
+    ] {
+        let broker = Setup::new(&authority, json!({ "reader": { "http-probe": list } }))
+            .with_bindings([
+                secret_binding("app-b", APP_B, &authority, PATH),
+                SecretUseBinding {
+                    sink: SecretSinkKind::Nothing,
+                    ..secret_binding("no-login", LOGIN, &authority, PATH)
+                },
+            ])
+            .build(&authority)
+            .await
+            .expect("broker");
+        let (audit, _guard) = audit_capture();
+
+        let (refused, _) = call(&broker, "reader", FETCH, &authority, Some(bearer(APP_B))).await;
+
+        assert_secret_denied(&refused, &told);
+        assert_eq!(
+            refused.result.detail.map(|detail| detail.message),
+            Some(told)
+        );
+        let records = audit_records(&audit, ("invocation.id", "invoke-reader"));
+        assert_eq!(records[0].field("secret"), Some(APP_B), "{records:?}");
+        assert_eq!(records[0].field("decision.reason"), Some("secret-denied"));
+    }
+    assert!(upstream.recorded().is_empty(), "nothing left the broker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn defaults_overlap_only_where_they_share_a_capability_and_a_host() {
+    let authority = "127.0.0.1:9";
+    let setup = |host: &str, capability: &str, sink| {
+        Setup::new(
+            authority,
+            json!({ "reader": { "http-probe": { "default": [APP_A, APP_B] } } }),
+        )
+        .with_bindings([SecretUseBinding {
+            capabilities: [capability.parse().expect("capability")].into(),
+            sink,
+            ..secret_binding("app-b", APP_B, host, PATH)
+        }])
+    };
+    for (host, capability, sink, overlaps) in [
+        ("127.0.0.1:9", FETCH, SecretSinkKind::HttpBearer, true),
+        ("127.0.0.1:9", FETCH, SecretSinkKind::Nothing, true),
+        ("127.0.0.1:10", FETCH, SecretSinkKind::HttpBearer, false),
+        ("127.0.0.1:9", PURGE, SecretSinkKind::HttpBearer, false),
+    ] {
+        let built = setup(host, capability, sink)
+            .build_allowing(authority, &["127.0.0.1:9", "127.0.0.1:10"])
+            .await;
+        assert_eq!(
+            matches!(built, Err(BrokerBuildError::Credentials { .. })),
+            overlaps,
+            "{capability} {sink} on {host}: {:?}",
+            built.err()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cedar_sees_each_login_picked_by_host_as_a_default() {
+    let (a, b) = (
+        private_upstream(1, r#"{"ok":true}"#),
+        private_upstream(1, r#"{"ok":true}"#),
+    );
+    let broker = Setup::new(
+        a.authority(),
+        json!({ "reader": { "http-probe": { "default": [APP_A, APP_B] } } }),
+    )
+    .with_policy(&format!(
+        r#"{ANY_SECRET}
+        @id("fence") forbid(principal, action == Dekopon::Action::"secret.use", resource)
+        unless {{ context.selection == "default" }};"#
+    ))
+    .with_bindings([secret_binding("app-b", APP_B, b.authority(), PATH)])
+    .build_allowing(a.authority(), &[a.authority(), b.authority()])
+    .await
+    .expect("broker");
+    let (audit, _guard) = audit_capture();
+
+    for upstream in [&a, &b] {
+        let (_, sent) = call(&broker, "reader", FETCH, upstream.authority(), None).await;
+        assert_eq!(status(&sent), 200);
+    }
+
+    let picked = audit_records(&audit, ("decision.point", "secret.use"))
+        .iter()
+        .map(|record| record.field("secret").map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(picked, [Some(APP_A.to_owned()), Some(APP_B.to_owned())]);
+    a.join();
+    b.join();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -675,6 +816,7 @@ async fn every_credential_list_problem_is_refused_together() {
                 provider: provider(),
                 secrets: vec![drn(APP_A), drn(APP_B)],
                 capabilities: vec![fetch()],
+                hosts: vec![authority.to_owned()],
             },
             CredentialProblem::AmbiguousCredential {
                 agent: reader(),
@@ -710,6 +852,14 @@ async fn a_credential_table_warns_of_each_entry_nothing_can_use() {
             unbound(CredentialRole::Default, LOGIN),
             unbound(CredentialRole::Pick, APP_B),
             unbound(CredentialRole::Egress, APP_B),
+            CredentialWarning::Refused {
+                agent: "reader".parse().expect("agent"),
+                provider: "http-probe".parse().expect("provider"),
+                capabilities: [FETCH, PURGE]
+                    .map(|capability| capability.parse().expect("capability"))
+                    .to_vec(),
+                gap: LoginGap::EveryHost,
+            },
             CredentialWarning::Unlisted { secret: drn(APP_A) },
             CredentialWarning::Unlisted {
                 secret: drn(RUNNER)
