@@ -1988,6 +1988,7 @@ mod tests {
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
+            sign: None,
         }
     }
 

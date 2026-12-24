@@ -225,7 +225,7 @@ impl SessionGate {
         mapped: bool,
     ) {
         let mut entries = self.in_flight.lock();
-        if let Some(Holder::Session(mailbox)) = entries.get_mut(key)
+        if let Some(Holder::Session(mailbox)) = entries.holders.get_mut(key)
             && let Some(running) = mailbox
                 .active
                 .iter_mut()
@@ -430,7 +430,7 @@ async fn authorize(
     let taken = loop {
         let (message, handle) = {
             let mut entries = inputs.gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&inputs.key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&inputs.key) else {
                 return Batch::Sealed(Seal::Stopped);
             };
             let Some(turn) = mailbox
@@ -474,7 +474,7 @@ async fn authorize(
             }
         };
         let mut entries = inputs.gate.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = entries.get_mut(&inputs.key) else {
+        let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&inputs.key) else {
             return Batch::Sealed(Seal::Stopped);
         };
         let waiting = mailbox.line.iter().any(|entry| {
