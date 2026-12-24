@@ -19,7 +19,7 @@ use crate::{
     config::{DISCORD_ENDPOINT, LivenessMode, LivenessSettings},
     progress::{ProgressDetail, ProgressText},
     transport::{
-        AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
+        AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
         MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry, ReplyTarget,
         SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
@@ -126,6 +126,16 @@ struct DiscordMessage {
     asset_overflow: bool,
     addressed: bool,
     received: Span,
+    arrival: Option<Arrival>,
+}
+
+fn arrival(message_id: &str, received: Instant) -> Option<Arrival> {
+    const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+    let id = message_id.parse::<u64>().ok()?;
+    Arrival::new(
+        Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS),
+        received,
+    )
 }
 
 impl DiscordTransport {
@@ -584,6 +594,7 @@ impl DiscordTransport {
         message: &Value,
         received: &Span,
     ) -> Result<Option<InboundMessage>, TransportError> {
+        let received_at = Instant::now();
         let message_type = message["type"].as_u64().unwrap_or_default();
         if !matches!(message_type, 0 | 19) {
             self.dropped(received, DropReason::MessageType, None);
@@ -662,6 +673,7 @@ impl DiscordTransport {
                 .is_some_and(|files| files.len() > MAX_ATTACHMENTS),
             addressed,
             received: received.clone(),
+            arrival: arrival(message_id, received_at),
         };
         let conversation = match (direct, guild) {
             (true, _) => Conversation {
@@ -769,6 +781,7 @@ impl DiscordTransport {
             asset_overflow,
             addressed,
             received,
+            arrival,
         } = message;
         record_conversation(&received, &conversation);
         received.record("message.id", message_id.as_str());
@@ -803,6 +816,7 @@ impl DiscordTransport {
             }),
             receive_span: received,
             received_at: Instant::now(),
+            arrival,
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),
@@ -3578,6 +3592,54 @@ mod unit_tests {
             "an ordinary message routes"
         );
         drop(span);
+    }
+
+    #[tokio::test]
+    async fn arrival_ends_at_receipt_and_leaves_out_the_role_and_channel_lookups() {
+        const LOOKUP: Duration = Duration::from_millis(300);
+        let (endpoint, _roles) = loopback_observed(vec![(200, "[]".to_owned())], |_| {
+            std::thread::sleep(LOOKUP);
+        });
+        let mut transport = DiscordTransport::new(
+            "elote".to_owned(),
+            endpoint,
+            "test-token".to_owned(),
+            MessageContent::Withheld,
+            LivenessSettings::default(),
+        )
+        .unwrap();
+        transport.identity = TransportIdentity {
+            user_id: Some("999".to_owned()),
+            handle: None,
+        };
+        let sent = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            - Duration::from_secs(60);
+        let id = (u64::try_from(sent.as_millis()).unwrap() - 1_420_070_400_000) << 22;
+        let deferred = transport
+            .routable(
+                &message(json!({
+                    "id": id.to_string(), "guild_id": "300", "mention_roles": ["301"]
+                })),
+                &tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        assert!(deferred.is_none());
+        tokio::time::sleep(LOOKUP).await;
+        transport
+            .finish_lookup("100".to_owned(), Some(ChannelShape::Channel))
+            .unwrap();
+        let Some(super::TransportEvent::Message(placed)) = transport.pending.pop_front() else {
+            panic!("the resolved channel places the message");
+        };
+        let arrival = placed.arrival.unwrap();
+        assert!(arrival.took >= Duration::from_secs(60), "{arrival:?}");
+        assert!(
+            arrival.elapsed() - arrival.took >= LOOKUP * 2,
+            "{arrival:?}"
+        );
     }
 
     #[tokio::test]

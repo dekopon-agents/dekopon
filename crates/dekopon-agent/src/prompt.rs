@@ -1073,6 +1073,9 @@ where
     let mut closing: Option<Closing> = None;
     let mut reached: Option<Closing> = None;
     loop {
+        if let Some(progress) = progress {
+            progress.tools_done();
+        }
         if closing.is_none() && reached.is_none() && completed_turns == limits.max_steps {
             reached = Some(Closing::at(Limit::Steps {
                 maximum: limits.max_steps,

@@ -2974,6 +2974,9 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
         runtime: tokio::runtime::Handle::current(),
     };
     let sink = Arc::clone(&adapter) as Arc<dyn ProgressSink>;
+    adapter.custom_footer(templated(
+        "{{ model }} · {{ steps }} steps · {{ model_time is defined }}",
+    ));
 
     let outcome = tokio::task::spawn_blocking(move || {
         run_prompt_session(
@@ -3004,12 +3007,9 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
     }
     assert_eq!(notes, ["local-qwen is working on it"]);
     let footer = adapter.take_footer().unwrap();
-    assert!(
-        footer
-            .line()
-            .starts_with("parent-upstream + child-upstream · 2 steps · "),
-        "{}",
-        footer.line()
+    assert_eq!(
+        footer.line(),
+        "parent-upstream + child-upstream · 2 steps · True"
     );
 }
 
@@ -3852,6 +3852,78 @@ async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_imag
     }
 }
 
+fn listed(fields: &str) -> super::CustomFooter {
+    super::CustomFooter {
+        fields: Some(serde_json::from_str(fields).unwrap()),
+        template: None,
+        timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+    }
+}
+
+fn templated(source: &str) -> super::CustomFooter {
+    let templates = Arc::new(super::FooterTemplates::new(1));
+    templates.set("first".to_owned(), source.to_owned().try_into().unwrap());
+    super::CustomFooter {
+        fields: None,
+        template: Some(super::TemplateSlot {
+            templates,
+            conversation: "first".to_owned(),
+        }),
+        timing: super::TurnTiming::start(tokio::time::Instant::now(), None),
+    }
+}
+
+#[test]
+fn a_template_wins_over_a_saved_list_which_returns_when_it_fails_or_is_cleared() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    for (source, cleared, line, failed) in [
+        ("templated {{ steps }}", false, "templated 1", false),
+        ("templated {{ steps }}", true, "1 step", false),
+        (
+            "{% if steps == 1 %}{{ model + 1 }}{% endif %}",
+            false,
+            "1 step",
+            true,
+        ),
+    ] {
+        capture.clear();
+        let (adapter, _events, _) = note_adapter();
+        let footer = templated(source);
+        if cleared && let Some(slot) = &footer.template {
+            slot.templates.clear("first");
+        }
+        adapter.custom_footer(super::CustomFooter {
+            fields: listed(r#"["steps"]"#).fields,
+            ..footer
+        });
+        adapter.emit(finished());
+        assert_eq!(adapter.take_footer().unwrap().line(), line, "{source}");
+        let failures: Vec<_> = capture
+            .records()
+            .into_iter()
+            .filter(|record| record.field("event") == Some("footer_template_failed"))
+            .collect();
+        assert_eq!(failures.len(), usize::from(failed), "{source}");
+        if let Some(failure) = failures.first() {
+            assert_eq!(failure.field("error.type"), Some("engine"));
+            assert!(
+                failure
+                    .field("error")
+                    .unwrap()
+                    .contains("invalid operation")
+            );
+        }
+    }
+}
+
+fn untimed() -> dekopon_model::inference::AttemptTiming {
+    dekopon_model::inference::AttemptTiming {
+        request_started: None,
+        first_content: None,
+        duration: Duration::ZERO,
+    }
+}
+
 #[test]
 fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
     use dekopon_model::inference::AttemptOutcome;
@@ -3859,10 +3931,7 @@ fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
 
     for name in ["a".repeat(1100), "two\nlines".to_owned()] {
         let (adapter, _events, _) = note_adapter();
-        adapter.custom_footer(
-            serde_json::from_str(r#"["cache","model","tokens"]"#).unwrap(),
-            super::TurnTiming::start(tokio::time::Instant::now()),
-        );
+        adapter.custom_footer(listed(r#"["cache","model","tokens"]"#));
         for cached in [0, 100] {
             adapter.attempt(
                 AttemptOutcome::Succeeded(Some(ModelUsage {
@@ -3870,6 +3939,7 @@ fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
                     total_tokens: Some(120),
                     ..ModelUsage::default()
                 })),
+                untimed(),
                 None,
                 None,
             );
@@ -3900,29 +3970,37 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
     };
     for (first, expected) in [(Some(0), "☃️"), (Some(4), "🔥"), (None, "?")] {
         let (adapter, _events, _) = note_adapter();
-        adapter.custom_footer(
-            serde_json::from_str(r#"["cache","tokens","model","effort","steps","failedAttempts","retries","retryWait"]"#).unwrap(),
-            super::TurnTiming::start(tokio::time::Instant::now()),
-        );
+        adapter.custom_footer(listed(
+            r#"["cache","tokens","model","effort","steps","failedAttempts","retries","retryWait"]"#,
+        ));
         let effort = Some(Effort::High);
-        adapter.attempt(AttemptOutcome::Failed(usage(first, Some(22))), None, effort);
+        adapter.attempt(
+            AttemptOutcome::Failed(usage(first, Some(22))),
+            untimed(),
+            None,
+            effort,
+        );
         adapter.attempt(
             AttemptOutcome::Failed(usage(Some(0), Some(3))),
+            untimed(),
             Some(Duration::from_secs(2)),
             effort,
         );
         adapter.attempt(
             AttemptOutcome::Succeeded(usage(Some(9), None)),
+            untimed(),
             Some(Duration::from_secs(5)),
             effort,
         );
         adapter.attempt(
             AttemptOutcome::Cancelled(usage(Some(8), Some(7))),
+            untimed(),
             None,
             effort,
         );
         adapter.attempt(
             AttemptOutcome::Succeeded(usage(Some(15), Some(31))),
+            untimed(),
             None,
             effort,
         );
@@ -3934,4 +4012,62 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
             )
         );
     }
+}
+
+#[tokio::test]
+async fn a_template_reads_exact_waits_without_retry_waits_or_double_counted_tools() {
+    use dekopon_model::inference::{AttemptOutcome, AttemptTiming};
+    use tokio::time::{Instant, advance};
+
+    let events = producer_events("note", None, Some("probe")).await;
+    tokio::time::pause();
+    let recorded = |wanted: fn(&ProgressEvent) -> bool| events.iter().find(|e| wanted(e)).unwrap();
+    let started = recorded(|event| matches!(event, ProgressEvent::ToolStarted { .. }));
+    let ended = recorded(|event| matches!(event, ProgressEvent::ToolFinished { .. }));
+    let source = "{{ prepare }} {{ first_token }} {{ model_time }} {{ tool_time }} {{ retry_wait }} {{ work_time }} {{ arrival|default('?') }} {{ total|default('?') }}";
+    let (adapter, _events, _) = note_adapter();
+    adapter.custom_footer(templated(source));
+    let attempt = async |first: Option<u64>, rest: u64, outcome, wait| {
+        let start = Instant::now();
+        advance(Duration::from_millis(first.unwrap_or_default())).await;
+        let first_content = first.map(|_| Instant::now());
+        advance(Duration::from_millis(rest)).await;
+        adapter.attempt(
+            outcome,
+            AttemptTiming {
+                request_started: Some(start),
+                first_content,
+                duration: start.elapsed(),
+            },
+            wait,
+            None,
+        );
+    };
+    advance(Duration::from_millis(1200)).await;
+    attempt(None, 500, AttemptOutcome::Failed(None), None).await;
+    advance(Duration::from_secs(7)).await;
+    attempt(
+        Some(300),
+        700,
+        AttemptOutcome::Succeeded(None),
+        Some(Duration::from_secs(7)),
+    )
+    .await;
+    adapter.emit(answered_with_tool(1));
+    adapter.emit(started.clone());
+    adapter.emit(started.clone());
+    advance(Duration::from_secs(2)).await;
+    adapter.emit(ended.clone());
+    adapter.tools_done();
+    advance(Duration::from_millis(500)).await;
+    adapter.emit(ended.clone());
+    advance(Duration::from_secs(4)).await;
+    adapter.emit(ProgressEvent::ModelTurn { turn: 2, of: 9 });
+    adapter.helper_model(Duration::from_secs(10));
+    attempt(Some(0), 1000, AttemptOutcome::Succeeded(None), None).await;
+    adapter.emit(finished());
+    assert_eq!(
+        adapter.take_footer().unwrap().line(),
+        "1.2 7.8 12.5 2.5 7.0 17.2 ? ?"
+    );
 }
