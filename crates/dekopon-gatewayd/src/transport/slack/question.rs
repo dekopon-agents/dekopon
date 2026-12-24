@@ -186,7 +186,7 @@ fn pending(
     }))
 }
 
-// Slack returns plain_text with its three entities escaped, and rich_text as it was sent.
+// Slack may escape its three entities in the plain_text it returns; rich_text comes back as it was sent.
 fn plain_text(holder: &Value) -> Option<String> {
     let raw = holder["text"]["text"].as_str()?;
     let mut text = String::with_capacity(raw.len());
