@@ -11,6 +11,9 @@
 /examples/providers/gh-provider.wasm.sha256
 /examples/providers/follow-provider.wasm
 /examples/providers/follow-provider.wasm.sha256
+# The same script builds these two from this checkout.
+/examples/providers/gateway-actions-provider.wasm
+/examples/providers/gateway-control-provider.wasm
 .DS_Store
 *.swp
 *.swo

@@ -273,10 +273,12 @@ def fixture_builds(workspace_manifest):
     packages = {
         Path(member).name for member in tomllib.loads(workspace_manifest)["workspace"]["members"]
     }
-    for name in git(
-        "ls-files", "-z", "--", "examples/providers/*/build.sh", "crates/*/tests/fixture/*/build.sh",
-    ).split("\0"):
-        if not name:
+    tracked = git(
+        "ls-files", "-z", "--", "examples/providers/*.wasm", "examples/providers/*/build.sh",
+        "crates/*/tests/fixture/*.wasm", "crates/*/tests/fixture/*/build.sh",
+    ).split("\0")
+    for name in tracked:
+        if not name.endswith("/build.sh"):
             continue
         script = Path(name)
         lock = script.with_name("Cargo.lock")
@@ -286,7 +288,7 @@ def fixture_builds(workspace_manifest):
                 package["name"] in packages and "source" not in package
                 for package in tomllib.load(stream)["package"]
             )
-        yield script, lock, component, depends_on_workspace
+        yield script, lock, component if str(component) in tracked else None, depends_on_workspace
 
 
 def changed_paths():
@@ -369,7 +371,9 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
     allowed = {MANIFEST, LOCK, OPTIMIZED_LOCK, CHART, CHANGELOG}
     for _, lock, component, depends_on_workspace in fixtures:
         if depends_on_workspace:
-            allowed.update((lock, component))
+            allowed.add(lock)
+            if component is not None:
+                allowed.add(component)
     check_paths(changed_paths(), allowed)
     check_wasmtime_locks()
 
@@ -385,7 +389,7 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
     # The pinned build scripts read their outputs from each fixture's own target directory.
     env.pop("CARGO_TARGET_DIR", None)
     env.pop("CARGO_BUILD_TARGET_DIR", None)
-    outputs = allowed | {component for _, _, component, _ in fixtures}
+    outputs = allowed | {component for _, _, component, _ in fixtures if component is not None}
     original = {path: path.read_bytes() for path in outputs}
     try:
         for path, content in versions.items():

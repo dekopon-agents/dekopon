@@ -39,9 +39,7 @@ const AGENT: &str = "chat-agent";
 const FIDELITY_NOTICE: &str = "[gateway: memory]\nReplayed turns keep the request and your final reply; bash exchanges, reasoning and other tool calls are not kept.\nA tool call missing from replayed turns is not evidence it did not run; your earlier replies record what you reported, so answer from them rather than retracting.\n";
 
 fn provider(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(format!("examples/providers/{name}-provider.wasm"))
+    dekopon_test_support::provider_fixture(&format!("{name}-provider.wasm"))
 }
 
 fn temporary() -> tempfile::TempDir {

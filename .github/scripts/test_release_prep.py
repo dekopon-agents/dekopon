@@ -18,6 +18,7 @@ from release_prep import (
     check_wasmtime_locks,
     edit_chart,
     edit_workspace,
+    fixture_builds,
     git,
     parse_trailers,
     prepare,
@@ -386,6 +387,29 @@ class ReleaseFromMainTests(unittest.TestCase):
         self.assertEqual(git("status", "--porcelain"), "")
         self.locks.side_effect = None
         self.preview()
+
+    def test_a_component_git_does_not_hold_is_built_without_joining_the_release_commit(self):
+        providers = Path("examples/providers").resolve()
+        for name in ("held", "ignored"):
+            source = providers / name
+            source.mkdir(parents=True)
+            (source / "Cargo.lock").write_text('[[package]]\nname = "a"\nversion = "0.101.0"\n')
+            script = source / "build.sh"
+            script.write_text(f'#!/bin/sh\necho built > "$(dirname "$0")/../{name}-provider.wasm"\n')
+            script.chmod(0o755)
+        (providers / "held-provider.wasm").write_text("old\n")
+        Path(".gitignore").write_text("/examples/providers/ignored-provider.wasm\n")
+        git("add", ".")
+        git("commit", "--quiet", "-m", "Add providers")
+        self.assertEqual(
+            {script.parent.name: component for script, _, component, _ in fixture_builds(MANIFEST.read_text())},
+            {"held": Path("examples/providers/held-provider.wasm"), "ignored": None},
+        )
+        with patch("release_prep.prepare_cargo", return_value=["true"]):
+            prepare("0.102.0", "0.89.0")
+        self.assertEqual((providers / "ignored-provider.wasm").read_text(), "built\n")
+        changed = git("status", "--porcelain", "--", "examples").split()
+        self.assertEqual(changed, ["M", "examples/providers/held-provider.wasm"])
 
     def test_legacy_prep_still_edits_in_place_and_requires_a_new_chart_version(self):
         refs = git("show-ref")

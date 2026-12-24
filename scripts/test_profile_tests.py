@@ -23,6 +23,20 @@ def summary(passed=0, failed=0, ignored=0, filtered=0):
             f"{filtered} filtered out; finished in 0.10s\n")
 
 
+class FixtureTests(unittest.TestCase):
+    def test_a_missing_built_provider_names_the_command_that_builds_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "ci/fetch-external-provider-components.sh"
+            script.parent.mkdir()
+            script.write_text((SCRIPT.parents[1] / script.relative_to(root)).read_text())
+            report, _ = profile.fixtures(root, None)
+        self.assertFalse(report["ready"])
+        missing = root / "examples/providers/gateway-control-provider.wasm"
+        self.assertIn(f"gateway-control-provider.wasm: missing {missing}", report["errors"])
+        self.assertIn("run ci/fetch-external-provider-components.sh examples/providers", report["errors"])
+
+
 class HarnessTests(unittest.TestCase):
     def test_rejects_child_start_before_its_summary_can_be_split(self):
         output = """running 2 tests

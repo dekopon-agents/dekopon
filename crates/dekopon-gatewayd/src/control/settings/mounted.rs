@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     future::pending,
-    path::Path,
     sync::atomic::{AtomicU16, AtomicUsize, Ordering},
 };
 
@@ -449,8 +448,7 @@ async fn broker(
         loopback_https_pin: Some(pin),
         ..BrokerHostOptions::default()
     };
-    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/gateway-control-provider.wasm");
+    let artifact = dekopon_test_support::provider_fixture("gateway-control-provider.wasm");
     let registry = BrokerProviderRegistry::load_with_options(
         [artifact],
         BrokerHostLimits::default(),
