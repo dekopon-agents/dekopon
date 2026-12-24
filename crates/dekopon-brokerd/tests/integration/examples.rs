@@ -572,6 +572,7 @@ fn the_login_section_works_as_printed_and_overwrites_nothing() {
             .args(["-c", script])
             .current_dir(&root)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("run the printed script");
