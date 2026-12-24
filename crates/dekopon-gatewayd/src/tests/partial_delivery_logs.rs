@@ -21,6 +21,7 @@ async fn partial_reply_event(
         max_duration: None,
         visibility: Visibility::Normal,
         answer: crate::progress::AnswerPlace::Progress,
+        sign: None,
     });
     let answer = OutboundReply::text("private-answer".repeat(300));
     let delivery = policy.terminal(Terminal::Answered(answer)).await;

@@ -44,6 +44,9 @@ use crate::{
     },
 };
 
+mod sign;
+pub(crate) use sign::{Shown, SignInputs, WaitingSign};
+
 const MAX_CONSECUTIVE_FAILURES: u8 = 2;
 const MAX_EDITS: u32 = 60;
 const RETRY_REFRESH: Duration = Duration::from_secs(15);
@@ -328,6 +331,7 @@ pub(crate) struct ProgressInputs {
     pub max_duration: Option<Duration>,
     pub visibility: Visibility,
     pub answer: AnswerPlace,
+    pub sign: Option<WaitingSign>,
 }
 
 pub(crate) fn active_stream<'a>(
@@ -941,6 +945,7 @@ struct Live {
     status_text: StatusTextState,
     reaction: Reaction,
     sent: Option<String>,
+    sign: Option<WaitingSign>,
 }
 
 impl Live {
@@ -1004,6 +1009,7 @@ impl Live {
             status_text: StatusTextState::Waiting,
             reaction: Reaction::Idle,
             sent: None,
+            sign: inputs.sign,
         }
     }
 
@@ -1167,7 +1173,14 @@ impl Live {
         if !self.native() || !self.coordination.running() {
             return;
         }
-        if self.settings.working == WorkingReaction::On {
+        if let Some(sign) = self.sign.take() {
+            self.take_over(sign).await;
+        }
+        let reacted = match self.reaction {
+            Reaction::Idle => false,
+            Reaction::Adding(_) | Reaction::Finished(_) => true,
+        };
+        if self.settings.working == WorkingReaction::On && !reacted {
             let reaction = self.open_reaction();
             let (outcome, ()) = tokio::join!(biased; reaction, self.open_status_and_typing());
             self.observe_reaction(outcome);
@@ -2249,6 +2262,9 @@ impl Live {
         self.clear_status_text().await;
         if !self.streaming {
             self.discard().await;
+        }
+        if let Some(sign) = self.sign.take() {
+            sign.clear().await;
         }
         if !self.native() {
             return;

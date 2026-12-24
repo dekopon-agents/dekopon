@@ -79,6 +79,7 @@ impl Job {
             max_duration: None,
             visibility,
             answer: crate::progress::AnswerPlace::Progress,
+            sign: None,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".to_owned(),
