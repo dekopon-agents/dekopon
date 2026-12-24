@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{config::GithubEvent, gateway::CurrentGeneration};
 
-const CALLBACK: &str = "/webhooks/github";
+pub(crate) const CALLBACK: &str = "/webhooks/github";
 const RECENT_DELIVERIES: usize = 1024;
 const QUEUE: usize = 64;
 

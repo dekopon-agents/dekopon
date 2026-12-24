@@ -38,7 +38,7 @@ use crate::{
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ControlConfig {
-    bind: SocketAddr,
+    pub(crate) bind: SocketAddr,
     cert_file: PathBuf,
     key_file: PathBuf,
     issuer: String,
