@@ -4,8 +4,8 @@ use dekopon_process::CancelSignal;
 
 use super::{
     AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
-    LivenessTarget, MessageId, PostFailure, PostFate, ReplyTarget, SlackReplier, SlackTransport,
-    Span, Subject, TransportError, Value, bound_inbound, canonical_timestamp, json,
+    LivenessTarget, MessageId, Ordering, PostFailure, PostFate, ReplyTarget, SlackReplier,
+    SlackTransport, Span, Subject, TransportError, Value, bound_inbound, canonical_timestamp, json,
     record_conversation,
 };
 
@@ -92,6 +92,7 @@ impl SlackTransport {
         let Some((owner, source)) = value.split_once(':') else {
             return Ok(None);
         };
+        let message_ts = source.split_once(':').map_or(source, |(ts, _)| ts);
         let Some(index) = id
             .strip_prefix(ACTION)
             .and_then(|s| s.parse::<usize>().ok())
@@ -104,7 +105,7 @@ impl SlackTransport {
             || message["user"].as_str() != self.identity.user_id.as_deref()
             || owner != user
             || !canonical_timestamp(ts)
-            || !canonical_timestamp(source)
+            || !canonical_timestamp(message_ts)
             || !canonical_timestamp(action_ts)
         {
             return Ok(None);
@@ -164,6 +165,11 @@ impl SlackReplier {
         else {
             return Err(TransportError::Response);
         };
+        // A turn and the jobs it started can each ask about the same message.
+        let source = format!(
+            "{message_ts}:{}",
+            self.questions_asked.fetch_add(1, Ordering::Relaxed)
+        );
         let mut content = blocks(&task.question);
         let buttons = task
             .question
@@ -174,7 +180,7 @@ impl SlackReplier {
                 json!({
                     "type":"button", "action_id":format!("{ACTION}{index}"),
                     "text":{"type":"plain_text","text":label,"emoji":false},
-                    "value":format!("{initiator_user_id}:{message_ts}")
+                    "value":format!("{initiator_user_id}:{source}")
                 })
             })
             .collect::<Vec<_>>();
@@ -184,7 +190,7 @@ impl SlackReplier {
         if let Some(thread) = &task.conversation.thread {
             body["thread_ts"] = json!(thread);
         }
-        let key = format!("{channel_id}:{message_ts}");
+        let key = format!("{channel_id}:{source}");
         self.questions
             .lock()
             .insert(key.clone(), State::Posting(task));

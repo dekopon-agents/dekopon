@@ -20,6 +20,7 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
+        ended: SystemTime::now(),
     };
     let original = job.conversation.clone();
     assert!(matches!(admit(job), crate::session::Admit::Queued));
@@ -47,6 +48,7 @@ fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: owner.agent.clone(),
+        ended: SystemTime::now(),
     };
     assert!(matches!(admit(&owner, job), crate::session::Admit::Queued));
     assert!(
@@ -79,6 +81,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
             receipt: None,
             id: dekopon_process::JobId::new(1),
             agent: original.agent.clone(),
+            ended: SystemTime::now(),
         };
         assert!(matches!(admit(job), crate::session::Admit::Queued));
         let mut wake = group_turn("u2", "another");

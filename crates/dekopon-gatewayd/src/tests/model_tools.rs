@@ -39,6 +39,7 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
             receipt: None,
             id: dekopon_process::JobId::new(9),
             agent: "reviewer".parse().unwrap(),
+            ended: SystemTime::now(),
         },
     ] {
         let directory = temporary();

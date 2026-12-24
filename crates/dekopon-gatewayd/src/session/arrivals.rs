@@ -325,7 +325,6 @@ impl Plan {
                 who.agent = agent.clone();
                 if let JobOrigin::Live { .. } = origin
                     && receipts.deliveries.is_empty()
-                    && !message.slack_private_follow
                 {
                     Self::of(JobFinished { who, text }, &mut message.text)
                 } else {
@@ -605,6 +604,7 @@ mod tests {
                 receipt: None,
                 id: dekopon_process::JobId::new(id),
                 agent: route.agent.clone(),
+                ended: SystemTime::now(),
             };
             assert!(matches!(admit(receipt), Admit::Steered));
         }

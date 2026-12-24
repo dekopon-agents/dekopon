@@ -121,6 +121,7 @@ fn as_job(message: &mut InboundMessage) {
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),
+        ended: SystemTime::now(),
     };
 }
 

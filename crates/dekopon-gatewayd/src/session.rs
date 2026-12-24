@@ -64,7 +64,7 @@ use crate::{
     message_status::{Stage, Tracking, TurnEnd},
     metering::ChatProviderGovernor,
     progress::{
-        CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
+        AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
         UndeliveredAnswer, Visibility, stopped_partway,
     },
     routes::BoundRoute,
@@ -2291,7 +2291,11 @@ fn admit(
     if message.constituents.is_empty() {
         crate::collection::record_received(&message);
     }
-    let liveness = message.liveness.clone();
+    // A job's message carries the sign of the one that started it, which was acknowledged then.
+    let liveness = message
+        .liveness
+        .clone()
+        .filter(|_| !message.message_id.from_job());
     let message_kind = message.conversation.kind;
     let attendance = Attendance::of(&message);
     let notice = crate::jobs::Notice::of(&message);
@@ -3838,6 +3842,19 @@ async fn session_turn(
         cancellation: cancellation.clone(),
         max_duration: route.max_duration,
         visibility,
+        answer: match message.reply {
+            ReplyTarget::Slack {
+                thread_ts: None, ..
+            } if message.message_id.from_job() => AnswerPlace::Reply,
+            ReplyTarget::Fauxlack { .. }
+            | ReplyTarget::Slack { .. }
+            | ReplyTarget::Discord { .. }
+            | ReplyTarget::Telegram { .. }
+            | ReplyTarget::WhatsApp { .. }
+            | ReplyTarget::GithubTrace
+            | ReplyTarget::Check
+            | ReplyTarget::Local { .. } => AnswerPlace::Progress,
+        },
     });
     // A digest reply is posted as text alone, so its turn offers no attachment sends.
     let attachments = ReplyAttachments::new(

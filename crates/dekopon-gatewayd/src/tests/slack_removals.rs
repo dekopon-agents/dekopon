@@ -164,6 +164,7 @@ fn begin(
         cancellation: SessionCancellation::new(),
         max_duration: None,
         visibility: Visibility::Normal,
+        answer: crate::progress::AnswerPlace::Progress,
     });
     sink.emit(ProgressEvent::Started {
         agent: "tester".to_owned(),

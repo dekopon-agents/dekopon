@@ -1989,6 +1989,7 @@ mod tests {
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
         }
     }
 

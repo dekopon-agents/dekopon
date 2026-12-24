@@ -2724,6 +2724,7 @@ mod unit_tests {
             cancellation,
             max_duration: None,
             visibility: Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
         });
         sink.emit(ProgressEvent::Started {
             agent: "example".into(),

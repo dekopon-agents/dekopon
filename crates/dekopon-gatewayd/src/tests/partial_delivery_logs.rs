@@ -20,6 +20,7 @@ async fn partial_reply_event(
         cancellation: crate::session::SessionCancellation::new(),
         max_duration: None,
         visibility: Visibility::Normal,
+        answer: crate::progress::AnswerPlace::Progress,
     });
     let answer = OutboundReply::text("private-answer".repeat(300));
     let delivery = policy.terminal(Terminal::Answered(answer)).await;
