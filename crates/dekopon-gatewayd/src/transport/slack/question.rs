@@ -1,13 +1,17 @@
 use dekopon_agent::prompt::Question;
+use dekopon_broker_protocol::ConversationKind;
 use dekopon_core::AgentId;
 use dekopon_process::{CancelHandle, CancelSignal};
+use serde::{Deserialize, Serialize};
 
 use super::{
     Arrival, AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
-    LivenessTarget, MessageId, PostFailure, PostFate, ReplyTarget, SlackReplier, SlackTransport,
-    Span, Subject, TransportError, Value, arrival, bound_inbound, canonical_timestamp, json,
-    record_conversation,
+    LivenessTarget, MessageId, Ordering, PostFailure, PostFate, ReplyTarget, SlackReplier,
+    SlackTransport, Span, Subject, TransportError, Value, arrival, bound_inbound,
+    canonical_timestamp, json, push_decoded, record_conversation,
+    removal::{already_gone, worth_a_second_try},
 };
+use crate::collection::disposition;
 
 const ACTION: &str = "dekopon-answer-";
 const CANCELLED: &str = "Question cancelled.";
@@ -20,6 +24,7 @@ pub(crate) struct Pending {
     pub received: std::time::Instant,
     pub conversation: Conversation,
     pub subject: Subject,
+    pub user_id: Option<String>,
     pub room: bool,
     pub private_follow: bool,
 }
@@ -34,9 +39,36 @@ pub(super) enum State {
         task: Box<Pending>,
     },
     Unconfirmed(Box<Pending>),
-    // Stopped before its timestamp was known, so only a press can name the message to edit.
+    Answering {
+        timestamp: String,
+        task: Box<Pending>,
+    },
+    // Stopped while its post was on its way or unconfirmed: whoever sent it, or the next press, edits the message.
     Stopped,
+    // Stopped while its choice was on its way: only `settle_answer` may close it, or the choice's turn would start.
+    AnswerStopped,
     Closed,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Origin {
+    agent: AgentId,
+    kind: ConversationKind,
+    room: bool,
+    private_follow: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Unreadable {
+    #[error("the button does not say who asked")]
+    NoOrigin,
+    #[error("the button's origin does not parse")]
+    Origin(#[from] serde_json::Error),
+    #[error("the message does not show a question")]
+    Blocks,
+    #[error("the message has no buttons left")]
+    NoButtons,
 }
 
 #[derive(Debug)]
@@ -52,6 +84,7 @@ pub(crate) struct Press {
     action_ts: String,
     user: String,
     index: usize,
+    shown: Result<Box<Pending>, Unreadable>,
 }
 
 impl Press {
@@ -93,9 +126,12 @@ impl SlackTransport {
         else {
             return Ok(None);
         };
-        let Some((owner, source)) = value.split_once(':') else {
+        let mut parts = value.splitn(4, ':');
+        let (Some(owner), Some(message_ts)) = (parts.next(), parts.next()) else {
             return Ok(None);
         };
+        let number = parts.next().unwrap_or_default();
+        let origin = parts.next();
         let Some(index) = id
             .strip_prefix(ACTION)
             .and_then(|s| s.parse::<usize>().ok())
@@ -108,7 +144,7 @@ impl SlackTransport {
             || message["user"].as_str() != self.identity.user_id.as_deref()
             || owner != user
             || !canonical_timestamp(ts)
-            || !canonical_timestamp(source)
+            || !canonical_timestamp(message_ts)
             || !canonical_timestamp(action_ts)
         {
             return Ok(None);
@@ -116,23 +152,109 @@ impl SlackTransport {
         let subject = Subject::slack_user(team, user).map_err(TransportError::Subject)?;
         received.record("subject", tracing::field::display(&subject));
         received.record("message.id", action_ts);
+        let thread = message["thread_ts"]
+            .as_str()
+            .filter(|root| *root != ts)
+            .map(str::to_owned);
+        let place = |kind| Conversation {
+            kind,
+            container: Some(team.to_ascii_lowercase()),
+            id: channel.to_ascii_lowercase(),
+            thread: thread.clone(),
+        };
+        let shown = pending(origin, &message["blocks"], index, &subject, place);
         Ok(Some(Press {
             transport: self.name.clone(),
             received: received.clone(),
             arrival: arrival(action_ts, tokio::time::Instant::now()),
-            key: format!("{channel}:{source}"),
+            key: format!("{channel}:{message_ts}:{number}"),
             subject: AttestedSubject::one(subject).map_err(TransportError::Subject)?,
             channel: channel.to_owned(),
-            thread: message["thread_ts"]
-                .as_str()
-                .filter(|root| *root != ts)
-                .map(str::to_owned),
+            thread,
             timestamp: ts.to_owned(),
             action_ts: action_ts.to_owned(),
             user: user.to_owned(),
             index,
+            shown,
         }))
     }
+}
+
+fn pending(
+    origin: Option<&str>,
+    blocks: &Value,
+    index: usize,
+    subject: &Subject,
+    place: impl FnOnce(ConversationKind) -> Conversation,
+) -> Result<Box<Pending>, Unreadable> {
+    if let Some(last) = blocks.as_array().and_then(|blocks| blocks.last())
+        && last["type"] != "actions"
+    {
+        return Err(Unreadable::NoButtons);
+    }
+    let origin: Origin = serde_json::from_str(origin.ok_or(Unreadable::NoOrigin)?)?;
+    let question = shown_question(blocks)
+        .filter(|question| index < question.choices.len())
+        .ok_or(Unreadable::Blocks)?;
+    Ok(Box::new(Pending {
+        question,
+        request: String::new(),
+        agent: origin.agent,
+        received: std::time::Instant::now(),
+        conversation: place(origin.kind),
+        subject: subject.clone(),
+        user_id: None,
+        room: origin.room,
+        private_follow: origin.private_follow,
+    }))
+}
+
+// Slack may escape its three entities in the plain_text it returns; rich_text comes back as it was sent.
+fn plain_text(holder: &Value) -> Option<String> {
+    let raw = holder["text"]["text"].as_str()?;
+    let mut text = String::with_capacity(raw.len());
+    push_decoded(&mut text, raw);
+    Some(text)
+}
+
+fn shown_question(blocks: &Value) -> Option<Question> {
+    let [question, extras @ .., buttons] = blocks.as_array()?.as_slice() else {
+        return None;
+    };
+    let mut shown = Question {
+        question: plain_text(question)?,
+        choices: buttons["elements"]
+            .as_array()?
+            .iter()
+            .map(plain_text)
+            .collect::<Option<_>>()?,
+        snippet: None,
+        diff_url: None,
+    };
+    for extra in extras {
+        let [element] = extra["elements"].as_array()?.as_slice() else {
+            return None;
+        };
+        let parts = element["elements"].as_array()?.iter();
+        match element["type"].as_str()? {
+            "rich_text_preformatted" => {
+                shown.snippet = Some(
+                    parts
+                        .map(|part| part["text"].as_str())
+                        .collect::<Option<_>>()?,
+                );
+            }
+            "rich_text_section" => {
+                shown.diff_url = Some(
+                    parts
+                        .map(|part| part["url"].as_str())
+                        .collect::<Option<_>>()?,
+                );
+            }
+            _ => return None,
+        }
+    }
+    Some(shown)
 }
 
 fn section(text: &str) -> Value {
@@ -169,6 +291,18 @@ impl SlackReplier {
         else {
             return Err(TransportError::Response);
         };
+        let user = task.user_id.as_deref().unwrap_or(initiator_user_id);
+        let origin = json!(Origin {
+            agent: task.agent.clone(),
+            kind: task.conversation.kind,
+            room: task.room,
+            private_follow: task.private_follow,
+        });
+        // A turn and the jobs it started can each ask about the same message.
+        let source = format!(
+            "{message_ts}:{}",
+            self.questions_asked.fetch_add(1, Ordering::Relaxed)
+        );
         let mut content = blocks(&task.question);
         let buttons = task
             .question
@@ -179,7 +313,7 @@ impl SlackReplier {
                 json!({
                     "type":"button", "action_id":format!("{ACTION}{index}"),
                     "text":{"type":"plain_text","text":label,"emoji":false},
-                    "value":format!("{initiator_user_id}:{message_ts}")
+                    "value":format!("{user}:{source}:{origin}")
                 })
             })
             .collect::<Vec<_>>();
@@ -189,7 +323,7 @@ impl SlackReplier {
         if let Some(thread) = &task.conversation.thread {
             body["thread_ts"] = json!(thread);
         }
-        let key = format!("{channel_id}:{message_ts}");
+        let key = format!("{channel_id}:{source}");
         let (stop, stopped) = CancelSignal::pair();
         self.questions
             .lock()
@@ -210,7 +344,9 @@ impl SlackReplier {
                             State::Posting { task, .. } => State::Unconfirmed(task),
                             State::Open { .. }
                             | State::Unconfirmed(_)
+                            | State::Answering { .. }
                             | State::Stopped
+                            | State::AnswerStopped
                             | State::Closed => state,
                         };
                         questions.insert(key, kept);
@@ -224,7 +360,12 @@ impl SlackReplier {
                     None
                 }
                 Some(
-                    State::Open { .. } | State::Unconfirmed(_) | State::Stopped | State::Closed,
+                    State::Open { .. }
+                    | State::Unconfirmed(_)
+                    | State::Answering { .. }
+                    | State::Stopped
+                    | State::AnswerStopped
+                    | State::Closed,
                 )
                 | None => {
                     questions.insert(key, State::Closed);
@@ -242,25 +383,27 @@ impl SlackReplier {
         &self,
         request: &CancelRequest,
         scope: crate::transport::OwnerStop,
-    ) -> Option<Vec<Value>> {
-        let mut edits = None;
+    ) -> (usize, Vec<Value>) {
+        let mut closed_now = 0;
+        let mut edits = Vec::new();
         for (_, state) in &mut self.questions.lock().entries {
             let task = match state {
                 State::Posting { task, .. }
                 | State::Open { task, .. }
+                | State::Answering { task, .. }
                 | State::Unconfirmed(task) => task,
-                State::Stopped | State::Closed => continue,
+                State::Stopped | State::AnswerStopped | State::Closed => continue,
             };
             if !request.is_from(&task.subject, &task.conversation)
                 || !scope.includes(task.received, false)
             {
                 continue;
             }
-            let edits = edits.get_or_insert_with(Vec::new);
+            closed_now += 1;
             *state = match state {
                 State::Open { timestamp, task } => {
                     edits.push(closed(
-                        &task.conversation.id.to_ascii_uppercase(),
+                        task.conversation.id.to_ascii_uppercase(),
                         timestamp,
                         CANCELLED,
                     ));
@@ -271,10 +414,11 @@ impl SlackReplier {
                     State::Stopped
                 }
                 State::Unconfirmed(_) => State::Stopped,
-                State::Stopped | State::Closed => continue,
+                State::Answering { .. } => State::AnswerStopped,
+                State::Stopped | State::AnswerStopped | State::Closed => continue,
             };
         }
-        edits
+        (closed_now, edits)
     }
 
     pub(crate) fn answer_question(
@@ -282,30 +426,58 @@ impl SlackReplier {
         press: Press,
         routes: &crate::routes::RoutingTable,
     ) -> Option<Resolution> {
-        let task = {
+        let known = {
             let mut questions = self.questions.lock();
             let takes = match questions.get(&press.key) {
                 Some(State::Open { timestamp, task }) => {
                     *timestamp == press.timestamp && press.answers(task)
                 }
                 Some(State::Unconfirmed(task)) => press.answers(task),
-                Some(State::Posting { .. } | State::Closed) => false,
+                Some(
+                    State::Posting { .. }
+                    | State::Answering { .. }
+                    | State::AnswerStopped
+                    | State::Closed,
+                ) => false,
                 Some(State::Stopped) | None => true,
             };
             if !takes {
                 return None;
             }
             let state = questions.take(&press.key);
-            questions.insert(press.key, State::Closed);
+            questions.insert(press.key.clone(), State::Closed);
             match state {
                 Some(State::Open { task, .. } | State::Unconfirmed(task)) => Some(task),
                 Some(State::Stopped) => {
                     return Some(Resolution {
+                        key: press.key,
                         edit: closed(&press.channel, &press.timestamp, CANCELLED),
                         message: None,
                     });
                 }
-                Some(State::Posting { .. } | State::Closed) | None => None,
+                Some(
+                    State::Posting { .. }
+                    | State::Answering { .. }
+                    | State::AnswerStopped
+                    | State::Closed,
+                )
+                | None => None,
+            }
+        };
+        let task = match known.map_or(press.shown, Ok) {
+            Ok(task) => Some(task),
+            Err(error) => {
+                press.received.in_scope(|| {
+                    tracing::info!(
+                        event = "slack_question_unreadable",
+                        error = dekopon_core::error_chain(&error),
+                        "slack.question.unreadable"
+                    );
+                });
+                match error {
+                    Unreadable::NoButtons => return None,
+                    Unreadable::NoOrigin | Unreadable::Origin(_) | Unreadable::Blocks => None,
+                }
             }
         };
         let Some(task) = task.filter(|task| {
@@ -314,6 +486,7 @@ impl SlackReplier {
                 .is_some_and(|(_, route)| route.agent == task.agent)
         }) else {
             return Some(Resolution {
+                key: press.key,
                 edit: closed(
                     &press.channel,
                     &press.timestamp,
@@ -330,23 +503,35 @@ impl SlackReplier {
             "channel": press.channel, "ts": press.timestamp, "mrkdwn": false,
             "text": format!("{}\n{answer}", task.question.text()), "blocks": content,
         });
-        let text = bound_inbound(&format!(
-            "Continue the original task with this decision.\nQuestion: {}\n{answer}\nOriginal request:\n{}",
-            task.question.text(),
-            task.request
-        ));
-        let conversation_id = task.conversation.key();
-        record_conversation(&press.received, &task.conversation);
+        let mut text = format!(
+            "Continue the original task with this decision.\nQuestion: {}\n{answer}",
+            task.question.text()
+        );
+        if !task.request.is_empty() {
+            text.push_str("\nOriginal request:\n");
+            text.push_str(&task.request);
+        }
+        let text = bound_inbound(&text);
+        let conversation = task.conversation.clone();
+        let room = task.room;
+        let private_follow = task.private_follow;
+        let conversation_id = conversation.key();
+        record_conversation(&press.received, &conversation);
+        self.questions.lock().insert(
+            press.key.clone(),
+            State::Answering {
+                timestamp: press.timestamp.clone(),
+                task,
+            },
+        );
         let message = InboundMessage {
             transport: press.transport,
             transport_kind: ChatTransportKind::Slack,
             subject: press.subject,
-            conversation: task.conversation,
+            conversation,
             message_id: MessageId::QuestionAnswer(press.action_ts.clone()),
-            slack_room_text: task
-                .room
-                .then_some(crate::transport::SlackRoomText::Authored(answer)),
-            slack_private_follow: task.private_follow,
+            slack_room_text: room.then_some(crate::transport::SlackRoomText::Authored(answer)),
+            slack_private_follow: private_follow,
             text,
             control_text: None,
             trigger_instructions: None,
@@ -374,27 +559,158 @@ impl SlackReplier {
             tracking: Default::default(),
         };
         Some(Resolution {
+            key: press.key,
             edit,
             message: Some(message),
         })
     }
 
+    // The buttons outlive this process, so a turn that starts before Slack has taken them away
+    // could be started again after a restart.
+    pub(crate) async fn show_answer(
+        &self,
+        key: String,
+        edit: Value,
+        message: InboundMessage,
+    ) -> Shown {
+        let edited = self.edit_question(&edit).await;
+        Shown {
+            key,
+            edit,
+            message,
+            edited,
+        }
+    }
+
+    pub(crate) fn settle_answer(&self, shown: Shown) -> Settled {
+        let Shown {
+            key,
+            edit,
+            message,
+            edited,
+        } = shown;
+        let refused = match edited {
+            Edited::Refused => true,
+            Edited::MayShow => false,
+        };
+        let stopped = {
+            let mut questions = self.questions.lock();
+            match (questions.take(&key), refused) {
+                (Some(State::Stopped | State::AnswerStopped), _) => {
+                    questions.insert(key, State::Closed);
+                    true
+                }
+                (Some(State::Answering { timestamp, task }), true) => {
+                    questions.insert(key, State::Open { timestamp, task });
+                    false
+                }
+                // The capacity dropped it, and the next press brings the question again.
+                (None, true) => false,
+                (
+                    Some(
+                        State::Posting { .. }
+                        | State::Open { .. }
+                        | State::Unconfirmed(_)
+                        | State::Closed,
+                    ),
+                    true,
+                )
+                | (_, false) => {
+                    questions.insert(key, State::Closed);
+                    false
+                }
+            }
+        };
+        if stopped {
+            disposition(&message.receive_span, "stopped");
+            return Settled::Stopped {
+                edit: closed(&edit["channel"], &edit["ts"], CANCELLED),
+                received: message.receive_span,
+            };
+        }
+        if refused {
+            disposition(&message.receive_span, "question-edit-refused");
+            return Settled::Refused;
+        }
+        Settled::Start(Box::new(message))
+    }
+
     pub(crate) async fn close_question(&self, edit: Value) {
-        if let Err(error) = self.liveness_call("chat.update", &edit).await {
-            dekopon_core::warn_event!(
-                event: "slack_question_edit_failed",
-                class: error.category(),
-                error: &error
-            );
+        self.edit_question(&edit).await;
+    }
+
+    async fn edit_question(&self, edit: &Value) -> Edited {
+        const METHOD: &str = "chat.update";
+        let mut throttled = false;
+        let mut lost = false;
+        let error = loop {
+            let Err(error) = self.change_message(METHOD, edit).await else {
+                return Edited::MayShow;
+            };
+            if unconfirmed(&error) {
+                if std::mem::replace(&mut lost, true) {
+                    break error;
+                }
+                dekopon_core::warn_event!(
+                    event: "slack_question_edit_retried",
+                    class: error.category(),
+                    error: &error
+                );
+            } else if !worth_a_second_try(&error) || std::mem::replace(&mut throttled, true) {
+                break error;
+            }
+            while let Some(until) = self.pauses.until(METHOD) {
+                tokio::time::sleep_until(until).await;
+            }
+        };
+        dekopon_core::warn_event!(
+            event: "slack_question_edit_failed",
+            class: error.category(),
+            error: &error
+        );
+        // One lost try may have taken the buttons away, whatever Slack said to the others.
+        if lost || already_gone(&error) {
+            Edited::MayShow
+        } else {
+            Edited::Refused
         }
     }
 }
 
+pub(crate) struct Shown {
+    key: String,
+    edit: Value,
+    message: InboundMessage,
+    edited: Edited,
+}
+
+pub(crate) enum Settled {
+    Start(Box<InboundMessage>),
+    Stopped { edit: Value, received: Span },
+    Refused,
+}
+
+enum Edited {
+    MayShow,
+    Refused,
+}
+
+fn unconfirmed(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Undelivered {
+            fate: PostFate::Unconfirmed,
+            ..
+        }
+    )
+}
+
 pub(crate) struct Resolution {
+    pub key: String,
     pub edit: Value,
     pub message: Option<InboundMessage>,
 }
 
-fn closed(channel: &str, timestamp: &str, text: &str) -> Value {
+fn closed(channel: impl Serialize, timestamp: impl Serialize, text: &str) -> Value {
     json!({"channel":channel, "ts":timestamp, "text":text, "blocks":[section(text)]})
 }

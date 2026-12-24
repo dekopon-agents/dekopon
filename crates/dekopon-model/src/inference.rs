@@ -9,6 +9,7 @@ use crate::{
     openai::OpenAiClient,
     stream::{ModelText, TurnEvent},
 };
+use dekopon_model_auth::chatgpt::{ChatGptError, RequestFailure};
 use dekopon_model_token_governor::{Admission, Call, Estimate, Metering, ModelUsage, Outcome};
 use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep_until};
@@ -47,12 +48,10 @@ impl CallBudget<'_> {
             ..self.call.clone()
         };
         match options.spending {
-            Spending::WithinBudget => self
-                .metering
-                .admit(call, self.estimate)
-                .map_err(InferenceError::OverBudget),
-            Spending::PastLimit => Ok(self.metering.admit_past_limit(call, self.estimate)),
+            Spending::WithinBudget => self.metering.admit(call, self.estimate),
+            Spending::PastLimit => self.metering.admit_past_limit(call, self.estimate),
         }
+        .map_err(InferenceError::from)
     }
 }
 
@@ -81,7 +80,8 @@ pub(crate) fn settle(
                 | InferenceError::Authentication(_)
                 | InferenceError::Attachment(_)
                 | InferenceError::RateLimited(_)
-                | InferenceError::OverBudget(_) => Outcome::NotSent,
+                | InferenceError::OverBudget(_)
+                | InferenceError::Unsaved(_) => Outcome::NotSent,
                 InferenceError::Cancelled => Outcome::Cancelled,
                 InferenceError::DeadlineExceeded
                 | InferenceError::Transport(_)
@@ -151,12 +151,15 @@ const BEDROCK_SERVER_ERROR: &str = concat!(
 impl InferenceError {
     pub fn allows_failover(&self) -> bool {
         match self {
-            Self::DeadlineExceeded => true,
+            Self::DeadlineExceeded
+            | Self::Transport(TransportFailure::Credential(ChatGptError::Request(_))) => true,
+            Self::Provider(context) if context.refused_by_policy() => false,
+            Self::Provider(context) if context.blames_upstream() => true,
             Self::Provider(context) | Self::Transport(TransportFailure::Http { context, .. })
                 if context.status == Some(402)
                     || context.billing == crate::error::Billing::OutOfCredit =>
             {
-                self.kind() != InferenceErrorKind::Declined
+                true
             }
             Self::Provider(_) | Self::RateLimited(_) | Self::Transport(_) | Self::Protocol(_) => {
                 retry_delay(self, StreamEnd::Read(None)).is_some()
@@ -165,7 +168,8 @@ impl InferenceError {
             | Self::Attachment(_)
             | Self::Authentication(_)
             | Self::Cancelled
-            | Self::OverBudget(_) => false,
+            | Self::OverBudget(_)
+            | Self::Unsaved(_) => false,
         }
     }
 
@@ -207,6 +211,10 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
             }
             context.retry_after
         }
+        // A renewal token may work only once, so a request that may have arrived is not sent again.
+        InferenceError::Transport(TransportFailure::Credential(ChatGptError::Request(
+            RequestFailure::NeverConnected(_),
+        ))) => None,
         InferenceError::Protocol(ProtocolFailure::MissingTerminal) => stream_retry_after,
         InferenceError::Protocol(ProtocolFailure::Decode(source))
             if failed_at_eof && source.is_eof() =>
@@ -246,7 +254,8 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
         | InferenceError::Authentication(_)
         | InferenceError::DeadlineExceeded
         | InferenceError::Cancelled
-        | InferenceError::OverBudget(_) => return None,
+        | InferenceError::OverBudget(_)
+        | InferenceError::Unsaved(_) => return None,
     };
     Some(retry_after.unwrap_or_default())
 }

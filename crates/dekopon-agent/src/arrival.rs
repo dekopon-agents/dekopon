@@ -86,6 +86,9 @@ impl Words {
             Self::Fact(Fact::Opening(note)) => Some(note.render()),
             Self::Fact(Fact::Joined(capabilities)) => Some(joined(capabilities)),
             Self::Fact(Fact::Unread(mail)) => Some(mail.render()),
+            Self::Fact(Fact::Unanswered) => Some(
+                "[gateway: nobody answered your question; put it in your final answer]".to_owned(),
+            ),
             // GitHub facts are rendered after coalescing, inside the session span, and landed mail
             // when the turn takes it, so the notice never lists mail the turn has since read.
             Self::Fact(Fact::GithubBatch | Fact::MailLanded) => None,
@@ -98,6 +101,7 @@ pub enum Fact {
     GithubBatch,
     MailLanded,
     Unread(UnreadMail),
+    Unanswered,
     Joined(Vec<crate::meta::EffectiveCapabilityView>),
 }
 
@@ -388,10 +392,17 @@ pub fn companion(input: impl Arrival) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Expects {
+    Nothing,
+    Reply,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[must_use]
 pub struct Shown {
     pub(crate) text: String,
+    pub(crate) expects: Expects,
 }
 
 impl Shown {
@@ -400,6 +411,14 @@ impl Shown {
     pub fn new(text: String) -> Self {
         Self {
             text: Self::bounded(text),
+            expects: Expects::Nothing,
+        }
+    }
+
+    pub fn expecting_reply(text: String) -> Self {
+        Self {
+            expects: Expects::Reply,
+            ..Self::new(text)
         }
     }
 

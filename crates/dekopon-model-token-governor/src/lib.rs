@@ -10,6 +10,7 @@
 )]
 
 mod budget;
+mod ledger;
 mod meter;
 mod metering;
 mod usage;
@@ -18,9 +19,10 @@ mod usage;
 mod tests;
 
 pub use budget::{Budget, GuestRefusal, Refusal, Reservation, Retry};
-pub use meter::{Meter, MeterKind, MeterSpec, MeterStatus, Tokens, UnixMillis, Verdict};
+pub use ledger::{AdmittedCall, Ledger, NotAdmitted, RowId, SaveAdmitted, SaveSettled, Unsaved};
+pub use meter::{Meter, MeterKind, MeterSpec, MeterStatus, Opening, Tokens, UnixMillis, Verdict};
 pub use metering::{
     Admission, Call, Clock, DEFAULT_OUTPUT_RESERVE, Estimate, HistoryRow, IMAGE_TOKENS, InputHint,
-    Metering, Outcome, REASONING_OUTPUT_RESERVE, Sizes, Unadmitted, Via,
+    Metering, Openings, Outcome, REASONING_OUTPUT_RESERVE, Sizes, Unadmitted, Via,
 };
 pub use usage::{Cost, ModelUsage};

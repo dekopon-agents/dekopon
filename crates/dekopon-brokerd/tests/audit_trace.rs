@@ -14,13 +14,13 @@ use std::{
 };
 
 use dekopon_broker::{
-    AttestorGrant, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet,
-    IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
+    AttestorGrant, Broker, BrokerLimits, ConstraintCatalog, ConstraintSet, IdentityDirectory,
+    InvocationRequest, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, ChatScopeClaim, ChatTransportKind, Conversation, ConversationKind,
-    DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, FrameLimits, TraceParent,
+    FrameLimits, TraceParent,
 };
 use dekopon_brokerd::{BrokerServer, MappedPeer, ServerLimits, current_uid};
 use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
@@ -343,7 +343,6 @@ async fn broker() -> Arc<Broker> {
                     .expect("capability"),
                 ConstraintSet {
                     egress_profile: None,
-                    route: CapabilityRoute::Generic,
                     provider: "cli-probe".parse::<ProviderId>().expect("provider"),
                     effect: EffectKind::ReadOnly,
                     risk: RiskLevel::Low,
@@ -471,27 +470,30 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
 
     let refused = served
         .client
-        .record_delivered_turn(
-            chat_claim(),
-            DeliveredTurnRequest::new(
-                "record-traced".parse::<InvocationId>().expect("invocation"),
-                trace_parent(),
-                DeliveryIdentity::Slack {
-                    channel: "c0123abc".to_owned(),
-                    timestamp: "1712345678.000100".to_owned(),
-                },
-                "a question".to_owned(),
-                DeliveredAnswer::accepted_by_transport("an answer".to_owned()),
-            ),
+        .invoke(
+            Some(chat_claim()),
+            InvocationRequest {
+                id: "refused-traced"
+                    .parse::<InvocationId>()
+                    .expect("invocation"),
+                capability: "cli-probe.count"
+                    .parse::<CapabilityId>()
+                    .expect("capability"),
+                trace_parent: trace_parent(),
+                secret_use: None,
+                input: serde_json::json!({"text": "hello"}),
+            },
+            Default::default(),
+            async |_upcall| unreachable!(),
         )
         .await
-        .expect("a refused turn is still an accounted decision");
-    assert_eq!(refused.outcome, InvocationOutcome::Denied);
+        .expect("a refused call is still an accounted decision");
+    assert_eq!(refused.result.outcome, InvocationOutcome::Denied);
 
     served.stop().await;
 
     let records = probe.audits();
-    for invocation in ["invoke-traced", "record-traced"] {
+    for invocation in ["invoke-traced", "refused-traced"] {
         let matching = records
             .iter()
             .filter(|record| {
@@ -522,13 +524,13 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
         "{records:?}"
     );
 
-    let turn = probe
+    let span = probe
         .span_fields("broker.invocation")
         .into_iter()
-        .find(|fields| fields.contains("invocation=record-traced"))
-        .expect("the turn opened its invocation span");
-    assert!(turn.contains(&format!("subject={SUBJECT}")), "{turn}");
-    assert!(turn.contains(&format!("agent={AGENT}")), "{turn}");
+        .find(|fields| fields.contains("invocation=refused-traced"))
+        .expect("the refused call opened its invocation span");
+    assert!(span.contains(&format!("subject={SUBJECT}")), "{span}");
+    assert!(span.contains(&format!("agent={AGENT}")), "{span}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

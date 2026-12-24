@@ -8,7 +8,10 @@ use crate::{
     body::{Chunk, JsonBody, OpaqueSource},
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
-    error::{FailurePhase, InferenceError, ProtocolFailure, RequestError, TransportFailure},
+    error::{
+        FailurePhase, InferenceError, PlainName, ProtocolFailure, ProviderCode, RequestError,
+        TransportFailure, Upstream, UpstreamCause,
+    },
     http::{InferenceHttp, Progress, record_phase},
     inference::{Attempt, GenerateRequest, Provider, StreamEvent},
     model::{AssistantTurn, ModelKey, ModelMessage, OpaqueReasoning},
@@ -292,7 +295,7 @@ impl OpenRouterClient {
                 secrets,
             )
             .await?
-            .check(control, secrets)
+            .check_upstream(control, secrets, |body| refused_upstream(body, secrets))
             .await?;
         response.require_sse(secrets)?;
         let mut state = RouterStream::new();
@@ -496,10 +499,18 @@ struct RouterChunk {
     id: Option<String>,
     model: Option<String>,
     provider: Option<String>,
-    error: Option<ChunkError>,
+    error: Option<RouterError>,
     #[serde(default)]
     choices: Vec<RouterChoice>,
     usage: Option<RouterUsage>,
+}
+
+#[derive(Deserialize)]
+struct RouterError {
+    #[serde(flatten)]
+    error: ChunkError,
+    #[serde(default)]
+    metadata: Value,
 }
 
 #[derive(Deserialize)]
@@ -619,6 +630,48 @@ fn protocol(message: &str, secrets: DiagnosticSecrets<'_>) -> InferenceError {
     ProtocolFailure::OpenRouter(secrets.sanitize(message)).into()
 }
 
+fn refused_upstream(body: &[u8], secrets: DiagnosticSecrets<'_>) -> Option<Upstream> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let error = body.get("error")?;
+    let metadata = error.get("metadata").unwrap_or(&Value::Null);
+    Some(upstream(metadata, None, secrets))
+}
+
+// `raw` and `flagged_input` can quote the person, so nothing here may read them.
+fn upstream(
+    metadata: &Value,
+    chunk_provider: Option<&str>,
+    secrets: DiagnosticSecrets<'_>,
+) -> Upstream {
+    let name = |field| {
+        let value = ProviderCode::deserialize(metadata.get(field)?).ok()?;
+        PlainName::new(&value.sanitized(secrets))
+    };
+    let moderated = metadata
+        .get("reasons")
+        .is_some_and(|reasons| !reasons.is_null());
+    let refused = |field, values: &[&str]| {
+        metadata
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| values.contains(&value))
+    };
+    Upstream {
+        provider: name("provider_name")
+            .or_else(|| PlainName::new(&secrets.sanitize(chunk_provider?))),
+        code: name("provider_code"),
+        error_type: name("error_type"),
+        cause: if moderated
+            || refused("error_type", &["refusal", "content_policy_violation"])
+            || refused("provider_code", &["content_filter"])
+        {
+            UpstreamCause::Policy
+        } else {
+            UpstreamCause::Unspecified
+        },
+    }
+}
+
 impl RouterStream {
     fn new() -> Self {
         Self {
@@ -649,7 +702,10 @@ impl RouterStream {
             self.usage = Some(usage.into_usage());
         }
         if let Some(error) = chunk.error {
-            return Err(stream_failure(error, secrets));
+            let upstream = upstream(&error.metadata, chunk.provider.as_deref(), secrets);
+            return Err(stream_failure(error.error, secrets)
+                .with_upstream(upstream)
+                .into());
         }
         if self.response_id.is_none()
             && let Some(id) = chunk.id

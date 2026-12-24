@@ -1082,7 +1082,7 @@ pub enum MemoryLevel {
 )]
 pub enum MemoryConfig {
     OneShot {
-        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        #[serde(default, rename = "recall", deserialize_with = "retired_key")]
         retired_recall: Option<serde::de::IgnoredAny>,
     },
     Persistent {
@@ -1096,7 +1096,7 @@ pub enum MemoryConfig {
         max_turns: usize,
         #[serde(default)]
         max_bytes: Option<usize>,
-        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        #[serde(default, rename = "recall", deserialize_with = "retired_key")]
         retired_recall: Option<serde::de::IgnoredAny>,
         #[serde(default)]
         forget_after_ms: Option<u64>,
@@ -1113,7 +1113,7 @@ pub enum MemoryConfig {
     },
 }
 
-fn retired_memory_key<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn retired_key<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer).map(Some)
@@ -1178,6 +1178,8 @@ pub struct RouteConfig {
     #[serde(default, deserialize_with = "github_events_present")]
     pub github_events: Option<Vec<GithubEvent>>,
     #[serde(default)]
+    pub(crate) github_runs_without_pull_request: Option<GithubRunsWithoutPullRequest>,
+    #[serde(default)]
     pub subjects: Option<Vec<Subject>>,
     pub agent: AgentId,
     #[serde(default)]
@@ -1227,6 +1229,14 @@ pub struct RouteConfig {
 }
 
 pub use dekopon_core::github::GithubEventName as GithubEvent;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum GithubRunsWithoutPullRequest {
+    #[default]
+    All,
+    Failed,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -1354,6 +1364,7 @@ pub struct ResolvedRoute {
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
+    pub(crate) github_runs_without_pull_request: GithubRunsWithoutPullRequest,
     pub conversation: ConversationMatch,
     pub subjects: Option<Vec<Subject>>,
     pub agent: AgentId,
@@ -1473,7 +1484,7 @@ pub struct SessionsConfig {
     pub max_conversations: usize,
     #[serde(default = "default_max_jobs")]
     pub max_jobs: usize,
-    #[serde(default, rename = "journal", deserialize_with = "retired_memory_key")]
+    #[serde(default, rename = "journal", deserialize_with = "retired_key")]
     retired_journal: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub assets: Option<AssetsConfig>,
@@ -2179,9 +2190,6 @@ fn only_meter_amounts_can_change_without_a_restart() {
         yaml.replace("[local]", "[other]"),
         format!("{yaml}        - {{kind: fixed, limit: 100, period: 1h}}"),
         format!("{yaml}    other: {{meters: [{{kind: fixed, limit: 100, period: 1h}}]}}"),
-        format!(
-            "{yaml}  restore: {{kind: quickwit, endpoint: 'http://example.internal', index: logs}}"
-        ),
     ] {
         let after = snapshot(&change.replace("limit: 100", "limit: 500"));
         for (old, new) in [(&before, &after), (&after, &before)] {
@@ -3130,7 +3138,6 @@ fn resolve_with_service(
             .map(|route| route.agent.to_string())
             .collect(),
         &model_names,
-        config.telemetry.is_some(),
         &mut metering_problems,
     );
     problems.extend(metering_problems.into_iter().map(ConfigProblem::Metering));
@@ -3158,9 +3165,6 @@ fn resolve_with_service(
             None
         }
     };
-    if let Some(crate::metering::RestoreConfig::Openobserve { auth_env, .. }) = &metering.restore {
-        check_env_name(auth_env, &mut problems);
-    }
 
     let agent_ids = config
         .routes
@@ -3246,6 +3250,14 @@ fn resolve_with_service(
                         .all(|(index, event)| !events[..index].contains(event)) => {}
             (None, false) => {}
             _ => problems.push(ConfigProblem::InvalidGithubEvents { route: index }),
+        }
+        if route.github_runs_without_pull_request.is_some()
+            && !route
+                .github_events
+                .as_ref()
+                .is_some_and(|events| events.contains(&GithubEvent::WorkflowRun))
+        {
+            problems.push(ConfigProblem::GithubRunsWithoutWorkflowRun { route: index });
         }
         if github_route && !matches!(route.memory, MemoryConfig::OneShot { .. }) {
             problems.push(ConfigProblem::GithubRequiresOneShot { route: index });
@@ -3521,6 +3533,9 @@ fn resolve_with_service(
             wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
+            github_runs_without_pull_request: route
+                .github_runs_without_pull_request
+                .unwrap_or_default(),
             conversation,
             subjects: route.subjects,
             agent: route.agent,
@@ -4003,6 +4018,12 @@ pub enum ConfigError {
         #[source]
         source: serde_yaml::Error,
     },
+    #[error("catalog file {path} is not strict valid YAML/JSON")]
+    DecodeCatalog {
+        path: PathBuf,
+        #[source]
+        source: serde_yaml::Error,
+    },
     #[error("configuration directory {path} holds no *.yaml fragment")]
     EmptyConfigDirectory { path: PathBuf },
     #[error(transparent)]
@@ -4240,6 +4261,10 @@ pub enum ConfigProblem {
     },
     #[error("routes[{route}]: githubEvents must be nonempty, unique and GitHub-only")]
     InvalidGithubEvents { route: usize },
+    #[error(
+        "routes[{route}]: githubRunsWithoutPullRequest needs workflow_run in the route's githubEvents"
+    )]
+    GithubRunsWithoutWorkflowRun { route: usize },
     #[error("routes[{route}]: GitHub requires memory.mode: oneShot")]
     GithubRequiresOneShot { route: usize },
     #[error("WhatsApp transport {name:?} must bind an explicit nonzero port")]

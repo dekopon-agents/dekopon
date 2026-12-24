@@ -669,7 +669,7 @@ async fn a_refused_template_says_why_and_leaves_the_old_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn outside_a_slack_direct_message_only_the_template_is_read_or_set() {
+async fn on_discord_only_the_template_is_read_or_set() {
     let directory = temporary();
     let store = crate::store::DurableStore::acquire(
         &crate::store::DurableSettings {
@@ -704,7 +704,7 @@ async fn outside_a_slack_direct_message_only_the_template_is_read_or_set() {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(
             reply,
-            "outside a Slack direct message you can only set or reset footerTemplate"
+            "outside Slack you can only set or reset footerTemplate"
         );
     }
     let shown = fixture.show(&discord).await;

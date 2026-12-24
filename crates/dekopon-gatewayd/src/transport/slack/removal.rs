@@ -240,7 +240,7 @@ impl Again {
     }
 }
 
-fn worth_a_second_try(error: &TransportError) -> bool {
+pub(super) fn worth_a_second_try(error: &TransportError) -> bool {
     if let TransportError::Service { code } = error {
         code == "ratelimited"
     } else {
@@ -258,7 +258,7 @@ pub(super) fn timed_out(error: &TransportError) -> bool {
     )
 }
 
-fn already_gone(error: &TransportError) -> bool {
+pub(super) fn already_gone(error: &TransportError) -> bool {
     matches!(
         error,
         TransportError::Service { code }

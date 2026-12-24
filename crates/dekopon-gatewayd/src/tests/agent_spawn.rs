@@ -6,8 +6,9 @@ use crate::{
         Children,
         tests::{SUBJECT, direct, route, routes},
     },
+    collection::Dispositions,
     gateway::{CurrentGeneration, Gateway},
-    session::run_session_serving,
+    session::{Admit, run_session_serving},
 };
 use axum::{body::Body, http::Request, middleware};
 use dekopon_broker_protocol::gateway_control::{
@@ -267,7 +268,9 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
     assert_eq!(
         refusals,
         [
-            format!("{ACTION}: denied: secret-denied\n{hint}\n[exit code: 126]"),
+            format!(
+                "{ACTION}: denied: this login isn't open to the person asking\n{hint}\n[exit code: 126]"
+            ),
             format!(
                 "dekopon-shell: dekopon: {ACTION} isn't granted in this chat. Granted here: {INSPECT}, {MODELS}. `dekopon --help` shows command syntax.\n{hint}\n[exit code: 127]"
             ),
@@ -914,6 +917,8 @@ fn wait_for(what: &str, reached: impl Fn() -> bool) {
 
 const OFFER: &str = "The agent that started you can answer a question: `dekopon agent message 0 \"...\"`. The answer comes at one of your next steps or not at all, and your time keeps running, so carry on with what you can]";
 
+const NO_FILES: &str = "You can't see this chat's files, and a picture or file a command makes for the chat is lost, so leave those to the agent that started you";
+
 const READ_AFTER_THE_SCRIPT: &str = "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer\n[exit code: 0]";
 
 fn asking_policy() -> String {
@@ -947,11 +952,11 @@ fn script_a_question(
     writer: &Arc<Steps>,
     reviewer: &Arc<Steps>,
     settled: impl Fn(usize) + Clone + Send + 'static,
-) -> (&'static str, usize) {
+) -> &'static str {
     writer.then(|_| {
         script_call("dekopon agent spawn --model local-qwen 'Write the release notes.' &")
     });
-    let (landed, answered) = match parent {
+    let landed = match parent {
         ParentTurn::Running => {
             let asked = Arc::clone(reviewer);
             writer.then(move |_| {
@@ -959,7 +964,7 @@ fn script_a_question(
                 script_call("true")
             });
             reviewer.then(|_| script_call("dekopon agent message 0 'which release?'"));
-            (READ_AFTER_THE_SCRIPT, 1)
+            READ_AFTER_THE_SCRIPT
         }
         ParentTurn::Ended => {
             writer.then(|_| answer("Started."));
@@ -968,19 +973,22 @@ fn script_a_question(
                 settled(1);
                 script_call("dekopon agent message 0 'which release?'")
             });
-            (
-                "your parent agent is starting a turn with this\n[exit code: 0]",
-                2,
-            )
+            "your parent agent is starting a turn with this\n[exit code: 0]"
         }
     };
     writer
         .then(|prompt| script_call(&format!("{} 'r-7313'", shown_command(prompt))))
-        .then(|_| answer("Told it."))
+        .then(move |_| match parent {
+            ParentTurn::Running => answer("Told it."),
+            ParentTurn::Ended => decline_reply(),
+        })
+        .then(|_| decline_reply())
         .then(|_| answer("Posted."));
+    let reading = Arc::clone(writer);
     reviewer
             .then(move |_| {
-                settled(answered);
+                wait_for("the parent answers", || reading.asked() == 4);
+                settled(1);
                 script_call("true")
             })
             .then(|prompt| {
@@ -990,7 +998,7 @@ fn script_a_question(
                     .expect("the parent's answer");
                 answer(&format!("Notes for {said}."))
             });
-    (landed, answered)
+    landed
 }
 
 async fn assert_replays_after_restart(
@@ -1188,12 +1196,13 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
             "Write the notes. The release is r-7313.",
         )
         .await;
-        let (landed, answered) = script_a_question(parent, &writer, &reviewer, room.settled());
-        room.converse(answered + 1).await;
+        let landed = script_a_question(parent, &writer, &reviewer, room.settled());
+        room.converse(2).await;
 
         let opening = reviewer.last(0);
         assert!(opening.starts_with("Write the release notes."), "{opening}");
         assert!(opening.ends_with(OFFER), "{opening}");
+        assert!(opening.contains(NO_FILES), "{opening}");
         assert!(!opening.contains("r-7313"), "{opening}");
         let told = reviewer.prompt(1);
         assert!(
@@ -1221,6 +1230,16 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
         );
         let finished = writer.last(4);
         assert!(finished.contains("Notes for r-7313."), "{finished}");
+        let refused = writer.last(5);
+        assert!(
+            refused.starts_with("dekopon: no tool by that name is offered."),
+            "{refused}"
+        );
+        let first = match parent {
+            ParentTurn::Running => "Told it.",
+            ParentTurn::Ended => "Started.",
+        };
+        assert_eq!(room.driver.replies(), [first, "Posted."]);
         let answered = format!("{shown} 'r-7313'");
 
         assert_replays_after_restart(
@@ -1238,6 +1257,140 @@ async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
                 ("POST", "/v1/subagents/local-qwen"),
                 ("POST", "/v1/arrivals/message/0"),
                 ("POST", &format!("/v1/arrivals/message/{address}")),
+            ])
+            .await;
+    }
+}
+
+const NOBODY_ANSWERED: &str =
+    "[gateway: nobody answered your question; put it in your final answer]";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subagent_is_told_when_the_turn_that_read_its_question_did_not_answer() {
+    fn failing() -> AssistantTurn {
+        let mut turn = decline_reply();
+        turn.tool_calls = vec![turn.tool_calls[0].clone(); 200];
+        turn
+    }
+    for (ending, posts) in [(decline_reply as fn() -> AssistantTurn, 1), (failing, 2)] {
+        let directory = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Write the notes.").await;
+        writer
+            .then(|_| script_call("dekopon agent spawn --model local-qwen 'Write them.' &"))
+            .then(|_| answer("Started."))
+            .then(|prompt| script_call(&format!("{} 'r-7313'", shown_command(prompt))))
+            .then(|_| decline_reply())
+            .then(move |_| ending())
+            .then(|_| answer("Posted."));
+        let after = |steps, replies, turn: fn() -> AssistantTurn| {
+            let (settled, writer) = (room.settled(), Arc::clone(&writer));
+            move |_: &[(String, String)]| {
+                wait_for("the parent reads the question", || writer.asked() == steps);
+                settled(replies);
+                turn()
+            }
+        };
+        reviewer
+            .then(after(2, 1, || {
+                script_call("dekopon agent message 0 'which release?'")
+            }))
+            .then(after(4, 1, || {
+                script_call("dekopon agent message 0 'who signs?'")
+            }))
+            .then(after(5, posts, || script_call("true")))
+            .then(|_| answer("Who signs?"));
+        room.converse(posts + 1).await;
+
+        // The second question's notice can arrive before the subagent's next step, so only the
+        // count tells whether the answered question brought one too.
+        let read = reviewer.prompt(3);
+        let told = read.iter().filter(|(_, text)| text == NOBODY_ANSWERED);
+        assert_eq!(told.count(), 1, "{read:?}");
+        assert_eq!(room.driver.replies().len(), posts + 1);
+        let answered = shown_command(&writer.prompt(2)).replace("dekopon agent", "/v1/arrivals");
+        let answered = answered.replace(' ', "/");
+        room.serving
+            .finish(&[
+                ("POST", "/v1/subagents/local-qwen"),
+                ("POST", "/v1/arrivals/message/0"),
+                ("POST", &answered),
+                ("POST", "/v1/arrivals/message/0"),
+            ])
+            .await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Joins {
+    Result,
+    Post,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_or_a_post_read_inside_the_questions_turn_still_gets_a_reply() {
+    for joins in [Joins::Result, Joins::Post] {
+        let directory = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Write the notes.").await;
+        let (gate, mut post) = (room.runner.gate.clone(), room.inbound.clone());
+        let bound = route(&room.routes, "writer");
+        post.text = "And the date?".to_owned();
+        writer
+            .then(|_| script_call("dekopon agent spawn --model local-qwen 'Write them.' &"))
+            .then(|_| answer("Started."))
+            .then(move |_| {
+                match joins {
+                    Joins::Result => {
+                        wait_for("the result waits", || gate.has_waiting(&post));
+                    }
+                    Joins::Post => assert!(matches!(
+                        gate.admit(&bound, post, Dispositions::new(Vec::new())),
+                        Admit::Steered
+                    )),
+                }
+                script_call("true")
+            })
+            .then(|_| decline_reply())
+            .then(|_| answer("Replied."));
+        let settled = room.settled();
+        reviewer.then({
+            let settled = settled.clone();
+            move |_| {
+                settled(1);
+                script_call("dekopon agent message 0 'which release?'")
+            }
+        });
+        let replies = match joins {
+            Joins::Result => {
+                let reading = Arc::clone(&writer);
+                reviewer.then(move |_| {
+                    wait_for("the question's turn starts", || reading.asked() == 3);
+                    answer("Notes.")
+                });
+                2
+            }
+            Joins::Post => {
+                writer.then(|_| answer("Posted."));
+                reviewer.then(move |_| {
+                    settled(2);
+                    answer("Notes.")
+                });
+                3
+            }
+        };
+        room.converse(replies).await;
+
+        assert_eq!(
+            writer.last(4),
+            "This turn requires a reply. No tool calls from this step ran.",
+            "{joins:?}"
+        );
+        assert_eq!(room.driver.replies()[1], "Replied.");
+        room.serving
+            .finish(&[
+                ("POST", "/v1/subagents/local-qwen"),
+                ("POST", "/v1/arrivals/message/0"),
             ])
             .await;
     }

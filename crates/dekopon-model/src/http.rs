@@ -4,7 +4,7 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{
         AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError,
-        RequestError, TransportFailure,
+        RequestError, TransportFailure, Upstream,
     },
     inference::{Attempt, AttemptTiming, StreamEvent},
     model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
@@ -138,6 +138,7 @@ impl InferenceHttp {
             parallel_tool_calls = tracing::field::Empty,
             model.returned = tracing::field::Empty,
             model.upstream = tracing::field::Empty,
+            model.upstream_code = tracing::field::Empty,
             gen_ai.response.id = tracing::field::Empty,
             timing.total_ms = tracing::field::Empty,
             http.request.body.size = tracing::field::Empty,
@@ -175,6 +176,7 @@ impl InferenceHttp {
             error.phase = tracing::field::Empty,
             http.status = tracing::field::Empty,
             provider.code = tracing::field::Empty,
+            provider.error_type = tracing::field::Empty,
             provider.request_id = tracing::field::Empty,
             finish.reason = tracing::field::Empty,
             stream.events = tracing::field::Empty,
@@ -227,7 +229,8 @@ impl InferenceHttp {
                     | InferenceError::Attachment(_)
                     | InferenceError::InvalidRequest(_)
                     | InferenceError::DeadlineExceeded
-                    | InferenceError::OverBudget(_) => {
+                    | InferenceError::OverBudget(_)
+                    | InferenceError::Unsaved(_) => {
                         span.record("otel.status_code", "error");
                         None
                     }
@@ -287,6 +290,16 @@ fn record_provider_failure(span: &tracing::Span, context: &ProviderFailure) {
     }
     if let Some(id) = &context.request_id {
         span.record("provider.request_id", id);
+    }
+    let upstream = context.upstream_fields();
+    for (field, name) in [
+        ("model.upstream", upstream.provider),
+        ("model.upstream_code", upstream.code),
+        ("provider.error_type", upstream.error_type),
+    ] {
+        if let Some(name) = name {
+            span.record(field, name);
+        }
     }
 }
 
@@ -375,9 +388,18 @@ impl InferenceResponse {
     }
 
     pub(crate) async fn check(
+        self,
+        control: &TurnControl,
+        secrets: DiagnosticSecrets<'_>,
+    ) -> Result<Self, InferenceError> {
+        self.check_upstream(control, secrets, |_| None).await
+    }
+
+    pub(crate) async fn check_upstream(
         mut self,
         control: &TurnControl,
         secrets: DiagnosticSecrets<'_>,
+        upstream: impl FnOnce(&[u8]) -> Option<Upstream> + Send,
     ) -> Result<Self, InferenceError> {
         if self.response.status().is_success() {
             return Ok(self);
@@ -439,6 +461,9 @@ impl InferenceResponse {
             if let Some(message) = detail.error.message {
                 self.context.diagnostic = secrets.sanitize(&message).into();
             }
+        }
+        if let Some(upstream) = upstream(&bytes) {
+            self.context = self.context.with_upstream(upstream);
         }
         Err(match self.status() {
             401 | 403 => AuthError::Provider(self.context).into(),

@@ -106,12 +106,12 @@ const VARIABLES: &[Variable] = &[
     },
     Variable {
         name: "cost",
-        means: "dollars for all model calls that have a price, finished subagents included",
+        means: "dollars for priced calls, finished subagents included",
         read: |line| optional(line.bill.total.dollars()),
     },
     Variable {
         name: "helper_cost",
-        means: "the finished subagents' part of cost",
+        means: "the subagents' part of cost",
         read: |line| optional(line.bill.helpers.dollars()),
     },
 ];

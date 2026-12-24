@@ -51,6 +51,7 @@ crossterm = { version = "0.29.0", features = ["event-stream"] }
 async-trait = "0.1.89"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23.1"
+cap = "0.1.2"
 bytes = "1.12.1"
 http = "1.4.2"
 http-body = "1.1.0"
@@ -85,7 +86,7 @@ opentelemetry-appender-tracing = "0.33.0"
 opentelemetry-http = { version = "0.33.0", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "internal-logs", "logs", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["internal-logs", "logs", "trace"] }
-# The engine `jaq-std`'s `regex` feature already links into `dekopon-shell`. `grep -E`/`sed -E` use
+# The engine `jaq-std`'s `regex` feature already links into `dekopon-shell`. `grep` and `sed` use
 # that one directly rather than adding a second regex engine to the graph.
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 regex-bites = "0.1.6"
@@ -119,7 +120,7 @@ x509-parser = { version = "0.18.1", default-features = false }
 #   Cargo.toml wasmtime, wit-bindgen, and the seven examples/providers/*/Cargo.toml wit-bindgen pins
 #   dekopon-provider-sdk-testkit and dekopon-broker-host: their exact wasmparser pins,
 #                                the version wit-bindgen's wit-component uses
-#   ci/toolchain.env               wasm-tools and wkg, with their sha256
+#   ci/toolchain.env               wasm-tools, with its sha256
 #   deny.toml [[skip]]             wasm-encoder / wasmparser / wit-parser versions
 # then rebuild every examples/providers/*.wasm on the pinned CI image.
 # wit-bindgen's generated code must agree with the wasm-tools CLI and with Wasmtime's component
@@ -197,9 +198,9 @@ strip = "symbols"
 codegen-units = 4
 
 # Test executables are what a warm CI build still links, and full DWARF for Wasmtime dominates
-# that link. Line tables keep panic backtraces in workspace code.
+# that link. A panic names its file and line without any.
 [profile.dev]
-debug = "line-tables-only"
+debug = false
 
 # Every broker boot compiles provider components with Cranelift. Unoptimized, that compile is
 # ~90% of `cargo test` CPU; optimizing just the compiler crates cuts suite CPU 8x.
@@ -220,4 +221,3 @@ wasmtime-environ = { opt-level = 3, debug-assertions = false, overflow-checks = 
 wasmtime-internal-cranelift = { opt-level = 3, debug-assertions = false, overflow-checks = false }
 gimli = { opt-level = 3, debug-assertions = false, overflow-checks = false }
 sha2 = { opt-level = 3 }
-"*" = { debug = false }

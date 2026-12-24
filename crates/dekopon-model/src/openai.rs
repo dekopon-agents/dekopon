@@ -316,13 +316,13 @@ pub(crate) fn complete_turn(
     AssistantTurn::new(content, calls, usage)
 }
 
-pub(crate) fn stream_failure(error: ChunkError, secrets: DiagnosticSecrets<'_>) -> InferenceError {
+pub(crate) fn stream_failure(error: ChunkError, secrets: DiagnosticSecrets<'_>) -> ProviderFailure {
     let mut failure = ProviderFailure::new(
         200,
         &secrets.sanitize(error.message.as_deref().unwrap_or("no message")),
     );
     failure.code = error.code.as_ref().map(|code| code.sanitized(secrets));
-    failure.into()
+    failure
 }
 
 fn record_model(id: Option<&str>, model: Option<&str>, secrets: DiagnosticSecrets<'_>) {
@@ -339,7 +339,7 @@ fn turn_from_response(
 ) -> Result<AssistantTurn, InferenceError> {
     record_model(response.id.as_deref(), response.model.as_deref(), secrets);
     if let Some(error) = response.error {
-        return Err(stream_failure(error, secrets));
+        return Err(stream_failure(error, secrets).into());
     }
     let choice = response
         .choices
@@ -896,7 +896,7 @@ impl ChatStream {
             }
         }
         if let Some(error) = chunk.error {
-            return Err(stream_failure(error, secrets));
+            return Err(stream_failure(error, secrets).into());
         }
         // Overwrite, not accumulate: some endpoints send one final usage chunk, others repeat a
         // running total each chunk.

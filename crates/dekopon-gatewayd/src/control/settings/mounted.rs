@@ -1,16 +1,14 @@
 use std::{
     collections::BTreeMap,
     future::pending,
-    path::Path,
     sync::atomic::{AtomicU16, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -23,7 +21,9 @@ use dekopon_capability::{
     EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
     InvocationResult,
 };
-use dekopon_core::{Actor, AttestedSubject, CapabilityId, RiskLevel, SecretDrn, SecretSinkKind};
+use dekopon_core::{
+    Actor, AttestedSubject, CapabilityId, PrincipalId, RiskLevel, SecretDrn, SecretSinkKind,
+};
 use dekopon_http_host::LoopbackHttpsPin;
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use serde_json::{Value, json};
@@ -442,7 +442,6 @@ async fn broker(
             ConstraintSet {
                 provider: provider.clone(),
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 effect,
                 risk: RiskLevel::Low,
                 constraints: ExecutionConstraints {
@@ -473,8 +472,7 @@ async fn broker(
         loopback_https_pin: Some(pin),
         ..BrokerHostOptions::default()
     };
-    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/gateway-control-provider.wasm");
+    let artifact = dekopon_test_support::provider_fixture("gateway-control-provider.wasm");
     let registry = BrokerProviderRegistry::load_with_options(
         [artifact],
         BrokerHostLimits::default(),

@@ -1,14 +1,14 @@
 # Authorization
 
-List prompt and tool access per route.
+List what each person may do on each route, and every web call no login open to them is listed for:
 
 ```console
-cargo run --locked -p dekopon-gatewayd --example access -- gatewayd.yaml broker.yaml
+dekopon-console access gatewayd.yaml broker.yaml --store DIR
 ```
 
-Find the gateway's peer UID. Wildcards cover chats left after earlier routes and named rooms.
-Message sessions only. Wake grants may differ.
-[Secret](#secretuse-and-public-drns) and [HTTP checks](#each-outbound-request-is-checked-again) still apply.
+`DIR` is the folder `dekopon-brokerd check --store` filled. Wildcards cover chats left after earlier
+routes and named rooms. Reminders and jobs may differ. A login's hosts, methods and paths aren't
+compared, and each request is [checked again](#each-outbound-request-is-checked-again).
 
 ## Cedar decides who; constraint sets decide how far
 
@@ -108,13 +108,14 @@ Replace broader permits with `:read-only`.
 ## `secret.use` and public DRNs
 
 An agent holds only the credentials its config lists, so a broad Cedar permit can't lend it
-another's account. A call no default binds goes out without one.
+another's account. The broker's own `secret.use` permit covers listed defaults alone.
 
-The broker's own `secret.use` permit covers listed defaults alone.
+List one default per host. A host none binds is refused, so a missing login never becomes an
+anonymous request. Where none is needed, list a secret-map entry with `sink: none` and no `source`.
 
 As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owner grant
-(`reader-may-select-archive`) and a binding, or the broker denies the call.
-Refusals conceal which names exist, but a public DRN can reveal its purpose.
+(`reader-may-select-archive`) and a binding.
+Refusals conceal which unlisted names exist, but a public DRN can reveal its purpose.
 
 Custom key header:
 
@@ -125,12 +126,9 @@ Custom key header:
   header: X-Subscription-Token
 ```
 
-`dekopon-brokerd check` prints who may hold each credential, even from a templated secret map.
-
-For two GitHub organizations, install the app in each. Create two `githubApp` entries with
-distinct installation IDs and DRNs. Bind both to the required GitHub capabilities. List one
-as the default and the other under `pick`, and grant `secret.use` for the pick. Select it with
-`--secret` ([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
+For two GitHub organizations, install the app in each and create one `githubApp` entry per
+installation. Both reach one host, so list one as the default and the other under `pick`. Select it
+with `--secret` ([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
 
 ## Message and mail agents
 

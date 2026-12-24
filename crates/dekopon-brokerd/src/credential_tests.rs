@@ -153,7 +153,7 @@ async fn refusals(edit: impl FnOnce(&mut Deployment)) -> (Deployment, [CheckRepo
 async fn assert_retired_key(edit: impl FnOnce(&mut Deployment), key: &str) {
     let (deployment, reports) = refusals(edit).await;
     for report in reports {
-        let [problem @ BrokerdError::Config(ConfigError::RetiredCredentialKeys { keys })] =
+        let [problem @ BrokerdError::Config(ConfigError::RetiredKeys { keys })] =
             report.problems.as_slice()
         else {
             panic!("expected one retired-key refusal: {report:?}");
@@ -258,6 +258,7 @@ async fn overlapping_defaults_are_refused_at_boot_and_reload() {
                 .map(|secret| secret.parse().expect("DRN"))
                 .to_vec(),
             capabilities: vec!["http-probe.fetch".parse().expect("capability")],
+            hosts: vec!["127.0.0.1:9".to_owned()],
         },
         "agents.reader.credentials.http-probe.default",
     )
@@ -347,8 +348,7 @@ async fn every_retired_key_is_named_with_the_fragment_that_holds_it() {
 
     let (_, report) = candidate_or_refusal(&directory, Mode::Boot).await;
 
-    let [BrokerdError::Config(ConfigError::RetiredCredentialKeys { keys })] =
-        report.problems.as_slice()
+    let [BrokerdError::Config(ConfigError::RetiredKeys { keys })] = report.problems.as_slice()
     else {
         panic!("expected one refusal naming both keys: {report:?}");
     };
@@ -673,9 +673,9 @@ unless { context.sink == "httpHeader" };
         .await;
     let access = candidate.ready.credential_access.as_ref().expect("a table");
     assert!(
-        access
-            .to_string()
-            .contains("\n  capability\thttp-probe.fetch\thttpHeader x-subscription-token\n"),
+        access.to_string().contains(&format!(
+            "\n  capability\thttp-probe.fetch\thttpHeader x-subscription-token on {authority}\n"
+        )),
         "{access}"
     );
     let captured = CaptureLayer::new();

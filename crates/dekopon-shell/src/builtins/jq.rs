@@ -10,9 +10,14 @@ use std::{
 use clap::{Arg, ArgAction, Command as ClapCommand};
 use jaq_core::{
     Compiler, Ctx, Exn, Vars, data,
-    load::{Arena, File, Loader},
+    load::{
+        self, Arena, File, Loader,
+        lex::{Lexer, StrPart, Tok, Token},
+        parse::{BinaryOp, Def, Term},
+    },
+    native::{bome, run, v},
 };
-use jaq_json::{Num, Val};
+use jaq_json::{Num, Rc, Val};
 use serde_json::Value;
 
 use super::{CommandFailure, files, named_files, parse_flags};
@@ -393,23 +398,23 @@ pub(crate) fn run_filter(
     inputs: impl Iterator<Item = Result<Val, serde_json::Error>>,
     output: &mut impl io::Write,
 ) -> Result<(), WorkerFailure> {
-    let definitions = jaq_core::defs()
-        .chain(jaq_std::defs())
-        .chain(jaq_json::defs());
     let functions = jaq_core::funs()
         .chain(jaq_std::funs().filter(|(name, ..)| !HOST_REACHING_FILTERS.contains(name)))
-        .chain(jaq_json::funs());
+        .chain(jaq_json::funs().map(|(name, arguments, run)| match name {
+            "tojson" => (WRITE_JSON, arguments, run),
+            _ => (name, arguments, run),
+        }))
+        .chain([run((SHORTEN, v(0), |(_, mut value)| {
+            each_number(&mut value, shorten);
+            bome(Ok(value))
+        }))]);
 
-    let loader = Loader::new(definitions);
     let arena = Arena::default();
-    let modules = loader
-        .load(
-            &arena,
-            File {
-                code: filter,
-                path: (),
-            },
-        )
+    let load = |code| Loader::new(definitions()).load(&arena, File { code, path: () });
+    let formatted = with_text_format(filter);
+    let modules = load(&formatted)
+        // The filter as it was written fails the same way, and its error quotes what was written.
+        .or_else(|_rewritten| load(filter))
         .map_err(|errors| {
             WorkerFailure::Failed(format!(
                 "jq: invalid filter: {}",
@@ -432,9 +437,10 @@ pub(crate) fn run_filter(
         })?;
 
     for input in inputs {
-        let input = input.map_err(|error| {
+        let mut input = input.map_err(|error| {
             WorkerFailure::InvalidInput(format!("jq: invalid JSON input: {error}"))
         })?;
+        each_number(&mut input, keep_as_written);
         let context = Ctx::<data::JustLut<Val>>::new(
             &compiled.lut,
             Vars::new(bindings.iter().map(|(_, value)| Val::from(value.clone()))),
@@ -456,6 +462,114 @@ pub(crate) fn run_filter(
         }
     }
     Ok(())
+}
+
+const SHORTEN: &str = "_shorten";
+const WRITE_JSON: &str = "_tojson";
+
+fn definitions() -> impl Iterator<Item = Def<&'static str>> {
+    let call = |name| Box::new(Term::Call(name, Vec::new()));
+    let shortened = move |body| Term::BinOp(call(SHORTEN), BinaryOp::Pipe(None), Box::new(body));
+    let write_json = Def {
+        name: "tojson",
+        args: Vec::new(),
+        body: shortened(*call(WRITE_JSON)),
+    };
+    std::iter::once(write_json)
+        .chain(jaq_core::defs())
+        .chain(jaq_std::defs())
+        .chain(jaq_json::defs())
+        .map(move |def| match def.name {
+            "tostring" | TEXT_FORMAT | "@sh" => Def {
+                body: shortened(def.body),
+                ..def
+            },
+            _ => def,
+        })
+}
+
+const TEXT_FORMAT: &str = "@text";
+
+// jaq formats `"\(…)"` with a step of its own that no definition replaces, while `@text "\(…)"`,
+// which means the same, calls the definition above.
+fn with_text_format(filter: &str) -> String {
+    let mut strings = Vec::new();
+    if let Ok(tokens) = Lexer::new(filter).lex() {
+        plain_interpolations(&tokens, &mut strings);
+    }
+    let mut formatted = String::with_capacity(filter.len());
+    let mut copied = 0;
+    for string in strings {
+        let start = load::span(filter, string).start;
+        formatted.push_str(&filter[copied..start]);
+        formatted.push_str(TEXT_FORMAT);
+        copied = start;
+    }
+    formatted + &filter[copied..]
+}
+
+fn plain_interpolations<'a>(tokens: &[Token<&'a str>], found: &mut Vec<&'a str>) {
+    let mut formatted = false;
+    for Token(text, kind) in tokens {
+        match kind {
+            Tok::Str(parts) => {
+                let mut plain = !formatted;
+                for part in parts {
+                    if let StrPart::Term(term) = part {
+                        if std::mem::take(&mut plain) {
+                            found.push(text);
+                        }
+                        plain_interpolations(std::slice::from_ref(term), found);
+                    }
+                }
+            }
+            Tok::Block(tokens) => plain_interpolations(tokens, found),
+            Tok::Word | Tok::Var | Tok::Fmt | Tok::Num | Tok::Sym => {}
+        }
+        formatted = matches!(kind, Tok::Fmt);
+    }
+}
+
+fn each_number(value: &mut Val, change: fn(&mut Num)) {
+    match value {
+        Val::Num(number) => change(number),
+        Val::Arr(items) => {
+            for item in Rc::make_mut(items) {
+                each_number(item, change);
+            }
+        }
+        Val::Obj(fields) => {
+            for field in Rc::make_mut(fields).values_mut() {
+                each_number(field, change);
+            }
+        }
+        Val::Null | Val::Bool(_) | Val::TStr(_) | Val::BStr(_) => {}
+    }
+}
+
+fn whole(number: &Num) -> Option<i64> {
+    match number {
+        Num::Float(float)
+            if float.fract() == 0.0
+                && float.abs() <= 1e17
+                && !(*float == 0.0 && float.is_sign_negative()) =>
+        {
+            float.to_string().parse().ok()
+        }
+        Num::Float(_) | Num::Int(_) | Num::BigInt(_) | Num::Dec(_) => None,
+    }
+}
+
+fn shorten(number: &mut Num) {
+    if let Some(whole) = whole(number) {
+        *number = Num::from_integral(whole);
+    }
+}
+
+fn keep_as_written(number: &mut Num) {
+    if whole(number).is_some() {
+        *number = Num::Dec(Rc::new(number.to_string()));
+    }
 }
 
 fn describe_exception(exception: Exn<'_, Val>) -> String {
@@ -504,6 +618,9 @@ fn convert(value: &Val, depth: usize) -> Result<Value, String> {
 }
 
 fn convert_number(number: &Num) -> Result<Value, String> {
+    if let Some(whole) = whole(number) {
+        return Ok(Value::Number(whole.into()));
+    }
     match number {
         Num::Int(int) => i64::try_from(*int)
             .map(|int| Value::Number(int.into()))

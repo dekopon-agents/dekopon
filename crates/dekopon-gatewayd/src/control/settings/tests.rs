@@ -316,7 +316,7 @@ async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer:
             channel_patch.expose(),
             "application/json",
             SET_DETAILED,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
         ),
         (
             Method::PATCH,
@@ -388,7 +388,7 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     .await;
     assert_eq!(
         shown.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["footerTemplate"]
+        ["progressDetail", "footerTemplate"]
     );
     let refused = send(
         &router,

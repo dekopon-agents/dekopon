@@ -12,8 +12,8 @@ use thiserror::Error;
 
 use crate::{
     config::{
-        GithubEvent, MemoryKnobs, MemoryPolicy, ModelConfig, ResolvedConfig, ResolvedLiveness,
-        ResolvedRoute, Steering, render_problems,
+        GithubEvent, GithubRunsWithoutPullRequest, MemoryKnobs, MemoryPolicy, ModelConfig,
+        ResolvedConfig, ResolvedLiveness, ResolvedRoute, Steering, render_problems,
     },
     progress::ProgressDetail,
     transport::InboundMessage,
@@ -27,6 +27,7 @@ pub(crate) struct BoundRoute {
     pub conversation: ConversationMatch,
     pub subjects: Option<Vec<Subject>>,
     pub github_events: Option<Vec<GithubEvent>>,
+    pub github_runs_without_pull_request: GithubRunsWithoutPullRequest,
     pub agent: AgentId,
     pub description: String,
     pub model_class: Option<String>,
@@ -96,6 +97,12 @@ impl BoundRoute {
                 dekopon_broker_protocol::ConversationLevel::Channel
             }
         })
+    }
+
+    pub(crate) fn lists(&self, event: GithubEvent) -> bool {
+        self.github_events
+            .as_ref()
+            .is_some_and(|events| events.contains(&event))
     }
 
     pub(crate) fn supports_follow(&self, conversation: &Conversation) -> bool {
@@ -282,13 +289,13 @@ impl RoutingTable {
                 conversation: route.conversation.clone(),
                 subjects: route.subjects.clone(),
                 github_events: route.github_events.clone(),
+                github_runs_without_pull_request: route.github_runs_without_pull_request,
                 agent: route.agent.clone(),
                 description: agent.spec.description.clone(),
                 model_class: agent.spec.model_class.clone(),
                 instructions: match (&config.system_instructions, &agent.spec.instructions) {
                     (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
-                    (Some(shared), None) => Some(shared.clone()),
-                    (None, agent) => agent.clone(),
+                    (shared, agent) => shared.as_ref().or(agent.as_ref()).cloned(),
                 },
                 private_prompt_overrides: config.private_prompt_overrides,
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
@@ -375,12 +382,7 @@ impl RoutingTable {
     ) -> Option<&BoundRoute> {
         self.find(transport, conversation, subject)
             .map(|(_, route)| route)
-            .filter(|route| {
-                route
-                    .github_events
-                    .as_ref()
-                    .is_some_and(|events| events.contains(&event))
-            })
+            .filter(|route| route.lists(event))
     }
 
     pub fn route(&self, message: &InboundMessage) -> Option<&BoundRoute> {
@@ -401,13 +403,17 @@ impl RoutingTable {
     }
 
     pub(crate) fn route_for_anchor(&self, anchor: &Anchor) -> Option<&BoundRoute> {
+        self.answering(anchor)
+            .filter(|route| &route.agent == anchor.agent())
+    }
+
+    pub(crate) fn answering(&self, anchor: &Anchor) -> Option<&BoundRoute> {
         self.find(
-            &anchor.transport().to_string(),
+            anchor.transport().as_str(),
             anchor.conversation(),
             anchor.subject(),
         )
         .map(|(_, route)| route)
-        .filter(|route| &route.agent == anchor.agent())
     }
 
     pub(crate) fn find(

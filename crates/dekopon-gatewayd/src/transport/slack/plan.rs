@@ -1,10 +1,6 @@
 use dekopon_agent::ProgressNote;
 use serde_json::{Value, json};
 
-pub(crate) const CARD_INSTRUCTIONS: &str = "The person sees a live Slack card that lists each `bash` call by its `doing` words and ticks it off when it ends. For longer work with several parts, you can put your own checklist on that card, and your calls are listed under the item you are on. Skip it for short tasks. Start the first item with `chat-progress 'plan: Read | Compare | Write'`, using your own titles (keep the whole note under 100 characters). As each item finishes, start the next with `chat-progress 'plan: 2'`, then `chat-progress 'plan: 3'`, and so on. Only after finishing the last item, send `chat-progress 'plan: done'`. Then give the full answer separately; never list it as an item.";
-
-pub(crate) const INSTRUCTIONS: &str = "For longer work with several steps, you can show a live Slack checklist. Skip it for short tasks. Start the first step with `chat-progress 'plan: Read | Compare | Write'`, using your own titles (keep the whole note under 100 characters). As each step finishes, start the next with `chat-progress 'plan: 2'`, then `chat-progress 'plan: 3'`, and so on. Only after finishing the last step, send `chat-progress 'plan: done'`. Then give the full answer separately; never list it as a step.";
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Plan {
     steps: Vec<String>,

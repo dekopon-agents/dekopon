@@ -4,6 +4,7 @@ mod mail;
 mod record;
 mod schema;
 mod settings;
+mod spend;
 pub(crate) use mail::{Delivery, Listed, MailAddress, MailStore, MailText, Message};
 pub(crate) use settings::SettingsWriteError;
 
@@ -30,8 +31,8 @@ pub use record::ConversationKey;
 use record::RecordVersion;
 pub(crate) use record::Snapshot;
 pub(crate) use record::{
-    AnchorRow, Change, CheckOutput, CheckState, FollowRow, JobRow, PendingDelivery, RepeatCheck,
-    RepeatRow, WakeRow, WakeRowKind, WatchRow,
+    AnchorRow, Change, CheckOutput, CheckState, FollowRow, JobPhase, JobRow, Owed, PendingDelivery,
+    RepeatCheck, RepeatRow, WakeRow, WakeRowKind, WatchRow,
 };
 pub use schema::SchemaVersion;
 use schema::{STEPS, Step};
@@ -66,7 +67,19 @@ pub enum StoreError {
         #[source]
         source: Box<StoreError>,
     },
-    #[error("{} durable records could not be upgraded; restore {backup} to roll back", records.len())]
+    #[error(
+        "this release can't read {} of the durable store's records, so its upgrade was undone and it is still at schema {from}; {backup} is a copy from before the upgrade and holds the same records",
+        records.len()
+    )]
+    UpgradeUndone {
+        from: SchemaVersion,
+        records: Vec<ConversationKey>,
+        backup: PathBuf,
+    },
+    #[error(
+        "this release can't read {} of the durable store's records; {backup} is a copy of the store as it is and holds the same records",
+        records.len()
+    )]
     Unupgradable {
         records: Vec<ConversationKey>,
         backup: PathBuf,
@@ -87,6 +100,7 @@ impl StoreError {
             Self::Owned { .. } => "owned",
             Self::SchemaTooNew { .. } => "schema-too-new",
             Self::MigrationFailed { .. } => "migration-failed",
+            Self::UpgradeUndone { .. } => "upgrade-undone",
             Self::Unupgradable { .. } => "unupgradable",
             Self::LegacyWakes { .. } => "legacy-wakes",
             Self::Corrupt { .. } => "corrupt",
@@ -101,6 +115,7 @@ impl StoreError {
             Self::Owned { .. }
             | Self::SchemaTooNew { .. }
             | Self::MigrationFailed { .. }
+            | Self::UpgradeUndone { .. }
             | Self::Unupgradable { .. }
             | Self::LegacyWakes { .. }
             | Self::Corrupt { .. } => {}
@@ -304,7 +319,6 @@ impl DurableStore {
         )?;
         lock::own(&mut connection, path, settings.sync)?;
         let (schema, migration) = upgrade(&mut connection, path, steps)?;
-        check_records(&connection, path, schema)?;
         let now_ms = millis(SystemTime::now());
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let conversion = legacy.convert(&transaction, now_ms)?;
@@ -548,6 +562,22 @@ impl DurableStore {
         })
     }
 
+    #[track_caller]
+    fn serving<T>(
+        &self,
+        work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreFailed> {
+        // Checked and marked under the connection lock, so no write follows a failed one.
+        let mut connection = self.connection.lock();
+        if self.fatal.first.lock().is_none() {
+            return Err(StoreFailed);
+        }
+        work(&mut connection).map_err(|error| {
+            self.failed(error);
+            StoreFailed
+        })
+    }
+
     fn failed(&self, error: StoreError) {
         let error = error.at(&self.path);
         dekopon_core::error_event!(
@@ -591,6 +621,7 @@ fn upgrade(
         return Err(StoreError::SchemaTooNew { found, known });
     }
     if found == known {
+        check_records(connection, path, found)?;
         return Ok((found, None));
     }
     let backup = (found != SchemaVersion::EMPTY)
@@ -599,11 +630,22 @@ fn upgrade(
     let migrate = |connection: &mut rusqlite::Connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = found.migrate(&transaction, steps)?;
+        if let Some(backup) = &backup {
+            let records = unreadable_records(&transaction)?;
+            if !records.is_empty() {
+                return Err(StoreError::UpgradeUndone {
+                    from: found,
+                    records,
+                    backup: backup.clone(),
+                });
+            }
+        }
         transaction.commit()?;
         Ok::<_, StoreError>(version)
     };
     let version = match (migrate(connection), backup) {
         (Ok(version), backup) => (version, backup),
+        (Err(undone @ StoreError::UpgradeUndone { .. }), _) => return Err(undone),
         (Err(source), Some(backup)) => {
             return Err(StoreError::MigrationFailed {
                 from: found,
@@ -642,13 +684,25 @@ fn backup(
     let mut partial = backup.clone().into_os_string();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
+    // SQLite takes the path as text; a lossy copy of it could name another directory.
+    let target = partial.to_str().ok_or_else(|| StoreError::Io {
+        path: Some(partial.clone()),
+        kind: io::ErrorKind::InvalidFilename,
+    })?;
     match fs::remove_file(&partial) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             return Err(StoreError::from(error).at(&partial));
         }
         _ => {}
     }
-    connection.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
+    // VACUUM INTO fills an empty file and keeps its mode; a file it creates takes the umask's.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)
+        .map_err(|error| StoreError::from(error).at(&partial))?;
+    connection.execute("VACUUM INTO ?1", [target])?;
     fs::rename(&partial, &backup).map_err(|error| StoreError::from(error).at(&backup))?;
     Ok(backup)
 }
@@ -658,17 +712,23 @@ fn check_records(
     path: &Path,
     schema: SchemaVersion,
 ) -> Result<(), StoreError> {
-    let unupgradable: Vec<ConversationKey> = read_records(connection)?
-        .into_iter()
-        .filter_map(|(key, snapshot)| snapshot.is_err().then_some(key))
-        .collect();
-    if unupgradable.is_empty() {
+    let records = unreadable_records(connection)?;
+    if records.is_empty() {
         return Ok(());
     }
     Err(StoreError::Unupgradable {
-        records: unupgradable,
+        records,
         backup: backup(connection, path, schema)?,
     })
+}
+
+fn unreadable_records(
+    connection: &rusqlite::Connection,
+) -> Result<Vec<ConversationKey>, StoreError> {
+    Ok(read_records(connection)?
+        .into_iter()
+        .filter_map(|(key, snapshot)| snapshot.is_err().then_some(key))
+        .collect())
 }
 
 type Stored = Result<Snapshot, ()>;
@@ -810,6 +870,8 @@ impl DurableStore {
 
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+
     use super::{Acquired, DurableSettings, DurableStore, LegacyInputs, StoreError, schema::Step};
 
     pub(crate) use super::schema::{STEPS, SchemaVersion, Step as MigrationStep};
@@ -820,5 +882,13 @@ pub(crate) mod testing {
         steps: &[Step],
     ) -> Result<Acquired, StoreError> {
         DurableStore::acquire_with(settings, legacy, steps)
+    }
+
+    pub(crate) fn backup(
+        connection: &rusqlite::Connection,
+        path: &Path,
+        version: SchemaVersion,
+    ) -> Result<PathBuf, StoreError> {
+        super::backup(connection, path, version)
     }
 }
