@@ -147,6 +147,7 @@ async fn a_joined_participants_question_waits_for_their_own_turn() {
                 dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
                 text.to_owned(),
                 None,
+                None,
                 CancelSignal::never(),
             )
     };

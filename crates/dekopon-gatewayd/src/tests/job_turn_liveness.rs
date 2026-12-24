@@ -114,7 +114,10 @@ impl Served {
                 // Its question is withdrawn once it ends.
                 self.subagent = Some(Box::new(subagent));
                 let asker = asker.subagent().unwrap();
-                let asked = self.runner.jobs.ask(asker, "which release?".into(), None);
+                let asked = self
+                    .runner
+                    .jobs
+                    .ask(asker, "which release?".into(), None, None);
                 // The first turn can still be giving up its place, and then the question waits for it.
                 assert_ne!(asked.unwrap().await.unwrap(), crate::jobs::Landed::NextStep);
             }
@@ -531,7 +534,8 @@ fn only_a_persons_turn_lends_its_jobs_a_sign() {
         let job = dekopon_process::JobId::new(1);
         let ended = anchor.job_inbound(job, "finished".into(), None);
         let asker = dekopon_process::SubagentId::new(job, 1);
-        let asked = anchor.question_inbound(asker, "which?".into(), None, CancelSignal::never());
+        let asked =
+            anchor.question_inbound(asker, "which?".into(), None, None, CancelSignal::never());
         assert_eq!([&ended.liveness, &asked.liveness], [&sign; 2]);
         let next = Anchor::for_job(&ended, &route).unwrap();
         assert_eq!(next.job_inbound(job, "again".into(), None).liveness, sign);
@@ -600,6 +604,7 @@ async fn text_written_before_a_questions_turn_ends_quietly_never_reaches_the_cha
     let question = Anchor::for_job(&person, &bound).unwrap().question_inbound(
         asker,
         "which?".into(),
+        None,
         None,
         CancelSignal::never(),
     );

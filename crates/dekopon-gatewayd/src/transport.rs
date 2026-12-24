@@ -8,6 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use dekopon_agent::attachment::{AttachmentLimit, GeneratedImage, Holding};
+use dekopon_agent::receipt::ReadReceipt;
 use dekopon_agent::wake::WakeId;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind, Trigger};
 use dekopon_core::{AttestedSubject, Backoff, Subject, TraceId};
@@ -254,6 +255,7 @@ pub(crate) enum MessageId {
         agent: dekopon_core::AgentId,
         asked: std::time::SystemTime,
         ended: dekopon_process::CancelSignal,
+        receipt: Option<ReadReceipt>,
     },
 }
 
@@ -282,6 +284,18 @@ impl MessageId {
             | Self::Follow(..)
             | Self::Job { .. }
             | Self::Subagent { .. } => !self.withdrawn(),
+        }
+    }
+
+    pub(crate) fn receipt(&self) -> Option<ReadReceipt> {
+        match self {
+            Self::Subagent { receipt, .. } => receipt.clone(),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Wake { .. }
+            | Self::Job { .. } => None,
         }
     }
 

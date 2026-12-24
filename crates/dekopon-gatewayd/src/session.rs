@@ -15,6 +15,7 @@ use dekopon_agent::{
         MemoryFact, MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition,
         Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under, run_prompt_session,
     },
+    receipt::ReadReceipt,
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ContinuityPolicy, Conversation,
@@ -2605,7 +2606,10 @@ async fn turn_away(
 
 pub(crate) enum Asker {
     Github(crate::transport::github::AdmissionTicket),
-    Subagent(tokio::sync::oneshot::Sender<crate::jobs::Landed>),
+    Subagent(
+        tokio::sync::oneshot::Sender<crate::jobs::Landed>,
+        Option<ReadReceipt>,
+    ),
 }
 
 impl Asker {
@@ -2617,13 +2621,16 @@ impl Asker {
                 Admit::Queued | Admit::Waiting(_) => Acked::Queued,
                 Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
             }),
-            Self::Subagent(landed) => {
+            Self::Subagent(landed, receipt) => {
                 let place = match admitted {
                     Admit::Admitted(..) => Landed::NewTurn,
                     Admit::Steered => Landed::NextStep,
                     Admit::Queued | Admit::Waiting(_) => Landed::NextTurn,
                     Admit::Full(..) | Admit::Saturated(..) => return,
                 };
+                if let Some(receipt) = receipt {
+                    receipt.accept();
+                }
                 if landed.send(place).is_err() {
                     tracing::debug!(delivery = place.delivery(), "gateway.question.asker.ended");
                 }
@@ -3075,7 +3082,8 @@ impl SessionSteers {
                 participants::Authorized::Speech(message) => {
                     self.questions.read(&message);
                     self.raw_texts.lock().push(TakenSteer::Notice);
-                    shown.push(Shown::new(message.text));
+                    let receipt = message.message_id.receipt();
+                    shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
                 participants::Authorized::Notice(notice, deliveries) => {
                     for ticket in deliveries {
@@ -3355,6 +3363,7 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
+    let receipt = message.message_id.receipt();
     let is_space_wake = crate::wake::space_wake(message);
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
@@ -4983,6 +4992,7 @@ async fn session_turn(
                 }
             }
             let mut inputs = SessionInputs::new(&text, limits)
+                .with_receipt(receipt)
                 .with_earlier(&earlier)
                 .with_live_note(live_note.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)

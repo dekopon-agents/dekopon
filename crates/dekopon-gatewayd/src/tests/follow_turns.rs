@@ -415,7 +415,7 @@ async fn an_inactive_invitation_runs_nothing(asked: bool) {
     if asked {
         let anchor = crate::wake::Anchor::for_job(&inbound, &route).unwrap();
         let id = dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1);
-        inbound = anchor.question_inbound(id, inbound.text, None, CancelSignal::never());
+        inbound = anchor.question_inbound(id, inbound.text, None, None, CancelSignal::never());
     }
     let driver = Arc::new(RecordingDriver::default());
     run_session(
