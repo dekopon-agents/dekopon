@@ -481,7 +481,7 @@ impl SessionGate {
             return Err(late);
         };
         let mut entries = self.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = entries.get_mut(&admission_key(&late)) else {
+        let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&admission_key(&late)) else {
             return Err(late);
         };
         let waiting = mailbox.line.iter().enumerate().find(|(_, entry)| {
@@ -548,7 +548,7 @@ mod tests {
         let mut other = crate::tests::owned_slack_message("overheard", false);
         {
             let mut entries = gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&key) else {
                 panic!("active")
             };
             mailbox
@@ -583,7 +583,7 @@ mod tests {
         };
         let ride = |target| {
             let mut entries = gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&key) else {
                 panic!("active")
             };
             mailbox.ride(

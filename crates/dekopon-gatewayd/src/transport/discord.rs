@@ -2738,6 +2738,7 @@ mod unit_tests {
             cancellation,
             max_duration: None,
             visibility: Visibility::Normal,
+            sign: None,
         });
         sink.emit(ProgressEvent::Started {
             agent: "example".into(),

@@ -1069,6 +1069,47 @@ async fn a_wake_refused_busy_posts_nothing_and_stays_pending() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wake_for_a_thread_that_waits_for_a_place_is_offered_again_and_not_kept() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(directory.path(), Vec::new()).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    once(&store, "check the PR", now);
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let _held = runner
+        .gate
+        .admit_probe(("other".to_owned(), "other".to_owned()))
+        .unwrap();
+    let mut fired = store
+        .take_due(now + Duration::from_secs(2))
+        .expect("readable")
+        .fired;
+    let delivery = fired.pop().expect("due");
+    let wake = delivery.fired.into_inbound();
+    let person = InboundMessage {
+        message_id: MessageId::Native("asked".into()),
+        ..wake.clone()
+    };
+    let waiting = runner.gate.admit(
+        &wake_route(),
+        person,
+        crate::collection::Dispositions::new(Vec::new()),
+    );
+    assert!(matches!(waiting, crate::session::Admit::Waiting(_)));
+    assert!(store.next_at().is_none());
+    crate::session::run_session_resolving(
+        Arc::clone(&runner),
+        wake_route(),
+        wake,
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+    assert!(store.next_at().is_some(), "the refused wake is scheduled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wake_that_arrives_while_the_gateway_stops_starts_no_turn_and_is_not_offered_again() {
     let directory = temporary();
     let (broker, _observed) = host_stub_broker(directory.path(), Vec::new()).await;
