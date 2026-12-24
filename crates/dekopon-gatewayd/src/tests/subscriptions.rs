@@ -218,6 +218,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 socket_path: directory.path().join("absent.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             }
         };
         let models = ModelScript::new([]);
