@@ -8,7 +8,7 @@ use crate::{
         router,
         tests::{AUDIENCE, routes, routes_with_authored_prompt, scope, signing_fixture, stores},
     },
-    store::{DurableSettings, LegacyInputs, SyncMode},
+    store::{DurableSettings, SyncMode},
 };
 
 use super::*;
@@ -58,13 +58,10 @@ pub(super) async fn json(response: Response) -> Value {
 #[tokio::test]
 async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticated_dm_ownership() {
     let directory = tempfile::tempdir().unwrap();
-    let acquired = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let acquired = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap();
     let store = acquired.store;
     let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
@@ -346,13 +343,10 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     const AUTHORED: &str = "Authored fixture instruction.";
     const SET_PROMPT: &[u8] = br#"{"set":{"promptInstructions":"Group replacement."}}"#;
     let directory = tempfile::tempdir().unwrap();
-    let store = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let store = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
@@ -458,13 +452,10 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
     const PRIVATE: &str = "Saved private fixture instruction.";
     const AUTHORED: &str = "Authored fixture instruction.";
     let directory = tempfile::tempdir().unwrap();
-    let store = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let store = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;

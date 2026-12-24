@@ -466,7 +466,6 @@ gateway:
   # The gateway's wake store (dekopon-gatewayd `sessions.durable`), a directory on the state claim
   # beside the journal and never inside it: the journal adopts every *.jsonl in its directory.
   # Point `sessions.durable.path` at <mountPath>/state.sqlite, a SQLite file the gateway creates.
-  # Never name it wakes.jsonl: the gateway imports a file of that name as an old wake log.
   wakes:
     enabled: false
     subdir: gateway-wakes

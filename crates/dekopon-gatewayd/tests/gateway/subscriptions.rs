@@ -63,7 +63,7 @@ fn millis_from_now(ahead: Duration) -> u64 {
 
 fn subscription(root: &str, number: u64) -> Value {
     let expires = millis_from_now(Duration::from_secs(14 * 24 * 60 * 60));
-    json!({"id":1,"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root},"agent":AGENT,"note":"say how it went","nextAtMs":expires,"subscription":{"repository":"dekopon-agents/dekopon","number":number}})
+    json!({"id":1,"anchor":{"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root},"agent":AGENT},"note":"say how it went","nextAtMs":expires,"kind":{"type":"subscription","target":{"repository":"dekopon-agents/dekopon","number":number}}})
 }
 
 async fn boot_subscriptions(

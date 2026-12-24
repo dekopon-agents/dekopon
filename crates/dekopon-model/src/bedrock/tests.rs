@@ -306,3 +306,21 @@ async fn tool_calls_and_reasoning_are_first_content_and_empty_blocks_are_not() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_bedrock_size_refusal_is_classed_by_its_status() {
+    for (status, class) in [
+        (413, Some(crate::error::FailureClass::ContextTooLong)),
+        (400, None),
+    ] {
+        let server = MockServer::start(vec![MockResponse::failure(
+            status,
+            json!({"message":"refused"}),
+        )]);
+        let error = ModelCall::default()
+            .generate(&client(&server), &control())
+            .await
+            .unwrap_err();
+        assert_eq!(error.class(), class);
+    }
+}

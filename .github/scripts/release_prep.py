@@ -282,7 +282,10 @@ def fixture_builds(workspace_manifest):
         if not name.endswith("/build.sh"):
             continue
         script = Path(name)
-        lock = script.with_name("Cargo.lock")
+        # The providers' workspace and its lock sit one folder up.
+        lock = next(
+            path for path in (script.with_name("Cargo.lock"), script.parent.with_name("Cargo.lock")) if path.exists()
+        )
         component = script.parent.with_name(script.parent.name + "-provider.wasm")
         with lock.open("rb") as stream:
             depends_on_workspace = any(
@@ -328,13 +331,13 @@ def regenerate_locks(cargo, env):
 
 
 def rebuild_fixtures(cargo, fixtures, env):
-    for script, lock, _, depends_on_workspace in fixtures:
-        if depends_on_workspace:
-            subprocess.run(
-                [*cargo, "update", "--workspace", "--offline", "--manifest-path",
-                 str(lock.with_name("Cargo.toml"))],
-                check=True, env=env,
-            )
+    for lock in {lock: None for _, lock, _, depends_on_workspace in fixtures if depends_on_workspace}:
+        subprocess.run(
+            [*cargo, "update", "--workspace", "--offline", "--manifest-path",
+             str(lock.with_name("Cargo.toml"))],
+            check=True, env=env,
+        )
+    for script, *_ in fixtures:
         subprocess.run([str(script.resolve())], check=True, env=env)
 
 
@@ -344,7 +347,7 @@ def prepare_cargo(fixtures, fetch):
     cargo = ["rustup", "run", toolchain, "cargo"]
     if fetch:
         subprocess.run(["rustup", "toolchain", "install", toolchain, "--target", "wasm32-unknown-unknown"], check=True)
-        for path in [MANIFEST, *(script.with_name("Cargo.toml") for script, *_ in fixtures)]:
+        for path in [MANIFEST, *{lock.with_name("Cargo.toml"): None for _, lock, *_ in fixtures}]:
             subprocess.run([*cargo, "fetch", "--locked", "--manifest-path", path], check=True)
     targets = subprocess.check_output(
         ["rustup", "target", "list", "--toolchain", toolchain, "--installed"], text=True,
@@ -377,7 +380,7 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
     )
     cargo = prepare_cargo(fixtures, fetch)
     env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
-    # The pinned build scripts read their outputs from each fixture's own target directory.
+    # The pinned build scripts read their outputs from the target directory they name.
     env.pop("CARGO_TARGET_DIR", None)
     env.pop("CARGO_BUILD_TARGET_DIR", None)
     outputs = allowed | {component for _, _, component, _ in fixtures if component is not None}
