@@ -22,6 +22,8 @@ pub(crate) struct Request {
     pub(crate) files: Vec<FileHeader>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) stop: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) listen: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

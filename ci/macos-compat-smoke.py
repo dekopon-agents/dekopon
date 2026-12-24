@@ -586,10 +586,13 @@ def turn(root, subject, text, conversation):
         client.sendall((json.dumps({"subject": subject, "conversation": {
             "kind": "directMessage", "id": conversation,
         }, "text": text}) + "\n").encode())
+        answer = {}
         with client.makefile("rb") as response:
-            line = response.readline(65536).decode()
-    assert_no_credentials(line, "gateway reply")
-    return json.loads(line)
+            while not answer.keys() & {"reply", "outcome"}:
+                line = response.readline(65536).decode()
+                assert_no_credentials(line, "gateway reply")
+                answer = json.loads(line)
+    return answer
 
 
 def gateway_events(root):

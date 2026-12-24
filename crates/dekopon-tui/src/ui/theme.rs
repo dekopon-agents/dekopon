@@ -8,9 +8,7 @@ impl Theme {
     pub const LOCAL_WRITE: Color = Color::LightYellow;
     pub const READ_ONLY: Color = Color::LightGreen;
     pub const DENIED: Color = Color::Red;
-    pub const FAILED: Color = Color::LightMagenta;
     pub const FORGOTTEN: Color = Color::DarkGray;
-    pub const REDACTED: Color = Color::Yellow;
 
     #[must_use]
     pub const fn effect(effect: &str) -> Color {

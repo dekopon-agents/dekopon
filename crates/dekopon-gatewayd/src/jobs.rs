@@ -597,6 +597,7 @@ impl Jobs {
             run: JobRun {
                 jobs: Arc::clone(self),
                 id,
+                _owed: anchor.owe(),
                 keeper,
                 anchor,
                 starter: trace,
@@ -1553,6 +1554,8 @@ pub(crate) struct JobRun {
     completed_trace: Option<TraceParent>,
     completed_span: Option<tracing::Span>,
     left_work: Option<Arc<WorkScope>>,
+    // Held until the notice, which holds its own, has been sent.
+    _owed: Option<crate::transport::local::Owed>,
 }
 
 impl JobRun {

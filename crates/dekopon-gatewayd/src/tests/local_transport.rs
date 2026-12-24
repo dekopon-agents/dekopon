@@ -268,6 +268,7 @@ async fn files_larger_than_a_line_reach_the_gateway_whole_and_in_order() {
             .collect(),
         out: None,
         json: false,
+        listen: false,
         stop: false,
         pipe: false,
         socket: Some(socket),
