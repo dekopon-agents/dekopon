@@ -1010,6 +1010,180 @@ async fn slack_confirms_each_batch_before_the_next_starts_and_stop_keeps_the_fir
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopAt {
+    Upload(usize),
+    Share,
+}
+
+fn slack_stopped_at(
+    stop_at: StopAt,
+    gate: crate::session::SessionGate,
+    pressed: Arc<Mutex<Vec<CancelOutcome>>>,
+) -> HttpMock {
+    let base = Arc::new(Mutex::new(String::new()));
+    let upload_base = Arc::clone(&base);
+    let uploads = AtomicUsize::new(0);
+    let press = move || {
+        let stop = cancel(SUBJECT, CancelVia::NativeStop);
+        pressed.lock().push(gate.cancel(&stop).running);
+    };
+    let mock = spawn_http_mock(move |path, body| match path {
+        "/api/files.getUploadURLExternal" => json!({
+            "ok": true,
+            "upload_url": format!("{}/upload", upload_base.lock()),
+            "file_id": "f-1",
+        }),
+        "/upload" => {
+            if stop_at == StopAt::Upload(uploads.fetch_add(1, Ordering::SeqCst) + 1) {
+                press();
+            }
+            json!({"uploaded": true})
+        }
+        "/api/files.completeUploadExternal" => {
+            if stop_at == StopAt::Share {
+                press();
+            }
+            let request: Value = serde_json::from_str(body).expect("completion JSON");
+            json!({"ok": true, "files": request["files"]})
+        }
+        path if path.starts_with("/api/files.info") => json!({"ok": true, "file": {
+            "shares": {"private": {"d0123abc": [
+                {"ts": SHARE_TS, "thread_ts": "1712345678.000100"}
+            ]}}
+        }}),
+        _ => json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"}),
+    });
+    *base.lock() = mock.base.clone();
+    mock
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_share_keeps_an_answers_files_out_of_slack_and_a_later_one_changes_nothing()
+ {
+    const ANSWER: &str = "Three kittens.";
+    for (stop_at, progress) in [
+        (StopAt::Upload(1), false),
+        (StopAt::Upload(3), false),
+        (StopAt::Share, false),
+        (StopAt::Upload(1), true),
+        (StopAt::Share, true),
+    ] {
+        let case = format!("{stop_at:?}, progress message: {progress}");
+        let (capture, _guard) = capture_spans();
+        let (directory, journal) = (temporary(), temporary());
+        let mut replies = three_image_broker_replies();
+        replies.push(plain_response(probe_listing()));
+        let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+        let models = ModelScript::new([
+            script_call("probe upper --text a; probe upper --text b; probe upper --text c"),
+            script_call("probe upper --text send"),
+            answer(ANSWER),
+            answer("next"),
+        ]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let pressed = Arc::new(Mutex::new(Vec::new()));
+        let mock = slack_stopped_at(stop_at, runner.gate.clone(), Arc::clone(&pressed));
+        let mut inbound = slack_inbound();
+        if progress {
+            inbound.reply = ReplyTarget::Slack {
+                channel: "d0123abc".into(),
+                thread_ts: None,
+            };
+            inbound.liveness = Some(LivenessTarget::Slack {
+                channel_id: "d0123abc".into(),
+                thread_ts: "1712345678.000100".into(),
+                message_ts: "1712345678.000100".into(),
+                initiator_user_id: "u9xyz".into(),
+                conversation_id: inbound.conversation.key(),
+            });
+        }
+        let route = persistent_route(model_config(), window());
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            slack(&mock.base).driver(),
+        )
+        .await;
+
+        let stopped = stop_at != StopAt::Share;
+        let calls = mock.calls();
+        let sent = |method: &str| {
+            calls
+                .iter()
+                .filter(|(path, _)| path == method)
+                .map(|(_, body)| body.as_str())
+                .collect::<Vec<_>>()
+        };
+        let uploaded = match stop_at {
+            StopAt::Upload(count) => count,
+            StopAt::Share => 3,
+        };
+        assert_eq!(sent("/upload").len(), uploaded, "{case}");
+        assert_eq!(
+            sent("/api/files.completeUploadExternal").len(),
+            usize::from(!stopped),
+            "{case}"
+        );
+        assert_eq!(
+            *pressed.lock() == [CancelOutcome::Cancelled],
+            stopped,
+            "{case}"
+        );
+        let posts: Vec<Value> = sent("/api/chat.postMessage")
+            .into_iter()
+            .skip(usize::from(progress))
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        if stopped {
+            let [line] = posts.as_slice() else {
+                panic!("{case}: {posts:?}")
+            };
+            assert_eq!(line["text"], crate::session::STOPPED_REPLY, "{case}");
+            assert_eq!(line["thread_ts"], "1712345678.000100", "{case}");
+        } else {
+            assert!(posts.is_empty(), "{case}: {posts:?}");
+        }
+        let outcome = if stopped { "cancelled" } else { "answered" };
+        assert!(
+            capture.text().contains(&format!("outcome=\"{outcome}\"")),
+            "{case}"
+        );
+        assert_eq!(
+            dispatched(&capture, "true"),
+            if stopped { vec![] } else { ids(1..=3) },
+            "{case}"
+        );
+
+        let mut next = slack_inbound();
+        next.message_id = MessageId::Native("next".into());
+        run_session(runner, route, next, Arc::new(RecordingDriver::default())).await;
+        let prompt = models.prompt(3);
+        assert_eq!(
+            prompt.iter().any(|(_, text)| text.contains(ANSWER)),
+            !stopped || progress,
+            "{case}: {prompt:?}"
+        );
+        let opening = &prompt.last().unwrap().1;
+        let note = match (stopped, progress) {
+            (true, false) => {
+                "your previous answer was stopped before any of it was delivered: the person stopped it. The person has not seen it."
+            }
+            (true, true) => {
+                "your previous answer was stopped partway: the person stopped it. The person saw only the part kept above."
+            }
+            (false, _) => "",
+        };
+        assert!(opening.contains(note), "{case}: {opening}");
+        assert_eq!(
+            opening.contains("was stopped"),
+            stopped,
+            "{case}: {opening}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer() {
     for (service, notice, sent, missing) in [

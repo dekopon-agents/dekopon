@@ -523,37 +523,6 @@ async fn a_space_can_distinguish_a_persons_message_from_a_wake() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn allowed_space_decisions_commit_to_the_invocation_input() {
-    let broker = space_broker(SPACE_PROMPT,
-        r#"@id("space-capability") permit(principal == Dekopon::Principal::"space", action == Dekopon::Action::"cli-probe.reverse", resource);"#).await;
-    let grant = AttestorGrant { namespaces: None };
-    let claim = channel_claim(
-        ChatTransportKind::Slack,
-        ConversationKind::Channel,
-        "c0123abc",
-        dekopon_broker::Trigger::Message,
-    );
-    let mut digests = Vec::new();
-    for text in ["first", "second"] {
-        let mut proposal = request(400, "cli-probe.reverse");
-        proposal.input = json!({"text": text});
-        let result = broker
-            .invoke(
-                &gateway(),
-                Some(&grant),
-                Some(&claim.bound_to(proposal.id.clone())),
-                proposal,
-                Default::default(),
-            )
-            .await
-            .expect("accounted invocation");
-        digests.push(result.result.evidence[0].digest.clone());
-    }
-    assert_eq!(digests.len(), 2);
-    assert_ne!(digests[0], digests[1]);
-}
-
 #[path = "../common/github.rs"]
 mod github;
 

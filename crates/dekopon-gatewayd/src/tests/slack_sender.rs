@@ -177,6 +177,7 @@ async fn start_broker(
             socket_path,
             server_uid: uid,
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         task,
     )

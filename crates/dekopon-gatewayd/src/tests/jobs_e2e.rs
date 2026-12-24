@@ -99,6 +99,7 @@ async fn parked_nested_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame,
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         observed,
         server,
@@ -3439,6 +3440,7 @@ async fn a_turn_stopped_while_it_opens_leaves_the_stopped_job_for_the_next_turn_
         socket_path,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let (reached, mut opening) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel::<()>();

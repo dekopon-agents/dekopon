@@ -48,10 +48,8 @@ async fn an_unreachable_broker_fails_the_session_without_reaching_a_model() {
     let broker = ResolvedBroker {
         socket_path: directory.path().join("absent.sock"),
         server_uid: crate::current_uid(),
-        frame: FrameLimits {
-            io_timeout: Duration::from_millis(50),
-            ..FrameLimits::default()
-        },
+        frame: FrameLimits::default(),
+        connect_window: Duration::from_millis(50),
     };
     let models = ModelScript::forbidden();
     let driver = Arc::new(RecordingDriver::default());
