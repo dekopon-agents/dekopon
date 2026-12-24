@@ -59,7 +59,7 @@ use crate::{
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
         record::{GrantDigest, RetirementTold, RoomMessage},
     },
-    message_status::{Stage, Tracking, TurnEnd},
+    message_status::{Tracking, TurnEnd},
     metering::{ChatProviderGovernor, Reports},
     progress::{
         AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
@@ -2802,7 +2802,6 @@ async fn run_admitted(
         record_admission(&message, "started", 0, None);
     }
     let cancellation = admission.cancellation();
-    message.tracking.set(Stage::Processing);
     let questions = Arc::new(TurnQuestions::new(Arc::clone(&runner.jobs)));
     questions.read(&message);
     let session_span = tracing::info_span!(
@@ -4344,7 +4343,6 @@ async fn session_turn(
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
     let (mut progress, sink) = ProgressPolicy::start(ProgressInputs {
-        tracking: message.tracking.clone(),
         driver: Arc::clone(driver),
         target: message.liveness.clone(),
         reply: message.reply.clone(),
@@ -4756,7 +4754,6 @@ async fn session_turn(
             let model_key = model.model_key();
             let runtime = participants::Runtime {
                 tool_output,
-                tracking: &session_steers.tracking,
                 asker: ShellRuntime {
                     invoker,
                     limits: shell,
@@ -6598,7 +6595,6 @@ async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &s
 }
 
 async fn post(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> Delivery {
-    message.tracking.set(Stage::Answering);
     let result = driver
         .reply(&message.reply, OutboundReply::text(bound_outbound(text)))
         .await;

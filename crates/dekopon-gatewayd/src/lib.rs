@@ -27,7 +27,6 @@ mod memory;
 use memory::journal;
 mod message_status;
 mod metering;
-pub use message_status::{LookupError, lookup as message_status};
 mod probe;
 mod progress;
 mod proxy;
@@ -105,47 +104,6 @@ const ONE_SHOT_ASSET_IDLE: Duration = Duration::from_secs(60 * 60);
 #[must_use]
 pub fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
-}
-
-fn open_command_sockets(
-    config: &ResolvedConfig,
-    generation: &gateway::CurrentGeneration,
-    tasks: &mut JoinSet<()>,
-) -> std::io::Result<Option<tempfile::TempDir>> {
-    let has_slack = config.transports.iter().any(|transport| {
-        transport.chat_kind() == dekopon_broker_protocol::ChatTransportKind::Slack
-    });
-    let chats: Vec<_> = config
-        .transports
-        .iter()
-        .filter_map(TransportConfig::local_socket)
-        .collect();
-    if !has_slack && chats.is_empty() {
-        return Ok(None);
-    }
-    let opened = message_status::directory().and_then(|directory| {
-        message_status::link_chats(directory.path(), chats.into_iter())?;
-        Ok(directory)
-    });
-    match opened {
-        Ok(directory) => {
-            if has_slack {
-                let history = Arc::clone(generation.messages());
-                message_status::listen(directory.path(), history, tasks)?;
-            }
-            Ok(Some(directory))
-        }
-        Err(error) if has_slack => Err(error),
-        // `chat --socket` still reaches this gateway.
-        Err(error) => {
-            dekopon_core::warn_event!(
-                event: "gateway_chat_discovery_failed",
-                class: error.kind(),
-                error: &error
-            );
-            Ok(None)
-        }
-    }
 }
 
 pub async fn telemetry_settings(
@@ -464,8 +422,7 @@ where
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
-    let _command_sockets = open_command_sockets(config, &generation, &mut owned_tasks)
-        .map_err(GatewaydError::MessageStatus)?;
+    let _command_sockets = chat::gateways::open_command_sockets(config);
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -1831,8 +1788,6 @@ pub enum GatewaydError {
     Store(#[from] StoreError),
     #[error("guest model proxy could not start")]
     Proxy(#[source] proxy::ProxyStartError),
-    #[error("could not open the Slack message status socket")]
-    MessageStatus(#[source] std::io::Error),
     #[error("could not start the gateway control API")]
     ControlApi(#[source] dekopon_model_proxy::tls::ListenError),
     #[error(transparent)]

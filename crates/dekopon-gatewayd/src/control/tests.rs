@@ -1761,7 +1761,7 @@ async fn a_message_racing_the_final_reply_is_read_or_refused() {
             assert_eq!(reply, (200, "first".into()));
             assert_eq!(script.prompts.lock().len(), 1);
         }
-        _ => panic!("unexpected message status {status}"),
+        _ => panic!("unexpected reply status {status}"),
     }
     job.stop().await;
 }

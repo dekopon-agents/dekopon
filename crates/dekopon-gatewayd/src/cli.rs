@@ -45,14 +45,6 @@ pub struct Cli {
 /// Isolated operator operations.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Look up a recent Slack message as the running gateway's OS user.
-    MessageStatus {
-        /// Slack Copy Link URL. Quote links containing query parameters.
-        link: String,
-        /// Select a gateway when several run as this user.
-        #[arg(long)]
-        pid: Option<u32>,
-    },
     /// Send a running gateway a message from this terminal and print the agent's answer.
     ///
     /// The message takes the same path as one from a chat service: the same person, route and

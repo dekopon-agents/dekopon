@@ -144,7 +144,6 @@ mod memory_continuity;
 mod memory_forget;
 #[path = "tests/memory_notice.rs"]
 mod memory_notice;
-mod message_status;
 mod message_traces;
 mod model_binding;
 mod model_probe;

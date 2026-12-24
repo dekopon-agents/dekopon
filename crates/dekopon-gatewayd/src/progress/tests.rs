@@ -621,7 +621,6 @@ fn inputs(
     max_duration: Option<Duration>,
 ) -> ProgressInputs {
     ProgressInputs {
-        tracking: Default::default(),
         driver,
         target: Some(LivenessTarget::Local { connection: 1 }),
         reply: ReplyTarget::Local {
@@ -1334,7 +1333,6 @@ fn note_adapter() -> (
     let counters = Arc::new(super::adapter::ProgressCounters::default());
     (
         ProgressAdapter::new(
-            Default::default(),
             "local".to_owned(),
             super::adapter::CallLines {
                 driver: Arc::new(crate::transport::local::LocalDriver::default()),

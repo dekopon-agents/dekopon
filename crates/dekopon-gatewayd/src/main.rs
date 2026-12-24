@@ -91,30 +91,6 @@ fn main() -> ExitCode {
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
     };
     match &cli.command {
-        Some(cli::Command::MessageStatus { link, pid }) => {
-            return match bounded_runtime(
-                builder,
-                BLOCKING_EXIT_TIMEOUT,
-                dekopon_gatewayd::message_status(link, *pid),
-            ) {
-                Ok(Ok(status)) => {
-                    use std::io::Write as _;
-                    if let Err(error) = writeln!(io::stdout().lock(), "{status}") {
-                        eprintln!("dekopon-gatewayd: could not write the message status: {error}");
-                        return ExitCode::FAILURE;
-                    }
-                    ExitCode::SUCCESS
-                }
-                Ok(Err(error)) => {
-                    eprintln!("dekopon-gatewayd: {}", error_chain(&error));
-                    ExitCode::FAILURE
-                }
-                Err(error) => {
-                    eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
         Some(cli::Command::Chat(chat)) => {
             if cli.config.is_some() {
                 eprintln!(
@@ -413,7 +389,6 @@ fn diff_problem(problem: &dekopon_gatewayd::GatewaydError) -> String {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
-        | GatewaydError::MessageStatus(_)
         | GatewaydError::Probe(_)
         | GatewaydError::Problems { .. }
         | GatewaydError::WakeQueryTask(_)

@@ -103,16 +103,15 @@ impl Table {
     }
 }
 
-pub(super) struct Runtime<'a, I> {
+pub(super) struct Runtime<I> {
     pub tool_output: Arc<dekopon_core::tool_output::Strategy>,
-    pub tracking: &'a Tracking,
     pub asker: ShellRuntime<I>,
     pub table: Option<Arc<Mutex<Table>>>,
     pub spool: Arc<BrokerLeg>,
     pub live: Arc<crate::spools::Live>,
 }
 
-impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
+impl<I: dekopon_shell::CapabilityInvoker> Runtime<I> {
     pub(super) fn asked(&self) -> Option<Asked> {
         let asked = self.asker.questions()?.take()?;
         let joined = self
@@ -125,8 +124,10 @@ impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
             joined,
         })
     }
+}
 
-    fn run_as(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
+impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<I> {
+    fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
             return self
                 .asker
@@ -156,22 +157,13 @@ impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
             },
         }
     }
-}
 
-impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
     fn questions(&self) -> Option<&dekopon_shell::Questions> {
         self.asker.questions()
     }
 
     fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
         self.asker.authorize_host_action(capability, input)
-    }
-
-    fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
-        self.tracking.set(Stage::Command);
-        let outcome = self.run_as(script, participant);
-        self.tracking.set(Stage::Processing);
-        outcome
     }
 
     fn tool_output(&self) -> Arc<dekopon_core::tool_output::Strategy> {

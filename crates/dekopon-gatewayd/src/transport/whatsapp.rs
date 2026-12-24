@@ -1655,7 +1655,6 @@ mod tests {
             ..ResolvedLiveness::default()
         });
         ProgressInputs {
-            tracking: Default::default(),
             driver: Arc::new(driver(endpoint)),
             target: message.liveness,
             reply: message.reply,
