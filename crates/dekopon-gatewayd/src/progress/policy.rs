@@ -34,7 +34,7 @@ use crate::{
         ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
         Status, StreamedText, TextStream, TransportError,
         deadline::within,
-        slack::{Sent, plan::Plan},
+        slack::{Sent, may_not_have_attached, plan::Plan},
     },
 };
 
@@ -2028,7 +2028,7 @@ impl Live {
                     },
                 ..
             } => {
-                let line = format!("I may not have attached: {}.", names.join(", "));
+                let line = may_not_have_attached(&names.join(", "));
                 Delivery::of(self.driver.reply(thread, OutboundReply::text(line)).await);
                 Delivery::MissingAttachments((0..names.len()).collect())
             }
