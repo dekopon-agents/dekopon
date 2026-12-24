@@ -190,7 +190,11 @@ impl Children {
             client.set_work_sink(work.clone());
         }
         let calls = parent.tree.calls().clone();
-        let caller = parent.origin.caller.child();
+        let caller = parent
+            .origin
+            .caller
+            .child(|job| self.jobs.number_subagent(job))
+            .ok_or(ChildRefusal::Cancelled)?;
         let leg = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
@@ -252,9 +256,7 @@ impl Children {
                         .map_err(failed)?;
                     let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
                     let upstream = model.model_key().upstream().to_owned();
-                    let answers = caller.job().map_or(AnswerBy::FinalAnswer, |id| {
-                        jobs.attach(id, &child, &may_ask)
-                    });
+                    let answers = jobs.attach(caller, &child, &may_ask);
                     let prompt = prompt(task, answers);
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
@@ -951,8 +953,9 @@ pub(crate) mod tests {
 
         pub(crate) fn subagent_of(&self, parent: &Scope) -> Parent {
             let call = self.live.parent(parent).unwrap();
+            let (caller, running) = attached(&self.children.jobs, call.origin.caller);
             let origin = Origin {
-                caller: call.origin.caller.child(),
+                caller,
                 ..(*call.origin).clone()
             };
             let identifiers = origin.identifiers.clone();
@@ -977,7 +980,7 @@ pub(crate) mod tests {
                 },
                 invocation,
                 identifiers,
-                _registered: registered,
+                _registered: Box::new((registered, running)),
             }
         }
 
@@ -992,6 +995,16 @@ pub(crate) mod tests {
                 .run(self.call(&parent), "local-qwen", task)
                 .await
         }
+    }
+
+    pub(crate) fn attached(
+        jobs: &crate::jobs::Jobs,
+        parent: Caller,
+    ) -> (Caller, impl Send + use<>) {
+        let caller = parent.child(|job| jobs.number_subagent(job)).unwrap();
+        let running = Subagent::start("local-qwen", std::time::Instant::now() + WAIT);
+        jobs.attach(caller, &running.child, &MayAsk::Ungranted);
+        (caller, running)
     }
 
     pub(crate) fn idle() -> (Arc<LiveCalls>, Arc<Children>) {

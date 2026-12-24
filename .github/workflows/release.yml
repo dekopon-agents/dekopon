@@ -227,6 +227,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          python3 -B .github/scripts/optimized_lock.py
           cp .cargo/wasmtime-optimization.lock Cargo.lock
           spec=$(python3 -c 'import tomllib; p = tomllib.load(open(".cargo/wasmtime-optimization.toml", "rb"))["patch"]["crates-io"]["wasmtime"]; print("git+" + p["git"] + "?rev=" + p["rev"] + "#wasmtime")')
           cargo --config .cargo/wasmtime-optimization.toml tree --locked -p "$spec"

@@ -1593,23 +1593,31 @@ impl SessionAdmission {
                 index += 1;
                 continue;
             }
-            let resolved = resolve(&queued.message, &queued.route)
-                .filter(|(route, _)| arrivals::resolves(queued, route));
-            let Some((route, evidence)) = resolved else {
-                if let Some(lost) = mailbox.line.remove(index) {
-                    lost.message.tracking.finished(MessageOutcome::RouteLost);
-                    lost.receipts.finish(MessageOutcome::RouteLost);
-                    while mailbox
-                        .line
-                        .get(index)
-                        .is_some_and(|part| part.scope == JoinScope::WithPost)
-                    {
-                        if let Some(rider) = mailbox.line.remove(index) {
-                            rider.message.unheld();
+            let resolved = if queued.message.message_id.withdrawn() {
+                Err(MessageOutcome::Cancelled)
+            } else {
+                resolve(&queued.message, &queued.route)
+                    .filter(|(route, _)| arrivals::resolves(queued, route))
+                    .ok_or(MessageOutcome::RouteLost)
+            };
+            let (route, evidence) = match resolved {
+                Ok(resolved) => resolved,
+                Err(outcome) => {
+                    if let Some(lost) = mailbox.line.remove(index) {
+                        lost.message.tracking.finished(outcome);
+                        lost.receipts.finish(outcome);
+                        while mailbox
+                            .line
+                            .get(index)
+                            .is_some_and(|part| part.scope == JoinScope::WithPost)
+                        {
+                            if let Some(rider) = mailbox.line.remove(index) {
+                                rider.message.unheld();
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
             };
             if !mailbox.active.is_empty() && !independent(&route, &queued.message) {
                 break;
@@ -3895,6 +3903,17 @@ async fn session_turn(
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
+    let unaddressed = reply_optional
+        || match &message.trigger_instructions {
+            Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
+            Some(crate::transport::slack::SlackTrigger::ThumbsUp(_)) | None => false,
+        };
+    // A turn nobody addressed shows no card.
+    let detail = if unaddressed && settings.progress == crate::config::ProgressSurface::Card {
+        crate::progress::ProgressDetail::Off
+    } else {
+        detail
+    };
     let slack_follow_note = is_follow
         && matches!(
             message.liveness,
@@ -3920,6 +3939,13 @@ async fn session_turn(
     } else {
         Visibility::Normal
     };
+    let shows_card = crate::progress::shows_card(
+        driver.as_ref(),
+        &settings,
+        message.liveness.as_ref(),
+        detail,
+        visibility,
+    );
     let live_text = match crate::progress::active_stream(
         driver.as_ref(),
         settings,
@@ -3934,8 +3960,13 @@ async fn session_turn(
         && message.liveness.is_some()
         && leg.is_granted("gateway-actions.progress")
         && leg.has_command_word("chat-progress")
+        && (shows_card || settings.progress != crate::config::ProgressSurface::Card)
     {
-        instructions.push(crate::transport::slack::plan::INSTRUCTIONS);
+        instructions.push(if shows_card {
+            crate::transport::slack::plan::CARD_INSTRUCTIONS
+        } else {
+            crate::transport::slack::plan::INSTRUCTIONS
+        });
     }
     let slack_turn = !is_digest
         && driver.slack().is_some()
@@ -4591,6 +4622,9 @@ async fn session_turn(
                 .with_cancellation(&prompt_cancellation)
                 .with_steering(session_steers.as_ref())
                 .with_progress(Arc::clone(&progress_sink));
+            if shows_card {
+                inputs = inputs.with_step_words();
+            }
             let memory_tools = memory_journal.as_ref().map(|journal| {
                 let tools = crate::memory::journal::JournalMemoryTools::new(
                     journal,

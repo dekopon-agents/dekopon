@@ -98,8 +98,7 @@ Audits and plans default to over-building, and the owner reels them back. Before
 - **Enforcement is compiler-native only:** `clippy.toml` `disallowed-*` with a `reason`, a site
   `#[expect(..., reason)]`, workspace lints. No CI checker scripts, grep gates, exception
   registries, negative-fixture suites or per-boundary inventory docs. The exceptions are the
-  dependency-boundary gates, the documentation word budget ([Documentation](#documentation)) and
-  the check that both locks name the same Wasmtime version, which no compiler can enforce.
+  dependency-boundary gates and the documentation word budget ([Documentation](#documentation)).
   A report-only workflow that never fails a PR is not a checker script.
 - **Fail fast, one rich trace record, a reset path.** No quarantine, integrity MACs or detection
   that cannot fix anything ([non-goals](docs/design.md#non-goals)).
@@ -156,8 +155,6 @@ How the owner shapes names, config keys, grammars and policy. Bring a design alr
 - Keep [WIT mirrors](docs/development.md#provider-contract-or-host) byte-identical;
   bump affected published contracts. Rebuild generated Wasm with pinned build scripts;
   regenerate Cargo locks with Cargo, never hand-edit them.
-- When `Cargo.lock` changes, update `.cargo/wasmtime-optimization.lock` too, or the release build fails:
-  `(b=$(mktemp) && cp Cargo.lock "$b" && trap 'cp "$b" Cargo.lock && rm "$b" || exit 1' EXIT && trap 'exit 130' HUP INT TERM && cp .cargo/wasmtime-optimization.lock Cargo.lock && cargo --config .cargo/wasmtime-optimization.toml update --workspace && cp Cargo.lock .cargo/wasmtime-optimization.lock)`
 - Start with `git diff --check`, then the applicable [validation](docs/development.md#validation).
   Use `--locked`; root Cargo commands do not cover separate provider workspaces.
   Markdown-only work runs the word-budget step of the `docs` job in `.github/workflows/ci.yml`, not Rust builds.
