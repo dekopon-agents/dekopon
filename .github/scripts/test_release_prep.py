@@ -306,6 +306,60 @@ class ReleaseFromMainTests(unittest.TestCase):
         self.assertEqual(self.preview(expect_commit=commit, record=published), commit)
         self.assertEqual(published.read_text(), record.read_text())
 
+    def commit_as(self, author, *paragraphs):
+        body = [part for paragraph in paragraphs for part in ("-m", paragraph)]
+        git("commit", "--quiet", "--allow-empty", f"--author={author} <{author}@example.invalid>", *body)
+        return git("rev-parse", "HEAD").strip()
+
+    def test_a_release_of_only_dependabot_commits_gets_one_line_with_their_versions(self):
+        git("tag", "--no-sign", "v0.102.0", self.source)
+        updates = []
+        for paragraphs, expected in (
+            (
+                ("build(deps): bump example/base from `46bae19` to `1472269` (#5)",
+                 "Bumps example/base from `46bae19` to `1472269`."),
+                ["`example/base` from `46bae19` to `1472269`"],
+            ),
+            (
+                ("build(deps): bump the actions group with 2 updates (#6)",
+                 "Updates `example/install` from 2.90.19 to 2.91.3\n- [Commits](https://example.invalid)",
+                 "Updates `example/release` from 3.0.5 to 3.0.6\n- [Commits](https://example.invalid)"),
+                ["`example/install` from 2.90.19 to 2.91.3", "`example/release` from 3.0.5 to 3.0.6"],
+            ),
+            (
+                ("build(deps): bump example/cache", "Updates `example/cache` from 2.9.2 to 2.9.3"),
+                ["`example/cache` from 2.9.2 to 2.9.3"],
+            ),
+        ):
+            with self.subTest(title=paragraphs[0]):
+                head = self.commit_as("dependabot[bot]", *paragraphs)
+                updates += expected
+                _, section = prepare_changelog("0.103.0", "0.90.0", head)
+                core, _ = section.split("## [dekopon-chart-0.90.0]")
+                self.assertEqual(
+                    core.split("\n\n", 1)[1], f"### Changed\n\n- Dependency updates: {', '.join(updates)}.\n\n",
+                )
+
+    def test_dependabot_commits_add_no_line_beside_any_other_commit(self):
+        title = "build(deps): bump example/base from 1.0.0 to 1.0.1"
+        _, section = prepare_changelog("0.102.0", "0.89.0", self.commit_as("dependabot[bot]", title))
+        self.assertIn("- Wrong.", section)
+        self.assertNotIn("Dependency updates", section)
+        git("tag", "--no-sign", "v0.102.0", self.source)
+        with self.assertRaisesRegex(ValueError, "no Changelog trailers"):
+            prepare_changelog("0.103.0", "0.90.0", self.commit_as("A person", title))
+
+    def test_a_range_with_no_commits_is_refused(self):
+        git("tag", "--no-sign", "v0.102.0", self.source)
+        with self.assertRaisesRegex(ValueError, "no Changelog trailers"):
+            prepare_changelog("0.103.0", "0.90.0", self.source)
+
+    def test_a_dependabot_commit_without_versions_is_refused_by_its_title(self):
+        git("tag", "--no-sign", "v0.102.0", self.source)
+        head = self.commit_as("dependabot[bot]", "build(deps): bump example/base")
+        with self.assertRaisesRegex(ValueError, "no package versions .* bump example/base"):
+            prepare_changelog("0.103.0", "0.90.0", head)
+
     def test_a_refusal_writes_no_record(self):
         commit = self.preview()
         record = Path("record.json")
