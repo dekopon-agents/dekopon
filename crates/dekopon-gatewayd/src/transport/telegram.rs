@@ -262,6 +262,7 @@ impl TelegramTransport {
             }),
             receive_span: received.clone(),
             received_at: tokio::time::Instant::now(),
+            arrival: None,
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),

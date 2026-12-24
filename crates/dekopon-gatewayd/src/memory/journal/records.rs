@@ -23,7 +23,7 @@ use crate::memory::record::{
 const BUFFER: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Header {
     pub id: RecordId,
     pub next_record_id: NonZeroU64,
@@ -54,7 +54,7 @@ pub(crate) struct Header {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Span {
     pub item: u32,
     pub field: Field,
@@ -64,7 +64,6 @@ pub(crate) struct Span {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) enum Field {
     Instruction {
         original_bytes: u64,
@@ -211,25 +210,21 @@ impl Head {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HeaderLine<T = Header> {
     h: T,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SummaryLine {
     s: SlotLine,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PinEnvelope {
     p: PinLine,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ChoiceEnvelope {
     c: ChoiceLine,
 }

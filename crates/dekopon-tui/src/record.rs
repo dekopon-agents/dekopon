@@ -337,6 +337,8 @@ impl ProgressSink for RecordingProgress {
             | ProgressEvent::Steered { .. }
             | ProgressEvent::Answered { .. }
             | ProgressEvent::TextDelta { .. }
+            | ProgressEvent::StepStarted { .. }
+            | ProgressEvent::StepFinished { .. }
             | ProgressEvent::Attachment { .. }
             | ProgressEvent::KeepAlive { .. } => return,
         };

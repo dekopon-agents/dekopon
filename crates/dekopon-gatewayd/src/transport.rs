@@ -3,7 +3,7 @@ use std::{
     fmt,
     ops::Range,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -65,9 +65,31 @@ pub(crate) struct InboundMessage {
     pub liveness: Option<LivenessTarget>,
     pub receive_span: tracing::Span,
     pub received_at: tokio::time::Instant,
+    pub arrival: Option<Arrival>,
     pub earlier: Vec<String>,
     pub waiting: Option<Box<InboundMessage>>,
     pub tracking: crate::message_status::Tracking,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arrival {
+    sent: SystemTime,
+    pub(crate) took: Duration,
+}
+
+impl Arrival {
+    pub(crate) fn new(sent_since_epoch: Duration, received: tokio::time::Instant) -> Option<Self> {
+        let sent = SystemTime::UNIX_EPOCH.checked_add(sent_since_epoch)?;
+        let received = SystemTime::now().checked_sub(received.elapsed())?;
+        Some(Self {
+            sent,
+            took: received.duration_since(sent).unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.sent.elapsed().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -196,17 +218,17 @@ pub(crate) enum MessageId {
     },
     Subagent {
         origin: crate::session::JobOrigin,
-        job: dekopon_process::JobId,
+        asker: dekopon_process::SubagentId,
         agent: dekopon_core::AgentId,
         asked: std::time::SystemTime,
-        stopped: dekopon_process::CancelSignal,
+        ended: dekopon_process::CancelSignal,
     },
 }
 
 impl MessageId {
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
-            Self::Subagent { stopped, .. } => stopped.is_cancelled(),
+            Self::Subagent { ended, .. } => ended.is_cancelled(),
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
@@ -239,15 +261,16 @@ impl MessageId {
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id.clone()),
-            Self::Subagent { job, asked, .. } => {
+            Self::Subagent { asker, asked, .. } => {
                 // A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
                 let at = asked
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
                 Some(format!(
-                    "{}.{:06}-job-{job}",
+                    "{}.{:06}-job-{}",
                     at.as_secs(),
-                    at.subsec_micros()
+                    at.subsec_micros(),
+                    asker.job()
                 ))
             }
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
@@ -300,7 +323,7 @@ impl fmt::Display for MessageId {
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
-            Self::Subagent { job, .. } => write!(formatter, "job-{job}-question"),
+            Self::Subagent { asker, .. } => write!(formatter, "job-{asker}-question"),
         }
     }
 }
@@ -441,11 +464,7 @@ pub(crate) fn same_conversation(left: &Conversation, right: &Conversation) -> bo
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
-#[serde(
-    deny_unknown_fields,
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum ThreadClaim {
     Slack {
         team_id: String,
@@ -632,7 +651,6 @@ pub(crate) struct CancelPress {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
-    deny_unknown_fields,
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
@@ -848,6 +866,14 @@ pub(crate) trait ProgressMessage: Send + Sync {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<(), TransportError>;
+    // The last edit of a message that stays.
+    async fn settle(
+        &self,
+        message: &MessageRef,
+        text: &ProgressText,
+    ) -> Result<(), TransportError> {
+        self.edit(message, text, false).await
+    }
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError>;
     async fn finalize(
         &self,
