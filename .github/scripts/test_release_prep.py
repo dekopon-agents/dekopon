@@ -20,7 +20,9 @@ from release_prep import (
     git,
     parse_trailers,
     prepare,
+    prepare_cargo,
     prepare_changelog,
+    rebuild_fixtures,
     release_from_main,
     release_section,
 )
@@ -375,6 +377,39 @@ class ReleaseFromMainTests(unittest.TestCase):
         self.assertEqual((providers / "ignored-provider.wasm").read_text(), "built\n")
         changed = git("status", "--porcelain", "--", "examples").split()
         self.assertEqual(changed, ["M", "examples/providers/held-provider.wasm"])
+
+    def test_providers_that_share_a_lock_fetch_and_update_it_once(self):
+        lock_text = '[[package]]\nname = "a"\nversion = "0.101.0"\n'
+        shared = Path("examples/providers/Cargo.lock")
+        own = Path("crates/a/tests/fixture/own/Cargo.lock")
+        for script in (Path("examples/providers/one/build.sh"), Path("examples/providers/two/build.sh"),
+                       own.with_name("build.sh")):
+            script.parent.mkdir(parents=True)
+            script.write_text("#!/bin/sh\n")
+        for lock in (shared, own):
+            lock.write_text(lock_text)
+        git("add", ".")
+        fixtures = list(fixture_builds(MANIFEST.read_text()))
+        self.assertEqual(
+            {(script.parent.name, lock) for script, lock, _, depends in fixtures if depends},
+            {("one", shared), ("two", shared), ("own", own)},
+        )
+        with patch("release_prep.subprocess.run") as run:
+            rebuild_fixtures(["cargo"], fixtures, {})
+        commands = [call.args[0] for call in run.call_args_list]
+        updates = [command[-1] for command in commands if command[0] == "cargo"]
+        self.assertCountEqual(updates, [str(lock.with_name("Cargo.toml")) for lock in (shared, own)])
+        self.assertEqual([command[0] for command in commands[:2]], ["cargo", "cargo"])
+        self.assertEqual(len(commands), 5)
+
+        Path("rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.0.0"\n')
+        with (
+            patch("release_prep.subprocess.run") as run,
+            patch("release_prep.subprocess.check_output", return_value="wasm32-unknown-unknown\n"),
+        ):
+            prepare_cargo(fixtures, True)
+        fetched = [call.args[0][-1] for call in run.call_args_list if "fetch" in call.args[0]]
+        self.assertCountEqual(fetched, [MANIFEST, shared.with_name("Cargo.toml"), own.with_name("Cargo.toml")])
 
     def test_legacy_prep_still_edits_in_place_and_requires_a_new_chart_version(self):
         refs = git("show-ref")

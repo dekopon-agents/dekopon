@@ -11,7 +11,6 @@ fn asset_dependency_mirrors_match_the_canonical_package() {
         include_str!("../../../wit/http/deps/asset.wit"),
         include_str!("../../dekopon-broker-host/wit/deps/asset.wit"),
         include_str!("../wit/deps/asset.wit"),
-        include_str!("../../../examples/providers/http-probe/wit/deps/asset.wit"),
     ] {
         assert_eq!(ASSET_WIT, mirror);
     }
@@ -24,13 +23,6 @@ fn stdio_dependency_mirrors_match_the_canonical_package() {
         include_str!("../../../wit/spawn/deps/stdio.wit"),
         include_str!("../wit/deps/stdio.wit"),
         include_str!("../../dekopon-broker-host/wit/deps/stdio.wit"),
-        include_str!("../../../examples/providers/cli-probe/wit/deps/stdio.wit"),
-        include_str!("../../../examples/providers/clock-probe/wit/deps/stdio.wit"),
-        include_str!("../../../examples/providers/clock-raw-probe/wit/deps/stdio.wit"),
-        include_str!("../../../examples/providers/http-probe/wit/deps/stdio.wit"),
-        include_str!("../../../examples/providers/http-raw-probe/wit/deps/stdio.wit"),
-        include_str!("../../../examples/providers/memory-reservation-probe/wit/deps/stdio.wit"),
-        include_str!("../../../examples/providers/storage-probe/wit/deps/stdio.wit"),
     ] {
         assert_eq!(canonical, mirror);
     }

@@ -72,6 +72,15 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "run_dependencies",
         )
 
+    def test_provider_workspace_files_run_rust_and_dependency_checks(self) -> None:
+        for path in (
+            "examples/providers/Cargo.lock",
+            "examples/providers/Cargo.toml",
+            "examples/providers/cli-probe/Cargo.toml",
+        ):
+            with self.subTest(path=path):
+                self.assert_selected([path], "run_rust", "run_otel", "run_dependencies")
+
     def test_changelog_runs_release_chart_and_documentation_checks(self) -> None:
         self.assert_selected(
             ["CHANGELOG.md"],

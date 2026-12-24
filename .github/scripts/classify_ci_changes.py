@@ -98,9 +98,9 @@ CRATE_INPUT = re.compile(
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )
 PROVIDER_INPUT = re.compile(
-    r"^examples/providers/[^/]+/(Cargo\.lock|Cargo\.toml|build\.rs|build\.sh|"
-    r"(?:src|tests|examples|benches|wit)/.+|"
-    r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
+    r"^examples/providers/(?:Cargo\.lock|Cargo\.toml|[^/]+/(?:Cargo\.toml|build\.rs|build\.sh|"
+    r"(?:src|tests|examples|benches)/.+|"
+    r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml))$"
 )
 PACKAGE_INPUT = re.compile(r"^crates/[^/]+/(Cargo\.toml|build\.rs|README\.md|wit/.+)$")
 
