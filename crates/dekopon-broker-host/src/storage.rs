@@ -382,7 +382,7 @@ const fn ws_limit(limit: QuotaLimit) -> ws::QuotaLimit {
         QuotaLimit::FileBytes => ws::QuotaLimit::FileBytes,
         QuotaLimit::PoolBytes => ws::QuotaLimit::PoolBytes,
         QuotaLimit::PoolFiles => ws::QuotaLimit::PoolFiles,
-        QuotaLimit::TotalBytes => ws::QuotaLimit::TotalBytes,
+        QuotaLimit::TotalBytes | QuotaLimit::ReclaimBudgetBytes => ws::QuotaLimit::TotalBytes,
         QuotaLimit::FreeDisk => ws::QuotaLimit::FreeDisk,
     }
 }

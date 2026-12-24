@@ -2470,7 +2470,7 @@ fn a_handle_and_an_unfinished_private_queue_pin_their_workspaces() {
     assert_eq!(
         denied,
         QuotaRefusal {
-            limit: QuotaLimit::TotalBytes,
+            limit: QuotaLimit::ReclaimBudgetBytes,
             used: 4,
             cap: 4,
             requested: 1
@@ -2499,7 +2499,7 @@ fn impossible_growth_and_per_file_refusals_leave_idle_files_alone() {
     put(&channel(&host, "other"), "f", b"abc").unwrap();
     let writer = pool_of(&host);
     for (data, limit) in [
-        ("1234", QuotaLimit::TotalBytes),
+        ("1234", QuotaLimit::ReclaimBudgetBytes),
         ("12345", QuotaLimit::FileBytes),
     ] {
         assert_eq!(
@@ -2520,7 +2520,7 @@ fn a_failed_move_keeps_the_workspace_charged_and_leaves_no_record() {
     std::fs::write(&trash, []).unwrap();
     assert_eq!(
         refusal(put(&pool_of(&host), "f", b"new").unwrap_err()).limit,
-        QuotaLimit::TotalBytes
+        QuotaLimit::ReclaimBudgetBytes
     );
     assert_eq!(host.workspace_used_bytes(), 3);
     assert_eq!(read_all(&channel(&host, "old"), "f").unwrap(), b"abc");

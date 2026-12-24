@@ -834,7 +834,10 @@ const fn evictable(error: &WorkspaceError) -> bool {
     match error.failure {
         Failure::QuotaExceeded(refusal) => match refusal.limit {
             QuotaLimit::PoolBytes | QuotaLimit::PoolFiles => true,
-            QuotaLimit::FileBytes | QuotaLimit::TotalBytes | QuotaLimit::FreeDisk => false,
+            QuotaLimit::FileBytes
+            | QuotaLimit::TotalBytes
+            | QuotaLimit::ReclaimBudgetBytes
+            | QuotaLimit::FreeDisk => false,
         },
         Failure::NotFound
         | Failure::AlreadyExists
@@ -2632,7 +2635,7 @@ mod tests {
             ("a", "d/b", Some("d")),
         ] {
             for (limit, last) in [
-                (QuotaLimit::TotalBytes, &b"34"[..]),
+                (QuotaLimit::ReclaimBudgetBytes, &b"34"[..]),
                 (QuotaLimit::FreeDisk, b"3"),
                 (QuotaLimit::PoolFiles, b"3"),
                 (QuotaLimit::PoolBytes, b"34"),
@@ -2651,7 +2654,7 @@ mod tests {
                     }
                     QuotaLimit::FileBytes => limits.fs.per_pool.max_file_bytes = 3,
                     QuotaLimit::FreeDisk => limits.fs.min_free_disk_bytes = FLOOR,
-                    QuotaLimit::TotalBytes => {}
+                    QuotaLimit::TotalBytes | QuotaLimit::ReclaimBudgetBytes => {}
                 }
                 let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
                 workspace
@@ -2757,7 +2760,10 @@ mod tests {
                 assert_eq!(workspace.used_bytes(), 5);
                 assert_eq!(fs::read_dir(&workspace.records).unwrap().count(), 2);
             } else {
-                assert_eq!(refused(result.unwrap_err()).limit, QuotaLimit::TotalBytes);
+                assert_eq!(
+                    refused(result.unwrap_err()).limit,
+                    QuotaLimit::ReclaimBudgetBytes
+                );
                 assert_eq!(workspace.used_bytes(), 6);
                 assert!(!workspace.records.exists());
             }
@@ -3027,7 +3033,7 @@ mod tests {
                 let writer = pool(workspace);
                 let mut file = writer.stage("new", StageFrom::Empty).unwrap();
                 let refusal = refused(file.write_at(0, b"four").unwrap_err());
-                assert_eq!(refusal.limit, QuotaLimit::TotalBytes);
+                assert_eq!(refusal.limit, QuotaLimit::ReclaimBudgetBytes);
             }
             Trigger::Sweep => {
                 let mut policies = RetentionPolicies::new();
