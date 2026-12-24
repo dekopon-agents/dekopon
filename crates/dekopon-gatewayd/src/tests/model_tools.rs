@@ -87,14 +87,7 @@ async fn a_rendered_command_word_reaches_the_model_through_the_broker_leg() {
     let page = "Usage: probe <COMMAND>\n\nThis person's own lines.\n";
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![
-            probe_listing(),
-            ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-                stdout: page.to_owned(),
-                stderr: String::new(),
-                status: 0,
-            }),
-        ],
+        vec![probe_listing(), rendered(page, "", 0)],
     )
     .await;
     let models = ModelScript::new([script_call("probe --help"), answer("done")]);

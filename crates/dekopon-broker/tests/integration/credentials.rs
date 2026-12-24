@@ -1746,19 +1746,18 @@ async fn leaving_the_name_out_is_advised_only_for_the_hosts_a_login_is_open_on()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_help_request_a_provider_reads_as_work_starts_none() {
-    const NOW: &str = "clock.now";
     dekopon_broker_host::enable_test_component_memoization();
     let registry = BrokerProviderRegistry::load(
-        [provider_fixture("clock-raw-probe-provider.wasm")],
+        [provider_fixture("http-raw-probe-provider.wasm")],
         BrokerHostLimits::default(),
     )
     .await
-    .expect("clock fixture loads");
+    .expect("HTTP fixture loads");
     let (provider, effect, risk) = registry
         .capabilities()
-        .find(|(_, capability)| capability.id.as_str() == NOW)
+        .find(|(_, capability)| capability.id.as_str() == FETCH)
         .map(|(provider, capability)| (provider.to_string(), capability.effect, capability.risk))
-        .expect("the component declares the clock");
+        .expect("the component declares the fetch");
     let word = registry.command_words()[0].clone();
     let mut setup = Setup::new("127.0.0.1:9", json!({}));
     setup.bindings = Vec::new();
@@ -1766,7 +1765,10 @@ async fn a_help_request_a_provider_reads_as_work_starts_none() {
     let broker = setup
         .over(
             registry,
-            [(NOW, set_with_metadata(&provider, effect, risk, constraints))],
+            [(
+                FETCH,
+                set_with_metadata(&provider, effect, risk, constraints),
+            )],
         )
         .expect("broker");
     let run = async |argv: &[&str]| {
