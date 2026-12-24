@@ -86,6 +86,16 @@ impl AdmissionTicket {
         (tickets, answer)
     }
 
+    pub(crate) fn queued(self) -> Self {
+        let answered = Self {
+            delivery: self.delivery.clone(),
+            accepted: None,
+            reply: None,
+        };
+        self.answer(Acked::Queued);
+        answered
+    }
+
     pub(crate) fn answer(mut self, answer: Acked) {
         let commit = match answer {
             Acked::Admitted | Acked::Queued | Acked::Ignored => true,
@@ -298,9 +308,9 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         liveness: None,
         receive_span: receipt.clone(),
         received_at: tokio::time::Instant::now(),
-        native_group: None,
-        constituents: Vec::new(),
+        arrival: None,
         earlier: Vec::new(),
+        waiting: None,
         tracking: Default::default(),
     };
     let (permit, ticket, receiver) = {

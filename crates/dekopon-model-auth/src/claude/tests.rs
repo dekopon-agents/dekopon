@@ -742,6 +742,127 @@ async fn a_failed_save_keeps_the_unsaved_rotation_until_the_store_changes() {
 }
 
 #[tokio::test]
+async fn an_unsaved_login_is_saved_on_the_next_use_once_the_folder_is_writable() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (response, accepted, release) = MockResponse::json(answer()).held_before_headers();
+    let server = MockServer::start(vec![response]);
+    let holder = opened(&path, &server, 0);
+    let client = refresh_client();
+    for resolved in credential::tests::unsaved_until_the_folder_is_writable(
+        &holder,
+        &client,
+        accepted,
+        release,
+        "claude_credential_save_failed",
+    )
+    .await
+    {
+        assert_eq!(resolved.access.expose(), NEW_ACCESS);
+    }
+
+    assert_eq!(load(&path).refresh.expose(), NEW_REFRESH);
+    assert_eq!(holder.current(&client).await.unwrap().refresh, None);
+    let restarted = Arc::new(
+        CredentialFile::with_endpoints(&path, ClaudeEndpoints::local(&server.base_url())).unwrap(),
+    );
+    let resolved = restarted.current(&client).await.unwrap();
+    assert_eq!(resolved.access.expose(), NEW_ACCESS);
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn a_renewal_that_cannot_be_saved_after_a_half_failed_retry_is_kept() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let mut short_lived = answer();
+    short_lived["expires_in"] = json!(45);
+    let mut last = answer();
+    last["access_token"] = json!(LOGIN_ACCESS);
+    last["refresh_token"] = json!("last-refresh");
+    let (first, first_accepted, first_release) =
+        MockResponse::json(short_lived).held_before_headers();
+    let (second, accepted, release) = MockResponse::json(last).held_before_headers();
+    let server = MockServer::start(vec![first, second]);
+    let holder = opened(&path, &server, 0);
+    let client = refresh_client();
+    credential::tests::rotate_into_a_read_only_folder(
+        &holder,
+        &client,
+        first_accepted,
+        first_release,
+    )
+    .await;
+
+    credential::tests::set_mode(temp.path(), credential::tests::UNSYNCABLE);
+    let renewed = credential::tests::rotate_as_the_folder_turns_read_only(
+        &holder, &client, accepted, release,
+    )
+    .await;
+    assert_eq!(renewed.refresh, Some(RefreshOutcome::RotatedUnsaved));
+    assert_eq!(renewed.access.expose(), LOGIN_ACCESS);
+    assert_eq!(load(&path).refresh.expose(), NEW_REFRESH);
+
+    credential::tests::set_mode(temp.path(), credential::tests::WRITABLE);
+    let saved = holder.current(&client).await.unwrap();
+    assert_eq!(saved.access.expose(), LOGIN_ACCESS);
+    assert_eq!(load(&path).refresh.expose(), "last-refresh");
+    assert_eq!(server.connections(), 2);
+}
+
+#[tokio::test]
+async fn a_sign_in_or_sign_out_made_while_a_login_is_unsaved_wins() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (holder, server) = failed_save(&path).await;
+    let mut replacement = stored(28_800);
+    replacement.access = Redacted::new(LOGIN_ACCESS.to_owned());
+    replacement.refresh = Redacted::new("another-grant".to_owned());
+    credential::publish::<Claude>(&path, &replacement).unwrap();
+
+    let resolved = holder.current(&refresh_client()).await.unwrap();
+    assert_eq!(resolved.access.expose(), LOGIN_ACCESS);
+    assert!(load(&path) == replacement);
+    assert_eq!(server.connections(), 1);
+
+    let path = temp.path().join("signed-out.json");
+    let (holder, server) = failed_save(&path).await;
+    logout(&path).unwrap();
+    assert!(matches!(
+        holder.current(&refresh_client()).await,
+        Err(ClaudeError::NotLoggedIn { .. })
+    ));
+    assert!(!path.exists());
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn an_unsaved_login_is_still_used_when_its_file_cannot_be_locked_or_read() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("claude.json");
+    let (holder, server) = failed_save(&path).await;
+    let client = refresh_client();
+    let used = async || {
+        let resolved = holder.current(&client).await.unwrap();
+        assert_eq!(resolved.access.expose(), NEW_ACCESS);
+    };
+
+    let lock = dekopon_core::private_file::lock_path(&path).unwrap();
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    used().await;
+    fs::remove_dir(&lock).unwrap();
+
+    fs::write(&path, b"{").unwrap();
+    used().await;
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+
+    holder.drain().await;
+    used().await;
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
 async fn an_invalid_store_blocks_refresh_without_overwriting_the_login() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("claude.json");

@@ -31,6 +31,11 @@ pub(crate) struct StageOut {
     truncated: bool,
 }
 
+pub(super) struct Mark {
+    bytes: usize,
+    charges: usize,
+}
+
 pub(super) struct WriteTarget<'a> {
     budget: &'a Budget,
     limits: &'a Limits,
@@ -60,6 +65,7 @@ impl<'a> WriteTarget<'a> {
                     buffers: &mut evaluator.buffers,
                     charges: &mut evaluator.buffer_charges,
                     shared_charges: &mut evaluator.shared_charges,
+                    written: &mut evaluator.jobs.written,
                 },
             },
         )
@@ -161,6 +167,42 @@ impl StageOut {
         }
     }
 
+    pub(super) fn collecting() -> Self {
+        Self::with_destination(Destination::Capture, OutputMode::Lines, true)
+    }
+
+    pub(super) fn into_collected(self) -> (Vec<u8>, Vec<dekopon_process::RetainedBytes>) {
+        (self.bytes, self.charges)
+    }
+
+    pub(super) fn mark(&self) -> Mark {
+        Mark {
+            bytes: self.bytes.len(),
+            charges: self.charges.len(),
+        }
+    }
+
+    pub(super) fn roll_back(&mut self, mark: Mark) {
+        self.bytes.truncate(mark.bytes);
+        self.bytes.shrink_to_fit();
+        self.charges.truncate(mark.charges);
+    }
+
+    pub(super) fn end_file(&mut self) -> Result<(), CommandFailure> {
+        match self.destination {
+            Destination::Capture if !self.pending.is_empty() => {
+                self.pending.clear();
+                Err(invalid_utf8())
+            }
+            Destination::Capture
+            | Destination::Discard
+            | Destination::Diagnostics
+            | Destination::Buffer(..)
+            | Destination::Pipe
+            | Destination::Terminal => Ok(()),
+        }
+    }
+
     pub(super) fn job(destination: Destination) -> Self {
         Self::with_destination(destination, OutputMode::Value, false)
     }
@@ -199,6 +241,11 @@ impl StageOut {
         id: JobId,
         result: &Arc<crate::JobResult>,
     ) -> Result<(), FatalError> {
+        if let Destination::Buffer(name, _) = &self.destination
+            && evaluator.jobs.last_command_outranks_output(name, id)
+        {
+            return Ok(());
+        }
         if self.terminal()
             && let Some(bytes) = evaluator
                 .output
@@ -424,6 +471,7 @@ impl StageOut {
                         buffers: evaluator.storage.buffers,
                         charges: evaluator.storage.charges,
                         shared_charges: evaluator.storage.shared_charges,
+                        written: evaluator.storage.written,
                     },
                     name,
                     bytes,

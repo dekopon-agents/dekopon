@@ -189,6 +189,11 @@ fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
+fn array_of(elements: &[&str]) -> String {
+    let words: Vec<_> = elements.iter().copied().map(quote).collect();
+    format!("arr=({});", words.join(" "))
+}
+
 #[test]
 fn generated_ifs_expansions_reads_and_scopes_match_real_bash() {
     const SEED: u64 = 0x4946_535f_4241_5348;
@@ -243,23 +248,9 @@ fn generated_ifs_expansions_reads_and_scopes_match_real_bash() {
                     Some(ifs) => format!("IFS={};", quote(ifs)),
                     None => "unset IFS;".to_owned(),
                 };
-                let prefix = format!("{setup}v={};", quote(&value));
-                let mut actual_prefix = prefix.clone();
-                let mut bash_prefix = prefix;
+                let mut prefix = format!("{setup}v={};", quote(&value));
                 if (15..=18).contains(&form) {
-                    let elements = [&value, "", "tail ,é"];
-                    actual_prefix.push_str(&format!(
-                        "arr=$(printf '%s' {});",
-                        quote(&serde_json::to_string(&elements).expect("JSON array"))
-                    ));
-                    bash_prefix.push_str(&format!(
-                        "arr=({});",
-                        elements
-                            .iter()
-                            .map(|v| quote(v))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ));
+                    prefix.push_str(&array_of(&[&value, "", "tail ,é"]));
                 }
                 let body = match form {
                     0 => "probe args $v".to_owned(),
@@ -305,11 +296,8 @@ fn generated_ifs_expansions_reads_and_scopes_match_real_bash() {
                 };
                 let context =
                     format!("seed={SEED:#x} case={cases} policy={policy} form={form} edge={edge}");
-                if compare_pair(
-                    &format!("{actual_prefix}{body}"),
-                    &format!("{bash_prefix}{body}"),
-                    &context,
-                ) {
+                let script = format!("{prefix}{body}");
+                if compare_pair(&script, &script, &context) {
                     utf8_refusals += 1;
                 }
                 cases += 1;
@@ -326,11 +314,10 @@ fn generated_ifs_expansions_reads_and_scopes_match_real_bash() {
 
 #[test]
 fn quoted_arrays_refuse_when_bash_would_emit_invalid_utf8() {
-    let script = r#"IFS='é'; arr=$(printf '%s' '["","","tail ,é"]'); probe args "${arr[@]}""#;
-    let reference = "IFS='é'; arr=('' '' 'tail ,é'); probe args \"${arr[@]}\"";
+    let script = r#"IFS='é'; arr=('' '' 'tail ,é'); probe args "${arr[@]}""#;
     assert!(compare_pair(
         script,
-        reference,
+        script,
         "Bash 5.2 multibyte quoted array"
     ));
 }
@@ -678,17 +665,15 @@ fn generated_ifs_review_edges_match_real_bash() {
                     }
                     _ => unreachable!(),
                 };
-                let (actual_setup, bash_setup) = if form >= 10 {
-                    (
-                        "arr=$(printf '%s' '[\"a,b:é c\",\"\",\"tail\"]');",
-                        "arr=('a,b:é c' '' tail);",
-                    )
+                let array = if form >= 10 {
+                    "arr=('a,b:é c' '' tail);"
                 } else {
-                    ("", "")
+                    ""
                 };
+                let script = format!("{prefix}{array}{body}");
                 refused += usize::from(compare_pair(
-                    &format!("{prefix}{actual_setup}{body}"),
-                    &format!("{prefix}{bash_setup}{body}"),
+                    &script,
+                    &script,
                     &format!("final-IFS review case={cases}"),
                 ));
                 cases += 1;
@@ -704,11 +689,7 @@ fn generated_ifs_review_edges_match_real_bash() {
 
 #[test]
 fn quoted_array_assignments_do_not_resplit_multibyte_characters() {
-    compare_pair(
-        "IFS=é; arr=$(printf '%s' '[\"é\",\"tail\"]'); value=\"${arr[@]}\"; probe args \"$value\"",
-        "IFS=é; arr=(é tail); value=\"${arr[@]}\"; probe args \"$value\"",
-        "quoted array assignment",
-    );
+    compare("IFS=é; arr=(é tail); value=\"${arr[@]}\"; probe args \"$value\"");
 }
 
 #[test]
@@ -821,27 +802,17 @@ fn generated_array_defaults_match_real_bash() {
         "IFS=é;",
     ] {
         for elements in [vec![], vec![""], vec!["", ""]] {
-            let actual_setup = format!(
-                "arr=$(printf '%s' {});",
-                quote(&serde_json::to_string(&elements).expect("JSON array"))
-            );
-            let reference_setup = format!(
-                "arr=({});",
-                elements
-                    .iter()
-                    .map(|value| quote(value))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
+            let array = array_of(&elements);
             for expansion in [
                 "${arr[*]:-d e}",
                 "${arr[@]:-d e}",
                 "\"${arr[*]:-d e}\"",
                 "\"${arr[@]:-d e}\"",
             ] {
+                let script = format!("{setup}{array}probe args {expansion}");
                 assert!(!compare_pair(
-                    &format!("{setup}{actual_setup}probe args {expansion}"),
-                    &format!("{setup}{reference_setup}probe args {expansion}"),
+                    &script,
+                    &script,
                     &format!("array default case={cases}")
                 ));
                 cases += 1;

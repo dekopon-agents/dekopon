@@ -131,7 +131,7 @@ jobs:
           key: cargo-registry-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             cargo-registry-v1-${{ runner.os }}-
-      - name: Fetch exact standalone-provider test fixtures
+      - name: Fetch released provider fixtures and build the gateway's two
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Warm stable lint objects
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -164,7 +164,7 @@ jobs:
           shared-key: workspace-tests-v1
           cache-bin: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Fetch exact standalone-provider test fixtures
+      - name: Fetch released provider fixtures and build the gateway's two
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Warm stable test objects
         run: cargo test --workspace --all-features --locked --no-run

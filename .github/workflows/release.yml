@@ -204,6 +204,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          python3 -B .github/scripts/optimized_lock.py
           cp .cargo/wasmtime-optimization.lock Cargo.lock
           spec=$(python3 -c 'import tomllib; p = tomllib.load(open(".cargo/wasmtime-optimization.toml", "rb"))["patch"]["crates-io"]["wasmtime"]; print("git+" + p["git"] + "?rev=" + p["rev"] + "#wasmtime")')
           cargo --config .cargo/wasmtime-optimization.toml tree --locked -p "$spec"
@@ -291,11 +292,16 @@ jobs:
       ORAS_VERSION: "1.2.3"
       ORAS_LINUX_AMD64_SHA256: "b4efc97a91f471f323f193ea4b4d63d8ff443ca3aab514151a30751330852827"
     steps:
-      - name: Check out the component verified by source CI
+      - name: Check out release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.RELEASE_TAG }}
           persist-credentials: false
+      # Before the registry login, so no dependency's build script finds a credential on disk.
+      - name: Build the component from the tag
+        run: |
+          rustup toolchain install
+          ci/fetch-external-provider-components.sh examples/providers "$PROVIDER"
       - name: Authenticate to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -634,7 +640,7 @@ jobs:
               3) prefix="3/${index_name:0:1}" ;;
               *) prefix="${index_name:0:2}/${index_name:2:2}" ;;
             esac
-            deadline=$((SECONDS + 300))
+            deadline=$((SECONDS + 900))
             while (( (remaining = deadline - SECONDS) > 0 )); do
               if index=$(curl --silent --fail --user-agent "dekopon-release-workflow" \
                 --max-time "$remaining" "https://index.crates.io/$prefix/$index_name") \
@@ -646,7 +652,7 @@ jobs:
                 sleep "$((remaining < 10 ? remaining : 10))"
               fi
             done
-            printf 'Timed out waiting for %s %s in the crates.io sparse index after 5 minutes.\n' \
+            printf 'Timed out waiting for %s %s in the crates.io sparse index after 15 minutes.\n' \
               "$crate" "$version" >&2
             return 1
           }

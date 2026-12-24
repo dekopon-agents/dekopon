@@ -44,6 +44,9 @@ use crate::{
 
 pub(crate) const MAX_ASSETS_PER_MESSAGE: usize = 32;
 pub(crate) const VOICE_NOTE_NAME: &str = "voice note";
+pub(crate) const UNNAMED_FILE: &str = "attachment";
+
+const GIF_MIME: &str = "image/gif";
 
 pub(crate) fn platform_mime(mime: &str) -> String {
     mime.split(';')
@@ -78,7 +81,6 @@ impl fmt::Debug for AssetRef {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
-    deny_unknown_fields,
     tag = "kind",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
@@ -111,18 +113,47 @@ pub(crate) enum AssetSourceRef {
     Telegram {
         file_id: String,
     },
+    Local {
+        // Registration moves this into the store: a copy left here would pin the file against
+        // eviction.
+        #[serde(skip)]
+        arriving: Option<DiskBlob>,
+    },
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Derived {
+    #[serde(deserialize_with = "StoredDerivation::deserialize")]
     derivation: Derivation,
     source_sha256: String,
+}
+
+// `Derivation` refuses unknown fields because it is part of the broker's frames; a journal may have
+// come from a newer release.
+#[derive(Deserialize)]
+#[serde(remote = "Derivation", rename_all = "camelCase")]
+struct StoredDerivation {
+    source: u64,
+    key: String,
+    stdout: String,
 }
 
 impl AssetSourceRef {
     fn refill(&self) -> storage::Refill {
         storage::Refill::of(self)
+    }
+
+    fn arriving(&mut self) -> Option<DiskBlob> {
+        match self {
+            Self::Local { arriving } => arriving.take(),
+            Self::Fauxlack { .. }
+            | Self::Generated { .. }
+            | Self::Slack { .. }
+            | Self::Discord { .. }
+            | Self::WhatsApp { .. }
+            | Self::Telegram { .. } => None,
+        }
     }
 }
 
@@ -151,6 +182,7 @@ impl fmt::Debug for AssetSourceRef {
                 .debug_struct("Telegram")
                 .field("file_id", file_id)
                 .finish(),
+            Self::Local { .. } => formatter.write_str("Local"),
         }
     }
 }
@@ -557,16 +589,24 @@ impl AssetStore {
                         .entry(state_key.clone())
                         .or_insert_with(|| ConversationAssets::new(access.weak_fence(), now));
                     entry.touched = now;
-                    for pending in arriving {
+                    for mut pending in arriving {
+                        let bytes = pending.source.as_mut().and_then(AssetSourceRef::arriving);
                         let asset = pending.registered(
                             access.allocate_id(&self.next_one_shot_id),
                             SystemTime::now(),
                         );
                         arrived.push(asset.id);
-                        entry.assets.push(Row {
-                            asset,
-                            state: Attachment::Registered,
-                        });
+                        let state = match bytes {
+                            None => Attachment::Registered,
+                            Some(bytes) => match retention
+                                .check_size(asset.id, bytes.len())
+                                .and_then(|()| retention.store(state_key, &asset, bytes))
+                            {
+                                Ok(digest) => Attachment::Resident(digest),
+                                Err(error) => retention.record_failure(state_key, &asset, error),
+                            },
+                        };
+                        entry.assets.push(Row { asset, state });
                     }
                 }
 
@@ -845,6 +885,10 @@ enum Unreadable {
         kibibytes(MAX_VIEWED_IMAGE_BYTES)
     )]
     LargeImage,
+    #[error(
+        "a GIF can't be looked at while it moves. Have a command make a still of its frames, then open that"
+    )]
+    Gif,
     #[error("this agent's model cannot be shown documents")]
     DocumentsOff,
     #[error("this agent's model hears {accepted} audio, not {}", sent.map_or("this format", AudioFormat::wire))]
@@ -880,6 +924,7 @@ pub(crate) fn arrival_markers(registered: &Registered) -> String {
 enum NoteLine {
     Shown,
     Cat,
+    Untyped,
     Refused(Unreadable),
 }
 
@@ -894,6 +939,7 @@ impl NoteLine {
     fn for_asset(asset: &AssetRef, native_inputs: NativeInputs, reader: TextReader) -> Self {
         match asset.check_fetch(native_inputs) {
             Ok(()) => Self::Shown,
+            Err(Unreadable::Unsupported) if asset.is_untyped() => Self::Untyped,
             Err(Unreadable::Unsupported) if cat_reads(&asset.mime) => match reader {
                 TextReader::AssetCat => Self::Cat,
                 TextReader::Absent => Self::Refused(Unreadable::Unsupported),
@@ -905,7 +951,7 @@ impl NoteLine {
     fn is_shown(self) -> bool {
         match self {
             Self::Shown => true,
-            Self::Cat | Self::Refused(_) => false,
+            Self::Cat | Self::Untyped | Self::Refused(_) => false,
         }
     }
 
@@ -928,6 +974,9 @@ impl NoteLine {
             Self::Cat => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — read with `asset cat chat-asset:{id}`{arrived}"
             ),
+            Self::Untyped => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size}) — the chat did not say what type this is; {ASSET_TOOL_NAME} opens it if it is text, an image or a document, and a command can take it as chat-asset:{id}{arrived}"
+            ),
             Self::Refused(
                 reason @ (Unreadable::ImagesOff
                 | Unreadable::DocumentsOff
@@ -941,6 +990,9 @@ impl NoteLine {
             Self::Refused(Unreadable::LargeImage) => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — too large to look at (over {}); a command can take it as chat-asset:{id}{arrived}",
                 kibibytes(MAX_VIEWED_IMAGE_BYTES)
+            ),
+            Self::Refused(Unreadable::Gif) => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size}) — a GIF can't be looked at while it moves; a command can take it as chat-asset:{id}{arrived}"
             ),
             Self::Refused(Unreadable::Unsupported) => {
                 use dekopon_core::asset::AssetKind;
@@ -1017,7 +1069,7 @@ pub(crate) fn reference_note(
             complete = false;
             break;
         }
-        full.push_str(&line);
+        full.insert_str(NOTE_HEADER.len(), &line);
     }
     if complete {
         if !inventory.is_empty() {
@@ -1040,6 +1092,7 @@ pub(crate) fn reference_note(
         } else {
             String::new()
         };
+        let first_line = text.len();
         let mut listed = 0;
         let mut shown = false;
         for asset in &inventory {
@@ -1059,7 +1112,7 @@ pub(crate) fn reference_note(
             if text.len() + line.len() + omission(listed + 1).len() + footer_len + close > budget {
                 break;
             }
-            text.push_str(&line);
+            text.insert_str(first_line, &line);
             listed += 1;
             shown = next_shown;
         }
@@ -1074,7 +1127,7 @@ pub(crate) fn reference_note(
             text.clear();
             listed = 0;
         } else if !inventory.is_empty() {
-            text.push_str(&omitted_line);
+            text.insert_str(first_line, &omitted_line);
             if framed {
                 if shown {
                     text.push_str(footer);
@@ -1112,10 +1165,19 @@ impl AssetRef {
                 | AssetSourceRef::Slack { .. }
                 | AssetSourceRef::Discord { .. }
                 | AssetSourceRef::WhatsApp { .. }
-                | AssetSourceRef::Telegram { .. },
+                | AssetSourceRef::Telegram { .. }
+                | AssetSourceRef::Local { .. },
             ) => true,
             Some(AssetSourceRef::Generated { .. }) | None => false,
         }
+    }
+
+    fn is_untyped(&self) -> bool {
+        self.is_inbound()
+            && matches!(
+                platform_mime(&self.mime).as_str(),
+                "" | "application/octet-stream"
+            )
     }
 
     pub(crate) fn is_fetchable(&self, inputs: NativeInputs) -> bool {
@@ -1135,9 +1197,17 @@ impl AssetRef {
                 let limit = byte_limit(&self.mime, self.source.as_ref());
                 match (self.encoding, self.size) {
                     // Over `limit` a command refuses it too, so only a smaller upload can help.
-                    (AssetEncoding::Identity, Some(size))
-                        if size > MAX_VIEWED_IMAGE_BYTES && size <= limit =>
+                    (AssetEncoding::Identity | AssetEncoding::Base64, Some(size))
+                        if size > limit =>
                     {
+                        Ok(())
+                    }
+                    (AssetEncoding::Identity | AssetEncoding::Base64, _)
+                        if self.mime == GIF_MIME =>
+                    {
+                        Err(Unreadable::Gif)
+                    }
+                    (AssetEncoding::Identity, Some(size)) if size > MAX_VIEWED_IMAGE_BYTES => {
                         Err(Unreadable::LargeImage)
                     }
                     (AssetEncoding::Identity | AssetEncoding::Base64, _) => Ok(()),
@@ -1179,7 +1249,8 @@ impl AssetRef {
                     | AssetSourceRef::Slack { .. }
                     | AssetSourceRef::Discord { .. }
                     | AssetSourceRef::WhatsApp { .. }
-                    | AssetSourceRef::Telegram { .. },
+                    | AssetSourceRef::Telegram { .. }
+                    | AssetSourceRef::Local { .. },
                 )
                 | None => "chat".to_owned(),
             },
@@ -1223,7 +1294,7 @@ impl Registered {
 
 const MAX_VIEWED_IMAGE_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
 
-fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
+pub(crate) fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
     let top = mime.split_once('/').map_or(mime, |(top, _)| top).trim();
     let gateway_media = match source {
         Some(AssetSourceRef::WhatsApp { .. } | AssetSourceRef::Telegram { .. }) => {
@@ -1233,7 +1304,8 @@ fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
             AssetSourceRef::Fauxlack { .. }
             | AssetSourceRef::Slack { .. }
             | AssetSourceRef::Discord { .. }
-            | AssetSourceRef::Generated { .. },
+            | AssetSourceRef::Generated { .. }
+            | AssetSourceRef::Local { .. },
         )
         | None => false,
     };
@@ -1529,16 +1601,19 @@ impl AssetSource for SessionAssets {
                     continue;
                 }
                 seen.insert(id, None);
-                let resolved = self.asset(id).and_then(|asset| {
+                let resolved = self.asset(id).and_then(|mut asset| {
                     let pin = match residents.remove(&id) {
                         Some(pin) => {
                             self.inventory.lock().used.insert(id);
                             pin
                         }
                         None => self.runtime.block_on(async {
-                            tokio::time::timeout_at(deadline, self.resolve(&asset, Recency::Touch))
-                                .await
-                                .map_err(|_elapsed| AssetFailure::TimedOut)?
+                            tokio::time::timeout_at(
+                                deadline,
+                                self.resolve(&mut asset, Recency::Touch),
+                            )
+                            .await
+                            .map_err(|_elapsed| AssetFailure::TimedOut)?
                         })?,
                     };
                     let decoded = GeneratedImage::new(pin.clone(), asset.mime, asset.encoding)
@@ -1578,7 +1653,7 @@ impl AssetSource for SessionAssets {
     }
 
     fn fetch(&self, id: u64) -> Result<FetchedAsset, String> {
-        let asset = self.asset(id).map_err(|failure| failure.for_model(id))?;
+        let mut asset = self.typed(id).map_err(|failure| failure.for_model(id))?;
         if let Err(reason) = asset.check_fetch(self.native_inputs) {
             let mut refusal = AssetFailure::Unreadable { reason }.for_model(id);
             if platform_mime(&asset.mime) == "image/svg+xml" {
@@ -1595,7 +1670,9 @@ impl AssetSource for SessionAssets {
             }
             return Err(refusal);
         }
-        let data = self.open(&asset).map_err(|failure| failure.for_model(id))?;
+        let data = self
+            .open(&mut asset)
+            .map_err(|failure| failure.for_model(id))?;
         Ok(FetchedAsset {
             encoding: asset.encoding,
             name: asset.name,
@@ -1605,12 +1682,12 @@ impl AssetSource for SessionAssets {
     }
 
     fn listen(&self, id: u64) -> Result<AudioAsset, String> {
-        self.asset(id)
-            .and_then(|asset| {
+        self.typed(id)
+            .and_then(|mut asset| {
                 let format = asset
                     .check_listen(self.native_inputs.listener)
                     .map_err(|reason| AssetFailure::Unreadable { reason })?;
-                let data = self.open(&asset)?;
+                let data = self.open(&mut asset)?;
                 Ok(AudioAsset { format, data })
             })
             .map_err(|failure| failure.for_model(id))
@@ -1704,11 +1781,11 @@ impl ChatAssetSource for SessionAssets {
 
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
         Box::pin(async move {
-            let asset = self
+            let mut asset = self
                 .asset(id)
                 .map_err(|failure| failure.for_capability(id))?;
             let blob = self
-                .resolve(&asset, Recency::Touch)
+                .resolve(&mut asset, Recency::Touch)
                 .await
                 .map_err(|failure| failure.for_capability(id))?;
             Ok(ResolvedInput {
@@ -1742,7 +1819,16 @@ enum Recency {
 }
 
 impl SessionAssets {
-    fn open(&self, asset: &AssetRef) -> Result<BlobReference, AssetFailure> {
+    fn typed(&self, id: u64) -> Result<AssetRef, AssetFailure> {
+        let mut asset = self.asset(id)?;
+        if asset.is_untyped() {
+            self.runtime
+                .block_on(self.resolve(&mut asset, Recency::Keep))?;
+        }
+        Ok(asset)
+    }
+
+    fn open(&self, asset: &mut AssetRef) -> Result<BlobReference, AssetFailure> {
         let data = self.runtime.block_on(self.resolve(asset, Recency::Keep))?;
         let decoded = GeneratedImage::new(data, asset.mime.clone(), asset.encoding)
             .decoded_len()
@@ -1814,8 +1900,8 @@ impl SessionAssets {
         })
     }
 
-    async fn resolve(&self, asset: &AssetRef, recency: Recency) -> Fetched {
-        let fetched = match self.locate(asset, recency)? {
+    async fn resolve(&self, asset: &mut AssetRef, recency: Recency) -> Fetched {
+        let data = match self.locate(asset, recency)? {
             Located::Resident(data) => Ok(data),
             Located::Remote { source, fetcher } => match AssetStore::join(
                 &self.store,
@@ -1828,11 +1914,26 @@ impl SessionAssets {
                 Download::Ready(data) => Ok(data),
                 Download::Pending(waiter) => waiter.wait().await,
             },
-        };
-        if fetched.is_ok() {
-            self.inventory.lock().used.insert(asset.id);
+        }?;
+        if asset.is_untyped() {
+            self.settle_type(asset, &data)?;
         }
-        fetched
+        self.inventory.lock().used.insert(asset.id);
+        Ok(data)
+    }
+
+    fn settle_type(&self, asset: &mut AssetRef, data: &DiskBlob) -> Result<(), AssetFailure> {
+        let mut head = vec![0; data.len().min(HEAD_BYTES)];
+        data.read_exact_at(&mut head, 0)
+            .map_err(AssetFailure::Storage)?;
+        asset.mime = media_type(&asset.name, &head);
+        let source = self.scoped(asset.id);
+        source.access.with_active(|key| {
+            if let Some(row) = row_mut(&mut self.store.entries.lock(), key, source.id) {
+                row.asset.mime.clone_from(&asset.mime);
+            }
+        });
+        Ok(())
     }
 }
 
@@ -2302,6 +2403,7 @@ pub(crate) enum NotReadable {
     Revoked,
     NotResident,
     LargeImage,
+    Gif,
 }
 
 impl NotReadable {
@@ -2310,6 +2412,7 @@ impl NotReadable {
             Self::Revoked => "revoked",
             Self::NotResident => "not-resident",
             Self::LargeImage => "large-image",
+            Self::Gif => "gif",
         }
     }
 }
@@ -2327,11 +2430,26 @@ impl Read for SummaryReader {
     }
 }
 
+fn check_readable(
+    kind: dekopon_core::asset::AssetKind,
+    mime: &str,
+    bytes: usize,
+) -> Result<(), NotReadable> {
+    use dekopon_core::asset::AssetKind;
+    match kind {
+        AssetKind::Image if mime == GIF_MIME => Err(NotReadable::Gif),
+        AssetKind::Image if bytes as u64 > MAX_VIEWED_IMAGE_BYTES => Err(NotReadable::LargeImage),
+        AssetKind::Image | AssetKind::TextDocument | AssetKind::BinaryDocument => Ok(()),
+        AssetKind::Audio | AssetKind::Video | AssetKind::Other => Err(NotReadable::NotResident),
+    }
+}
+
 impl AssetStore {
-    pub(crate) fn is_resident(
+    pub(crate) fn is_readable(
         &self,
         access: &AssetAccess,
         number: dekopon_core::AssetNumber,
+        kind: dekopon_core::asset::AssetKind,
     ) -> bool {
         access
             .with_active(|key| {
@@ -2346,7 +2464,12 @@ impl AssetStore {
                     Some(Row {
                         asset,
                         state: Attachment::Resident(digest),
-                    }) => retention.is_bound(key, asset, digest),
+                    }) => {
+                        retention.is_bound(key, asset, digest)
+                            && retention.resident_len(digest).is_some_and(|bytes| {
+                                check_readable(kind, &asset.mime, bytes).is_ok()
+                            })
+                    }
                     Some(Row {
                         state:
                             Attachment::Registered
@@ -2394,10 +2517,8 @@ impl AssetStore {
             })
             .ok_or(NotReadable::Revoked)?
             .ok_or(NotReadable::NotResident)?;
+        check_readable(kind, &mime, blob.len())?;
         match kind {
-            AssetKind::Image if blob.len() as u64 > MAX_VIEWED_IMAGE_BYTES => {
-                Err(NotReadable::LargeImage)
-            }
             AssetKind::Image => Ok(SummaryInput::Image { mime, blob }),
             AssetKind::BinaryDocument => Ok(SummaryInput::Binary { mime, blob }),
             AssetKind::TextDocument => {
@@ -2830,13 +2951,44 @@ fn sniff(blob: &DiskBlob, encoding: AssetEncoding) -> Result<Option<&'static str
     Ok(signature_mime(&decoded[..count]))
 }
 
+pub(crate) const HEAD_BYTES: usize = 8 * 1024;
+
+pub(crate) fn media_type(name: &str, head: &[u8]) -> String {
+    if let Some(mime) = signature_mime(head) {
+        return mime.to_owned();
+    }
+    let guess = mime_guess::from_path(name).first_raw();
+    let text = !head.contains(&0)
+        && match std::str::from_utf8(head) {
+            Ok(_) => true,
+            Err(error) => error.error_len().is_none(),
+        };
+    // Extensions lie about text: `.ts` is registered as video, and a source file is readable only
+    // as a text type.
+    let fits = |mime: &&str| match AssetKind::of(mime) {
+        AssetKind::TextDocument => text,
+        AssetKind::Other if *mime == "image/svg+xml" => text,
+        AssetKind::Image
+        | AssetKind::BinaryDocument
+        | AssetKind::Audio
+        | AssetKind::Video
+        | AssetKind::Other => !text,
+    };
+    let fallback = if text {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    };
+    guess.filter(fits).unwrap_or(fallback).to_owned()
+}
+
 pub(crate) fn signature_mime(prefix: &[u8]) -> Option<&'static str> {
     if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if prefix.starts_with(b"\xff\xd8\xff") {
         Some("image/jpeg")
     } else if prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a") {
-        Some("image/gif")
+        Some(GIF_MIME)
     } else if prefix.starts_with(b"RIFF") && prefix.get(8..12) == Some(b"WEBP") {
         Some("image/webp")
     } else if prefix.starts_with(b"%PDF-") {
@@ -3067,7 +3219,8 @@ pub(crate) mod retention_tests {
             let messages = model.last.lock();
             for (index, (mime, kind)) in cases.iter().enumerate() {
                 let text = fetch_result(&messages, index);
-                assert_eq!(text == "file contents", *kind == TextDocument, "{mime}");
+                let opens = *kind == TextDocument || *mime == "application/octet-stream";
+                assert_eq!(text == "file contents", opens, "{mime}");
                 assert_svg_fetch_guidance(mime, index + 1, text);
                 let parts = messages.iter().filter_map(ModelMessage::parts).flatten();
                 let native = parts
@@ -3080,6 +3233,7 @@ pub(crate) mod retention_tests {
                 assert_eq!(
                     native,
                     match kind {
+                        Image if *mime == GIF_MIME => 0,
                         Image | BinaryDocument => 1,
                         TextDocument | Audio | Video | Other => 0,
                     },
@@ -3715,6 +3869,45 @@ pub(crate) mod retention_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn asset_cat_reads_a_text_file_the_chat_gave_no_type_and_refuses_a_binary_one() {
+        const TEXT: &str = "first — second → third\n";
+        const REFUSED: &str = "asset.cat: failed: binary-content: asset cat refuses content type application/octet-stream";
+        for (name, bytes, refusal) in [
+            ("notes.txt", TEXT.as_bytes(), None),
+            ("job.py", TEXT.as_bytes(), None),
+            ("main.ts", TEXT.as_bytes(), None),
+            ("fix.diff", TEXT.as_bytes(), None),
+            ("noise.bin", &b"\x9c\xff\x13\xfe"[..], Some(REFUSED)),
+        ] {
+            let turn = svg_turn(
+                store(1024),
+                access("untyped"),
+                vec![(
+                    pending(name, "application/octet-stream", bytes.len()),
+                    bytes.to_vec(),
+                )],
+                TextReader::AssetCat,
+            );
+            let model = ToolScript::new(vec![bash("asset cat chat-asset:1")]);
+            let result = tokio::task::spawn_blocking(move || {
+                run_turn(&turn, CatProvider::ReadsSvg, &model, &[]);
+                tool_result(&model.last.lock(), 0).to_owned()
+            })
+            .await
+            .unwrap();
+            match refusal {
+                Some(refusal) => assert!(result.contains(refusal), "{name}: {result}"),
+                None => {
+                    let (stdout, _) = result.rsplit_once("[exit code: 0]").expect(name);
+                    let envelope: serde_json::Value =
+                        serde_json::from_str(stdout.trim_end()).unwrap();
+                    assert_eq!(envelope["text"], TEXT, "{name}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn another_conversations_svg_has_no_line_here_and_no_read() {
         let other = access("other");
         let store = store(1024 * 1024);
@@ -4131,6 +4324,285 @@ pub(crate) mod retention_tests {
         id
     }
 
+    struct Journaled {
+        directory: tempfile::TempDir,
+        journal: crate::memory::journal::Journal,
+        store: AssetStore,
+    }
+
+    impl Journaled {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let journal = crate::memory::journal::Journal::open(
+                &directory.path().join("journal"),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+            let store = Self::attach(directory.path(), &journal);
+            Self {
+                directory,
+                journal,
+                store,
+            }
+        }
+
+        fn attach(
+            directory: &std::path::Path,
+            journal: &crate::memory::journal::Journal,
+        ) -> AssetStore {
+            let store = AssetStore::with_retention(8, Duration::from_secs(3600), 64)
+                .with_storage(&directory.join("assets"))
+                .unwrap();
+            store.attach_journal(journal).unwrap();
+            store
+        }
+
+        fn path(&self, access: &AssetAccess) -> std::path::PathBuf {
+            let stem = access.key.conversation.journal_stem();
+            self.directory
+                .path()
+                .join("journal")
+                .join(format!("{stem}.jsonl"))
+        }
+
+        fn file(&self, access: &AssetAccess, bytes: &[u8], at: SystemTime) {
+            let id = register(&self.store, access);
+            drop(self.store.admit(access, id, bytes).unwrap());
+            let mut inventory = self.store.inventory(access);
+            inventory.retain(|asset| asset.id == id);
+            journal_inventory(&self.journal, access, &inventory, at);
+        }
+
+        fn age(&self, access: &AssetAccess) {
+            std::fs::File::options()
+                .write(true)
+                .open(self.path(access))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        }
+
+        fn maintain(&self, access: &AssetAccess) {
+            self.journal.maintain(
+                &access.key.conversation.journal_stem(),
+                SystemTime::now(),
+                access.next_asset_id(),
+                &mut |_| {},
+            );
+        }
+
+        fn stored(&self) -> Vec<Vec<u8>> {
+            let mut files: Vec<_> = std::fs::read_dir(self.directory.path().join("assets/blobs"))
+                .unwrap()
+                .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+                .collect();
+            files.sort();
+            files
+        }
+
+        fn room_message(&self, access: &AssetAccess, ts: &str, inventory: &[AssetRef]) {
+            self.journal
+                .append(
+                    &access.key.conversation.journal_stem(),
+                    &crate::memory::journal::Entry {
+                        at: SystemTime::now(),
+                        grant: &test_grant(),
+                        captured: &crate::tests::captured("room", Some("seen")),
+                        room_message: Some(crate::memory::record::RoomMessage {
+                            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+                            message_id: ts.to_owned(),
+                            native_root: ts.to_owned(),
+                        }),
+                        plan: None,
+                        attachments: Default::default(),
+                        arrivals: &[],
+                        inventory,
+                        next_asset_id: 1,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+        }
+
+        fn adopt(&self, from: &AssetAccess, into: &AssetAccess) -> usize {
+            self.journal
+                .adopt(
+                    &from.key.conversation.journal_stem(),
+                    &into.key.conversation.journal_stem(),
+                    Duration::from_secs(3600),
+                    |_| true,
+                    &mut |_| {},
+                )
+                .unwrap()
+                .copied
+        }
+    }
+
+    fn reclaim_failures(capture: &dekopon_test_support::CaptureLayer) -> usize {
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_asset_reclaim_failed")],
+            )
+            .len()
+    }
+
+    #[test]
+    fn a_turn_reclaims_its_files_while_another_conversation_is_unreadable() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        let now = SystemTime::now();
+        world.file(&first, b"aaa", now);
+        world.file(&second, b"bbb", now);
+        std::fs::write(world.path(&second), b"{broken\n").unwrap();
+        // The older record leaves inside `maintain`, so only that pass can drop its file.
+        journal_inventory(&world.journal, &first, &[], now + Duration::from_secs(7200));
+        assert_eq!(world.stored(), [b"bbb"]);
+        assert_eq!(reclaim_failures(&capture), 0);
+    }
+
+    #[test]
+    fn a_file_only_another_conversation_names_survives_every_turn() {
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        let now = SystemTime::now();
+        world.file(&second, b"bbb", now);
+        for turn in 0..3 {
+            let at = now + Duration::from_secs(7200 * turn);
+            world.file(&first, format!("a{turn}").as_bytes(), at);
+            assert!(world.stored().contains(&b"bbb".to_vec()));
+        }
+        assert!(!world.stored().contains(&b"a0".to_vec()));
+    }
+
+    #[test]
+    fn forgetting_turns_reclaims_the_files_they_named() {
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        world.file(&first, b"aaa", SystemTime::now());
+        world.file(&second, b"bbb", SystemTime::now());
+        let stem = first.key.conversation.journal_stem();
+        let turns = world
+            .journal
+            .record_snapshot(&stem, true)
+            .unwrap()
+            .unwrap()
+            .records
+            .iter()
+            .map(|head| head.header.turn)
+            .collect();
+        world.journal.forget(&stem, &turns, &mut |_| {}).unwrap();
+        assert_eq!(world.stored(), [b"bbb"]);
+    }
+
+    #[test]
+    fn the_age_sweep_reclaims_the_files_of_another_conversation() {
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        world.file(&first, b"aaa", SystemTime::now());
+        world.file(&second, b"bbb", SystemTime::now());
+        world.age(&second);
+        world.maintain(&first);
+        assert_eq!(world.stored(), [b"aaa"]);
+    }
+
+    #[test]
+    fn the_agent_cap_reclaims_the_files_of_cut_and_corrupt_conversations() {
+        for corrupt in [false, true] {
+            let mut world = Journaled::new();
+            let (first, second) = (access("first"), access("second"));
+            let now = SystemTime::now();
+            world.file(&second, b"bbb", now - Duration::from_secs(60));
+            world.file(&first, b"aaa", now);
+            if corrupt {
+                std::fs::write(world.path(&second), b"{broken\n").unwrap();
+            }
+            let cap = std::fs::metadata(world.path(&first)).unwrap().len();
+            world.journal.agent_bytes.insert("reviewer".to_owned(), cap);
+            world.maintain(&first);
+            assert!(!world.path(&second).exists());
+            assert_eq!(world.stored(), [b"aaa"]);
+        }
+    }
+
+    #[test]
+    fn the_agent_cap_inside_a_room_move_reclaims_the_files_it_cuts() {
+        let mut world = Journaled::new();
+        let (from, into, cut) = (access("from"), access("into"), access("cut"));
+        world.file(&cut, b"ccc", SystemTime::now() - Duration::from_secs(60));
+        world.room_message(&from, "1700000000.000001", &[]);
+        let room = std::fs::metadata(world.path(&from)).unwrap().len();
+        world
+            .journal
+            .agent_bytes
+            .insert("reviewer".to_owned(), room * 2 + 64);
+        assert_eq!(world.adopt(&from, &into), 1);
+        assert!(!world.path(&cut).exists());
+        assert!(world.path(&into).exists());
+        assert!(world.stored().is_empty());
+    }
+
+    #[test]
+    fn a_room_move_reclaims_a_file_its_new_order_no_longer_names() {
+        let world = Journaled::new();
+        let from = access("from");
+        let into = AssetAccess::one_shot(access("into").key.conversation, String::new());
+        let id = register(&world.store, &into);
+        drop(world.store.admit(&into, id, b"bbb").unwrap());
+        let inventory = world.store.inventory(&into);
+        // The older message finished last, so its empty inventory replaces the newer one's.
+        world.room_message(&into, "1700000000.000003", &inventory);
+        world.room_message(&into, "1700000000.000001", &[]);
+        world.room_message(&from, "1700000000.000002", &[]);
+        assert_eq!(world.stored(), [b"bbb"]);
+        assert_eq!(world.adopt(&from, &into), 1);
+        assert!(world.stored().is_empty());
+    }
+
+    #[test]
+    fn a_room_move_that_resets_a_corrupt_destination_reclaims_its_files() {
+        let world = Journaled::new();
+        let (from, into) = (access("from"), access("into"));
+        // A private turn carries no room message, so nothing is copied after the reset.
+        world.file(&from, b"aaa", SystemTime::now());
+        world.file(&into, b"bbb", SystemTime::now());
+        std::fs::write(world.path(&into), b"{broken\n").unwrap();
+        assert_eq!(world.adopt(&from, &into), 0);
+        assert_eq!(world.stored(), [b"aaa"]);
+    }
+
+    #[test]
+    fn an_unreadable_file_keeps_its_references_while_the_others_are_reconciled() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        world.file(&first, b"aaa", SystemTime::now());
+        world.file(&second, b"bbb", SystemTime::now());
+        world.age(&second);
+        std::fs::remove_file(world.path(&first)).unwrap();
+        std::fs::create_dir(world.path(&first)).unwrap();
+        world.maintain(&first);
+        assert_eq!(world.stored(), [b"aaa"]);
+        assert_eq!(reclaim_failures(&capture), 1);
+    }
+
+    #[test]
+    fn a_restart_reclaims_what_a_cut_left_before_its_files_were_reconciled() {
+        let mut world = Journaled::new();
+        let (first, second) = (access("first"), access("second"));
+        world.file(&first, b"aaa", SystemTime::now());
+        world.file(&second, b"bbb", SystemTime::now());
+        world.age(&second);
+        world.store = AssetStore::with_retention(8, Duration::from_secs(3600), 64);
+        world.maintain(&first);
+        assert!(!world.path(&second).exists());
+        assert_eq!(world.stored().len(), 2);
+        world.store = Journaled::attach(world.directory.path(), &world.journal);
+        assert_eq!(world.stored(), [b"aaa"]);
+    }
+
     #[test]
     fn a_full_budget_evicts_the_oldest_inbound_file_before_any_generated_file() {
         let store = store(9);
@@ -4278,12 +4750,8 @@ pub(crate) mod retention_tests {
         let pending = store.publication(&access).unwrap();
         let id = register(&store, &access);
         drop(store.admit(&access, id, b"aaa").unwrap());
-        let unrelated = journal_path.join(format!(
-            "{}.jsonl",
-            self::access("malformed").key.conversation.journal_stem()
-        ));
-        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
-        std::fs::write(&unrelated, b"{broken\n").unwrap();
+        let blocked = asset_path.join("index.pending");
+        std::fs::create_dir(&blocked).unwrap();
         assert!(matches!(
             journal.append(
                 &access.key.conversation.journal_stem(),
@@ -4309,6 +4777,7 @@ pub(crate) mod retention_tests {
                 )
                 .is_empty()
         );
+        std::fs::remove_dir(&blocked).unwrap();
         pending.finish_blocking();
         assert_eq!(
             store
@@ -6471,10 +6940,12 @@ pub(crate) mod retention_tests {
             let store = store(1024);
             let access = access("one");
             let session = session(Arc::clone(&store), access.clone());
+            register(&store, &access);
             let (fd, metadata) = received(b"abc", "text/plain", AssetEncoding::Identity);
             let id = session
                 .register(fd, &metadata, "asset.attach", "invocation")
                 .unwrap();
+            assert_eq!(id, 2);
             let slot = ReplyAttachments::new(
                 AttachmentLimit::new(4, Holding::OneAtATime),
                 session,
@@ -6509,7 +6980,7 @@ pub(crate) mod retention_tests {
             assert_eq!(
                 store.take_delivery_notice(&access),
                 (disposition != AssetDeliveryDisposition::Delivered).then(|| format!(
-                    "[gateway: a previous asset send did not complete: asset-1.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
+                    "[gateway: a previous asset send did not complete: asset-{id}.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
                 ))
             );
             assert!(store.take_delivery_notice(&access).is_none());

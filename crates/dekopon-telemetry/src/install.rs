@@ -99,9 +99,11 @@ impl ConsoleFormat {
                         .with_current_span(true),
                 ))
                 .with_writer(writer)
-                // Provider input belongs on the trace, not on every nested console event.
+                // Provider input and web addresses belong on the trace, not on every nested
+                // console event.
                 .with_filter(filter.and(filter_fn(|metadata| {
-                    !metadata.is_span() || metadata.name() != "provider.invoke"
+                    !metadata.is_span()
+                        || !matches!(metadata.name(), "provider.invoke" | "http.request")
                 })))
                 .boxed(),
             Self::Text {

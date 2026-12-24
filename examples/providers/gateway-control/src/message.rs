@@ -1,15 +1,87 @@
-use std::num::NonZeroU64;
+use std::{
+    num::{NonZeroU64, ParseIntError},
+    str::FromStr,
+};
 
 use dekopon_provider_sdk::clap::Args;
 
 use super::*;
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+enum Address {
+    Parent,
+    Job(NonZeroU64),
+    Subagent(NonZeroU64, NonZeroU64),
+}
+
+#[derive(Debug)]
+enum AddressError {
+    Number(ParseIntError),
+    Respelled,
+}
+
+impl std::error::Error for AddressError {}
+
+impl fmt::Display for AddressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Number(error) => write!(f, "{error}; ")?,
+            Self::Respelled => {}
+        }
+        f.write_str("copy the number as shown, such as 3, 3.482913 or 0")
+    }
+}
+
+impl FromStr for Address {
+    type Err = AddressError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let number = |text: &str| text.parse().map_err(AddressError::Number);
+        let address = match text.split_once('.') {
+            None if text == "0" => Self::Parent,
+            None => Self::Job(number(text)?),
+            Some((job, subagent)) => Self::Subagent(number(job)?, number(subagent)?),
+        };
+        if address.to_string() == text {
+            Ok(address)
+        } else {
+            Err(AddressError::Respelled)
+        }
+    }
+}
+
+impl TryFrom<String> for Address {
+    type Error = AddressError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<Address> for String {
+    fn from(address: Address) -> Self {
+        address.to_string()
+    }
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parent => f.write_str("0"),
+            Self::Job(job) => write!(f, "{job}"),
+            Self::Subagent(job, subagent) => write!(f, "{job}.{subagent}"),
+        }
+    }
+}
+
 #[derive(Args, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageInput {
-    /// The job its `&` started; `jobs` lists them
-    job: NonZeroU64,
-    /// Text for every running subagent in the job, up to 8 KiB as a JSON string
+    /// 3 is every running subagent in job 3; `jobs` lists the jobs. 3.482913 is only the one whose question shows 3.482913. 0 is the agent that started you
+    #[schemars(with = "String")]
+    job: Address,
+    /// Text to send, up to 8 KiB as a JSON string
     text: String,
     /// Stop the reply it is writing. It hears you seconds sooner, and that reply's tokens are lost
     #[arg(long)]
@@ -47,7 +119,7 @@ pub(super) struct Message;
 impl Capability for Message {
     type Provider = Control;
     const NAME: &'static str = "agent.message";
-    const DESCRIPTION: &'static str = "Send a message to every running subagent of a job";
+    const DESCRIPTION: &'static str = "Send a message to every running subagent of a job, to one of them, or to the agent that started you";
     const EFFECT: EffectKind = EffectKind::ExternalWrite;
     const RISK: RiskLevel = RiskLevel::Medium;
     type Input = MessageInput;
@@ -61,7 +133,11 @@ impl Capability for Message {
     ) -> Result<(), Self::Error> {
         let path = format!("/v1/arrivals/message/{job}");
         let request = json_request("POST", &path, settings, Body { text, steer }.encode()?)?;
-        send(&http, request, Reply::Message, out)
+        let reply = match job {
+            Address::Parent => Reply::Question,
+            Address::Job(_) | Address::Subagent(..) => Reply::Message,
+        };
+        send(&http, request, reply, out)
     }
 }
 

@@ -187,7 +187,10 @@ class Questions(unittest.TestCase):
         slack = self.enterContext(SlackSocketFixture(APP_TOKEN, BOT_TOKEN, (MODEL_KEY,)))
         shutil.copyfile(REPO / "examples/providers/http-probe-provider.wasm", root / "provider.wasm")
         configure(root, slack.endpoint, server.server_port)
-        shutil.copyfile(REPO / "examples/providers/gateway-actions-provider.wasm", root / "actions.wasm")
+        actions = REPO / "examples/providers/gateway-actions-provider.wasm"
+        self.assertTrue(actions.is_file(), f"{actions} is missing; run "
+                        "ci/fetch-external-provider-components.sh examples/providers first")
+        shutil.copyfile(actions, root / "actions.wasm")
         broker_path = root / "broker.yaml"
         broker_config = json.loads(broker_path.read_text())
         broker_config["providers"].append("actions.wasm")
@@ -283,12 +286,19 @@ when { context.via == "dekopon-gatewayd" && context.agent == "fixture" };
                                  for event in events(log)), "revoked prompt refusal", 15)
         slack.wait_disconnected()
         slack.expect_reconnect()
+        brokers.close()
+        policy.write_text(prompt_only)
+        start_broker("restored")
         with gateway("second"):
-            stale = slack.press(USER, pending, 1)
-            edit = slack.wait_edit(stale)
-            self.assertIn("lapsed", edit["text"])
-            self.assertNotIn("actions", [block["type"] for block in edit["blocks"]])
-        self.assertEqual(len(calls), 8)
+            slack.press("UOTHER", pending, 0)
+            timestamp = slack.press(USER, pending, 1)
+            slack.press(USER, pending, 0)
+            edit = slack.wait_edit(timestamp)
+            self.assertEqual(edit["blocks"][:-1], pending["blocks"][:-1])
+            self.assertEqual(edit["blocks"][-1]["text"]["text"], "Selected: Use an iterator")
+            slack.wait_reply("Using an iterator.", pending["thread_ts"])
+            self.assertIn("Question: Which implementation?", calls[-1])
+        self.assertEqual(len(calls), 9)
         self.assertEqual(len([call for call in slack.calls if call["path"] == "/api/chat.update"]), 5)
 
 

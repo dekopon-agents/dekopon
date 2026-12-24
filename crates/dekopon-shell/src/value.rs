@@ -55,43 +55,11 @@ pub fn to_text(value: &Value) -> String {
     }
 }
 
-#[must_use]
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
-pub fn index<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
-    match value {
-        Value::Array(items) => key
-            .parse::<usize>()
-            .ok()
-            .and_then(|offset| items.get(offset)),
-        Value::Object(fields) => fields.get(key),
-        _ => None,
-    }
-}
-
-#[must_use]
-pub fn scalar_from_token(token: &str) -> Value {
-    match token {
-        "true" => return Value::Bool(true),
-        "false" => return Value::Bool(false),
-        "null" => return Value::Null,
-        _ => {}
-    }
-    if let Ok(number) = token.parse::<serde_json::Number>()
-        && number.to_string() == token
-    {
-        return Value::Number(number);
-    }
-    Value::String(token.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{Value, display, from_lines, index, scalar_from_token, to_lines};
+    use super::{Value, display, from_lines, to_lines};
 
     #[test]
     fn display_uses_documented_coercions() {
@@ -116,25 +84,5 @@ mod tests {
             json!(["a", "b"])
         );
         assert_eq!(from_lines(Vec::new()), Value::Null);
-    }
-
-    #[test]
-    fn indexing_is_backed_by_real_json() {
-        assert_eq!(index(&json!([10, 20]), "1"), Some(&json!(20)));
-        assert_eq!(index(&json!([10, 20]), "9"), None);
-        assert_eq!(index(&json!({"key": "v"}), "key"), Some(&json!("v")));
-        assert_eq!(index(&json!("scalar"), "0"), None);
-    }
-
-    #[test]
-    fn local_tokens_promote_only_unambiguous_scalars() {
-        assert_eq!(scalar_from_token("7"), json!(7));
-        assert_eq!(scalar_from_token("-1.5"), json!(-1.5));
-        assert_eq!(scalar_from_token("true"), json!(true));
-        assert_eq!(scalar_from_token("null"), Value::Null);
-        assert_eq!(scalar_from_token("1.10"), json!("1.10"));
-        assert_eq!(scalar_from_token("1e3"), json!("1e3"));
-        assert_eq!(scalar_from_token("hello"), json!("hello"));
-        assert_eq!(scalar_from_token(r#"{"a":1}"#), json!(r#"{"a":1}"#));
     }
 }

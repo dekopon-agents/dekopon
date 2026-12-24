@@ -21,6 +21,8 @@ const CONVERSATION_PREFIX: &str = "gatewayd-conversation";
 
 const ROUTE_PREFIX: &str = "gatewayd-route";
 
+const SUBAGENT_PREFIX: &str = "gatewayd-subagent";
+
 const SECRET_FILE: &str = "prompt-cache-key.secret";
 
 const SECRET_BYTES: usize = 32;
@@ -105,6 +107,12 @@ impl CacheKeySecret {
     }
 }
 
+pub(crate) fn for_subagent() -> Result<String, getrandom::Error> {
+    let mut tail = [0_u8; 16];
+    getrandom::fill(&mut tail)?;
+    Ok(named(SUBAGENT_PREFIX, &tail))
+}
+
 fn fresh() -> Result<[u8; SECRET_BYTES], CacheKeySecretError> {
     let mut bytes = [0_u8; SECRET_BYTES];
     getrandom::fill(&mut bytes).map_err(CacheKeySecretError::Entropy)?;
@@ -149,10 +157,11 @@ pub(crate) fn absorb(digest: &mut impl Update, part: &[u8]) {
 }
 
 fn finish(prefix: &str, mac: Hmac<Sha256>) -> String {
-    let tail: String = mac.finalize().into_bytes()[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    named(prefix, &mac.finalize().into_bytes()[..16])
+}
+
+fn named(prefix: &str, tail: &[u8]) -> String {
+    let tail: String = tail.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("{prefix}-{tail}")
 }
 
