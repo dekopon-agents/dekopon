@@ -356,6 +356,11 @@ async fn a_question_that_cannot_go_on_after_a_restart_lapses() {
     };
     let mut unreadable = message.clone();
     unreadable["blocks"][0] = json!({"type": "divider"});
+    let mut no_label = press_frame("U1", &message, 1);
+    no_label["payload"]["message"]["blocks"][1]["elements"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
     let same = any_chat("reviewer").await;
     let private =
         |subject: &str| json!({"conversation": {"kind": ["directMessage"]}, "subjects": [subject]});
@@ -395,11 +400,244 @@ async fn a_question_that_cannot_go_on_after_a_restart_lapses() {
             false,
         ),
     ];
-    for (case, message, routes, goes_on) in cases {
-        let mut restarted = gateway(vec![press_frame("U1", message, 1)]).await;
+    let cases = cases
+        .into_iter()
+        .map(|(case, message, routes, goes_on)| {
+            (case, press_frame("U1", message, 1), routes, goes_on)
+        })
+        .chain([("a message without the label", no_label, &same, false)]);
+    let (capture, _subscriber) = capture_spans();
+    for (case, frame, routes, goes_on) in cases {
+        let mut restarted = gateway(vec![frame]).await;
         let press = next_press(&mut restarted).await;
         let resolution = resolve(&restarted.driver(), press, routes).expect(case);
         assert_eq!(resolution.message.is_some(), goes_on, "{case}");
         assert_eq!(resolution.edit["text"] == LAPSED, !goes_on, "{case}");
     }
+    let unreadable: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|(fields, _)| fields.contains("slack_question_unreadable"))
+        .collect();
+    assert_eq!(unreadable.len(), 4, "{unreadable:?}");
+    for (fields, parent) in &unreadable {
+        assert_eq!(parent.as_deref(), Some("transport.receive"), "{fields}");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    Shown,
+    Refused(&'static str),
+    Throttled { seconds: u8 },
+    Lost,
+}
+
+impl Edit {
+    fn response(self) -> Vec<u8> {
+        let (status, retry, body) = match self {
+            Self::Shown => ("200 OK", None, json!({"ok": true})),
+            Self::Refused(error) => ("200 OK", None, json!({"ok": false, "error": error})),
+            Self::Throttled { seconds } => (
+                "429 Too Many Requests",
+                Some(seconds),
+                json!({"ok": false, "error": "ratelimited"}),
+            ),
+            Self::Lost => ("503 Service Unavailable", None, json!({"ok": false})),
+        };
+        let retry = retry.map_or_else(String::new, |seconds| format!("Retry-After: {seconds}\r\n"));
+        let body = body.to_string();
+        format!(
+            "HTTP/1.1 {status}\r\n{retry}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+}
+
+struct Answering {
+    broker: ResolvedBroker,
+    routes: Arc<RoutingTable>,
+    models: Arc<ModelScript>,
+    question: Value,
+    // Each edit's text, and how many model calls had been made when it arrived.
+    edits: Arc<Mutex<Vec<(String, usize)>>>,
+    journal: tempfile::TempDir,
+    _directory: tempfile::TempDir,
+}
+
+impl Answering {
+    async fn new() -> Self {
+        let directory = temporary();
+        let journal = temporary();
+        let grant = ResponseEnvelope::chat_capabilities(
+            vec![capability("cli-probe.upper")],
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            Some("alice".parse().unwrap()),
+        );
+        let (broker, _) = stub_broker(directory.path(), vec![grant.clone(), grant]).await;
+        let models = ModelScript::new([answer("Here is the JSON."), answer("Again.")]);
+        let (_, question) = asked(Chat::Direct, which_format()).await;
+        Self {
+            broker,
+            routes: Arc::new(any_chat("reviewer").await),
+            models,
+            question,
+            edits: Arc::default(),
+            journal,
+            _directory: directory,
+        }
+    }
+
+    async fn started_gateway(&self, presses: usize, edits: &[Edit]) -> SlackTransport {
+        let frames = vec![press_frame("U1", &self.question, 1); presses];
+        let slack = slack_handler(vec![spawn_socket_mock(frames).url]);
+        let left = Mutex::new(VecDeque::from(edits.to_vec()));
+        let (seen, models) = (Arc::clone(&self.edits), Arc::clone(&self.models));
+        let base = serve_http(move |path, _, body| {
+            if path != "/api/chat.update" {
+                let body = slack(path, body).to_string();
+                return format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes();
+            }
+            let edit: Value = serde_json::from_str(body).unwrap();
+            let text = edit["text"].as_str().unwrap().to_owned();
+            seen.lock().push((text, models.requests()));
+            left.lock().pop_front().unwrap_or(Edit::Shown).response()
+        });
+        let mut transport = super::slack(&base);
+        transport.connect().await.unwrap();
+        transport
+    }
+
+    async fn press(&self, transport: &mut SlackTransport, stop_after_edits: Option<usize>) {
+        let press = next_press(transport).await;
+        let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 2);
+        let serving = serve(
+            journaled_runner(
+                self.broker.clone(),
+                Arc::new(Arc::clone(&self.models)),
+                self.journal.path(),
+            ),
+            Arc::clone(&self.routes),
+            Arc::default(),
+            Arc::new(BTreeMap::from([(
+                "scientist-slack".to_owned(),
+                transport.driver(),
+            )])),
+            Arc::default(),
+            receiver,
+            std::future::pending(),
+            Duration::from_secs(20),
+        );
+        let events = async {
+            sender
+                .try_send(TransportEvent::Question(Box::new(press)))
+                .unwrap();
+            if let Some(edits) = stop_after_edits {
+                yield_until("the choice's edit arrives", || {
+                    self.edits.lock().len() == edits
+                })
+                .await;
+                let asked = inbound(Chat::Direct, "stop");
+                let mut stop = crate::transport::CancelRequest::of(&asked);
+                stop.via = CancelVia::Button;
+                sender
+                    .try_send(TransportEvent::CancelRequested(stop))
+                    .unwrap();
+            }
+            drop(sender);
+        };
+        let (outcome, ()) = tokio::join!(serving, events);
+        assert!(matches!(outcome, crate::ServeOutcome::TransportsLost));
+    }
+
+    fn edits(&self) -> Vec<(String, usize)> {
+        self.edits.lock().clone()
+    }
+}
+
+const CHOSEN: &str = "Selected: JSON";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_slack_would_not_show_runs_once_across_a_restart_and_a_new_press() {
+    for refusal in [
+        vec![Edit::Refused("cant_update_message")],
+        vec![
+            Edit::Throttled { seconds: 0 },
+            Edit::Throttled { seconds: 0 },
+        ],
+    ] {
+        let case = format!("{refusal:?}");
+        let turn = Answering::new().await;
+        let mut first = turn.started_gateway(2, &refusal.repeat(2)).await;
+        turn.press(&mut first, None).await;
+        assert_eq!(turn.edits().len(), refusal.len(), "{case}");
+        turn.press(&mut first, None).await;
+        assert_eq!(turn.edits().len(), 2 * refusal.len(), "{case}: still open");
+        assert_eq!(turn.models.requests(), 0, "{case}: nothing started");
+
+        let mut restarted = turn.started_gateway(2, &[]).await;
+        turn.press(&mut restarted, None).await;
+        assert_eq!(turn.models.requests(), 1, "{case}");
+        turn.press(&mut restarted, None).await;
+        assert_eq!(turn.models.requests(), 1, "{case}: a second press");
+        assert_eq!(turn.edits().len(), 2 * refusal.len() + 1, "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_throttled_choice_waits_and_is_shown_before_its_turn_starts() {
+    let turn = Answering::new().await;
+    let mut gateway = turn
+        .started_gateway(1, &[Edit::Throttled { seconds: 1 }])
+        .await;
+    turn.press(&mut gateway, None).await;
+    let edits = turn.edits();
+    assert_eq!(edits.len(), 2, "{edits:?}");
+    for (text, model_calls) in &edits {
+        assert!(text.ends_with(CHOSEN), "{edits:?}");
+        assert_eq!(*model_calls, 0, "{edits:?}");
+    }
+    assert_eq!(turn.models.requests(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_that_may_be_shown_or_has_no_message_left_still_starts_its_turn() {
+    for edit in [Edit::Lost, Edit::Refused("message_not_found")] {
+        let turn = Answering::new().await;
+        let mut gateway = turn.started_gateway(1, &[edit]).await;
+        turn.press(&mut gateway, None).await;
+        assert_eq!(turn.edits().len(), 1, "{edit:?}");
+        assert_eq!(turn.models.requests(), 1, "{edit:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_choice_is_shown_cancels_it() {
+    let turn = Answering::new().await;
+    let mut gateway = turn
+        .started_gateway(
+            1,
+            &[
+                Edit::Throttled { seconds: 1 },
+                Edit::Shown,
+                Edit::Throttled { seconds: 1 },
+            ],
+        )
+        .await;
+    turn.press(&mut gateway, Some(1)).await;
+    assert_eq!(turn.models.requests(), 0);
+    let edits = turn.edits();
+    assert_eq!(
+        edits.len(),
+        4,
+        "the throttled cancel is sent again: {edits:?}"
+    );
+    assert_eq!(edits.last().unwrap().0, "Question cancelled.", "{edits:?}");
 }

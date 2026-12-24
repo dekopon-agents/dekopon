@@ -749,15 +749,15 @@ impl Gateway {
                             let Some(slack) = driver.slack() else { continue };
                             let received = press.received.clone();
                             let generation = self.active.load();
-                            if let Some(resolution) = slack.answer_question(*press, &generation.routes) {
+                            let Some(transport::slack::question::Resolution { key, edit, message }) = slack.answer_question(*press, &generation.routes) else { continue };
+                            if let Some(message) = message {
+                                self.start_answer(&mut sessions, &generation, driver, (key, edit, message));
+                            } else {
                                 controls.spawn(async move {
                                     if let Some(slack) = driver.slack() {
-                                        slack.close_question(resolution.edit).await;
+                                        slack.close_question(edit).await;
                                     }
-                                }.instrument(received.clone()));
-                                if let Some(message) = resolution.message {
-                                    received.in_scope(|| self.start_session(&mut sessions, &generation, message));
-                                }
+                                }.instrument(received));
                             }
                         }
                         TransportEvent::CancelRequested(request) => {
@@ -1554,20 +1554,68 @@ impl Gateway {
             collection::disposition(&message.receive_span, "no-driver");
             return;
         };
-        let active = Arc::clone(&self.active);
-        let calls = self.calls.clone();
         sessions.spawn(session::run_session_serving(
             Arc::clone(&self.runner),
             route.clone(),
             message,
             driver,
             (generation.serving(self.calls.as_ref()), asker, delivery),
-            move |message, _| {
-                let generation = active.load();
-                let route = current_route(&generation, message)?;
-                Some((route.clone(), generation.serving(calls.as_ref())))
-            },
+            self.resolver(),
         ));
+    }
+
+    fn resolver(
+        &self,
+    ) -> impl Fn(
+        &mut InboundMessage,
+        &crate::routes::BoundRoute,
+    ) -> Option<(crate::routes::BoundRoute, session::Serving)>
+    + Send
+    + 'static
+    + use<> {
+        let active = Arc::clone(&self.active);
+        let calls = self.calls.clone();
+        move |message, _| {
+            let generation = active.load();
+            let route = current_route(&generation, message)?;
+            Some((route.clone(), generation.serving(calls.as_ref())))
+        }
+    }
+
+    fn start_answer(
+        &self,
+        sessions: &mut JoinSet<()>,
+        generation: &ServingGeneration,
+        driver: Arc<dyn ChatDriver>,
+        (key, edit, message): (String, serde_json::Value, InboundMessage),
+    ) {
+        let received = message.receive_span.clone();
+        let Some(route) = generation.routes.route(&message).cloned() else {
+            collection::disposition(&received, "route-lost");
+            return;
+        };
+        let runner = Arc::clone(&self.runner);
+        let serving = generation.serving(self.calls.as_ref());
+        let resolve = self.resolver();
+        sessions.spawn(async move {
+            let Some(slack) = driver.slack() else { return };
+            let shown = slack
+                .show_answer(key, &edit, message)
+                .instrument(received.clone())
+                .await;
+            let Some(message) = shown else { return };
+            let session = received.in_scope(|| {
+                session::run_session_serving(
+                    runner,
+                    route,
+                    message,
+                    Arc::clone(&driver),
+                    (serving, None, None),
+                    resolve,
+                )
+            });
+            session.await;
+        });
     }
 
     fn start_wake(&self, sessions: &mut JoinSet<()>, delivery: wake::Delivery) {
