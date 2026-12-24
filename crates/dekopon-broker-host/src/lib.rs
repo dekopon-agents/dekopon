@@ -71,8 +71,8 @@ pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams,
 pub use dekopon_http_host::{
     AssertionScope, Header as HttpHeader, HttpHostCeilings, HttpRequestFacts, PolicyViolation,
     ReachableDestinationSettings, Request as HttpRequest, RequestAuthorizer, RequestRefusal,
-    RequestRules, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
-    vm_login_message,
+    RequestRules, VmLogin, VmLoginRefusal, check_basic_secret, check_token_secret, is_vm_exec_path,
+    reachable_destination_settings, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,

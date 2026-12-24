@@ -52,11 +52,6 @@ pub struct JobRoom {
     pub runtime: Duration,
 }
 
-pub const START_JOB_CAPABILITY: &str = "gateway-actions.start-job";
-pub(crate) const LIST_JOBS_CAPABILITY: &str = "gateway-actions.list-jobs";
-pub(crate) const WAIT_JOBS_CAPABILITY: &str = "gateway-actions.wait-jobs";
-pub(crate) const CANCEL_JOB_CAPABILITY: &str = "gateway-actions.cancel-job";
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobOutput {
     text: JobText,
@@ -214,15 +209,6 @@ pub enum JobWait {
 }
 
 pub trait JobControl: Send + Sync {
-    /// An external job service must check the caller's current authorization at the shell boundary.
-    fn requires_authorization(&self) -> bool {
-        false
-    }
-
-    fn start_capability(&self) -> &'static str {
-        START_JOB_CAPABILITY
-    }
-
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal>;
 
     fn keep_output(

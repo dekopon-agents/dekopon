@@ -348,6 +348,7 @@ impl Connection {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Tracking::watched(TurnWatch { answer, held }),
             asset_overflow: false,
             input_refusal: None,
