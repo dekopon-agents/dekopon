@@ -439,9 +439,10 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
         first.liveness = Some(target("inbound-1"));
         let anchor = crate::wake::Anchor::for_job(&first, &route).unwrap();
         let job = dekopon_process::JobId::new(1);
+        let asker = dekopon_process::SubagentId::new(job, 1);
         let from_jobs = [
             anchor.job_inbound(job, "finished".into(), None),
-            anchor.question_inbound(job, "which?".into(), None, CancelSignal::never()),
+            anchor.question_inbound(asker, "which?".into(), None, CancelSignal::never()),
         ];
         let running = tokio::spawn(run_session(
             Arc::clone(&runner),

@@ -44,7 +44,7 @@ impl Arrival for FromParent {
 
 struct FromSubagent {
     who: RunsAs,
-    job: dekopon_process::JobId,
+    asker: dekopon_process::SubagentId,
     text: String,
 }
 
@@ -55,7 +55,7 @@ impl Arrival for FromSubagent {
 
     fn words(self) -> Words {
         Words::Said {
-            by: Speaker::Subagent(self.job),
+            by: Speaker::Subagent(self.asker),
             text: self.text,
         }
     }
@@ -331,10 +331,10 @@ impl Plan {
                     Self::of(Separate { who, text }, &mut message.text)
                 }
             }
-            MessageId::Subagent { agent, job, .. } => {
+            MessageId::Subagent { agent, asker, .. } => {
                 who.agent = agent.clone();
-                let job = *job;
-                Self::of(FromSubagent { who, job, text }, &mut message.text)
+                let asker = *asker;
+                Self::of(FromSubagent { who, asker, text }, &mut message.text)
             }
             MessageId::Wake { .. } | MessageId::QuestionAnswer(_) => {
                 Self::of(Separate { who, text }, &mut message.text)

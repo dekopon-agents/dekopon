@@ -28,6 +28,8 @@ pub(crate) struct Subagent {
     state: Mutex<State>,
     interrupt: watch::Sender<bool>,
     stop: CancelHandle,
+    end: CancelHandle,
+    ended: CancelSignal,
 }
 
 pub(super) struct Running {
@@ -44,6 +46,7 @@ impl Drop for Running {
 impl Subagent {
     pub(super) fn start(model: &str, cutoff: Instant) -> Running {
         let (stop, signal) = CancelSignal::pair();
+        let (end, ended) = CancelSignal::pair();
         Running {
             child: Arc::new(Self {
                 model: model.to_owned(),
@@ -57,9 +60,15 @@ impl Subagent {
                 ),
                 interrupt: watch::channel(false).0,
                 stop,
+                end,
+                ended,
             }),
             signal,
         }
+    }
+
+    pub(crate) fn ended(&self) -> CancelSignal {
+        self.ended.clone()
     }
 
     pub(super) fn model_watch(&self) -> watch::Receiver<bool> {
@@ -104,6 +113,7 @@ impl Subagent {
             State::Open { .. } | State::LastCall { .. } => {
                 *state = State::Stopped;
                 self.stop.cancel();
+                self.end.cancel();
                 self.interrupt.send_replace(true);
             }
             State::Stopped | State::Sealed => {}
@@ -115,7 +125,7 @@ impl Subagent {
         std::mem::take(waiting)
     }
 
-    fn close(state: &mut State) -> Seal {
+    fn close(&self, state: &mut State) -> Seal {
         let leftover = match state {
             State::Open { waiting, .. } => waiting.len(),
             State::LastCall { unread } => *unread,
@@ -123,6 +133,7 @@ impl Subagent {
             State::Stopped => return Seal::Stopped,
         };
         *state = State::Sealed;
+        self.end.cancel();
         if leftover > 0 {
             tracing::info!(
                 subagent.messages.unread = leftover,
@@ -148,7 +159,7 @@ impl ArrivalSource for Subagent {
                 Handoff::Steers(self.drain(waiting))
             }
             State::Open { .. } | State::LastCall { .. } | State::Sealed | State::Stopped => {
-                Handoff::Sealed(Self::close(&mut state))
+                Handoff::Sealed(self.close(&mut state))
             }
         }
     }
@@ -159,6 +170,7 @@ impl ArrivalSource for Subagent {
             State::Open { waiting, .. } => {
                 let unread = waiting.len();
                 *state = State::LastCall { unread };
+                self.end.cancel();
                 self.interrupt.send_replace(false);
             }
             State::LastCall { .. } | State::Sealed | State::Stopped => {}
@@ -166,7 +178,7 @@ impl ArrivalSource for Subagent {
     }
 
     fn seal(&self) -> Seal {
-        Self::close(&mut self.state.lock())
+        self.close(&mut self.state.lock())
     }
 }
 
@@ -223,7 +235,9 @@ mod tests {
         });
         let note = Shown::new("wrap it up".to_owned());
         assert!(child.arrive(&steer, &note).is_ok());
+        assert!(!child.ended().is_cancelled());
         child.begin_last_call();
+        assert!(child.ended().is_cancelled() && !running.signal.is_cancelled());
         assert!(!*model.borrow());
         assert!(matches!(
             child.arrive(&steer, &note),

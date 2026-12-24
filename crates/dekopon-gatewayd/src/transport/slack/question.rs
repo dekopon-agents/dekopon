@@ -372,8 +372,6 @@ impl SlackReplier {
             },
             receive_span: press.received,
             received_at: tokio::time::Instant::now(),
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),

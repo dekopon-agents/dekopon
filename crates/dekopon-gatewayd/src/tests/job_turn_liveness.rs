@@ -29,6 +29,7 @@ struct Served {
     runner: Arc<SessionRunner>,
     models: Arc<InterruptibleModel>,
     job: Arc<HeldRun>,
+    subagent: Option<Box<dyn Send>>,
     _directory: tempfile::TempDir,
 }
 
@@ -91,7 +92,6 @@ impl Served {
             receiver,
             dekopon_test_support::shutdown_on(stopped),
             Duration::from_secs(1),
-            crate::collection::Collector::new(&[], 4),
         ));
         Self {
             events,
@@ -100,16 +100,21 @@ impl Served {
             runner,
             models,
             job,
+            subagent: None,
             _directory: directory,
         }
     }
 
-    async fn start_second_turn(&self, starter: Starter) {
+    async fn start_second_turn(&mut self, starter: Starter) {
         match starter {
             Starter::JobEnd => self.job.release.notify_one(),
             Starter::SubagentQuestion => {
-                let id = dekopon_process::JobId::new(1);
-                let asked = self.runner.jobs.ask(id, "which release?".into(), None);
+                let job = crate::calls::Caller::Job(dekopon_process::JobId::new(1));
+                let (asker, subagent) = crate::children::tests::attached(&self.runner.jobs, job);
+                // Its question is withdrawn once it ends.
+                self.subagent = Some(Box::new(subagent));
+                let asker = asker.subagent().unwrap();
+                let asked = self.runner.jobs.ask(asker, "which release?".into(), None);
                 assert_eq!(asked.unwrap().await.unwrap(), crate::jobs::Landed::NewTurn);
             }
         }
@@ -393,7 +398,7 @@ async fn a_jobs_turn_shows_typing_in_discord() {
     .driver();
     let config = json!({"name": "dev", "kind": "discordGateway", "botTokenEnv": "BOT",
         "indicators": {"mode": "native"}});
-    let served = Served::new(config, Starter::JobEnd, answer("Done counting."), driver).await;
+    let mut served = Served::new(config, Starter::JobEnd, answer("Done counting."), driver).await;
     let mut started = message("Count.");
     started.transport_kind = dekopon_broker_protocol::ChatTransportKind::Discord;
     started.reply = ReplyTarget::Discord {
@@ -522,7 +527,8 @@ fn only_a_persons_turn_lends_its_jobs_a_sign() {
         let anchor = anchor.unwrap();
         let job = dekopon_process::JobId::new(1);
         let ended = anchor.job_inbound(job, "finished".into(), None);
-        let asked = anchor.question_inbound(job, "which?".into(), None, CancelSignal::never());
+        let asker = dekopon_process::SubagentId::new(job, 1);
+        let asked = anchor.question_inbound(asker, "which?".into(), None, CancelSignal::never());
         assert_eq!([&ended.liveness, &asked.liveness], [&sign; 2]);
         let next = Anchor::for_job(&ended, &route).unwrap();
         assert_eq!(next.job_inbound(job, "again".into(), None).liveness, sign);

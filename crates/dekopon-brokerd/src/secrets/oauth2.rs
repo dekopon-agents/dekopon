@@ -12,6 +12,7 @@ use dekopon_core::{
 };
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
 use super::{MaterialError, SourceError, classified, classify_http_failure};
@@ -202,6 +203,7 @@ pub(super) async fn resolve_for(
     source: OAuth2Source<'_>,
     uid: u32,
     client: &reqwest::Client,
+    counted: Option<watch::Receiver<()>>,
 ) -> Result<Vec<u8>, SourceError> {
     let OAuth2Source {
         path,
@@ -210,7 +212,7 @@ pub(super) async fn resolve_for(
         client_id,
         timeout_ms,
     } = source;
-    resolve_with_clock(RefreshInputs {
+    let inputs = RefreshInputs {
         credential: credential.cloned(),
         path: path.to_path_buf(),
         seed_path: seed_path.map(Path::to_path_buf),
@@ -221,8 +223,8 @@ pub(super) async fn resolve_for(
         client: client.clone(),
         clock: Arc::new(now_seconds),
         scheduled: false,
-    })
-    .await
+    };
+    resolve_with_clock(inputs, counted).await
 }
 
 pub(super) fn refresh_task(
@@ -235,12 +237,19 @@ pub(super) fn refresh_task(
         .with_subscriber(dispatch)
 }
 
-pub(super) async fn resolve_with_clock(inputs: RefreshInputs) -> Result<Vec<u8>, SourceError> {
+pub(super) async fn resolve_with_clock(
+    inputs: RefreshInputs,
+    counted: Option<watch::Receiver<()>>,
+) -> Result<Vec<u8>, SourceError> {
+    let refresh = refresh_task(inputs, tracing::Span::current());
     #[expect(
         clippy::disallowed_methods,
-        reason = "owner: the broker request awaits the handle; bound: one refresh per authorized resolution, with a bounded HTTP deadline; the task must persist a spent rotation even if the caller drops"
+        reason = "owner: the broker request awaits the handle, and the broker's exit waits for every counted refresh; bound: one refresh per authorized resolution, with a bounded HTTP deadline; the task must persist a spent rotation even if the caller drops"
     )]
-    let task = tokio::task::spawn(refresh_task(inputs, tracing::Span::current()));
+    let task = tokio::task::spawn(async move {
+        let _counted = counted;
+        refresh.await
+    });
     task.await
         .map_err(|source| classified(SourceError::Internal, &source))?
 }

@@ -235,6 +235,7 @@ where
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
     let open_connections = server.open_connections();
+    let allowance = server.call_allowance();
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
     coordination.active().ready.policy_loaded();
     tracing::info!(event = "broker_started", "broker.started");
@@ -252,6 +253,7 @@ where
                 &mut reload,
                 open_connections,
                 limits.shutdown_grace,
+                &allowance,
             ) => reload_stop = ended,
         }
         deadline.start(limits.shutdown_grace);
@@ -595,6 +597,7 @@ enum Loaded {
 
 struct Coordination {
     config_path: PathBuf,
+    rotations: tokio::sync::watch::Sender<()>,
     state: dekopon_concurrency::Mutex<GenerationState>,
 }
 
@@ -634,8 +637,11 @@ impl GenerationState {
 impl Coordination {
     fn new(config_path: PathBuf, active: Candidate) -> Self {
         active.ready.scheduled.log_chatgpt_loads(None);
+        let rotations = tokio::sync::watch::Sender::new(());
+        active.ready.scheduled.count_rotations(&rotations);
         Self {
             config_path,
+            rotations,
             state: dekopon_concurrency::Mutex::new(
                 "broker.generation",
                 GenerationState {
@@ -664,6 +670,8 @@ impl Coordination {
         for credential in credentials {
             credential.drain().await;
         }
+        // An endpoint may already have spent the old token, so the new one is saved before exit.
+        self.rotations.closed().await;
     }
 
     fn active(&self) -> Arc<Candidate> {
@@ -753,6 +761,7 @@ impl Coordination {
         next.ready
             .scheduled
             .inherit_record_markers(&active.ready.scheduled);
+        next.ready.scheduled.count_rotations(&self.rotations);
         next.ready
             .scheduled
             .inspect_records(Some(&next.digest))
@@ -1060,6 +1069,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         frame: frame_limits,
         max_connections: config.server_limits.max_connections,
         shutdown_grace: config.server_limits.shutdown_grace(),
+        call_allowance: config.call_allowance,
     };
     let socket_path = std::mem::take(&mut config.socket_path);
     let provider_lock = config.provider_lock.take();
@@ -1617,6 +1627,7 @@ struct Ready {
     identities: BTreeMap<u32, MappedPeer>,
     registry: BrokerProviderRegistry,
     credential_access: Option<CredentialAccess>,
+    secrets_unchecked: bool,
 }
 
 impl Ready {
@@ -1853,7 +1864,7 @@ async fn prepare(
     else {
         return Err(problems);
     };
-    if secrets_unchecked && listed_secrets(&config.agents).next().is_some() {
+    if secrets_unchecked {
         report.warnings.push(StartupWarning::CredentialsUnchecked);
     }
     let constraints = ConstraintCatalog::new(constraint_sets)
@@ -1951,6 +1962,7 @@ async fn prepare(
         identities,
         registry: shared_registry,
         credential_access,
+        secrets_unchecked,
     })
 }
 
@@ -2070,7 +2082,7 @@ pub enum StartupWarning {
     #[error("{0}")]
     Broker(dekopon_broker::StartupWarning),
     #[error(
-        "the secret map is unreadable here, so no agent's credentials were checked against its bindings"
+        "the secret map is unreadable here, so no login was checked against its bindings, for an agent or a workflow step"
     )]
     CredentialsUnchecked,
     #[error("policy {policy} names secret {secret}; boot requires it in secretMapPath")]
@@ -2447,6 +2459,8 @@ mod control_reload_tests;
 mod credential_tests;
 #[cfg(test)]
 mod reload_tests;
+#[cfg(test)]
+mod stopping_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

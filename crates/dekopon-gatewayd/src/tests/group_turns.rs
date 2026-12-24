@@ -124,7 +124,7 @@ fn a_room_has_one_holder_across_agent_changes_and_stop_keeps_its_native_scope() 
     assert!(matches!(admit(&new, target), crate::session::Admit::Queued));
     let outcome = gate.cancel(&stop);
     assert_eq!(outcome.running, crate::session::CancelOutcome::Cancelled);
-    assert!(outcome.dropped);
+    assert!(!outcome.dropped.is_empty());
     let (second, queued) = first.next_or_release().unwrap();
     assert_eq!(queued.route.agent, new.agent);
     assert_eq!(
@@ -169,7 +169,7 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
         via: dekopon_agent::CancelVia::StopReply,
     };
     assert!(matches!(admit(stopped), crate::session::Admit::Queued));
-    assert!(gate.cancel(&request).dropped);
+    assert!(!gate.cancel(&request).dropped.is_empty());
     let mut late = group_turn("u2", "3");
     late.assets = vec![pending("late", "image/png", 16)];
     late.text = "late attachment".into();
@@ -288,7 +288,11 @@ fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_po
         "🟣".repeat(5000),
     ];
     for text in &texts {
-        assert!(batch.offer("key".into(), 1, message(text), now));
+        let mut post = message(text);
+        if text.len() > crate::transport::MAX_INBOUND_TEXT_BYTES {
+            post.assets.push(pending("chart.png", "image/png", 3));
+        }
+        assert!(batch.offer("key".into(), 1, post, now));
     }
     for index in texts.len()..crate::session::MAILBOX_CAPACITY {
         assert!(batch.offer("key".into(), 1, message(&index.to_string()), now));
@@ -301,6 +305,7 @@ fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_po
         assert!(line.ends_with(text));
     }
     assert!(fired.earlier[3].len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(fired.earlier[3].contains("\n[posted a file: chart.png"));
     assert!(fired.earlier[3].ends_with("[message truncated by the gateway]"));
 }
 

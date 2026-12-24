@@ -186,7 +186,7 @@ fn concurrent_group_steers_stops_and_late_files_stay_in_their_native_threads() {
         subject: first.subject.name().canonical(),
         via: dekopon_agent::CancelVia::StopReply,
     });
-    assert!(stop.dropped);
+    assert!(!stop.dropped.is_empty());
     assert_eq!(stop.running, CancelOutcome::Cancelled);
     assert!(a.cancellation().signal().is_cancelled());
     assert!(a.next_or_release().is_none());
@@ -6501,7 +6501,7 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
             }
         };
         let question = anchor.question_inbound(
-            dekopon_process::JobId::new(1),
+            dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
             "which release?".into(),
             None,
             CancelSignal::never(),
@@ -6523,7 +6523,7 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
         asked.await.unwrap();
         run(later).await;
 
-        let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1 \"...\"`]\nwhich release?";
+        let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1.1 \"...\"`]\nwhich release?";
         let recalled = joined(&models.prompt(1));
         assert!(recalled.contains("r-7313"), "{case}: {recalled}");
         assert!(recalled.contains(shown), "{case}: {recalled}");
@@ -6705,7 +6705,12 @@ fn a_jobs_question_and_its_end_sort_among_the_posts_around_them() {
     let started = said("u1", ROOT, ROOT, "start");
     let anchor = crate::wake::Anchor::for_job(&started, &room_route()).unwrap();
     let job = dekopon_process::JobId::new(1);
-    let asked = anchor.question_inbound(job, "which release?".into(), None, CancelSignal::never());
+    let asked = anchor.question_inbound(
+        dekopon_process::SubagentId::new(job, 1),
+        "which release?".into(),
+        None,
+        CancelSignal::never(),
+    );
     let ended = anchor.job_inbound(job, "job finished".into(), None);
     let ids = [asked, ended].map(|message| message.message_id.room_id().unwrap());
     let after = SystemTime::now()

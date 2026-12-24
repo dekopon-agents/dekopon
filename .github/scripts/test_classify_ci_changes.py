@@ -49,14 +49,19 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "run_dependencies",
         )
 
-    def test_optimized_wasmtime_lock_selects_rust_and_its_companion_lanes(self) -> None:
-        self.assert_selected(
-            [".cargo/wasmtime-optimization.lock"],
-            "run_rust",
-            "run_otel",
-            "run_package",
-            "run_dependencies",
-        )
+    def test_optimized_wasmtime_inputs_select_rust_and_its_companion_lanes(self) -> None:
+        for path in (".cargo/wasmtime-optimization.toml", ".github/scripts/optimized_lock.py"):
+            with self.subTest(path=path):
+                self.assert_selected(
+                    [path],
+                    "run_rust",
+                    "run_otel",
+                    "run_package",
+                    "run_dependencies",
+                )
+
+    def test_optimized_lock_test_selects_the_job_that_runs_it(self) -> None:
+        self.assert_selected([".github/scripts/test_optimized_lock.py"], "run_package")
 
     def test_crate_manifest_runs_package_and_dependency_checks(self) -> None:
         self.assert_selected(
