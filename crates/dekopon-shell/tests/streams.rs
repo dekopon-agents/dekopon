@@ -19,14 +19,9 @@ use dekopon_shell::{
 };
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 const BROKEN_PIPE: NonZeroU8 = NonZeroU8::new(141).expect("nonzero");

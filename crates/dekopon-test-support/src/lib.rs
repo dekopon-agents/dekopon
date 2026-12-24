@@ -23,6 +23,7 @@ mod model;
 #[cfg(feature = "agent-runtime")]
 mod runtime;
 mod transcripts;
+mod worker;
 
 pub use bash::bash_52;
 pub use broker::{BrokerFixture, Reply, next_broker_reply};
@@ -41,6 +42,7 @@ pub use transcripts::{
     CODEX_RESPONSES_TOOL_CALL, CODEX_RESPONSES_TWO_DELTAS, OPENAI_CHAT_COMPLETIONS_TOOL_CALL,
     OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,
 };
+pub use worker::{run_here, serve_as_the_worker, supply_worker};
 
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -60,6 +62,7 @@ pub fn assert_child_test_passed(output: &std::process::Output) {
 
 #[must_use]
 pub fn shell_threads() -> dekopon_process::ShellThreads {
+    worker::supply_worker();
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)

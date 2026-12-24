@@ -345,6 +345,7 @@ mod tests {
         .with_identifiers(identifiers)
         .with_participant("bob")
         .with_call_watch(watch);
+        dekopon_test_support::supply_worker();
         let threads = ShellThreads::new(4, tokio::runtime::Handle::current());
         let (nested, nested_signal) = CancelSignal::pair();
         let tree = TreeContext::new(

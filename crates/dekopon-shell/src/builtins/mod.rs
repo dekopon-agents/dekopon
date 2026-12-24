@@ -525,7 +525,10 @@ pub(crate) mod test_support {
             "cat",
             Some(reader),
             context.invoker,
-            context.budget.fork().internal(),
+            context
+                .budget
+                .fork()
+                .read_by(crate::limits::Audience::Internal),
         );
         let mut result = CommandResult::value(Value::String(outcome.output)).without_newline();
         result.status = outcome.exit_code;
@@ -581,7 +584,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use crate::{CapabilityCallResult, CapabilityInvoker, Interpreter};
+    use crate::{CapabilityCallResult, CapabilityInvoker, in_place::Interpreter};
     use dekopon_process::ExitCode;
     use dekopon_process::Limits;
 

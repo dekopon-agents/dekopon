@@ -9,6 +9,8 @@ use dekopon_shell::{
 };
 use dekopon_test_support::provider_fixture;
 
+dekopon_test_support::script_worker!();
+
 struct HelpHost {
     registry: BrokerProviderRegistry,
     runtime: tokio::runtime::Runtime,

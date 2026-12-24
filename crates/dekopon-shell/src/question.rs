@@ -2,7 +2,10 @@ use clap::Parser;
 use dekopon_concurrency::Mutex;
 use serde_json::Value;
 
-use crate::builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError};
+use crate::{
+    builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError},
+    script_process::HostWord,
+};
 
 pub(crate) const CAPABILITY: &str = "gateway-actions.ask";
 
@@ -43,6 +46,9 @@ pub(crate) fn ask(
     arguments: &[String],
     _: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
+    if let Some(gateway) = context.budget.gateway() {
+        return gateway.act(HostWord::Ask, arguments, context.budget.tree());
+    }
     let input = Question::try_parse_from(arguments)
         .map_err(|error| CommandFailure::usage(format!("ask: {error}See ask --help.")))?
         .validate()?;

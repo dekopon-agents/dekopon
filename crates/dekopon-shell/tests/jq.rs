@@ -20,14 +20,9 @@ use serde_json::{Value, json};
 const JQ_TEST: dekopon_process::ThreadName = dekopon_process::ThreadName::new("jq-test");
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 struct Invoker;
@@ -45,13 +40,7 @@ impl CapabilityInvoker for Invoker {
     }
 }
 
-fn worker() {
-    let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
-}
-
 fn filter(source: &str, input: Value) -> dekopon_shell::ScriptOutcome {
-    worker();
     Interpreter::new(Limits::default(), shell_threads())
         .run(&format!("echo '{}' | jq '{}'", input, source), &Invoker)
 }
@@ -87,7 +76,6 @@ fn numbers_and_standard_filters_keep_their_json_values() {
 
 #[test]
 fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_written() {
-    worker();
     for (input, arguments, expected) in [
         ("10", "'./5'", "2"),
         ("[2,4]", "add/length", "3"),
@@ -160,7 +148,6 @@ fn one_document_producing_several_results_emits_separate_lines() {
 
 #[test]
 fn several_input_documents_produce_separate_output_lines() {
-    worker();
     let outcome = Interpreter::new(Limits::default(), shell_threads())
         .run("printf '1\\n2\\n' | jq '. + 1'", &Invoker);
     assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
@@ -169,7 +156,6 @@ fn several_input_documents_produce_separate_output_lines() {
 
 #[test]
 fn string_results_are_quoted_unless_raw_output_is_requested() {
-    worker();
     let strings = Interpreter::new(Limits::default(), shell_threads())
         .run("printf '\"a\"\\n' | jq .", &Invoker);
     assert_eq!(strings.output, "\"a\"");
@@ -180,7 +166,6 @@ fn string_results_are_quoted_unless_raw_output_is_requested() {
 
 #[test]
 fn invalid_json_input_has_status_two_even_after_a_valid_result() {
-    worker();
     for flag in ["", "-s "] {
         let invalid = Interpreter::new(Limits::default(), shell_threads())
             .run(&format!("printf '1\\nnot json' | jq {flag}."), &Invoker);
@@ -193,7 +178,6 @@ fn invalid_json_input_has_status_two_even_after_a_valid_result() {
 
 #[test]
 fn a_downstream_early_close_kills_a_busy_jq_worker_and_joins_its_stage() {
-    worker();
     let outcome = Interpreter::new(
         Limits {
             timeout: Duration::from_secs(3),
@@ -212,7 +196,6 @@ fn a_downstream_early_close_kills_a_busy_jq_worker_and_joins_its_stage() {
 
 #[test]
 fn slurp_of_empty_input_emits_an_empty_array() {
-    worker();
     let slurp = Interpreter::new(Limits::default(), shell_threads()).run("jq -s .", &Invoker);
     assert_eq!(slurp.exit_code.get(), 0, "{slurp:?}");
     assert_eq!(slurp.output, "[]");
@@ -220,7 +203,6 @@ fn slurp_of_empty_input_emits_an_empty_array() {
 
 #[test]
 fn null_input_ignores_stdin() {
-    worker();
     let null = Interpreter::new(Limits::default(), shell_threads())
         .run("printf 'not json' | jq -n '1'", &Invoker);
     assert_eq!(null.exit_code.get(), 0, "{null:?}");
@@ -229,7 +211,6 @@ fn null_input_ignores_stdin() {
 
 #[test]
 fn null_input_with_slurp_is_one_null() {
-    worker();
     let null = Interpreter::new(Limits::default(), shell_threads())
         .run("printf '1\\n2\\n' | jq -n -s .", &Invoker);
     assert_eq!(null.exit_code.get(), 0, "{null:?}");
@@ -238,7 +219,6 @@ fn null_input_with_slurp_is_one_null() {
 
 #[test]
 fn raw_output_decodes_strings_and_leaves_every_other_result_as_it_is() {
-    worker();
     let object = json!({"b": "\"q\"", "a": 1.50});
     let run = |flag: &str| {
         Interpreter::new(Limits::default(), shell_threads()).run(
@@ -255,7 +235,6 @@ fn raw_output_decodes_strings_and_leaves_every_other_result_as_it_is() {
 
 #[test]
 fn a_raw_string_is_charged_as_json_until_decoded_and_then_as_text() {
-    worker();
     let run = |max_value_bytes| {
         let limits = Limits {
             max_value_bytes,
@@ -275,7 +254,6 @@ fn a_raw_string_is_charged_as_json_until_decoded_and_then_as_text() {
 
 #[test]
 fn slurp_collects_multiple_documents() {
-    worker();
     let grouped = Interpreter::new(Limits::default(), shell_threads())
         .run("printf '1\\n2\\n' | jq -s .", &Invoker);
     assert_eq!(grouped.exit_code.get(), 0, "{grouped:?}");
@@ -284,7 +262,6 @@ fn slurp_collects_multiple_documents() {
 
 #[test]
 fn slurp_refuses_documents_past_the_retained_budget() {
-    worker();
     let refused = Interpreter::new(
         Limits {
             max_value_bytes: 1024,
@@ -390,8 +367,6 @@ fn the_interpreter_forwards_a_jq_result_while_the_producer_is_still_open() {
                 .expect("signal first jq result");
         }
     }
-
-    worker();
     let (release, released) = mpsc::sync_channel(1);
     let (observed, first) = mpsc::sync_channel(1);
     let invoker = HeldProducer {
@@ -461,7 +436,6 @@ fn worker_emits_the_first_document_before_stdin_ends() {
 
 #[test]
 fn arg_bindings_are_exact_strings_with_last_wins_order() {
-    worker();
     for (value, expected) in [("''", "\"\""), ("'a b'", "\"a b\""), ("'-x'", "\"-x\"")] {
         let outcome = Interpreter::new(Limits::default(), shell_threads())
             .run(&format!("jq -n --arg s {value} '$s'"), &Invoker);
@@ -505,7 +479,6 @@ fn old_and_malformed_worker_headers_are_refused() {
 
 #[test]
 fn binding_header_is_charged_before_worker_input() {
-    worker();
     let outcome = Interpreter::new(
         Limits {
             max_value_bytes: 117,
@@ -549,7 +522,6 @@ fn host_filters_and_halt_do_not_escape_the_worker() {
 
 #[test]
 fn output_steps_and_bytes_are_charged() {
-    worker();
     let outcome = Interpreter::new(
         Limits {
             max_steps: 16,
@@ -578,7 +550,6 @@ fn output_steps_and_bytes_are_charged() {
 
 #[test]
 fn a_custom_value_byte_ceiling_refuses_a_single_jq_output_at_its_configured_maximum() {
-    worker();
     let outcome = Interpreter::new(
         Limits {
             max_value_bytes: 1024,
@@ -595,7 +566,6 @@ fn a_custom_value_byte_ceiling_refuses_a_single_jq_output_at_its_configured_maxi
 
 #[test]
 fn worker_framing_does_not_count_against_the_emitted_result_ceiling() {
-    worker();
     let limits = Limits {
         max_value_bytes: 128,
         ..Limits::default()
@@ -639,7 +609,6 @@ fn raw_compact_flags_and_piped_json_text_keep_working() {
 
 #[test]
 fn a_filter_that_never_yields_is_killed_at_the_deadline() {
-    worker();
     let started = Instant::now();
     let outcome = Interpreter::new(
         Limits {
@@ -674,7 +643,6 @@ impl CapabilityInvoker for Cancelled {
 
 #[test]
 fn a_cancelled_turn_kills_its_jq_stage() {
-    worker();
     let start = Instant::now();
     let (handle, signal) = dekopon_process::CancelSignal::pair();
     let [permit] = shell_threads().reserve().unwrap();
@@ -703,21 +671,43 @@ fn an_unbounded_allocation_fails_the_stage_and_the_process_lives() {
 
 #[test]
 fn a_max_value_bytes_sized_input_passes() {
-    worker();
-    let input = vec!["x".repeat(1024); 30_000];
-    let outcome = Interpreter::new(Limits::default(), shell_threads())
-        .run(&format!("echo '{}' | jq length", json!(input)), &Invoker);
+    let script = r#"
+        awk 'BEGIN {
+            text = sprintf("%1024s", ""); gsub(/ /, "x", text)
+            for (i = 0; i < 30000; i++) printf "%s\"%s\"", i ? "," : "[", text
+            print "]"
+        }' | jq length"#;
+    let limits = Limits {
+        max_steps: u64::MAX,
+        ..Limits::default()
+    };
+    let outcome = Interpreter::new(limits, shell_threads()).run(script, &Invoker);
     assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
     assert_eq!(outcome.output, "30000");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_jq_worker_starts_with_an_empty_environment() {
+fn a_script_and_its_jq_worker_start_with_only_their_markers() {
     const SYNTHETIC: &str = "DEKOPON_TEST_SYNTHETIC_PARENT_SECRET";
 
     struct WorkerEnvironment {
-        observed: Mutex<Option<Vec<u8>>>,
+        observed: Mutex<Option<[Vec<u8>; 2]>>,
+    }
+
+    fn child_of(parent: &str) -> Option<(String, Vec<u8>)> {
+        let worker = std::path::Path::new(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker"))
+            .canonicalize()
+            .unwrap();
+        std::fs::read_dir("/proc").unwrap().find_map(|entry| {
+            let process = entry.ok()?.path();
+            let stat = std::fs::read_to_string(process.join("stat")).ok()?;
+            let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            (ppid == parent && std::fs::read_link(process.join("exe")).ok()? == worker)
+                .then_some(())?;
+            let environ = std::fs::read(process.join("environ")).ok()?;
+            Some((process.file_name()?.to_str()?.to_owned(), environ))
+        })
     }
 
     impl CapabilityInvoker for WorkerEnvironment {
@@ -732,26 +722,30 @@ fn a_jq_worker_starts_with_an_empty_environment() {
         ) -> CapabilityCallResult {
             CapabilityCallResult::NotFound
         }
-        fn note(&self, _: &str, _: Option<Duration>) {
-            let worker = std::path::Path::new(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker"))
-                .canonicalize()
-                .unwrap();
-            let parent = std::process::id().to_string();
-            let found = std::fs::read_dir("/proc").unwrap().find_map(|entry| {
-                let process = entry.ok()?.path();
-                let stat = std::fs::read_to_string(process.join("stat")).ok()?;
-                let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
-                (ppid == parent && std::fs::read_link(process.join("exe")).ok()? == worker)
-                    .then(|| std::fs::read(process.join("environ")).ok())?
-            });
-            *self.observed.lock() = found;
+        fn command_words(&self) -> Vec<String> {
+            vec!["look".to_owned()]
+        }
+        // The script waits for this answer, so its `jq` is still running.
+        fn run(
+            &self,
+            _: dekopon_shell::RunCall,
+            streams: dekopon_shell::Streams,
+            _: &dekopon_process::TreeContext,
+        ) -> dekopon_shell::RunResult {
+            *self.observed.lock() = child_of(&std::process::id().to_string())
+                .and_then(|(script, environ)| Some([environ, child_of(&script)?.1]));
+            dekopon_shell::render_command(streams, "", String::new(), 0)
         }
     }
 
     if std::env::var_os(SYNTHETIC).is_none() {
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_jq_worker_starts_with_an_empty_environment"])
+            .args([
+                "--exact",
+                "a_script_and_its_jq_worker_start_with_only_their_markers",
+            ])
             .env(SYNTHETIC, "synthetic-parent-value")
+            .env_remove("TMPDIR")
             .output()
             .unwrap();
         dekopon_test_support::assert_child_test_passed(&output);
@@ -763,7 +757,6 @@ fn a_jq_worker_starts_with_an_empty_environment() {
             .split(|byte| *byte == 0)
             .any(|entry| entry == b"DEKOPON_TEST_SYNTHETIC_PARENT_SECRET=synthetic-parent-value")
     );
-    worker();
     let invoker = WorkerEnvironment {
         observed: Mutex::new(None),
     };
@@ -775,16 +768,23 @@ fn a_jq_worker_starts_with_an_empty_environment() {
         shell_threads(),
     )
     .run(
-        "jq -n 'range(1000000000)' | { read first; progress \"$first\"; head -1; }",
+        "jq -n 'range(1000000000)' | { read first; look; }",
         &invoker,
     );
     assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
-    let environ = invoker
+    let environs = invoker
         .observed
         .lock()
         .take()
-        .expect("a running jq worker was found");
-    assert_eq!(environ, format!("{JQ_WORKER_MARKER}=1\0").into_bytes());
+        .expect("a running script and its jq worker were found");
+    assert_eq!(
+        environs,
+        [
+            dekopon_core::env_file::SCRIPT_PROCESS_MARKER,
+            JQ_WORKER_MARKER
+        ]
+        .map(|marker| format!("{marker}=1\0").into_bytes())
+    );
 }
 
 #[test]
@@ -794,7 +794,6 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
         Saying(&'static str),
     }
     use Shows::{Exactly, Saying};
-    worker();
     let run =
         |script: &str| Interpreter::new(Limits::default(), shell_threads()).run(script, &Invoker);
     let help = run("jq --help");

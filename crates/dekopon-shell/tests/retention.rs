@@ -7,7 +7,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dekopon_process::{ExitCode, Limits, ShellThreads};
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter, ScriptOutcome};
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, ScriptOutcome};
+use dekopon_test_support::run_here;
 
 struct Counting;
 
@@ -55,15 +56,10 @@ const LINES: u32 = 18;
 const HEADROOM: u64 = 4 * 1024 * 1024;
 const PRODUCER_STAGES: u64 = 2;
 
-fn shell_threads() -> ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    ShellThreads::new(16, RUNTIME.handle().clone())
+fn shell_threads() -> dekopon_process::ShellThreads {
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 struct Invoker;
@@ -93,26 +89,22 @@ impl CapabilityInvoker for Invoker {
 }
 
 fn peak_growth(collector: &str) -> (ScriptOutcome, usize) {
-    let interpreter = Interpreter::new(
-        Limits {
-            max_value_bytes: PRODUCER_STAGES * ShellThreads::STACK_BYTES as u64 + HEADROOM,
-            ..Limits::default()
-        },
-        shell_threads(),
-    );
+    let limits = Limits {
+        max_value_bytes: PRODUCER_STAGES * ShellThreads::STACK_BYTES as u64 + HEADROOM,
+        ..Limits::default()
+    };
+    let threads = shell_threads();
     let script = format!(
         "nl='\n'; s=\"1$nl\"; i=0; while [ \"$i\" -lt {LINES} ]; do s=\"$s$s\"; i=$((i+1)); done; echo -n \"$s\" | {collector} | head -n 1"
     );
     let mark = LIVE.load(Ordering::Relaxed);
     PEAK.store(mark, Ordering::Relaxed);
-    let outcome = interpreter.run(&script, &Invoker);
+    let outcome = run_here(&script, limits, threads, &Invoker);
     (outcome, PEAK.load(Ordering::Relaxed).saturating_sub(mark))
 }
 
 #[test]
 fn collectors_charge_each_held_entry_for_its_bookkeeping() {
-    let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     let (streamed, _growth) = peak_growth("wc -c");
     assert_eq!(streamed.exit_code, ExitCode::SUCCESS, "{streamed:?}");
     assert_eq!(streamed.output, (2usize << LINES).to_string());

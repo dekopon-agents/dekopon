@@ -840,6 +840,7 @@ struct Timing {
     grant_progress: Option<bool>,
     indicators: Indicators,
     fetch_host: Option<String>,
+    script_timeout_ms: Option<u64>,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
@@ -990,6 +991,21 @@ fn fixture_catalog(timing: &Timing) -> String {
     catalog
 }
 
+fn configure_limits(route: &mut Value, timing: &Timing) {
+    if let Some(max_duration) = timing.max_duration_ms {
+        route["limits"]["maxDurationMs"] = json!(max_duration);
+    }
+    if timing.spawn_provider.is_some() {
+        route["limits"]["maxCapabilityCalls"] = json!(16);
+    }
+    if let Some(timeout) = timing.script_timeout_ms {
+        route["limits"]["scriptTimeoutMs"] = json!(timeout);
+    }
+    if timing.jobs {
+        route["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
+    }
+}
+
 async fn boot_with(
     directory: tempfile::TempDir,
     responses: Vec<Value>,
@@ -1062,9 +1078,6 @@ async fn boot_with(
             "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
         }}});
     }
-    if let Some(max_duration) = timing.max_duration_ms {
-        config["routes"][0]["limits"]["maxDurationMs"] = json!(max_duration);
-    }
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
         fauxlack::configure_gateway(&mut config, &timing.fauxlack_servers);
@@ -1091,15 +1104,10 @@ async fn boot_with(
     if timing.grant_progress.is_some() {
         config["transports"][0]["indicators"]["progress"] = json!("off");
     }
-    if timing.spawn_provider.is_some() {
-        config["routes"][0]["limits"]["maxCapabilityCalls"] = json!(16);
-    }
     if timing.only_person {
         config["transports"][0]["allowedSubjects"] = json!([MAPPED_SUBJECT]);
     }
-    if timing.jobs {
-        config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
-    }
+    configure_limits(&mut config["routes"][0], timing);
     timing.indicators.configure(&mut config);
     write_owner_only(
         &gateway_path,

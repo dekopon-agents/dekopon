@@ -30,8 +30,6 @@ pub(crate) enum Display {
 
 fn room(control: &dyn crate::JobControl, tree: &dekopon_process::TreeContext) -> String {
     let room = control.room(tree);
-    let calls = tree.calls();
-    let left = calls.maximum().saturating_sub(calls.used());
     let seconds = room.runtime.as_secs();
     let time = if seconds >= 60 && seconds.is_multiple_of(60) {
         format!("{} min", seconds / 60)
@@ -41,8 +39,8 @@ fn room(control: &dyn crate::JobControl, tree: &dekopon_process::TreeContext) ->
         format!("{} ms", room.runtime.as_millis())
     };
     format!(
-        "{} of {} slots free. A job started now can run {time}. This turn has {left} capability calls left.",
-        room.free, room.maximum
+        "{} of {} slots free. A job started now can run {time}. This turn has {} capability calls left.",
+        room.free, room.maximum, room.calls_left
     )
 }
 
