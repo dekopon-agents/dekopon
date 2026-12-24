@@ -4,7 +4,7 @@ use dekopon_core::TaskOutcome;
 use tokio::{sync::oneshot, task::JoinSet};
 
 use crate::{
-    BrokerdError, ShutdownDeadline, lock_watch,
+    BrokerdError, ShutdownDeadline, Startup, lock_watch,
     self_reload::{self, BrokerStop},
     tests::{ManagedBroker, stopped_within},
 };
@@ -18,13 +18,17 @@ where
     F: Future<Output = ()> + Send + 'static,
     R: Future<Output = BrokerStop> + Send + 'static,
 {
-    tokio::spawn(crate::serve_with_reload(
-        broker.config(),
-        shutdown,
-        ShutdownDeadline::default(),
-        lock_watch::POLL,
-        |_, _| Some(task),
-    ))
+    let config = broker.config();
+    tokio::spawn(async move {
+        crate::serve_with_reload(
+            Startup::settings(config).await,
+            shutdown,
+            ShutdownDeadline::default(),
+            lock_watch::POLL,
+            |_, _| Some(task),
+        )
+        .await
+    })
 }
 
 async fn panics() -> BrokerStop {
@@ -76,7 +80,7 @@ async fn a_reload_panic_outranks_a_drain_that_outlives_the_grace() {
     let deadline = ShutdownDeadline::default();
     let (expired, panic_now) = oneshot::channel::<()>();
     let task = tokio::spawn(crate::serve_with_reload(
-        broker.config(),
+        Startup::settings(broker.config()).await,
         std::future::pending(),
         deadline.clone(),
         lock_watch::POLL,
@@ -141,7 +145,7 @@ async fn a_reload_panic_that_races_shutdown_outranks_a_drain_that_outlives_the_g
     deadline.start(Duration::ZERO);
     let (panicking, panicked) = oneshot::channel::<()>();
     let task = tokio::spawn(crate::serve_with_reload(
-        broker.config(),
+        Startup::settings(broker.config()).await,
         async {
             drop(panicked.await);
         },

@@ -248,22 +248,57 @@ fn a_refused_folder_the_broker_cannot_account_for_reaches_no_collector() {
 
 #[test]
 fn two_telemetry_sections_send_a_refused_start_to_neither_collector() {
+    for (first, second, one_file) in [
+        ("telemetry", "telemetry", false),
+        ("telemetry", "!custom telemetry", false),
+        ("telemetry", "!custom telemetry", true),
+    ] {
+        let directory = private_directory();
+        let collectors = [collector(), collector()];
+        let [old, new] = [(first, &collectors[0]), (second, &collectors[1])]
+            .map(|(key, collector)| format!("{key}: {}\n", telemetry(&collector.url(), 10_000)));
+        let files = if one_file {
+            vec![(
+                "00-old.yaml",
+                format!("{old}{new}hostLimits: {{{MISSPELLED}: 1}}\n"),
+            )]
+        } else {
+            vec![("00-old.yaml", old), ("10-new.yaml", new)]
+        };
+        let folder = broker_folder(directory.path(), &files);
+        let output = finished(
+            broker()
+                .env("OTEL_EXPORTER_OTLP_HEADERS", "authorization=made-up")
+                .arg("--config")
+                .arg(&folder),
+        );
+        assert_eq!(
+            collectors.map(|collector| collector.stop().len()),
+            [0, 0],
+            "{first}, {second}, {one_file}"
+        );
+        let cause = assert_refused(&output);
+        if !one_file {
+            assert!(
+                cause.ends_with("telemetry is set in 00-old.yaml, 10-new.yaml"),
+                "{cause}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_lone_tagged_telemetry_section_still_names_the_collector() {
     let directory = private_directory();
-    let collectors = [collector(), collector()];
-    let [old, new] = collectors
-        .each_ref()
-        .map(|collector| json!({"telemetry": telemetry(&collector.url(), 10_000)}).to_string());
-    let folder = broker_folder(
-        directory.path(),
-        &[("00-old.yaml", old), ("10-new.yaml", new)],
+    let collector = collector();
+    let settings = format!(
+        "!custom telemetry: {}\nhostLimits: {{{MISSPELLED}: 1}}\n",
+        telemetry(&collector.url(), 10_000)
     );
-    let output = finished(broker().arg("--config").arg(&folder));
-    assert_eq!(collectors.map(|collector| collector.stop().len()), [0, 0]);
-    let cause = assert_refused(&output);
-    assert!(
-        cause.ends_with("telemetry is set in 00-old.yaml, 10-new.yaml"),
-        "{cause}"
-    );
+    let folder = broker_folder(directory.path(), &[("broker.yaml", settings)]);
+    let cause = assert_refused(&finished(broker().arg("--config").arg(&folder)));
+    assert!(cause.contains("under hostLimits"), "{cause}");
+    assert_collected(collector, &cause);
 }
 
 #[test]

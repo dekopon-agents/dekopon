@@ -4645,14 +4645,12 @@ mod tests {
             });
             std::fs::write(&broker, serde_json::to_vec(&config).unwrap()).unwrap();
             std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let broker_accepts =
-                match dekopon_brokerd::telemetry_settings(&broker, crate::current_uid()).await {
-                    Ok(_) => true,
-                    Err(dekopon_brokerd::BrokerdError::Config(
-                        dekopon_brokerd::ConfigError::InvalidHttpsConfiguration,
-                    )) => false,
-                    Err(error) => panic!("broker fixture failed: {error:?}"),
-                };
+            let (startup, _) = dekopon_brokerd::Startup::load(broker.clone()).await;
+            let broker_accepts = match startup.config {
+                Ok(_) => true,
+                Err(dekopon_brokerd::ConfigError::InvalidHttpsConfiguration) => false,
+                Err(error) => panic!("broker fixture failed: {error:?}"),
+            };
             let gateway = resolved(&format!(
                 "{TAIL}extraCABundles: {}\n",
                 serde_json::to_string(&paths).unwrap()

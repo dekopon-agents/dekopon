@@ -136,6 +136,21 @@ pub(crate) async fn candidate_or_refusal(
     (candidate, report)
 }
 
+async fn serve<F>(
+    config_path: std::path::PathBuf,
+    shutdown: F,
+    deadline: super::ShutdownDeadline,
+    poll: std::time::Duration,
+) -> Result<(), super::BrokerdError>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    super::Startup::settings(config_path)
+        .await
+        .serve(shutdown, deadline, poll)
+        .await
+}
+
 pub(super) fn write_config(path: &Path, document: &serde_json::Value) {
     dekopon_broker_host::enable_test_component_memoization();
     write_owner_only(
@@ -3336,7 +3351,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(super::serve(
+    let task = tokio::spawn(serve(
         root.clone(),
         async { stopped.await.unwrap() },
         super::ShutdownDeadline::default(),
@@ -3449,14 +3464,90 @@ async fn a_refused_mounted_folder_finds_its_collector_past_what_the_server_ignor
         symlink(Path::new("..data").join(name), root.join(name)).unwrap();
     }
     READ_ONLY_MOUNT.set(Some(root.clone()));
-    let refused = config::load(&root, current_uid()).await.unwrap_err();
-    let telemetry = config::load_telemetry(&root, current_uid()).await.unwrap();
+    let (startup, telemetry) = super::Startup::load(root).await;
     READ_ONLY_MOUNT.set(None);
-    assert!(
-        matches!(refused, config::ConfigError::Decode { .. }),
-        "{refused:?}"
+    assert!(matches!(
+        startup.config,
+        Err(config::ConfigError::Decode { .. })
+    ));
+    assert!(telemetry.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_folder_replaced_while_it_is_refused_names_no_collector() {
+    const COLLECTOR: &str = "telemetry: {endpoint: \"http://127.0.0.1:1\", serviceName: broker-test, exportTimeoutMs: 1000}\n";
+    const MISSPELLED: &str = "telemetri: {endpoint: \"http://127.0.0.1:1\", serviceName: broker-test, exportTimeoutMs: 1000}\n";
+    const REFUSED: &str = "hostLimits: {typo: 1}\n";
+    for (before, during, after, named) in [
+        (
+            [COLLECTOR, REFUSED],
+            [COLLECTOR, REFUSED],
+            [COLLECTOR, REFUSED],
+            true,
+        ),
+        (
+            [COLLECTOR, COLLECTOR],
+            [COLLECTOR, REFUSED],
+            [MISSPELLED, REFUSED],
+            false,
+        ),
+        (
+            [COLLECTOR, COLLECTOR],
+            [COLLECTOR, REFUSED],
+            [COLLECTOR, REFUSED],
+            false,
+        ),
+        (
+            [COLLECTOR, REFUSED],
+            [COLLECTOR, REFUSED],
+            [MISSPELLED, REFUSED],
+            false,
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().canonicalize().unwrap().join("broker.d");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let publish = |files: [&str; 2]| {
+            for (name, contents) in ["0.yaml", "2.yaml"].into_iter().zip(files) {
+                write_owner_only(&folder.join(name), contents.as_bytes());
+            }
+        };
+        publish(before);
+        let read = config::SettingsFiles::read(&folder, current_uid()).await;
+        publish(during);
+        let startup = super::Startup::settings(folder.clone()).await;
+        assert!(startup.config.is_err());
+        publish(after);
+        let telemetry = startup.refused_telemetry(read).await.unwrap();
+        assert_eq!(
+            telemetry.is_some(),
+            named,
+            "{before:?} {during:?} {after:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_start_reports_on_the_settings_its_collector_came_from() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().canonicalize().unwrap().join("broker.d");
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = folder.join("broker.yaml");
+    write_owner_only(
+        &file,
+        b"telemetry: {endpoint: \"http://127.0.0.1:1\", serviceName: broker-test, exportTimeoutMs: 1000}\nhostLimits: {typo: 1}\n",
     );
-    assert!(telemetry.is_some());
+    let (startup, telemetry) = super::Startup::load(folder).await;
+    assert!(telemetry.unwrap().is_some());
+    write_owner_only(&file, b"strict: \"open\n");
+    let refused = startup
+        .run(std::future::pending(), super::ShutdownDeadline::default())
+        .await
+        .unwrap_err();
+    let cause = dekopon_core::error_chain(&refused);
+    assert!(cause.contains("under hostLimits"), "{cause}");
 }
 
 #[tokio::test]
@@ -3589,7 +3680,7 @@ async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() 
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(super::serve(
+    let task = tokio::spawn(serve(
         fixture.config(),
         async {
             stopped.await.unwrap();
@@ -4693,7 +4784,7 @@ impl ManagedBroker {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        tokio::spawn(super::serve(
+        tokio::spawn(serve(
             self.config(),
             shutdown,
             super::ShutdownDeadline::default(),

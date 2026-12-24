@@ -43,7 +43,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use config::{DiffSnapshot, LoadMode, Resident};
+use config::{DiffSnapshot, LoadMode, Resident, SettingsFiles};
 use dekopon_broker::{
     Broker, BrokerBuildError, ConstraintCatalog, CredentialAccess, CredentialProblem,
     CredentialWarning, IdentityDirectory, Leniency, PolicyBuildError, PolicyEngine, PolicyWorld,
@@ -159,18 +159,69 @@ fn raise_nofile_limit() -> rustix::process::Rlimit {
     getrlimit(Resource::Nofile)
 }
 
-pub async fn telemetry_settings(
-    config_path: impl AsRef<Path>,
-    uid: u32,
-) -> Result<Option<ResolvedTelemetry>, BrokerdError> {
-    Ok(config::load(config_path, uid).await?.telemetry)
+pub struct Startup {
+    config_path: PathBuf,
+    pub config: Result<ResolvedConfig, ConfigError>,
 }
 
-pub async fn refused_config_telemetry(
-    config_path: impl AsRef<Path>,
-    uid: u32,
-) -> Result<Option<ResolvedTelemetry>, BrokerdError> {
-    Ok(config::load_telemetry(config_path, uid).await?)
+impl Startup {
+    pub async fn load(
+        config_path: PathBuf,
+    ) -> (Self, Result<Option<ResolvedTelemetry>, ConfigError>) {
+        let before = SettingsFiles::read(&config_path, current_uid()).await;
+        let startup = Self::settings(config_path).await;
+        let telemetry = match &startup.config {
+            Ok(config) => Ok(config.telemetry.clone()),
+            Err(refused) => match startup.refused_telemetry(before).await {
+                Err(error) if error_chain(&error) == error_chain(refused) => Ok(None),
+                selected => selected,
+            },
+        };
+        (startup, telemetry)
+    }
+
+    async fn refused_telemetry(
+        &self,
+        before: Result<SettingsFiles, ConfigError>,
+    ) -> Result<Option<ResolvedTelemetry>, ConfigError> {
+        let after = SettingsFiles::read(&self.config_path, current_uid()).await?;
+        // Files that changed around the load may not be the ones it refused.
+        if before.is_ok_and(|before| before == after) {
+            after.telemetry()
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn settings(config_path: PathBuf) -> Self {
+        let config = config::load(&config_path, current_uid()).await;
+        Self {
+            config_path,
+            config,
+        }
+    }
+
+    pub async fn run<F>(self, shutdown: F, deadline: ShutdownDeadline) -> Result<(), BrokerdError>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        self.serve(shutdown, deadline, lock_watch::POLL).await
+    }
+
+    async fn serve<F>(
+        self,
+        shutdown: F,
+        deadline: ShutdownDeadline,
+        poll: Duration,
+    ) -> Result<(), BrokerdError>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        serve_with_reload(self, shutdown, deadline, poll, |lock, uid| {
+            lock.map(|lock| self_reload::watch_lock(lock, uid, poll))
+        })
+        .await
+    }
 }
 
 pub async fn run<F>(
@@ -181,26 +232,14 @@ pub async fn run<F>(
 where
     F: Future<Output = ()> + Send,
 {
-    serve(config_path, shutdown, deadline, lock_watch::POLL).await
-}
-
-async fn serve<F>(
-    config_path: impl AsRef<Path>,
-    shutdown: F,
-    deadline: ShutdownDeadline,
-    poll: Duration,
-) -> Result<(), BrokerdError>
-where
-    F: Future<Output = ()> + Send,
-{
-    serve_with_reload(config_path, shutdown, deadline, poll, |lock, uid| {
-        lock.map(|lock| self_reload::watch_lock(lock, uid, poll))
-    })
-    .await
+    Startup::settings(config_path.as_ref().to_path_buf())
+        .await
+        .run(shutdown, deadline)
+        .await
 }
 
 async fn serve_with_reload<F, S, R>(
-    config_path: impl AsRef<Path>,
+    startup: Startup,
     shutdown: F,
     deadline: ShutdownDeadline,
     poll: Duration,
@@ -212,7 +251,12 @@ where
     R: Future<Output = self_reload::BrokerStop> + Send + 'static,
 {
     let fd_limits = raise_nofile_limit();
-    let (candidate, report) = load_candidate(config_path.as_ref(), Mode::Boot).await;
+    let Startup {
+        config_path,
+        config,
+    } = startup;
+    let loaded = config.map(|config| (config, None));
+    let (candidate, report) = prepare_candidate(loaded, Mode::Boot).await;
     for warning in &report.warnings {
         warning.log();
     }
@@ -237,10 +281,7 @@ where
     let socket_path = candidate.socket_path.clone();
     let provider_lock = candidate.provider_lock.clone();
     let storage = candidate.storage.clone();
-    let coordination = Arc::new(Coordination::new(
-        config_path.as_ref().to_path_buf(),
-        candidate,
-    ));
+    let coordination = Arc::new(Coordination::new(config_path, candidate));
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
     let open_connections = server.open_connections();
@@ -807,11 +848,28 @@ impl Coordination {
     }
 }
 
+async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, CheckReport) {
+    let load_mode = match mode {
+        Mode::Boot => LoadMode::Boot,
+        Mode::Reload(active) => LoadMode::Reload {
+            locked_providers: active.locked_providers.as_deref(),
+            provider_lock: active.provider_lock.as_ref(),
+        },
+        Mode::Check { .. } => LoadMode::Check,
+        Mode::Diff | Mode::Access => LoadMode::Diff,
+    };
+    let loaded = config::load_in(config_path, current_uid(), load_mode).await;
+    prepare_candidate(loaded, mode).await
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "independent validation stages aggregate failures before preparing a candidate"
 )]
-async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, CheckReport) {
+async fn prepare_candidate(
+    loaded: Result<(ResolvedConfig, Option<ConfigError>), ConfigError>,
+    mode: Mode<'_>,
+) -> (Option<Loaded>, CheckReport) {
     let mut report = CheckReport {
         materialized: match &mode {
             Mode::Check { materialized, .. } => *materialized,
@@ -842,15 +900,6 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             }
         }
     }
-    let load_mode = match mode {
-        Mode::Boot => LoadMode::Boot,
-        Mode::Reload(active) => LoadMode::Reload {
-            locked_providers: active.locked_providers.as_deref(),
-            provider_lock: active.provider_lock.as_ref(),
-        },
-        Mode::Check { .. } => LoadMode::Check,
-        Mode::Diff | Mode::Access => LoadMode::Diff,
-    };
     let essential = match &mode {
         Mode::Check {
             workflows: Some(directory),
@@ -865,7 +914,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access => None,
     };
     let mut provider_lock_file = None;
-    let Some(mut config) = (match config::load_in(config_path, uid, load_mode).await {
+    let Some(mut config) = (match loaded {
         Ok((config, refusal)) => {
             report.problems.extend(refusal.map(BrokerdError::from));
             report.private_sources.extend(

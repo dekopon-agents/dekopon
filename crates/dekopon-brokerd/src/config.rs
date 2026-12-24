@@ -979,59 +979,79 @@ struct TelemetrySection {
     telemetry: Option<TelemetryConfig>,
 }
 
-pub async fn load_telemetry(
-    path: impl AsRef<Path>,
-    expected_uid: u32,
-) -> Result<Option<ResolvedTelemetry>, ConfigError> {
-    let path = absolute(path.as_ref())?;
-    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-        let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-        let section =
-            decode_refusal::decode::<TelemetrySection>(&bytes).map_err(|(error, place)| {
-                match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
-                    Ok(_) => ConfigError::refused(&path, error, Some(&place)),
-                    Err(error) => ConfigError::refused(&path, error, None),
-                }
-            })?;
-        return section
-            .telemetry
-            .as_ref()
-            .map(TelemetryConfig::resolve)
-            .transpose();
+#[derive(Eq, PartialEq)]
+pub(crate) enum SettingsFiles {
+    One { file: PathBuf, bytes: Vec<u8> },
+    Folder(Vec<(PathBuf, Vec<u8>)>),
+}
+
+impl SettingsFiles {
+    pub(crate) async fn read(path: &Path, expected_uid: u32) -> Result<Self, ConfigError> {
+        let path = absolute(path)?;
+        if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+            let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
+            return Ok(Self::One { file: path, bytes });
+        }
+        let projection = Projection::is_root(&path)
+            .then(|| resolve_directory_projection(&path, expected_uid))
+            .transpose()?;
+        let folder = ConfigFolder::scan(&path, projection.as_ref(), expected_uid)?;
+        let mut files = Vec::with_capacity(folder.fragments.len());
+        for file in folder.fragments {
+            let bytes = read_owner_only(&file, folder.owner, HARD_MAX_CONFIG_BYTES).await?;
+            files.push((file, bytes));
+        }
+        if let Some(mount) = projection {
+            mount.confirm()?;
+        }
+        Ok(Self::Folder(files))
     }
-    let projection = Projection::is_root(&path)
-        .then(|| resolve_directory_projection(&path, expected_uid))
-        .transpose()?;
-    let folder = ConfigFolder::scan(&path, projection.as_ref(), expected_uid)?;
-    let mut sections = Vec::new();
+
     // The exporter's credentials come from the environment, so a guess at which collector was
     // meant could hand them to the wrong one.
-    for file in folder.fragments {
-        let bytes = read_owner_only(&file, folder.owner, HARD_MAX_CONFIG_BYTES).await?;
-        let mut document = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
-            .map_err(|error| ConfigError::refused(&file, error, None))?;
-        let known = |key: &serde_yaml::Value| key.as_str().and_then(known_key).is_some();
-        if !document.keys().all(known) {
-            return Ok(None);
+    pub(crate) fn telemetry(self) -> Result<Option<ResolvedTelemetry>, ConfigError> {
+        let files = match self {
+            Self::One { file, bytes } => {
+                let section = decode_refusal::decode::<TelemetrySection>(&bytes).map_err(
+                    |(error, place)| match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
+                        Ok(_) => ConfigError::refused(&file, error, Some(&place)),
+                        Err(error) => ConfigError::refused(&file, error, None),
+                    },
+                )?;
+                return section
+                    .telemetry
+                    .as_ref()
+                    .map(TelemetryConfig::resolve)
+                    .transpose();
+            }
+            Self::Folder(files) => files,
+        };
+        let mut sections = Vec::new();
+        for (file, bytes) in files {
+            let document = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
+                .map_err(|error| ConfigError::refused(&file, error, None))?;
+            for (key, section) in document {
+                match key.as_str().and_then(known_key) {
+                    None => return Ok(None),
+                    Some("telemetry") => sections.push((file.clone(), section)),
+                    Some(_) => {}
+                }
+            }
         }
-        sections.extend(document.remove("telemetry").map(|section| (file, section)));
+        let Ok([(file, section)]) = <[_; 1]>::try_from(sections) else {
+            return Ok(None);
+        };
+        serde_yaml::from_value::<Option<TelemetryConfig>>(section)
+            .map_err(|error| ConfigError::Decode {
+                file,
+                line: None,
+                column: None,
+                refusal: DecodeRefusal::under("telemetry", &error),
+            })?
+            .as_ref()
+            .map(TelemetryConfig::resolve)
+            .transpose()
     }
-    if let Some(mount) = projection {
-        mount.confirm()?;
-    }
-    let Ok([(file, section)]) = <[_; 1]>::try_from(sections) else {
-        return Ok(None);
-    };
-    serde_yaml::from_value::<Option<TelemetryConfig>>(section)
-        .map_err(|error| ConfigError::Decode {
-            file,
-            line: None,
-            column: None,
-            refusal: DecodeRefusal::under("telemetry", &error),
-        })?
-        .as_ref()
-        .map(TelemetryConfig::resolve)
-        .transpose()
 }
 
 const MERGE_RULES: MergeRules = MergeRules {
