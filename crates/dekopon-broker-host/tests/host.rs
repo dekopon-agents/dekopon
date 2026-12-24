@@ -2369,6 +2369,7 @@ async fn real_guest_streams_one_and_five_eight_mib_assets_and_attaches_a_read_on
             sends_remaining: 0,
             streams: piped.streams,
             cancel: None,
+            allowance: Default::default(),
             upcalls: None,
             hold: None,
         };

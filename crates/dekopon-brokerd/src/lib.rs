@@ -234,6 +234,7 @@ where
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
     let open_connections = server.open_connections();
+    let allowance = server.call_allowance();
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
     coordination.active().ready.policy_loaded();
     tracing::info!(event = "broker_started", "broker.started");
@@ -250,6 +251,7 @@ where
                 &mut reload,
                 open_connections,
                 limits.shutdown_grace,
+                &allowance,
             ) => reload_stop = ended,
         }
         deadline.start(limits.shutdown_grace);
@@ -1142,6 +1144,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         frame: frame_limits,
         max_connections: config.server_limits.max_connections,
         shutdown_grace: config.server_limits.shutdown_grace(),
+        call_allowance: config.call_allowance,
     };
     let socket_path = std::mem::take(&mut config.socket_path);
     let provider_lock = config.provider_lock.take();
@@ -2529,6 +2532,8 @@ mod control_reload_tests;
 mod credential_tests;
 #[cfg(test)]
 mod reload_tests;
+#[cfg(test)]
+mod stopping_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

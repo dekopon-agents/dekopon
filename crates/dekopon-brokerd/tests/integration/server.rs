@@ -319,6 +319,7 @@ fn server_limits() -> ServerLimits {
         },
         max_connections: 4,
         shutdown_grace: Duration::from_secs(2),
+        call_allowance: Duration::from_millis(500),
     }
 }
 
@@ -2330,6 +2331,56 @@ async fn gateway_hangup_mid_upcall() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_broker_answers_a_call_still_waiting_on_its_script() {
+    for (trap, error) in [(false, "broker-stopping"), (true, "provider-trap")] {
+        let id = format!("invoke-stopping-upcall-{trap}");
+        let SpawnBroker {
+            socket,
+            shutdown,
+            server,
+            _directory,
+            _component,
+        } = SpawnBroker::start(&format!("broker-stopping-upcall-{trap}"), 4).await;
+        let client = BrokerClient::new(&socket, current_uid(), server_limits().frame).unwrap();
+        let mut invocation = request(&id);
+        invocation.input = json!({"trap": trap});
+        let mut broker = Some((shutdown, server));
+        let result = client
+            .invoke(
+                Some(session()),
+                invocation,
+                Default::default(),
+                async |upcall| {
+                    use std::io::Write as _;
+                    let (shutdown, server) = broker.take().expect("one upcall");
+                    let mut stdout = std::os::unix::net::UnixStream::from(upcall.streams.stdout);
+                    if trap {
+                        stdout.write_all(b"x").unwrap();
+                    }
+                    shutdown.send(()).unwrap();
+                    server
+                        .await
+                        .unwrap()
+                        .expect("the script does not hold the broker up");
+                    dekopon_broker_protocol::UpcallExit {
+                        status: 0,
+                        stderr: String::new(),
+                        usage: ChildUsage::default(),
+                    }
+                },
+            )
+            .await
+            .expect("the answer outlives the broker")
+            .result;
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.error.as_deref(), Some(error));
+        let records = audit_records(("invocation.id", &id));
+        assert_eq!(records.len(), 2, "one decision and one outcome");
+        assert_eq!(records[1].field("error"), Some(error));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn capacity_exhausted_frame() {
     let broker = SpawnBroker::start("broker-capacity-frame", 1).await;
     let mut parent = broker.invoke("invoke-holds-the-permit", json!({})).await;
@@ -2454,6 +2505,7 @@ async fn a_connection_outliving_the_shutdown_deadline_fails_the_drain_at_that_de
         },
         max_connections: 4,
         shutdown_grace: Duration::from_millis(200),
+        call_allowance: Duration::MAX,
     };
     let deadline = ShutdownDeadline::default();
     let server = BrokerServer::new(broker, identities, limits)
@@ -3516,6 +3568,56 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
 
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_broker_discards_a_held_write_and_answers_its_caller() {
+    use dekopon_broker_protocol::{HeldWrite, RunOutcome, RunReply};
+
+    dekopon_broker_host::enable_test_component_memoization();
+    let served = serve_workspace(
+        workspace_component::Writes::Staged,
+        dekopon_capability::StorageInterface::Workspace,
+    )
+    .await;
+    let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reply = served
+        .client
+        .run_reply(
+            Some(served.claim),
+            dekopon_broker_protocol::RunRequest {
+                invocation: "stopping-held".parse().unwrap(),
+                trace_parent: TRACE_PARENT.parse().unwrap(),
+                word: workspace_component::WORD.to_owned(),
+                argv: Vec::new(),
+            },
+            dekopon_broker_protocol::InvokeAssets {
+                streams: Some(dekopon_broker_protocol::Streams {
+                    stdin: None,
+                    stdout: stdout.into(),
+                }),
+                ..Default::default()
+            },
+            true,
+            async |_upcall| unreachable!(),
+        )
+        .await
+        .unwrap();
+    let RunReply::Held(held) = reply else {
+        panic!("expected a held write");
+    };
+    served.stop.send(()).unwrap();
+    served
+        .task
+        .await
+        .unwrap()
+        .expect("a held write does not hold the broker up");
+    let RunOutcome::Invoked { result, .. } = held.settle(HeldWrite::Commit).await.unwrap().outcome
+    else {
+        panic!("expected the invocation's outcome");
+    };
+    assert_eq!(result.error.as_deref(), Some("broker-stopping"));
+    assert!(published(&served.root).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

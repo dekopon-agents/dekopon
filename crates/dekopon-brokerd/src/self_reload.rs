@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use dekopon_broker_host::CallAllowance;
 use dekopon_core::TaskOutcome;
 use tokio::{
     sync::watch,
@@ -29,10 +30,12 @@ pub(crate) async fn reload_ended(
     task: &mut JoinSet<BrokerStop>,
     open_connections: watch::Receiver<usize>,
     idle_bound: Duration,
+    allowance: &CallAllowance,
 ) -> Result<(), BrokerdError> {
     match task.join_next().await {
         None => std::future::pending().await,
         Some(Ok(BrokerStop::LockChanged)) => {
+            allowance.start();
             wait_until_idle(open_connections, idle_bound).await;
             Ok(())
         }

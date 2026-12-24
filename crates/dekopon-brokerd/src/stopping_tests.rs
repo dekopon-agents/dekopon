@@ -1,0 +1,303 @@
+use std::time::Duration;
+
+use dekopon_broker_protocol::{
+    Attestation, BrokerClient, FrameLimits, InvocationOutcome, InvokeAssets, Streams,
+};
+use dekopon_capability::InvocationResult;
+use dekopon_test_support::CaptureLayer;
+use serde_json::json;
+use tokio::{io::AsyncReadExt as _, net::TcpListener, sync::oneshot, time::Instant};
+use tracing_subscriber::prelude::*;
+
+use crate::{
+    config, current_uid,
+    tests::{
+        ManagedBroker, POLICIES, WORKFLOW_POLICIES, answered, connect, generation_invocation,
+        logged, stopped_within, write_config, write_owner_only,
+    },
+};
+
+const ALLOWANCE: Duration = Duration::from_secs(1);
+
+type Call = tokio::task::JoinHandle<InvocationResult>;
+
+fn edit(broker: &ManagedBroker, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut document = serde_json::from_slice(&std::fs::read(broker.config()).unwrap()).unwrap();
+    change(&mut document);
+    write_config(&broker.config(), &document);
+}
+
+async fn silent_server(grace: Duration) -> (ManagedBroker, TcpListener) {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = server.local_addr().unwrap().to_string();
+    let broker = ManagedBroker::of("http-probe");
+    write_owner_only(
+        &broker.directory.path().join("policies.cedar"),
+        format!("{POLICIES}{WORKFLOW_POLICIES}").as_bytes(),
+    );
+    edit(&broker, |document| {
+        document["identities"] = json!([{
+            "uid": current_uid(),
+            "principal": "gateway",
+            "actor": {"type": "service", "principal": "gateway"},
+            "attestor": {"namespaces": ["drn:slack:*:t0123abc:*"]}
+        }]);
+        document["hostLimits"] = json!({"maxTimeoutMs": 1_800_000});
+        document["serverLimits"] =
+            json!({"shutdownGraceMs": grace.as_millis() as u64, "ioTimeoutMs": 500});
+        document["capabilities"] = json!({"http-probe": {
+            "constraints": {"timeoutMs": 1_800_000, "http": {
+                "allowedHosts": [authority], "allowPlaintextLoopback": true,
+                "allowedMethods": ["GET"], "maxRequests": 1,
+                "maxRequestBytes": 1024, "maxResponseBytes": 1024
+            }},
+            "capabilities": {"http-probe.fetch": {}}
+        }});
+    });
+    broker.publish_lock('1');
+    (broker, server)
+}
+
+fn client(broker: &ManagedBroker) -> BrokerClient {
+    BrokerClient::new(broker.socket(), current_uid(), FrameLimits::default()).unwrap()
+}
+
+fn claim() -> Attestation {
+    Attestation::for_subject(
+        dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u9xyz".parse().unwrap())
+            .unwrap(),
+        "chat-agent".parse().unwrap(),
+    )
+}
+
+async fn fetch(
+    broker: &ManagedBroker,
+    server: &TcpListener,
+    id: &str,
+) -> (Call, tokio::net::TcpStream) {
+    let client = client(broker);
+    let mut request = generation_invocation(id, false);
+    request.capability = "http-probe.fetch".parse().unwrap();
+    request.input = json!({
+        "method": "GET",
+        "uri": format!("http://{}/", server.local_addr().unwrap())
+    });
+    let call = tokio::spawn(async move {
+        client
+            .invoke(
+                Some(claim()),
+                request,
+                InvokeAssets::default(),
+                async |_| unreachable!(),
+            )
+            .await
+            .expect("the broker answers the call it ended")
+            .result
+    });
+    let (held, _) = tokio::time::timeout(Duration::from_secs(30), server.accept())
+        .await
+        .expect("the call reaches the server")
+        .unwrap();
+    (call, held)
+}
+
+fn outcomes(capture: &CaptureLayer, id: &str) -> Vec<Option<String>> {
+    capture
+        .events_where(
+            "dekopon_broker::audit",
+            &[("audit.event", "broker.execution"), ("invocation.id", id)],
+        )
+        .iter()
+        .map(|record| record.field("error").map(str::to_owned))
+        .collect()
+}
+
+fn assert_ended(capture: &CaptureLayer, id: &str, result: &InvocationResult) {
+    assert_eq!(result.outcome, InvocationOutcome::Failed);
+    assert_eq!(result.error.as_deref(), Some("broker-stopping"));
+    assert_eq!(
+        result.detail.as_ref().unwrap().message,
+        "The broker is restarting and ended this command. Part of it may have happened, so check before you run it again."
+    );
+    assert_eq!(outcomes(capture, id), [Some("broker-stopping".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_stop_signal_ends_a_call_far_longer_than_the_grace_and_tells_its_caller() {
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (broker, server) = silent_server(Duration::from_secs(2)).await;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = broker.serve(async { drop(stopped.await) });
+    broker.ready(&task).await;
+    let (call, _held) = fetch(&broker, &server, "never-answered").await;
+
+    stop.send(()).unwrap();
+    assert_ended(&capture, "never-answered", &call.await.unwrap());
+    stopped_within(task)
+        .await
+        .expect("the drain finishes inside the grace");
+}
+
+#[tokio::test]
+async fn a_changed_lock_ends_a_long_call_while_new_calls_get_an_answer_and_a_whole_allowance() {
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (broker, server) = silent_server(Duration::from_secs(2)).await;
+    let task = broker.serve(std::future::pending());
+    broker.ready(&task).await;
+    let (open, _held) = fetch(&broker, &server, "open").await;
+
+    broker.publish_lock('2');
+    logged(&capture, "broker_provider_lock_changed").await;
+    answered(connect(&broker).await).await;
+    assert!(!open.is_finished(), "the open call has allowance left");
+    tokio::time::sleep(ALLOWANCE / 4).await;
+    let begun = Instant::now();
+    let (late, _also_held) = fetch(&broker, &server, "late").await;
+
+    assert_ended(&capture, "open", &open.await.unwrap());
+    assert_ended(&capture, "late", &late.await.unwrap());
+    assert!(
+        begun.elapsed() >= ALLOWANCE,
+        "a later call counts from its own start"
+    );
+    stopped_within(task).await.expect("an idle broker stops");
+    let stop = logged(&capture, "broker_provider_lock_stop").await;
+    assert_eq!(stop.field("idle"), Some("true"));
+}
+
+#[tokio::test]
+async fn a_call_with_allowance_left_finishes_after_a_stop_signal_or_a_changed_lock() {
+    use tokio::io::AsyncWriteExt as _;
+
+    for lock_changed in [false, true] {
+        let capture = CaptureLayer::new();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let broker = ManagedBroker::gateway();
+        broker.publish_lock('1');
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = broker.serve(async { drop(stopped.await) });
+        broker.ready(&task).await;
+        let (stdin, mut input) = tokio::net::UnixStream::pair().unwrap();
+        let (stdout, mut output) = tokio::net::UnixStream::pair().unwrap();
+        let assets = InvokeAssets {
+            streams: Some(Streams {
+                stdin: Some(stdin.into_std().unwrap().into()),
+                stdout: stdout.into_std().unwrap().into(),
+            }),
+            ..InvokeAssets::default()
+        };
+        let client = client(&broker);
+        let call = tokio::spawn(async move {
+            client
+                .invoke(
+                    Some(claim()),
+                    generation_invocation("in-time", true),
+                    assets,
+                    async |_| unreachable!(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while capture
+                .events_where("dekopon_broker::audit", &[("invocation.id", "in-time")])
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the call is admitted");
+
+        if lock_changed {
+            broker.publish_lock('2');
+            logged(&capture, "broker_provider_lock_changed").await;
+        } else {
+            stop.send(()).unwrap();
+        }
+        input.write_all(b"hello").await.unwrap();
+        drop(input);
+        let mut text = String::new();
+        output.read_to_string(&mut text).await.unwrap();
+        let result = call.await.unwrap().expect("the answer arrives").result;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        assert!(text.contains("HELLO"), "{text}");
+        assert_eq!(outcomes(&capture, "in-time"), [None]);
+        stopped_within(task).await.expect("clean stop");
+    }
+}
+
+#[tokio::test]
+async fn a_hang_up_ends_a_never_answered_call_and_leaves_nothing_to_wait_for() {
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (broker, server) = silent_server(Duration::from_secs(120)).await;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = broker.serve(async { drop(stopped.await) });
+    broker.ready(&task).await;
+    let (call, _held) = fetch(&broker, &server, "hung-up").await;
+
+    call.abort();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while outcomes(&capture, "hung-up").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the call ends with its caller");
+    assert_eq!(
+        outcomes(&capture, "hung-up"),
+        [Some("peer-disconnected".to_owned())]
+    );
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("no call is left to hold the broker up")
+        .unwrap()
+        .expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_grace_must_exceed_the_time_set_aside_and_not_the_longest_call() {
+    let broker = ManagedBroker::new();
+    broker.publish_lock('1');
+    for (storage, set_aside) in [(false, 1_000), (true, 1_700)] {
+        for grace in [set_aside, set_aside + 1] {
+            edit(&broker, |document| {
+                document["hostLimits"] = json!({"maxTimeoutMs": 1_800_000});
+                document["serverLimits"] = json!({"shutdownGraceMs": grace, "ioTimeoutMs": 500});
+                if storage {
+                    let mut limits = serde_json::to_value(dekopon_storage_host::StorageLimits {
+                        lock_timeout_ms: 300,
+                        finalization_budget_ms: 400,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    limits["rootPath"] = json!("storage");
+                    document["storage"] = limits;
+                }
+            });
+            match config::load(broker.config(), current_uid()).await {
+                Ok(resolved) => {
+                    assert_eq!(
+                        resolved.call_allowance,
+                        Duration::from_millis(grace - set_aside)
+                    );
+                    assert!(grace > set_aside);
+                }
+                Err(error) => {
+                    assert!(
+                        matches!(error, config::ConfigError::ShortShutdownGrace),
+                        "{error}"
+                    );
+                    assert_eq!(grace, set_aside);
+                }
+            }
+        }
+    }
+}

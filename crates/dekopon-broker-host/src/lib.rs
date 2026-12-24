@@ -45,6 +45,7 @@ use tracing::Instrument as _;
 use wasmtime::component::{HasSelf, Linker};
 use wasmtime::{Engine, Store};
 
+mod allowance;
 pub mod asset;
 mod clock;
 mod cwasm;
@@ -66,6 +67,7 @@ mod stdio;
 mod stop;
 mod storage;
 mod test_component_memo;
+pub use allowance::CallAllowance;
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
@@ -1438,7 +1440,11 @@ impl BrokerWasmProvider {
             ),
             SettingsState::invoke(settings),
         )?;
-        let cancel = assets.cancel.take();
+        let mut end = CallEnd {
+            peer_gone: assets.cancel.take(),
+            allowance: std::mem::take(&mut assets.allowance),
+            ..CallEnd::default()
+        };
         let hold = assets.hold.take();
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
@@ -1477,7 +1483,7 @@ impl BrokerWasmProvider {
                 reused,
                 constraints,
                 operation_timeout,
-                cancel,
+                &mut end,
             )
             .await;
         executed = executed
@@ -1526,12 +1532,15 @@ impl BrokerWasmProvider {
             && let Some(hold) = hold
             && data.storage.holds_commits()
         {
-            match dekopon_concurrency::wait(
-                "broker.held_commit",
-                hold.wait(usage, clock.remaining(operation_timeout, started)),
-            )
-            .await
-            {
+            let settled = tokio::select! {
+                biased;
+                settled = dekopon_concurrency::wait(
+                    "broker.held_commit",
+                    hold.wait(usage, clock.remaining(operation_timeout, started)),
+                ) => settled,
+                error = end.reached() => storage::Settled::Ended(error),
+            };
+            match settled {
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {
                     commit = false;
@@ -1539,6 +1548,10 @@ impl BrokerWasmProvider {
                 storage::Settled::Gone => {
                     commit = false;
                     executed = Err(BrokerHostError::PeerDisconnected);
+                }
+                storage::Settled::Ended(error) => {
+                    commit = false;
+                    executed = Err(error);
                 }
                 storage::Settled::Expired => {
                     commit = false;
@@ -1557,6 +1570,7 @@ impl BrokerWasmProvider {
             Err(BrokerHostError::ProviderFailure { .. }) => "provider-error",
             Err(BrokerHostError::Timeout { .. }) => "timeout",
             Err(BrokerHostError::PeerDisconnected) => "peer-disconnected",
+            Err(BrokerHostError::BrokerStopping) => "broker-stopping",
             Err(BrokerHostError::MemoryBudgetExhausted { .. }) => "host-memory-budget",
             Err(error) if error.is_fuel_exhausted() => "fuel-exhausted",
             Err(BrokerHostError::Invoke { .. }) => "trap",
@@ -1596,7 +1610,7 @@ impl BrokerWasmProvider {
         reused: Option<&DerivedAsset>,
         constraints: &ExecutionConstraints,
         operation_timeout: Duration,
-        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        end: &mut CallEnd,
     ) -> Result<u8, BrokerHostError> {
         let clock = store.data().stdio.clock.clone();
         let operation = async {
@@ -1639,18 +1653,11 @@ impl BrokerWasmProvider {
             reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\"; the \
                       Timeout variant already names the operation and the budget it exceeded"
         )]
+        // Polled first, the call's own limit starts no later than its allowance and wins a tie.
         let operation_result = tokio::select! {
+            biased;
             result = clock.run(operation_timeout, operation) => result,
-            () = async {
-                if let Some(signal) = cancel.as_mut() {
-                    loop {
-                        if *signal.borrow_and_update() { break; }
-                        if signal.changed().await.is_err() { std::future::pending::<()>().await; }
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => return Err(BrokerHostError::PeerDisconnected),
+            error = end.reached() => return Err(error),
         }
         .ok_or_else(|| BrokerHostError::Timeout {
             operation: format!("invoke {capability}"),
@@ -1694,6 +1701,32 @@ impl BrokerWasmProvider {
                 Ok(1)
             }
             Err(status) => Ok(status),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CallEnd {
+    peer_gone: Option<tokio::sync::watch::Receiver<bool>>,
+    allowance: CallAllowance,
+    began: Option<tokio::time::Instant>,
+}
+
+impl CallEnd {
+    async fn reached(&mut self) -> BrokerHostError {
+        let began = *self.began.get_or_insert_with(tokio::time::Instant::now);
+        let peer_gone = async {
+            if let Some(signal) = self.peer_gone.as_mut()
+                && signal.wait_for(|gone| *gone).await.is_ok()
+            {
+                return;
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            biased;
+            () = peer_gone => BrokerHostError::PeerDisconnected,
+            () = self.allowance.spent(began) => BrokerHostError::BrokerStopping,
         }
     }
 }
@@ -2617,6 +2650,8 @@ fn invalid_manifest(source: &Path, message: impl Into<String>) -> BrokerHostErro
 pub enum BrokerHostError {
     #[error("broker peer disconnected during invocation")]
     PeerDisconnected,
+    #[error("broker stopped before the invocation finished")]
+    BrokerStopping,
     #[error("over-budget: broker asset disk capacity exhausted")]
     AssetOverBudget,
     #[error("invalid invocation assets")]

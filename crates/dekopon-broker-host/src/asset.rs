@@ -63,6 +63,7 @@ pub struct AssetInputs {
     pub sends_remaining: u8,
     pub streams: Option<dekopon_broker_protocol::Streams>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub allowance: crate::CallAllowance,
     pub upcalls: Option<
         dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
     >,
@@ -2376,6 +2377,7 @@ mod tests {
         let constraints = dekopon_capability::ExecutionConstraints::default();
         let (capture, _guard) = trace_assets();
         {
+            let mut end = crate::CallEnd::default();
             let call = provider.execute_in_store(
                 &mut store,
                 &capability,
@@ -2383,7 +2385,7 @@ mod tests {
                 None,
                 &constraints,
                 Duration::from_secs(5),
-                None,
+                &mut end,
             );
             tokio::pin!(call);
             assert!(
@@ -2424,6 +2426,7 @@ mod tests {
         let capability = "http-probe.fetch".parse().unwrap();
         let constraints = dekopon_capability::ExecutionConstraints::default();
         {
+            let mut end = crate::CallEnd::default();
             let call = provider.execute_in_store(
                 &mut store,
                 &capability,
@@ -2431,7 +2434,7 @@ mod tests {
                 None,
                 &constraints,
                 Duration::from_secs(5),
-                None,
+                &mut end,
             );
             tokio::pin!(call);
             let pause = Duration::from_millis(50);

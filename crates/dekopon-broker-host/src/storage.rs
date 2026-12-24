@@ -62,6 +62,7 @@ pub struct CommitHold {
 pub(crate) enum Settled {
     Write(dekopon_broker_protocol::HeldWrite),
     Gone,
+    Ended(crate::BrokerHostError),
     Expired,
 }
 

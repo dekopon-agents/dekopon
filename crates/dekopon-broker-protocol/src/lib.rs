@@ -2488,6 +2488,7 @@ impl BrokerClient {
         claim: Option<&Attestation>,
         mut upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
     ) -> Result<(BrokerResponse, Vec<OwnedFd>), ClientError> {
+        let mut unsent = None;
         loop {
             let (response, descriptors) = stream
                 .read_frame_when_ready::<ResponseEnvelope>(self.limits)
@@ -2496,7 +2497,7 @@ impl BrokerClient {
                     validate_response_descriptors(&response.response, descriptors.len())?;
                     Ok((response.response, descriptors))
                 })
-                .map_err(response_failure)?;
+                .map_err(|source| response_failure(unsent.take().unwrap_or(source)))?;
             let (parent, script, trace_parent, stdin) = match response {
                 BrokerResponse::Upcall {
                     parent,
@@ -2527,10 +2528,11 @@ impl BrokerClient {
                 streams,
             })
             .await;
-            stream
+            // A broker that ended the call during the script has answered and closed; read it anyway.
+            unsent = stream
                 .write_frame(&RequestEnvelope::upcall_result(exit), &[], self.limits)
                 .await
-                .map_err(response_failure)?;
+                .err();
         }
     }
 

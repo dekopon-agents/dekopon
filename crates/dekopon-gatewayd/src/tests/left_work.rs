@@ -478,6 +478,7 @@ impl Room {
             frame,
             max_connections: 16,
             shutdown_grace: Duration::from_secs(2),
+            call_allowance: Duration::MAX,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(

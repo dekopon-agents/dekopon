@@ -5865,6 +5865,10 @@ fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDet
             detail.code.as_str(),
             &detail.message,
         )),
+        BrokerHostError::BrokerStopping => Some(ProviderFailureDetail::new(
+            "broker-stopping",
+            "The broker is restarting and ended this command. Part of it may have happened, so check before you run it again.",
+        )),
         BrokerHostError::AssetOverBudget => Some(ProviderFailureDetail::new(
             "asset-storage",
             "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space.",
@@ -5901,6 +5905,7 @@ fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::N
     match error {
         BrokerHostError::ProviderFailure { .. } => provider_exit_status(error),
         BrokerHostError::PeerDisconnected
+        | BrokerHostError::BrokerStopping
         | BrokerHostError::AssetOverBudget
         | BrokerHostError::AssetInput { .. }
         | BrokerHostError::NoProviders
@@ -5971,6 +5976,7 @@ fn host_error_is_fault(error: &BrokerHostError) -> bool {
     use dekopon_storage_host::StorageHostError;
     match error {
         BrokerHostError::ProviderFailure { .. }
+        | BrokerHostError::BrokerStopping
         | BrokerHostError::AuthorizationExceedsHostLimit { .. }
         | BrokerHostError::InvalidHttpAuthorization
         | BrokerHostError::InvalidSecretAuthorization { .. }
@@ -6200,6 +6206,7 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::InvalidCommandRun { .. } => "command-rewrite-failed",
         BrokerHostError::Timeout { .. } => "provider-timeout",
         BrokerHostError::PeerDisconnected => "peer-disconnected",
+        BrokerHostError::BrokerStopping => "broker-stopping",
         BrokerHostError::HostCallRejected { reason, .. } => reason.label(),
         BrokerHostError::StorageCallRejected { reason, .. } => match reason {
             StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",
