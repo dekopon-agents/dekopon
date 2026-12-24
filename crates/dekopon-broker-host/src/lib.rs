@@ -67,7 +67,7 @@ mod stdio;
 mod stop;
 mod storage;
 mod test_component_memo;
-pub use allowance::CallAllowance;
+pub use allowance::{CallAllowance, OpenCall};
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
@@ -1441,7 +1441,7 @@ impl BrokerWasmProvider {
         )?;
         let end = CallEnd {
             peer_gone: assets.cancel.take(),
-            allowance: std::mem::take(&mut assets.allowance),
+            call: std::mem::take(&mut assets.call),
         };
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
@@ -1616,7 +1616,6 @@ impl BrokerWasmProvider {
             reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\"; the \
                       Timeout variant already names the operation and the budget it exceeded"
         )]
-        // Polled first, the call's own limit starts no later than its allowance and wins a tie.
         let operation_result = tokio::select! {
             biased;
             result = clock.run(operation_timeout, operation) => result,
@@ -1671,12 +1670,11 @@ impl BrokerWasmProvider {
 #[derive(Default)]
 struct CallEnd {
     peer_gone: Option<tokio::sync::watch::Receiver<bool>>,
-    allowance: CallAllowance,
+    call: OpenCall,
 }
 
 impl CallEnd {
     async fn reached(mut self) -> BrokerHostError {
-        let began = tokio::time::Instant::now();
         let peer_gone = async {
             if let Some(signal) = self.peer_gone.as_mut()
                 && signal.wait_for(|gone| *gone).await.is_ok()
@@ -1688,7 +1686,7 @@ impl CallEnd {
         tokio::select! {
             biased;
             () = peer_gone => BrokerHostError::PeerDisconnected,
-            () = self.allowance.spent(began) => BrokerHostError::BrokerStopping,
+            () = self.call.spent() => BrokerHostError::BrokerStopping,
         }
     }
 }

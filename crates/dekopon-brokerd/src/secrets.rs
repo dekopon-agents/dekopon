@@ -46,6 +46,7 @@ use time::{
 use tokio::{
     fs::OpenOptions,
     io::AsyncReadExt as _,
+    sync::watch,
     time::{Instant, timeout_at},
 };
 use tracing::Instrument as _;
@@ -487,6 +488,7 @@ impl Minted {
 struct MapResolver {
     entries: BTreeMap<SecretDrn, ResolvedEntry>,
     expected_uid: u32,
+    rotations: OnceLock<watch::Sender<()>>,
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -524,6 +526,12 @@ impl ScheduledCatalog {
 
     fn entry(&self, drn: &SecretDrn) -> Option<&ResolvedEntry> {
         self.resolver.as_ref()?.entries.get(drn)
+    }
+
+    pub(crate) fn count_rotations(&self, rotations: &watch::Sender<()>) {
+        if let Some(resolver) = &self.resolver {
+            resolver.rotations.get_or_init(|| rotations.clone());
+        }
     }
 
     pub(crate) fn inherit_record_markers(&self, active: &Self, discarded: &DiscardedRecordMarkers) {
@@ -961,6 +969,7 @@ impl MapResolver {
                     },
                     self.expected_uid,
                     client,
+                    self.rotations.get().map(watch::Sender::subscribe),
                 )
                 .await
             }
@@ -2751,6 +2760,7 @@ async fn validate_map(
     let resolver = Arc::new(MapResolver {
         entries: resolved_entries,
         expected_uid,
+        rotations: OnceLock::new(),
     });
     let dyn_resolver: Arc<dyn SecretResolver> = Arc::<MapResolver>::clone(&resolver);
     let subscriptions = resolver
@@ -3891,6 +3901,7 @@ mod tests {
             MapResolver {
                 entries: std::collections::BTreeMap::new(),
                 expected_uid: uid(),
+                rotations: Default::default(),
             },
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

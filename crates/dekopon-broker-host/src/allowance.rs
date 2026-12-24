@@ -34,13 +34,38 @@ impl CallAllowance {
         });
     }
 
-    pub async fn spent(&self, began: Instant) {
-        let mut stopping = self.stopping.subscribe();
-        let since = match stopping.wait_for(Option::is_some).await {
+    #[must_use]
+    pub fn begin(&self) -> OpenCall {
+        OpenCall {
+            allowance: self.clone(),
+            began: Instant::now(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenCall {
+    allowance: CallAllowance,
+    began: Instant,
+}
+
+impl Default for OpenCall {
+    fn default() -> Self {
+        CallAllowance::default().begin()
+    }
+}
+
+impl OpenCall {
+    pub async fn spent(&self) {
+        let CallAllowance {
+            allowance,
+            stopping,
+        } = &self.allowance;
+        let since = match stopping.subscribe().wait_for(Option::is_some).await {
             Ok(since) => *since,
             Err(_) => None,
         };
-        match since.and_then(|since| since.max(began).checked_add(self.allowance)) {
+        match since.and_then(|since| since.max(self.began).checked_add(*allowance)) {
             Some(end) => sleep_until(end).await,
             None => std::future::pending().await,
         }
@@ -55,21 +80,22 @@ mod tests {
     async fn an_allowance_counts_from_the_first_stop_or_a_later_start() {
         let second = Duration::from_secs(1);
         let allowance = CallAllowance::new(second * 10);
-        let opened = Instant::now();
+        let opened = allowance.begin();
         tokio::time::advance(second * 60).await;
         allowance.start();
         let stopped = Instant::now();
         tokio::time::advance(second * 4).await;
         allowance.start();
-        let late = Instant::now();
-        allowance.spent(opened).await;
+        let begun = Instant::now();
+        let late = allowance.begin();
+        opened.spent().await;
         assert_eq!(stopped.elapsed(), second * 10);
-        allowance.spent(late).await;
-        assert_eq!(late.elapsed(), second * 10);
+        late.spent().await;
+        assert_eq!(begun.elapsed(), second * 10);
 
         let unbounded = CallAllowance::default();
         unbounded.start();
-        tokio::time::timeout(second * 60 * 60, unbounded.spent(opened))
+        tokio::time::timeout(second * 60 * 60, unbounded.begin().spent())
             .await
             .expect_err("an unbounded allowance is never spent");
     }

@@ -614,6 +614,7 @@ enum Loaded {
 struct Coordination {
     config_path: PathBuf,
     loading: dekopon_concurrency::Semaphore<dekopon_concurrency::Backpressure>,
+    rotations: tokio::sync::watch::Sender<()>,
     state: dekopon_concurrency::Mutex<GenerationState>,
 }
 
@@ -668,8 +669,11 @@ impl GenerationState {
 impl Coordination {
     fn new(config_path: PathBuf, active: Candidate) -> Self {
         active.ready.scheduled.log_chatgpt_loads(None);
+        let rotations = tokio::sync::watch::Sender::new(());
+        active.ready.scheduled.count_rotations(&rotations);
         Self {
             config_path,
+            rotations,
             loading: dekopon_concurrency::Semaphore::backpressure("broker.generation_load", 1),
             state: dekopon_concurrency::Mutex::new(
                 "broker.generation",
@@ -701,6 +705,8 @@ impl Coordination {
         for credential in credentials {
             credential.drain().await;
         }
+        // An endpoint may already have spent the old token, so the new one is saved before exit.
+        self.rotations.closed().await;
     }
 
     fn active(&self) -> Arc<Candidate> {
@@ -802,6 +808,7 @@ impl Coordination {
                         &active.ready.scheduled,
                         &state.discarded_record_markers,
                     );
+                    next.ready.scheduled.count_rotations(&self.rotations);
                     let next = Arc::<Candidate>::from(next);
                     state.prepared = Some((uid, active, Arc::clone(&next)));
                     next

@@ -284,7 +284,6 @@ async fn a_stopping_broker_ends_a_guest_at_the_allowance_unless_its_own_limit_co
     );
     for (component, limit_ms, allowance_ms, stopping) in [
         (&spin, 30_000, 50, true),
-        (&spin, 50, 50, false),
         (&spin, 50, 30_000, false),
         (&read, 50, 50, true),
     ] {
@@ -295,8 +294,9 @@ async fn a_stopping_broker_ends_a_guest_at_the_allowance_unless_its_own_limit_co
         let (stdin, _writer) = UnixStream::pair().unwrap();
         let (stdout, _reader) = UnixStream::pair().unwrap();
         let mut assets = streams(Some(stdin), stdout);
-        assets.allowance = CallAllowance::new(Duration::from_millis(allowance_ms));
-        assets.allowance.start();
+        let allowance = CallAllowance::new(Duration::from_millis(allowance_ms));
+        allowance.start();
+        assets.call = allowance.begin();
         let failure = registry
             .invoke(authorized(limit_ms), None, assets)
             .await

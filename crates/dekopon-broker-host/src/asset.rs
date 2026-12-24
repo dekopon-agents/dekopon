@@ -63,7 +63,7 @@ pub struct AssetInputs {
     pub sends_remaining: u8,
     pub streams: Option<dekopon_broker_protocol::Streams>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
-    pub allowance: crate::CallAllowance,
+    pub call: crate::OpenCall,
     pub upcalls: Option<
         dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
     >,

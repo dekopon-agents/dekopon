@@ -11,7 +11,7 @@ use dekopon_broker::{
     AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, OutputSpool, SpoolError,
     WorkspaceCarry,
 };
-use dekopon_broker_host::{CallAllowance, ScriptRequest, UpcallRequest};
+use dekopon_broker_host::{BrokerHostError, CallAllowance, OpenCall, ScriptRequest, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
     ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
@@ -22,8 +22,8 @@ use dekopon_broker_protocol::{
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, SecretDrn, SecretUseProposal,
-    retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, ProviderFailureDetail,
+    SecretDrn, SecretUseProposal, retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
@@ -553,6 +553,7 @@ async fn handle(
             return Err(ConnectionError::InvalidRequest);
         }
     };
+    let call = allowance.begin();
     let management_request = matches!(
         request.request,
         BrokerRequest::ManageSpools { .. }
@@ -765,7 +766,7 @@ async fn handle(
                     }
                 })
                 .collect::<Vec<_>>();
-            let parsed = broker
+            let parsing = broker
                 .run_command(
                     context,
                     peer.attestor.as_ref(),
@@ -776,8 +777,12 @@ async fn handle(
                         .as_ref()
                         .is_some_and(|streams| streams.stdin.is_some()),
                 )
-                .instrument(command_span.clone())
-                .await;
+                .instrument(command_span.clone());
+            let parsed = tokio::select! {
+                biased;
+                parsed = parsing => parsed,
+                () = call.spent() => Err(BrokerHostError::BrokerStopping),
+            };
             match &parsed {
                 Ok(outcome) => {
                     command_span.record("outcome", command_run_outcome(outcome));
@@ -812,7 +817,13 @@ async fn handle(
                 Ok(CommandRunOutcome::Failed { error }) => {
                     return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
                 }
-                Err(error @ dekopon_broker_host::BrokerHostError::UnknownCommandWord { .. }) => {
+                Err(error @ BrokerHostError::BrokerStopping) => {
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
+                    let ProviderFailureDetail { code, message } = dekopon_broker::broker_stopping();
+                    let error = dekopon_broker_protocol::ComponentFailure { code, message };
+                    return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
+                }
+                Err(error @ BrokerHostError::UnknownCommandWord { .. }) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(&mut stream, limits, RunOutcome::NotFound).await;
                 }
@@ -884,7 +895,7 @@ async fn handle(
                         sends_remaining,
                         streams,
                         cancel: Some(signal),
-                        allowance: allowance.clone(),
+                        call: call.clone(),
                         upcalls: Some(upcalls),
                     },
                 )
@@ -894,8 +905,7 @@ async fn handle(
                 secret_use: reported.2.as_ref(),
                 span: &span,
                 limits,
-                allowance: &allowance,
-                began: Instant::now(),
+                call: &call,
             };
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
@@ -949,7 +959,7 @@ async fn handle(
                         sends_remaining,
                         streams,
                         cancel: Some(signal),
-                        allowance: allowance.clone(),
+                        call: call.clone(),
                         upcalls: Some(upcalls),
                     },
                 )
@@ -959,8 +969,7 @@ async fn handle(
                 secret_use: secret_use.as_ref(),
                 span: &span,
                 limits,
-                allowance: &allowance,
-                began: Instant::now(),
+                call: &call,
             };
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
@@ -1029,7 +1038,7 @@ async fn handle(
             );
             adopt_trace_parent(&span, turn.trace_parent);
             match broker
-                .record_delivered_turn(context, peer.attestor.as_ref(), &attestation, turn)
+                .record_delivered_turn(context, peer.attestor.as_ref(), &attestation, turn, call)
                 .instrument(span)
                 .await
             {
@@ -1187,8 +1196,7 @@ struct Upcaller<'a> {
     secret_use: Option<&'a SecretUseProposal>,
     span: &'a tracing::Span,
     limits: FrameLimits,
-    allowance: &'a CallAllowance,
-    began: Instant,
+    call: &'a OpenCall,
 }
 
 fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
@@ -1313,7 +1321,7 @@ impl Upcaller<'_> {
             tokio::select! {
                 received = &mut read => break received,
                 outcome = operation.as_mut(), if finished.is_none() => *finished = Some(outcome),
-                () = self.allowance.spent(self.began), if finished.is_some() => return Ok(()),
+                () = self.call.spent(), if finished.is_some() => return Ok(()),
             }
         };
         let (envelope, descriptors) = received.map_err(UpcallError::Frame)?;

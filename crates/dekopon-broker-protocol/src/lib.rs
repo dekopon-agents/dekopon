@@ -2010,6 +2010,15 @@ pub enum ProtocolError {
     },
 }
 
+impl ProtocolError {
+    fn is_peer_closed(&self) -> bool {
+        matches!(self, Self::Io { source } if matches!(
+            source.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ))
+    }
+}
+
 #[cfg(unix)]
 pub fn workspace_session_key(claim: &Attestation) -> io::Result<String> {
     use ring::digest::{SHA256, digest};
@@ -2354,10 +2363,12 @@ impl BrokerClient {
     ) -> Result<(BrokerResponse, Vec<OwnedFd>), ClientError> {
         let mut unsent = None;
         loop {
-            let (response, descriptors) = stream
-                .read_frame_when_ready::<ResponseEnvelope>(self.limits)
-                .await
-                .and_then(|(response, descriptors)| {
+            let received = match unsent {
+                None => stream.read_frame_when_ready(self.limits).await,
+                Some(_) => stream.read_frame(self.limits).await,
+            };
+            let (response, descriptors) = received
+                .and_then(|(response, descriptors): (ResponseEnvelope, _)| {
                     validate_response_descriptors(&response.response, descriptors.len())?;
                     Ok((response.response, descriptors))
                 })
@@ -2393,10 +2404,14 @@ impl BrokerClient {
             })
             .await;
             // A broker that ended the call during the script has answered and closed; read it anyway.
-            unsent = stream
+            unsent = match stream
                 .write_frame(&RequestEnvelope::upcall_result(exit), &[], self.limits)
                 .await
-                .err();
+            {
+                Ok(()) => None,
+                Err(source) if source.is_peer_closed() => Some(source),
+                Err(source) => return Err(response_failure(source)),
+            };
         }
     }
 
@@ -2775,11 +2790,7 @@ async fn refusal_after_write_failure(
     source: ProtocolError,
     limits: FrameLimits,
 ) -> ClientError {
-    if let ProtocolError::Io { source: error } = &source
-        && matches!(
-            error.kind(),
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-        )
+    if source.is_peer_closed()
         && let Ok((
             ResponseEnvelope {
                 response: BrokerResponse::Error { code, message },

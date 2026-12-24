@@ -2382,6 +2382,92 @@ async fn a_stopping_broker_answers_a_call_still_waiting_on_its_script() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_script_result_too_large_to_send_fails_without_waiting_for_an_answer() {
+    let broker = SpawnBroker::start("broker-oversized-exit", 4).await;
+    let client = BrokerClient::new(&broker.socket, current_uid(), server_limits().frame).unwrap();
+    let call = client.invoke(
+        Some(session()),
+        request("invoke-oversized-exit"),
+        Default::default(),
+        async |_| dekopon_broker_protocol::UpcallExit {
+            status: 0,
+            stderr: "x".repeat(server_limits().frame.max_frame_bytes),
+            usage: ChildUsage::default(),
+        },
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("a broker still waiting for the result has no answer to read");
+    assert!(matches!(
+        result,
+        Err(ClientError::Protocol {
+            source: dekopon_broker_protocol::ProtocolError::FrameTooLarge { .. },
+            ..
+        })
+    ));
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_broker_ends_a_command_line_that_never_finishes_parsing() {
+    use dekopon_broker_protocol::{InvokeAssets, RunOutcome, RunRequest, Streams};
+
+    let SpawnBroker {
+        socket,
+        shutdown,
+        server,
+        _directory,
+        _component,
+    } = SpawnBroker::serve(
+        "broker-stopping-parse",
+        4,
+        parked_component::component(),
+        BrokerHostLimits {
+            max_timeout: Duration::from_secs(60),
+            fuel: u64::MAX,
+            ..BrokerHostLimits::default()
+        },
+        probe_engine(POLICY, ["caller", "cpetersen"]),
+        probe_catalog(),
+    )
+    .await;
+    let client = BrokerClient::new(&socket, current_uid(), server_limits().frame).unwrap();
+    let (stdin, _feeder) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let call = client.run(
+        Some(session()),
+        RunRequest {
+            invocation: "stopping-parse".parse().unwrap(),
+            trace_parent: TRACE_PARENT.parse().unwrap(),
+            word: "probe".to_owned(),
+            argv: Vec::new(),
+        },
+        InvokeAssets {
+            streams: Some(Streams {
+                stdin: Some(stdin.into()),
+                stdout: stdout.into(),
+            }),
+            ..Default::default()
+        },
+        async |_| unreachable!(),
+    );
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shutdown.send(()).unwrap();
+    };
+    let (response, ()) = tokio::join!(call, stop);
+    let outcome = response.expect("the broker answers").outcome;
+    assert!(
+        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"),
+        "{outcome:?}"
+    );
+    server
+        .await
+        .unwrap()
+        .expect("the drain finishes inside the grace");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn capacity_exhausted_frame() {
     let broker = SpawnBroker::start("broker-capacity-frame", 1).await;
     let mut parent = broker.invoke("invoke-holds-the-permit", json!({})).await;

@@ -3250,6 +3250,7 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
             Some(&grant),
             &real.bound_to("console-real-record".parse().expect("id")),
             turn,
+            Default::default(),
         )
         .await
         .expect("record refusal accounted");
@@ -3261,6 +3262,7 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
             Some(&grant),
             &unknown.bound_to("console-real-record".parse().expect("id")),
             unmapped_turn,
+            Default::default(),
         )
         .await
         .expect("unmapped record denial is accounted");

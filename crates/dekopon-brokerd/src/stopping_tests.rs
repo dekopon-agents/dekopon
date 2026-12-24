@@ -17,6 +17,7 @@ use crate::{
     },
 };
 
+const GRACE: Duration = Duration::from_secs(2);
 const ALLOWANCE: Duration = Duration::from_secs(1);
 
 type Call = tokio::task::JoinHandle<InvocationResult>;
@@ -25,6 +26,51 @@ fn edit(broker: &ManagedBroker, change: impl FnOnce(&mut serde_json::Value)) {
     let mut document = serde_json::from_slice(&std::fs::read(broker.config()).unwrap()).unwrap();
     change(&mut document);
     write_config(&broker.config(), &document);
+}
+
+const SECRET: &str = "drn:secret:example/lookup";
+
+fn look_up_from(broker: &ManagedBroker, server: &TcpListener, mut source: serde_json::Value) {
+    let root = broker.directory.path();
+    let authority = server.local_addr().unwrap().to_string();
+    let endpoint = format!("http://{authority}");
+    if source["kind"] == "oauth2Refresh" {
+        source["recordPath"] = json!(root.join("record.json"));
+        source["tokenEndpoint"] = json!(endpoint);
+    } else {
+        source["tokenFile"] = json!(root.join("vault-token"));
+        source["endpoint"] = json!(endpoint);
+    }
+    let map = json!({
+        "apiVersion": crate::SECRET_MAP_API_VERSION,
+        "mapRevision": "fixture",
+        "secrets": [{
+            "drn": SECRET,
+            "source": source,
+            "destinations": [authority],
+            "bindings": [{
+                "id": "lookup", "capabilities": ["http-probe.fetch"], "sink": "httpBearer",
+                "allowedHosts": [authority], "allowedMethods": ["GET"],
+                "allowedPaths": [{"match": "exact", "path": "/"}]
+            }]
+        }]
+    });
+    write_owner_only(&root.join("vault-token"), b"bootstrap");
+    write_owner_only(
+        &root.join("record.json"),
+        json!({
+            "version": 2, "state": "live", "access": "old-access", "refresh": "old-refresh",
+            "expiresAt": 1, "lastRefresh": 0
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    write_owner_only(&root.join("secret-map.yaml"), map.to_string().as_bytes());
+    edit(broker, |document| {
+        document["secretMapPath"] = json!("secret-map.yaml");
+        document["agents"] =
+            json!({"chat-agent": {"credentials": {"http-probe": {"default": [SECRET]}}}});
+    });
 }
 
 async fn silent_server(grace: Duration) -> (ManagedBroker, TcpListener) {
@@ -127,17 +173,85 @@ async fn a_stop_signal_ends_a_call_far_longer_than_the_grace_and_tells_its_calle
     let capture = CaptureLayer::new();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
-    let (broker, server) = silent_server(Duration::from_secs(2)).await;
+    let (broker, server) = silent_server(GRACE).await;
     let (stop, stopped) = oneshot::channel::<()>();
     let task = broker.serve(async { drop(stopped.await) });
     broker.ready(&task).await;
     let (call, _held) = fetch(&broker, &server, "never-answered").await;
 
+    let stopping = Instant::now();
     stop.send(()).unwrap();
     assert_ended(&capture, "never-answered", &call.await.unwrap());
     stopped_within(task)
         .await
         .expect("the drain finishes inside the grace");
+    assert!(stopping.elapsed() < GRACE, "{:?}", stopping.elapsed());
+}
+
+#[tokio::test]
+async fn a_stop_signal_ends_a_call_still_waiting_for_its_secret() {
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (broker, server) = silent_server(GRACE).await;
+    look_up_from(
+        &broker,
+        &server,
+        json!({"kind": "vaultKv2", "mount": "secret", "path": "app", "key": "value"}),
+    );
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = broker.serve(async { drop(stopped.await) });
+    broker.ready(&task).await;
+    let (call, _held) = fetch(&broker, &server, "stalled-lookup").await;
+
+    let stopping = Instant::now();
+    stop.send(()).unwrap();
+    assert_ended(&capture, "stalled-lookup", &call.await.unwrap());
+    stopped_within(task)
+        .await
+        .expect("the drain finishes inside the grace");
+    assert!(stopping.elapsed() < GRACE, "{:?}", stopping.elapsed());
+}
+
+#[tokio::test]
+async fn a_broker_exits_only_once_an_ended_calls_rotated_token_is_saved() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (broker, server) = silent_server(GRACE).await;
+    look_up_from(
+        &broker,
+        &server,
+        json!({"kind": "oauth2Refresh", "clientId": "public-client-id"}),
+    );
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = broker.serve(async { drop(stopped.await) });
+    broker.ready(&task).await;
+    let (call, mut held) = fetch(&broker, &server, "rotating").await;
+
+    stop.send(()).unwrap();
+    assert_ended(&capture, "rotating", &call.await.unwrap());
+    tokio::time::sleep(ALLOWANCE / 4).await;
+    assert!(!task.is_finished(), "the rotation is still open");
+    let body = json!({
+        "access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600
+    })
+    .to_string();
+    held.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    stopped_within(task).await.expect("clean stop");
+    let record = std::fs::read(broker.directory.path().join("record.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["refresh"], "new-refresh");
 }
 
 #[tokio::test]
@@ -145,7 +259,7 @@ async fn a_changed_lock_ends_a_long_call_while_new_calls_get_an_answer_and_a_who
     let capture = CaptureLayer::new();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
-    let (broker, server) = silent_server(Duration::from_secs(2)).await;
+    let (broker, server) = silent_server(GRACE).await;
     let task = broker.serve(std::future::pending());
     broker.ready(&task).await;
     let (open, _held) = fetch(&broker, &server, "open").await;
