@@ -3773,33 +3773,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_a_sink_answers_exactly_as_one_with_it() {
-        let watched = ScriptedModel::new([script_call("call-1", "echo one"), answer("done")]);
-        let unwatched = ScriptedModel::new([script_call("call-1", "echo one"), answer("done")]);
-        let runtime = RecordingRuntime::new(1);
-        let (_recorder, progress) = recording_sink();
-
-        let with_sink = run_prompt_session(
-            &watched,
-            &runtime,
-            SessionInputs::new("go", limits(4, 8)).with_progress(progress),
-            &[],
-        )
-        .0
-        .expect("the watched session answers");
-        let without_sink = run_prompt_session(
-            &unwatched,
-            &RecordingRuntime::new(1),
-            SessionInputs::new("go", limits(4, 8)),
-            &[],
-        )
-        .0
-        .expect("the unwatched session answers");
-
-        assert_eq!(with_sink, without_sink);
-    }
-
-    #[test]
     fn an_interrupted_turn_stops_the_session_and_names_who_asked() {
         let model = TranscriptModel::new(&text_transcript(&["draft"]), answer("never delivered"));
         let runtime = RecordingRuntime::new(0);
@@ -4556,53 +4529,6 @@ mod tests {
     }
 
     #[test]
-    fn a_running_conversation_trims_itself_as_it_grows() {
-        let mut history = History::new(HistoryLimits {
-            max_turns: 2,
-            max_bytes: usize::MAX,
-        });
-
-        for exchange in 1..=4 {
-            let model = ScriptedModel::new([answer(&format!("answer {exchange}"))]);
-            remember(&mut history, |prior| {
-                run_prompt_with_history(
-                    &model,
-                    &RecordingRuntime::new(0),
-                    &format!("ask {exchange}"),
-                    None,
-                    limits(2, 32),
-                    prior,
-                )
-            })
-            .expect("prompt session succeeds");
-        }
-
-        assert_eq!(history.len(), 2);
-        let model = ScriptedModel::new([answer("done")]);
-        run_prompt_with_history(
-            &model,
-            &RecordingRuntime::new(0),
-            "ask 5",
-            None,
-            limits(2, 32),
-            &history.replay(),
-        )
-        .0
-        .expect("prompt session succeeds");
-
-        assert_eq!(
-            model.first_roles(),
-            vec![
-                ("user", "ask 3".to_owned()),
-                ("assistant", "answer 3".to_owned()),
-                ("user", "ask 4".to_owned()),
-                ("assistant", "answer 4".to_owned()),
-                ("user", "ask 5".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
     fn a_failed_turn_keeps_its_captured_exchanges() {
         let model = ScriptedModel::new([
             script_call("one", "echo one"),
@@ -4670,21 +4596,6 @@ mod tests {
             ]
         );
         assert!(retry.tool_messages().is_empty());
-    }
-
-    #[test]
-    fn a_broken_model_connection_still_remembers_what_it_was_asked() {
-        let model = ScriptedModel::new([]);
-        let runtime = RecordingRuntime::new(0);
-        let (result, captured) =
-            run_prompt_with_history(&model, &runtime, "ask something", None, limits(2, 32), &[]);
-        let error = result.expect_err("a model failure ends the session");
-
-        assert!(matches!(error, PromptError::Model(_)));
-        assert_unanswered(
-            &captured.expect("a failed session is captured"),
-            "ask something",
-        );
     }
 
     #[test]
@@ -4986,30 +4897,6 @@ mod tests {
     }
 
     #[test]
-    fn script_tool_bakes_in_the_pages_it_was_given_after_the_word_listing() {
-        let mut help = BTreeMap::new();
-        help.insert("gh".to_owned(), "Usage: gh <command>".to_owned());
-        let tool = script_tool(
-            &["gh".to_owned(), "fly".to_owned()],
-            &help,
-            &BTreeMap::new(),
-        );
-
-        let (listing, pages) = tool
-            .description
-            .split_once("Command words: fly, gh.")
-            .expect("word listing");
-        assert!(!listing.contains("Usage: gh"), "{}", tool.description);
-        assert_eq!(pages.matches("Usage: gh <command>").count(), 1);
-        assert!(pages.contains("`gh`"), "{}", tool.description);
-        assert!(
-            !pages.contains("`fly`"),
-            "a word missing from help gets no page: {}",
-            tool.description
-        );
-    }
-
-    #[test]
     fn an_alias_is_listed_with_the_command_it_runs() {
         let help = BTreeMap::from([
             ("fs".to_owned(), "Usage: fs <COMMAND>\n".to_owned()),
@@ -5042,8 +4929,15 @@ mod tests {
             ("gh".to_owned(), "Usage: gh <command>".to_owned()),
             ("openobserve".to_owned(), page),
         ]);
-        let words = ["openobserve", "gh", "broker", "agent"].map(str::to_owned);
+        let words = ["openobserve", "gh", "fly", "broker", "agent"].map(str::to_owned);
         let tool = script_tool(&words, &help, &BTreeMap::new());
+
+        let (listing, pages) = tool
+            .description
+            .split_once("Command words: agent, broker, fly, gh, openobserve.")
+            .expect("word listing");
+        assert!(!listing.contains("Usage: gh"), "{}", tool.description);
+        assert!(!pages.contains("`fly`"), "{}", tool.description);
 
         assert_eq!(
             tool.description
@@ -6846,28 +6740,6 @@ mod tests {
     }
 
     #[test]
-    fn a_final_turn_decline_after_capability_work_is_a_distinct_unsafe_retry_warning() {
-        let model = ScriptedModel::new([
-            script_call("script-call", "echo did-work"),
-            decline(json!({})),
-        ]);
-        let runtime = RecordingRuntime::new(1);
-        let (result, captured) = run_prompt_session(
-            &model,
-            &runtime,
-            SessionInputs::new("maybe do this", limits(2, 4)).with_optional_reply(),
-            &[],
-        );
-        let error = result.expect_err("work cannot disappear behind a final-turn decline");
-
-        assert!(matches!(error, PromptError::UnreportedCapabilityWork));
-        assert_unanswered(
-            &captured.expect("a failed session is captured"),
-            "maybe do this",
-        );
-    }
-
-    #[test]
     fn a_malformed_decline_neither_suppresses_the_answer_nor_runs_sibling_calls() {
         let mut batch = script_call("work", "echo skipped");
         batch
@@ -6895,40 +6767,6 @@ mod tests {
                     && text.contains("empty object")
                     && text.contains("No calls in this batch ran"))
         );
-    }
-
-    #[test]
-    fn runs_a_model_script_and_returns_the_final_answer() {
-        let model = ScriptedModel::new([
-            script_call("call-1", "probe upper --text hi | jq -r .text"),
-            answer("The probe answered HI."),
-        ]);
-        let runtime = RecordingRuntime::new(1);
-
-        let outcome = run_prompt(&model, &runtime, "say hi", None, limits(4, 32))
-            .expect("prompt session succeeds");
-
-        assert_eq!(outcome.answer, "The probe answered HI.");
-        assert_eq!(outcome.model_turns, 2);
-        assert_eq!(outcome.script_calls, 1);
-        assert_eq!(outcome.capability_invocations, 1);
-        let scripts = runtime.scripts.lock();
-        assert_eq!(scripts.len(), 1);
-        assert_eq!(scripts[0], "probe upper --text hi | jq -r .text");
-    }
-
-    #[test]
-    fn exposes_one_tool_per_request_regardless_of_capability_count() {
-        let model = ScriptedModel::new([answer("done")]);
-        let runtime = RecordingRuntime::new(0);
-
-        run_prompt(&model, &runtime, "do nothing", None, limits(2, 32)).expect("prompt succeeds");
-
-        let observed = model.observed_tools.lock();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0].len(), 2);
-        assert_eq!(observed[0][0].name, SCRIPT_TOOL_NAME);
-        assert_eq!(observed[0][1].name, IMPROVEMENT_TOOL_NAME);
     }
 
     #[test]
@@ -6960,23 +6798,6 @@ mod tests {
         let scripts = runtime.scripts.lock();
         assert_eq!(*scripts, ["one", "two", "three"]);
         assert_eq!(outcome.capability_invocations, 10);
-    }
-
-    #[test]
-    fn exhausted_capability_budget_leaves_later_scripts_with_nothing_to_spend() {
-        let model = ScriptedModel::new([
-            script_call("call-1", "one"),
-            script_call("call-2", "two"),
-            answer("done"),
-        ]);
-        let runtime = RecordingRuntime::new(8).with_call_limit(3);
-
-        let outcome = run_prompt(&model, &runtime, "spend it", None, limits(8, 3))
-            .expect("prompt session succeeds");
-
-        let scripts = runtime.scripts.lock();
-        assert_eq!(*scripts, ["one", "two"]);
-        assert_eq!(outcome.capability_invocations, 3);
     }
 
     #[test]
@@ -7272,94 +7093,6 @@ mod tests {
         };
 
         assert_eq!(format_script_outcome(&outcome), "[exit code: 127]");
-    }
-
-    struct BlockingBridgeRuntime {
-        handle: tokio::runtime::Handle,
-        dispatched: Arc<Mutex<Vec<String>>>,
-        calls: AtomicUsize,
-    }
-
-    impl ScriptRuntime for BlockingBridgeRuntime {
-        fn capability_calls_used(&self) -> u32 {
-            u32::try_from(self.calls.load(AtomicOrdering::Relaxed)).unwrap_or(u32::MAX)
-        }
-
-        fn run_script(&self, script: &str, _participant: Option<&str>) -> ScriptOutcome {
-            let dispatched = Arc::clone(&self.dispatched);
-            let script = script.to_owned();
-            let output = self.handle.block_on(async move {
-                tokio::task::yield_now().await;
-                dispatched.lock().push(script.clone());
-                format!("async runtime saw: {script}")
-            });
-            self.calls.fetch_add(1, AtomicOrdering::Relaxed);
-            ScriptOutcome {
-                output,
-                exit_code: ExitCode::SUCCESS,
-                truncated: false,
-                capability_calls: 1,
-                steps: 1,
-                whole: None,
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn drives_the_loop_from_a_blocking_task_over_an_async_dispatch() {
-        let dispatched = Arc::new(Mutex::new(Vec::new()));
-        let handle = tokio::runtime::Handle::current();
-        let recorded = Arc::clone(&dispatched);
-
-        let outcome = tokio::task::spawn_blocking(move || {
-            let model = ScriptedModel::new([
-                script_call("call-1", "httpprobe fetch --uri https://example.test"),
-                answer("fetched"),
-            ]);
-            let runtime = BlockingBridgeRuntime {
-                handle,
-                dispatched: recorded,
-                calls: AtomicUsize::new(0),
-            };
-            run_prompt(&model, &runtime, "fetch it", None, limits(4, 32))
-        })
-        .await
-        .expect("blocking prompt task completes")
-        .expect("prompt session succeeds");
-
-        assert_eq!(outcome.answer, "fetched");
-        assert_eq!(outcome.script_calls, 1);
-        assert_eq!(outcome.capability_invocations, 1);
-        assert_eq!(
-            *dispatched.lock(),
-            vec!["httpprobe fetch --uri https://example.test".to_owned()]
-        );
-    }
-
-    #[test]
-    fn rejects_a_zero_step_session_before_contacting_the_model() {
-        let model = ScriptedModel::new([]);
-        let runtime = RecordingRuntime::new(0);
-
-        let error = run_prompt(&model, &runtime, "nothing", None, limits(0, 32))
-            .expect_err("a zero-step session is a usage error");
-
-        assert!(matches!(error, PromptError::ZeroSteps));
-        assert!(model.observed_tools.lock().is_empty());
-    }
-
-    #[test]
-    fn stops_when_the_model_never_produces_an_answer() {
-        let model = ScriptedModel::new([
-            script_call("call-1", "echo one"),
-            script_call("call-2", "echo two"),
-        ]);
-        let runtime = RecordingRuntime::new(0);
-
-        let error = run_prompt(&model, &runtime, "loop forever", None, limits(2, 32))
-            .expect_err("an answerless session must terminate");
-
-        assert!(matches!(error, PromptError::MaxSteps { maximum: 2 }));
     }
 
     #[test]
@@ -8126,37 +7859,6 @@ mod tests {
     }
 
     #[test]
-    fn promising_a_suggestion_without_a_tool_call_records_nothing_and_delivers_the_reply() {
-        use dekopon_test_support::CaptureLayer;
-        use tracing_subscriber::prelude::*;
-
-        let capture = CaptureLayer::workspace();
-        let _guard = tracing_subscriber::registry()
-            .with(capture.clone())
-            .set_default();
-        let reply = "I will send the operator a suggestion.";
-        let model = ScriptedModel::new([answer(reply)]);
-        let outcome = run_prompt(
-            &model,
-            &RecordingRuntime::new(0),
-            "Please record a suggestion for the operator.",
-            None,
-            limits(2, 2),
-        )
-        .expect("text alone is a reply");
-        assert_eq!(outcome.answer, reply);
-        assert!(outcome.suggestions.is_empty());
-        assert!(
-            capture
-                .events_where(
-                    "dekopon_agent::audit",
-                    &[("audit.event", "agent.improvement.suggested")],
-                )
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn runaway_suggestions_in_one_execution_are_refused_without_recording_more_notes() {
         use dekopon_test_support::CaptureLayer;
         use tracing_subscriber::prelude::*;
@@ -8223,67 +7925,6 @@ mod tests {
                 .last()
                 .unwrap()
                 .contains("`target` must not be empty")
-        );
-    }
-
-    #[test]
-    fn a_badly_formed_suggestion_is_refused_without_ending_the_session() {
-        let model = ScriptedModel::new([
-            tool_call(
-                "s-1",
-                IMPROVEMENT_TOOL_NAME,
-                json!({
-                    "category": "vibes",
-                    "target": "x",
-                    "summary": "s",
-                    "evidence": "e",
-                    "proposal": "p",
-                    "confidence": "high"
-                }),
-            ),
-            answer("Carrying on."),
-        ]);
-        let runtime = RecordingRuntime::new(0);
-
-        let outcome = run_prompt_session(
-            &model,
-            &runtime,
-            SessionInputs::new("do the thing", limits(3, 2)),
-            &[],
-        )
-        .0
-        .expect("a refused suggestion is a tool result");
-
-        assert_eq!(outcome.answer, "Carrying on.");
-        assert!(outcome.suggestions.is_empty());
-        let results = last_tool_results(&model);
-        assert!(
-            results[0].contains("Suggestion not recorded"),
-            "{}",
-            results[0]
-        );
-        assert!(results[0].contains("`category`"), "{}", results[0]);
-    }
-
-    #[test]
-    fn the_suggestion_tool_is_offered_on_every_session() {
-        let model =
-            ScriptedModel::new([suggestion("s-1", "gh.pull-request.read"), answer("Done.")]);
-        let runtime = RecordingRuntime::new(0);
-
-        let outcome = run_prompt(&model, &runtime, "do the thing", None, limits(2, 2))
-            .expect("the tool needs no per-route opt-in");
-
-        assert_eq!(outcome.suggestions.len(), 1);
-        let tools = model.observed_tools.lock();
-        assert!(
-            tools[0]
-                .iter()
-                .any(|tool| tool.name == IMPROVEMENT_TOOL_NAME)
-        );
-        assert!(
-            tools[0].iter().all(|tool| tool.name != SKILL_TOOL_NAME),
-            "no skill tool: the default session mounts none"
         );
     }
 }

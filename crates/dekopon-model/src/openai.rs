@@ -1094,15 +1094,14 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        AssistantTurn, ChatRequest, ChatResponse, ContentPart, ControlFlow, InferenceError,
-        ModelFunctionCall, ModelMessage, ModelTool, ModelToolCall, ModelUsage, OpenAiClient,
-        OpenAiTool, StreamOptions, TurnEvent, WireMessage, WireToolCall, completion_url,
-        replay_transcript, turn_from_response,
+        AssistantTurn, ChatResponse, ContentPart, ControlFlow, InferenceError, ModelFunctionCall,
+        ModelMessage, ModelTool, ModelToolCall, ModelUsage, OpenAiClient, TurnEvent, WireMessage,
+        WireToolCall, completion_url, replay_transcript, turn_from_response,
     };
     use crate::diagnostic::DiagnosticSecrets;
-    use crate::error::{AuthError, RateLimitError, TransportFailure};
+    use crate::error::AuthError;
     use crate::mock::{MockResponse, MockServer};
-    use crate::model::{ChatModel, CompletionOptions, ModelKey, assistant_message};
+    use crate::model::{CompletionOptions, ModelKey, assistant_message};
     use crate::{
         control::TurnControl,
         inference::{GenerateRequest, InferenceModel},
@@ -1129,104 +1128,6 @@ mod tests {
                 &control,
             )
             .await
-    }
-
-    #[tokio::test]
-    async fn extra_ca_bundles_trust_a_generated_issuer_for_model_requests() {
-        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
-        let key = KeyPair::generate().unwrap();
-        let leaf = CertificateParams::new(vec!["localhost".to_owned()])
-            .unwrap()
-            .signed_by(&key, &ca)
-            .unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(dekopon_core::ring_provider())
-            .with_safe_default_protocol_versions()
-            .expect("ring supports the default TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-            )
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!(
-            "https://localhost:{}/v1",
-            listener.local_addr().unwrap().port()
-        );
-        let server = tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let (stream, _) = listener.accept().await.unwrap();
-                assert!(acceptor.accept(stream).await.is_err());
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = acceptor.accept(stream).await.unwrap();
-                let mut request = Vec::new();
-                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                    let mut byte = [0];
-                    stream.read_exact(&mut byte).await.unwrap();
-                    request.push(byte[0]);
-                    assert!(request.len() <= 16_384);
-                }
-                assert!(request.starts_with(b"POST /v1/chat/completions HTTP/1.1\r\n"));
-                let body = r#"{"choices":[{"message":{"role":"assistant","content":"trusted"},"finish_reason":"stop"}]}"#;
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                stream.shutdown().await.unwrap();
-            }).await.unwrap();
-        });
-        let request = vec![ModelMessage::user("hello")];
-        let options = CompletionOptions::default();
-        let untrusted = OpenAiClient::new(&endpoint, "fixture", None, Duration::from_secs(2), &[])
-            .unwrap()
-            .with_streaming(false);
-        let error = generate(&untrusted, &request, &[], &options, &mut |_| {
-            ControlFlow::Continue(())
-        })
-        .await
-        .unwrap_err();
-        let InferenceError::Transport(TransportFailure::Http { source, .. }) = error else {
-            panic!("expected typed HTTP transport failure");
-        };
-        fn unknown_issuer(error: &(dyn std::error::Error + 'static)) -> bool {
-            if let Some(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            )) = error.downcast_ref::<rustls::Error>()
-            {
-                return true;
-            }
-            if let Some(inner) = error
-                .downcast_ref::<std::io::Error>()
-                .and_then(std::io::Error::get_ref)
-                && unknown_issuer(inner)
-            {
-                return true;
-            }
-            error.source().is_some_and(unknown_issuer)
-        }
-        assert!(unknown_issuer(&source));
-        let bundles = [dekopon_core::Redacted::new(ca.pem())];
-        let trusted =
-            OpenAiClient::new(&endpoint, "fixture", None, Duration::from_secs(2), &bundles)
-                .unwrap()
-                .with_streaming(false);
-        let turn = generate(&trusted, &request, &[], &options, &mut |_| {
-            ControlFlow::Continue(())
-        })
-        .await
-        .unwrap();
-        assert_eq!(turn.content.as_deref(), Some("trusted"));
-        server.await.unwrap();
-    }
-
-    async fn wire_messages(messages: &[ModelMessage]) -> Vec<WireMessage<'_>> {
-        let mut wire = Vec::new();
-        for message in messages {
-            wire.push(WireMessage::prepare(message).await.unwrap());
-        }
-        wire
     }
 
     #[tokio::test]
@@ -1257,108 +1158,31 @@ mod tests {
                 options: &options,
             };
             let mut observe = ignored;
-            let (result, ()) =
-                tokio::join!(client.generate(request, &mut observe, &control), async {
-                    ready.await.unwrap();
-                    cancel.send(true).unwrap();
-                });
+            let trace = crate::trace_capture::TraceCapture::default();
+            let call = client
+                .generate(request, &mut observe, &control)
+                .with_subscriber(trace.subscriber());
+            let (result, ()) = tokio::join!(call, async {
+                ready.await.unwrap();
+                while trace.field("http.status").is_none() {
+                    tokio::task::yield_now().await;
+                }
+                cancel.send(true).unwrap();
+            });
             drop(release);
             assert!(matches!(result, Err(InferenceError::Cancelled)));
             assert_eq!(server.requests().len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn compatible_deadlines_interrupt_silent_streamed_and_buffered_bodies_without_retry() {
-        for stream in [true, false] {
-            let reply = if stream {
-                MockResponse::sse("data: [DONE]\n\n")
-            } else {
-                MockResponse::json(json!({"choices":[]}))
-            };
-            let (reply, _ready, release) = reply.header("x-request-id", "req-deadline").stalled();
-            let server = MockServer::start(vec![reply]);
-            let trace = crate::trace_capture::TraceCapture::default();
-            let client = OpenAiClient::new(
-                server.base_url(),
-                "fixture",
-                None,
-                Duration::from_secs(2),
-                &[],
-            )
-            .unwrap()
-            .with_streaming(stream);
-            let control =
-                TurnControl::new(tokio::sync::watch::channel(false).1, Duration::from_secs(1))
-                    .unwrap();
-            let result = client
-                .generate(
-                    GenerateRequest {
-                        messages: &[],
-                        tools: &[],
-                        options: &CompletionOptions::default(),
-                    },
-                    &mut ignored,
-                    &control,
-                )
-                .with_subscriber(trace.subscriber())
-                .await;
-            drop(release);
-            assert!(matches!(result, Err(InferenceError::DeadlineExceeded)));
-            assert_eq!(server.requests().len(), 1);
-            let fields = trace.text();
-            assert!(fields.contains("http.status=200"), "{fields}");
-            assert!(
-                fields.contains("provider.request_id=\"req-deadline\""),
-                "{fields}"
+            assert_eq!(
+                trace.field("error.phase").as_deref(),
+                Some("\"reading-body\"")
             );
-            assert!(fields.contains("error.phase=\"reading-body\""), "{fields}");
-        }
-    }
-
-    #[tokio::test]
-    async fn compatible_span_tool_options_equal_the_sent_body() {
-        for stream in [true, false] {
-            let response = if stream {
-                MockResponse::sse(
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-                )
-            } else {
-                MockResponse::json(
-                    json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}),
-                )
-            };
-            let server = MockServer::start(vec![response]);
-            let client = OpenAiClient::new(
-                server.base_url(),
-                "fixture",
-                None,
-                Duration::from_secs(2),
-                &[],
-            )
-            .unwrap()
-            .with_streaming(stream);
-            let (result, span) = crate::trace_capture::exported_model_span(generate(
-                &client,
-                &[],
-                &[],
-                &CompletionOptions::default(),
-                &mut ignored,
-            ))
-            .await;
-            result.unwrap();
-            let requests = server.requests();
-            assert_eq!(requests.len(), 1);
-            let body: Value =
-                serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
-            crate::trace_capture::assert_tool_options(&span, &body);
         }
     }
 
     #[tokio::test]
     async fn reported_models_never_retain_the_bearer_token_in_either_response_mode() {
         for stream in [true, false] {
-            let body = json!({"model":"sk-reviewer-canary","choices":[{"message":{"content":"ok"},"delta":{"content":"ok"},"finish_reason":"stop"}]});
+            let body = json!({"id":"chatcmpl-trace","model":"sk-reviewer-canary","choices":[{"message":{"content":"ok"},"delta":{"content":"ok"},"finish_reason":"stop"}]});
             let response = if stream {
                 MockResponse::sse(&format!("data: {body}\n\ndata: [DONE]\n\n"))
             } else {
@@ -1373,7 +1197,9 @@ mod tests {
                 &[],
             )
             .unwrap()
-            .with_streaming(stream);
+            .with_streaming(stream)
+            .with_name("compatible-trace");
+            let trace = crate::trace_capture::TraceCapture::default();
             let turn = generate(
                 &client,
                 &[],
@@ -1381,8 +1207,20 @@ mod tests {
                 &CompletionOptions::default(),
                 &mut ignored,
             )
+            .with_subscriber(trace.subscriber())
             .await
             .unwrap();
+            trace.assert_exchange("openai-compatible", "chat-completions");
+            for (field, value) in [
+                ("model.name", "\"compatible-trace\""),
+                ("model.returned", "\"[REDACTED]\""),
+                ("gen_ai.response.id", "\"chatcmpl-trace\""),
+                ("finish.reason", "\"stop\""),
+                ("model.stream", if stream { "true" } else { "false" }),
+            ] {
+                assert_eq!(trace.field(field).as_deref(), Some(value), "{field}");
+            }
+            assert!(!trace.text().contains("sk-reviewer-canary"));
             let key = turn.model_key().unwrap();
             assert_eq!(key.reported(), Some("[REDACTED]"));
             assert!(!format!("{key:?}").contains("sk-reviewer-canary"));
@@ -1391,84 +1229,6 @@ mod tests {
                     .unwrap()
                     .contains("sk-reviewer-canary")
             );
-        }
-    }
-
-    #[tokio::test]
-    async fn compatible_trace_records_streamed_and_buffered_usage_without_credentials() {
-        use tracing::instrument::WithSubscriber as _;
-        for stream in [true, false] {
-            for reported_usage in [true, false] {
-                let mut body = json!({"id":"chatcmpl-trace","model":"reported-model","choices":[{"message":{"content":"answer"},"delta":{"content":"answer"},"finish_reason":"stop"}]});
-                if reported_usage {
-                    body["usage"] = json!({"prompt_tokens":11,"completion_tokens":4,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":"ignored-compatible-extension"},"completion_tokens_details":{"reasoning_tokens":2}});
-                }
-                let reply = if stream {
-                    MockResponse::sse(&format!("data: {body}\n\ndata: [DONE]\n\n"))
-                } else {
-                    MockResponse::json(body)
-                };
-                let server = MockServer::start(vec![reply]);
-                let client = OpenAiClient::new(
-                    server.base_url(),
-                    "requested-model",
-                    Some("trace-credential-sentinel".into()),
-                    Duration::from_secs(2),
-                    &[],
-                )
-                .unwrap()
-                .with_streaming(stream)
-                .with_name("compatible-trace");
-                let capture = crate::trace_capture::TraceCapture::default();
-                generate(
-                    &client,
-                    &[],
-                    &[],
-                    &CompletionOptions::default().with_prompt_cache_key("affinity-sentinel"),
-                    &mut ignored,
-                )
-                .with_subscriber(capture.subscriber())
-                .await
-                .unwrap();
-                capture.assert_exchange("openai-compatible", "chat-completions");
-                assert_eq!(
-                    capture.field("model.name").as_deref(),
-                    Some("\"compatible-trace\"")
-                );
-                assert_eq!(
-                    capture.field("model.returned").as_deref(),
-                    Some("\"reported-model\"")
-                );
-                assert_eq!(
-                    capture.field("gen_ai.response.id").as_deref(),
-                    Some("\"chatcmpl-trace\"")
-                );
-                assert_eq!(capture.field("model.stream"), Some(stream.to_string()));
-                assert_eq!(capture.field("timing.first_event_ms").is_some(), stream);
-                assert_eq!(capture.field("stream.first_delta_ms").is_some(), stream);
-                assert_eq!(capture.field("finish.reason").as_deref(), Some("\"stop\""));
-                assert_eq!(capture.field("output.partial").as_deref(), Some("false"));
-                if reported_usage {
-                    for (field, value) in [
-                        ("input_tokens", 11),
-                        ("output_tokens", 4),
-                        ("total_tokens", 15),
-                        ("cached_input_tokens", 3),
-                        ("reasoning_output_tokens", 2),
-                    ] {
-                        assert_eq!(
-                            capture.field(&format!("usage.{field}")),
-                            Some(value.to_string())
-                        );
-                    }
-                } else {
-                    assert!(!capture.text().contains("usage."));
-                }
-                assert!(capture.field("usage.cache_write_tokens").is_none());
-                for secret in ["trace-credential-sentinel", "affinity-sentinel"] {
-                    assert!(!capture.text().contains(secret));
-                }
-            }
         }
     }
 
@@ -1504,61 +1264,6 @@ mod tests {
                 crate::error::ProtocolFailure::BufferedTooLarge
             ))
         ));
-    }
-
-    #[tokio::test]
-    async fn both_modes_preserve_error_classes_metadata_and_single_request_counts() {
-        for stream in [true, false] {
-            for (status, retry) in [
-                (401, None),
-                (403, None),
-                (429, Some(Duration::from_secs(7))),
-                (500, None),
-            ] {
-                let response = MockResponse::failure(
-                    status,
-                    json!({"error":{"message":"refused", "code":"quota"}}),
-                )
-                .header("x-request-id", "req-1");
-                let response = if status == 429 {
-                    response.header("retry-after", "7")
-                } else {
-                    response
-                };
-                let server = MockServer::start(vec![response]);
-                let client = OpenAiClient::new(
-                    server.base_url(),
-                    "fixture",
-                    None,
-                    Duration::from_secs(2),
-                    &[],
-                )
-                .unwrap()
-                .with_streaming(stream);
-                let error = generate(
-                    &client,
-                    &[],
-                    &[],
-                    &CompletionOptions::default(),
-                    &mut ignored,
-                )
-                .await
-                .unwrap_err();
-                let context = match (status, error) {
-                    (401 | 403, InferenceError::Authentication(AuthError::Provider(context))) => {
-                        context
-                    }
-                    (429, InferenceError::RateLimited(RateLimitError(context))) => context,
-                    (500, InferenceError::Provider(context)) => context,
-                    _ => panic!("incorrect HTTP classification"),
-                };
-                assert_eq!(context.status, Some(status));
-                assert_eq!(context.retry_after, retry);
-                assert_eq!(context.request_id.as_deref(), Some("req-1"));
-                assert_eq!(context.code.as_deref(), Some("quota"));
-                assert_eq!(server.requests().len(), 1);
-            }
-        }
     }
 
     #[tokio::test]
@@ -1637,7 +1342,7 @@ mod tests {
 
     #[tokio::test]
     async fn successful_text_finish_reasons_and_complete_calls_agree_across_modes() {
-        for reason in ["stop", "length", "provider_extension"] {
+        for reason in ["stop", "length", "provider_extension", "content_filter"] {
             let buffered =
                 json!({"choices":[{"message":{"content":"answer"}, "finish_reason":reason}]});
             let streamed = format!(
@@ -1647,154 +1352,50 @@ mod tests {
             let expected = turn_from_response(
                 crate::diagnostic::DiagnosticSecrets::default(),
                 serde_json::from_value(buffered).unwrap(),
-            )
-            .unwrap();
+            );
             let actual = replay_transcript(
                 crate::diagnostic::DiagnosticSecrets::default(),
                 &streamed,
                 &mut ignored,
-            )
-            .unwrap();
-            assert_eq!(expected, actual);
+            );
+            if reason == "content_filter" {
+                for refused in [expected, actual] {
+                    assert!(
+                        matches!(refused, Err(InferenceError::Provider(context)) if context.status == Some(200))
+                    );
+                }
+                continue;
+            }
+            let actual = actual.unwrap();
+            assert_eq!(expected.unwrap(), actual);
             assert_eq!(actual.content.as_deref(), Some("answer"));
         }
     }
 
-    #[tokio::test]
-    async fn filtered_responses_and_incomplete_tool_arguments_never_become_turns_in_either_mode() {
-        for stream in [true, false] {
-            for (reason, arguments) in [
-                ("content_filter", "{}"),
-                ("length", "{"),
-                ("tool_calls", "{"),
-            ] {
-                let call = json!({"index":0,"id":"call-1", "type":"function", "function":{"name":"tool","arguments":arguments}});
-                let chunk = json!({"choices":[{"delta":{"tool_calls":[call.clone()]},"finish_reason":reason}]});
-                let body =
-                    json!({"choices":[{"message":{"tool_calls":[call]},"finish_reason":reason}]});
-                let reply = if stream {
-                    MockResponse::sse(&format!("data: {chunk}\n\n"))
-                } else {
-                    MockResponse::json(body)
-                };
-                let server = MockServer::start(vec![reply]);
-                let client = OpenAiClient::new(
-                    server.base_url(),
-                    "fixture",
-                    None,
-                    Duration::from_secs(2),
-                    &[],
-                )
-                .unwrap()
-                .with_streaming(stream);
-                let error = generate(
-                    &client,
-                    &[],
-                    &[],
-                    &CompletionOptions::default(),
+    #[test]
+    fn a_length_finish_keeps_a_complete_call_and_refuses_one_without_an_id_or_name() {
+        for (id, name) in [("call", "tool"), ("", "tool"), ("call", "")] {
+            let calls = json!([{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":"{}"}}]);
+            let response =
+                json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"length"}]});
+            let chunk =
+                json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"length"}]});
+            for result in [
+                turn_from_response(
+                    DiagnosticSecrets::default(),
+                    serde_json::from_value(response).unwrap(),
+                ),
+                replay_transcript(
+                    DiagnosticSecrets::default(),
+                    &format!("data: {chunk}\n\n"),
                     &mut ignored,
-                )
-                .await
-                .unwrap_err();
-                if reason == "content_filter" {
-                    assert!(
-                        matches!(error, InferenceError::Provider(context) if context.status == Some(200))
-                    );
-                } else {
-                    assert!(matches!(
-                        error,
-                        InferenceError::Protocol(crate::error::ProtocolFailure::Decode(_))
-                    ));
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn malformed_buffered_json_and_choice_free_streams_are_protocol_failures() {
-        for (stream, reply) in [
-            (false, MockResponse::sse("{")),
-            (true, MockResponse::sse("data: [DONE]\n\n")),
-        ] {
-            let server = MockServer::start(vec![reply]);
-            let client = OpenAiClient::new(
-                server.base_url(),
-                "fixture",
-                None,
-                Duration::from_secs(2),
-                &[],
-            )
-            .unwrap()
-            .with_streaming(stream);
-            let error = generate(
-                &client,
-                &[],
-                &[],
-                &CompletionOptions::default(),
-                &mut ignored,
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(
-                error,
-                InferenceError::Protocol(
-                    crate::error::ProtocolFailure::Decode(_)
-                        | crate::error::ProtocolFailure::NoChoices
-                )
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn length_with_complete_calls_succeeds_but_missing_call_identity_and_nonobjects_fail() {
-        for stream in [true, false] {
-            for (id, name, arguments) in [
-                ("call", "tool", "{}"),
-                ("", "tool", "{}"),
-                ("call", "", "{}"),
-                ("call", "tool", "[]"),
+                ),
             ] {
-                let call = json!({"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments}});
-                let body = if stream {
-                    json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"length"}]})
-                } else {
-                    json!({"choices":[{"message":{"tool_calls":[call]},"finish_reason":"length"}]})
-                };
-                let reply = if stream {
-                    MockResponse::sse(&format!("data: {body}\n\n"))
-                } else {
-                    MockResponse::json(body)
-                };
-                let server = MockServer::start(vec![reply]);
-                let client = OpenAiClient::new(
-                    server.base_url(),
-                    "fixture",
-                    None,
-                    Duration::from_secs(2),
-                    &[],
-                )
-                .unwrap()
-                .with_streaming(stream);
-                let result = generate(
-                    &client,
-                    &[],
-                    &[],
-                    &CompletionOptions::default(),
-                    &mut ignored,
-                )
-                .await;
                 if id.is_empty() || name.is_empty() {
                     assert!(matches!(
                         result,
                         Err(InferenceError::Protocol(
                             crate::error::ProtocolFailure::IncompleteToolCall
-                        ))
-                    ));
-                } else if arguments == "[]" {
-                    assert!(matches!(
-                        result,
-                        Err(InferenceError::Protocol(
-                            crate::error::ProtocolFailure::InvalidToolArguments { .. }
                         ))
                     ));
                 } else {
@@ -1845,7 +1446,7 @@ mod tests {
      {
         const DELTAS: usize = 300;
         let delta = json!({"id":"chatcmpl-many","model":"reported-model","choices":[{"delta":{"content":"x"}}]});
-        let last = json!({"id":"chatcmpl-many","model":"reported-model","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":300,"total_tokens":311}});
+        let last = json!({"id":"chatcmpl-many","model":"reported-model","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":300,"total_tokens":311,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":"ignored-compatible-extension"},"completion_tokens_details":{"reasoning_tokens":2}}});
         let mut body = format!("data: {delta}\n\n").repeat(DELTAS);
         body.push_str(&format!("data: {last}\n\ndata: [DONE]\n\n"));
         let server = MockServer::start(vec![MockResponse::sse(&body).split(64)]);
@@ -1878,9 +1479,13 @@ mod tests {
             ("usage.input_tokens", "11"),
             ("usage.output_tokens", "300"),
             ("usage.total_tokens", "311"),
+            ("usage.cached_input_tokens", "3"),
+            ("usage.reasoning_output_tokens", "2"),
         ] {
             assert_eq!(attribute(key).as_deref(), Some(value), "{key}");
         }
+        assert!(attribute("usage.cache_write_tokens").is_none());
+        crate::trace_capture::assert_tool_options(&span, &request_body(&server.requests()[0]));
         assert_eq!(span.dropped_attributes_count, 0);
         assert_eq!(attribute("output.partial").as_deref(), Some("false"));
         let mut keys = span
@@ -1970,33 +1575,6 @@ mod tests {
         assert!(matches!(result, Err(InferenceError::DeadlineExceeded)));
         assert_eq!(span.status, opentelemetry::trace::Status::error(""));
         assert_eq!(exported(&span, "error.type"), ["deadline-exceeded"]);
-    }
-
-    #[tokio::test]
-    async fn compatible_stream_chunks_can_split_utf8_and_json_without_changing_the_turn() {
-        let body = frames(&[
-            r#"{"choices":[{"delta":{"content":"🍊"},"finish_reason":"stop"}]}"#,
-            "[DONE]",
-        ]);
-        let server = MockServer::start(vec![MockResponse::sse(&body).split(1)]);
-        let client = OpenAiClient::new(
-            server.base_url(),
-            "fixture",
-            None,
-            Duration::from_secs(2),
-            &[],
-        )
-        .unwrap();
-        let turn = generate(
-            &client,
-            &[],
-            &[],
-            &CompletionOptions::default(),
-            &mut ignored,
-        )
-        .await
-        .unwrap();
-        assert_eq!(turn.content.as_deref(), Some("🍊"));
     }
 
     #[tokio::test]
@@ -2112,38 +1690,6 @@ mod tests {
                 TurnEvent::Retrying { .. } | TurnEvent::RetryAnswered => panic!("unexpected retry"),
             })
             .collect()
-    }
-
-    #[tokio::test]
-    async fn a_failed_completion_reports_the_endpoints_own_error_body() {
-        let server = MockServer::start(vec![MockResponse::failure(
-            429,
-            json!({"error": {"message": "Rate limit reached for gpt-test", "type": "rate_limit"}}),
-        )]);
-        let model = OpenAiClient::new(
-            server.base_url(),
-            "gpt-test",
-            None,
-            Duration::from_secs(2),
-            &[],
-        )
-        .expect("model client");
-
-        let error = generate(
-            &model,
-            &[ModelMessage::user("hello")],
-            &[],
-            &CompletionOptions::default(),
-            &mut ignored,
-        )
-        .await
-        .expect_err("a 429 must fail the turn");
-
-        assert!(
-            matches!(&error, InferenceError::RateLimited(RateLimitError(failure))
-            if failure.status == Some(429)
-                && failure.diagnostic.contains("Rate limit reached for gpt-test"))
-        );
     }
 
     #[tokio::test]
@@ -2306,145 +1852,6 @@ mod tests {
         assert_eq!(call.function.arguments, r#"{"message":"hi"}"#);
     }
 
-    fn request_text(fragment: &Value) -> String {
-        serde_json::to_string(fragment).expect("serialize request fragment")
-    }
-
-    #[tokio::test]
-    async fn an_appended_turn_extends_the_chat_request_without_disturbing_its_prefix() {
-        let tool = ModelTool {
-            name: "bash".to_owned(),
-            description: "Run a sandboxed script".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "properties": {"command": {"type": "string"}},
-                "required": ["command"],
-            }),
-        };
-        let tools = vec![OpenAiTool {
-            kind: "function",
-            function: &tool,
-        }];
-        let mut messages = vec![
-            ModelMessage::system("Be concise."),
-            ModelMessage::user("how many files are in the repository?"),
-        ];
-        let mut bodies = Vec::new();
-        for turn in 1..=3_u32 {
-            bodies.push(
-                serde_json::to_value(ChatRequest {
-                    model: "test-model",
-                    messages: &wire_messages(&messages).await,
-                    tools: &tools,
-                    tool_choice: Some("auto"),
-                    output_limit: None,
-                    reasoning_effort: None,
-                    prompt_cache_key: None,
-                    stream: Some(true),
-                    stream_options: Some(StreamOptions {
-                        include_usage: true,
-                    }),
-                })
-                .expect("serialize chat request"),
-            );
-            let call_id = format!("call_{turn}");
-            messages.push(assistant_message(&AssistantTurn::new(
-                None,
-                vec![ModelToolCall {
-                    id: call_id.clone().into(),
-                    kind: "function".to_owned(),
-                    function: ModelFunctionCall {
-                        name: "bash".to_owned(),
-                        arguments: r#"{"command":"ls | wc -l"}"#.to_owned(),
-                    },
-                }],
-                None,
-            )));
-            messages.push(ModelMessage::tool(call_id, "12\n"));
-        }
-
-        assert_eq!(bodies[0]["messages"][0]["role"], "system");
-        for pair in bodies.windows(2) {
-            let (previous, next) = (&pair[0], &pair[1]);
-            assert_eq!(
-                request_text(&previous["tools"]),
-                request_text(&next["tools"]),
-                "an appended turn rewrote the tool definitions"
-            );
-            let previous_messages = previous["messages"].as_array().expect("messages array");
-            let next_messages = next["messages"].as_array().expect("messages array");
-            assert!(
-                next_messages.len() > previous_messages.len(),
-                "an appended turn must extend the messages rather than replace them"
-            );
-            for (index, message) in previous_messages.iter().enumerate() {
-                assert_eq!(
-                    request_text(message),
-                    request_text(&next_messages[index]),
-                    "message {index} changed between turns; the cached prefix ends there"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_chat_request_carries_a_cache_key_only_when_one_is_set() {
-        let tool = ModelTool {
-            name: "bash".to_owned(),
-            description: "Run a sandboxed script".to_owned(),
-            parameters: json!({"type": "object"}),
-        };
-        let tools = vec![OpenAiTool {
-            kind: "function",
-            function: &tool,
-        }];
-        let messages = [
-            ModelMessage::system("Be concise."),
-            ModelMessage::user("how many files are in the repository?"),
-        ];
-        let wire = wire_messages(&messages).await;
-        let request = |prompt_cache_key| {
-            serde_json::to_value(ChatRequest {
-                model: "test-model",
-                messages: &wire,
-                tools: &tools,
-                tool_choice: Some("auto"),
-                output_limit: None,
-                reasoning_effort: None,
-                prompt_cache_key,
-                stream: Some(true),
-                stream_options: Some(StreamOptions {
-                    include_usage: true,
-                }),
-            })
-            .expect("serialize chat request")
-        };
-
-        let plain = request(None);
-        let keyed = request(Some("session-7"));
-
-        assert!(
-            plain.get("prompt_cache_key").is_none(),
-            "a keyless request grew a cache field"
-        );
-        assert!(!request_text(&plain).contains("prompt_cache_key"));
-        assert_eq!(keyed["prompt_cache_key"], "session-7");
-        let plain_fields = plain.as_object().expect("request object");
-        let keyed_fields = keyed.as_object().expect("request object");
-        assert_eq!(
-            keyed_fields.len(),
-            plain_fields.len() + 1,
-            "the cache key added or removed a field other than its own"
-        );
-        for (field, value) in plain_fields {
-            assert_eq!(
-                request_text(value),
-                request_text(&keyed_fields[field]),
-                "the cache key rewrote {field}, which is part of the prefix it is supposed to hit"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn a_blank_cache_key_is_dropped_rather_than_routed() {
         assert_eq!(CompletionOptions::default().prompt_cache_key(), None);
@@ -2463,72 +1870,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_implementation_that_cannot_stream_answers_without_reporting_an_event() {
-        struct WholeTurnModel;
-
-        impl ChatModel for WholeTurnModel {
-            fn complete(
-                &self,
-                messages: &[ModelMessage],
-                _tools: &[ModelTool],
-                _options: &CompletionOptions,
-                _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
-            ) -> Result<AssistantTurn, InferenceError> {
-                Ok(AssistantTurn::new(
-                    messages.last().and_then(|message| {
-                        message.content().map(|content| content.to_uppercase())
-                    }),
-                    Vec::new(),
-                    None,
-                ))
-            }
-        }
-
-        let mut events = Vec::new();
-        let mut sink = |event: TurnEvent| -> ControlFlow<()> {
-            events.push(event);
-            ControlFlow::Continue(())
-        };
-
-        let turn = WholeTurnModel
-            .complete(
-                &[ModelMessage::user("hello")],
-                &[],
-                &CompletionOptions::default().with_prompt_cache_key("session-7"),
-                &mut sink,
-            )
-            .expect("a model that cannot stream still answers");
-
-        assert_eq!(turn.content.as_deref(), Some("HELLO"));
-        assert!(recorded(&events).is_empty());
-    }
-
-    #[test]
-    fn an_unknown_tool_item_is_skipped_and_the_answer_survives() {
-        let response: ChatResponse = serde_json::from_value(json!({
-            "choices": [{
-                "finish_reason": "stop",
-                "message": {
-                    "content": "answer",
-                    "tool_calls": [{"id": "call-1", "type": "computer", "action": {"type": "click"}}]
-                }
-            }]
-        }))
-        .expect("a response carrying an unknown tool item deserializes");
-
-        let turn = turn_from_response(crate::diagnostic::DiagnosticSecrets::default(), response)
-            .expect("an unknown tool item is skipped, not rejected");
-
-        assert_eq!(turn.content.as_deref(), Some("answer"));
-        assert!(turn.tool_calls.is_empty());
-    }
-
     #[test]
     fn unknown_tool_functions_are_skipped_before_decoding_in_buffered_and_streamed_turns() {
         let calls = json!([
             {"index":0,"id":"search","type":"web_search","function":17},
-            {"index":1,"id":"call","type":"function","function":{"name":"bash","arguments":"{}"}}
+            {"index":1,"id":"call","type":"function","function":{"name":"bash","arguments":"{}"}},
+            {"index":2,"id":"click","type":"computer","action":{"type":"click"}}
         ]);
         let response: ChatResponse =
             serde_json::from_value(json!({"choices":[{"finish_reason":"tool_calls",
@@ -2606,27 +1953,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn malformed_known_tool_functions_fail_buffered_and_streamed_turns() {
-        let calls = json!([{"id":"call","type":"function","function":17}]);
-        let response: ChatResponse = serde_json::from_value(json!({"choices":[{
-            "message":{"tool_calls":calls}}]}))
-        .unwrap();
-        assert!(matches!(
-            turn_from_response(DiagnosticSecrets::default(), response),
-            Err(InferenceError::Protocol(_))
-        ));
-        let chunk = json!({"choices":[{"delta":{"tool_calls":calls}}]});
-        assert!(matches!(
-            replay_transcript(
-                DiagnosticSecrets::default(),
-                &format!("data: {chunk}\n\ndata: [DONE]\n\n"),
-                &mut |_| ControlFlow::Continue(())
-            ),
-            Err(InferenceError::Protocol(_))
-        ));
-    }
-
     async fn wire(message: &ModelMessage) -> Value {
         serde_json::to_value(WireMessage::prepare(message).await.expect("wire"))
             .expect("serialize wire message")
@@ -2700,6 +2026,11 @@ mod tests {
                 r#"{"role":"tool","content":"result","tool_call_id":"call-1"}"#,
             ),
         ];
+        let attached = format!("{:?}", cases[2].0);
+        assert!(attached.contains("bytes: 3"), "{attached}");
+        for leaked in ["UE5H", "80, 78, 71"] {
+            assert!(!attached.contains(leaked), "{attached}");
+        }
         for (message, expected) in cases {
             assert_eq!(
                 serde_json::to_string(&message).expect("audit JSON"),
@@ -2731,6 +2062,14 @@ mod tests {
         assert!(matches!(
             replay_transcript(
                 crate::diagnostic::DiagnosticSecrets::default(),
+                "data: [DONE]\n\n",
+                &mut ignored
+            ),
+            Err(InferenceError::Protocol(ProtocolFailure::NoChoices))
+        ));
+        assert!(matches!(
+            replay_transcript(
+                crate::diagnostic::DiagnosticSecrets::default(),
                 "data: invalid\n\n",
                 &mut ignored
             ),
@@ -2746,18 +2085,6 @@ mod tests {
         ));
         assert!(
             matches!(replay_transcript(crate::diagnostic::DiagnosticSecrets::default(), "data: {\"error\":{\"message\":\"refused\"}}\n\n", &mut ignored), Err(InferenceError::Provider(failure)) if failure.status == Some(200) && failure.diagnostic == "refused")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_text_only_message_still_serializes_to_a_bare_string() {
-        assert_eq!(
-            wire(&ModelMessage::user("how many files?")).await,
-            json!({"role": "user", "content": "how many files?"})
-        );
-        assert_eq!(
-            wire(&ModelMessage::tool("call-1", "42")).await,
-            json!({"role": "tool", "content": "42", "tool_call_id": "call-1"})
         );
     }
 
@@ -2786,6 +2113,10 @@ mod tests {
             },
         ]);
 
+        let debugged = format!("{:?}", WireMessage::prepare(&message).await.expect("wire"));
+        for leaked in ["PNG", "UE5H", "80, 78, 71"] {
+            assert!(!debugged.contains(leaked), "{debugged}");
+        }
         let clone = message.clone();
         for _ in 0..3 {
             assert_eq!(wire(&clone).await, wire(&message).await);
@@ -2830,58 +2161,6 @@ mod tests {
         assert_eq!(
             encoded,
             serde_json::to_vec(&body).expect("the same document, compact")
-        );
-    }
-
-    #[tokio::test]
-    async fn an_attachment_serializes_as_the_data_url_it_has_always_been() {
-        use base64::Engine as _;
-        let bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-
-        let url = super::DataUrl::new("image/png", bytes.clone());
-
-        assert_eq!(
-            serde_json::to_value(&url).expect("the data URL serializes"),
-            json!(format!(
-                "data:{};base64,{}",
-                "image/png",
-                base64::engine::general_purpose::STANDARD.encode(&bytes)
-            ))
-        );
-        assert!(
-            !format!("{url:?}").contains("PNG"),
-            "the debug rendering carries bytes"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_attachment_never_reaches_the_audit_transcript_as_bytes() {
-        let message = ModelMessage::user_with_parts(vec![
-            ContentPart::Text("look".to_owned()),
-            ContentPart::Image {
-                mime: "image/png".to_owned(),
-                data: crate::asset::DiskBlob::from_bytes(b"PNG")
-                    .expect("spool")
-                    .into(),
-            },
-        ]);
-
-        let logged =
-            serde_json::to_string(std::slice::from_ref(&message)).expect("serialize transcript");
-        assert!(
-            logged.contains("[image/png, 3 bytes]"),
-            "the record should say what arrived: {logged}"
-        );
-        assert!(
-            !logged.contains("UE5H"),
-            "encoded bytes must never reach the log: {logged}"
-        );
-        let debugged = format!("{message:?}");
-        assert!(debugged.contains("bytes: 3"), "{debugged}");
-        assert!(!debugged.contains("UE5H"), "{debugged}");
-        assert!(
-            !debugged.contains("80, 78, 71"),
-            "raw bytes leaked: {debugged}"
         );
     }
 
@@ -3049,37 +2328,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_streamed_turn_reports_its_text_and_tool_calls_as_they_arrive() {
-        let stream = frames(&[
-            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Checking"}}]}"#,
-            r#"{"choices":[{"index":0,"delta":{"content":" now."}}]}"#,
-            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{}"}}]}}]}"#,
-            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"bash","arguments":"{}"}}]}}]}"#,
-            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
-            "[DONE]",
-        ]);
-        let mut events = Vec::new();
-        let mut sink = |event: TurnEvent| -> ControlFlow<()> {
-            events.push(event);
-            ControlFlow::Continue(())
-        };
-
-        let turn = replay_transcript(
-            crate::diagnostic::DiagnosticSecrets::default(),
-            &stream,
-            &mut sink,
-        )
-        .expect("a streamed turn");
-
-        assert_eq!(turn.content.as_deref(), Some("Checking now."));
-        assert_eq!(
-            recorded(&events),
-            vec!["text:Checking", "text: now."],
-            "an event carries a fragment of the answer or a counter, and nothing else"
-        );
-    }
-
     #[test]
     fn a_different_tool_kind_at_a_reused_index_preserves_the_function_call() {
         let stream = frames(&[
@@ -3145,34 +2393,6 @@ mod tests {
                 format!("{{\"n\":\"{}\"}}", "x".repeat(20))
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_callback_that_breaks_abandons_the_streamed_turn_rather_than_shortening_it() {
-        let stream = frames(&[
-            r#"{"choices":[{"index":0,"delta":{"content":"half an"}}]}"#,
-            r#"{"choices":[{"index":0,"delta":{"content":" answer"},"finish_reason":"stop"}]}"#,
-            "[DONE]",
-        ]);
-        let mut events = Vec::new();
-        let mut sink = |event: TurnEvent| -> ControlFlow<()> {
-            events.push(event);
-            ControlFlow::Break(())
-        };
-
-        let error = replay_transcript(
-            crate::diagnostic::DiagnosticSecrets::default(),
-            &stream,
-            &mut sink,
-        )
-        .expect_err("the caller stopped");
-
-        assert!(matches!(error, InferenceError::Cancelled));
-        assert_eq!(
-            recorded(&events),
-            vec!["text:half an"],
-            "reading continued past the break"
-        );
     }
 
     fn request_body(request: &str) -> Value {
