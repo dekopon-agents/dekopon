@@ -435,6 +435,11 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
         Some("unconstrained-capability")
     );
     assert_eq!(refusal.field("policy.ids"), None, "{refusal:?}");
+    assert_eq!(
+        refusal.field("policy.digest"),
+        Some(broker.policy_digest()),
+        "{refusal:?}"
+    );
 
     let everything = captured.events_text() + &captured.spans_text();
     assert!(!everything.contains(SECRET), "a record leaked the secret");
