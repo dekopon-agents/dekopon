@@ -29,7 +29,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions, SessionConversation},
+    model::{ChatModel, CompletionOptions, LiveText, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_process::{
@@ -45,8 +45,8 @@ use crate::{
     calls::TurnCalls,
     collection::Dispositions,
     config::{
-        MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker, SeenReaction,
-        Steering, StrangerReply, memory::JournalProjection,
+        MailNotices, MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker,
+        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
@@ -60,11 +60,11 @@ use crate::{
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
         record::{GrantDigest, RetirementTold, RoomMessage},
     },
-    message_status::{Stage, Tracking},
+    message_status::{Stage, Tracking, TurnEnd},
     metering::ChatProviderGovernor,
     progress::{
         CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
-        UndeliveredAnswer, Visibility,
+        UndeliveredAnswer, Visibility, stopped_partway,
     },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
@@ -77,8 +77,8 @@ use crate::{
 };
 
 mod arrivals;
-pub(crate) use arrivals::{FromParent, JobOrigin, When};
-use arrivals::{Plan, TurnParticipation, Voice};
+pub(crate) use arrivals::{FromParent, JobOrigin, TurnParticipation, When};
+use arrivals::{Plan, Voice};
 use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsAs, companion};
 mod failover;
 pub(crate) use failover::Failover;
@@ -638,6 +638,17 @@ impl Mailbox {
         if !turn.cancellation.running() {
             return Taken::Sealed(Seal::Stopped);
         }
+        self.line.retain(|part| {
+            let withdrawn = match part.plan.voice {
+                // Its message is a copy of the turn's opening, which can be a stopped job's question.
+                Voice::Mail => false,
+                Voice::Said(_) | Voice::Result | Voice::Fact => part.message.message_id.withdrawn(),
+            };
+            if withdrawn {
+                crate::collection::disposition(&part.message.receive_span, "stopped");
+            }
+            !withdrawn
+        });
         let selected: Vec<_> = turn.selections(&self.line).collect();
         if mode.seals()
             && !self.line.iter().zip(&selected).any(|(part, selection)| {
@@ -690,6 +701,7 @@ impl Attendance {
             MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
+            | MessageId::Subagent { .. }
             | MessageId::Follow(..) => Self::Unattended,
         }
     }
@@ -824,7 +836,10 @@ impl Running {
                 Lands::Interrupt(who) | Lands::NextStep(who)
                     if compatible && self.company.accepts(&part.plan.voice) && !(post && held) =>
                 {
-                    if self.lead == *who || (part.scope == JoinScope::CurrentTurn && self.has(who))
+                    if self.lead == *who
+                        || (part.scope == JoinScope::CurrentTurn
+                            && !part.plan.needs_its_lead()
+                            && self.has(who))
                     {
                         Selection::Take
                     } else if post
@@ -921,7 +936,10 @@ impl FollowUp {
         } else {
             MessageOutcome::ReplyFailed
         };
-        self.message.tracking.set(Stage::Finished(outcome));
+        self.message.tracking.finished(TurnEnd {
+            stopped_by: Some(CancelSource::Operator),
+            ..outcome.into()
+        });
         self.receipts.finish(outcome);
     }
 }
@@ -968,6 +986,7 @@ pub(crate) enum MessageOutcome {
     Queued,
     Busy,
     RouteLost,
+    Unrouted,
 }
 
 impl MessageOutcome {
@@ -986,6 +1005,7 @@ impl MessageOutcome {
             Self::Queued => "queued",
             Self::Busy => "busy",
             Self::RouteLost => "route-lost",
+            Self::Unrouted => "unrouted",
         }
     }
 
@@ -1002,7 +1022,8 @@ impl MessageOutcome {
             | Self::Steered
             | Self::Queued
             | Self::Busy
-            | Self::RouteLost => false,
+            | Self::RouteLost
+            | Self::Unrouted => false,
         }
     }
 }
@@ -1022,6 +1043,7 @@ pub(crate) fn record_admission(
         | MessageId::QuestionAnswer(_)
         | MessageId::Follow(..)
         | MessageId::Wake { .. }
+        | MessageId::Subagent { .. }
         | MessageId::Job { .. } => None,
     };
     let emit = || {
@@ -1128,6 +1150,7 @@ impl SessionGate {
             }
             return Admit::Queued;
         };
+        plan.open(&mut message);
         let admission = self.start(mailbox, key, permit, admitted_at, running);
         Admit::Admitted(admission, message, receipts)
     }
@@ -1347,7 +1370,7 @@ impl Mailbox {
         let mut keep = true;
         self.line.retain_mut(|followup| {
             if followup.scope != JoinScope::WithPost {
-                keep = followup.plan.speaker().is_none_or(|by| {
+                keep = followup.plan.asks_for().is_none_or(|by| {
                     !scope.includes(
                         followup.message.received_at.into_std(),
                         followup.plan.following(),
@@ -1355,10 +1378,10 @@ impl Mailbox {
                 });
             }
             if !keep {
-                followup
-                    .message
-                    .tracking
-                    .set(Stage::Finished(MessageOutcome::Cancelled));
+                followup.message.tracking.finished(TurnEnd {
+                    stopped_by: Some(CancelSource::User { via: request.via }),
+                    ..MessageOutcome::Cancelled.into()
+                });
                 if followup.plan.starts().is_none() {
                     crate::collection::disposition(&followup.message.receive_span, "stopped");
                 }
@@ -1437,6 +1460,7 @@ struct TurnStart {
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     calls: Option<TurnCalls>,
+    arriving: Vec<crate::asset::PendingAsset>,
 }
 
 pub(crate) struct Serving {
@@ -1465,6 +1489,26 @@ struct ResolvedFollowUp<T> {
 impl SessionAdmission {
     pub(crate) fn cancellation(&self) -> SessionCancellation {
         self.lease.cancellation.clone()
+    }
+
+    fn give_back(&self, route: &BoundRoute, mut message: InboundMessage) {
+        message
+            .receive_span
+            .in_scope(|| crate::collection::record_received(&message));
+        let receipts = Dispositions::new(message.constituents.clone());
+        let plan = Plan::request(route, &mut message, &receipts);
+        if let Some(Holder::Session(mailbox)) =
+            self.lease.gate.in_flight.lock().get_mut(&self.lease.key)
+        {
+            mailbox.line.push_front(FollowUp {
+                admitted_at: tokio::time::Instant::now(),
+                plan,
+                scope: JoinScope::Owner,
+                route: route.clone(),
+                message,
+                receipts,
+            });
+        }
     }
 
     #[cfg(test)]
@@ -1522,9 +1566,7 @@ impl SessionAdmission {
                 .filter(|(route, _)| arrivals::resolves(queued, route));
             let Some((route, evidence)) = resolved else {
                 if let Some(lost) = mailbox.line.remove(index) {
-                    lost.message
-                        .tracking
-                        .set(Stage::Finished(MessageOutcome::RouteLost));
+                    lost.message.tracking.finished(MessageOutcome::RouteLost);
                     lost.receipts.finish(MessageOutcome::RouteLost);
                     while mailbox
                         .line
@@ -1561,6 +1603,7 @@ impl SessionAdmission {
                 rider.scope = JoinScope::CurrentTurn;
                 rider.plan.lands = Lands::RidesWith(running.lead.clone());
             }
+            next.plan.open(&mut next.message);
             next.route = route;
             let admission = gate.start(mailbox, key.clone(), permit, next.admitted_at, running);
             ready.push(ResolvedFollowUp {
@@ -1946,33 +1989,6 @@ fn horizon(window: MemoryWindow) -> SystemTime {
 pub(crate) const RESTRICTED_REPLY_ASSETS_NOTE: &str = "[gateway: this chat shows only image/png and \
 image/jpeg; convert other images before `asset send`.]";
 
-fn limits_line(
-    limits: dekopon_agent::prompt::PromptLimits,
-    max_duration: Option<Duration>,
-) -> String {
-    let steps = counted(limits.max_steps.into(), "step", "steps");
-    let calls = counted(
-        limits.max_capability_calls.into(),
-        "capability call",
-        "capability calls",
-    );
-    match max_duration {
-        Some(duration) if duration.as_secs() % 60 == 0 => format!(
-            "[gateway: {steps}, {calls} and {} per message.]",
-            counted(duration.as_secs() / 60, "minute", "minutes")
-        ),
-        Some(duration) => format!(
-            "[gateway: {steps}, {calls} and {} per message.]",
-            counted(duration.as_secs(), "second", "seconds")
-        ),
-        None => format!("[gateway: {steps} and {calls} per message.]"),
-    }
-}
-
-fn counted(count: u64, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
 fn participant_label(source: &str, speaker: &SessionParticipant) -> String {
     let principal = &speaker.principal;
     match &speaker.github_login {
@@ -2134,7 +2150,7 @@ pub(crate) fn run_session_resolving(
                 digest,
                 calls: None,
             },
-            ticket,
+            ticket.map(Asker::Github),
             delivery,
         ),
         move |message, queued| {
@@ -2156,11 +2172,7 @@ pub(crate) fn run_session_serving(
     route: BoundRoute,
     message: InboundMessage,
     driver: Arc<dyn ChatDriver>,
-    (serving, ticket, delivery): (
-        Serving,
-        Option<crate::transport::github::AdmissionTicket>,
-        Option<crate::wake::DeliveryTicket>,
-    ),
+    (serving, asker, delivery): (Serving, Option<Asker>, Option<crate::wake::DeliveryTicket>),
     resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
     let receipts = match &message.message_id {
@@ -2169,13 +2181,14 @@ pub(crate) fn run_session_serving(
         | MessageId::QuestionAnswer(_)
         | MessageId::Follow(..)
         | MessageId::Wake { .. }
+        | MessageId::Subagent { .. }
         | MessageId::Job { .. } => Dispositions::new(message.constituents.clone()),
     }
     .with_delivery(delivery);
     // Admission runs before the task is spawned, so a later event for this message finds it in
     // the gate instead of racing the task's first poll.
     let span = message_span(&route, &message, &receipts);
-    let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, ticket));
+    let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, asker));
     async move {
         let held_by = dekopon_telemetry::span_trace_context(&span);
         let admission = execute(&runner, &route, admitting, &driver, &serving)
@@ -2218,6 +2231,35 @@ pub(crate) fn run_session_serving(
     }
 }
 
+pub(crate) enum Asker {
+    Github(crate::transport::github::AdmissionTicket),
+    Subagent(tokio::sync::oneshot::Sender<crate::jobs::Landed>),
+}
+
+impl Asker {
+    fn answer(self, admitted: &Admit) {
+        use crate::{jobs::Landed, transport::github::Acked};
+        match self {
+            Self::Github(ticket) => ticket.answer(match admitted {
+                Admit::Admitted(..) => Acked::Admitted,
+                Admit::Queued => Acked::Queued,
+                Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
+            }),
+            Self::Subagent(landed) => {
+                let place = match admitted {
+                    Admit::Admitted(..) => Landed::NewTurn,
+                    Admit::Steered => Landed::NextStep,
+                    Admit::Queued => Landed::NextTurn,
+                    Admit::Full(..) | Admit::Saturated(..) => return,
+                };
+                if landed.send(place).is_err() {
+                    tracing::debug!(delivery = place.delivery(), "gateway.question.asker.ended");
+                }
+            }
+        }
+    }
+}
+
 struct Admitting {
     admitted: Admit,
     liveness: Option<crate::transport::LivenessTarget>,
@@ -2231,7 +2273,7 @@ fn admit(
     route: &BoundRoute,
     message: InboundMessage,
     receipts: Dispositions,
-    ticket: Option<crate::transport::github::AdmissionTicket>,
+    asker: Option<Asker>,
 ) -> Admitting {
     if message.constituents.is_empty() {
         crate::collection::record_received(&message);
@@ -2241,14 +2283,8 @@ fn admit(
     let attendance = Attendance::of(&message);
     let notice = crate::jobs::Notice::of(&message);
     let admitted = runner.gate.admit(route, message, receipts);
-    if let Some(ticket) = ticket {
-        use crate::transport::github::Acked;
-        let answer = match &admitted {
-            Admit::Admitted(..) => Acked::Admitted,
-            Admit::Queued => Acked::Queued,
-            Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
-        };
-        ticket.answer(answer);
+    if let Some(asker) = asker {
+        asker.answer(&admitted);
     }
     Admitting {
         admitted,
@@ -2320,7 +2356,10 @@ async fn execute(
                 "gateway.session.rejected"
             );
             let can_reply = match &message.message_id {
-                MessageId::Github(_) | MessageId::Follow(..) | MessageId::Wake { .. } => false,
+                MessageId::Github(_)
+                | MessageId::Follow(..)
+                | MessageId::Subagent { .. }
+                | MessageId::Wake { .. } => false,
                 MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Job { .. } => true,
             };
             if can_reply
@@ -2331,10 +2370,7 @@ async fn execute(
                 answer(driver, &message, BUSY_REPLY).await;
             }
             tracing::Span::current().record("outcome", MessageOutcome::Busy.label());
-            message.tracking.finished(crate::message_status::TurnEnd {
-                outcome: MessageOutcome::Busy,
-                failure: None,
-            });
+            message.tracking.finished(MessageOutcome::Busy);
             receipts.finish(MessageOutcome::Busy);
             None
         }
@@ -2397,9 +2433,11 @@ async fn run_admitted(
         conversation.carried_assets = tracing::field::Empty,
         progress.cooldown_skips = tracing::field::Empty,
     );
+    let arriving = std::mem::take(&mut message.assets);
     let Ended {
         outcome,
         failure,
+        stopped_by,
         span_failure,
         deferred,
         delivery,
@@ -2412,14 +2450,25 @@ async fn run_admitted(
             cancellation,
             timing: crate::progress::TurnTiming::start(admission.admitted_at),
             calls: serving.calls.clone(),
+            arriving,
         },
     )
     .instrument(session_span)
     .await;
     let span = tracing::Span::current();
-    message
-        .tracking
-        .finished(crate::message_status::TurnEnd { outcome, failure });
+    let given_back = match message.waiting.take() {
+        Some(waiting) if outcome == MessageOutcome::Unauthorized => Some(waiting),
+        Some(waiting) => {
+            message.tracking.absorb(waiting.tracking);
+            None
+        }
+        None => None,
+    };
+    message.tracking.finished(TurnEnd {
+        outcome,
+        failure,
+        stopped_by,
+    });
     span.record("outcome", outcome.label());
     if outcome.is_error() {
         span.record("otel.status_code", "error");
@@ -2428,12 +2477,16 @@ async fn run_admitted(
     receipts.settle(delivery).await;
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
+    if let Some(waiting) = given_back {
+        admission.give_back(route, *waiting);
+    }
     admission
 }
 
 struct Ended {
     outcome: MessageOutcome,
     failure: Option<&'static str>,
+    stopped_by: Option<CancelSource>,
     span_failure: Option<&'static str>,
     deferred: Deferred,
     delivery: crate::wake::DeliveryDisposition,
@@ -2453,6 +2506,7 @@ impl From<MessageOutcome> for Ended {
         Self {
             outcome,
             failure: None,
+            stopped_by: None,
             span_failure: None,
             deferred: Deferred::default(),
             delivery: crate::wake::DeliveryDisposition::Handled,
@@ -2646,11 +2700,15 @@ impl SessionSteers {
                 }
             }
             MessageId::Job { .. }
+            | MessageId::Subagent { .. }
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Wake { .. } => String::new(),
         };
         self.tracking.absorb(steer.tracking);
+        if let Some(waiting) = steer.waiting {
+            self.tracking.absorb(waiting.tracking);
+        }
         let seconds = steer
             .received_at
             .saturating_duration_since(self.received_at)
@@ -2810,6 +2868,7 @@ async fn session_turn(
         timing,
         cancellation,
         calls: turn_calls,
+        arriving,
     }: TurnStart,
     publication: &mut Option<asset::Publication>,
 ) -> Ended {
@@ -2874,7 +2933,10 @@ async fn session_turn(
     if message.is_slack_room()
         && matches!(
             message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..)
+            MessageId::Native(_)
+                | MessageId::QuestionAnswer(_)
+                | MessageId::Follow(..)
+                | MessageId::Subagent { .. }
         )
         && let Some(table) = follow
     {
@@ -2882,9 +2944,23 @@ async fn session_turn(
             .wait_for_group_stop(&route.follow_key(&message.conversation))
             .await;
     }
-    let invitation = if let MessageId::Follow(_, id) = &message.message_id {
-        let key = route.follow_key(&message.conversation);
-        let Some(invitation) = follow.and_then(|table| table.running_invitation(key, *id)) else {
+    if message.message_id.withdrawn() {
+        return MessageOutcome::Cancelled.into();
+    }
+    let invited = match &message.message_id {
+        MessageId::Follow(_, id) => Some((route.follow_key(&message.conversation), *id)),
+        MessageId::Subagent { .. } => message
+            .message_id
+            .asked_under()
+            .map(|(key, id)| (key.to_owned(), id)),
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Github(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job { .. } => None,
+    };
+    let invitation = if let Some((key, id)) = invited {
+        let Some(invitation) = follow.and_then(|table| table.running_invitation(key, id)) else {
             tracing::info!(
                 audit.event = "gateway.follow",
                 operation = "refused",
@@ -3178,6 +3254,9 @@ async fn session_turn(
         }
         return MessageOutcome::Unauthorized.into();
     }
+    if let Some(waiting) = &message.waiting {
+        message.tracking.absorb(waiting.tracking.clone());
+    }
     let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
@@ -3392,12 +3471,11 @@ async fn session_turn(
             .trigger_instructions
             .as_ref()
             .map(crate::transport::slack::SlackTrigger::instructions),
-        Some(limits_line(limits, route.max_duration).as_str()),
     ]
     .into_iter()
     .flatten()
-    .collect::<Vec<_>>()
-    .join("\n\n");
+    .filter(|text| !text.trim().is_empty())
+    .collect::<Vec<_>>();
     let mut remaining_models = candidates.iter().skip(start);
     let native_inputs = asset::NativeInputs {
         images: remaining_models.clone().all(|model| model.accepts_images()),
@@ -3426,7 +3504,6 @@ async fn session_turn(
         .flatten();
     let store = Arc::clone(&runner.assets);
     let access = asset_access.clone();
-    let arriving = message.assets.clone();
     let trace = OffloadTrace::capture(Some(tracing::Span::current()));
     let journaled = window.is_some() && runner.journal.is_some();
     let listing = if journaled && !shared_room {
@@ -3560,13 +3637,25 @@ async fn session_turn(
     }
     // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
     let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
-    let mail = mail::TurnMail::of(runner, route, &leg);
-    if let Some(mail) = &mail
-        && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
-    {
-        text.push_str("\n\n");
-        text.push_str(&notice);
-    }
+    let mailbox = mail::TurnMail::of(runner, route, &leg);
+    let mail = match route.mail_notices {
+        MailNotices::Gateway => {
+            if let Some(mail) = &mailbox
+                && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
+            {
+                text.push_str("\n\n");
+                text.push_str(&notice);
+            }
+            mailbox
+        }
+        MailNotices::Command => {
+            // `mail who` finds the agents that read mail by their mailboxes, whichever store keeps the mail.
+            if let Some(mailbox) = mailbox {
+                mailbox.open_mailbox().await;
+            }
+            None
+        }
+    };
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled
         && room_message
@@ -3689,22 +3778,31 @@ async fn session_turn(
     } else {
         Visibility::Normal
     };
+    let live_text = match crate::progress::active_stream(
+        driver.as_ref(),
+        settings,
+        message.liveness.as_ref(),
+    ) {
+        Some(_) => LiveText::Shown,
+        None => LiveText::Hidden,
+    };
+    let options = options.with_live_text(live_text);
     if settings.mode == crate::config::LivenessMode::Native
         && driver.slack().is_some()
         && message.liveness.is_some()
         && leg.is_granted("gateway-actions.progress")
         && leg.has_command_word("chat-progress")
     {
-        instructions.push_str("\n\n");
-        instructions.push_str(crate::transport::slack::plan::INSTRUCTIONS);
+        instructions.push(crate::transport::slack::plan::INSTRUCTIONS);
     }
     let slack_turn = !is_digest
         && driver.slack().is_some()
         && matches!(message.reply, ReplyTarget::Slack { .. });
     let can_post = slack_turn && leg.is_granted(BrokerLeg::MESSAGE_POST);
     if can_post && leg.has_command_word("chat") {
-        instructions.push_str("\n\nUse `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
+        instructions.push("Use `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
     }
+    let instructions = (!instructions.is_empty()).then(|| instructions.join("\n\n"));
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
@@ -3797,9 +3895,7 @@ async fn session_turn(
         Arc::clone(&runner.metering),
         route.agent.clone(),
     ));
-    let mut leg = leg
-        .with_progress(Arc::clone(&progress_sink), calls.clone())
-        .with_grants(Arc::clone(&grants));
+    let mut leg = leg.with_grants(Arc::clone(&grants));
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let running = if chain.is_some() {
@@ -3813,6 +3909,7 @@ async fn session_turn(
     } else {
         None
     };
+    let read_only_run = crate::jobs::ReadOnlyRun::of_turn(&runner.jobs, message);
     if let Some(anchor) = Anchor::for_job(message, route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
@@ -3822,6 +3919,7 @@ async fn session_turn(
                 runner.broker.clone(),
                 route.job_limits(),
             )
+            .within(read_only_run.as_ref())
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())
             .with_participant(asker_handle.map(participants::Handle::as_str))
@@ -3861,9 +3959,9 @@ async fn session_turn(
         .map(|(store, anchor)| {
             SessionWakes::new(
                 (anchor, message.received_at.into_std()),
+                identifiers.clone(),
                 Arc::clone(store),
                 runner.broker.clone(),
-                tokio::runtime::Handle::current(),
                 dekopon_shell::Interpreter::new(
                     ShellLimits {
                         timeout: store.bounds().watch_probe_max_runtime,
@@ -3902,7 +4000,41 @@ async fn session_turn(
     } else {
         leg
     };
-    let leg = Arc::new(leg);
+    let opening_limits = ShellLimits {
+        timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
+            route
+                .max_duration
+                .map_or(Duration::MAX, |duration| duration / 4),
+        ),
+        max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
+        ..shell
+    };
+    let counts_mail = match route.mail_notices {
+        MailNotices::Gateway => false,
+        MailNotices::Command => mail::may_count(&leg),
+    };
+    // Progress joins the leg after the count, or a followed thread would show work for a message the agent declines.
+    let leg = if counts_mail {
+        let leg = Arc::new(leg);
+        let runtime = ShellRuntime {
+            invoker: Arc::clone(&leg),
+            limits: opening_limits,
+            calls: calls.clone(),
+            threads: runner.shell_threads.clone(),
+        };
+        if let Some(notice) = mail::count(runner, runtime).await {
+            text.push_str("\n\n");
+            text.push_str(&notice);
+        }
+        // Only a gateway that is shutting down leaves the count holding the leg.
+        let Some(leg) = Arc::into_inner(leg) else {
+            return Ended::failed("mail-count-task");
+        };
+        leg
+    } else {
+        leg
+    };
+    let leg = Arc::new(leg.with_progress(Arc::clone(&progress_sink), calls.clone()));
     let spool_leg = Arc::clone(&leg);
     let live = Arc::clone(&deferred.spools);
     let tool_output = Arc::clone(&route.tool_output);
@@ -3916,15 +4048,7 @@ async fn session_turn(
             arrivals::runs_as(route, message),
             ShellRuntime {
                 invoker: Arc::clone(&leg),
-                limits: ShellLimits {
-                    timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
-                        route
-                            .max_duration
-                            .map_or(Duration::MAX, |duration| duration / 4),
-                    ),
-                    max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
-                    ..shell
-                },
+                limits: opening_limits,
                 calls: calls.clone(),
                 threads: runner.shell_threads.clone(),
             },
@@ -4310,7 +4434,7 @@ async fn session_turn(
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice)
-                .with_system(Some(&instructions))
+                .with_system(instructions.as_deref())
                 .with_skills(&skills)
                 .with_agent(&agent)
                 .with_options(&options)
@@ -4480,8 +4604,7 @@ async fn session_turn(
                             deferred,
                         },
                     )
-                    .await
-                    .into();
+                    .await;
                 }
                 Seal::Sealed { .. } => {}
             }
@@ -4524,6 +4647,7 @@ async fn session_turn(
                     MessageOutcome::ReplyFailed
                 },
                 failure: Some("session-task"),
+                stopped_by: None,
                 span_failure: delivery.failure(),
                 deferred,
                 delivery: crate::wake::DeliveryDisposition::Handled,
@@ -4691,8 +4815,7 @@ async fn session_turn(
                 deferred,
             },
         )
-        .await
-        .into();
+        .await;
     }
 
     if matches!(
@@ -4909,6 +5032,11 @@ async fn session_turn(
         };
         runner.pending_notices.lock().insert(key.clone(), notice);
     }
+    if answered && let Delivery::Stopped { confirmed } = &delivery {
+        let by = cancellation.source().unwrap_or(CancelSource::Operator);
+        let notice = PendingNotice::of(stopped_partway(by, *confirmed));
+        runner.pending_notices.lock().insert(key.clone(), notice);
+    }
     let delivered = delivery.accepted();
     if delivered {
         reply_delivered(completed_outcome);
@@ -5003,7 +5131,8 @@ async fn session_turn(
             | MessageOutcome::Steered
             | MessageOutcome::Queued
             | MessageOutcome::Busy
-            | MessageOutcome::RouteLost => false,
+            | MessageOutcome::RouteLost
+            | MessageOutcome::Unrouted => false,
         };
         if let Some((table, key, stop)) = leave {
             let index = route.route_index;
@@ -5080,6 +5209,7 @@ async fn session_turn(
         Ended {
             outcome: completed_outcome,
             failure,
+            stopped_by: None,
             span_failure: None,
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
@@ -5092,6 +5222,7 @@ async fn session_turn(
                 MessageOutcome::ReplyFailed
             },
             failure: None,
+            stopped_by: stopped.then(|| cancellation.source()).flatten(),
             // A reply with no transport error behind it, such as a question with no thread to
             // ask in, still names why the span is red.
             span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
@@ -5360,7 +5491,7 @@ async fn stopped(
     message: &InboundMessage,
     progress: &ProgressPolicy,
     turn: StoppedTurn<'_>,
-) -> MessageOutcome {
+) -> Ended {
     let StoppedTurn {
         by,
         participant,
@@ -5387,7 +5518,10 @@ async fn stopped(
         }
         runner.conversations.remove(key, EvictionReason::Sealed);
     }
-    MessageOutcome::Cancelled
+    Ended {
+        stopped_by: Some(by),
+        ..MessageOutcome::Cancelled.into()
+    }
 }
 
 pub(crate) fn reply_delivered(outcome: MessageOutcome) {
@@ -5434,6 +5568,7 @@ async fn personal_settings(
             MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Job { .. }
+            | MessageId::Subagent { .. }
             | MessageId::Wake { .. } => true,
             MessageId::Follow(..) | MessageId::Github(_) => false,
         };
@@ -5657,6 +5792,7 @@ fn chat_claim_for(
                 }
                 MessageId::Native(_)
                 | MessageId::QuestionAnswer(_)
+                | MessageId::Subagent { .. }
                 | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => None,
@@ -5664,6 +5800,7 @@ fn chat_claim_for(
             github: match &message.message_id {
                 MessageId::Github(batch) => Some((**batch).clone()),
                 MessageId::Native(_)
+                | MessageId::Subagent { .. }
                 | MessageId::QuestionAnswer(_)
                 | MessageId::Follow(..)
                 | MessageId::Wake { .. }
@@ -5862,7 +5999,7 @@ pub(crate) async fn answer_outside_session(
     } else {
         MessageOutcome::ReplyFailed
     };
-    message.tracking.set(Stage::Finished(outcome));
+    message.tracking.finished(outcome);
 }
 
 async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &str) -> bool {

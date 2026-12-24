@@ -543,20 +543,6 @@ impl<'a> WireMessage<'a> {
         }
     }
 
-    pub(crate) fn mark_cache(
-        &mut self,
-        ttl: Option<crate::openrouter::settings::Ttl>,
-    ) -> Result<(), InferenceError> {
-        let Some(WireContent::Text(text)) = &self.content else {
-            return Err(RequestError::CacheAnchor.into());
-        };
-        self.content = Some(WireContent::Parts(vec![WirePart::Text {
-            text: (*text).into(),
-            cache_control: Some(CacheControl::new(ttl)),
-        }]));
-        Ok(())
-    }
-
     pub(crate) fn mark_last_text(&mut self, ttl: Option<crate::openrouter::settings::Ttl>) -> bool {
         let marker = Some(CacheControl::new(ttl));
         match &mut self.content {

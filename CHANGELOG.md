@@ -7,6 +7,85 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.129.0] - 2026-12-23
+
+### Added
+
+- A background subagent can ask the agent that started it a question with `dekopon agent message 0 "..."`, and is told where it landed or why nobody can answer.
+- The `other-agents` skill and the command help explain when a subagent can ask questions and when a waiting script prevents it.
+- `broker_provider_lock_stop` records how long the broker waited to act on a changed provider lock, and whether it was idle.
+- `POST /v1/mail/who` lists the mailboxes an agent may send mail to under the current policy, with what each agent is for.
+- Every call the gateway makes to Slack is a `slack.request` span in the turn's trace, with its method, status, Slack's error word and any wait Slack asked for.
+- A Slack progress cooldown records what started it and its length, and each turn counts the progress calls it skipped in `progress.cooldown_skips`.
+- An agent returning to a conversation whose workspace was reclaimed is told once when it was emptied and that files from before then are gone.
+- The gateway keeps mail between agents and tells an agent who wrote and how much, without the text.
+- The control API lists, reads and sends mail, with a separate operation for writing to another person's agent.
+
+### Changed
+
+- **Breaking:** `$(command)` keeps the text a command printed, as in Bash, where it used to keep parsed JSON. Scripts that relied on the old value change without an error:
+  - `[ -z "$x" ]` and `${x:-none}` no longer treat `[]` or `{}` as empty, and `${#x}` counts characters. Use `echo "$x" | jq length`.
+  - `for i in $x` and `"${x[@]}"` no longer run once per item of a JSON list. Use `echo "$x" | jq -r '.[]'`, or `echo "$x" | jq -rc '.[]' | while IFS= read -r item; do ...; done` when items hold spaces or objects.
+  - `${x[name]}` returns the whole JSON, so `[ "${x[isDraft]}" = true ]` never passes. Use `echo "$x" | jq -r .name`.
+  - In a function, `local x=$(... | jq -r .id)` keeps `null` where it used to become empty. Use `jq -r '.id // empty'`.
+  - `$PIPESTATUS` gives only the first command's result, where it used to give all of them. Use `"${PIPESTATUS[@]}"`.
+- `grep` refuses more than 65,536 patterns and `cut` more than 65,536 positions, and says so.
+- Agents see the `wake` and `ask` help pages in the shell tool's text where they hold the grants, and the tool shows a more useful example, names `awk` and explains exit code 126 better.
+- `dekopon --help` ends with worked examples for settings, listing models and starting a subagent, and `wake --help` covers time zones and repeating checks.
+- The agent's next turn names the files a previous reply could not attach, including in conversations it follows.
+- Idle workspaces are now reclaimed by default once workspaces reach 25 GiB (or `maxTotalBytes` if smaller), unpushed changes included; set `storage.fs.reclaimBudgetBytes` to another size, or to `0` to turn it off.
+- **Breaking:** the gateway store moves to schema 5, and earlier versions refuse to start on it. The gateway saves `<store>.schema-4.bak` beside the store before it upgrades. To go back, stop the gateway, move the store and its `-wal` and `-shm` files aside, and put that copy in their place; what the store saved since is lost. Copy the `sessions.memory.path` folder before you upgrade and put it back too: 0.128.0 deletes any conversation history that holds a field added in 0.129.0.
+- Upgrade brokerd, gatewayd and the console together. A 0.128.0 gateway or console rejects this broker's reply for a session whose workspace was reclaimed.
+
+### Fixed
+
+- `x=$(command)` keeps the text the command printed, even when it is JSON, instead of reformatting it.
+- With `set -u`, an unset name in arithmetic or in an array subscript stops the script, as in Bash.
+- The end of a turn no longer reads every conversation's journal, which made every reply's cleanup slower as conversations were added.
+- One unreadable conversation journal no longer stops other conversations' stored files from being reclaimed.
+- After Stop cuts a long Slack answer short, the next turn is told the person saw only the part that was delivered, or none of it.
+- Count buffered HTTP response bodies against `maxTotalMemoryBytes`, so the setting covers all the memory a call holds.
+- Stop, `kill` and shutdown end a sleeping script within a tenth of a second instead of up to a second.
+- A stopped message keeps saying "sending the reply" while its reply goes out, instead of going back to "processing".
+- When Slack throttles one kind of call, other kinds keep working in every chat; only the throttled method waits.
+- A Slack "working" message, reaction or status whose removal was throttled or timed out is removed by one later try instead of staying under a finished answer.
+- A gateway started with `--log-file` that can't start now prints the reason on stderr as well as logging it.
+- The chart's `values-pr-summarizer-linter.yaml` sample starts again: it fetches gh through the provider sync hook, drops the removed `maxOutputBytes` and `gh.pull-request.files`, and keeps memory, attachments and wakes on an existing state claim
+- The chart's `values.yaml` comments name `sessions.memory.path` and `sessions.durable.path`, put the wake store at `state.sqlite`, and say that `check --probe` tests only OpenRouter models
+- A refused chat login no longer stops the gateway. The other chat services keep answering, and a service that is only out of reach at start-up keeps retrying.
+- Slack checks its bot token when it reconnects, so a removed app is reported at the next reconnect instead of the next restart.
+- A command can take a picture up to 100 MiB, and an agent told a picture is over the 8 MiB viewing limit is told to have a command make a smaller copy or a crop.
+- `chat slack import` takes a file up to 100 MiB.
+- A changed provider lock no longer closes the broker to everyone while one long call finishes; it keeps answering until no call is open, or until `serverLimits.shutdownGraceMs` passes, and then restarts on the new providers.
+- Check the script's time limit and Stop inside the matching loops of sed and grep, and let every time check see Stop.
+- `jq` output, `jq -s` input and `local` values are held as text and charged to the shell's value budget as they are held.
+- Mentioning the agent in a thread it follows now keeps the messages posted just before the mention, and they no longer start a second turn.
+- The example policy for messaging subagents names the gateway `dekopon-gatewayd`, the principal the broker requires of it.
+- After Stop, the next turn sees the script that was running and what it had printed, so "go on" can continue from it instead of repeating it.
+- A chat whose session folder was left behind by a full disk or a failed clean-up works again once there is room, without a broker restart.
+- When the broker's storage fails before a command starts, the agent reads that nothing ran and what to do next, with exit 1, instead of a warning that the command may have taken effect.
+- A chat or agent database whose storage folder was only partly created, for example when file handles ran out, is finished on the next visit with its data instead of being refused as corrupt for good.
+- When the gateway stops because of its own database, the log names the file, says whether the disk is full or the file is damaged, and says what to do.
+- An answer whose files Slack refuses still arrives, naming the files that are missing.
+- A question with buttons waits out a Slack rate limit and retries like an answer, and a failure is reported to the person and to the agent's next turn.
+- A subagent, or a terminal chat, runs its commands when the model fills in the `as` argument, instead of refusing every one.
+
+### Security
+
+- The `-wasmtime-optimization` images move to Wasmtime 50.0.5, which fixes RUSTSEC-2026-0691, RUSTSEC-2026-0692 and RUSTSEC-2026-0693.
+
+## [dekopon-chart-0.99.18] - 2026-12-23
+
+### Changed
+
+- Chart 0.99.18 targets core v0.129.0 and renders the `v0.129.0` image tag.
+
+### Fixed
+
+- Count buffered HTTP response bodies against `maxTotalMemoryBytes`, so the setting covers all the memory a call holds.
+- The chart's `values-pr-summarizer-linter.yaml` sample starts again: it fetches gh through the provider sync hook, drops the removed `maxOutputBytes` and `gh.pull-request.files`, and keeps memory, attachments and wakes on an existing state claim
+- The chart's `values.yaml` comments name `sessions.memory.path` and `sessions.durable.path`, put the wake store at `state.sqlite`, and say that `check --probe` tests only OpenRouter models
+
 ## [0.128.0] - 2026-12-23
 
 ### Added

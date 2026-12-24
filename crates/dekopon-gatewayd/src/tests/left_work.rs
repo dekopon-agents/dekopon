@@ -48,6 +48,7 @@ impl Logins {
             capabilities: ALL.iter().map(|id| id.parse().unwrap()).collect(),
             sink: SecretSinkKind::HttpBearer,
             basic_username: None,
+            header: None,
             allowed_hosts: vec![authority.to_owned()],
             allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
             allowed_paths: vec![HttpPathRule::SegmentPrefix {
@@ -373,28 +374,21 @@ impl Room {
 
         let component = directory.path().join("farm.wasm");
         fs::write(&component, farm_component(&authority)).unwrap();
-        let actions = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/providers/gateway-actions-provider.wasm");
-        let registry =
-            BrokerProviderRegistry::load([component, actions], BrokerHostLimits::default())
-                .await
-                .expect("providers load");
-        let (farm_id, actions_id): (ProviderId, ProviderId) =
-            ("farm".parse().unwrap(), "gateway-actions".parse().unwrap());
+        let registry = BrokerProviderRegistry::load([component], BrokerHostLimits::default())
+            .await
+            .expect("providers load");
+        let farm_id: ProviderId = "farm".parse().unwrap();
         let capabilities: Vec<(CapabilityId, ConstraintSet)> = [
-            ("farm.start", &farm_id, EffectKind::ExternalWrite),
-            ("farm.wait", &farm_id, EffectKind::ReadOnly),
-            ("farm.cancel", &farm_id, EffectKind::ExternalWrite),
-            (
-                "gateway-actions.start-job",
-                &actions_id,
-                EffectKind::LocalWrite,
-            ),
+            ("farm.start", EffectKind::ExternalWrite),
+            ("farm.wait", EffectKind::ReadOnly),
+            ("farm.cancel", EffectKind::ExternalWrite),
         ]
         .into_iter()
-        .map(|(id, provider, effect)| {
-            let http = (provider == &farm_id).then_some(authority.as_str());
-            (id.parse().unwrap(), constraints(provider, effect, http))
+        .map(|(id, effect)| {
+            (
+                id.parse().unwrap(),
+                constraints(&farm_id, effect, Some(&authority)),
+            )
         })
         .collect();
         let people: [PrincipalId; 2] = ["ann".parse().unwrap(), "ben".parse().unwrap()];
@@ -407,7 +401,7 @@ impl Room {
         )
         .unwrap()
         .with_secrets(names.clone());
-        let mut policy: String = ["agent.prompt", "gateway-actions.start-job"]
+        let mut policy: String = ["agent.prompt"]
             .iter()
             .chain(granted)
             .flat_map(|action| {

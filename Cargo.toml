@@ -30,7 +30,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.128.0"
+version = "0.129.0"
 edition = "2024"
 # The one deliberate copy of rust-toolchain.toml's channel, kept for crates.io metadata. It moves
 # with the component toolchain pin; see the comment above `wasmtime` below.
@@ -127,29 +127,29 @@ x509-parser = { version = "0.18.1", default-features = false }
 wasmtime = { version = "50.0.4", default-features = false, features = ["component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 wit-bindgen = { version = "0.63.0", default-features = false, features = ["bitflags", "macros", "realloc"] }
 
-dekopon-agent = { version = "=0.128.0", path = "crates/dekopon-agent" }
-dekopon-broker = { version = "=0.128.0", path = "crates/dekopon-broker" }
-dekopon-broker-host = { version = "=0.128.0", path = "crates/dekopon-broker-host" }
-dekopon-broker-protocol = { version = "=0.128.0", path = "crates/dekopon-broker-protocol" }
-dekopon-brokerd = { version = "=0.128.0", path = "crates/dekopon-brokerd" }
-dekopon-capability = { version = "=0.128.0", path = "crates/dekopon-capability", default-features = false }
-dekopon-config = { version = "=0.128.0", path = "crates/dekopon-config" }
-dekopon-core = { version = "=0.128.0", path = "crates/dekopon-core", default-features = false }
-dekopon-http-host = { version = "=0.128.0", path = "crates/dekopon-http-host" }
-dekopon-model = { version = "=0.128.0", path = "crates/dekopon-model" }
-dekopon-model-auth = { version = "=0.128.0", path = "crates/dekopon-model-auth" }
-dekopon-model-token-governor = { version = "=0.128.0", path = "crates/dekopon-model-token-governor" }
-dekopon-model-proxy = { version = "=0.128.0", path = "crates/dekopon-model-proxy" }
-dekopon-policy = { version = "=0.128.0", path = "crates/dekopon-policy" }
-dekopon-provider-sdk = { version = "=0.128.0", path = "crates/dekopon-provider-sdk" }
-dekopon-provider-sdk-testkit = { version = "=0.128.0", path = "crates/dekopon-provider-sdk-testkit" }
-dekopon-process = { version = "=0.128.0", path = "crates/dekopon-process" }
-dekopon-protocol = { version = "=0.128.0", path = "crates/dekopon-protocol", default-features = false }
-dekopon-shell = { version = "=0.128.0", path = "crates/dekopon-shell" }
-dekopon-storage-host = { version = "=0.128.0", path = "crates/dekopon-storage-host" }
-dekopon-concurrency = { version = "=0.128.0", path = "crates/dekopon-concurrency" }
-dekopon-telemetry = { version = "=0.128.0", path = "crates/dekopon-telemetry" }
-dekopon-gatewayd = { version = "=0.128.0", path = "crates/dekopon-gatewayd" }
+dekopon-agent = { version = "=0.129.0", path = "crates/dekopon-agent" }
+dekopon-broker = { version = "=0.129.0", path = "crates/dekopon-broker" }
+dekopon-broker-host = { version = "=0.129.0", path = "crates/dekopon-broker-host" }
+dekopon-broker-protocol = { version = "=0.129.0", path = "crates/dekopon-broker-protocol" }
+dekopon-brokerd = { version = "=0.129.0", path = "crates/dekopon-brokerd" }
+dekopon-capability = { version = "=0.129.0", path = "crates/dekopon-capability", default-features = false }
+dekopon-config = { version = "=0.129.0", path = "crates/dekopon-config" }
+dekopon-core = { version = "=0.129.0", path = "crates/dekopon-core", default-features = false }
+dekopon-http-host = { version = "=0.129.0", path = "crates/dekopon-http-host" }
+dekopon-model = { version = "=0.129.0", path = "crates/dekopon-model" }
+dekopon-model-auth = { version = "=0.129.0", path = "crates/dekopon-model-auth" }
+dekopon-model-token-governor = { version = "=0.129.0", path = "crates/dekopon-model-token-governor" }
+dekopon-model-proxy = { version = "=0.129.0", path = "crates/dekopon-model-proxy" }
+dekopon-policy = { version = "=0.129.0", path = "crates/dekopon-policy" }
+dekopon-provider-sdk = { version = "=0.129.0", path = "crates/dekopon-provider-sdk" }
+dekopon-provider-sdk-testkit = { version = "=0.129.0", path = "crates/dekopon-provider-sdk-testkit" }
+dekopon-process = { version = "=0.129.0", path = "crates/dekopon-process" }
+dekopon-protocol = { version = "=0.129.0", path = "crates/dekopon-protocol", default-features = false }
+dekopon-shell = { version = "=0.129.0", path = "crates/dekopon-shell" }
+dekopon-storage-host = { version = "=0.129.0", path = "crates/dekopon-storage-host" }
+dekopon-concurrency = { version = "=0.129.0", path = "crates/dekopon-concurrency" }
+dekopon-telemetry = { version = "=0.129.0", path = "crates/dekopon-telemetry" }
+dekopon-gatewayd = { version = "=0.129.0", path = "crates/dekopon-gatewayd" }
 
 # Temporary upstream fix for scoped-dispatch cold-callsite loss:
 # https://github.com/tokio-rs/tracing/pull/3614
@@ -203,17 +203,21 @@ debug = "line-tables-only"
 
 # Every broker boot compiles provider components with Cranelift. Unoptimized, that compile is
 # ~90% of `cargo test` CPU; optimizing just the compiler crates cuts suite CPU 8x.
+# Their checks on themselves stay off: they are slow, and Cranelift's debug assertions also turn on
+# its `log::trace!` calls, which every test that captures logs then records.
+# `sha2` is here because tests hash tens of megabytes.
 [profile.dev.package]
-cranelift-codegen = { opt-level = 3 }
-cranelift-bforest = { opt-level = 3 }
-cranelift-entity = { opt-level = 3 }
-cranelift-frontend = { opt-level = 3 }
-cranelift-control = { opt-level = 3 }
-cranelift-bitset = { opt-level = 3 }
-cranelift-assembler-x64 = { opt-level = 3 }
-regalloc2 = { opt-level = 3 }
-wasmparser = { opt-level = 3 }
-wasmtime-environ = { opt-level = 3 }
-wasmtime-internal-cranelift = { opt-level = 3 }
-gimli = { opt-level = 3 }
+cranelift-codegen = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-bforest = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-entity = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-frontend = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-control = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-bitset = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-assembler-x64 = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+regalloc2 = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+wasmparser = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+wasmtime-environ = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+wasmtime-internal-cranelift = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+gimli = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+sha2 = { opt-level = 3 }
 "*" = { debug = false }

@@ -1620,8 +1620,12 @@ impl<'a> TurnStream<'a> {
     fn observe(&mut self, event: TurnEvent) -> ControlFlow<()> {
         match event {
             TurnEvent::TextDelta(delta) => self.append(delta),
-            TurnEvent::RetryAnswered => emit(self.progress, ProgressEvent::RetryAnswered),
+            TurnEvent::RetryAnswered => {
+                self.discard_text();
+                emit(self.progress, ProgressEvent::RetryAnswered)
+            }
             TurnEvent::Retrying { deadline } => {
+                self.discard_text();
                 emit(self.progress, ProgressEvent::Retrying { deadline })
             }
         }
@@ -1633,6 +1637,11 @@ impl<'a> TurnStream<'a> {
         } else {
             ControlFlow::Continue(())
         }
+    }
+
+    fn discard_text(&mut self) {
+        self.text = ModelText::default();
+        self.chars = 0;
     }
 
     fn append(&mut self, delta: ModelText) {
@@ -2470,7 +2479,7 @@ Files appear then. Background jobs report later unless you wait. Costs: `jobs --
 Name and type come from the list, contents only from a read that succeeded. \
 Text commands read workspace paths: `head -n 40 PATH`.
 - Sandbox: no processes, host files, environment variables, network or `cd`; \
-`case` supports unquoted globs (`*`, `?`, brackets); other patterns are literal unless `grep -E`/`sed -E`; JSON values. Everything unsupported fails \
+`case` supports unquoted globs (`*`, `?`, brackets); other patterns are literal unless `grep -E`/`sed -E`; variables hold text. Everything unsupported fails \
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
 - Use output as evidence. Never guess what a command returned, accepts, or whether it \
 exists. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
@@ -3663,6 +3672,51 @@ mod tests {
             ],
             "no completed answer was reported for the turn that was cut off"
         );
+    }
+
+    #[test]
+    fn an_interrupted_second_try_records_only_its_own_text() {
+        use dekopon_test_support::CaptureLayer;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        for abandoned in [
+            TurnEvent::Retrying {
+                deadline: tokio::time::Instant::now(),
+            },
+            TurnEvent::RetryAnswered,
+        ] {
+            let model =
+                TranscriptModel::new(&text_transcript(&["lost", "kept"]), answer("unexpected"));
+            model.events.lock().insert(1, abandoned);
+            let (sink, progress) = recording_sink();
+            let probe = StopsDuringTheTurn {
+                reads: AtomicUsize::new(0),
+                after: 3,
+            };
+            let capture = CaptureLayer::workspace();
+            let result = tracing::subscriber::with_default(
+                tracing_subscriber::registry().with(capture.clone()),
+                || {
+                    run_prompt_session(
+                        &model,
+                        &RecordingRuntime::new(0),
+                        SessionInputs::new("go", limits(2, 4))
+                            .with_cancellation(&probe)
+                            .with_progress(progress),
+                        &[],
+                    )
+                    .0
+                },
+            );
+            assert!(matches!(result, Err(PromptError::Cancelled)));
+            assert_eq!(sink.forwarded_chars(), [4, 4]);
+            let answers = capture.events_where(
+                "dekopon_agent::audit",
+                &[("audit.event", "agent.model.answer")],
+            );
+            assert_eq!(answers.len(), 1, "{answers:?}");
+            assert_eq!(answers[0].field("answer"), Some("kept"));
+        }
     }
 
     #[test]

@@ -523,7 +523,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         "first room message",
     );
     first.text.push_str("\nPRIVATE-FORWARDED-TEXT");
-    first.assets = vec![pending("private-asset.txt", "text/plain", 8)];
+    first.assets = vec![pending("shared-asset.txt", "text/plain", 8)];
     let second_id = "1700000000.000003";
     let mut second = room_message("u2", second_id, "1700000000.000002", "silent room message");
     let follow_key = route.follow_key(&second.conversation);
@@ -632,7 +632,10 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         prompt.contains("Public answer naming a kumquat"),
         "{prompt}"
     );
-    assert!(!prompt.contains("private-asset.txt"), "{prompt}");
+    assert!(
+        prompt.contains("chat-asset:1001 — shared-asset.txt"),
+        "{prompt}"
+    );
     let replies = driver.0.lock();
     assert_eq!(
         replies[0],
@@ -668,7 +671,11 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             header["roomMessage"]["messageId"],
             json!(inbound.message_id.to_string())
         );
-        assert_eq!(header["assets"], json!([]));
+        let files = header["assets"].as_array().unwrap();
+        let files: Vec<_> = files.iter().map(|file| &file["name"]).collect();
+        let posted = ["shared-asset.txt", second_id, "1700000000.000006"];
+        assert_eq!(files, posted[..[1, 2, 2, 3][i]]);
+        assert!(header.get("arrived").is_none());
         let items = body.as_array().unwrap();
         match i {
             0 => {
@@ -1471,7 +1478,6 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }
@@ -4913,6 +4919,18 @@ impl AssetFetcher for Uploads {
     }
 }
 
+struct Deleted;
+
+impl AssetFetcher for Deleted {
+    fn fetch(&self, _: &AssetSourceRef, _: u64) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+        Box::pin(async {
+            Err(TransportError::Service {
+                code: dekopon_core::RemoteText::numbered("", 404),
+            })
+        })
+    }
+}
+
 struct SharedRoom {
     directory: tempfile::TempDir,
     journal: tempfile::TempDir,
@@ -4949,6 +4967,13 @@ impl SharedRoom {
             self.journal.path(),
             self.directory.path(),
         );
+    }
+
+    fn serve(&mut self, files: Arc<dyn AssetFetcher>) {
+        Arc::get_mut(&mut self.runner)
+            .unwrap()
+            .asset_fetchers
+            .insert("dev".to_owned(), files);
     }
 
     async fn new(
@@ -5038,7 +5063,7 @@ async fn a_job_notice_can_send_its_room_images_without_importing_the_room() {
     ] {
         let directory = temporary();
         let journal = temporary();
-        let (broker, _) = stub_with_host_actions(
+        let (broker, _) = stub_broker_assets(
             directory.path(),
             [alice()]
                 .into_iter()
@@ -5050,7 +5075,6 @@ async fn a_job_notice_can_send_its_room_images_without_importing_the_room() {
                 .chain(send(1))
                 .chain(send(2))
                 .collect(),
-            FIXTURE_JOB_ACTIONS,
         )
         .await;
         let models = ModelScript::new([
@@ -5257,7 +5281,7 @@ async fn a_new_speaker_edits_unsent_work_after_the_last_room_slot_expires() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restarted_room_keeps_generated_numbers_across_speakers_and_skips_uploads() {
+async fn a_restarted_room_keeps_every_number_across_speakers_and_refetches_uploads() {
     let mut room = SharedRoom::with_three_outputs(
         [
             plain_response(ResponseEnvelope::session_refused(
@@ -5269,34 +5293,226 @@ async fn a_restarted_room_keeps_generated_numbers_across_speakers_and_skips_uplo
         .chain(edit(LATER))
         .chain([bob()])
         .chain(edit(LATER))
+        .chain(edit(LATER))
+        .chain([bob()])
         .collect(),
         vec![
             edit_call(Some(1004)),
             answer("after restart"),
             edit_call(Some(1002)),
-            answer("another edit"),
+            edit_call(Some(1001)),
+            answer("more edits"),
+            edit_call(Some(1001)),
+            answer("no such file here"),
         ],
     )
     .await;
     room.turn(said("u3", "1700000000.000003", ROOT, "unregistered"))
         .await;
     room.restart();
+    room.serve(Uploads::new(&[("photo.png", PHOTO)]));
     room.turn(said("u1", "1700000000.000004", ROOT, "edit the draft"))
         .await;
-    assert_eq!(listed(&room.models.prompt(7)), [1002, 1003, 1004]);
+    assert_eq!(listed(&room.models.prompt(7)), [1001, 1002, 1003, 1004]);
     assert!(minted(&room.models, 8, 1005));
     room.turn(said(
         "u2",
         "1700000000.000005",
         ROOT,
-        "edit the sent picture",
+        "edit the sent picture and the photo",
     ))
     .await;
-    assert_eq!(listed(&room.models.prompt(9)), [1002, 1003, 1004, 1005]);
+    assert_eq!(
+        listed(&room.models.prompt(9)),
+        [1001, 1002, 1003, 1004, 1005]
+    );
     assert_eq!(
         room.inputs(),
-        [(1004, BOB_KEPT.to_vec()), (1002, ALICE_SENT.to_vec())]
+        [
+            (1004, BOB_KEPT.to_vec()),
+            (1002, ALICE_SENT.to_vec()),
+            (1001, PHOTO.to_vec())
+        ]
     );
+    room.turn(in_group(
+        said("u2", "1700000000.000006", ROOT, "edit it from outside"),
+        SOURCE,
+    ))
+    .await;
+    assert!(listed(&room.models.prompt(12)).is_empty());
+    assert!(unknown_asset(&room.models, 13));
+    assert!(room.inputs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_private_thread_keeps_a_posted_file_after_idle_and_restart() {
+    let mut route = room_route();
+    route.follow = true;
+    route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+    let mut room = SharedRoom::new(
+        route,
+        [alice(), bob()]
+            .into_iter()
+            .chain(edit(LATER))
+            .chain([bob()])
+            .chain(edit(LATER))
+            .collect(),
+        vec![
+            answer("got it"),
+            edit_call(Some(1001)),
+            answer("after idle"),
+            edit_call(Some(1001)),
+            answer("after restart"),
+        ],
+    )
+    .await;
+    let private = |mut message: InboundMessage| {
+        message.conversation.kind = ConversationKind::Thread;
+        message.slack_private_follow = true;
+        message
+    };
+    let uploads = Uploads::new(&[("photo.png", PHOTO)]);
+    room.serve(Arc::<Uploads>::clone(&uploads));
+    let first = private(upload("u1", ROOT, ROOT, "photo.png"));
+    let key = ConversationKey::of(
+        &room.route.agent,
+        &room.route.transport,
+        &first.conversation,
+        None,
+    )
+    .slack_room_participant(first.subject.name());
+    room.turn(first).await;
+    assert!(
+        room.runner
+            .conversations
+            .remove(&key, crate::conversation::EvictionReason::Idle)
+    );
+    room.turn(private(said("u2", "1700000000.000002", ROOT, "shorter")))
+        .await;
+    assert_eq!(room.inputs(), [(1001, PHOTO.to_vec())]);
+    room.restart();
+    room.serve(uploads);
+    room.turn(private(said("u2", "1700000000.000003", ROOT, "again")))
+        .await;
+    assert_eq!(room.inputs(), [(1001, PHOTO.to_vec())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_deleted_from_slack_is_refused_alike_in_a_room_and_a_private_chat() {
+    let mut refusals = Vec::new();
+    for shared in [true, false] {
+        let route = if shared {
+            room_route()
+        } else {
+            persistent_route(model_config(), window())
+        };
+        let id = if shared { 1001 } else { 1 };
+        let mut chat = SharedRoom::new(
+            route,
+            vec![alice(), alice()],
+            vec![answer("got it"), edit_call(Some(id)), answer("it is gone")],
+        )
+        .await;
+        let ask = |ts: &str, assets: Vec<PendingAsset>| {
+            let mut inbound = if shared {
+                said("u1", ts, ROOT, "use it")
+            } else {
+                message("use it")
+            };
+            inbound.message_id = MessageId::Native(ts.to_owned());
+            inbound.assets = assets;
+            inbound
+        };
+        chat.turn(ask(ROOT, vec![pending("budget.csv", "text/csv", 9)]))
+            .await;
+        chat.restart();
+        chat.serve(Arc::new(Deleted));
+        chat.turn(ask("1700000000.000002", Vec::new())).await;
+        assert!(chat.inputs().is_empty());
+        refusals.push(tool_message(&chat.models, 2));
+    }
+    assert!(
+        refusals[0].contains(&dekopon_agent::attachment::ChatAssetRefusal::Unavailable.note()),
+        "{refusals:?}"
+    );
+    assert_eq!(refusals[0], refusals[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_import_hands_a_command_the_bytes_of_an_older_document() {
+    const REPORT: &[u8] = b"%PDF-1.7 report";
+    let slack_api = spawn_http_mock(|_, _| {
+        json!({"ok": true, "ts": "1700000000.000009", "messages": [{
+            "ts": ROOT,
+            "files": [{
+                "id": "F0199",
+                "name": "report.pdf",
+                "mimetype": "application/pdf",
+                "size": REPORT.len(),
+                "url_private_download": "https://files.slack.com/files-pri/report.pdf"
+            }]
+        }]})
+    });
+    let import = |file_id: &str| {
+        [
+            plain_response(ResponseEnvelope::command_run(
+                serde_json::from_value(json!({
+                    "outcome": "proposed",
+                    "capability": "chat.slack.asset.import",
+                    "input": {"message_ts": ROOT, "file_id": file_id}
+                }))
+                .unwrap(),
+            )),
+            plain_response(ResponseEnvelope::invocation(
+                record_success(),
+                vec![],
+                vec![],
+                vec![],
+            )),
+        ]
+    };
+    let mut room = SharedRoom::new(
+        room_route(),
+        [plain_response(ResponseEnvelope::chat_capabilities(
+            vec![
+                capability("gpt-image.edit"),
+                capability("chat.slack.asset.import"),
+            ],
+            vec!["gpt-image".to_owned(), "chat".to_owned()],
+            BTreeMap::new(),
+            None,
+            Some("alice".parse().unwrap()),
+        ))]
+        .into_iter()
+        .chain(import("F0000"))
+        .chain(import("F0199"))
+        .chain(edit(LATER))
+        .collect(),
+        vec![
+            script_call(&format!("chat slack import {ROOT} F0000")),
+            script_call(&format!("chat slack import {ROOT} F0199")),
+            edit_call(Some(1001)),
+            answer("done"),
+        ],
+    )
+    .await;
+    room.serve(Arc::new(Uploads {
+        files: BTreeMap::from([("F0199".to_owned(), REPORT)]),
+        fetches: AtomicUsize::new(0),
+    }));
+    run_session(
+        Arc::clone(&room.runner),
+        room.route.clone(),
+        said("u1", "1700000000.000002", ROOT, "summarize the report"),
+        slack(&slack_api.base).driver(),
+    )
+    .await;
+    let refused = tool_message(&room.models, 1);
+    assert!(
+        refused.contains("the file is unavailable in this Slack thread. Check that"),
+        "{refused}"
+    );
+    assert_eq!(room.inputs(), [(1001, REPORT.to_vec())]);
 }
 
 fn legacy_room(
@@ -5595,6 +5811,20 @@ async fn slack_remembers_only_confirmed_text_after_stop_or_rejection() {
     }
 }
 
+#[tokio::test]
+async fn an_answer_stopped_before_any_part_lands_leaves_only_its_note_to_the_next_turn() {
+    let mut resident_route = persistent_route(model_config(), window());
+    resident_route.memory_knobs = None;
+    for route in [resident_route, persistent_route(model_config(), window())] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            check_interrupted_answer(route, Interruption::SingleRateLimit, Notice::Agent),
+        )
+        .await
+        .expect("native Stop interrupts the retry wait");
+    }
+}
+
 async fn check_interrupted_answer(
     route: crate::routes::BoundRoute,
     interruption: Interruption,
@@ -5714,6 +5944,24 @@ async fn check_interrupted_answer(
         assert!(answers.is_empty());
     } else {
         assert_eq!(answers, [first.as_str()]);
+    }
+    let note = match interruption {
+        Interruption::Stop | Interruption::RateLimit => {
+            "[gateway: your previous answer was stopped partway: the person stopped it. The person saw only the part kept above.]"
+        }
+        Interruption::SingleRateLimit => {
+            "[gateway: your previous answer was stopped before any of it was delivered: the person stopped it. The person has not seen it.]"
+        }
+        Interruption::Reject => {
+            "[gateway: The rest of your previous answer was not delivered (Slack said msg_too_long). The person has not seen it.]"
+        }
+    };
+    // A shared room's journal keeps no note, and this room's next turn runs after a restart.
+    if !shared {
+        let (role, opening) = prompt.last().unwrap();
+        assert_eq!(role, "user");
+        assert_eq!(opening.matches(note).count(), 1, "{opening}");
+        assert!(!opening.contains("stopped before answering"), "{opening}");
     }
 }
 
@@ -6155,4 +6403,123 @@ async fn a_group_post_behind_a_job_opens_its_own_record_and_replays() {
         replay.contains(&post.text) && replay.contains("Post reply."),
         "{replay}"
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Starter {
+    Post,
+    JobResult,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_it() {
+    let rooms = [
+        (ConversationKind::GroupDirectMessage, MemoryLevel::Channel),
+        (ConversationKind::GroupDirectMessage, MemoryLevel::Thread),
+        (ConversationKind::Thread, MemoryLevel::Thread),
+    ];
+    for ((kind, level), starter) in rooms
+        .into_iter()
+        .flat_map(|room| [Starter::Post, Starter::JobResult].map(|starter| (room, starter)))
+    {
+        let case = format!("{kind} {level:?} {starter:?}");
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            ["alice", "alice", "bob"]
+                .map(|who| mapped(who, "cli-probe.upper"))
+                .into(),
+        )
+        .await;
+        let models = InterruptibleModel::at_request(
+            [
+                answer("Started."),
+                script_call("printf %s%s kum quat"),
+                answer("Told it."),
+                answer("It asked."),
+            ],
+            2,
+        );
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let mut route = level_route(level);
+        route.steering = crate::config::Steering::Boundary;
+        let mut started = said("u1", ROOT, ROOT, "Write the notes. The release is r-7313.");
+        let mut steer = said("u1", "1700000000.000002", ROOT, "Mention the new flag.");
+        let mut later = said("u2", "1700000000.000003", ROOT, "Did it ask anything?");
+        if kind == ConversationKind::Thread {
+            route.follow = true;
+            route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+            for post in [&mut started, &mut steer, &mut later] {
+                post.conversation.kind = kind;
+                post.slack_private_follow = true;
+            }
+        }
+        let posted = crate::wake::Anchor::for_job(&started, &route).unwrap();
+        let anchor = match starter {
+            Starter::Post => posted,
+            Starter::JobResult => {
+                let result =
+                    posted.job_inbound(dekopon_process::JobId::new(1), "job finished".into(), None);
+                crate::wake::Anchor::for_job(&result, &route).unwrap()
+            }
+        };
+        let question = anchor.question_inbound(
+            dekopon_process::JobId::new(1),
+            "which release?".into(),
+            None,
+            CancelSignal::never(),
+        );
+        let driver = Arc::new(RoomDriver::default());
+        let run = |message| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        run(started.clone()).await;
+        let asked = tokio::spawn(run(question));
+        models.wait_until_entered().await;
+        run(steer).await;
+        models.release();
+        asked.await.unwrap();
+        run(later).await;
+
+        let shown = "[message from your subagent in job 1; answer with `dekopon agent message 1 \"...\"`]\nwhich release?";
+        let recalled = joined(&models.prompt(1));
+        assert!(recalled.contains("r-7313"), "{case}: {recalled}");
+        assert!(recalled.contains(shown), "{case}: {recalled}");
+        let stored = joined(&models.prompt(3));
+        for part in [shown, "kumquat", "Mention the new flag.", "Told it."] {
+            assert!(stored.contains(part), "{case} {part}: {stored}");
+        }
+        assert_eq!(
+            stored.matches("which release?").count(),
+            1,
+            "{case}: {stored}"
+        );
+        assert_eq!(driver.0.lock()[1], (started.reply, "Told it.".into()));
+    }
+}
+
+#[test]
+fn a_questions_room_id_sorts_among_the_posts_around_it() {
+    let started = said("u1", ROOT, ROOT, "start");
+    let asked = crate::wake::Anchor::for_job(&started, &room_route())
+        .unwrap()
+        .question_inbound(
+            dekopon_process::JobId::new(1),
+            "which release?".into(),
+            None,
+            CancelSignal::never(),
+        );
+    let id = asked.message_id.room_id().unwrap();
+    let after = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(id.as_str() > ROOT);
+    assert!(id < format!("{}.{:06}", after.as_secs() + 1, 0));
+    assert!(id.ends_with("-job-1"));
 }

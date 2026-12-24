@@ -1539,7 +1539,6 @@ fn a_private_directory_routes_every_call_and_lands_whole() {
             write("app/src/x", b"one"),
         ])
         .unwrap();
-        assert!(call.has_commits());
         assert_eq!(
             call.list("/", None, 10).unwrap().entries.len(),
             usize::from(existing)

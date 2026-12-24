@@ -117,6 +117,72 @@ async fn slack_previews_follow_intervening_people_and_identify_their_posts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_joined_participants_question_waits_for_their_own_turn() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            listing("alice", true),
+            listing("bob", true),
+            listing("bob", true),
+        ],
+    )
+    .await;
+    let models = InterruptibleModel::new([answer("draft"), answer("final"), answer("told it")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let driver = Arc::new(RecordingDriver::default());
+    let route = shared_route();
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let asked = |by: &InboundMessage, job, text: &str| {
+        crate::wake::Anchor::for_job(by, &route)
+            .unwrap()
+            .question_inbound(
+                dekopon_process::JobId::new(job),
+                text.to_owned(),
+                None,
+                CancelSignal::never(),
+            )
+    };
+    let (first, second) = (speaker(1, "alice's request"), speaker(2, "bob's request"));
+    let task = tokio::spawn(run(first.clone()));
+    models.wait_until_entered().await;
+    run(second.clone()).await;
+    run(asked(&second, 2, "for bob?")).await;
+    run(asked(&first, 1, "for alice?")).await;
+    models.release();
+    finish(task).await;
+
+    assert_eq!(models.requests(), 3);
+    let users = |request| {
+        models
+            .prompt(request)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "user").then_some(text))
+            .collect::<Vec<_>>()
+    };
+    let leading = users(1);
+    assert!(leading.iter().any(|text| text.contains("bob's request")));
+    assert!(leading.iter().any(|text| text.contains("for alice?")));
+    assert!(!leading.iter().any(|text| text.contains("for bob?")));
+    let own = users(2).pop().unwrap();
+    assert!(
+        own.starts_with("[gateway: authenticated participant: bob, handle p1]\n"),
+        "{own}"
+    );
+    assert!(
+        own.contains("`dekopon agent message 2 \"...\"`]\nfor bob?"),
+        "{own}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_join_lines() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
@@ -623,7 +689,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             status: 0,
         })
     };
-    let (broker, mut observed) = host_action_responses(
+    let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
             listing("asker", true),
@@ -635,7 +701,6 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             listing("ana", true),
             rendered(),
         ],
-        FIXTURE_JOB_ACTIONS,
     )
     .await;
     let mut selected = script_call("probe first; probe second");

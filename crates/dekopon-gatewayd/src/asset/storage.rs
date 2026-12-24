@@ -26,7 +26,7 @@ impl Refill {
             | AssetSourceRef::Discord { .. }
             | AssetSourceRef::Telegram { .. }
             | AssetSourceRef::WhatsApp { .. } => Self::Platform,
-            AssetSourceRef::Generated { .. } => Self::None,
+            AssetSourceRef::Generated { .. } | AssetSourceRef::Local { .. } => Self::None,
         }
     }
 }
@@ -873,6 +873,29 @@ impl Retention {
                     .filter(|publication| Arc::strong_count(publication) > 1)
                     .any(|publication| publication.contains_stored(&binding.key))
         });
+        self.collect()
+    }
+
+    // A conversation absent from the map was not read, so its references and bindings stay.
+    pub(crate) fn reconcile_conversations(
+        &mut self,
+        conversations: HashMap<String, HashSet<StoredKey>>,
+    ) -> Result<(), BlobError> {
+        self.index.bindings.retain_mut(|binding| {
+            let Some(references) = conversations.get(&binding.key.stem) else {
+                return true;
+            };
+            if references.contains(&binding.key) {
+                binding.retained = true;
+                true
+            } else {
+                !binding.retained
+            }
+        });
+        self.references
+            .retain(|key| !conversations.contains_key(&key.stem));
+        self.references
+            .extend(conversations.into_values().flatten());
         self.collect()
     }
 
