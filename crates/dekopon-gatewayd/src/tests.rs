@@ -121,6 +121,7 @@ mod grant_holds;
 mod group_turns;
 mod help;
 mod history_replay;
+mod job_turn_liveness;
 #[path = "tests/jobs_burn_in.rs"]
 mod jobs_burn_in;
 #[path = "tests/jobs_e2e.rs"]

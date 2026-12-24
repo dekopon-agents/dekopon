@@ -709,6 +709,7 @@ impl Jobs {
                     body,
                     trace: run.completed_trace,
                     receipt: JobNotice { result, metadata },
+                    ended: std::time::SystemTime::now(),
                     withdrawal: Withdrawal::default(),
                     turn_received_at,
                     invitation,
@@ -1352,6 +1353,7 @@ pub(crate) struct FinishedJob {
     body: String,
     trace: Option<TraceParent>,
     receipt: JobNotice,
+    ended: std::time::SystemTime,
     withdrawal: Withdrawal,
     turn_received_at: Instant,
     invitation: Option<crate::follow::RunningInvitation>,
@@ -1396,8 +1398,10 @@ impl FinishedJob {
         let mut message = self
             .anchor
             .job_inbound(self.id, self.body.clone(), self.trace);
-        if let MessageId::Job { receipt, .. } = &mut message.message_id {
+        if let MessageId::Job { receipt, ended, .. } = &mut message.message_id {
             *receipt = Some(self.receipt.clone());
+            // A room knows a notice offered again by this time.
+            *ended = self.ended;
         }
         self.withdrawal.covers(&mut message);
         message
@@ -1431,26 +1435,25 @@ fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, u
 pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
     let window = match output.fit(|text| body.len() + text.len() <= MAX_INBOUND_TEXT_BYTES) {
         Ok((text, _)) => text,
+        Err(error) if error.minimum.len() < MAX_INBOUND_TEXT_BYTES => error.minimum,
         Err(error) => {
-            let text = if error.minimum.len() < MAX_INBOUND_TEXT_BYTES {
-                error.minimum
-            } else {
-                dekopon_core::warn_event!(event: "gateway_job_notice_too_large", class: "size", error: &error, job.notice.bytes = error.minimum.len());
-                "[gateway: job result cannot fit in this notice. Use jobs --result to read it.]"
-                    .to_owned()
-            };
-            body.truncate(floor_boundary(
-                body,
-                MAX_INBOUND_TEXT_BYTES - text.len() - 1,
-            ));
-            if !body.ends_with('\n') {
-                body.push('\n');
-            }
-            text
+            dekopon_core::warn_event!(event: "gateway_job_notice_too_large", class: "size", error: &error, job.notice.bytes = error.minimum.len());
+            "[gateway: job result cannot fit in this notice. Use jobs --result to read it.]"
+                .to_owned()
         }
     };
+    push_window(body, &window, MAX_INBOUND_TEXT_BYTES)
+}
+
+pub(crate) fn push_window(body: &mut String, window: &str, limit: usize) -> usize {
+    if body.len() + window.len() > limit {
+        body.truncate(floor_boundary(body, limit.saturating_sub(window.len() + 1)));
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+    }
     let metadata = body.len();
-    body.push_str(&window);
+    body.push_str(window);
     metadata
 }
 

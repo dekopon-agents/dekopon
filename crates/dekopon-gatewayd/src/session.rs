@@ -62,8 +62,8 @@ use crate::{
     message_status::{Stage, Tracking, TurnEnd},
     metering::{ChatProviderGovernor, Reports},
     progress::{
-        CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause, Terminal,
-        UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
+        AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ShownSign, StopCause,
+        Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
     },
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
@@ -2647,7 +2647,11 @@ fn admit(
     asker: Option<Asker>,
 ) -> Admitting {
     crate::collection::record_received(&message);
-    let liveness = message.liveness.clone();
+    // A job's message carries the sign of the one that started it, which was acknowledged then.
+    let liveness = message
+        .liveness
+        .clone()
+        .filter(|_| !message.message_id.is_from_job());
     let message_kind = message.conversation.kind;
     let attendance = Attendance::of(&message);
     let notice = crate::jobs::Notice::of(&message);
@@ -3961,6 +3965,9 @@ async fn session_turn(
     } else {
         (message.text.as_str(), "")
     };
+    let inbound = job.map_or(inbound, |job| {
+        &inbound[..inbound.floor_char_boundary(job.metadata)]
+    });
     let text = PromptFrame {
         inventory: Some(&inventory),
         participant: participant.as_ref(),
@@ -3968,9 +3975,7 @@ async fn session_turn(
         stop: stop_notice.as_deref(),
     }
     .inventory(
-        job.map_or(inbound, |job| {
-            &inbound[..inbound.floor_char_boundary(job.metadata)]
-        }),
+        inbound,
         &registered,
         native_inputs,
         text_reader,
@@ -3981,9 +3986,15 @@ async fn session_turn(
         },
     );
     let mut text = participants::with_handle(text, asker_handle);
-    if let Some(job) = job {
-        crate::jobs::fit_notice(&mut text, &job.result.output);
-    }
+    // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
+    let shown_notice = job.map(|job| {
+        let metadata = crate::jobs::fit_notice(&mut text, &job.result.output);
+        let mut shown = inbound.to_owned();
+        let limit = crate::transport::MAX_INBOUND_TEXT_BYTES
+            - attribution_header(participant.as_ref()).len();
+        crate::jobs::push_window(&mut shown, &text[metadata..], limit);
+        shown
+    });
     text.push_str(facts);
     if let Some(time) = companion(Opening::Time(time_reference)) {
         text.push_str("\n\n");
@@ -4233,6 +4244,19 @@ async fn session_turn(
         cancellation: cancellation.clone(),
         max_duration: route.max_duration,
         visibility,
+        answer: match message.reply {
+            ReplyTarget::Slack {
+                thread_ts: None, ..
+            } if message.message_id.is_from_job() => AnswerPlace::Reply,
+            ReplyTarget::Fauxlack { .. }
+            | ReplyTarget::Slack { .. }
+            | ReplyTarget::Discord { .. }
+            | ReplyTarget::Telegram { .. }
+            | ReplyTarget::WhatsApp { .. }
+            | ReplyTarget::GithubTrace
+            | ReplyTarget::Check
+            | ReplyTarget::Local { .. } => AnswerPlace::Progress,
+        },
         sign,
     });
     if let Some(note) = reminder {
@@ -4596,7 +4620,8 @@ async fn session_turn(
         let text = if as_sent {
             text.clone()
         } else {
-            attributed_prompt(participant.as_ref(), authored)
+            let shown = shown_notice.as_deref().unwrap_or(authored);
+            attributed_prompt(participant.as_ref(), shown)
         };
         (source, text)
     });

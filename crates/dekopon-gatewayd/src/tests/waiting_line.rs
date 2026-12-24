@@ -577,6 +577,7 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route(model_config()).agent,
+        ended: SystemTime::now(),
     };
     let mut follow = message_in("follow", "");
     follow.message_id = MessageId::Follow("native-id".into(), 0);

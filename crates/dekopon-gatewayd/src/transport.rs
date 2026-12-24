@@ -216,6 +216,7 @@ pub(crate) enum MessageId {
         receipt: Option<crate::jobs::JobNotice>,
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
+        ended: std::time::SystemTime,
         withdrawn: dekopon_process::CancelSignal,
     },
     Subagent {
@@ -227,11 +228,28 @@ pub(crate) enum MessageId {
     },
 }
 
+// A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
+fn job_room_id(job: dekopon_process::JobId, at: std::time::SystemTime) -> String {
+    let at = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}.{:06}-job-{job}", at.as_secs(), at.subsec_micros())
+}
+
 impl MessageId {
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
             Self::Job { withdrawn, .. } => withdrawn.is_cancelled(),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Wake { .. } => false,
+        }
+    }
+
+    pub(crate) const fn is_from_job(&self) -> bool {
+        match self {
+            Self::Job { .. } | Self::Subagent { .. } => true,
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
@@ -270,19 +288,9 @@ impl MessageId {
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id.clone()),
-            Self::Subagent { asker, asked, .. } => {
-                // A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
-                let at = asked
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                Some(format!(
-                    "{}.{:06}-job-{}",
-                    at.as_secs(),
-                    at.subsec_micros(),
-                    asker.job()
-                ))
-            }
-            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+            Self::Subagent { asker, asked, .. } => Some(job_room_id(asker.job(), *asked)),
+            Self::Job { id, ended, .. } => Some(job_room_id(*id, *ended)),
+            Self::Github(_) | Self::Wake { .. } => None,
         }
     }
 

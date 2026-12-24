@@ -469,6 +469,41 @@ async fn a_durable_wake_and_an_interrupted_job_held_through_shutdown_replay_and_
     }
 }
 
+#[tokio::test]
+async fn an_interrupted_jobs_notice_says_it_may_have_run_and_keeps_its_deadline_and_script() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let row = job(&anchor(), 2, 1_700_000_000_000);
+    acquire(&path)
+        .store
+        .commit(vec![(anchor().key(), Change::JobStarted(row))])
+        .unwrap();
+    let acquired = acquire(&path);
+    let (store, replay) = restored(
+        &acquired,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    );
+    let driver = Arc::new(RecordingDriver::default());
+    let models = ModelScript::new([answer("checking first")]);
+    let serving = Serving::start(
+        directory.path(),
+        Arc::new(Arc::clone(&models)),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        store,
+        replay,
+    )
+    .await;
+    wait_until(|| !driver.replies().is_empty()).await;
+    serving.stop().await;
+    let (_, prompt) = models.prompt(0).pop().unwrap();
+    assert!(
+        prompt.contains(
+            "[gateway: job 2 was running when the gateway restarted. Some or all of it may have happened; check before running it again. Its deadline was 2023-11-14T22:13:20Z.]\nsleep 600"
+        ),
+        "{prompt}"
+    );
+}
+
 const HELD_CHECK: &str = "probe upper --text ready";
 
 fn due_watch(acquired: &Acquired, script: &str) -> (Arc<WakeStore>, Replay, SystemTime) {

@@ -18,7 +18,7 @@ use std::{
     collections::{HashSet, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -191,6 +191,8 @@ impl SlackTransport {
                 assistant_status_available: AtomicBool::new(true),
                 reaction_available: AtomicBool::new(true),
                 questions: Mutex::new("slack.questions", Tracked::new(DEDUP_CAPACITY)),
+                questions_asked: AtomicU64::new(0),
+                cards_drawn: AtomicU64::new(0),
                 added_reactions: Arc::new(Mutex::new(
                     "slack.added_reactions",
                     Tracked::new(MAX_TRACKED_REACTIONS),
@@ -1435,6 +1437,8 @@ pub(crate) struct SlackReplier {
     assistant_status_available: AtomicBool,
     reaction_available: AtomicBool,
     questions: Mutex<Tracked<question::State>>,
+    questions_asked: AtomicU64,
+    cards_drawn: AtomicU64,
     added_reactions: Arc<Mutex<Tracked<()>>>,
     working_threads: Arc<Mutex<Tracked<()>>>,
     answers: Mutex<Tracked<Answer>>,
@@ -2599,9 +2603,6 @@ impl SlackReplier {
         sent: &mut Sent,
     ) -> Result<(), dekopon_agent::attachment::PostError> {
         use dekopon_agent::attachment::PostError;
-        if reply.text.len() > super::MAX_OUTBOUND_TEXT_BYTES {
-            return Err(PostError::TooLong);
-        }
         let (text, files) = (reply.text.len(), reply.images.len());
         let stop = ShareStop {
             signal: stop,
@@ -2627,12 +2628,14 @@ impl SlackReplier {
             if let TransportError::AttachmentsMissing { failed } = error {
                 PostError::Partial { failed }
             } else if let TransportError::AnswerStopped { confirmed } = error {
-                if confirmed > 0 && confirmed >= text {
+                if confirmed == 0 {
+                    PostError::Stopped
+                } else if confirmed >= text {
                     PostError::Partial {
                         failed: (0..files).collect(),
                     }
                 } else {
-                    PostError::Stopped
+                    PostError::Unclear { cause }
                 }
             } else if let TransportError::Service { code } = &error
                 && code != "unknown"
@@ -3189,9 +3192,14 @@ impl SlackReplier {
         let mut blocks = vec![match text {
             ProgressText::Line(line) => markdown_block(line),
             ProgressText::Plan { plan, .. } => plan.block(),
-            ProgressText::Card { card, title, draw } => {
-                card.block(title, &format!("dekopon-steps-{message_ts}-{draw}"))
-            }
+            // A turn and the jobs it started can each draw a card on the same message.
+            ProgressText::Card { card, title } => card.block(
+                title,
+                &format!(
+                    "dekopon-steps-{message_ts}-{}",
+                    self.cards_drawn.fetch_add(1, Ordering::Relaxed)
+                ),
+            ),
         }];
         if cancel && self.experience == SlackExperience::Classic {
             blocks.push(json!({
@@ -4817,7 +4825,7 @@ mod driver_tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         },
         time::{Duration, UNIX_EPOCH},
     };
@@ -4899,6 +4907,8 @@ mod driver_tests {
                 "slack.questions",
                 Tracked::new(DEDUP_CAPACITY),
             ),
+            questions_asked: AtomicU64::new(0),
+            cards_drawn: AtomicU64::new(0),
             added_reactions: Arc::new(dekopon_concurrency::Mutex::new(
                 "slack.added_reactions",
                 Tracked::new(MAX_TRACKED_REACTIONS),
@@ -5418,6 +5428,7 @@ mod driver_tests {
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: crate::progress::Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         }
     }
@@ -6129,7 +6140,7 @@ mod driver_tests {
             slack
                 .questions
                 .lock()
-                .get(&format!("{CHANNEL}:{INBOUND_TS}")),
+                .get(&format!("{CHANNEL}:{INBOUND_TS}:0")),
             Some(super::question::State::Closed)
         ));
     }
@@ -6253,6 +6264,26 @@ mod driver_tests {
                 .unwrap_or_else(|| panic!("{case}: the press resumes the task"));
             assert!(resumed.text.contains("Selected: JSON"), "{}", resumed.text);
             assert!(press(INBOUND_TS).is_none(), "{case}: a second press");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_questions_about_one_message_each_take_their_own_press() {
+        let directory = crate::tests::temporary();
+        let generation = question_generation(directory.path()).await;
+        let mock = spawn_slack_mock(accepting);
+        let transport = asking_transport(&mock);
+        for _ in 0..2 {
+            let asked = transport.replier.ask(&target(), which_format()).await;
+            asked.unwrap();
+        }
+        for post in answer_posts(&mock) {
+            let press = pressed(&transport, &post, INBOUND_TS);
+            let resolution = transport
+                .replier
+                .answer_question(press, &generation.load().routes)
+                .expect("the press is taken");
+            assert!(resolution.message.is_some());
         }
     }
 
@@ -6581,7 +6612,7 @@ mod driver_tests {
                 .replier
                 .questions
                 .lock()
-                .get(&format!("{CHANNEL}:{INBOUND_TS}")),
+                .get(&format!("{CHANNEL}:{INBOUND_TS}:0")),
             Some(super::question::State::Open { .. })
         ));
     }
@@ -7719,6 +7750,46 @@ mod driver_tests {
             assert!(expected, "{stopped_at}: {stopped:?}");
             assert_eq!(posted_texts(&mock).len(), posts, "{stopped_at}");
             assert_eq!(shares(&mock), 1, "{stopped_at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_post_stopped_between_its_messages_is_unclear_once_one_has_landed() {
+        use dekopon_agent::attachment::PostError;
+        for files in [0, 1] {
+            for landed in [0, 1] {
+                let case = format!("{files} files, {landed} landed");
+                let (handle, stop) = CancelSignal::pair();
+                let posted = AtomicUsize::new(0);
+                let mock = spawn_files_mock(move |path, _| {
+                    let limited = path == "/api/chat.postMessage"
+                        && posted.fetch_add(1, Ordering::SeqCst) == landed;
+                    limited.then(|| {
+                        handle.cancel();
+                        (429, json!({ "ok": false, "error": "ratelimited" }))
+                    })
+                });
+                let reply =
+                    OutboundReply::with_images(table(105, 20), (0..files).map(|_| png()).collect());
+                let mut sent = super::Sent::default();
+                let stopped = replier(&mock.base, SlackExperience::Classic)
+                    .post_now(&answer_target(), reply, &stop, &mut sent)
+                    .await
+                    .unwrap_err();
+                let expected = match landed {
+                    0 => matches!(&stopped, PostError::Stopped),
+                    _ => matches!(
+                        &stopped,
+                        PostError::Unclear {
+                            cause: "answer-stopped"
+                        }
+                    ),
+                };
+                assert!(expected, "{case}: {stopped:?}");
+                assert_eq!(sent.messages.len(), landed, "{case}");
+                assert_eq!(answer_posts(&mock).len(), landed + 1, "{case}");
+                assert_eq!(shares(&mock), 0, "{case}");
+            }
         }
     }
 

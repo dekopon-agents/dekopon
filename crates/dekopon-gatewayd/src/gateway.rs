@@ -1624,7 +1624,7 @@ impl Gateway {
                     std::time::UNIX_EPOCH + Duration::from_millis(row.deadline_ms),
                 );
                 format!(
-                    "job {} was interrupted by a gateway restart before it finished; its deadline was {deadline}",
+                    "job {} was running when the gateway restarted. Some or all of it may have happened; check before running it again. Its deadline was {deadline}.",
                     row.id
                 )
             }
