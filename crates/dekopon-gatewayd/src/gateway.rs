@@ -920,6 +920,8 @@ impl Gateway {
             }
             let scope = if room_stop {
                 transport::OwnerStop::ExplicitThrough(message.received_at.into_std())
+            } else if route.is_some_and(|(_, route)| route.supports_follow(&message.conversation)) {
+                transport::OwnerStop::Through(message.received_at.into_std())
             } else {
                 transport::OwnerStop::All
             };

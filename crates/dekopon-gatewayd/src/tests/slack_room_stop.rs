@@ -430,6 +430,7 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
 
 struct Chat {
     _directory: tempfile::TempDir,
+    generation: CurrentGeneration,
     table: Arc<FollowTable>,
     key: String,
     jobs: Arc<crate::jobs::Jobs>,
@@ -443,8 +444,13 @@ struct Chat {
 
 impl Chat {
     async fn followed(models: &Arc<ModelScript>) -> Self {
+        let room = native_message(BOB, FIRST, FIRST, "").conversation;
+        Self::followed_in(models, "groupDirectMessage", &room).await
+    }
+
+    async fn followed_in(models: &Arc<ModelScript>, kind: &str, chat: &Conversation) -> Self {
         let directory = temporary();
-        let (_, routes) = room_config(directory.path(), true).await;
+        let (_, routes) = followed_config(directory.path(), true, kind, "oneShot").await;
         let path = directory.path().join("broker.sock");
         let listener = listen(&path);
         let (forward, runs) = mpsc::unbounded_channel();
@@ -463,23 +469,25 @@ impl Chat {
         });
         let mut running = Arc::into_inner(runner(served_by(path), Arc::clone(models), 4)).unwrap();
         let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
-        let key =
-            routes.routes()[0].follow_key(&native_message(BOB, FIRST, FIRST, "").conversation);
+        let key = routes.routes()[0].follow_key(chat);
         table
             .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
             .unwrap();
         running.follow = Some(Arc::clone(&table));
+        let generation = CurrentGeneration::boot(routes, Arc::new(vec!["stop".into()]));
+        generation.set_follow(Some(Arc::clone(&table)));
         let jobs = Arc::clone(&running.jobs);
         let gate = running.gate.clone();
         let driver = Arc::new(RecordingDriver::default());
         let (sender, serving) = start_gateway(
             Arc::new(running),
-            CurrentGeneration::boot(routes, Arc::new(vec!["stop".into()])),
+            generation.clone(),
             None,
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         );
         Self {
             _directory: directory,
+            generation,
             table,
             key,
             jobs,
@@ -524,6 +532,175 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("{what}"));
 }
 
+fn job_state(
+    jobs: &crate::jobs::Jobs,
+    owner: &crate::jobs::JobOwner,
+    id: u64,
+) -> dekopon_process::JobState {
+    jobs.list(owner)
+        .into_iter()
+        .find(|job| job.id == dekopon_process::JobId::new(id))
+        .expect("the job started")
+        .state
+}
+
+fn public_thread() -> InboundMessage {
+    let mut msg = native_message(BOB, FIRST, FIRST, "Work in the background.");
+    msg.conversation.kind = ConversationKind::Thread;
+    msg.conversation.id = "c0123abc".to_owned();
+    msg.reply = ReplyTarget::Slack {
+        channel: "c0123abc".to_owned(),
+        thread_ts: Some(FIRST.to_owned()),
+    };
+    msg
+}
+
+async fn retried_stop(
+    generation: CurrentGeneration,
+    between: Value,
+) -> crate::transport::slack::SlackTransport {
+    let mut stop = channel_message(BOB, STOP, Some(FIRST), "stop");
+    stop.as_object_mut().unwrap().remove("channel_type");
+    let socket = spawn_socket_mock(vec![
+        events_envelope("lost", stop.clone()),
+        events_envelope("between", between),
+        events_envelope("redelivered", stop),
+    ]);
+    let standard = slack_handler(vec![socket.url]);
+    let lookups = AtomicUsize::new(0);
+    let http = spawn_http_mock(move |path, body| {
+        if path == "/api/conversations.info?channel=c0123abc"
+            && lookups.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            json!({"ok": false, "error": "internal_error"})
+        } else {
+            standard(path, body)
+        }
+    });
+    let mut slack = crate::transport::slack::SlackTransport::new(
+        TRANSPORT.to_owned(),
+        http.base,
+        "xapp-fixture".to_owned(),
+        "xoxb-fixture".to_owned(),
+        SlackExperience::Classic,
+    )
+    .unwrap()
+    .with_generation(generation);
+    slack.connect().await.unwrap();
+    slack
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redelivered_stop_ends_only_what_its_sender_asked_before_it() {
+    for still_followed in [true, false] {
+        let models = ModelScript::new([
+            script_call("probe upper --text old &"),
+            answer("Started."),
+            script_call("probe upper --text new & probe upper --text question"),
+            answer("Your answer."),
+        ]);
+        let first = public_thread();
+        let owner = crate::jobs::JobOwner::of(&first);
+        let mut chat = Chat::followed_in(&models, "channel", &first.conversation).await;
+        let id = invitation(&chat.table, &chat.key);
+        send(&chat.sender, followed(first, id));
+        let _old = chat.next_run().await;
+        until("the first turn answered", || {
+            chat.driver.replies() == ["Started."]
+        })
+        .await;
+        if !still_followed {
+            assert!(chat.table.suspend_invitation(&chat.key, id));
+            chat.table.finish_group_stop(&chat.key, id).unwrap();
+        }
+
+        let mut slack = retried_stop(
+            chat.generation.clone(),
+            channel_message(BOB, NEXT, Some(FIRST), "<@u0botbot> Something new."),
+        )
+        .await;
+        let question = next_message(&mut slack).await;
+        assert_eq!(question.message_id, MessageId::Native(NEXT.to_owned()));
+        send(&chat.sender, question);
+        let asked = [chat.next_run().await, chat.next_run().await];
+        let stop = next_message(&mut slack).await;
+        assert_eq!(stop.message_id, MessageId::Native(STOP.to_owned()));
+        send(&chat.sender, stop);
+        until("the late stop ended the older job", || {
+            matches!(
+                job_state(&chat.jobs, &owner, 1),
+                dekopon_process::JobState::Finished {
+                    outcome: dekopon_process::JobOutcome::Cancelled,
+                    ..
+                }
+            )
+        })
+        .await;
+        until_left(&chat.table, &chat.key).await;
+
+        let mut job = None;
+        for run in asked {
+            if format!("{:?}", run.request.request).contains("question") {
+                run.answer_upper("question").await;
+            } else {
+                job = Some(run);
+            }
+        }
+        until("the new question was answered", || {
+            chat.driver.replies().contains(&"Your answer.".to_owned())
+        })
+        .await;
+        assert!(
+            matches!(
+                job_state(&chat.jobs, &owner, 2),
+                dekopon_process::JobState::Running { .. }
+            ),
+            "still followed: {still_followed}"
+        );
+        drop(job);
+        chat.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redelivered_stop_ends_the_turn_of_a_job_asked_for_before_it() {
+    let models = ModelScript::new([
+        script_call("probe upper --text old &"),
+        answer("Started."),
+        script_call("probe upper --text report"),
+    ]);
+    let first = public_thread();
+    let mut chat = Chat::followed_in(&models, "channel", &first.conversation).await;
+    let id = invitation(&chat.table, &chat.key);
+    assert!(chat.table.suspend_invitation(&chat.key, id));
+    chat.table.finish_group_stop(&chat.key, id).unwrap();
+    send(&chat.sender, first);
+    let old = chat.next_run().await;
+    until("the first turn answered", || {
+        chat.driver.replies() == ["Started."]
+    })
+    .await;
+
+    let mut other_thread = channel_message(CAROL, NEXT, Some(NEXT), "<@u0botbot> hello");
+    other_thread["thread_ts"] = json!(SECOND);
+    let mut slack = retried_stop(chat.generation.clone(), other_thread).await;
+    next_message(&mut slack).await;
+    old.answer_upper("old").await;
+    let _report = chat.next_run().await;
+    let stop = next_message(&mut slack).await;
+    send(&chat.sender, stop);
+    until("the late stop ended the report's turn", || {
+        chat.driver.replies()
+            == [
+                "Started.",
+                "Stopped. Anything I already did was not undone.",
+            ]
+    })
+    .await;
+    assert_eq!(models.requests(), 3);
+    chat.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_ends_the_job_a_finished_jobs_own_turn_started() {
     let models = ModelScript::new([
@@ -545,21 +722,14 @@ async fn a_stop_ends_the_job_a_finished_jobs_own_turn_started() {
         chat.driver.replies() == ["Started.", "Went on."]
     })
     .await;
-    let second = |jobs: &crate::jobs::Jobs| {
-        jobs.list(&owner)
-            .into_iter()
-            .find(|job| job.id == dekopon_process::JobId::new(2))
-            .expect("the finished job's turn started a job")
-            .state
-    };
     assert!(matches!(
-        second(&chat.jobs),
+        job_state(&chat.jobs, &owner, 2),
         dekopon_process::JobState::Running { .. }
     ));
     chat.say_followed(ALICE, STOP, "stop");
     until("the stop ended the second job", || {
         matches!(
-            second(&chat.jobs),
+            job_state(&chat.jobs, &owner, 2),
             dekopon_process::JobState::Finished {
                 outcome: dekopon_process::JobOutcome::Cancelled,
                 ..

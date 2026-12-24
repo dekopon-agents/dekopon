@@ -114,6 +114,34 @@ impl InboundMessage {
         }
     }
 
+    // A job's report arrives when the job ends, but a stop goes by when its work was asked for.
+    pub(crate) fn asked_at(&self) -> tokio::time::Instant {
+        use crate::session::JobOrigin;
+        match &self.message_id {
+            MessageId::Job {
+                origin: JobOrigin::Live { asked_at, .. },
+                ..
+            }
+            | MessageId::Subagent {
+                origin: JobOrigin::Live { asked_at, .. },
+                ..
+            } => *asked_at,
+            MessageId::Job {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | MessageId::Subagent {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Github(_)
+            | MessageId::Follow(..)
+            | MessageId::Wake { .. } => self.received_at,
+        }
+    }
+
     pub(crate) fn slack_authored(&self) -> Option<&str> {
         self.slack_room_text.as_ref().map(SlackRoomText::authored)
     }
@@ -454,14 +482,16 @@ pub(crate) enum TransportEvent {
 #[derive(Clone, Copy)]
 pub(crate) enum OwnerStop {
     All,
+    Through(std::time::Instant),
     ExplicitThrough(std::time::Instant),
 }
 
 impl OwnerStop {
-    pub(crate) fn includes(self, received: std::time::Instant, followed: bool) -> bool {
+    pub(crate) fn includes(self, asked: std::time::Instant, followed: bool) -> bool {
         match self {
             Self::All => true,
-            Self::ExplicitThrough(cutoff) => !followed && received <= cutoff,
+            Self::Through(cutoff) => asked <= cutoff,
+            Self::ExplicitThrough(cutoff) => !followed && asked <= cutoff,
         }
     }
 }

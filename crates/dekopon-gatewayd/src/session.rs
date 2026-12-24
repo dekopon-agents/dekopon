@@ -736,7 +736,7 @@ struct Running {
     company: Company,
     cancellation: SessionCancellation,
     aborts: u8,
-    received_at: tokio::time::Instant,
+    asked_at: tokio::time::Instant,
     mapping: participants::Mapping,
     joined: BTreeSet<Subject>,
     refused: BTreeSet<Subject>,
@@ -909,7 +909,7 @@ impl Running {
             native_conversation: message.conversation.clone(),
             cancellation: SessionCancellation::new(),
             aborts: 0,
-            received_at: message.received_at,
+            asked_at: message.asked_at(),
             mapping: participants::Mapping::for_turn(message),
             participation: TurnParticipation::of(message),
             joined: BTreeSet::new(),
@@ -1474,7 +1474,7 @@ impl Mailbox {
             if followup.scope != JoinScope::WithPost {
                 keep = followup.asker().is_none_or(|by| {
                     !scope.includes(
-                        followup.message.received_at.into_std(),
+                        followup.message.asked_at().into_std(),
                         followup.plan.following(),
                     ) || !request.is_from(by, &followup.message.conversation)
                 });
@@ -1495,7 +1495,7 @@ impl Mailbox {
         }
         for running in &mut self.active {
             let own_root = scope.includes(
-                running.received_at.into_std(),
+                running.asked_at.into_std(),
                 running.lead.cause.invitation().is_some(),
             ) && request.place.is(&running.native_conversation);
             if own_root {
@@ -4415,7 +4415,7 @@ async fn session_turn(
         .zip(Anchor::from_inbound(message, route))
         .map(|(store, anchor)| {
             SessionWakes::new(
-                (anchor, message.received_at.into_std()),
+                (anchor, message.asked_at().into_std()),
                 identifiers.clone(),
                 Arc::clone(store),
                 runner.broker.clone(),
@@ -5367,7 +5367,7 @@ async fn session_turn(
                     Terminal::Question(Box::new(crate::transport::slack::question::Pending {
                         question,
                         request: crate::transport::bound_inbound(&steers.user_text(&message.text)),
-                        received: message.received_at.into_std(),
+                        received: message.asked_at().into_std(),
                         agent: route.agent.clone(),
                         conversation: message.conversation.clone(),
                         subject: message.subject.name().clone(),

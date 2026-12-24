@@ -1660,7 +1660,7 @@ impl JobContext {
         Self {
             jobs,
             owner: JobOwner::of(message),
-            turn_received_at: message.received_at.into_std(),
+            turn_received_at: message.asked_at().into_std(),
             job: None,
             history: None,
             anchor,
