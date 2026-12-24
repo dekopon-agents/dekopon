@@ -1,3 +1,4 @@
+pub(crate) mod card;
 mod cell;
 mod message;
 pub(crate) mod plan;
@@ -9,7 +10,8 @@ mod request;
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
-use removal::{Mark, Pauses, Removals, timed_out};
+pub(crate) use removal::WorkingCard;
+use removal::{Again, Mark, Pauses, Removals, WorkingCards, timed_out};
 
 use dekopon_concurrency::Mutex;
 use std::{
@@ -201,6 +203,7 @@ impl SlackTransport {
                 posted: Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
                 pauses: Arc::new(Pauses::new()),
                 removals: Removals::new(),
+                working_cards: WorkingCards::default(),
             }),
             socket: None,
             identity: TransportIdentity::default(),
@@ -1430,6 +1433,7 @@ pub(crate) struct SlackReplier {
     posted: Mutex<Tracked<String>>,
     pauses: Arc<Pauses>,
     removals: Removals,
+    working_cards: WorkingCards,
 }
 
 pub(crate) struct TextPosts<'a> {
@@ -2327,37 +2331,13 @@ impl ProgressMessage for SlackReplier {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
-        let LivenessTarget::Slack {
-            channel_id,
-            thread_ts,
-            conversation_id,
-            ..
-        } = target
-        else {
+        let LivenessTarget::Slack { thread_ts, .. } = target else {
             return Err(TransportError::Response);
         };
-        let body = json!({
-            "channel": channel_id,
-            "thread_ts": thread_ts,
-            "text": text.as_str(),
-            "unfurl_links": false,
-            "unfurl_media": false,
-            "blocks": self.progress_blocks(text, cancel, conversation_id),
-        });
-        let body = self.liveness_call("chat.postMessage", &body).await?;
-        let (Some(posted_channel), Some(timestamp)) =
-            (body["channel"].as_str(), body["ts"].as_str())
-        else {
-            return Err(TransportError::Response);
-        };
-        if posted_channel != channel_id || !canonical_timestamp(timestamp) {
-            return Err(TransportError::Response);
-        }
-        self.remember_posted(channel_id, Some(thread_ts), timestamp);
-        Ok(MessageRef {
-            target: target.clone(),
-            id: timestamp.to_owned(),
-        })
+        let mut body = self.progress_body(target, text, cancel)?;
+        body["thread_ts"] = json!(thread_ts);
+        let answer = self.liveness_call("chat.postMessage", &body).await?;
+        self.posted_progress(target, Some(thread_ts), &answer)
     }
 
     async fn edit(
@@ -2366,23 +2346,23 @@ impl ProgressMessage for SlackReplier {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<(), TransportError> {
-        let LivenessTarget::Slack {
-            channel_id,
-            conversation_id,
-            ..
-        } = &message.target
-        else {
-            return Err(TransportError::Response);
-        };
-        let body = json!({
-            "channel": channel_id,
-            "ts": message.id,
-            "text": text.as_str(),
-            "unfurl_links": false,
-            "unfurl_media": false,
-            "blocks": self.progress_blocks(text, cancel, conversation_id),
-        });
+        let mut body = self.progress_body(&message.target, text, cancel)?;
+        body["ts"] = json!(message.id);
         self.liveness_call("chat.update", &body).await.map(|_| ())
+    }
+
+    async fn settle(
+        &self,
+        message: &MessageRef,
+        text: &ProgressText,
+    ) -> Result<(), TransportError> {
+        const METHOD: &str = "chat.update";
+        let mut body = self.progress_body(&message.target, text, false)?;
+        body["ts"] = json!(message.id);
+        let request = self.json_request(METHOD, &body)?;
+        self.removals
+            .call(&self.pauses, METHOD, request, None, Again::AfterAnyRefusal)
+            .await
     }
 
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
@@ -3131,10 +3111,79 @@ impl SlackReplier {
             .map(|_| ())
     }
 
-    fn progress_blocks(&self, text: &ProgressText, cancel: bool, conversation_id: &str) -> Value {
+    pub(crate) fn working_card(&self) -> WorkingCard {
+        self.working_cards.join()
+    }
+
+    pub(crate) fn paused_until(&self, method: &str) -> Option<tokio::time::Instant> {
+        self.pauses.until(method)
+    }
+
+    // A classic DM is answered outside any thread, so the card goes where the answer will.
+    pub(crate) async fn post_card(
+        &self,
+        target: &LivenessTarget,
+        reply: &ReplyTarget,
+        text: &ProgressText,
+        cancel: bool,
+    ) -> Result<MessageRef, TransportError> {
+        let ReplyTarget::Slack { thread_ts, .. } = reply else {
+            return Err(TransportError::Response);
+        };
+        let mut body = self.progress_body(target, text, cancel)?;
+        if let Some(thread_ts) = thread_ts {
+            body["thread_ts"] = json!(thread_ts);
+        }
+        // Tells a refused post from one that may have landed, which is never sent again.
+        let answer = self.change_message("chat.postMessage", &body).await?;
+        self.posted_progress(target, thread_ts.as_deref(), &answer)
+    }
+
+    fn posted_progress(
+        &self,
+        target: &LivenessTarget,
+        thread_ts: Option<&str>,
+        answer: &Value,
+    ) -> Result<MessageRef, TransportError> {
+        let LivenessTarget::Slack { channel_id, .. } = target else {
+            return Err(TransportError::Response);
+        };
+        let (Some(posted_channel), Some(timestamp)) =
+            (answer["channel"].as_str(), answer["ts"].as_str())
+        else {
+            return Err(TransportError::Response);
+        };
+        if posted_channel != channel_id || !canonical_timestamp(timestamp) {
+            return Err(TransportError::Response);
+        }
+        self.remember_posted(channel_id, thread_ts, timestamp);
+        Ok(MessageRef {
+            target: target.clone(),
+            id: timestamp.to_owned(),
+        })
+    }
+
+    fn progress_body(
+        &self,
+        target: &LivenessTarget,
+        text: &ProgressText,
+        cancel: bool,
+    ) -> Result<Value, TransportError> {
+        let LivenessTarget::Slack {
+            channel_id,
+            message_ts,
+            conversation_id,
+            ..
+        } = target
+        else {
+            return Err(TransportError::Response);
+        };
         let mut blocks = vec![match text {
             ProgressText::Line(line) => markdown_block(line),
             ProgressText::Plan { plan, .. } => plan.block(),
+            ProgressText::Card { card, title, draw } => {
+                card.block(title, &format!("dekopon-steps-{message_ts}-{draw}"))
+            }
         }];
         if cancel && self.experience == SlackExperience::Classic {
             blocks.push(json!({
@@ -3148,7 +3197,13 @@ impl SlackReplier {
                 }],
             }));
         }
-        Value::Array(blocks)
+        Ok(json!({
+            "channel": channel_id,
+            "text": text.as_str(),
+            "unfurl_links": false,
+            "unfurl_media": false,
+            "blocks": blocks,
+        }))
     }
 
     async fn lookup(&self, method: &str, query: &[(&str, &str)]) -> Result<Value, TransportError> {
@@ -3199,7 +3254,13 @@ impl SlackReplier {
     ) -> Result<(), TransportError> {
         let request = self.json_request(method, body)?;
         self.removals
-            .remove(&self.pauses, method, request, mark)
+            .call(
+                &self.pauses,
+                method,
+                request,
+                mark,
+                Again::AfterThrottleOrTimeout,
+            )
             .await
     }
 
@@ -4835,6 +4896,7 @@ mod driver_tests {
             posted: dekopon_concurrency::Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
             pauses: Arc::new(super::Pauses::new()),
             removals: super::Removals::new(),
+            working_cards: super::WorkingCards::default(),
         }
     }
 
