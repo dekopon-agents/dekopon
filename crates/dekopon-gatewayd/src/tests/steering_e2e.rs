@@ -89,27 +89,16 @@ async fn both_steering_flavors_consume_the_second_message_before_one_final_reply
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn oversized_steered_text_is_recorded_with_a_marked_prefix_and_the_exact_answer() {
-    let (capture, _subscriber) = capture_spans();
+async fn oversized_steered_text_is_journaled_with_marked_prefixes_and_the_exact_answer() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![
-            memory_surface_response(),
-            ResponseEnvelope::invocation(
-                record_result(InvocationOutcome::Succeeded, None),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        ],
-    )
-    .await;
+    let (broker, mut observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let accepted = "delivered 🦀";
     let models = InterruptibleModel::new([answer("draft"), answer(accepted)]);
-    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let journal = temporary();
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
     let driver = Arc::new(RecordingDriver::default());
-    let mut route = route(model_config());
+    let mut route = journal_route();
     route.steering = Steering::Boundary;
     let first = "α".repeat(8 * 1024);
     let steer = "🦀".repeat(4 * 1024);
@@ -135,31 +124,14 @@ async fn oversized_steered_text_is_recorded_with_a_marked_prefix_and_the_exact_a
     models.release();
     finish_run(held).await;
     assert_eq!(driver.replies(), [accepted]);
-    assert!(matches!(
-        observed.recv().await.expect("surface request").request,
-        BrokerRequest::Capabilities { .. }
-    ));
-    let record = observed.recv().await.expect("bounded record request");
-    let BrokerRequest::RecordDeliveredTurn { turn, .. } = record.request else {
-        panic!("expected delivered turn: {record:?}");
-    };
-    assert!(turn.is_bounded());
-    assert_eq!(turn.assistant().as_str(), accepted);
-    let aggregate = [first.as_str(), &steer, &steer, &steer].join("\n\n");
-    let budget = 64 * 1024 - accepted.len() - "[…]".len();
-    assert!(aggregate.len() > 64 * 1024);
-    assert!(!aggregate.is_char_boundary(budget));
-    let end = aggregate.floor_char_boundary(budget);
-    assert_eq!(turn.user(), format!("{}[…]", &aggregate[..end]));
-    assert!(
-        capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("event", "gateway_memory_record_failed")]
-            )
-            .is_empty()
+    assert_eq!(capability_listings(&mut observed), 1);
+    let saved = only_saved_turn(journal.path(), &route);
+    assert_eq!(
+        saved.matches("[message truncated by the gateway]").count(),
+        4
     );
-    assert!(observed.try_recv().is_err(), "record once, without a retry");
+    assert_eq!(saved.matches("{\"steer\":").count(), 3);
+    assert!(saved.contains(accepted));
 }
 
 #[tokio::test(flavor = "multi_thread")]

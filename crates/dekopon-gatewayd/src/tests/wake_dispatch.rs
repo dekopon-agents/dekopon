@@ -791,7 +791,6 @@ fn broker_back(
                         .collect(),
                     Vec::new(),
                     BTreeMap::new(),
-                    None,
                     Some("channel-space".parse().unwrap()),
                 ),
                 BrokerRequest::SpoolOutput { .. } => {
@@ -806,7 +805,6 @@ fn broker_back(
                 }
                 BrokerRequest::Run { .. }
                 | BrokerRequest::Invoke { .. }
-                | BrokerRequest::RecordDeliveredTurn { .. }
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
                 | BrokerRequest::WouldPass { .. }
@@ -1471,7 +1469,10 @@ async fn a_waiting_job_notice_goes_once_a_wait_collects_the_job_or_its_person_st
                 &crate::transport::CancelRequest::of(&inbound),
                 crate::transport::OwnerStop::All,
             );
-            assert_eq!(stopped.len(), 1);
+            assert!(
+                matches!(stopped.as_slice(), [job] if !job.was_ending),
+                "a stop in the main box counts it"
+            );
         } else {
             let owner = crate::jobs::JobOwner::of(&inbound);
             let id = room.runner.jobs.list(&owner)[0].id;

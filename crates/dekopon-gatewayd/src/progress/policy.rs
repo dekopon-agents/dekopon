@@ -7,7 +7,7 @@ use std::{
 };
 
 use dekopon_agent::{
-    BudgetLimit, CancelSource, ProgressEvent,
+    BudgetLimit, CancelSource, CancelVia, ProgressEvent,
     attachment::{AttachmentReference, PostError, PostReport, ReplyAttachments},
     progress::FOLLOW_ACTIVITY_DELAY,
 };
@@ -1878,13 +1878,25 @@ impl Live {
         }
     }
 
+    // A stop from outside the thread has shown nothing in it, so the turn's own posts are not enough.
+    fn posts_answer_for(&self, cause: StopCause) -> bool {
+        let seen_here = match cause {
+            StopCause::Cancelled(CancelSource::User { via }) => match via {
+                CancelVia::NativeStop | CancelVia::Button | CancelVia::StopReply => true,
+                CancelVia::MainBox => false,
+            },
+            StopCause::Cancelled(CancelSource::Operator | CancelSource::Budget { .. })
+            | StopCause::Model(..)
+            | StopCause::EmptyAnswer
+            | StopCause::MaxSteps
+            | StopCause::SessionTask => false,
+        };
+        seen_here && self.coordination.has_posts()
+    }
+
     fn notice_line(&self, notice: Option<Terminal>) -> Option<String> {
         match notice? {
-            Terminal::Stopped(StopCause::Cancelled(CancelSource::User { .. }))
-                if self.coordination.has_posts() =>
-            {
-                None
-            }
+            Terminal::Stopped(cause) if self.posts_answer_for(cause) => None,
             Terminal::Stopped(cause) => Some(cause.line(&self.liveness.templates)),
             Terminal::Failed(line) => Some(line),
             Terminal::Silent | Terminal::Answered(_) | Terminal::Question(_) => None,
@@ -1926,11 +1938,7 @@ impl Live {
                     self.deliver(OutboundReply::text(line)).await
                 }
             },
-            Terminal::Stopped(StopCause::Cancelled(CancelSource::User { .. }))
-                if self.coordination.has_posts() =>
-            {
-                Delivery::NotDelivered
-            }
+            Terminal::Stopped(cause) if self.posts_answer_for(cause) => Delivery::NotDelivered,
             Terminal::Stopped(cause) => {
                 let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {

@@ -24,9 +24,9 @@ use dekopon_agent::{
     },
 };
 use dekopon_broker_protocol::{
-    Attestation, AvailableCapability, BrokerRequest, BrokerSocketDiscovery, ChatMemorySurface,
-    Conversation, ConversationKind, ConversationKindMatch, ConversationMatch, DescriptorStream,
-    FrameLimits, InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
+    Attestation, AvailableCapability, BrokerRequest, BrokerSocketDiscovery, Conversation,
+    ConversationKind, ConversationKindMatch, ConversationMatch, DescriptorStream, FrameLimits,
+    InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
 };
 use dekopon_config::LocalCatalog;
 use dekopon_core::{AgentId, Subject};
@@ -63,7 +63,7 @@ use crate::{
     session::{
         CAPACITY_REPLY, CancelOutcome, FAILURE_REPLY, ModelCache, ModelFactory, SessionError,
         SessionGate, SessionRunner, SharedModel, UNAUTHORIZED_REPLY, UNREPORTED_WORK_REPLY,
-        memory_record_outcome_category, model_bearer_token, model_credential, run_session,
+        model_bearer_token, model_credential, run_session,
     },
     transport::{
         AssetFetcher, CancelButton, CancelPress, ChatDriver, ChatTransport, InboundMessage,
@@ -138,6 +138,7 @@ mod lost_task;
 mod mail;
 mod mail_count;
 mod mail_who;
+mod main_box_stop;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
 mod memory_continuity;
