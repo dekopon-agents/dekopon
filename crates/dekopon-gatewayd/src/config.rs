@@ -3278,11 +3278,18 @@ fn resolve_with_service(
                 if resolved.settings.mode == LivenessMode::Native
                     && route.progress_detail == ProgressDetail::Off
                     && resolved.settings.cancel_button
-                    && !resolved.settings.stream
+                    && (!resolved.settings.stream
+                        || transport.chat_kind() == ChatTransportKind::Slack)
                 {
+                    let reason = if transport.chat_kind() == ChatTransportKind::Slack {
+                        "progressDetail: off hides the message that carries Slack's Stop button"
+                    } else {
+                        "progressDetail: off requires streaming for a message-backed Stop control"
+                    };
                     problems.push(ConfigProblem::UnsupportedRouteIndicator {
-                        route: index, surface: "cancelButton",
-                        reason: "progressDetail: off requires streaming for a message-backed Stop control",
+                        route: index,
+                        surface: "cancelButton",
+                        reason,
                     });
                 }
                 indicators.insert(kind, Arc::new(resolved));
@@ -3831,9 +3838,6 @@ fn resolve_liveness(
                 unsupported("cancelButton", "WhatsApp has no interactive components");
             }
         }
-        if matches!(transport, TransportConfig::SlackSocketMode { .. }) && settings.stream {
-            unsupported("stream", "Slack does not stream answers");
-        }
         if matches!(
             transport,
             TransportConfig::SlackSocketMode {
@@ -3844,11 +3848,18 @@ fn resolve_liveness(
         {
             unsupported("cancelButton", "Slack Agent renders its own Stop control");
         }
-        if settings.cancel_button && !settings.stream && settings.progress == ProgressSurface::Off {
-            unsupported(
-                "cancelButton",
-                "a message-backed Stop control requires progress or streaming",
-            );
+        if settings.cancel_button && settings.progress == ProgressSurface::Off {
+            if matches!(transport, TransportConfig::SlackSocketMode { .. }) {
+                unsupported(
+                    "cancelButton",
+                    "Slack shows the Stop button on the progress message or card, not on a streamed answer",
+                );
+            } else if !settings.stream {
+                unsupported(
+                    "cancelButton",
+                    "a message-backed Stop control requires progress or streaming",
+                );
+            }
         }
         if settings.status_text && settings.progress == ProgressSurface::Message {
             unsupported("statusText", "statusText replaces the progress message");
@@ -5803,23 +5814,32 @@ routes:
     }
 
     #[test]
-    fn slack_cannot_use_indicators_stream_however_it_is_set() {
-        for block in [
-            "stream: true".to_owned(),
-            "conversations: { channel: { stream: true } }".to_owned(),
-        ] {
-            let error = resolved(&format!(
-                "transports:\n  - name: slack\n    kind: slackSocketMode\n    appTokenEnv: A\n    botTokenEnv: B\n    indicators: {{ mode: native, {block} }}\nroutes:\n  - transport: slack\n    conversation: {{ kind: any }}\n    agent: reviewer\n"
+    fn slack_streams_but_a_stream_never_stands_in_for_the_stop_buttons_message() {
+        let slack = |indicators: &str, detail: &str| {
+            resolved(&format!(
+                "transports:\n  - name: slack\n    kind: slackSocketMode\n    experience: classic\n    appTokenEnv: A\n    botTokenEnv: B\n    indicators: {{ mode: native, {indicators} }}\nroutes:\n  - transport: slack\n    conversation: {{ kind: any }}\n    agent: reviewer\n    progressDetail: {detail}\n"
             ))
-            .unwrap_err();
-            let ConfigError::Invalid { problems, .. } = error else {
-                panic!("expected a semantic refusal")
+        };
+        for indicators in [
+            "stream: true",
+            "stream: true, progress: card",
+            "stream: true, progress: card, cancelButton: true",
+            "conversations: { channel: { stream: true } }",
+        ] {
+            slack(indicators, "plain").expect(indicators);
+        }
+        for (indicators, detail) in [
+            ("stream: true, cancelButton: true, progress: off", "plain"),
+            ("stream: true, cancelButton: true", "off"),
+        ] {
+            let Err(ConfigError::Invalid { problems, .. }) = slack(indicators, detail) else {
+                panic!("expected a semantic refusal of {indicators}")
             };
             assert!(problems.iter().any(|problem| matches!(
                 problem,
                 super::ConfigProblem::UnsupportedRouteIndicator {
                     route: 0,
-                    surface: "stream",
+                    surface: "cancelButton",
                     ..
                 }
             )));

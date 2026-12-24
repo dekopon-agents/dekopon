@@ -156,6 +156,7 @@ fn question(place: &Conversation) -> InboundMessage {
         thread_ts: "1700000000.000001".to_owned(),
         message_ts: "1700000000.000002".to_owned(),
         initiator_user_id: "U9XYZ".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: place.key(),
     });
     message

@@ -422,6 +422,7 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
                 thread_ts: "1700000000.000001".to_owned(),
                 message_ts: id.to_owned(),
                 initiator_user_id: "U123".to_owned(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: "dev".to_owned(),
             },
             "discord" => LivenessTarget::Discord {

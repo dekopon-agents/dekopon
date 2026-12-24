@@ -89,6 +89,7 @@ async fn an_owned_unaddressed_thread_message_may_end_without_any_slack_post() {
         thread_ts: "1700000000.000001".to_owned(),
         message_ts: "1700000000.000002".to_owned(),
         initiator_user_id: "u9xyz".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: message.conversation.key(),
     });
     let key = ConversationKey::of(&route.agent, &route.transport, &message.conversation, None);

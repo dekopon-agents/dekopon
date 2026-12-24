@@ -28,6 +28,7 @@ use crate::{
         adapter::{CallLines, EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
         card::{Cards, Surface},
+        live_answer::{Drawn, Finished, LiveAnswer},
         text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
     },
     session::SessionCancellation,
@@ -36,7 +37,7 @@ use crate::{
         OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream, TransportError,
         deadline::within,
         slack::{
-            Sent,
+            Sent, SlackReplier,
             card::{Phase, Steps},
             may_not_have_attached,
             plan::Plan,
@@ -57,7 +58,7 @@ const DEADLINE_MISSED: &str = "deadline";
 // What replaces the progress message. An answer whose edit may have reached Slack is never posted
 // again; a line can be.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Finalizing {
+pub(super) enum Finalizing {
     Answer,
     Line,
 }
@@ -369,7 +370,7 @@ pub(crate) struct ProgressInputs {
     pub sign: Option<WaitingSign>,
 }
 
-pub(crate) fn active_stream<'a>(
+fn active_stream<'a>(
     driver: &'a dyn ChatDriver,
     settings: LivenessSettings,
     target: Option<&LivenessTarget>,
@@ -379,6 +380,29 @@ pub(crate) fn active_stream<'a>(
     } else {
         None
     }
+}
+
+// Slack writes the answer into a message of its own, beside whatever shows the progress.
+fn writes_live_answer(
+    driver: &dyn ChatDriver,
+    settings: LivenessSettings,
+    target: Option<&LivenessTarget>,
+    reply: &ReplyTarget,
+) -> bool {
+    settings.mode == LivenessMode::Native
+        && settings.stream
+        && driver.slack().is_some()
+        && target.is_some_and(|target| SlackReplier::streams_to(target, reply))
+}
+
+pub(crate) fn shows_live_text(
+    driver: &dyn ChatDriver,
+    settings: LivenessSettings,
+    target: Option<&LivenessTarget>,
+    reply: &ReplyTarget,
+) -> bool {
+    active_stream(driver, settings, target).is_some()
+        || writes_live_answer(driver, settings, target, reply)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -440,8 +464,15 @@ impl ProgressPolicy {
         } else {
             (None, None)
         };
+        let live_answer = writes_live_answer(
+            inputs.driver.as_ref(),
+            inputs.settings,
+            inputs.target.as_ref(),
+            &inputs.reply,
+        );
         let counters = Arc::new(ProgressCounters {
             steps,
+            live_answer,
             session_renewal: session_status_renewal(inputs.driver.as_ref(), &inputs.settings),
             ..ProgressCounters::default()
         });
@@ -478,6 +509,7 @@ impl ProgressPolicy {
             coordination: Arc::clone(&coordination),
             counters,
             cards,
+            live_answer: live_answer.then(|| LiveAnswer::new(text_rx.clone())),
         };
         #[expect(
             clippy::disallowed_methods,
@@ -798,6 +830,7 @@ struct Pending {
     coordination: Arc<Coordination>,
     counters: Arc<ProgressCounters>,
     cards: Option<Cards>,
+    live_answer: Option<LiveAnswer>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -984,6 +1017,7 @@ impl Pending {
     fn live(self, text: watch::Receiver<StreamedText>, now: Instant) -> Live {
         let mut live = Live::new(self.inputs, self.coordination, self.counters, text, now);
         live.cards = self.cards;
+        live.live_answer = self.live_answer;
         live
     }
 }
@@ -1019,6 +1053,7 @@ struct Live {
     message: Option<MessageRef>,
     plan: Option<Plan>,
     cards: Option<Cards>,
+    live_answer: Option<LiveAnswer>,
     steers_at_post: u32,
     streaming: bool,
     visibility: Visibility,
@@ -1072,6 +1107,7 @@ impl Live {
             message: None,
             plan: None,
             cards: None,
+            live_answer: None,
             steers_at_post: 0,
             streaming: false,
             visibility: inputs.visibility,
@@ -1746,6 +1782,7 @@ impl Live {
         // Slack may hold the card back for a while, and a Stop then still ends the answer.
         if self.cards.is_some()
             && self.message.is_none()
+            && !self.has_live_answer()
             && let Terminal::Answered(reply) = &terminal
             && self.driver.text_posts(reply).is_some()
         {
@@ -1831,6 +1868,18 @@ impl Live {
             reply.steps = card.final_summary();
         }
         let generation = self.text.borrow().generation;
+        let in_place = self.has_live_answer()
+            && match &terminal {
+                Terminal::Answered(reply) => self
+                    .driver
+                    .slack()
+                    .is_some_and(|slack| slack.fits_one_message(reply)),
+                Terminal::Failed(_) | Terminal::Stopped(_) => true,
+                Terminal::Question(_) | Terminal::Silent => false,
+            };
+        if !in_place {
+            self.withdraw_live_answer().await;
+        }
         let streamed = self.streamed_text();
         self.stream.clear();
         if self.coordination.has_posts() {
@@ -1845,6 +1894,7 @@ impl Live {
         }
         if let Terminal::Answered(reply) = &mut terminal
             && driver.slack().is_some()
+            && !in_place
             && (self.message.is_none()
                 || driver
                     .text_posts(reply)
@@ -1986,7 +2036,9 @@ impl Live {
                     self.deliver(OutboundReply::text(line)).await
                 }
             },
-            Terminal::Stopped(cause) if self.posts_answer_for(cause) => Delivery::NotDelivered,
+            Terminal::Stopped(cause) if streamed.is_none() && self.posts_answer_for(cause) => {
+                Delivery::NotDelivered
+            }
             Terminal::Stopped(cause) => {
                 let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {
@@ -2077,8 +2129,77 @@ impl Live {
     }
 
     fn streamed_text(&self) -> Option<ModelText> {
-        self.streaming
+        (self.streaming || self.has_live_answer())
             .then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
+    }
+
+    fn has_live_answer(&self) -> bool {
+        self.live_answer
+            .as_ref()
+            .is_some_and(LiveAnswer::holds_current_text)
+    }
+
+    // A stream that opened before the first card would show the answer above it.
+    fn may_write_answer(&self) -> bool {
+        self.coordination.running()
+            && self.live_answer.as_ref().is_some_and(|answer| {
+                answer.is_open() || !self.cards.as_ref().is_some_and(Cards::owes_a_post)
+            })
+    }
+
+    async fn write_answer(&mut self) {
+        let (Some(answer), Some(slack), Some(target)) =
+            (&mut self.live_answer, self.driver.slack(), &self.target)
+        else {
+            return;
+        };
+        match answer.draw(slack, target).await {
+            Drawn::Shown => {}
+            Drawn::StoppedByReader => {
+                let source = CancelSource::User {
+                    via: CancelVia::NativeStop,
+                };
+                if self.cancellation.cancel(source) {
+                    tracing::info!(event = "gateway_session_stop_requested", transport = %self.transport, via = "native-stop", "gateway.session.stop.requested");
+                }
+            }
+        }
+    }
+
+    async fn withdraw_live_answer(&mut self) {
+        if let (Some(mut answer), Some(slack)) = (self.live_answer.take(), self.driver.slack()) {
+            answer.withdraw(slack).await;
+        }
+    }
+
+    // Gives the reply back when it still has to be posted whole.
+    async fn finish_live_answer(
+        &mut self,
+        mut reply: OutboundReply,
+        finalizing: Finalizing,
+    ) -> Result<Delivery, OutboundReply> {
+        let driver = Arc::clone(&self.driver);
+        let (Some(answer), Some(slack)) = (self.live_answer.take(), driver.slack()) else {
+            return Err(reply);
+        };
+        let message = match answer.finish(slack, &reply, finalizing).await {
+            Finished::InPlace(message) => message,
+            Finished::MayHaveLanded(source) => {
+                return Ok(Delivery::unconfirmed(
+                    source.category(),
+                    UndeliveredAnswer::said(&source),
+                ));
+            }
+            Finished::Whole => return Err(reply),
+        };
+        self.discard().await;
+        let below = Self::images_thread(&message, &reply);
+        let images = std::mem::take(&mut reply.images);
+        self.sent = Some(reply.text);
+        Ok(match below {
+            Some(thread) => self.deliver_images(&thread, images).await,
+            None => Delivery::Delivered,
+        })
     }
 
     async fn finalize(
@@ -2087,6 +2208,10 @@ impl Live {
         generation: u64,
         finalizing: Finalizing,
     ) -> Delivery {
+        let reply = match self.finish_live_answer(reply, finalizing).await {
+            Ok(delivery) => return delivery,
+            Err(reply) => reply,
+        };
         let moved = match self.answer {
             AnswerPlace::Reply => true,
             AnswerPlace::Progress => {
@@ -2386,6 +2511,7 @@ impl Live {
     }
 
     async fn cleanup(&mut self) {
+        self.withdraw_live_answer().await;
         self.finish_cards(Phase::Stopped).await;
         self.finish_plan().await;
         self.state.note = None;
@@ -2688,6 +2814,9 @@ async fn run_live(
                 }
             }
             () = surface.stream.due() => surface.flush_stream().await,
+            () = answer_due(&mut surface.live_answer), if surface.may_write_answer() => {
+                surface.write_answer().await;
+            }
             () = card_due(&mut surface.cards) => surface.draw_card().await,
         }
         if surface.clear_obsolete_note() {
@@ -2702,6 +2831,13 @@ async fn run_live(
 async fn card_due(cards: &mut Option<Cards>) {
     match cards {
         Some(cards) => cards.due().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn answer_due(answer: &mut Option<LiveAnswer>) {
+    match answer {
+        Some(answer) => answer.due().await,
         None => std::future::pending().await,
     }
 }

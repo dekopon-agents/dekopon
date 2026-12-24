@@ -1495,6 +1495,7 @@ fn slack_speaker(index: usize, text: &str) -> InboundMessage {
         thread_ts: "1700000000.000001".into(),
         message_ts: format!("1700000000.{index:06}"),
         initiator_user_id: format!("U{index}XYZ"),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     inbound

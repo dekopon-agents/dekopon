@@ -21,6 +21,7 @@ fn inbound() -> InboundMessage {
         thread_ts: ROOT.into(),
         message_ts: "1700000000.000002".into(),
         initiator_user_id: "u9xyz".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     inbound

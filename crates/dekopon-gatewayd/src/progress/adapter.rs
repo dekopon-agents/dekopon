@@ -29,6 +29,7 @@ pub(crate) struct ProgressCounters {
     pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
     pub steps: Option<watch::Sender<Steps>>,
+    pub live_answer: bool,
 }
 
 pub(crate) struct QueuedEvent {
@@ -297,6 +298,13 @@ impl ProgressSink for ProgressAdapter {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
             self.text.send_modify(StreamedText::restart);
             self.turn.store(NO_TURN, Ordering::Relaxed);
+        }
+        // Text that led to a command was not the answer, so the message it was written in goes.
+        if self.counters.live_answer
+            && let ProgressEvent::Answered { tool_calls, .. } = event
+            && tool_calls > 0
+        {
+            self.text.send_modify(StreamedText::restart);
         }
         if let ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } = event {
             if self.counters.steps.is_some() {

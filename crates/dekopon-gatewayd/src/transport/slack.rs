@@ -6,12 +6,14 @@ pub(crate) mod question;
 mod reactions;
 mod removal;
 mod request;
+mod stream;
 
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 pub(crate) use removal::WorkingCard;
 use removal::{Again, Mark, Pauses, Removals, WorkingCards, timed_out};
+pub(crate) use stream::{STREAM_MAX_CHARS, StreamFailure};
 
 use dekopon_concurrency::Mutex;
 use std::{
@@ -423,6 +425,7 @@ impl SlackTransport {
                     thread_ts: thread_ts.to_owned(),
                     message_ts: message_ts.to_owned(),
                     initiator_user_id: user.to_owned(),
+                    initiator_team_id: team.to_owned(),
                     conversation_id: conversation_id.to_owned(),
                 },
                 subject: subject.clone(),
@@ -977,6 +980,8 @@ impl SlackTransport {
                 thread_ts: root_ts,
                 message_ts: ts.to_owned(),
                 initiator_user_id: user.to_owned(),
+                // Someone from another workspace in a shared channel has a team of their own.
+                initiator_team_id: event["user_team"].as_str().unwrap_or(team).to_owned(),
                 conversation_id,
             }),
             receive_span: received.clone(),
@@ -4759,6 +4764,7 @@ const SLACK_ERRORS: &[&str] = &[
     "cant_delete_message",
     "cant_update_message",
     "channel_not_found",
+    "channel_type_not_supported",
     "deprecated_endpoint",
     "edit_window_closed",
     "ekm_access_denied",
@@ -4779,12 +4785,17 @@ const SLACK_ERRORS: &[&str] = &[
     "invalid_cursor",
     "invalid_form_data",
     "invalid_post_type",
+    "invalid_thread_ts",
     "is_archived",
     "is_inactive",
     "message_limit_exceeded",
     "message_not_found",
+    "message_not_in_streaming_state",
+    "message_not_owned_by_app",
     "method_deprecated",
     "missing_post_type",
+    "missing_recipient_team_id",
+    "missing_recipient_user_id",
     "missing_scope",
     "msg_blocks_too_long",
     "msg_too_long",
@@ -4804,6 +4815,8 @@ const SLACK_ERRORS: &[&str] = &[
     "restricted_action_read_only_channel",
     "restricted_action_thread_only_channel",
     "service_unavailable",
+    "stopped_by_user",
+    "streaming_mode_mismatch",
     "streaming_state_conflict",
     "team_access_not_granted",
     "team_added_to_org",
@@ -4888,6 +4901,7 @@ mod driver_tests {
             thread_ts: INBOUND_TS.to_owned(),
             message_ts: INBOUND_TS.to_owned(),
             initiator_user_id: USER.to_owned(),
+            initiator_team_id: TEAM.to_owned(),
             conversation_id: CONVERSATION.to_owned(),
         }
     }
@@ -5422,6 +5436,7 @@ mod driver_tests {
             thread_ts: INBOUND_TS.to_owned(),
             message_ts: message_ts.to_owned(),
             initiator_user_id: USER.to_owned(),
+            initiator_team_id: TEAM.to_owned(),
             conversation_id: CONVERSATION.to_owned(),
         };
         ProgressInputs {
@@ -6411,6 +6426,7 @@ mod driver_tests {
             thread_ts: INBOUND_TS.to_owned(),
             message_ts: INBOUND_TS.to_owned(),
             initiator_user_id: USER.to_owned(),
+            initiator_team_id: TEAM.to_owned(),
             conversation_id: question.conversation.key(),
         };
         transport.replier.ask(&direct, question).await.unwrap();
@@ -8338,6 +8354,7 @@ mod driver_tests {
                 thread_ts: INBOUND_TS.to_owned(),
                 message_ts: INBOUND_TS.to_owned(),
                 initiator_user_id: USER.to_owned(),
+                initiator_team_id: TEAM.to_owned(),
                 conversation_id: CONVERSATION.to_owned(),
             },
             id: POSTED_TS.to_owned(),
@@ -9574,6 +9591,23 @@ mod driver_tests {
             "type": "message", "channel": DIRECT_CHANNEL, "channel_type": "im",
             "user": USER, "ts": INBOUND_TS, "text": text,
         })
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_the_team_of_its_sender_as_slack_spells_it() {
+        for (user_team, expected) in [(Value::Null, TEAM), (json!("T9Other"), "T9Other")] {
+            let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+            let mut event = direct_message("hello");
+            event["user_team"] = user_team;
+            let inbound = request(accepted(&mut transport, &event).await);
+            let Some(LivenessTarget::Slack {
+                initiator_team_id, ..
+            }) = inbound.liveness
+            else {
+                panic!("a request shows its progress in Slack");
+            };
+            assert_eq!(initiator_team_id, expected);
+        }
     }
 
     #[tokio::test]
