@@ -1081,12 +1081,16 @@ impl WakeStore {
     }
 
     pub(crate) fn list(&self, subject: &Subject, now: SystemTime) -> Vec<WakeSummary> {
+        self.list_personal(now, |anchor| anchor.subject() == subject)
+    }
+
+    fn list_personal(&self, now: SystemTime, listed: impl Fn(&Anchor) -> bool) -> Vec<WakeSummary> {
         let state = self.state.lock();
         state
             .wakes
             .iter()
             .filter(|wake| {
-                wake.anchor.subject() == subject
+                listed(&wake.anchor)
                     && (wake.pending.is_none() || !wake.removed_once_delivered())
                     && wake.run_as.is_none()
                     && !wake.is_subscription()
@@ -1101,7 +1105,13 @@ impl WakeStore {
         space: Option<&Anchor>,
         now: SystemTime,
     ) -> Vec<WakeSummary> {
-        let mut summaries = self.list(person.subject(), now);
+        let mut summaries = if person.is_direct_message() {
+            self.list(person.subject(), now)
+        } else {
+            self.list_personal(now, |anchor| {
+                anchor.subject() == person.subject() && anchor.same_chat(person)
+            })
+        };
         if let Some(space) = space {
             summaries.extend(
                 self.state
