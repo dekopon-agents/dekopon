@@ -4487,6 +4487,7 @@ struct StubJobs {
     run_at_wait: Option<Mutex<BTreeMap<JobId, JobSeed>>>,
     outputs: Mutex<Vec<dekopon_shell::JobOutput>>,
     waited: Mutex<Vec<JobId>>,
+    killed: Mutex<Vec<JobId>>,
 }
 
 impl StubJobs {
@@ -4606,9 +4607,18 @@ impl JobControl for StubJobs {
         self.finished(id).map(JobRead::Finished)
     }
 
-    fn kill(&self, _id: JobId) -> Result<(), JobRefusal> {
+    fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
+        self.killed.lock().push(id);
         Ok(())
     }
+}
+
+#[test]
+fn killing_several_jobs_stops_each_before_the_job_that_started_it() {
+    let invoker = WithJobs::default();
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run("kill 1 3 2", &invoker);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(*invoker.jobs.killed.lock(), [3, 2, 1].map(JobId::new));
 }
 
 #[derive(Default)]

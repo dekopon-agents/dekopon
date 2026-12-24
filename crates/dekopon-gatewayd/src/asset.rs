@@ -44,6 +44,7 @@ use crate::{
 
 pub(crate) const MAX_ASSETS_PER_MESSAGE: usize = 32;
 pub(crate) const VOICE_NOTE_NAME: &str = "voice note";
+pub(crate) const UNNAMED_FILE: &str = "attachment";
 
 const GIF_MIME: &str = "image/gif";
 

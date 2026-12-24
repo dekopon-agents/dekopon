@@ -368,7 +368,7 @@ impl TelegramTransport {
             ("audio", "audio"),
             ("video", "video"),
             ("animation", "animation"),
-            ("document", "attachment"),
+            ("document", crate::asset::UNNAMED_FILE),
         ]
         .into_iter()
         .find_map(|(field, default_name)| {

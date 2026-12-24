@@ -209,32 +209,23 @@ impl Collector {
         ready
     }
 
-    pub(crate) fn cancel(&mut self, request: &CancelRequest) -> bool {
-        self.cancel_owner_work(request, crate::transport::OwnerStop::All)
-    }
-
     pub(crate) fn cancel_owner_work(
         &mut self,
         request: &CancelRequest,
         scope: crate::transport::OwnerStop,
-    ) -> bool {
-        let mut cancelled = false;
-        self.pending.retain(|batch| {
+    ) -> Vec<InboundMessage> {
+        let stopped = self.pending.extract_if(.., |batch| {
             let lead = &batch.members[0];
-            let owned = scope.includes(
+            scope.includes(
                 lead.received_at.into_std(),
                 matches!(lead.message_id, crate::transport::MessageId::Follow(..)),
             ) && lead.transport == request.transport
-                && request.is_from(lead.subject.name(), &lead.conversation);
-            if owned {
-                cancelled = true;
-                for member in &batch.members {
-                    disposition(&member.receive_span, "stopped");
-                }
-            }
-            !owned
+                && request.is_from(lead.subject.name(), &lead.conversation)
         });
-        cancelled
+        stopped
+            .flat_map(|batch| batch.members)
+            .inspect(|member| disposition(&member.receive_span, "stopped"))
+            .collect()
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -866,9 +857,10 @@ pub(crate) mod tests {
             subject: "drn:whatsapp:number::15557654321".into(),
             via: dekopon_agent::CancelVia::StopReply,
         };
-        assert!(!collector.cancel(&request));
+        let all = crate::transport::OwnerStop::All;
+        assert!(collector.cancel_owner_work(&request, all).is_empty());
         request.subject = first.subject.name().canonical();
-        assert!(collector.cancel(&request));
+        assert_eq!(collector.cancel_owner_work(&request, all).len(), 1);
         assert_eq!(collector.deadline(), None);
         assert!(matches!(
             collector.offer(route("a"), first),
