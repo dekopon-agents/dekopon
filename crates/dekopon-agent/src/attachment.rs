@@ -648,6 +648,10 @@ pub enum ChatAssetRefusal {
     Evicted,
     #[error("platform-gone: the platform no longer allows this attachment to be downloaded")]
     PlatformGone,
+    #[error(
+        "queued: other files were ahead of it and its wait for a download ran out; ask for it again, it does not need to be resent"
+    )]
+    Queued,
     #[error("store-failed: the attachment could not be retained; ask for another attachment")]
     StoreFailed,
     #[error("revoked: the asset is unavailable in this conversation generation")]
@@ -677,6 +681,7 @@ impl ChatAssetRefusal {
             Self::Storage(_) => "storage",
             Self::Evicted => "evicted",
             Self::PlatformGone => "platform-gone",
+            Self::Queued => "queued",
             Self::StoreFailed => "store-failed",
             Self::Revoked => "revoked",
             Self::UnknownAsset => "unknown-asset",
