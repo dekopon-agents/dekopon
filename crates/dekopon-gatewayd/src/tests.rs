@@ -183,6 +183,7 @@ mod slack_downloads;
 mod slack_follow_route;
 mod slack_forwards;
 mod slack_plan;
+mod slack_question_restart;
 mod slack_reactions;
 mod slack_removals;
 mod slack_requests;
@@ -209,6 +210,7 @@ mod text_bounds;
 #[path = "tests/thread_budget.rs"]
 mod thread_budget;
 mod thread_claims;
+mod token_budgets;
 mod transport_config;
 mod transport_startup;
 mod transport_supervision;

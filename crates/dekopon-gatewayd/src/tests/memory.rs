@@ -442,7 +442,7 @@ fn with_budget(runner: Arc<SessionRunner>, limit: u64, spent: u64) -> Arc<Sessio
         dekopon_model_token_governor::Metering::system_clock(),
     );
     metering.restore(
-        now,
+        &dekopon_model_token_governor::Openings::new(),
         &[dekopon_model_token_governor::HistoryRow {
             agent,
             model: "local-qwen".to_owned(),
