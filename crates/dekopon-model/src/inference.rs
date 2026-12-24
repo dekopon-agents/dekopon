@@ -34,6 +34,7 @@ pub struct AttemptTiming {
     pub duration: Duration,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum AttemptOutcome {
     Succeeded(Option<ModelUsage>),
     Cancelled(Option<ModelUsage>),

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use dekopon_agent::ProgressEvent;
 use dekopon_core::Effort;
@@ -7,7 +7,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use tokio::time::Instant;
 
-use super::{Footer, template::TemplateSlot};
+use super::{
+    Footer,
+    cost::{Bill, Tally},
+    template::TemplateSlot,
+};
 use crate::transport::Arrival;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -23,6 +27,7 @@ enum Field {
     FailedAttempts,
     RetryWait,
     Cache,
+    Cost,
 }
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
@@ -80,6 +85,7 @@ pub(crate) struct CustomFooter {
     pub(crate) fields: Option<FooterFields>,
     pub(crate) template: Option<TemplateSlot>,
     pub(crate) timing: TurnTiming,
+    pub(crate) tally: Arc<Tally>,
 }
 
 pub(super) struct Meter {
@@ -162,6 +168,7 @@ pub(super) struct Reading<'a> {
     pub(super) first_token: Option<Duration>,
     pub(super) tools: Duration,
     pub(super) total: Option<Duration>,
+    pub(super) bill: Bill,
 }
 
 impl Reading<'_> {
@@ -187,6 +194,7 @@ impl Reading<'_> {
             first_token: Some(Duration::from_millis(2100)),
             tools: Duration::from_secs(2),
             total: Some(Duration::from_millis(190_400)),
+            bill: Bill::sample(),
         })
     }
 }
@@ -236,6 +244,11 @@ impl Meter {
         self.tools.settle();
     }
 
+    pub(super) fn listened(&mut self, outcome: AttemptOutcome, timing: AttemptTiming) {
+        self.footer.tally.call(outcome, timing);
+        self.model_time(timing.duration);
+    }
+
     pub(super) fn model_time(&mut self, duration: Duration) {
         let total = self.stats.model_time.get_or_insert_default();
         *total = total.saturating_add(duration);
@@ -248,6 +261,7 @@ impl Meter {
         wait: Option<Duration>,
         effort: Option<Effort>,
     ) {
+        self.footer.tally.call(outcome, timing);
         self.model_time(timing.duration);
         let stats = &mut self.stats;
         stats.request = stats.request.or(timing.request_started);
@@ -292,6 +306,7 @@ impl Meter {
                     fields,
                     template,
                     timing,
+                    tally,
                 },
             stats,
             tools,
@@ -314,6 +329,7 @@ impl Meter {
                 .map(|(content, request)| content.saturating_duration_since(request)),
             tools: tools.total(),
             total: timing.arrival.map(|arrival| arrival.elapsed()),
+            bill: tally.bill(),
         };
         if let Some(template) = template.and_then(|slot| slot.current()) {
             match template.render(&reading(if names.is_empty() { "?" } else { names })) {
@@ -329,16 +345,15 @@ impl Meter {
             return Some(Footer::new(models, turns, elapsed));
         };
         let line = fields.render(&reading(names));
-        Some(Footer::Custom(
-            if names.is_empty()
-                || line.contains(['\n', '\r'])
-                || !crate::transport::slack::fits_trailer(&line)
-            {
-                fields.render(&reading("?"))
-            } else {
-                line
-            },
-        ))
+        let line = if names.is_empty()
+            || line.contains(['\n', '\r'])
+            || !crate::transport::slack::fits_trailer(&line)
+        {
+            fields.render(&reading("?"))
+        } else {
+            line
+        };
+        (!line.is_empty()).then_some(Footer::Custom(line))
     }
 }
 
@@ -357,26 +372,29 @@ impl FooterFields {
         let stats = line.stats;
         self.0
             .iter()
-            .map(|field| match field {
-                Field::Model => line.model.to_owned(),
-                Field::Effort => format!("effort {}", stats.effort.map_or("?", Effort::label)),
-                Field::Steps => format!(
-                    "{} {}",
-                    line.steps,
-                    if line.steps == 1 { "step" } else { "steps" }
-                ),
-                Field::Tokens => format!(
-                    "{} tokens",
-                    stats
-                        .tokens
-                        .map_or_else(|| "?".to_owned(), |n| n.to_string())
-                ),
-                Field::WorkTime => format!("{} s", seconds(line.work)),
-                Field::QueueWait => format!("queue {} s", seconds(line.queue)),
-                Field::Retries => format!("retries {}", stats.retries),
-                Field::FailedAttempts => format!("failed {}", stats.failed),
-                Field::RetryWait => format!("retry wait {} s", seconds(stats.wait)),
-                Field::Cache => stats.cache(),
+            .filter_map(|field| {
+                Some(match field {
+                    Field::Model => line.model.to_owned(),
+                    Field::Effort => format!("effort {}", stats.effort.map_or("?", Effort::label)),
+                    Field::Steps => format!(
+                        "{} {}",
+                        line.steps,
+                        if line.steps == 1 { "step" } else { "steps" }
+                    ),
+                    Field::Tokens => format!(
+                        "{} tokens",
+                        stats
+                            .tokens
+                            .map_or_else(|| "?".to_owned(), |n| n.to_string())
+                    ),
+                    Field::WorkTime => format!("{} s", seconds(line.work)),
+                    Field::QueueWait => format!("queue {} s", seconds(line.queue)),
+                    Field::Retries => format!("retries {}", stats.retries),
+                    Field::FailedAttempts => format!("failed {}", stats.failed),
+                    Field::RetryWait => format!("retry wait {} s", seconds(stats.wait)),
+                    Field::Cache => stats.cache(),
+                    Field::Cost => return line.bill.print(),
+                })
             })
             .collect::<Vec<_>>()
             .join(" · ")
@@ -394,6 +412,7 @@ impl FooterFields {
             first_token: None,
             tools: Duration::ZERO,
             total: None,
+            bill: Bill::default(),
         })
     }
 }

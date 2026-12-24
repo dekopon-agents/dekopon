@@ -671,6 +671,7 @@ fn parses_text_tool_calls_and_encrypted_reasoning() {
             output_tokens: Some(30),
             reasoning_output_tokens: Some(7),
             total_tokens: Some(150),
+            cost: None,
         })
     );
 }
