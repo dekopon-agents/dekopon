@@ -144,7 +144,7 @@ async fn a_joined_participants_question_waits_for_their_own_turn() {
         crate::wake::Anchor::for_job(by, &route)
             .unwrap()
             .question_inbound(
-                dekopon_process::JobId::new(job),
+                dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
                 text.to_owned(),
                 None,
                 CancelSignal::never(),
@@ -177,7 +177,7 @@ async fn a_joined_participants_question_waits_for_their_own_turn() {
         "{own}"
     );
     assert!(
-        own.contains("`dekopon agent message 2 \"...\"`]\nfor bob?"),
+        own.contains("`dekopon agent message 2.1 \"...\"`]\nfor bob?"),
         "{own}"
     );
 }
