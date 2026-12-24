@@ -1465,6 +1465,62 @@ async fn a_site_outside_the_family_stops_the_boot_before_any_login_is_signed() {
     }
     assert!(server.recorded().is_empty());
     assert!(transport.requests().is_empty());
+    let (result, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
+        slots.truncate(1);
+        slots[0].site = Some("https://a.site.example".into());
+    })
+    .await;
+    assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+    server.join();
+}
+
+#[tokio::test]
+async fn a_url_given_as_a_site_leaves_no_token_in_the_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) = family_broker(directory.path(), UNREACHABLE_JWKS).await;
+    let good = "https://pr-1.site.example";
+    for (runner, outcome) in [
+        (RUNNER_DRN, InvocationOutcome::Failed),
+        (SECOND_RUNNER, InvocationOutcome::Denied),
+    ] {
+        for site in [
+            "https://pr-2.site.example/?token=synthetic-token",
+            "https://pr-2.site.example?token=synthetic-token",
+            "https://pr-2.site.example#synthetic-token",
+            "https://user:synthetic-token@pr-2.site.example",
+            "https://synthetic-token@pr-2.site.example",
+            "synthetic-token",
+        ] {
+            let captured = CaptureLayer::workspace();
+            let decisions = Decisions::default();
+            let (result, _) = boot(&broker, "u123", runner, |slots| {
+                for (slot, site) in slots.iter_mut().zip([site, good]) {
+                    slot.secret = PERSONA.parse().unwrap();
+                    slot.site = Some(site.to_owned());
+                }
+            })
+            .with_subscriber(
+                tracing_subscriber::registry()
+                    .with(captured.clone())
+                    .with(decisions.clone()),
+            )
+            .await;
+            assert_eq!(result.outcome, outcome, "{site}");
+            assert!(!format!("{result:?}").contains("synthetic-token"), "{site}");
+            assert!(!captured.text().contains("synthetic-token"), "{site}");
+            let decisions = decisions.0.lock().unwrap();
+            let [decision, ..] = decisions.as_slice() else {
+                panic!("a record for {site}: {decisions:?}")
+            };
+            assert_eq!(decision["vm_login.secret"], [PERSONA, PERSONA]);
+            assert_eq!(
+                decision["vm_login.site"],
+                ["[not an exact HTTPS origin]", good],
+                "{site}"
+            );
+        }
+    }
+    assert!(transport.requests().is_empty());
 }
 
 #[tokio::test]

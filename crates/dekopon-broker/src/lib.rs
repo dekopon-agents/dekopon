@@ -36,7 +36,7 @@ mod logins;
 mod question;
 mod vm_preconditions;
 use vm_preconditions::LoginAccess;
-pub use vm_preconditions::{IssuedToken, VmLoginError};
+pub use vm_preconditions::{IssuedToken, VmLoginError, is_exact_https_origin};
 
 use credentials::CommandLogin;
 pub use credentials::{

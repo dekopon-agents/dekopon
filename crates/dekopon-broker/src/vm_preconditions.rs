@@ -17,6 +17,7 @@ use dekopon_core::{
 use serde::Serialize;
 use thiserror::Error;
 use tracing::Instrument as _;
+use url::Url;
 
 use crate::{
     Broker, CredentialFailure, LoginFailure, SecretResolutionError, SecretUseBinding,
@@ -52,13 +53,29 @@ pub enum VmLoginError {
     OtherSite { secret: SecretDrn, aud: String },
 }
 
+#[must_use]
+pub fn is_exact_https_origin(text: &str) -> bool {
+    Url::parse(text)
+        .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == text)
+}
+
+// A site is recorded before it is checked, and a pasted URL can carry a token in its query or userinfo.
+fn recorded_site(slot: &VmPrecondition) -> Option<BoundedDisplay> {
+    let site = slot.site.as_deref()?;
+    Some(bounded_display(&if is_exact_https_origin(site) {
+        site
+    } else {
+        "[not an exact HTTPS origin]"
+    }))
+}
+
 pub(super) fn named_sites(secret_use: Option<&SecretUseProposal>) -> Vec<(&str, BoundedDisplay)> {
     let Some(SecretUseProposal::VmPreconditions { preconditions, .. }) = secret_use else {
         return Vec::new();
     };
     preconditions
         .iter()
-        .filter_map(|slot| Some((slot.secret.as_str(), bounded_display(slot.site.as_ref()?))))
+        .filter_map(|slot| Some((slot.secret.as_str(), recorded_site(slot)?)))
         .collect()
 }
 
@@ -291,7 +308,7 @@ impl Broker {
         let mut logins = BTreeMap::new();
         let mut json = vec![b'['];
         for (index, (slot, binding)) in slots.iter().zip(bindings).enumerate() {
-            let site = slot.site.as_ref().map(bounded_display);
+            let site = recorded_site(slot);
             let span = tracing::info_span!(
                 "broker.vm_login",
                 secret = %slot.secret,

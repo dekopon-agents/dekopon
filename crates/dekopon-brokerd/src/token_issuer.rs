@@ -6,7 +6,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_broker::{IssuedToken, VmLoginError};
+use dekopon_broker::{IssuedToken, VmLoginError, is_exact_https_origin};
 pub(crate) use dekopon_broker_protocol::gateway_control::thumbprint;
 use dekopon_broker_protocol::gateway_control::{
     ConfirmedKey, ControlKey, KeySet, Refusal,
@@ -142,22 +142,17 @@ enum Audience {
 impl Audience {
     fn parse(aud: &str) -> Result<Self, SignedJwtConfigError> {
         if let Some(domain) = aud.strip_prefix("https://*.") {
-            if is_whole_labels(domain) && is_exact_origin(&format!("https://site.{domain}")) {
+            if is_whole_labels(domain) && is_exact_https_origin(&format!("https://site.{domain}")) {
                 return Ok(Self::Family {
                     domain: domain.to_owned(),
                 });
             }
         // `*` is an ordinary host character to the URL parser.
-        } else if is_exact_origin(aud) && !aud.contains('*') {
+        } else if is_exact_https_origin(aud) && !aud.contains('*') {
             return Ok(Self::Exact(aud.to_owned()));
         }
         Err(SignedJwtConfigError::Audience)
     }
-}
-
-fn is_exact_origin(text: &str) -> bool {
-    Url::parse(text)
-        .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == text)
 }
 
 fn is_whole_labels(text: &str) -> bool {
@@ -170,7 +165,7 @@ fn is_whole_labels(text: &str) -> bool {
 }
 
 fn is_site_of(site: &str, domain: &str) -> bool {
-    is_exact_origin(site)
+    is_exact_https_origin(site)
         && site
             .strip_prefix("https://")
             .and_then(|host| host.strip_suffix(domain))
