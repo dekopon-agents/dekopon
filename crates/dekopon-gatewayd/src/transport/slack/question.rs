@@ -24,6 +24,7 @@ pub(crate) struct Pending {
     pub received: std::time::Instant,
     pub conversation: Conversation,
     pub subject: Subject,
+    pub user_id: Option<String>,
     pub room: bool,
     pub private_follow: bool,
 }
@@ -202,6 +203,7 @@ fn pending(
         received: std::time::Instant::now(),
         conversation: place(origin.kind),
         subject: subject.clone(),
+        user_id: None,
         room: origin.room,
         private_follow: origin.private_follow,
     }))
@@ -289,6 +291,7 @@ impl SlackReplier {
         else {
             return Err(TransportError::Response);
         };
+        let user = task.user_id.as_deref().unwrap_or(initiator_user_id);
         let origin = json!(Origin {
             agent: task.agent.clone(),
             kind: task.conversation.kind,
@@ -310,7 +313,7 @@ impl SlackReplier {
                 json!({
                     "type":"button", "action_id":format!("{ACTION}{index}"),
                     "text":{"type":"plain_text","text":label,"emoji":false},
-                    "value":format!("{initiator_user_id}:{source}:{origin}")
+                    "value":format!("{user}:{source}:{origin}")
                 })
             })
             .collect::<Vec<_>>();
