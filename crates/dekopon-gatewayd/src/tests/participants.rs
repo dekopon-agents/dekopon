@@ -1,3 +1,4 @@
+use super::jobs_e2e::{StopBy, job_routes, until};
 use super::*;
 use crate::session::{Admit, CancelOutcome};
 use crate::{collection::Dispositions, routes::BoundRoute, transport::CancelRequest};
@@ -10,7 +11,6 @@ fn listing(principal: &str, mapped: bool) -> ResponseEnvelope {
         vec![capability("cli-probe.upper")],
         vec!["probe".to_owned()],
         BTreeMap::new(),
-        None,
         Some(principal.parse().expect("principal")),
     )
     .with_space(mapped.then(|| vec!["cli-probe.upper".parse().expect("capability")]))
@@ -144,7 +144,7 @@ async fn a_joined_participants_question_waits_for_their_own_turn() {
         crate::wake::Anchor::for_job(by, &route)
             .unwrap()
             .question_inbound(
-                dekopon_process::JobId::new(job),
+                dekopon_process::SubagentId::new(dekopon_process::JobId::new(job), 1),
                 text.to_owned(),
                 None,
                 CancelSignal::never(),
@@ -177,7 +177,7 @@ async fn a_joined_participants_question_waits_for_their_own_turn() {
         "{own}"
     );
     assert!(
-        own.contains("`dekopon agent message 2 \"...\"`]\nfor bob?"),
+        own.contains("`dekopon agent message 2.1 \"...\"`]\nfor bob?"),
         "{own}"
     );
 }
@@ -328,7 +328,6 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
             Vec::new(),
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("ana".parse().unwrap()),
         ),
     ] {
@@ -689,7 +688,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             status: 0,
         })
     };
-    let (broker, mut observed) = host_action_responses(
+    let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
             listing("asker", true),
@@ -701,7 +700,6 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             listing("ana", true),
             rendered(),
         ],
-        FIXTURE_JOB_ACTIONS,
     )
     .await;
     let mut selected = script_call("probe first; probe second");
@@ -828,6 +826,78 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
     assert_eq!(handles.len(), 6);
     assert_eq!(handles.iter().filter(|h| **h == Some("p2")).count(), 4);
     assert_eq!(handles.iter().filter(|h| **h == Some("p1")).count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_hears_which_jobs_a_joined_participant_stopped() {
+    let nested = "{ sleep 3600 & sleep 3600; } &";
+    let remembered = r#"job 1 ("{ sleep 3600 & sleep 3600; }"), job 2 ("sleep 3600")"#;
+    for (by, remembers, named) in [
+        (StopBy::Button, true, remembered),
+        (StopBy::Word, true, remembered),
+        (StopBy::Word, false, "job 1, job 2"),
+    ] {
+        let directory = temporary();
+        let mut replies = vec![listing("asker", true)];
+        replies.extend((0..4).map(|_| listing("ana", true)));
+        let (broker, _observed) = stub_broker(directory.path(), replies).await;
+        let mut start = script_call(nested);
+        start.tool_calls[0].function.arguments =
+            json!({ "command": nested, "as": "p2" }).to_string();
+        let models = InterruptibleModel::new([
+            answer("draft"),
+            start,
+            answer("I'll tell you when it's done."),
+            answer("on it"),
+        ]);
+        let mut runner = Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 1))
+            .expect("a fresh runner has one owner");
+        runner.jobs = Arc::new(crate::jobs::Jobs::new(2, Arc::clone(&runner.thread_owner)));
+        let runner = Arc::new(runner);
+        let memory = if remembers {
+            shared_route()
+        } else {
+            route(model_config())
+        };
+        let route = BoundRoute {
+            transport: "scientist-slack".to_owned(),
+            background_job_max_runtime: Duration::from_secs(3600),
+            ..memory
+        };
+        let say = |inbound| {
+            tokio::spawn(run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+            ))
+        };
+        let turn = say(speaker(9, "asker request"));
+        models.wait_until_entered().await;
+        finish(say(speaker(8, "Ana asks for a job"))).await;
+        models.release();
+        finish(turn).await;
+        let owner = crate::jobs::JobOwner::of(&speaker(8, ""));
+        until(Duration::from_secs(10), || {
+            runner.jobs.list(&owner).len() == 2
+        })
+        .await;
+
+        let routes = job_routes(directory.path(), None).await;
+        let mut dispatcher = Dispatcher::new(&runner, &routes);
+        match by {
+            StopBy::Button => dispatcher.press_stop(&CancelRequest::of(&speaker(8, ""))),
+            StopBy::Word => dispatcher.dispatch(&["stop".to_owned()], speaker(8, "stop")),
+        }
+        until(Duration::from_secs(5), || runner.jobs.free_permits() == 2).await;
+
+        finish(say(speaker(8, "go on"))).await;
+        let heard = models.prompt(3).pop().unwrap().1;
+        assert!(
+            heard.contains(&format!("[gateway: the person stopped {named}.")),
+            "{by:?}, memory {remembers}: {heard}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1080,9 +1150,8 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
                 ],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
-            )
+)
             .with_space(Some(vec![
                 "cli-probe.upper".parse().unwrap(),
                 "cli-probe.reverse".parse().unwrap(),
@@ -1309,7 +1378,7 @@ async fn a_post_withdrawn_during_broker_lookup_never_enters_the_step() {
     });
     release.notify_one();
     finish(task).await;
-    assert!(stop.dropped);
+    assert!(!stop.dropped.is_empty());
     assert_eq!(stop.running, CancelOutcome::OtherSubject);
     assert_eq!(models.requests(), 1);
     assert_eq!(driver.replies(), ["finished"]);
@@ -1379,5 +1448,315 @@ async fn a_refused_speaker_gets_ordinary_admission_including_a_silent_stranger_p
         } else {
             assert_eq!(driver.replies(), ["Done."]);
         }
+    }
+}
+
+async fn chat_action_broker(
+    directory: &Path,
+    policy: &str,
+    stopped: tokio::sync::oneshot::Receiver<()>,
+) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
+    let actions = ["schedule-wake", "watch", "list-wakes", "cancel-wake", "ask"]
+        .map(|action| (format!("gateway-actions.{action}"), json!({})));
+    let policy = format!(
+        r#"
+        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("probe") permit(principal, action == Dekopon::Action::"cli-probe.upper", resource);
+        {policy}
+        "#
+    );
+    let config = json!({
+        "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm"),
+            dekopon_test_support::provider_fixture("gateway-actions-provider.wasm")],
+        "principals": {"asker": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]},
+            "ana": {"subjects": ["drn:slack:user:t0123abc:u8xyz"]},
+            "space": {"subjects": ["drn:slack:channel:t0123abc:c0123abc"]}},
+        "capabilities": {
+            "cli-probe": {"constraints": {"timeoutMs": 30000}, "capabilities": {"cli-probe.upper": {}}},
+            "gateway-actions": {"constraints": {"timeoutMs": 30000},
+                "capabilities": actions.into_iter().collect::<serde_json::Map<_, _>>()},
+        }
+    });
+    start_chat_broker(directory, &policy, config, stopped).await
+}
+
+const EVERY_ACTION: &str = r#"@id("actions") permit(principal, action, resource == Dekopon::Provider::"gateway-actions");"#;
+
+fn command_as(handle: &str, command: &str) -> AssistantTurn {
+    let mut call = script_call(command);
+    call.tool_calls[0].function.arguments = json!({"command": command, "as": handle}).to_string();
+    call
+}
+
+fn slack_speaker(index: usize, text: &str) -> InboundMessage {
+    let mut inbound = speaker(index, text);
+    inbound.liveness = Some(crate::transport::LivenessTarget::Slack {
+        channel_id: "C0123ABC".into(),
+        thread_ts: "1700000000.000001".into(),
+        message_ts: format!("1700000000.{index:06}"),
+        initiator_user_id: format!("U{index}XYZ"),
+        conversation_id: inbound.conversation.key(),
+    });
+    inbound
+}
+
+async fn ana_joins_the_askers_turn(
+    broker: ResolvedBroker,
+    store: &Arc<crate::wake::WakeStore>,
+    driver: Arc<dyn ChatDriver>,
+    steps: Vec<AssistantTurn>,
+) -> (Arc<InterruptibleModel>, Arc<SessionRunner>, BoundRoute) {
+    let models = InterruptibleModel::new([answer("draft")].into_iter().chain(steps));
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let mut runner = Arc::into_inner(runner).unwrap();
+    runner.wakes = Some(Arc::clone(store));
+    let runner = Arc::new(runner);
+    let mut route = shared_route();
+    route.limits.max_steps = 8;
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver),
+        )
+        .with_current_subscriber()
+    };
+    let task = tokio::spawn(run(slack_speaker(9, "asker request")));
+    models.wait_until_entered().await;
+    run(slack_speaker(8, "Ana's request")).await;
+    models.release();
+    finish(task).await;
+    (models, runner, route)
+}
+
+fn last_result(models: &InterruptibleModel, request: usize) -> String {
+    models
+        .prompt(request)
+        .into_iter()
+        .rfind(|(role, _)| role == "tool")
+        .unwrap()
+        .1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reminders_and_questions_are_authorized_by_the_grants_of_whoever_runs_them() {
+    for (holder, holding, other) in [("ana", "p2", "p1"), ("asker", "p1", "p2")] {
+        let directory = temporary();
+        let store = super::wakes::wake_store(directory.path());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let policy = format!(
+            r#"@id("held") permit(principal, action, resource == Dekopon::Provider::"gateway-actions")
+            when {{ principal == Dekopon::Principal::"{holder}" || principal == Dekopon::Principal::"space" }};"#
+        );
+        let (broker, service) = chat_action_broker(directory.path(), &policy, stopped).await;
+        let http = spawn_http_mock(slack_handler(Vec::new()));
+        let (models, ..) = ana_joins_the_askers_turn(
+            broker,
+            &store,
+            slack(&http.base).driver(),
+            vec![
+                command_as(other, "wake at 'in 10m' 'refused note'"),
+                command_as(other, "ask 'Which format?' Text JSON"),
+                command_as(holding, "wake at 'in 10m' 'held note'"),
+                answer("done"),
+            ],
+        )
+        .await;
+        stop.send(()).unwrap();
+        finish(service).await;
+        for (request, action) in [(2, "schedule-wake"), (3, "ask")] {
+            assert_eq!(
+                last_result(&models, request),
+                format!(
+                    "Not authorized: gateway-actions.{action}. Report this in your reply.\n[exit code: 126]"
+                ),
+                "{holder} holds the grant"
+            );
+        }
+        let set = last_result(&models, 4);
+        assert!(set.ends_with("[exit code: 0]"), "{holder}: {set}");
+        let rows = super::wakes::stored_wakes(&store);
+        assert_eq!(rows.len(), 1, "{holder}: {rows:?}");
+        assert_eq!(rows[0]["note"], "held note");
+        assert_eq!(
+            rows[0]["anchor"]["subject"],
+            "drn:slack:channel:t0123abc:c0123abc"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_participants_watch_is_first_checked_under_their_access_and_belongs_to_the_channel() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let store = super::wakes::wake_store(directory.path());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, service) = chat_action_broker(directory.path(), EVERY_ACTION, stopped).await;
+    let (models, ..) = ana_joins_the_askers_turn(
+        broker,
+        &store,
+        Arc::new(RecordingDriver::default()),
+        vec![
+            command_as(
+                "p2",
+                "wake when 'probe upper --text first; exit 1' --every 5m --for 1h report",
+            ),
+            answer("done"),
+        ],
+    )
+    .await;
+    stop.send(()).unwrap();
+    finish(service).await;
+    let rows = super::wakes::stored_wakes(&store);
+    assert_eq!(rows.len(), 1, "{}", last_result(&models, 2));
+    assert_eq!(
+        rows[0]["anchor"]["subject"],
+        "drn:slack:channel:t0123abc:c0123abc"
+    );
+    let checks = capture.events_where(
+        "dekopon_broker::audit",
+        &[
+            ("audit.event", "broker.decision"),
+            ("decision.point", "invocation"),
+            ("capability.id", "cli-probe.upper"),
+        ],
+    );
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].field("turn.started_by"), Some("probe"));
+    assert_eq!(checks[0].field("principal"), Some("ana"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_participant_lists_and_cancels_the_channels_reminders() {
+    let directory = temporary();
+    let store = super::wakes::wake_store(directory.path());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, service) = chat_action_broker(directory.path(), EVERY_ACTION, stopped).await;
+    let (models, ..) = ana_joins_the_askers_turn(
+        broker,
+        &store,
+        Arc::new(RecordingDriver::default()),
+        vec![
+            command_as("p1", "wake at 'in 10m' 'set by the asker'"),
+            command_as("p2", "wake list"),
+            command_as("p2", "wake cancel 1"),
+            answer("done"),
+        ],
+    )
+    .await;
+    stop.send(()).unwrap();
+    finish(service).await;
+    let listed = last_result(&models, 3);
+    assert!(
+        listed.contains("wake 1:") && listed.contains("set by the asker"),
+        "{listed}"
+    );
+    assert_eq!(last_result(&models, 4), "Cancelled wake 1.\n[exit code: 0]");
+    assert!(super::wakes::stored_wakes(&store).is_empty());
+}
+
+fn press_frame(user: &str, post: &Value) -> Value {
+    let button = &post["blocks"][1]["elements"][1];
+    json!({
+        "type": "interactive",
+        "envelope_id": format!("press-{user}"),
+        "payload": {
+            "type": "block_actions",
+            "team": {"id": TEAM},
+            "user": {"id": user},
+            "channel": {"id": post["channel"]},
+            "message": {"ts": "1700000000.000100", "thread_ts": post["thread_ts"], "user": BOT_USER},
+            "actions": [{"action_id": button["action_id"], "value": button["value"],
+                "action_ts": "1700000000.000200"}],
+        },
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_participants_question_is_theirs_to_press_and_starts_their_turn() {
+    for (handle, presser, bystander, name, request) in [
+        ("p2", "U8XYZ", "U9XYZ", "ana", "Ana's request"),
+        (
+            "p1",
+            "U9XYZ",
+            "U8XYZ",
+            "asker",
+            "asker request\n\nAna's request",
+        ),
+    ] {
+        let fixture = SlackFollowFixture::new().await;
+        let directory = temporary();
+        let store = super::wakes::wake_store(directory.path());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (broker, service) = chat_action_broker(directory.path(), EVERY_ACTION, stopped).await;
+        let http = spawn_http_mock(slack_handler(Vec::new()));
+        let driver = slack(&http.base).driver();
+        let mut batch = command_as(handle, "ask 'Which format?' Text JSON");
+        for (index, second) in ["p1", "p2"].into_iter().enumerate() {
+            let mut call = command_as(second, "ask 'A second question?' Yes No")
+                .tool_calls
+                .remove(0);
+            call.id = format!("second-{index}").into();
+            batch.tool_calls.push(call);
+        }
+        let (models, runner, route) = ana_joins_the_askers_turn(
+            broker,
+            &store,
+            Arc::clone(&driver),
+            vec![batch, answer("resumed")],
+        )
+        .await;
+        let posts = http
+            .calls()
+            .into_iter()
+            .filter(|(path, body)| {
+                path == "/api/chat.postMessage" && body.contains("dekopon-answer-")
+            })
+            .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 1, "one question a turn");
+        assert_eq!(posts[0]["blocks"][0]["text"]["text"], "Which format?");
+
+        let socket = spawn_socket_mock(vec![
+            press_frame(bystander, &posts[0]),
+            press_frame(presser, &posts[0]),
+        ]);
+        let presses = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+        let mut transport = slack(&presses.base);
+        transport.connect().await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), transport.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let crate::transport::TransportEvent::Question(press) = event else {
+            panic!("the presser's press")
+        };
+        let resumed = driver
+            .slack()
+            .unwrap()
+            .answer_question(*press, &fixture.routes)
+            .expect("the press is taken")
+            .message
+            .expect("the press starts a turn");
+        assert_eq!(
+            resumed.subject.name().canonical(),
+            format!("drn:slack:user:t0123abc:{}", presser.to_lowercase())
+        );
+        assert!(
+            resumed
+                .text
+                .ends_with(&format!("Selected: JSON\nOriginal request:\n{request}")),
+            "{}",
+            resumed.text
+        );
+        run_session(runner, route, resumed, driver).await;
+        stop.send(()).unwrap();
+        finish(service).await;
+        let opening = models.prompt(2).pop().unwrap().1;
+        assert!(
+            opening.contains(&format!("authenticated participant: {name}, handle p1")),
+            "{opening}"
+        );
     }
 }

@@ -14,8 +14,8 @@ use crate::builtins::{BuiltinContext, CommandFailure, CommandResult};
 pub(crate) const HELP: &str = "wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
   when SCRIPT --every T --for T NOTE  Watch until ready or time runs out.
-  list                                Show pending wakes and their IDs.
-  cancel ID                           Cancel a pending wake.
+  list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
+  cancel ID                           Cancel a pending wake. A turn that has already started goes on.
   every T NOTE [--from WHEN] [--script SCRIPT]  Repeat until cancelled, first at WHEN if given. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
   digest SCRIPT --every T --for T NOTE  Post changed, nonempty snapshots in a mapped channel at most daily.
   subscriptions                       List this channel's PR subscriptions.
@@ -137,6 +137,25 @@ pub enum WatchSummary {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WakeList {
+    AllChats(Vec<ListedWake>),
+    ThisChat(Vec<ListedWake>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ListedWake {
+    Ahead(WakeSummary),
+    WaitingItsTurn { id: WakeId, note: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelledWake {
+    BeforeItsTurn,
+    DuringAPersonsTurn,
+    DuringAChannelsTurn,
+}
+
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum WakeRefusal {
     #[error("repeating wakes require a chat with durable journal storage")]
@@ -213,9 +232,9 @@ pub trait WakeRegistrar: Send + Sync {
         tree: &TreeContext,
     ) -> Result<WakeSummary, WakeRefusal>;
 
-    fn list(&self) -> Vec<WakeSummary>;
+    fn list(&self) -> WakeList;
 
-    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal>;
+    fn cancel(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal>;
 }
 
 #[derive(Debug, Error)]
@@ -366,17 +385,25 @@ impl WakeCall {
             } => registrar
                 .cancel_subscription(WakeId(id))
                 .map(|()| format!("Cancelled subscription {id}.")),
-            Self::List => Ok(match registrar.list().as_slice() {
-                [] => "No pending wakes.".to_owned(),
-                summaries => summaries
-                    .iter()
-                    .map(render)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
+            Self::List => Ok(match registrar.list() {
+                WakeList::AllChats(wakes) => render_all(&wakes),
+                WakeList::ThisChat(wakes) => format!(
+                    "{}\n\nReminders set in other chats aren't listed here.",
+                    render_all(&wakes)
+                ),
             }),
-            Self::Cancel { id } => registrar
-                .cancel(WakeId(id))
-                .map(|()| format!("Cancelled wake {id}.")),
+            Self::Cancel { id } => {
+                let started = format!(
+                    "Wake {id} won't come again, but its turn has already started and this doesn't stop it."
+                );
+                Ok(match registrar.cancel(WakeId(id))? {
+                    CancelledWake::BeforeItsTurn => format!("Cancelled wake {id}."),
+                    CancelledWake::DuringAPersonsTurn => {
+                        format!("{started} They can stop it by saying stop in the chat it runs in.")
+                    }
+                    CancelledWake::DuringAChannelsTurn => started,
+                })
+            }
         }
     }
 }
@@ -414,6 +441,22 @@ pub(crate) fn wake(
         }
     };
     Ok(CommandResult::value(Value::String(text)))
+}
+
+fn render_all(wakes: &[ListedWake]) -> String {
+    if wakes.is_empty() {
+        return "No pending wakes.".to_owned();
+    }
+    wakes
+        .iter()
+        .map(|wake| match wake {
+            ListedWake::Ahead(summary) => render(summary),
+            ListedWake::WaitingItsTurn { id, note } => {
+                format!("wake {id}: due now, waiting its turn\nnote: {note}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn render(summary: &WakeSummary) -> String {

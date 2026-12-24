@@ -11,13 +11,8 @@ pub(crate) fn logical_path_token(base: &str, generation: &str, name: &str) -> St
         &[base.as_bytes(), generation.as_bytes(), name.as_bytes()],
     )
 }
-pub(crate) const DOMAIN_AUTHORITY: &str = "authority-commitment-v1";
 pub(crate) const DOMAIN_GENERATION: &str = "generation-token-v1";
 pub(crate) const DOMAIN_AUDIT_SCOPE: &str = "audit-scope-commitment-v1";
-pub(crate) const DOMAIN_RECORD_ID: &str = "record-id-v1";
-pub(crate) const DOMAIN_CONTENT: &str = "content-dedup-commitment-v1";
-pub(crate) const DOMAIN_DECISION_EVIDENCE: &str = "storage-decision-evidence-v1";
-pub(crate) const DOMAIN_OPERATION_EVIDENCE: &str = "storage-operation-evidence-v1";
 
 pub(crate) fn digest(domain: &str, fields: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -81,9 +76,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        DOMAIN_AUDIT_SCOPE, DOMAIN_AUTHORITY, DOMAIN_CONTENT, DOMAIN_DECISION_EVIDENCE,
-        DOMAIN_GENERATION, DOMAIN_LOGICAL_PATH, DOMAIN_NAMESPACE_PATH, DOMAIN_OPERATION_EVIDENCE,
-        DOMAIN_RECORD_ID, token,
+        DOMAIN_AUDIT_SCOPE, DOMAIN_GENERATION, DOMAIN_LOGICAL_PATH, DOMAIN_NAMESPACE_PATH, token,
     };
 
     #[test]
@@ -92,13 +85,8 @@ mod tests {
         let tokens = [
             DOMAIN_NAMESPACE_PATH,
             DOMAIN_LOGICAL_PATH,
-            DOMAIN_AUTHORITY,
             DOMAIN_GENERATION,
             DOMAIN_AUDIT_SCOPE,
-            DOMAIN_RECORD_ID,
-            DOMAIN_CONTENT,
-            DOMAIN_DECISION_EVIDENCE,
-            DOMAIN_OPERATION_EVIDENCE,
         ]
         .map(|domain| token(domain, &fields));
         assert_eq!(tokens.iter().collect::<BTreeSet<_>>().len(), tokens.len());

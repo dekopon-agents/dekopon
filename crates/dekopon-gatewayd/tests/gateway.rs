@@ -39,9 +39,7 @@ const AGENT: &str = "chat-agent";
 const FIDELITY_NOTICE: &str = "[gateway: memory]\nReplayed turns keep the request and your final reply; bash exchanges, reasoning and other tool calls are not kept.\nA tool call missing from replayed turns is not evidence it did not run; your earlier replies record what you reported, so answer from them rather than retracting.\n";
 
 fn provider(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(format!("examples/providers/{name}-provider.wasm"))
+    dekopon_test_support::provider_fixture(&format!("{name}-provider.wasm"))
 }
 
 fn temporary() -> tempfile::TempDir {
@@ -478,19 +476,6 @@ fn ask_in(socket: &Path, conversation: Option<&Value>, subject: &str, text: &str
         .to_owned()
 }
 
-fn ask_when_idle(socket: &Path, conversation: Option<&Value>, subject: &str, text: &str) -> String {
-    for _ in 0..3_000 {
-        let reply = ask_in(socket, conversation, subject, text);
-        if reply
-            != "Hands full with another request, and I didn't keep yours. Send the whole thing again in a moment, link included."
-        {
-            return reply;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("the prior gateway session did not release admission within thirty seconds");
-}
-
 static AUDITED: RwLock<()> = RwLock::const_new(());
 
 struct Audit {
@@ -827,11 +812,13 @@ struct Timing {
     spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
+    fetch_host: Option<String>,
     route_seen_only: bool,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
     max_concurrent_sessions: Option<usize>,
+    token_budget: Option<u64>,
     max_duration_ms: Option<u64>,
     model_delay: Duration,
     model_hold: Option<ModelHold>,
@@ -857,20 +844,10 @@ async fn boot_in(
 fn configure_gateway_actions(
     broker: &mut Value,
     policies: &mut String,
-    jobs: bool,
     wakes: bool,
     progress: Option<bool>,
 ) {
     let mut actions = Vec::new();
-    if jobs {
-        actions.extend([
-            "start-job",
-            "start-read-only-probe-job",
-            "list-jobs",
-            "wait-jobs",
-            "cancel-job",
-        ]);
-    }
     if wakes {
         actions.extend([
             "schedule-wake",
@@ -949,6 +926,24 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
             timing.digest_api.as_deref(),
         );
     }
+    if let Some(host) = &timing.fetch_host {
+        broker_document["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(provider("http-probe")));
+        broker_document["capabilities"]["http-probe"] = json!({
+            "constraints": {"timeoutMs": 30_000, "http": {
+                "allowedHosts": [host], "allowedMethods": ["GET"], "maxRequests": 1,
+                "maxRequestBytes": 16_384, "maxResponseBytes": 65_536, "allowPlaintextLoopback": true
+            }},
+            "capabilities": {"http-probe.fetch": {}}
+        });
+        policies.push_str(&format!(r#"
+@id("fixture-fetch")
+permit(principal, action == Dekopon::Action::"http-probe.fetch", resource == Dekopon::Provider::"http-probe")
+when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+"#));
+    }
     #[cfg(feature = "fauxlack")]
     let wakes = timing.wakes.is_some() || timing.subscriptions.is_some();
     #[cfg(not(feature = "fauxlack"))]
@@ -956,7 +951,6 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
     configure_gateway_actions(
         &mut broker_document,
         &mut policies,
-        timing.jobs,
         wakes,
         timing.grant_progress,
     );
@@ -1028,6 +1022,12 @@ async fn boot_with(
     }
     if let Some(max_concurrent) = timing.max_concurrent_sessions {
         config["sessions"]["maxConcurrent"] = json!(max_concurrent);
+    }
+    if let Some(limit) = timing.token_budget {
+        config["sessions"]["durable"] = json!({"path": directory.path().join("state.sqlite")});
+        config["metering"] = json!({"budgets": {AGENT: {
+            "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
+        }}});
     }
     if let Some(max_duration) = timing.max_duration_ms {
         config["routes"][0]["limits"]["maxDurationMs"] = json!(max_duration);
@@ -1400,7 +1400,7 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
         .expect("the first request completes");
     assert_eq!(first, "Two things broke.");
     let second = tokio::task::spawn_blocking(move || {
-        ask_when_idle(&socket, None, MAPPED_SUBJECT, "and the second one?")
+        ask_in(&socket, None, MAPPED_SUBJECT, "and the second one?")
     })
     .await
     .expect("the follow-up completes");
@@ -1421,10 +1421,7 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
         vec![
             (
                 "system",
-                concat!(
-                    "Answer in one short sentence. You have no authority of your own.\n\n",
-                    "[gateway: 4 steps, 4 capability calls and 30 minutes per message.]"
-                )
+                "Answer in one short sentence. You have no authority of your own."
             ),
             (
                 "user",
@@ -1469,7 +1466,7 @@ async fn a_thread_replays_attributed_history_across_two_principals() {
     assert_eq!(first, "Two things broke.");
 
     let second = tokio::task::spawn_blocking(move || {
-        ask_when_idle(
+        ask_in(
             &socket,
             Some(&thread),
             OTHER_MAPPED_SUBJECT,
@@ -1497,11 +1494,7 @@ async fn a_thread_replays_attributed_history_across_two_principals() {
         vec![
             (
                 "system".to_owned(),
-                concat!(
-                    "Answer in one short sentence. You have no authority of your own.\n\n",
-                    "[gateway: 4 steps, 4 capability calls and 30 minutes per message.]"
-                )
-                .to_owned(),
+                "Answer in one short sentence. You have no authority of your own.".to_owned(),
             ),
             ("user".to_owned(), first_prompt),
             ("assistant".to_owned(), "Two things broke.".to_owned()),
@@ -1756,47 +1749,65 @@ async fn the_local_driver_streams_a_whole_run_and_finalizes_the_answer_in_place(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn explicit_progress_requires_the_component_and_a_cedar_permit_even_when_auto_is_off() {
+    use tokio::io::AsyncWriteExt as _;
+    const NOTE: &str = "Checking the sources";
+
     let _audit = Audit::unread().await;
     for grant in [Some(true), Some(false), None] {
-        // The answer can overtake a queued note, so it waits until the note has been shown.
-        let answer = ModelHold::new();
-        if grant != Some(true) {
-            answer.release();
-        }
+        // The next model turn drops a note not yet shown, so the script runs until it is.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the held fetch binds");
+        let host = listener.local_addr().expect("held address").to_string();
+        let script =
+            format!("chat-progress '{NOTE}' --eta 30 && httpprobe fetch --uri http://{host}/");
         let fixture = boot_with(
             temporary(),
-            vec![
-                bash_tool_call("note", "chat-progress 'Checking the sources' --eta 30"),
-                final_answer("Done."),
-            ],
+            vec![bash_tool_call("note", &script), final_answer("Done.")],
             "off",
             false,
             &Timing {
                 grant_progress: grant,
-                first_delta_hold: Some(answer.clone()),
+                fetch_host: Some(host),
                 ..Timing::default()
             },
         )
         .await;
+        let shown = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::clone(&shown);
         let socket = fixture.socket();
-        let lines = tokio::task::spawn_blocking(move || {
+        let asking = tokio::task::spawn_blocking(move || {
             let stream = UnixStream::connect(socket).expect("development socket accepts a caller");
             stream
                 .set_read_timeout(Some(Duration::from_secs(60)))
                 .expect("read timeout configures");
             ask_lines_on(stream, MAPPED_SUBJECT, "check sources", |line| {
-                if line.get("progress").is_some() {
-                    answer.release();
+                if line["progress"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(NOTE))
+                {
+                    release.notify_one();
                 }
                 line.get("reply").is_some()
             })
-        })
-        .await
-        .expect("the request completes");
+        });
+        let held_fetch = async {
+            let (mut stream, _) = listener.accept().await.expect("the script fetches");
+            shown.notified().await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("the fetch is still waiting");
+            std::future::pending::<()>().await;
+        };
+        let lines = tokio::select! {
+            lines = asking => lines.expect("the request completes"),
+            () = held_fetch => unreachable!("the held fetch outlives the answer"),
+        };
         assert_eq!(
             texts(&lines, "progress")
                 .iter()
-                .any(|text| text.contains("Checking the sources")),
+                .any(|text| text.contains(NOTE)),
             grant == Some(true),
             "permission {grant:?}, frames {lines:?}",
         );
@@ -2488,6 +2499,9 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     );
     fixture.shutdown().await;
 }
+
+#[path = "gateway/budgets.rs"]
+mod budgets;
 
 #[path = "gateway/chat.rs"]
 mod chat;

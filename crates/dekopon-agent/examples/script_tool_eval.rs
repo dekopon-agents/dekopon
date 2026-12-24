@@ -805,6 +805,10 @@ impl<I: CapabilityInvoker> ScriptRuntime for Recording<I> {
         self.shell.capability_calls_used()
     }
 
+    fn fs_put_available(&self) -> bool {
+        self.shell.fs_put_available()
+    }
+
     fn command_words(&self) -> Vec<String> {
         self.shell.command_words()
     }
@@ -879,7 +883,9 @@ fn session<I: CapabilityInvoker + Send + 'static>(
     let job = {
         let _entered = runtime.enter();
         offload(move || {
-            let inputs = SessionInputs::new(&instruction, limits).with_system(Some(&system));
+            let inputs = SessionInputs::new(&instruction, limits)
+                .with_system(Some(&system))
+                .without_closing_answer();
             let (result, _captured) = run_prompt_session(&model, &shell, inputs, &history);
             (result, model, shell)
         })

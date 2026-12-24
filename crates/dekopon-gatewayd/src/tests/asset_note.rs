@@ -52,6 +52,7 @@ fn a_note_that_would_cross_the_inbound_limit_omits_the_oldest_and_keeps_the_new_
         TextReader::AssetCat,
         MAX_INBOUND_TEXT_BYTES - text.len() - 2,
     );
+    assert_eq!((note.listed, note.omitted), (15, 185));
     let prompt = format!("{text}\n\n{}", note.text);
     assert_eq!(bound_inbound(&prompt), prompt);
     assert!(
@@ -62,13 +63,61 @@ fn a_note_that_would_cross_the_inbound_limit_omits_the_oldest_and_keeps_the_new_
         "{} older files, chat-asset:1 to chat-asset:{},",
         note.omitted, note.omitted
     )));
+    assert!(
+        note.text
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("older files"))
+    );
     let listed = note
         .text
         .lines()
         .filter_map(|line| line.trim().strip_prefix("chat-asset:"))
         .map(|line| line.split(' ').next().unwrap().parse::<usize>().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(listed, ((note.omitted + 1)..=200).rev().collect::<Vec<_>>());
+    assert_eq!(listed, ((note.omitted + 1)..=200).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_files_of_one_message_are_listed_in_the_order_they_were_sent() {
+    let registered = Registered {
+        inventory: ["open.png", "closed.png", "half.png"]
+            .into_iter()
+            .zip(1..)
+            .map(|(name, id)| asset(id, name, "image/png", Some(12 * 1024)))
+            .collect(),
+        arrived: vec![1, 2, 3],
+    };
+    let note = reference_note(
+        &registered,
+        NativeInputs::ALL,
+        TextReader::AssetCat,
+        MAX_INBOUND_TEXT_BYTES,
+    );
+    assert_eq!(
+        note.text,
+        "[gateway: files in this conversation\n  chat-asset:1 — open.png (image/png, 12 KB) — attached to this message\n  chat-asset:2 — closed.png (image/png, 12 KB) — attached to this message\n  chat-asset:3 — half.png (image/png, 12 KB) — attached to this message\n  Call fetch_chat_asset with the number to look at an image or document.]"
+    );
+}
+
+#[test]
+fn a_note_without_room_for_its_header_lists_the_newest_arrivals_in_order() {
+    let mut registered = inventory(200);
+    registered.arrived = vec![198, 199, 200];
+    let line = |id: usize| NoteLine::Shown.render(&registered.inventory[id - 1], true);
+    let omission = "\n  198 older files, chat-asset:1 to chat-asset:198, are not listed for space; each number still works.";
+    let expected = format!("{omission}{}{}", line(199), line(200));
+    let note = reference_note(
+        &registered,
+        NativeInputs::ALL,
+        TextReader::AssetCat,
+        expected.len(),
+    );
+    assert_eq!(note.text, expected);
+    assert_eq!(
+        (note.listed, note.omitted, note.bytes),
+        (2, 198, expected.len())
+    );
 }
 
 #[test]
@@ -113,6 +162,17 @@ fn without_asset_cat_granted_a_text_file_is_command_only() {
             .contains("not readable here; a command can take it as chat-asset:1")
     );
     assert!(!note.text.contains("asset cat"));
+}
+
+#[test]
+fn a_file_the_chat_gave_no_type_is_offered_to_the_viewer_and_to_commands() {
+    let file = asset(1, "notes.txt", "application/octet-stream", Some(7168));
+    for reader in [TextReader::AssetCat, TextReader::Absent] {
+        assert_eq!(
+            NoteLine::for_asset(&file, NativeInputs::ALL, reader).render(&file, true),
+            "\n  chat-asset:1 — notes.txt (application/octet-stream, 7 KB) — the chat did not say what type this is; fetch_chat_asset opens it if it is text, an image or a document, and a command can take it as chat-asset:1 — attached to this message"
+        );
+    }
 }
 
 #[test]
@@ -285,7 +345,7 @@ fn a_tiny_note_shrinks_before_it_drops() {
     let omission = "\n  199 older files, chat-asset:1 to chat-asset:199, are not listed for space; each number still works.";
     let budget = line.len() + omission.len();
     let note = reference_note(&registered, NativeInputs::ALL, TextReader::AssetCat, budget);
-    assert_eq!(note.text, format!("{line}{omission}"));
+    assert_eq!(note.text, format!("{omission}{line}"));
     assert_eq!((note.listed, note.omitted), (1, 199));
     let dropped = reference_note(&registered, NativeInputs::ALL, TextReader::AssetCat, 1);
     assert_eq!(

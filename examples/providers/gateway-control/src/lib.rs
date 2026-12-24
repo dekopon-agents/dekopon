@@ -27,7 +27,7 @@ struct Control;
     name = "dekopon",
     version,
     about = Control::DESCRIPTION,
-    after_help = "Examples:\n  dekopon settings show  # what this person can change, such as progress detail\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'"
+    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'"
 )]
 struct Command {
     #[command(subcommand)]
@@ -41,7 +41,7 @@ enum Resource {
         #[command(subcommand)]
         operation: AgentOperation,
     },
-    /// Read and update personal settings
+    /// Show your commands while you work, set a template for the line under your answers in this conversation, or change personal settings
     Settings {
         #[command(subcommand)]
         operation: SettingsOperation,
@@ -64,16 +64,19 @@ enum AgentOperation {
     Spawn(SpawnInput),
     /// Send a message to a running subagent, or to the agent that started you
     #[command(
-        after_help = "It reads the message at its next step. A script it is running finishes first.\nA message costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3 \"wrap it up\"\n  dekopon agent message 0 \"which release?\""
+        after_help = "It reads the message at its next step. A script it is running finishes first.\nA message costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message 3.482913 \"r-7313\"  # answer the one that asked; its question shows this number\n  dekopon agent message 3 \"wrap it up\"  # tell every subagent in job 3\n  dekopon agent message 0 \"which release?\""
     )]
     Message(MessageInput),
 }
 
 #[derive(Subcommand)]
 enum SettingsOperation {
-    /// Show the effective settings, defaults and field schema
+    /// Show the line template, its variables and a sample, and in Slack the progressDetail choices. In a Slack direct message, also show personal settings
     Show,
-    /// Set or reset settings using the table schema
+    /// Set or reset the line template or, in Slack, progressDetail. In a Slack direct message, also personal settings
+    #[command(
+        after_help = "progressDetail is what people see while you work: plain words (plain), the commands you run (detailed) or nothing (off). It starts with the next message and lasts until it is changed. In a direct message it is that person's own choice. In a channel or group it is one choice for everyone there, in every thread, and detailed shows them all your commands.\n\nShow your commands:\n  dekopon settings patch --json '{\"set\":{\"progressDetail\":\"detailed\"}}'\nGo back to the default:\n  dekopon settings patch --json '{\"reset\":[\"progressDetail\"]}'\n\nfooterTemplate is the line under your answers in this conversation. It lasts until the gateway restarts and wins over a saved footer. dekopon settings show lists its variables.\n\nSet it:\n  dekopon settings patch --json '{\"set\":{\"footerTemplate\":\"{{ total|int }} s{% if first_token > 5 %} 🐌 slow start{% endif %}\"}}'\nClear it:\n  dekopon settings patch --json '{\"reset\":[\"footerTemplate\"]}'\nAdd \"preview\":true beside set to see a sample without setting it."
+    )]
     Patch {
         /// JSON object containing set and reset members
         #[arg(long)]
@@ -84,8 +87,7 @@ enum SettingsOperation {
 impl Provider for Control {
     const ID: &'static str = "gateway-control";
     const COMMAND_WORDS: &'static [&'static str] = &["dekopon"];
-    const DESCRIPTION: &'static str =
-        "Inspect the agent, delegate tasks, message subagents and manage personal settings";
+    const DESCRIPTION: &'static str = "Inspect the agent, delegate tasks, message subagents, set the line under answers and manage personal settings";
     type Args = Command;
     type Capabilities = (
         Inspect,
@@ -179,7 +181,7 @@ struct ReadSettings;
 impl Capability for ReadSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.read";
-    const DESCRIPTION: &'static str = "Read the described schema and the user's effective settings";
+    const DESCRIPTION: &'static str = "Read the conversation's answer line template and, in Slack, how much progress it shows. In a Slack direct message, also the user's effective settings";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;
@@ -208,7 +210,7 @@ struct PatchSettings;
 impl Capability for PatchSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.patch";
-    const DESCRIPTION: &'static str = "Set or reset fields on the user's personal settings table";
+    const DESCRIPTION: &'static str = "Set or reset the conversation's answer line template or, in Slack, how much progress it shows. In a Slack direct message, also the user's personal settings";
     const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = PatchInput;
@@ -311,9 +313,11 @@ fn send(http: &Http, request: Request, reply: Reply, out: &mut Stdout) -> Result
             (_, code) => ControlError::Request(code),
         })?;
     if response.status != 200 {
-        return Err(match reply {
-            Reply::Json | Reply::Route | Reply::Config => ControlError::Refused(response.status),
-            Reply::Answer | Reply::Message | Reply::Question | Reply::Models => {
+        return Err(match (reply, response.status) {
+            (Reply::Route | Reply::Config, status) | (Reply::Json, status @ 503) => {
+                ControlError::Refused(status)
+            }
+            (Reply::Json | Reply::Answer | Reply::Message | Reply::Question | Reply::Models, _) => {
                 spawn::refusal(response)
             }
         });
