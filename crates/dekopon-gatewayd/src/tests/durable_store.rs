@@ -41,6 +41,16 @@ fn acquire(path: &Path) -> Acquired {
     DurableStore::acquire(&settings(path), &LegacyInputs::default()).expect("the store opens")
 }
 
+fn reviewer_and_planner() -> LocalCatalog {
+    let reviewer = catalog_text(true, Some("reasoning"));
+    let planner = reviewer.replace("name: reviewer", "name: planner");
+    LocalCatalog::from_str(
+        Path::new("dekopon.yaml"),
+        &format!("{reviewer}---\n{planner}"),
+    )
+    .unwrap()
+}
+
 fn bounds() -> WakeBounds {
     WakeBounds {
         max_per_subject: 8,
@@ -2320,12 +2330,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
         "memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
     });
-    let text = format!(
-        "{}---\n{}",
-        catalog_text(true, Some("reasoning")),
-        catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: planner")
-    );
-    let catalog = LocalCatalog::from_str(directory.path().join("dekopon.yaml"), &text).unwrap();
+    let catalog = reviewer_and_planner();
     let conversation = dekopon_broker_protocol::Conversation {
         kind: ConversationKind::Channel,
         container: Some("77".to_owned()),

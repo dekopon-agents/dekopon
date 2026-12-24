@@ -1473,7 +1473,7 @@ impl Gateway {
                     let calls = calls.clone();
                     let receipt = &receipt;
                     async move {
-                        let agent = fired.agent().clone();
+                        let agent = fired.anchor().agent().clone();
                         let wake = fired.into_inbound();
                         dekopon_telemetry::link_span(&wake.receive_span, receipt);
                         let generation = active.load_full();
@@ -1628,15 +1628,15 @@ impl Gateway {
     }
 
     fn start_wake(&self, sessions: &mut JoinSet<()>, delivery: wake::Delivery) {
-        let wake::Delivery { fired, ticket } = delivery;
-        let agent = fired.agent().clone();
+        let wake::Delivery { mut fired, ticket } = delivery;
         let id = fired.id();
-        let message = fired.into_inbound();
         let generation = self.active.load();
-        let answering = generation
-            .routes
-            .route(&message)
-            .is_some_and(|route| route.agent == agent);
+        let answering = match generation.routes.answering(fired.anchor()) {
+            Some(route) if &route.agent == fired.anchor().agent() => true,
+            Some(_) => fired.owe_post(),
+            None => false,
+        };
+        let message = fired.into_inbound();
         let receipt = message.receive_span.clone();
         receipt.in_scope(
             || tracing::info!(event = "gateway_wake_fired", wake.id = %id, "gateway.wake.fired"),

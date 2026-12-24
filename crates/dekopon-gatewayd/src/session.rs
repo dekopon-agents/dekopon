@@ -2617,14 +2617,8 @@ struct Admitting {
 
 // The store keeps a fired wake pending, so the next start gives it a whole turn instead of one the stop can cut.
 fn withholds(runner: &SessionRunner, message: &InboundMessage) -> bool {
-    let id = match &message.message_id {
-        MessageId::Wake { id, .. } => id,
-        MessageId::Native(_)
-        | MessageId::QuestionAnswer(_)
-        | MessageId::Github(_)
-        | MessageId::Follow(..)
-        | MessageId::Subagent { .. }
-        | MessageId::Job { .. } => return false,
+    let Some(id) = message.message_id.wake_id() else {
+        return false;
     };
     let stopping = runner
         .wakes
@@ -2833,6 +2827,16 @@ async fn run_admitted(
         stopped_by,
     });
     span.record("outcome", outcome.label());
+    if outcome == MessageOutcome::Unauthorized
+        && let Some(id) = message.message_id.wake_id()
+    {
+        dekopon_core::warn_event!(
+            event: "gateway_wake_refused",
+            class: "unauthorized",
+            agent = %route.agent,
+            wake.id = %id
+        );
+    }
     if outcome.is_error() {
         span.record("otel.status_code", "error");
         span.record("error.type", span_failure.or(failure));
@@ -5760,6 +5764,10 @@ async fn reject_sealed_thread(
     driver: &Arc<dyn ChatDriver>,
     sealed: Option<SealedConversation>,
 ) -> bool {
+    // A seal bars model turns; refusing a post already owed would settle its wake with the note unread.
+    if message.message_id.owed_post().is_some() {
+        return false;
+    }
     match message.conversation.kind {
         ConversationKind::Thread if sealed.is_some() => {
             revoke_thread_ownership(runner, message).await;

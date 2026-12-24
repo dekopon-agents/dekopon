@@ -263,6 +263,15 @@ impl Wake {
             notice: pending.delivery.notice.clone(),
             origin: self.origin(pending),
             owed: pending.delivery.owed.clone(),
+            under_another_agent: self.removed_once_delivered().then(|| {
+                match &pending.delivery.owed {
+                    Owed::Post(text) => text.clone(),
+                    Owed::Turn => format!(
+                        "Reminder set before this chat got another agent: {}",
+                        pending.delivery.notice
+                    ),
+                }
+            }),
             turn: pending.turn.clone(),
         })
     }
@@ -378,6 +387,40 @@ impl Wake {
     }
 }
 
+impl WakeRow {
+    // The ending is never saved, so a chat given back to its agent before the post lands keeps its watch.
+    pub(crate) fn under_another_agent(mut self) -> Option<Self> {
+        let ended = match &self.kind {
+            WakeRowKind::Once => return Some(self),
+            WakeRowKind::Watch(_) if self.pending.is_some() => return Some(self),
+            WakeRowKind::Watch(_) => "This watch has ended because this chat got another agent",
+            WakeRowKind::Repeat(_) => {
+                "This reminder repeated, and has ended because this chat got another agent"
+            }
+            WakeRowKind::Digest(_) => {
+                "This daily digest has ended because this chat got another agent"
+            }
+            WakeRowKind::Subscription { .. } => return None,
+        };
+        let (notice, owed) = match self.pending {
+            Some(pending) => (pending.notice, pending.owed),
+            None => (self.note.clone(), Owed::Turn),
+        };
+        let post = match owed {
+            Owed::Turn => format!("{ended}: {notice}"),
+            Owed::Post(text) => format!("{text}\n\n{ended}."),
+        };
+        self.kind = WakeRowKind::Once;
+        self.pending = Some(PendingDelivery {
+            text: post.clone(),
+            notice,
+            digest_check: CheckState::Ready,
+            owed: Owed::Post(post),
+        });
+        Some(self)
+    }
+}
+
 impl Anchor {
     pub(crate) fn restored(row: AnchorRow) -> Option<Self> {
         Some(Self {
@@ -437,6 +480,7 @@ pub(crate) struct Fired {
     notice: String,
     origin: WakeOrigin,
     owed: Owed,
+    under_another_agent: Option<String>,
     turn: WakeTurn,
 }
 
@@ -445,8 +489,18 @@ impl Fired {
         self.id
     }
 
-    pub(crate) const fn agent(&self) -> &AgentId {
-        self.anchor.agent()
+    pub(crate) const fn anchor(&self) -> &Anchor {
+        &self.anchor
+    }
+
+    pub(crate) fn owe_post(&mut self) -> bool {
+        match self.under_another_agent.take() {
+            Some(text) => {
+                self.owed = Owed::Post(text);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn into_inbound(self) -> InboundMessage {

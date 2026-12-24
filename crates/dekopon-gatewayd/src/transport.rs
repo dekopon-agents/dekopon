@@ -388,6 +388,18 @@ impl MessageId {
         }
     }
 
+    pub(crate) const fn wake_id(&self) -> Option<WakeId> {
+        match self {
+            Self::Wake { id, .. } => Some(*id),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
+        }
+    }
+
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
