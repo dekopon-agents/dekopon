@@ -66,7 +66,7 @@ use crate::{
         Terminal, UNDELIVERED_REPLY, UndeliveredAnswer, Visibility, WaitingSign, stopped_partway,
     },
     routes::BoundRoute,
-    settings::{Overrides, PrivateThread, ThreadTurn},
+    settings::{Overrides, Owner, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
         ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
@@ -2879,7 +2879,7 @@ impl From<MessageOutcome> for Ended {
 }
 
 struct Turn {
-    question: Option<dekopon_agent::prompt::Question>,
+    question: Option<participants::Asked>,
     step: usize,
     outcome: Result<dekopon_agent::prompt::PromptOutcome, SessionError>,
     captured: Option<dekopon_agent::prompt::CapturedTurn>,
@@ -2919,6 +2919,7 @@ impl Turn {
 
 enum TakenSteer {
     Person {
+        by: Subject,
         text: String,
         room_text: Option<(String, String)>,
         arrived: Vec<u64>,
@@ -3126,6 +3127,7 @@ impl SessionSteers {
                 )
             });
         self.raw_texts.lock().push(TakenSteer::Person {
+            by: steer.subject.name().clone(),
             room_text,
             text: steer.text,
             arrived: registered.arrived,
@@ -3145,6 +3147,18 @@ impl SessionSteers {
             }
         }
         text
+    }
+
+    fn words_of(&self, person: &Subject) -> String {
+        self.raw_texts
+            .lock()
+            .iter()
+            .filter_map(|steer| match steer {
+                TakenSteer::Person { by, text, .. } => (by == person).then_some(text.as_str()),
+                TakenSteer::Notice => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 }
 
@@ -4150,8 +4164,8 @@ async fn session_turn(
         .cloned()
         .unwrap_or_default();
     let leg = leg.with_cancel_signal(cancellation.signal());
-    let detail = personalization
-        .progress_detail()
+    let detail = saved_progress_detail(runner, route, message, principal)
+        .await
         .unwrap_or(route.progress_detail);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
     let reply_optional = is_follow
@@ -4160,7 +4174,7 @@ async fn session_turn(
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
-    let unaddressed = reply_optional
+    let unaddressed = is_follow
         || match &message.trigger_instructions {
             Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
             Some(crate::transport::slack::SlackTrigger::ThumbsUp(_)) | None => false,
@@ -4437,7 +4451,9 @@ async fn session_turn(
             .with_invitation(invitation.clone())
             .with_space_access(space_access)
             .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
-        });
+        })
+        .map(Arc::new);
+    let questions = accept_questions.then(|| Arc::new(dekopon_shell::Questions::default()));
     let follow_ticket = (route.supports_follow(&message.conversation) || is_follow)
         .then(|| {
             runner.follow.as_ref().map(|table| {
@@ -4496,7 +4512,15 @@ async fn session_turn(
     } else {
         leg
     };
-    let leg = Arc::new(leg.with_progress(Arc::clone(&progress_sink), calls.clone()));
+    let leg = Arc::new(
+        leg.with_progress(Arc::clone(&progress_sink), calls.clone())
+            .with_chat_actions(
+                wakes
+                    .clone()
+                    .map(|wakes| wakes as Arc<dyn dekopon_agent::wake::WakeRegistrar>),
+                questions.clone(),
+            ),
+    );
     let spool_leg = Arc::clone(&leg);
     let live = Arc::clone(&deferred.spools);
     let tool_output = Arc::clone(&route.tool_output);
@@ -4541,6 +4565,8 @@ async fn session_turn(
             calls: calls.clone(),
             progress: Arc::clone(&progress_sink),
             turn_calls,
+            wakes,
+            questions,
             work: left_work.sink(),
         },
     );
@@ -4556,11 +4582,7 @@ async fn session_turn(
         },
     )
     .with_admission(invitation.as_ref().map(|invitation| invitation.id))
-    .with_subscriptions(subscriptions)
-    .with_chat_actions(
-        wakes,
-        accept_questions.then(dekopon_shell::Questions::default),
-    );
+    .with_subscriptions(subscriptions);
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
@@ -5014,11 +5036,7 @@ async fn session_turn(
                 Vec::new()
             };
             Turn {
-                question: runtime
-                    .asker
-                    .invoker
-                    .questions()
-                    .and_then(dekopon_shell::Questions::take),
+                question: runtime.asked(),
                 step,
                 outcome,
                 captured,
@@ -5368,17 +5386,31 @@ async fn session_turn(
                 ReplyTarget::GithubTrace | ReplyTarget::Check | ReplyTarget::Local { .. } => None,
             };
             let terminal = match question {
-                Some(question) => {
-                    Terminal::Question(Box::new(crate::transport::slack::question::Pending {
+                Some(participants::Asked { question, joined }) => {
+                    let mut task = crate::transport::slack::question::Pending {
                         question,
-                        request: crate::transport::bound_inbound(&steers.user_text(&message.text)),
+                        request: String::new(),
                         received: message.asked_at().into_std(),
                         agent: route.agent.clone(),
                         conversation: message.conversation.clone(),
                         subject: message.subject.name().clone(),
+                        user_id: None,
                         room: message.slack_room_text.is_some(),
                         private_follow: message.slack_private_follow,
-                    }))
+                    };
+                    let request = match joined {
+                        // The press runs as this person, so nobody else's words may pass for theirs.
+                        Some(person) => {
+                            let request = steers.words_of(&person.subject);
+                            task.received = person.received;
+                            task.subject = person.subject;
+                            task.user_id = Some(person.user_id);
+                            request
+                        }
+                        None => steers.user_text(&message.text),
+                    };
+                    task.request = crate::transport::bound_inbound(&request);
+                    Terminal::Question(Box::new(task))
                 }
                 None => Terminal::Answered(reply.with_footer(footer)),
             };
@@ -6167,6 +6199,33 @@ async fn personal_settings(
         ))
     } else {
         Ok(result.unwrap_or_default())
+    }
+}
+
+// Apart from the other saved settings, because a finished job's turn draws a card too.
+async fn saved_progress_detail(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+) -> Option<crate::progress::ProgressDetail> {
+    if message.transport_kind != ChatTransportKind::Slack {
+        return None;
+    }
+    let owner = Owner::of(&message.transport, &message.conversation, principal)?;
+    let store = Arc::clone(runner.durable.as_ref()?);
+    let agent = route.agent.clone();
+    match offload(move || store.settings(owner, &agent)).await {
+        Ok(Ok(overrides)) => overrides.progress_detail(),
+        // The store has already reported its failure, which stops the gateway.
+        Ok(Err(crate::store::StoreFailed)) => None,
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "progress_detail_read_task_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            );
+            None
+        }
     }
 }
 

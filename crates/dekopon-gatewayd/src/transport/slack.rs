@@ -3215,7 +3215,11 @@ impl SlackReplier {
         }
         Ok(json!({
             "channel": channel_id,
-            "text": text.as_str(),
+            "text": match text {
+                // Slack reads markup here, and a command may hold a mention; block titles are plain.
+                ProgressText::Card { title, .. } => encode_slack_text(title),
+                ProgressText::Line(_) | ProgressText::Plan { .. } => text.as_str().to_owned(),
+            },
             "unfurl_links": false,
             "unfurl_media": false,
             "blocks": blocks,
@@ -4237,6 +4241,14 @@ fn forward_blocks(blocks: &Value) -> String {
 // Slack escapes only these three in message and attachment text; rich_text block elements arrive
 // unescaped, so forward_blocks output is not decoded.
 const SLACK_ENTITIES: [(&str, char); 3] = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>')];
+
+fn encode_slack_text(text: &str) -> String {
+    SLACK_ENTITIES
+        .iter()
+        .fold(text.to_owned(), |text, (entity, character)| {
+            text.replace(*character, entity)
+        })
+}
 
 // Markup is located on the raw text so a decoded `<` or `>` can never open or close it.
 fn decode_slack_text(raw: &str) -> String {
@@ -6129,6 +6141,7 @@ mod driver_tests {
             received: std::time::Instant::now(),
             conversation: thread_conversation(),
             subject: SUBJECT.parse().unwrap(),
+            user_id: None,
             room: false,
             private_follow: false,
         };
@@ -6158,6 +6171,7 @@ mod driver_tests {
             received: std::time::Instant::now(),
             conversation: thread_conversation(),
             subject: SUBJECT.parse().unwrap(),
+            user_id: None,
             room: false,
             private_follow: false,
         })
