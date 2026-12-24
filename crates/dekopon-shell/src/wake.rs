@@ -226,8 +226,6 @@ pub enum WakeRefusal {
         minimum.as_secs()
     )]
     Interval { minimum: Duration },
-    #[error("this subject already has {maximum} pending wakes; cancel one first")]
-    Full { maximum: usize },
     #[error("this would wake you now. Nothing was set.\n{output}")]
     AlreadyReady { output: String },
     #[error("the probe script exited {exit} on its first run, so it was not stored:\n{output}")]
@@ -256,7 +254,6 @@ impl WakeRefusal {
             Self::Past { .. } => "past",
             Self::Horizon { .. } => "horizon",
             Self::Interval { .. } => "interval",
-            Self::Full { .. } => "full",
             Self::AlreadyReady { .. } => "already-ready",
             Self::Broken { .. } => "broken-probe",
             Self::NotFound => "not-found",

@@ -5,7 +5,7 @@ use dekopon_broker_host::{
 };
 use dekopon_broker_protocol::{AskedRequest, Attestation, SendQuestion};
 use dekopon_capability::{ChatSlotValues, HttpConstraints, SecretUseGrant};
-use dekopon_core::{CapabilityId, InvocationId, SecretUseProposal};
+use dekopon_core::{CapabilityId, InvocationId, SecretUse};
 use thiserror::Error;
 
 use crate::{AttestorGrant, AuthenticatedContext, Broker, policy_facts};
@@ -125,12 +125,12 @@ impl Broker {
         context: &AuthenticatedContext,
         invocation: &InvocationId,
         capability: &CapabilityId,
-        proposal: &SecretUseProposal,
+        secret_use: &SecretUse,
     ) -> Result<Sender, &'static str> {
         let mut decision = self
             .authorize_invocation(context, capability)
             .map_err(|refusal| refusal.reason)?;
-        self.bind_secret_use(context, capability, &mut decision, Some(proposal))
+        self.bind_secret_use(context, capability, &mut decision, Some(secret_use))
             .map_err(|refusal| refusal.reason)?;
         if let Some(egress) = self.egress_decision(context, capability, &decision.set)
             && !egress.decision.allowed
@@ -145,7 +145,7 @@ impl Broker {
         let assertion = self
             .secrets
             .resolver
-            .control_operations(proposal.secret())
+            .control_operations(&secret_use.secret)
             .map(|operations| {
                 self.control_scope(context, invocation, capability, &secret, operations)
                     .ok_or("secret-authorization")?;

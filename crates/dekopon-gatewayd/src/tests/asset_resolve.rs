@@ -1994,3 +1994,204 @@ async fn a_provider_output_keeps_the_type_it_declared() {
     let input = session.resolve_input(id).await.unwrap();
     assert_eq!(input.row.content_type, "application/octet-stream");
 }
+
+struct Slow {
+    entered: tokio::sync::Notify,
+    takes: Duration,
+}
+
+impl Slow {
+    fn taking(seconds: u64) -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            takes: Duration::from_secs(seconds),
+        })
+    }
+}
+
+impl AssetFetcher for Slow {
+    fn fetch(&self, _: &AssetSourceRef, _: u64) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+        Box::pin(async {
+            self.entered.notify_one();
+            tokio::time::sleep(self.takes).await;
+            Ok(b"aaa".to_vec())
+        })
+    }
+}
+
+fn slow_session(store: &Arc<AssetStore>, access: &AssetAccess, slow: &Arc<Slow>) -> SessionAssets {
+    SessionAssets::new(
+        Arc::clone(store),
+        access.clone(),
+        Some(Arc::clone(slow) as Arc<dyn AssetFetcher>),
+        Handle::current(),
+        NativeInputs::ALL,
+    )
+}
+
+fn evicted(store: &AssetStore, access: &AssetAccess, bytes: &[u8]) -> u64 {
+    let id = register(store, access, Some(3));
+    drop(store.admit(access, id, bytes).unwrap());
+    let mut entries = store.entries.lock();
+    let row = row_mut(&mut entries, &access.key, id).unwrap();
+    store
+        .retention
+        .lock()
+        .evict((access.key.clone(), id), row)
+        .unwrap();
+    id
+}
+
+fn history(session: &SessionAssets, ids: &[u64]) -> Vec<dekopon_model::model::ModelMessage> {
+    vec![dekopon_model::model::ModelMessage::user_with_parts(
+        ids.iter()
+            .map(|&id| dekopon_model::model::ContentPart::Image {
+                mime: "image/png".into(),
+                data: session.reference(id, 3),
+            })
+            .collect(),
+    )]
+}
+
+async fn hold_both_places(store: &Arc<AssetStore>, slow: &Arc<Slow>) -> JoinSet<()> {
+    let mut others = JoinSet::new();
+    for name in ["other-one", "other-two"] {
+        let access = access(name);
+        let id = register(store, &access, None);
+        let session = slow_session(store, &access, slow);
+        others.spawn(async move { drop(session.resolve_input(id).await) });
+        slow.entered.notified().await;
+    }
+    others
+}
+
+async fn until_downloading(store: &AssetStore, count: usize) {
+    while downloading(store) != count {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_place_does_not_spend_a_history_files_download_time() {
+    let store = store(1024);
+    let _others = hold_both_places(&store, &Slow::taking(50)).await;
+    let access = access("third");
+    let id = evicted(&store, &access, b"aaa");
+    let slow = Slow::taking(20);
+    let session = slow_session(&store, &access, &slow);
+    let mut messages = history(&session, &[id]);
+    let prepare = tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
+    until_downloading(&store, 3).await;
+    tokio::time::advance(Duration::from_secs(50)).await;
+    slow.entered.notified().await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(prepare.await.unwrap().pins.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_never_gets_a_place_says_others_were_ahead_after_sixty_seconds() {
+    use dekopon_model::model::ContentPart;
+    const QUEUED: &str = "is unavailable: queued: other files were ahead of it and its wait for a download ran out; ask for it again, it does not need to be resent.";
+    let store = store(1024);
+    let _held = store
+        .downloads
+        .permits
+        .acquire_many(MAX_CONCURRENT_DOWNLOADS as u32)
+        .await
+        .unwrap();
+    let access = access("third");
+    let id = evicted(&store, &access, b"aaa");
+    let session = slow_session(&store, &access, &Slow::taking(0));
+    let mut messages = history(&session, &[id]);
+    let start = tokio::time::Instant::now();
+    let prepare = tokio::task::spawn_blocking(move || {
+        session.prepare_request(&mut messages, 0);
+        messages
+    });
+    until_downloading(&store, 1).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let messages = prepare.await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(60));
+    assert!(
+        matches!(&messages[0].parts().unwrap()[0], ContentPart::Text(text) if *text == format!("chat-asset:{id} {QUEUED}"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_file_gives_up_its_wait_for_a_place_after_sixty_seconds() {
+    let store = store(1024);
+    let _held = store
+        .downloads
+        .permits
+        .acquire_many(MAX_CONCURRENT_DOWNLOADS as u32)
+        .await
+        .unwrap();
+    let access = access("third");
+    let id = register(&store, &access, None);
+    let session = slow_session(&store, &access, &Slow::taking(0));
+    let start = tokio::time::Instant::now();
+    let refusal = session.resolve_input(id).await.err().unwrap();
+    assert_eq!(refusal, ChatAssetRefusal::Queued);
+    assert_eq!(start.elapsed(), Duration::from_secs(60));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_requests_files_share_a_minute_of_waiting_and_a_minute_of_downloading() {
+    for (takes, downloading_for, second_waits, pins) in [(20, 20, 10, 1), (3600, 60, 0, 0)] {
+        let store = store(1024);
+        let permits = Arc::clone(&store.downloads.permits);
+        let _held = permits.acquire().await.unwrap();
+        let ahead = permits.acquire().await.unwrap();
+        let access = access("shared-wait");
+        let ids = [
+            evicted(&store, &access, b"aaa"),
+            evicted(&store, &access, b"bbb"),
+        ];
+        let slow = Slow::taking(takes);
+        let session = slow_session(&store, &access, &slow);
+        let mut messages = history(&session, &ids);
+        let start = tokio::time::Instant::now();
+        let prepare =
+            tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
+        until_downloading(&store, 1).await;
+        tokio::time::advance(Duration::from_secs(50)).await;
+        drop(ahead);
+        slow.entered.notified().await;
+        let mut behind = std::pin::pin!(permits.acquire());
+        assert!(futures_util::poll!(behind.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(downloading_for)).await;
+        let _behind = behind.await.unwrap();
+        if second_waits > 0 {
+            until_downloading(&store, 1).await;
+            tokio::time::advance(Duration::from_secs(second_waits)).await;
+        }
+        assert_eq!(prepare.await.unwrap().pins.len(), pins);
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(50 + downloading_for + second_waits)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_ends_a_history_files_wait_for_a_place_at_once() {
+    let store = store(1024);
+    let _held = store
+        .downloads
+        .permits
+        .acquire_many(MAX_CONCURRENT_DOWNLOADS as u32)
+        .await
+        .unwrap();
+    let access = access("stopped");
+    let id = evicted(&store, &access, b"aaa");
+    let (stop, signal) = CancelSignal::pair();
+    let session = slow_session(&store, &access, &Slow::taking(0)).stopped_by(signal);
+    let mut messages = history(&session, &[id]);
+    let start = tokio::time::Instant::now();
+    let prepare = tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
+    until_downloading(&store, 1).await;
+    stop.cancel();
+    assert!(prepare.await.unwrap().pins.is_empty());
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    settle(&store, MAX_CONCURRENT_DOWNLOADS).await;
+}

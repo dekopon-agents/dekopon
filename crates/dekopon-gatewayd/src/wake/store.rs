@@ -1264,7 +1264,6 @@ impl WakeStore {
                 },
             ),
         };
-        let maximum = self.bounds.max_per_subject;
         let summary = self.mutate_with_id(
             |_| WakeOperation::Expired,
             |wakes, next_id| {
@@ -1279,15 +1278,6 @@ impl WakeStore {
                         .any(|wake| wake.is_digest() && wake.anchor.subject() == anchor.subject())
                 {
                     return Err(WakeRefusal::DigestExists);
-                }
-                let pending = wakes
-                    .iter()
-                    .filter(|wake| {
-                        wake.anchor.subject() == anchor.subject() && !wake.is_subscription()
-                    })
-                    .count();
-                if pending >= maximum {
-                    return Err(WakeRefusal::Full { maximum });
                 }
                 let wake = Wake {
                     id: next_id.take(),
