@@ -24,10 +24,10 @@ use crate::{
         WorkingReaction,
     },
     progress::{
-        KeepAlive, StopCause, UndeliveredAnswer,
+        KeepAlive, StopCause, UNDELIVERED_REPLY, UndeliveredAnswer,
         adapter::{EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
-        text::{LiveNote, ProgressDetail, ProgressText, RenderState},
+        text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
     },
     session::SessionCancellation,
     transport::{
@@ -148,6 +148,19 @@ pub(crate) enum Terminal {
     Silent,
 }
 
+impl Terminal {
+    fn failure(&self, templates: &Templates) -> Option<String> {
+        match self {
+            Self::Failed(line) => Some(line.clone()),
+            Self::Stopped(StopCause::Cancelled(CancelSource::User { .. }))
+            | Self::Answered(_)
+            | Self::Question(_)
+            | Self::Silent => None,
+            Self::Stopped(cause) => Some(cause.line(templates)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Visibility {
     Normal,
@@ -203,6 +216,13 @@ struct Coordination {
     changed: Notify,
     accepted: dekopon_concurrency::Mutex<Option<String>>,
     posts: dekopon_concurrency::Mutex<Vec<PostReceipt>>,
+    reminder: dekopon_concurrency::Mutex<Reminder>,
+}
+
+enum Reminder {
+    Absent,
+    Note(String),
+    Unposted(String),
 }
 
 impl Default for Coordination {
@@ -212,6 +232,7 @@ impl Default for Coordination {
             changed: Notify::new(),
             accepted: dekopon_concurrency::Mutex::new("progress.accepted", None),
             posts: dekopon_concurrency::Mutex::new("progress.posts", Vec::new()),
+            reminder: dekopon_concurrency::Mutex::new("progress.reminder", Reminder::Absent),
         }
     }
 }
@@ -224,6 +245,13 @@ enum PostReceipt {
 impl Coordination {
     fn has_posts(&self) -> bool {
         !self.posts.lock().is_empty()
+    }
+
+    fn take_note(&self) -> Option<String> {
+        match std::mem::replace(&mut *self.reminder.lock(), Reminder::Absent) {
+            Reminder::Note(note) => Some(note),
+            Reminder::Absent | Reminder::Unposted(_) => None,
+        }
     }
 
     fn record_post(
@@ -392,6 +420,17 @@ impl ProgressPolicy {
             },
             adapter,
         )
+    }
+
+    pub(crate) fn remind(&self, note: &str) {
+        *self.coordination.reminder.lock() = Reminder::Note(note.to_owned());
+    }
+
+    pub(crate) fn take_unposted_reminder(&self) -> Option<String> {
+        match std::mem::replace(&mut *self.coordination.reminder.lock(), Reminder::Absent) {
+            Reminder::Unposted(text) => Some(text),
+            Reminder::Absent | Reminder::Note(_) => None,
+        }
     }
 
     pub(crate) fn seal(&self) {
@@ -703,6 +742,23 @@ impl Delivery {
             | Self::Undelivered { .. }
             | Self::Failed { .. }
             | Self::NotDelivered => false,
+        }
+    }
+
+    pub(crate) fn may_have_landed(&self) -> bool {
+        match self {
+            Self::Delivered | Self::MissingAttachments(_) | Self::Partial { .. } => true,
+            Self::Stopped { confirmed } => *confirmed > 0,
+            Self::Undelivered {
+                confirmed, answer, ..
+            } => {
+                *confirmed > 0
+                    || match answer.fate {
+                        PostFate::Unconfirmed => true,
+                        PostFate::Refused => false,
+                    }
+            }
+            Self::Failed { .. } | Self::NotDelivered => false,
         }
     }
 
@@ -1531,7 +1587,15 @@ impl Live {
     }
 
     async fn terminal(mut self, terminal: Terminal) -> Delivery {
+        let failure = terminal.failure(&self.liveness.templates);
+        let reminder = failure.and_then(|reason| {
+            let note = self.coordination.take_note()?;
+            Some(crate::wake::reminder_text(&note, &reason))
+        });
         let terminal = match terminal {
+            Terminal::Failed(_) | Terminal::Stopped(_) if let Some(text) = &reminder => {
+                Terminal::Failed(text.clone())
+            }
             Terminal::Stopped(StopCause::Cancelled(_))
                 if self.visibility.defers_activity()
                     && self.message.is_none()
@@ -1561,6 +1625,11 @@ impl Live {
         self.coordination.seal();
         self.finish_plan().await;
         let delivered = self.deliver_terminal(terminal).await;
+        if let Some(text) = reminder
+            && !delivered.may_have_landed()
+        {
+            *self.coordination.reminder.lock() = Reminder::Unposted(text);
+        }
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
         self.cleanup().await;
         self.coordination.finish();
@@ -1703,7 +1772,7 @@ impl Live {
                 Some(Terminal::Failed(answer.line().to_owned()))
             }
             Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Partial { .. } => {
-                Some(Terminal::Failed("I couldn't deliver my answer.".to_owned()))
+                Some(Terminal::Failed(UNDELIVERED_REPLY.to_owned()))
             }
         }
     }

@@ -286,6 +286,10 @@ impl Table {
         }
     }
 
+    fn collected(&self, id: JobId) -> bool {
+        self.rows.iter().any(|row| row.id == id && row.waited)
+    }
+
     fn owned(&mut self, owner: &JobOwner, id: JobId) -> Result<&mut Row, JobRefusal> {
         self.rows
             .iter_mut()
@@ -307,6 +311,7 @@ pub(crate) struct Jobs {
     notices: Sender<Arrived, Refuse>,
     notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<Arrived>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
+    ended_jobs: Option<Arc<crate::wake::WakeStore>>,
     pub(crate) left_work: Arc<LeftWork>,
 }
 
@@ -362,6 +367,7 @@ impl Jobs {
             notices,
             notice_receiver: Mutex::new("jobs.notice_receiver", Some(receiver)),
             durable: None,
+            ended_jobs: None,
             left_work: Arc::default(),
         }
     }
@@ -376,6 +382,15 @@ impl Jobs {
             self.table.get_mut().next = after.get().saturating_add(1);
         }
         self
+    }
+
+    pub(crate) fn with_ended_jobs(mut self, store: Arc<crate::wake::WakeStore>) -> Self {
+        self.ended_jobs = Some(store);
+        self
+    }
+
+    pub(crate) const fn ended_jobs(&self) -> Option<&Arc<crate::wake::WakeStore>> {
+        self.ended_jobs.as_ref()
     }
 
     fn record(&self, anchor: &Anchor, change: impl FnOnce() -> crate::store::Change) {
@@ -537,6 +552,7 @@ impl Jobs {
                 row.waited,
                 Arc::clone(&row.text),
                 now.saturating_duration_since(row.started),
+                (row.turn_received_at, row.invitation.clone()),
             )
         });
         table.trim_results();
@@ -546,11 +562,21 @@ impl Jobs {
         if by_owner && let Some(scope) = &run.left_work {
             scope.stop();
         }
-        if !shutdown {
+        let noticed = finished.as_ref().is_some_and(|(_, result, waited, ..)| {
+            match (run.keeper, result.outcome) {
+                (
+                    Keeper::Conversation,
+                    JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Deadline,
+                ) => !waited,
+                (Keeper::Conversation, JobOutcome::Cancelled | JobOutcome::Killed)
+                | (Keeper::Run(_), _) => false,
+            }
+        });
+        if !shutdown && !(noticed && self.ended_jobs.is_some()) {
             self.record(&run.anchor, || crate::store::Change::JobEnded(id));
         }
         self.ended.notify_all();
-        if let Some((_, result, waited, text, after)) = finished {
+        if let Some((_, result, waited, text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
             let record = || record_finish(&run.anchor, id, &result, after, Execution::Background);
             if let Some(span) = &run.completed_span {
@@ -568,29 +594,64 @@ impl Jobs {
                 job.output.bytes = result.output.receipt.bytes,
                 "gateway.job.finished"
             );
-            let noticed = match (run.keeper, outcome) {
-                (
-                    Keeper::Conversation,
-                    JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Deadline,
-                ) => !waited,
-                (Keeper::Conversation, JobOutcome::Cancelled | JobOutcome::Killed)
-                | (Keeper::Run(_), _) => false,
-            };
             if noticed {
                 let header = notice_header(id, result.exit, after.as_secs());
                 let (body, metadata) = notice_body(header, &text, &result);
-                let mut message = run.anchor.job_inbound(id, body, run.completed_trace);
-                if let MessageId::Job { receipt, .. } = &mut message.message_id {
-                    *receipt = Some(JobNotice { result, metadata });
-                }
-                let notice = Notice::of(&message);
-                if let Err(error) = self.notices.try_send(Arrived::Finished(message))
-                    && let Some(notice) = notice
-                {
-                    tracing::debug!(%error, job.id = %id, "gateway.job.notice.unsent");
-                    notice.record("dropped");
-                }
+                let (withdraw, withdrawn) = CancelSignal::pair();
+                self.announce(FinishedJob {
+                    id,
+                    anchor: run.anchor.clone(),
+                    body,
+                    trace: run.completed_trace,
+                    receipt: JobNotice {
+                        result,
+                        metadata,
+                        withdrawn,
+                    },
+                    withdraw,
+                    turn_received_at,
+                    invitation,
+                    script_head: dekopon_core::bounded_display(&text).text().to_owned(),
+                });
             }
+        }
+    }
+
+    fn announce(&self, job: FinishedJob) {
+        let message = job.message();
+        let id = job.id;
+        let ticket = self.ended_jobs.as_ref().map(|store| {
+            self.record(&job.anchor, || crate::store::Change::JobStarted(job.row()));
+            store.hold_job(job)
+        });
+        // A wait can collect the job after its row finished and before the store held its notice.
+        if self.table.lock().collected(id) {
+            self.collected(&[id]);
+        }
+        let notice = Notice::of(&message);
+        if let Err(error) = self.notices.try_send(Arrived::Finished(message, ticket))
+            && let Some(notice) = notice
+        {
+            tracing::debug!(%error, job.id = %id, "gateway.job.notice.unsent");
+            notice.record(self.unheard());
+        }
+    }
+
+    fn collected(&self, ids: &[JobId]) {
+        let Some(store) = &self.ended_jobs else {
+            return;
+        };
+        for id in ids {
+            if let Err(crate::store::StoreFailed) = store.collected_job(*id) {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
+            }
+        }
+    }
+
+    pub(crate) const fn unheard(&self) -> &'static str {
+        match self.ended_jobs {
+            Some(_) => "reoffered",
+            None => "dropped",
         }
     }
 
@@ -702,6 +763,15 @@ impl Jobs {
             }
         }
         drop(waiters);
+        let collected: Vec<_> = answers
+            .iter()
+            .zip(ids)
+            .filter_map(|(answer, id)| match answer {
+                Some(Ok(JobWait::Exited(_))) => Some(*id),
+                Some(Ok(JobWait::Interrupted) | Err(_)) | None => None,
+            })
+            .collect();
+        self.collected(&collected);
         answers
             .into_iter()
             .map(|answer| answer.unwrap_or(Ok(JobWait::Interrupted)))
@@ -734,6 +804,16 @@ impl Jobs {
                 tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
             }
         }
+        drop(table);
+        if let Some(store) = &self.ended_jobs {
+            store.withdraw_jobs(|job| {
+                job.is_stopped_by(stop)
+                    && job
+                        .invitation
+                        .as_ref()
+                        .is_some_and(|under| under.key == key && under.id == invitation)
+            });
+        }
     }
 
     pub(crate) fn cancel_owner_work(&self, request: &CancelRequest, scope: OwnerStop) -> bool {
@@ -745,6 +825,13 @@ impl Jobs {
             {
                 stopped |= row.stop_running(Stop::Cancelled, true);
             }
+        }
+        drop(table);
+        if let Some(store) = &self.ended_jobs {
+            stopped |= store.withdraw_jobs(|job| {
+                scope.includes(job.turn_received_at, job.invitation.is_some())
+                    && job.is_stopped_by(request)
+            });
         }
         stopped
     }
@@ -954,7 +1041,7 @@ pub(crate) enum MessageRefusal {
 }
 
 pub(crate) enum Arrived {
-    Finished(InboundMessage),
+    Finished(InboundMessage, Option<crate::wake::DeliveryTicket>),
     Asked(Question),
 }
 
@@ -1000,6 +1087,71 @@ pub(crate) struct Admitted {
 pub(crate) struct JobNotice {
     pub result: Arc<JobResult>,
     pub metadata: usize,
+    pub withdrawn: CancelSignal,
+}
+
+#[derive(Clone)]
+pub(crate) struct FinishedJob {
+    id: JobId,
+    anchor: Anchor,
+    body: String,
+    trace: Option<TraceParent>,
+    receipt: JobNotice,
+    withdraw: CancelHandle,
+    turn_received_at: Instant,
+    invitation: Option<crate::follow::RunningInvitation>,
+    script_head: String,
+}
+
+impl FinishedJob {
+    pub(crate) const fn id(&self) -> JobId {
+        self.id
+    }
+
+    pub(crate) fn key(&self) -> crate::store::ConversationKey {
+        self.anchor.key()
+    }
+
+    pub(crate) const fn durable(&self) -> bool {
+        match self.anchor.durability() {
+            crate::store::Durability::Durable => true,
+            crate::store::Durability::Memory => false,
+        }
+    }
+
+    pub(crate) fn withdraw(&self) {
+        self.withdraw.cancel();
+    }
+
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.receipt.withdrawn.is_cancelled()
+    }
+
+    fn is_stopped_by(&self, request: &CancelRequest) -> bool {
+        self.anchor.transport().as_str() == request.transport
+            && self.anchor.subject().canonical() == request.subject
+            && request.place.is(self.anchor.conversation())
+    }
+
+    fn row(&self) -> crate::store::JobRow {
+        crate::store::JobRow {
+            id: self.id,
+            anchor: self.anchor.row(),
+            script_head: self.script_head.clone(),
+            deadline_ms: crate::store::millis(std::time::SystemTime::now()),
+            phase: crate::store::JobPhase::Ended,
+        }
+    }
+
+    pub(crate) fn message(&self) -> InboundMessage {
+        let mut message = self
+            .anchor
+            .job_inbound(self.id, self.body.clone(), self.trace);
+        if let MessageId::Job { receipt, .. } = &mut message.message_id {
+            *receipt = Some(self.receipt.clone());
+        }
+        message
+    }
 }
 
 fn notice_header(id: JobId, exit: ExitCode, seconds: u64) -> String {
@@ -1558,6 +1710,7 @@ impl JobControl for JobContext {
                 anchor: self.anchor.row(),
                 script_head: dekopon_core::bounded_display(text).text().to_owned(),
                 deadline_ms: crate::store::millis(std::time::SystemTime::now() + tree.remaining()),
+                phase: crate::store::JobPhase::Running,
             })
         });
         tracing::info!(name: "job.started", target: "job", {
@@ -1790,13 +1943,13 @@ pub(crate) mod tests {
         pub(crate) async fn question(&mut self) -> Question {
             match self.0.recv().await.expect("a question") {
                 Arrived::Asked(question) => question,
-                Arrived::Finished(notice) => panic!("a result: {}", notice.text),
+                Arrived::Finished(notice, _) => panic!("a result: {}", notice.text),
             }
         }
 
         fn finished(arrived: Arrived) -> InboundMessage {
             match arrived {
-                Arrived::Finished(notice) => notice,
+                Arrived::Finished(notice, _) => notice,
                 Arrived::Asked(question) => panic!("a question: {}", question.message.text),
             }
         }

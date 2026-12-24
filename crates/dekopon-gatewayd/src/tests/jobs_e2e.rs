@@ -849,13 +849,26 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_busy_notice_drops_without_a_busy_reply() {
+async fn a_busy_notice_is_offered_again_without_a_busy_reply() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, _observed) =
         host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = BlockedModel::new("done");
-    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let mut runner =
+        Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 1)).unwrap();
+    let (store, _replay) = crate::wake::WakeStore::restored(
+        None,
+        Vec::new(),
+        None,
+        Vec::new(),
+        crate::config::WakeBounds::default(),
+    );
+    runner.jobs = Arc::new(
+        Jobs::new(1, Arc::clone(&runner.thread_owner)).with_ended_jobs(Arc::clone(&store)),
+    );
+    let mut arrivals = runner.jobs.take_arrivals();
+    let runner = Arc::new(runner);
     let driver = Arc::new(RecordingDriver::default());
     let held = tokio::spawn(run_session(
         Arc::clone(&runner),
@@ -866,19 +879,34 @@ async fn a_busy_notice_drops_without_a_busy_reply() {
     models.wait_until_entered().await;
     let mut foreign = message("foreign");
     foreign.conversation.id = "different".to_owned();
-    run_session(
+    let admitted = runner.jobs.admit(
+        (JobOwner::of(&foreign), foreign.received_at.into_std()),
+        crate::wake::Anchor::for_job(&foreign, &journal_route()).unwrap(),
+        None,
+        Arc::from("make build"),
+        &runner.shell_threads,
+    );
+    drop(admitted.unwrap());
+    let Some(crate::jobs::Arrived::Finished(notice, ticket)) = arrivals.recv().await else {
+        panic!("the job announces its end");
+    };
+    assert!(store.next_at().is_none());
+    crate::session::run_session_resolving(
         Arc::clone(&runner),
         job_route(Duration::from_secs(10), Duration::from_secs(10)),
-        notice_for(&foreign, 9),
+        notice,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        (String::new(), None, ticket),
+        |_, queued| Some((queued.clone(), String::new())),
     )
     .await;
     assert!(driver.replies().is_empty());
+    assert!(store.next_at().is_some());
     let records = capture.events_where(
         "job",
         &[
             ("message", "job.notice"),
-            ("job.notice.delivery", "dropped"),
+            ("job.notice.delivery", "reoffered"),
         ],
     );
     assert_eq!(records.len(), 1, "{records:?}");

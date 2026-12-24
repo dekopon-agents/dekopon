@@ -3468,7 +3468,8 @@ impl<'a> Evaluator<'a> {
                     self.write_line(line);
                 }
             }
-            CapabilityCallResult::Denied { reason } => {
+            CapabilityCallResult::Denied { reason }
+            | CapabilityCallResult::Unanswered { reason } => {
                 return Err(CommandFailure::Status {
                     message: denied(&capability, &reason),
                     status,
@@ -5671,25 +5672,43 @@ fn value_bytes(value: &Value) -> u64 {
         }
 }
 
+pub(crate) enum HostActionFailure {
+    Denied(CommandFailure),
+    Unanswered(CommandFailure),
+}
+
+impl From<HostActionFailure> for CommandFailure {
+    fn from(failure: HostActionFailure) -> Self {
+        match failure {
+            HostActionFailure::Denied(failure) | HostActionFailure::Unanswered(failure) => failure,
+        }
+    }
+}
+
+impl From<LimitExceeded> for HostActionFailure {
+    fn from(limit: LimitExceeded) -> Self {
+        Self::Unanswered(limit.into())
+    }
+}
+
 pub(crate) fn check_host_action(
     invoker: &dyn crate::CapabilityInvoker,
     capability: &str,
     input: Value,
     tree: &dekopon_process::TreeContext,
-) -> Result<(), CommandFailure> {
+) -> Result<(), HostActionFailure> {
     tree.check_active()?;
     let denied = |reason: &str| CommandFailure::Status {
         message: format!("Not authorized: {capability}.{reason} Report this in your reply."),
         status: ExitCode::DENIED,
     };
     if !invoker.is_granted(capability) {
-        return Err(denied(""));
+        return Err(HostActionFailure::Denied(denied("")));
     }
-    let (sink, stdout) =
-        crate::Streams::socket_pair().map_err(|error| unopened(capability, &error))?;
+    let unopened = |error| HostActionFailure::Unanswered(unopened(capability, &error));
+    let (sink, stdout) = crate::Streams::socket_pair().map_err(unopened)?;
     // These capabilities do not return data. Do not let an unexpected writer block.
-    sink.shutdown(std::net::Shutdown::Read)
-        .map_err(|error| unopened(capability, &error))?;
+    sink.shutdown(std::net::Shutdown::Read).map_err(unopened)?;
     tree.calls().charge()?;
     let result = invoker.invoke(
         crate::CommandProposal::new(capability, input, None),
@@ -5705,7 +5724,12 @@ pub(crate) fn check_host_action(
         CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
             return Ok(());
         }
-        CapabilityCallResult::Denied { reason } => return Err(denied(&format!(" {reason}"))),
+        CapabilityCallResult::Denied { reason } => {
+            return Err(HostActionFailure::Denied(denied(&format!(" {reason}"))));
+        }
+        CapabilityCallResult::Unanswered { reason } => {
+            return Err(HostActionFailure::Unanswered(denied(&format!(" {reason}"))));
+        }
         CapabilityCallResult::Exited { stderr, .. } => {
             format!("{capability}: exited {}: {stderr}", status.get())
         }
@@ -5714,10 +5738,10 @@ pub(crate) fn check_host_action(
         }
         CapabilityCallResult::NotFound => call_not_found(capability),
     };
-    Err(CommandFailure::Status {
+    Err(HostActionFailure::Unanswered(CommandFailure::Status {
         message: format!("{message}\nReport this in your reply."),
         status,
-    })
+    }))
 }
 
 fn unopened(capability: &str, error: &std::io::Error) -> CommandFailure {

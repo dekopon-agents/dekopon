@@ -312,11 +312,7 @@ impl Plan {
         Self { lands, voice }
     }
 
-    pub(super) fn request(
-        route: &BoundRoute,
-        message: &mut InboundMessage,
-        receipts: &Dispositions,
-    ) -> Self {
+    pub(super) fn request(route: &BoundRoute, message: &mut InboundMessage) -> Self {
         let mut who = runs_as(route, message);
         let text = std::mem::take(&mut message.text);
         match &message.message_id {
@@ -324,7 +320,6 @@ impl Plan {
             MessageId::Job { agent, origin, .. } => {
                 who.agent = agent.clone();
                 if let JobOrigin::Live { .. } = origin
-                    && receipts.deliveries.is_empty()
                     && !message.slack_private_follow
                 {
                     Self::of(JobFinished { who, text }, &mut message.text)
@@ -431,7 +426,11 @@ impl Plan {
         }
     }
 
-    pub(super) fn take(self, mut message: InboundMessage) -> Queued {
+    pub(super) fn take(
+        self,
+        mut message: InboundMessage,
+        deliveries: Vec<crate::wake::DeliveryTicket>,
+    ) -> Queued {
         match self.voice {
             Voice::Said(Speaker::Person(ref by)) if self.post() && by == message.subject.name() => {
                 Queued::Request(message)
@@ -441,7 +440,7 @@ impl Plan {
                 message.text = by.render(&message.text);
                 Queued::Speech(message)
             }
-            Voice::Result | Voice::Fact => Queued::Notice(message),
+            Voice::Result | Voice::Fact => Queued::Notice(message, deliveries),
             Voice::Mail => Queued::Mail,
         }
     }

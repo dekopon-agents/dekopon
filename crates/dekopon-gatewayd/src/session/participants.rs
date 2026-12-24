@@ -69,6 +69,7 @@ pub(super) struct Runtime<'a, I> {
     pub table: Option<Arc<Mutex<Table>>>,
     pub spool: Arc<BrokerLeg>,
     pub live: Arc<crate::spools::Live>,
+    pub ran_command: Arc<AtomicBool>,
 }
 
 impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
@@ -115,6 +116,7 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         self.tracking.set(Stage::Command);
+        self.ran_command.store(true, Ordering::Release);
         let outcome = self.run_as(script, participant);
         self.tracking.set(Stage::Processing);
         outcome
@@ -246,7 +248,7 @@ pub(super) enum Authorized {
     },
     Preview(InboundMessage, Subject),
     Speech(InboundMessage),
-    Notice(InboundMessage),
+    Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Mail,
 }
 
@@ -500,8 +502,8 @@ async fn authorize(
     for queued in taken {
         let message = match queued {
             Queued::Request(message) => message,
-            Queued::Notice(notice) => {
-                messages.push(Authorized::Notice(notice));
+            Queued::Notice(notice, deliveries) => {
+                messages.push(Authorized::Notice(notice, deliveries));
                 continue;
             }
             Queued::Mail => {

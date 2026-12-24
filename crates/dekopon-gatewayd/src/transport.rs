@@ -178,12 +178,14 @@ impl MessageId {
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { stopped, .. } => stopped.is_cancelled(),
+            Self::Job { receipt, .. } => receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.withdrawn.is_cancelled()),
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
-            | Self::Wake { .. }
-            | Self::Job { .. } => false,
+            | Self::Wake { .. } => false,
         }
     }
 
@@ -229,6 +231,26 @@ impl MessageId {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } | Self::Subagent { .. } => None,
+        }
+    }
+
+    pub(crate) fn reminder(&self) -> Option<&str> {
+        match self {
+            Self::Wake {
+                notice,
+                origin: WakeOrigin::Scheduled,
+                ..
+            } => Some(notice),
+            Self::Wake {
+                origin: WakeOrigin::Repeat | WakeOrigin::Subscription(_) | WakeOrigin::Digest(_),
+                ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
         }
     }
 

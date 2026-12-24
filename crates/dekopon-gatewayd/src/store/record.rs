@@ -258,6 +258,25 @@ pub(crate) struct JobRow {
     pub(crate) anchor: AnchorRow,
     pub(crate) script_head: String,
     pub(crate) deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "JobPhase::is_running")]
+    pub(crate) phase: JobPhase,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum JobPhase {
+    #[default]
+    Running,
+    Ended,
+}
+
+impl JobPhase {
+    const fn is_running(&self) -> bool {
+        match self {
+            Self::Running => true,
+            Self::Ended => false,
+        }
+    }
 }
 
 pub(crate) enum Change {

@@ -6,6 +6,7 @@ use dekopon_process::JobId;
 use super::{Fired, WakeStore};
 use crate::{
     collection::Dispositions,
+    jobs::FinishedJob,
     store::{ConversationKey, JobRow, StoreFailed},
 };
 
@@ -38,17 +39,25 @@ pub(crate) struct Delivery {
     pub(crate) ticket: DeliveryTicket,
 }
 
-#[must_use = "an interrupted job is reported by admitting its notice with the ticket in its dispositions"]
+#[must_use = "an ended job is reported by admitting its notice with the ticket in its dispositions"]
 pub(crate) struct JobNotice {
-    pub(crate) row: JobRow,
+    pub(crate) report: JobReport,
     pub(crate) ticket: DeliveryTicket,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone)]
+pub(crate) enum JobReport {
+    Restored(Box<JobRow>),
+    Finished(Box<FinishedJob>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DeliveryDisposition {
     Handled,
     Orphaned,
     Rejected,
+    // The turn ran a command, so only this text may be sent again.
+    Unposted(String),
 }
 
 pub(crate) struct TickEnd {
@@ -58,6 +67,7 @@ pub(crate) struct TickEnd {
 
 pub(crate) enum TickResult {
     Rearmed,
+    Skipped,
     Fired(Box<Delivery>),
     Gone,
     Panicked,
@@ -111,6 +121,7 @@ impl Dispositions {
 
     pub(crate) async fn settle(&mut self, disposition: DeliveryDisposition) {
         for ticket in self.deliveries.drain(..) {
+            let disposition = disposition.clone();
             drop(dekopon_concurrency::offload(move || ticket.settle(disposition)).await);
         }
     }
