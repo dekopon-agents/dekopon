@@ -2261,7 +2261,7 @@ pub(crate) fn run_session_serving(
 
 pub(crate) enum Asker {
     Github(crate::transport::github::AdmissionTicket),
-    Subagent(tokio::sync::oneshot::Sender<crate::jobs::Landed>),
+    Landing(tokio::sync::oneshot::Sender<crate::jobs::Landed>),
 }
 
 impl Asker {
@@ -2273,7 +2273,7 @@ impl Asker {
                 Admit::Queued => Acked::Queued,
                 Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
             }),
-            Self::Subagent(landed) => {
+            Self::Landing(landed) => {
                 let place = match admitted {
                     Admit::Admitted(..) => Landed::NewTurn,
                     Admit::Steered => Landed::NextStep,
@@ -2642,6 +2642,8 @@ struct SessionSteers {
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
     previews: Mutex<slack_history::Previews>,
+    asker: AttestedSubject,
+    asked: Mutex<tokio::time::Instant>,
 }
 
 impl ArrivalSource for SessionSteers {
@@ -2768,6 +2770,10 @@ impl SessionSteers {
             | MessageId::Github(_)
             | MessageId::Wake { .. } => String::new(),
         };
+        if steer.subject == self.asker && person_addressed(&steer) {
+            let mut asked = self.asked.lock();
+            *asked = steer.received_at.max(*asked);
+        }
         self.tracking.absorb(steer.tracking);
         if let Some(waiting) = steer.waiting {
             self.tracking.absorb(waiting.tracking);
@@ -3037,11 +3043,6 @@ async fn session_turn(
     } else {
         None
     };
-    let followed = follow.and_then(|table| {
-        table
-            .ticket(&route.follow_key(&message.conversation), SystemTime::now())
-            .invitation()
-    });
     let mut sealed = sealed_conversation(
         runner,
         &seal_key,
@@ -3342,8 +3343,9 @@ async fn session_turn(
     // A chat thread becomes a continuation surface only after this exact sender's fresh broker
     // grant succeeds; merely mentioning the bot or putting coordinates in model text cannot claim
     // one.
-    // A followed line starts a turn only through the follow, so it gives its sender no claim.
-    if !is_follow {
+    // A followed line starts a turn only through the follow, so it gives its sender no claim, nor
+    // does a choice pressed on the question that turn asked.
+    if !is_follow && !matches!(message.message_id, MessageId::QuestionAnswer(_)) {
         claim_thread_ownership(runner, route, message).await;
     }
     let participant = leg.participant().cloned();
@@ -3805,6 +3807,8 @@ async fn session_turn(
             "session.previews",
             slack_history::Previews::for_post(message, &text),
         ),
+        asker: message.subject.clone(),
+        asked: Mutex::new("session.asked", message.received_at),
     });
     let session_steers = Arc::clone(&steers);
     let shell = ShellLimits {
@@ -4122,8 +4126,7 @@ async fn session_turn(
         .flatten();
     let answer_follow = follow_ticket
         .clone()
-        .filter(|_| person_addressed(message) && leg.is_granted(crate::follow::STAY))
-        .map(|place| crate::follow::AnswerFollow::new(place, followed));
+        .filter(|_| person_addressed(message) && leg.is_granted(crate::follow::STAY));
     let leg = if mapped_participants {
         participants::Handle::ASKER.bind(leg)
     } else {
@@ -5043,6 +5046,12 @@ async fn session_turn(
                         subject: message.subject.name().clone(),
                         room: message.slack_room_text.is_some(),
                         private_follow: message.slack_private_follow,
+                        continuation: message.thread_continuation.clone().map(|continuation| {
+                            crate::transport::ThreadContinuation {
+                                inherited: false,
+                                ..continuation
+                            }
+                        }),
                     }))
                 }
                 None => Terminal::Answered(reply.with_footer(footer)),
@@ -5170,6 +5179,7 @@ async fn session_turn(
         }
     };
     let leave_request = *leave_request.lock();
+    let left_at = tokio::time::Instant::now();
     let leave = if matches!(completed_outcome, MessageOutcome::Answered)
         && let Some(table) = runner.follow.as_ref()
         && let Some(target) = leave_request
@@ -5209,7 +5219,21 @@ async fn session_turn(
             None
         }
     };
-    let delivery = progress.terminal(terminal).await;
+    let delivery = progress.deliver(terminal).await;
+    // A reply posted during the cleanup must find the follow, and keep_reply reads it to decide
+    // whether a private thread's history opens.
+    if delivery.accepted()
+        && matches!(completed_outcome, MessageOutcome::Answered)
+        && leave_request.is_none()
+        && deferred.follows.is_empty()
+        && let Some(place) = answer_follow
+    {
+        let asked = *steers.asked.lock();
+        deferred
+            .follows
+            .extend(crate::follow::follow_answer(place, asked));
+    }
+    let delivery = progress.settle(delivery).await;
     // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
     if (answered || asked.is_some())
         && let Delivery::Undelivered { answer, .. } = &delivery
@@ -5228,15 +5252,6 @@ async fn session_turn(
     let delivered = delivery.accepted();
     if delivered {
         reply_delivered(completed_outcome);
-    }
-    // The mark comes before the reply is kept, because it decides whether a private thread's history opens.
-    if delivered
-        && matches!(completed_outcome, MessageOutcome::Answered)
-        && leave_request.is_none()
-        && deferred.follows.is_empty()
-        && let Some(answer_follow) = answer_follow
-    {
-        deferred.follows.extend(answer_follow.mark());
     }
     let accepted = progress.accepted_text();
     let interrupted = only_confirmed_text(&delivery, answered, text_answer);
@@ -5334,6 +5349,7 @@ async fn session_turn(
         if let Some((table, key, stop)) = leave {
             let index = route.route_index;
             let (transitioned, expected) = if let Some(stop) = &stop {
+                table.note_stop(&key, left_at);
                 if let Some(_exclusive) = stop.suspend(&table, &key).await {
                     let request = CancelRequest::of(message);
                     runner
@@ -5347,7 +5363,11 @@ async fn session_turn(
                     (false, Some(stop.invitation))
                 }
             } else {
-                (table.suspend(&key), None)
+                let suspended = table.suspend(&key);
+                if suspended {
+                    table.note_stop(&key, left_at);
+                }
+                (suspended, None)
             };
             if transitioned {
                 release_thread_ownership(runner, message).await;

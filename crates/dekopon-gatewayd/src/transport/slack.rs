@@ -740,6 +740,7 @@ impl SlackTransport {
             invitation,
             private_thread: posted_in == SlackChannelKind::PrivateChannel,
             received: received.clone(),
+            received_at: observed.map_or_else(tokio::time::Instant::now, |first| first.received_at),
         });
         Ok(())
     }
@@ -6131,6 +6132,7 @@ mod driver_tests {
             subject: SUBJECT.parse().unwrap(),
             room: false,
             private_follow: false,
+            continuation: None,
         };
         slack.ask(&target(), Box::new(task)).await.unwrap();
         let edit = mock.body("/api/chat.update");
@@ -6143,6 +6145,18 @@ mod driver_tests {
                 .get(&format!("{CHANNEL}:{INBOUND_TS}")),
             Some(super::question::State::Closed)
         ));
+    }
+
+    fn asker_continuation() -> crate::transport::ThreadContinuation {
+        crate::transport::ThreadContinuation {
+            claim: ThreadClaim::Slack {
+                team_id: "T0123ABC".to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                thread_ts: INBOUND_TS.to_owned(),
+                user_id: "U0ALICE".to_owned(),
+            },
+            inherited: false,
+        }
     }
 
     fn which_format() -> Box<super::question::Pending> {
@@ -6160,6 +6174,7 @@ mod driver_tests {
             subject: SUBJECT.parse().unwrap(),
             room: false,
             private_follow: false,
+            continuation: Some(asker_continuation()),
         })
     }
 
@@ -6263,6 +6278,7 @@ mod driver_tests {
                 .message
                 .unwrap_or_else(|| panic!("{case}: the press resumes the task"));
             assert!(resumed.text.contains("Selected: JSON"), "{}", resumed.text);
+            assert_eq!(resumed.thread_continuation, Some(asker_continuation()));
             assert!(press(INBOUND_TS).is_none(), "{case}: a second press");
         }
     }

@@ -22,6 +22,7 @@ pub(crate) struct Pending {
     pub subject: Subject,
     pub room: bool,
     pub private_follow: bool,
+    pub continuation: Option<crate::transport::ThreadContinuation>,
 }
 
 pub(super) enum State {
@@ -354,7 +355,7 @@ impl SlackReplier {
             asset_overflow: false,
             input_refusal: None,
             addressed: Some(true),
-            thread_continuation: None,
+            thread_continuation: task.continuation,
             liveness: Some(LivenessTarget::Slack {
                 channel_id: press.channel.clone(),
                 thread_ts: press.thread.clone().unwrap_or(press.timestamp),

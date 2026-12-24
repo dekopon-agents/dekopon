@@ -57,7 +57,7 @@ async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
 
     for (inbound, asker) in [
         (followed, None),
-        (question, Some(crate::session::Asker::Subagent(landed))),
+        (question, Some(crate::session::Asker::Landing(landed))),
     ] {
         crate::session::run_session_serving(
             Arc::clone(&runner),

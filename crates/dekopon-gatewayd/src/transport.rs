@@ -366,6 +366,7 @@ pub(crate) enum TransportEvent {
     CancelRequested(CancelRequest),
     Question(Box<slack::question::Press>),
     FollowLeave {
+        received_at: tokio::time::Instant,
         subject: Box<AttestedSubject>,
         transport: String,
         conversation: Conversation,

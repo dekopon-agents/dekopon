@@ -730,14 +730,18 @@ impl Gateway {
                                 self.dispatch_delivery(&mut sessions, *message, ticket);
                             });
                         }
-                        TransportEvent::FollowLeave { transport, conversation, subject, invitation, private_thread, received } => {
+                        TransportEvent::FollowLeave { transport, conversation, subject, invitation, private_thread, received, received_at } => {
                             let generation = self.active.load();
                             for route in generation.routes.follow_routes(&transport, &conversation) {
                                 received.in_scope(|| {
                                     if conversation.kind == ConversationKind::GroupDirectMessage || private_thread {
-                                        self.stop_group_follow(&mut controls, route, &conversation, &subject, (invitation, follow::LeaveCause::Reaction, None));
+                                        self.stop_group_follow(&mut controls, route, &conversation, &subject, (invitation, follow::LeaveCause::Reaction, received_at));
                                     } else {
-                                        self.leave_follow(&mut sessions, &mut follow_pending, route.follow_key(&conversation), route.route_index, follow::LeaveCause::Reaction);
+                                        let key = route.follow_key(&conversation);
+                                        if let Some(table) = self.runner.follow.as_ref() {
+                                            table.note_stop(&key, received_at);
+                                        }
+                                        self.leave_follow(&mut sessions, &mut follow_pending, key, route.route_index, follow::LeaveCause::Reaction);
                                     }
                                 });
                             }
@@ -875,6 +879,17 @@ impl Gateway {
             return;
         }
         if let Some(cause) = stop {
+            // A stop heard through the follow waits for its grant before it counts.
+            if !matches!(message.message_id, MessageId::Follow(..))
+                && let Some((_, route)) = route
+                && route.supports_follow(&message.conversation)
+                && let Some(table) = self.runner.follow.as_ref()
+            {
+                table.note_stop(
+                    &route.follow_key(&message.conversation),
+                    message.received_at,
+                );
+            }
             let mut banished = false;
             if !message.is_slack_group_dm()
                 && !message.slack_private_follow
@@ -1053,7 +1068,20 @@ impl Gateway {
             && let Some(table) = self.runner.follow.as_ref()
         {
             let ticket = table.ticket(&key, SystemTime::now());
-            follow_pending.hand_over(&key, ticket, &mut message);
+            follow_pending.lend(&key, ticket, &mut message);
+            let (landed, mut place) = tokio::sync::oneshot::channel();
+            self.start_session_with_ticket(
+                sessions,
+                &generation,
+                message,
+                Some(session::Asker::Landing(landed)),
+                None,
+            );
+            // Admission answers before this call returns, and a refused turn leaves the lines held.
+            if place.try_recv().is_ok() {
+                follow_pending.remove(&key);
+            }
+            return;
         }
         self.start_session(sessions, &generation, message);
     }
@@ -1175,7 +1203,7 @@ impl Gateway {
         )
     }
 
-    fn dispatch_group_stop(&self, stops: &mut JoinSet<()>, message: &InboundMessage) {
+    pub(crate) fn dispatch_group_stop(&self, stops: &mut JoinSet<()>, message: &InboundMessage) {
         if !message.is_slack_group_dm() && !message.slack_private_follow {
             return;
         }
@@ -1196,7 +1224,7 @@ impl Gateway {
                 route,
                 &message.conversation,
                 &message.subject,
-                (invitation, cause, Some(message.received_at.into_std())),
+                (invitation, cause, message.received_at),
             );
         }
     }
@@ -1207,7 +1235,7 @@ impl Gateway {
         route: &crate::routes::BoundRoute,
         conversation: &Conversation,
         subject: &dekopon_core::AttestedSubject,
-        (expected, cause, cutoff): (u64, follow::LeaveCause, Option<std::time::Instant>),
+        (expected, cause, at): (u64, follow::LeaveCause, tokio::time::Instant),
     ) {
         let Some(table) = self.runner.follow.as_ref().map(Arc::clone) else {
             return;
@@ -1227,6 +1255,10 @@ impl Gateway {
             place: StopPlace::Conversation(conversation.clone()),
             subject: subject.name().canonical(),
             via: dekopon_agent::CancelVia::StopReply,
+        };
+        let cutoff = match cause {
+            follow::LeaveCause::StopWord | follow::LeaveCause::Mute => Some(at.into_std()),
+            follow::LeaveCause::Reaction | follow::LeaveCause::Lapse => None,
         };
         let level = route.claim_level();
         let route = route.route_index;
@@ -1284,6 +1316,7 @@ impl Gateway {
                 let (reason, error) = match decision {
                     Ok(Ok(InvocationOutcome::Succeeded)) => {
                         let invitation = stop.invitation;
+                        table.note_stop(&key, at);
                         if let Some(exclusive) = stop.suspend(&table, &key).await {
                             runner.gate.cancel_invitation(&key, invitation, &request);
                             runner.jobs.cancel_invitation(&key, invitation, &request);
@@ -1508,7 +1541,7 @@ impl Gateway {
                 sessions,
                 &generation,
                 message,
-                Some(session::Asker::Subagent(landed)),
+                Some(session::Asker::Landing(landed)),
                 None,
             ),
         }

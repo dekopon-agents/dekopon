@@ -16,7 +16,7 @@ use dekopon_shell::{
     Streams,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset, UNNAMED_FILE},
@@ -71,11 +71,12 @@ fn posted(file: &PendingAsset, message: &MessageId) -> String {
     format!("[posted a file: {name}]")
 }
 
+#[derive(Clone)]
 struct Pending {
     invitation: u64,
     message: InboundMessage,
-    first: tokio::time::Instant,
-    latest: tokio::time::Instant,
+    first: Instant,
+    latest: Instant,
 }
 
 impl Pending {
@@ -108,7 +109,7 @@ impl Debounce {
         key: String,
         invitation: u64,
         mut message: InboundMessage,
-        now: tokio::time::Instant,
+        now: Instant,
     ) -> bool {
         if self
             .pending
@@ -146,20 +147,17 @@ impl Debounce {
         true
     }
 
-    pub(crate) fn hand_over(
-        &mut self,
-        key: &str,
-        ticket: FollowTicket,
-        mention: &mut InboundMessage,
-    ) {
-        let Some(pending) = self.pending.remove(key) else {
+    // The lines stay held until the caller removes them, so a turn the gate refuses doesn't lose them.
+    pub(crate) fn lend(&mut self, key: &str, ticket: FollowTicket, mention: &mut InboundMessage) {
+        let Some(pending) = self.pending.get(key) else {
             return;
         };
         // An agent that leaves by its own command suspends the ticket without clearing this entry.
         if ticket.invitation() != Some(pending.invitation) {
+            self.pending.remove(key);
             return;
         }
-        let waiting = pending.into_message();
+        let waiting = pending.clone().into_message();
         let mut copy = waiting.clone();
         if copy.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
             copy.earlier.remove(0);
@@ -172,14 +170,14 @@ impl Debounce {
         self.pending.remove(key);
     }
 
-    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         self.pending
             .values()
             .map(|pending| (pending.latest + QUIET).min(pending.first + MAX_WAIT))
             .min()
     }
 
-    pub(crate) fn due(&mut self, now: tokio::time::Instant) -> Vec<InboundMessage> {
+    pub(crate) fn due(&mut self, now: Instant) -> Vec<InboundMessage> {
         let keys: Vec<_> = self
             .pending
             .iter()
@@ -272,7 +270,15 @@ pub(crate) enum FollowError {
     Full,
     Leaving,
     Absent,
+    Stopped,
     Clock,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StayBasis {
+    Command,
+    Invitation(u64),
+    Answer { asked: Instant },
 }
 
 impl FollowError {
@@ -282,6 +288,7 @@ impl FollowError {
             Self::Full => "over-capacity",
             Self::Leaving => "leaving",
             Self::Absent => "absent",
+            Self::Stopped => "stopped",
             Self::Clock => "clock",
         }
     }
@@ -311,6 +318,7 @@ pub(crate) struct FollowTable {
     resident: Mutex<HashMap<String, Marked>>,
     written: Mutex<HashMap<String, MarkerSeq>>,
     leaving: Mutex<HashMap<String, Marked>>,
+    stops: Mutex<HashMap<String, Instant>>,
     disk: Mutex<()>,
     next_seq: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -327,6 +335,10 @@ pub(crate) struct PendingFollow {
 }
 
 impl PendingFollow {
+    fn renews(&self) -> bool {
+        self.marked.invitation != self.marked.seq
+    }
+
     pub(crate) fn write(self) {
         let table = &self.table;
         let _disk = table.disk.lock();
@@ -438,6 +450,7 @@ impl FollowTable {
             resident: Mutex::new("follow.resident", resident),
             written: Mutex::new("follow.written", written),
             leaving: Mutex::new("follow.leaving", HashMap::new()),
+            stops: Mutex::new("follow.stops", HashMap::new()),
             disk: Mutex::new("follow.disk", ()),
             #[cfg(test)]
             sweeping: AtomicBool::new(false),
@@ -581,7 +594,7 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
         route: usize,
-        expected: Option<u64>,
+        basis: StayBasis,
     ) -> Result<PendingFollow, FollowError> {
         let mut marked = self.mark(now, home)?;
         let leaving = self.leaving.lock();
@@ -589,12 +602,20 @@ impl FollowTable {
             return Err(FollowError::Leaving);
         }
         let mut resident = self.resident.lock();
-        if let Some(expected) = expected
-            && !resident.get(key).is_some_and(|entry| {
-                entry.invitation.0 == expected && millis(now) < entry.marker.until_ms
-            })
-        {
-            return Err(FollowError::Absent);
+        match basis {
+            StayBasis::Command => {}
+            StayBasis::Invitation(expected) => {
+                if !resident.get(key).is_some_and(|entry| {
+                    entry.invitation.0 == expected && millis(now) < entry.marker.until_ms
+                }) {
+                    return Err(FollowError::Absent);
+                }
+            }
+            StayBasis::Answer { asked } => {
+                if self.stops.lock().get(key).is_some_and(|at| *at >= asked) {
+                    return Err(FollowError::Stopped);
+                }
+            }
         }
         let lapsed: Vec<(String, FollowHome)> = resident
             .iter()
@@ -720,6 +741,24 @@ impl FollowTable {
         Ok(())
     }
 
+    // A stop must be noted before its follow is suspended, or an answer in between could start another.
+    pub(crate) fn note_stop(&self, key: &str, at: Instant) {
+        let mut stops = self.stops.lock();
+        if let Some(last) = stops.get_mut(key) {
+            *last = at.max(*last);
+            return;
+        }
+        if stops.len() == MAX_TICKETS
+            && let Some(oldest) = stops
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+        {
+            stops.remove(&oldest);
+        }
+        stops.insert(key.to_owned(), at);
+    }
+
     pub(crate) fn suspend(&self, key: &str) -> bool {
         self.suspend_if(key, |_| true)
     }
@@ -794,44 +833,41 @@ pub(crate) type PendingFollows = Arc<Mutex<Vec<PendingFollow>>>;
 
 pub(crate) type FollowPlace = (Arc<FollowTable>, String, FollowHome, usize);
 
-pub(crate) struct AnswerFollow {
-    place: FollowPlace,
-    // The follow this turn began under: once a stop ends that one, the answer must not start another.
-    began: Option<u64>,
-}
-
-impl AnswerFollow {
-    pub(crate) fn new(place: FollowPlace, began: Option<u64>) -> Self {
-        Self { place, began }
-    }
-
-    pub(crate) fn mark(self) -> Option<PendingFollow> {
-        let (table, key, home, route) = self.place;
-        match table.stay(&key, home, SystemTime::now(), route, self.began) {
-            Ok(pending) => {
-                tracing::info!(
-                    audit.event = "gateway.follow",
-                    operation = match self.began {
-                        Some(_) => "refreshed",
-                        None => "invited",
-                    },
-                    cause = "answer",
-                    route,
-                    "gateway.follow"
-                );
-                Some(pending)
-            }
-            Err(error) => {
-                dekopon_core::warn_event!(
-                    audit.event = "gateway.follow",
-                    operation = "refused",
-                    cause = "answer",
-                    route,
-                    reason = error.label(),
-                    "gateway.follow"
-                );
-                None
-            }
+pub(crate) fn follow_answer(
+    (table, key, home, route): FollowPlace,
+    asked: Instant,
+) -> Option<PendingFollow> {
+    match table.stay(
+        &key,
+        home,
+        SystemTime::now(),
+        route,
+        StayBasis::Answer { asked },
+    ) {
+        Ok(pending) => {
+            tracing::info!(
+                audit.event = "gateway.follow",
+                operation = if pending.renews() {
+                    "refreshed"
+                } else {
+                    "invited"
+                },
+                cause = "answer",
+                route,
+                "gateway.follow"
+            );
+            Some(pending)
+        }
+        Err(error) => {
+            dekopon_core::warn_event!(
+                audit.event = "gateway.follow",
+                operation = "refused",
+                cause = "answer",
+                route,
+                reason = error.label(),
+                "gateway.follow"
+            );
+            None
         }
     }
 }
@@ -1076,7 +1112,10 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                 home.clone(),
                 SystemTime::now(),
                 *route,
-                target.invitation().or(self.admission),
+                target
+                    .invitation()
+                    .or(self.admission)
+                    .map_or(StayBasis::Command, StayBasis::Invitation),
             ) {
                 Ok(pending) => {
                     self.pending.lock().push(pending);
@@ -1118,7 +1157,7 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
     ) -> Result<(), FollowError> {
-        self.stay(key, home, now, 0, None)?.write();
+        self.stay(key, home, now, 0, StayBasis::Command)?.write();
         Ok(())
     }
 
@@ -2041,7 +2080,9 @@ mod tests {
             lapse(&table, key, now);
         }
         let fresh = "f".repeat(64);
-        let pending = table.stay(&fresh, home(), now, 0, None).unwrap();
+        let pending = table
+            .stay(&fresh, home(), now, 0, StayBasis::Command)
+            .unwrap();
         assert!(matches!(
             table.ticket(&fresh, now),
             FollowTicket::Active { .. }
@@ -2062,8 +2103,12 @@ mod tests {
         let now = SystemTime::now();
         let key = "a".repeat(64);
         lapse(&table, &key, now);
-        let first = table.stay(&"b".repeat(64), home(), now, 0, None).unwrap();
-        let second = table.stay(&key, home(), now, 1, None).unwrap();
+        let first = table
+            .stay(&"b".repeat(64), home(), now, 0, StayBasis::Command)
+            .unwrap();
+        let second = table
+            .stay(&key, home(), now, 1, StayBasis::Command)
+            .unwrap();
         second.write();
         first.write();
         assert!(matches!(
@@ -2096,7 +2141,7 @@ mod tests {
             let (sent, stayed) = std::sync::mpsc::sync_channel(1);
             let (staying, staying_key) = (&table, &key);
             let staying = scope.spawn(move || {
-                sent.send(staying.stay(staying_key, home(), now, 0, None))
+                sent.send(staying.stay(staying_key, home(), now, 0, StayBasis::Command))
                     .unwrap()
             });
             let pending = stayed.recv_timeout(Duration::from_secs(2));

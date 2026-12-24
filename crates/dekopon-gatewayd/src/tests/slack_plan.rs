@@ -199,6 +199,7 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
         subject: message.subject.name().clone(),
         room: false,
         private_follow: false,
+        continuation: None,
     }));
     for ending in [Terminal::Answered(OutboundReply::text(ANSWER)), question] {
         let fixture = Fixture::start(SlackExperience::Classic);

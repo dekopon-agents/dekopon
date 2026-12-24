@@ -435,18 +435,26 @@ impl ProgressPolicy {
     }
 
     pub(crate) async fn terminal(&mut self, terminal: Terminal) -> Delivery {
+        let delivered = self.deliver(terminal).await;
+        self.settle(delivered).await
+    }
+
+    pub(crate) async fn deliver(&mut self, terminal: Terminal) -> Delivery {
         let Some(sender) = self.terminal.take() else {
             return Delivery::NotDelivered;
         };
         self.seal();
         let (done, wait) = oneshot::channel();
-        let mut delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
+        if sender.send(TerminalRequest { terminal, done }).is_ok() {
             dekopon_concurrency::wait("progress.terminal", wait)
                 .await
                 .unwrap_or(Delivery::NotDelivered)
         } else {
             Delivery::NotDelivered
-        };
+        }
+    }
+
+    pub(crate) async fn settle(&mut self, mut delivered: Delivery) -> Delivery {
         // The worker holds the session span; joining it lets that span end at the reply.
         if let Some(worker) = self.worker.take()
             && worker.await.is_err()
@@ -1585,7 +1593,7 @@ impl Live {
         }
     }
 
-    async fn terminal(mut self, terminal: Terminal) -> Delivery {
+    async fn terminal(&mut self, terminal: Terminal) -> Delivery {
         let terminal = match terminal {
             Terminal::Stopped(StopCause::Cancelled(_))
                 if self.visibility.defers_activity()
@@ -1630,11 +1638,13 @@ impl Live {
         self.deliver_with_status(async |live| live.finish_cards(ending).await)
             .await;
         self.finish_plan().await;
-        let delivered = self.deliver_terminal(terminal).await;
-        // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
+        self.deliver_terminal(terminal).await
+    }
+
+    // The Idle write must precede the worker's end, which admits the conversation's next turn.
+    async fn finish(mut self) {
         self.cleanup().await;
         self.coordination.finish();
-        delivered
     }
 
     async fn deliver_with_status<T>(&mut self, send: impl AsyncFnOnce(&mut Self) -> T) -> T {
@@ -2408,14 +2418,17 @@ async fn run(
             biased;
             request = &mut terminal => {
                 if let Ok(request) = request {
-                    let delivered = pending.ready(text).terminal(request.terminal).await;
-                    acknowledge(request.done, delivered);
+                    let mut surface = pending.ready(text);
+                    acknowledge(request.done, surface.terminal(request.terminal).await);
+                    surface.finish().await;
                 }
                 return;
             }
             () = cancellation.cancelled() => {
                 let by = cancellation.source().unwrap_or(CancelSource::Operator);
-                let delivered = pending.ready(text).terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
+                let mut surface = pending.ready(text);
+                let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
+                surface.finish().await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
@@ -2488,14 +2501,15 @@ async fn run_live(
             request = &mut terminal => {
                 let Ok(request) = request else { break };
                 surface.drain_plan(&mut events);
-                let delivered = surface.terminal(request.terminal).await;
-                acknowledge(request.done, delivered);
+                acknowledge(request.done, surface.terminal(request.terminal).await);
+                surface.finish().await;
                 return;
             }
             () = cancellation.cancelled() => {
                 let by = cancellation.source().unwrap_or(CancelSource::Operator);
                 surface.drain_plan(&mut events);
                 let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
+                surface.finish().await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }

@@ -45,8 +45,12 @@ impl Place {
 }
 
 fn listing(granted: &str) -> ResponseEnvelope {
+    listing_all(&[granted])
+}
+
+fn listing_all(granted: &[&str]) -> ResponseEnvelope {
     ResponseEnvelope::chat_capabilities(
-        vec![capability(granted)],
+        granted.iter().map(|id| capability(id)).collect(),
         vec!["follow".to_owned()],
         BTreeMap::new(),
         None,
@@ -66,6 +70,99 @@ fn leaves() -> [ResponseEnvelope; 2] {
     ]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Reply,
+    Cleanup,
+}
+
+struct Hold {
+    step: Step,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[derive(Default)]
+struct RoomDriver {
+    recording: RecordingDriver,
+    hold: Mutex<Option<Hold>>,
+}
+
+impl RoomDriver {
+    fn hold(
+        &self,
+        step: Step,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (go, release) = tokio::sync::oneshot::channel();
+        *self.hold.lock() = Some(Hold {
+            step,
+            entered,
+            release,
+        });
+        (reached, go)
+    }
+
+    async fn reach(&self, step: Step) {
+        let held = self.hold.lock().take_if(|hold| hold.step == step);
+        if let Some(hold) = held {
+            hold.entered.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), hold.release)
+                .await
+                .expect("the test releases the driver")
+                .unwrap();
+        }
+    }
+
+    fn replies(&self) -> Vec<String> {
+        self.recording.replies()
+    }
+}
+
+#[async_trait]
+impl ChatDriver for RoomDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        self.recording.attachments_per_reply()
+    }
+
+    async fn reply(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+    ) -> Result<(), TransportError> {
+        self.reach(Step::Reply).await;
+        ChatDriver::reply(&self.recording, target, reply).await
+    }
+
+    fn status(&self) -> Option<&dyn NativeStatus> {
+        Some(self)
+    }
+
+    fn session_status_renewal(&self) -> Option<Duration> {
+        Some(crate::transport::slack::SESSION_STATUS_RENEWAL)
+    }
+}
+
+#[async_trait]
+impl NativeStatus for RoomDriver {
+    async fn set(&self, _target: &LivenessTarget, status: Status) -> Result<(), TransportError> {
+        if status == Status::Idle {
+            self.reach(Step::Cleanup).await;
+        }
+        Ok(())
+    }
+}
+
+async fn reached(step: tokio::sync::oneshot::Receiver<()>) {
+    tokio::time::timeout(Duration::from_secs(10), step)
+        .await
+        .expect("the driver reaches the held step")
+        .unwrap();
+}
+
 struct Room {
     _broker: tempfile::TempDir,
     table: Arc<FollowTable>,
@@ -73,11 +170,12 @@ struct Room {
     running: Arc<SessionRunner>,
     gateway: Gateway,
     transport: SlackTransport,
-    driver: Arc<RecordingDriver>,
+    driver: Arc<RoomDriver>,
     models: Arc<ModelScript>,
     asked: mpsc::UnboundedReceiver<RequestEnvelope>,
     pending: Debounce,
     sessions: tokio::task::JoinSet<()>,
+    stops: tokio::task::JoinSet<()>,
 }
 
 impl Room {
@@ -93,7 +191,7 @@ impl Room {
         doc["routes"][0]["conversation"] = json!({"kind": "any"});
         doc["routes"][0]["memory"] = json!({"mode": "persistent"});
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
-            "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+            "appTokenEnv": "APP", "botTokenEnv": "BOT", "indicators": {"mode": "native"}});
         doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
             "assets": {"path": directory.join("assets")},
             "durable": {"path": directory.join("state").join("state.sqlite")}});
@@ -130,7 +228,7 @@ impl Room {
                 .insert("scientist-slack".to_owned(), ownership);
         }
         let running = Arc::new(running);
-        let driver = Arc::new(RecordingDriver::default());
+        let driver = Arc::new(RoomDriver::default());
         let gateway = Gateway::serving(
             Arc::clone(&running),
             generation,
@@ -156,11 +254,13 @@ impl Room {
             asked,
             pending: Debounce::default(),
             sessions: tokio::task::JoinSet::new(),
+            stops: tokio::task::JoinSet::new(),
         }
     }
 
     async fn hear(&mut self) -> InboundMessage {
         let message = next_message(&mut self.transport).await;
+        self.gateway.dispatch_group_stop(&mut self.stops, &message);
         self.gateway
             .dispatch(&mut self.sessions, &mut self.pending, message.clone());
         message
@@ -298,7 +398,7 @@ async fn a_tag_that_opens_a_thread_follows_that_thread_and_not_its_channel() {
 async fn a_leave_in_the_answering_turn_starts_no_follow_and_keeps_the_asker_heard() {
     for place in PLACES {
         let directory = temporary();
-        let mut responses = vec![listing(STAY)];
+        let mut responses = vec![listing_all(&[STAY, crate::follow::LEAVE])];
         responses.extend(leaves());
         responses.push(listing("cli-probe.upper"));
         let mut room = Room::open(
@@ -336,7 +436,7 @@ async fn a_leave_in_the_answering_turn_starts_no_follow_and_keeps_the_asker_hear
 async fn a_leave_in_a_followed_thread_ends_it_for_the_asker_too() {
     for place in [Place::Public, Place::Private] {
         let directory = temporary();
-        let mut responses = vec![listing(STAY), listing(STAY)];
+        let mut responses = vec![listing(STAY), listing_all(&[STAY, crate::follow::LEAVE])];
         responses.extend(leaves());
         let mut room = Room::open(
             directory.path(),
@@ -649,6 +749,7 @@ impl ChatDriver for StoppedWhileAnswering {
         _reply: OutboundReply,
     ) -> Result<(), TransportError> {
         if self.stops {
+            self.table.note_stop(&self.key, tokio::time::Instant::now());
             self.table.leave(&self.key).unwrap();
         }
         Ok(())
@@ -713,5 +814,240 @@ async fn an_answer_renews_the_follow_it_began_under_but_not_one_stopped_meanwhil
             assert_ne!(after, before, "the day starts again");
             assert_eq!(marked("refreshed"), 1);
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_posted_while_slack_is_still_being_tidied_starts_a_turn() {
+    for (place, experience) in PLACES.into_iter().flat_map(|place| {
+        [SlackExperience::Agent, SlackExperience::Classic].map(|kind| (place, kind))
+    }) {
+        let directory = temporary();
+        let mut room = Room::open(
+            directory.path(),
+            experience,
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(BOB, SECOND, "and 412?"),
+            ],
+            (0..2).map(|_| listing(STAY)).collect(),
+            ModelScript::new([answer("409."), answer("When a precondition failed.")]),
+        )
+        .await;
+        let (tidying, tidied) = room.driver.hold(Step::Cleanup);
+        room.hear().await;
+        reached(tidying).await;
+        assert_eq!(room.driver.replies(), ["409."]);
+        room.hear().await;
+        tidied.send(()).unwrap();
+        room.settle().await;
+        assert_eq!(
+            room.driver.replies(),
+            ["409.", "When a precondition failed."],
+            "{place:?} {experience:?}"
+        );
+        let prompt = room.models.prompt(1);
+        assert!(
+            prompt
+                .iter()
+                .any(|(_, line)| line.contains("409 or 412 here?")),
+            "{place:?}: {prompt:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_made_before_a_stop_is_answered_but_only_a_later_tag_follows_again() {
+    for (place, own) in [
+        (Place::Public, "<@u0botbot> and 428?"),
+        (Place::Public, "and 428?"),
+        (Place::Private, "<@u0botbot> and 428?"),
+        (Place::Private, "and 428?"),
+        (Place::Group, "<@u0botbot> and 428?"),
+    ] {
+        let directory = temporary();
+        let mut responses = vec![listing(STAY), listing(STAY)];
+        if place != Place::Public {
+            responses.push(ResponseEnvelope::invocation(
+                record_success(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        responses.extend((0..2).map(|_| listing(STAY)));
+        let mut room = Room::open(
+            directory.path(),
+            SlackExperience::Agent,
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(ALICE, SECOND, own),
+                place.reply(BOB, THIRD, "<@u0botbot> and 412?"),
+                place.reply("u0carol", FOURTH, "stop"),
+                place.reply(BOB, "1700000000.000005", "<@u0botbot> and 410?"),
+            ],
+            responses,
+            ModelScript::new(["409.", "428.", "412.", "410."].map(answer)),
+        )
+        .await;
+        let tag = room.turn().await;
+        let (replying, release) = room.driver.hold(Step::Reply);
+        room.hear().await;
+        reached(replying).await;
+        room.hear().await;
+        room.hear().await;
+        while let Some(stopped) = room.stops.join_next().await {
+            stopped.unwrap();
+        }
+        assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{place:?}");
+        release.send(()).unwrap();
+        room.settle().await;
+        assert_eq!(room.driver.replies(), ["409.", "428.", "412."], "{place:?}");
+        assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{place:?}");
+        room.turn().await;
+        assert!(room.follows(&tag), "{place:?}: a later tag invites again");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_word_with_nothing_to_stop_starts_no_follow() {
+    for (place, word) in PLACES
+        .into_iter()
+        .flat_map(|place| ["stop", "mute"].map(|word| (place, word)))
+    {
+        let directory = temporary();
+        let mut frames = vec![place.post(ALICE, ASKED, None, &format!("<@u0botbot> {word}"))];
+        let mut turns = 1;
+        if place != Place::Group {
+            frames.push(place.reply(ALICE, SECOND, word));
+            turns += 1;
+        }
+        frames.push(place.reply(ALICE, THIRD, "<@u0botbot> and 428?"));
+        let mut room = Room::open(
+            directory.path(),
+            SlackExperience::Agent,
+            frames,
+            (0..=turns).map(|_| listing(STAY)).collect(),
+            ModelScript::new((0..=turns).map(|_| answer("OK."))),
+        )
+        .await;
+        for _ in 0..turns {
+            let stop = room.turn().await;
+            assert_eq!(room.ticket(&stop), FollowTicket::Absent, "{place:?} {word}");
+        }
+        assert_eq!(room.driver.replies().len(), turns);
+        let tag = room.turn().await;
+        assert!(room.follows(&tag), "{place:?} {word}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_refused_for_lack_of_room_leaves_the_waiting_reply_its_own_turn() {
+    for text in ["so which one?", "<@u0botbot> so which one?"] {
+        let directory = temporary();
+        let place = Place::Public;
+        let mut room = Room::open(
+            directory.path(),
+            SlackExperience::Agent,
+            vec![
+                place.tag(ALICE, ASKED),
+                place.reply(BOB, SECOND, "we saw a 412 too"),
+                place.reply(ALICE, THIRD, text),
+            ],
+            (0..2).map(|_| listing(STAY)).collect(),
+            ModelScript::new([answer("409."), answer("412 then.")]),
+        )
+        .await;
+        room.turn().await;
+        let held = room.hear().await;
+        let due = room.pending.deadline();
+        assert!(due.is_some());
+        room.running.gate.resize(0);
+        room.turn().await;
+        assert_eq!(room.driver.replies(), ["409."], "{text}: refused");
+        assert_eq!(room.pending.deadline(), due, "{text}");
+        room.running.gate.resize(4);
+        room.after_the_quiet_time().await;
+        assert_eq!(room.driver.replies(), ["409.", "412 then."]);
+        assert_eq!(room.last_asker(), held.subject);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_tag_that_joins_the_running_turn_after_a_stop_follows_again() {
+    let directory = temporary();
+    let (broker, _asked) = stub_broker(directory.path(), vec![listing(STAY)]).await;
+    let models = InterruptibleModel::new([answer("412.")]);
+    let mut running =
+        Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 4)).unwrap();
+    let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+    running.follow = Some(Arc::clone(&table));
+    let running = Arc::new(running);
+    let first = owned_slack_message("<@u0botbot> 409 or 412?", false);
+    let mut route = route(model_config());
+    route.transport = first.transport.clone();
+    route.follow = true;
+    let key = route.follow_key(&first.conversation);
+    let driver = Arc::new(RecordingDriver::default());
+    let turn = |message| {
+        run_session(
+            Arc::clone(&running),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let answering = tokio::spawn(turn(first));
+    models.wait_until_entered().await;
+    table.note_stop(&key, tokio::time::Instant::now());
+    let mut again = owned_slack_message("<@u0botbot> and 412?", false);
+    again.message_id = MessageId::Native("1700000000.000009".to_owned());
+    turn(again).await;
+    answering.await.unwrap();
+    assert_eq!(models.requests(), 2);
+    assert!(table.ticket(&key, SystemTime::now()).invitation().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_after_a_pressed_choice_ends_the_followed_thread_for_the_asker_too() {
+    for leaving in [true, false] {
+        let directory = temporary();
+        let mut responses = vec![listing_all(&[STAY, crate::follow::LEAVE])];
+        let mut script = vec![answer("Bye.")];
+        if leaving {
+            responses.extend(leaves());
+            script.insert(0, script_call("follow leave"));
+        }
+        let (broker, _asked) = stub_broker(directory.path(), responses).await;
+        let mut running = Arc::into_inner(runner(broker, ModelScript::new(script), 4)).unwrap();
+        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+        running.follow = Some(Arc::clone(&table));
+        let mut pressed = owned_slack_message("Selected: 409", false);
+        pressed.message_id = MessageId::QuestionAnswer("1700000000.000009".to_owned());
+        let mut route = route(model_config());
+        route.transport = pressed.transport.clone();
+        route.follow = true;
+        let key = route.follow_key(&pressed.conversation);
+        table
+            .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        let ownership = Arc::new(RecordingThreadOwnership::default());
+        running.thread_ownership.insert(
+            pressed.transport.clone(),
+            Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
+        );
+        run_session(
+            Arc::new(running),
+            route,
+            pressed,
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(
+            table.ticket(&key, SystemTime::now()) == FollowTicket::Absent,
+            leaving
+        );
+        assert_eq!(ownership.released.lock().len(), usize::from(leaving));
+        assert!(ownership.claimed.lock().is_empty());
     }
 }

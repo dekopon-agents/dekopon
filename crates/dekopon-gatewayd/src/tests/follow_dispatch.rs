@@ -21,7 +21,10 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
     runner.follow = Some(Arc::clone(&table));
     let runner = Arc::new(runner);
-    let mut dispatcher = Dispatcher::new(&runner, &routes);
+    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(BTreeMap::from([(
+        "discord".to_owned(),
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    )]));
     let mut incoming = message("first");
     incoming.transport = "discord".into();
     incoming.conversation.kind = ConversationKind::Channel;
@@ -66,6 +69,9 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
         dispatcher.pending.deadline().is_none(),
         "an addressed message takes the waiting follow"
     );
+    while let Some(ended) = dispatcher.sessions.join_next().await {
+        ended.unwrap();
+    }
     let active = runner.gate.admit(
         routes.route(&incoming).unwrap(),
         incoming.clone(),

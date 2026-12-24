@@ -403,6 +403,7 @@ async fn slack_follow_mute_and_lapse_close_the_ticket_without_a_model_call() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_authors() {
+    let before = tokio::time::Instant::now();
     let fixture = SlackFollowFixture::new().await;
     fixture
         .table
@@ -497,6 +498,20 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
     );
     let mention = next_message(&mut transport).await;
     assert_eq!(mention.addressed, Some(true));
+    let answered = |asked| {
+        fixture.table.stay(
+            &fixture.key,
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+            0,
+            crate::follow::StayBasis::Answer { asked },
+        )
+    };
+    assert!(matches!(
+        answered(before),
+        Err(crate::follow::FollowError::Stopped)
+    ));
+    assert!(answered(mention.received_at).is_ok());
     assert_eq!(
         mention.subject,
         dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u8other").unwrap())

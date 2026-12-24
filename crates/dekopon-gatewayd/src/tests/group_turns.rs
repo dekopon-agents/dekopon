@@ -266,7 +266,8 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         until_ms: 0,
         invitation: 0,
     };
-    pending.hand_over("key", ticket, &mut later.clone());
+    pending.lend("key", ticket, &mut later.clone());
+    pending.remove("key");
     assert!(pending.deadline().is_none());
     for index in 0..1024 {
         assert!(pending.offer(index.to_string(), 0, later.clone(), first));
@@ -318,7 +319,7 @@ fn a_mention_after_a_full_batch_drops_only_the_oldest_line() {
         until_ms: 0,
         invitation: 1,
     };
-    batch.hand_over("key", ticket, &mut mention);
+    batch.lend("key", ticket, &mut mention);
     assert_eq!(mention.text, "mention");
     assert_eq!(mention.earlier.len(), crate::session::MAILBOX_CAPACITY - 1);
     for (index, line) in mention.earlier.iter().enumerate() {
