@@ -1169,9 +1169,13 @@ mod tests {
                 .with_subscriber(trace.subscriber());
             let (result, ()) = tokio::join!(call, async {
                 ready.await.unwrap();
-                while trace.field("http.status").is_none() {
-                    tokio::task::yield_now().await;
-                }
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while trace.field("http.status").is_none() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the client records the status it read");
                 cancel.send(true).unwrap();
             });
             drop(release);
@@ -1209,7 +1213,7 @@ mod tests {
                 &client,
                 &[],
                 &[],
-                &CompletionOptions::default(),
+                &CompletionOptions::default().with_prompt_cache_key("affinity-sentinel"),
                 &mut ignored,
             )
             .with_subscriber(trace.subscriber())
@@ -1225,7 +1229,9 @@ mod tests {
             ] {
                 assert_eq!(trace.field(field).as_deref(), Some(value), "{field}");
             }
-            assert!(!trace.text().contains("sk-reviewer-canary"));
+            for secret in ["sk-reviewer-canary", "affinity-sentinel"] {
+                assert!(!trace.text().contains(secret), "{secret}");
+            }
             let key = turn.model_key().unwrap();
             assert_eq!(key.reported(), Some("[REDACTED]"));
             assert!(!format!("{key:?}").contains("sk-reviewer-canary"));
@@ -2046,8 +2052,9 @@ mod tests {
     }
 
     #[test]
-    fn streamed_tool_calls_require_an_arguments_string() {
+    fn streamed_tool_calls_require_a_function_object_with_an_arguments_string() {
         for function in [
+            json!(17),
             json!({"name":"inspect_agent_config"}),
             json!({"name":"inspect_agent_config","arguments":null}),
         ] {
