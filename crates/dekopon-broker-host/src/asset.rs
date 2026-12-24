@@ -63,10 +63,10 @@ pub struct AssetInputs {
     pub sends_remaining: u8,
     pub streams: Option<dekopon_broker_protocol::Streams>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub call: crate::OpenCall,
     pub upcalls: Option<
         dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
     >,
-    pub hold: Option<crate::CommitHold>,
 }
 
 #[derive(Debug, Default)]
@@ -2257,7 +2257,6 @@ mod tests {
                 None,
                 Default::default(),
                 None,
-                None,
                 inputs,
                 Some(directory.clone()),
             ),
@@ -2383,7 +2382,7 @@ mod tests {
                 None,
                 &constraints,
                 Duration::from_secs(5),
-                None,
+                crate::CallEnd::default(),
             );
             tokio::pin!(call);
             assert!(
@@ -2431,7 +2430,7 @@ mod tests {
                 None,
                 &constraints,
                 Duration::from_secs(5),
-                None,
+                crate::CallEnd::default(),
             );
             tokio::pin!(call);
             let pause = Duration::from_millis(50);

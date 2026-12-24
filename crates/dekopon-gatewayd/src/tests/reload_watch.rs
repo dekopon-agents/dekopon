@@ -22,12 +22,7 @@ where
         Arc::new(NO_STOP_WORDS.to_vec()),
     )
     .seed_reload(task)
-    .serve(
-        receiver,
-        shutdown,
-        Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
-    )
+    .serve(receiver, shutdown, Duration::from_secs(1))
     .await
 }
 

@@ -1,4 +1,4 @@
-use dekopon_concurrency::{Backpressure, Mutex, Sender};
+use dekopon_concurrency::{Backpressure, Mutex, Refuse, Semaphore, Sender};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -14,66 +14,44 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dekopon_agent::CancelVia;
-use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
+use dekopon_agent::{BudgetLimit, CancelSource};
 use dekopon_core::base64::{Base64Display, STANDARD};
-use dekopon_core::{AttestedSubject, Subject, TraceId};
+use dekopon_core::{Subject, TraceId};
 use futures_util::future::BoxFuture;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    io::AsyncWriteExt as _,
     net::{UnixListener, UnixStream},
     sync::oneshot,
     task::JoinSet,
 };
+use tracing::Instrument as _;
+
+use self::{connection::Connection, wire::Outcome};
 
 use crate::{
     config::{LivenessMode, LivenessSettings},
+    message_status::TurnEnd,
     progress::ProgressText,
+    session::MessageOutcome,
     transport::{
-        AckToken, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatTransport,
-        InboundMessage, InboundReaction, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageId,
-        MessageRef, NativeStatus, OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget,
-        Status, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TransportError,
-        TransportEvent, TransportIdentity, TypingLease, bound_inbound, receive_span,
-        record_conversation,
+        AckToken, CancelButton, CancelPress, ChatDriver, ChatTransport, InboundReaction,
+        LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus, OutboundReply,
+        ProgressLimits, ProgressMessage, ReplyTarget, Status, SteerAck, StreamLimits, StreamedText,
+        TextStream, TransportError, TransportEvent, TransportIdentity, TypingLease,
     },
 };
 
-const MAX_LINE_BYTES: u64 = 64 * 1024;
+mod connection;
+mod upload;
+pub(crate) mod wire;
+
 const INBOUND_BUFFER: usize = 64;
 const OUTBOUND_BUFFER: usize = 16;
+const OPEN_TURNS: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPING_RENEWAL: Duration = Duration::from_secs(8);
 const TRUNCATION_MARKER: char = '…';
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocalRequest {
-    #[serde(deserialize_with = "one_form")]
-    subject: AttestedSubject,
-    #[serde(default = "default_conversation")]
-    conversation: Conversation,
-    text: Option<String>,
-    #[serde(default)]
-    stop: bool,
-}
-
-fn one_form<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<AttestedSubject, D::Error> {
-    AttestedSubject::one(Subject::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-}
-
-fn default_conversation() -> Conversation {
-    Conversation {
-        kind: ConversationKind::DirectMessage,
-        container: None,
-        id: "dev".to_owned(),
-        thread: None,
-    }
-}
 
 pub(crate) struct LocalTransport {
     name: String,
@@ -88,6 +66,7 @@ pub(crate) struct LocalTransport {
     serving: JoinSet<()>,
     boot_nonce: Option<String>,
     native: bool,
+    turns: Arc<Semaphore<Refuse>>,
 }
 
 impl LocalTransport {
@@ -112,201 +91,50 @@ impl LocalTransport {
             serving: JoinSet::new(),
             boot_nonce: None,
             native: liveness.mode == LivenessMode::Native,
+            turns: Arc::new(Semaphore::refusing("local.turns", OPEN_TURNS)),
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one connection task handles the read loop and stop presses"
-    )]
     fn serve(&self, stream: UnixStream) -> impl Future<Output = ()> + Send + 'static {
-        let connection = self.connections.fetch_add(1, Ordering::Relaxed);
-        let (outbound_send, mut outbound_receive) =
-            dekopon_concurrency::Queue::<LocalWrite>::backpressure(
-                "local.outbound",
-                OUTBOUND_BUFFER,
-            );
-
-        let name = self.name.clone();
-        let native = self.native;
-        let allowed_subjects = Arc::clone(&self.allowed_subjects);
-        let boot_nonce = self.boot_nonce.clone().unwrap_or_default();
-        let inbound = self.sender.clone();
+        let mut connection = Connection::new(self);
         let driver = Arc::clone(&self.driver);
         async move {
-            let (reader, mut writer) = stream.into_split();
-            let mut reader = BufReader::new(reader).take(MAX_LINE_BYTES);
-            let mut writes = JoinSet::new();
-            writes.spawn(async move {
-                while let Some(reply) = outbound_receive.recv().await {
-                    let accepted =
-                        writer.write_all(&reply.line).await.is_ok() && writer.flush().await.is_ok();
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "a oneshot send fails only when the writer's caller stopped \
-                                  waiting for the acknowledgement, which is the same hung-up \
-                                  caller the `accepted` check below already ends the loop for"
-                    )]
-                    let _ = reply.ack.send(accepted);
-                    if !accepted {
-                        break;
-                    }
-                }
-            });
-            driver.register(connection, outbound_send, writes);
-            let mut sequence = 0_u64;
-            loop {
-                let mut line = Vec::new();
-                reader.set_limit(MAX_LINE_BYTES);
-                match reader.read_until(b'\n', &mut line).await {
-                    Ok(0) => break,
-                    Ok(_) if !line.ends_with(b"\n") => {
-                        tracing::debug!(
-                            event = "gateway_local_request_rejected",
-                            transport = %name,
-                            reason = "line-too-long",
-                            "gateway.local.request.rejected"
-                        );
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-                let Ok(text) = std::str::from_utf8(&line) else {
-                    continue;
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let received = receive_span(ChatTransportKind::Local);
-                let Some(request) = received.in_scope(|| {
-                    serde_json::from_str::<LocalRequest>(text).ok().or_else(|| {
-                        tracing::debug!(
-                            event = "gateway_local_request_rejected",
-                            transport = %name,
-                            reason = "malformed-request",
-                            "gateway.local.request.rejected"
-                        );
-                        None
-                    })
-                }) else {
-                    continue;
-                };
-                if !allowed_subjects.contains(request.subject.name()) {
-                    let refusal = received.in_scope(|| {
-                        tracing::info!(
-                            event = "gateway_local_request_rejected",
-                            transport = %name,
-                            subject = %request.subject.name(),
-                            reason = "subject-not-allowed",
-                            "gateway.local.request.rejected"
-                        );
-                        LocalDriver::answer(
-                            "This subject is not listed in allowedSubjects.",
-                            &[],
-                            None,
-                        )
-                    });
-                    if let Err(error) = driver.emit(connection, &refusal).await {
-                        received.in_scope(|| {
-                            dekopon_core::error_event!(
-                                event: "gateway_reply_failed",
-                                class: error.category(),
-                                error: &error
-                            )
-                        });
-                        break;
-                    }
-                    continue;
-                }
-                if request.stop {
-                    if request.text.is_some() {
-                        received.in_scope(|| {
-                            tracing::debug!(
-                                event = "gateway_local_request_rejected",
-                                transport = %name,
-                                reason = "ambiguous-request",
-                                "gateway.local.request.rejected"
-                            );
-                        });
-                        continue;
-                    }
-                    let subject = request.subject.name().canonical();
-                    let press = CancelPress {
-                        target: LivenessTarget::Local { connection },
-                        subject: subject.clone(),
-                        ack: AckToken::Local,
-                    };
-                    if let Some(button) = driver.cancel_button() {
-                        #[allow(
-                            clippy::let_underscore_must_use,
-                            reason = "the only failure this emit has is a caller that hung up \
-                                      between its stop line and the acknowledgment, which the \
-                                      read loop below ends the connection for on its next pass; \
-                                      the cancellation itself is still worth delivering"
-                        )]
-                        let _ = button.ack(&press).await;
-                    }
-                    let cancelled = TransportEvent::CancelRequested(CancelRequest {
-                        transport: name.clone(),
-                        place: StopPlace::Conversation(request.conversation),
-                        subject,
-                        via: CancelVia::StopReply,
-                    });
-                    if inbound.send(cancelled).await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                let Some(text) = request.text else {
-                    received.in_scope(|| {
-                        tracing::debug!(
-                            event = "gateway_local_request_rejected",
-                            transport = %name,
-                            reason = "malformed-request",
-                            "gateway.local.request.rejected"
-                        );
-                    });
-                    continue;
-                };
-                sequence += 1;
-                let message_id = format!("{boot_nonce}-{connection}-{sequence}");
-                received.record("message.id", message_id.as_str());
-                record_conversation(&received, &request.conversation);
-                let message = InboundMessage {
-                    control_text: None,
-                    slack_private_follow: false,
-                    slack_room_text: None,
-                    trigger_instructions: None,
-                    transport: name.clone(),
-                    transport_kind: ChatTransportKind::Local,
-                    subject: request.subject,
-                    conversation: request.conversation,
-                    message_id: MessageId::Native(message_id),
-                    text: bound_inbound(&text),
-                    assets: Vec::new(),
-                    addressed: Some(true),
-                    thread_continuation: None,
-                    reply: ReplyTarget::Local { connection },
-                    liveness: native.then_some(LivenessTarget::Local { connection }),
-                    receive_span: received,
-                    received_at: tokio::time::Instant::now(),
-                    native_group: None,
-                    constituents: Vec::new(),
-                    earlier: Vec::new(),
-                    tracking: Default::default(),
-                    asset_overflow: false,
-                    input_refusal: None,
-                };
-                if inbound
-                    .send(TransportEvent::Message(Box::new(message)))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            driver.forget(connection);
+            let (reader, writer) = stream.into_split();
+            let (sender, receiver) =
+                dekopon_concurrency::Queue::backpressure("local.outbound", OUTBOUND_BUFFER);
+            let mut tasks = JoinSet::new();
+            tasks.spawn(write(writer, receiver));
+            driver.register(connection.id(), sender, tasks);
+            connection.read(reader).await;
+            driver.stop_reading(connection.id());
+        }
+    }
+}
+
+async fn write(
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    mut lines: dekopon_concurrency::Receiver<LocalWrite>,
+) {
+    while let Some(LocalWrite { line, ack }) = lines.recv().await {
+        let written = match writer.write_all(&line).await {
+            Ok(()) => writer.flush().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &written {
+            tracing::debug!(
+                event = "gateway_local_write_failed",
+                error = %error,
+                "gateway.local.write.failed"
+            );
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a oneshot send fails only when the writer's caller stopped waiting for the \
+                      acknowledgement; a failed write ends the loop below either way"
+        )]
+        let _ = ack.send(written.is_ok());
+        if written.is_err() {
+            return;
         }
     }
 }
@@ -382,7 +210,9 @@ impl Default for LocalDriver {
 struct LocalWriter {
     sender: Sender<LocalWrite, Backpressure>,
     // Shutdown aborts the readers before sessions finish sending their replies.
-    _task: JoinSet<()>,
+    tasks: JoinSet<()>,
+    open_turns: usize,
+    reading: bool,
 }
 
 struct LocalWrite {
@@ -391,10 +221,23 @@ struct LocalWrite {
 }
 
 #[derive(serde::Serialize)]
-struct AnswerLine<'a> {
-    reply: &'a str,
+struct Traced<'a, T: ?Sized> {
+    #[serde(flatten)]
+    line: &'a T,
     #[serde(rename = "traceId")]
     trace_id: TraceId,
+}
+
+#[derive(serde::Serialize)]
+struct EndingLine<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<&'a str>,
+    outcome: Outcome,
+}
+
+#[derive(serde::Serialize)]
+struct AnswerLine<'a> {
+    reply: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -438,19 +281,98 @@ impl LocalDriver {
         &self,
         connection: u64,
         sender: Sender<LocalWrite, Backpressure>,
-        task: JoinSet<()>,
+        tasks: JoinSet<()>,
     ) {
         self.connections.lock().insert(
             connection,
             LocalWriter {
                 sender,
-                _task: task,
+                tasks,
+                open_turns: 0,
+                reading: true,
             },
         );
     }
 
     fn forget(&self, connection: u64) {
         self.connections.lock().remove(&connection);
+    }
+
+    // A client that half-closed its side has sent its last request and still waits for the answer.
+    fn stop_reading(&self, connection: u64) {
+        self.release_when_idle(connection, |writer| writer.reading = false);
+    }
+
+    fn release_when_idle(&self, connection: u64, change: impl FnOnce(&mut LocalWriter)) {
+        let mut connections = self.connections.lock();
+        if let Some(writer) = connections.get_mut(&connection) {
+            change(writer);
+            if !writer.reading && writer.open_turns == 0 {
+                connections.remove(&connection);
+            }
+        }
+    }
+
+    fn watch(
+        self: &Arc<Self>,
+        connection: u64,
+        ended: oneshot::Receiver<TurnEnd>,
+        received: tracing::Span,
+    ) {
+        let driver = Arc::downgrade(self);
+        let mut connections = self.connections.lock();
+        let Some(writer) = connections.get_mut(&connection) else {
+            return;
+        };
+        while let Some(finished) = writer.tasks.try_join_next() {
+            if let Err(error) = finished {
+                dekopon_core::error_event!(
+                    event: "gateway_local_task_failed",
+                    class: dekopon_core::TaskOutcome::from_join_error(error).category()
+                );
+            }
+        }
+        writer.open_turns += 1;
+        writer.tasks.spawn(
+            async move {
+                let (outcome, reason) =
+                    match dekopon_concurrency::wait("local.turn_end", ended).await {
+                        Ok(end) => ending(end),
+                        Err(error) => {
+                            dekopon_core::warn_event!(
+                                event: "gateway_local_turn_dropped",
+                                class: "unanswered",
+                                error: &error
+                            );
+                            (
+                                Outcome::Failed,
+                                Some("The gateway let this message go without an answer."),
+                            )
+                        }
+                    };
+                let Some(driver) = driver.upgrade() else {
+                    return;
+                };
+                if let Err(error) = driver.close(connection, outcome, reason).await {
+                    tracing::debug!(
+                        event = "gateway_local_outcome_undelivered",
+                        error = %error,
+                        "gateway.local.outcome.undelivered"
+                    );
+                }
+                driver.release_when_idle(connection, |writer| writer.open_turns -= 1);
+            }
+            .instrument(received),
+        );
+    }
+
+    async fn close(
+        &self,
+        connection: u64,
+        outcome: Outcome,
+        reply: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.emit(connection, &EndingLine { reply, outcome }).await
     }
 
     #[allow(
@@ -477,7 +399,14 @@ impl LocalDriver {
                       structs above, none of which holds a non-string map key or a non-finite \
                       float, so serialization has no failure to report"
         )]
-        let line = super::compact_json(line, b"\n").map_err(|_| TransportError::Response)?;
+        let line = super::compact_json(
+            &Traced {
+                line,
+                trace_id: dekopon_agent::session_trace_parent().trace(),
+            },
+            b"\n",
+        )
+        .map_err(|_| TransportError::Response)?;
         let (ack, received) = oneshot::channel();
         let written = tokio::time::timeout(WRITE_TIMEOUT, async {
             sender
@@ -525,7 +454,6 @@ impl LocalDriver {
     ) -> AnswerLine<'a> {
         AnswerLine {
             reply: text,
-            trace_id: dekopon_agent::session_trace_parent().trace(),
             id: message,
             images: images
                 .iter()
@@ -764,6 +692,51 @@ impl CancelButton for LocalDriver {
     }
 }
 
+fn ending(end: TurnEnd) -> (Outcome, Option<&'static str>) {
+    let outcome = match end.outcome {
+        MessageOutcome::Answered => Outcome::Answered,
+        MessageOutcome::Steered => Outcome::Steered,
+        MessageOutcome::Busy => Outcome::Busy,
+        MessageOutcome::Failed
+        | MessageOutcome::ReplyFailed
+        | MessageOutcome::Declined
+        | MessageOutcome::Queued => match end.stopped_by {
+            Some(by) => stop_outcome(by),
+            None => Outcome::Failed,
+        },
+        MessageOutcome::Cancelled => end.stopped_by.map_or(Outcome::Stopped, stop_outcome),
+        MessageOutcome::Refused
+        | MessageOutcome::Unauthorized
+        | MessageOutcome::Sealed
+        | MessageOutcome::FollowInactive => Outcome::Refused,
+        MessageOutcome::Unrouted => {
+            return (
+                Outcome::Refused,
+                Some(
+                    "No route takes this conversation. Add one for this transport to the \
+                     gateway configuration, or name a conversation an existing route matches.",
+                ),
+            );
+        }
+        MessageOutcome::RouteLost => {
+            return (
+                Outcome::Refused,
+                Some("A reload removed this conversation's route before the message ran."),
+            );
+        }
+    };
+    (outcome, None)
+}
+
+const fn stop_outcome(by: CancelSource) -> Outcome {
+    match by {
+        CancelSource::User { .. } | CancelSource::Operator => Outcome::Stopped,
+        CancelSource::Budget {
+            limit: BudgetLimit::WallClock,
+        } => Outcome::TimedOut,
+    }
+}
+
 fn shown_text(text: &StreamedText) -> String {
     let mut shown = text.text.as_str().to_owned();
     if text.truncated {
@@ -873,7 +846,10 @@ mod unit_tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    use super::{LocalDriver, LocalTransport, LocalWrite, OUTBOUND_BUFFER, WRITE_TIMEOUT};
+    use super::{
+        LocalDriver, LocalTransport, LocalWrite, MessageOutcome, OUTBOUND_BUFFER, Semaphore,
+        WRITE_TIMEOUT,
+    };
     use crate::{
         config::{LivenessMode, LivenessSettings},
         progress::ProgressText,
@@ -930,9 +906,8 @@ mod unit_tests {
         let mut writes = tokio::task::JoinSet::new();
         writes.spawn(async move {
             while let Some(write) = receiver.recv().await {
-                recorded
-                    .lock()
-                    .push(serde_json::from_slice::<Value>(&write.line).expect("a JSON line"));
+                let line = serde_json::from_slice::<Value>(&write.line).expect("a JSON line");
+                recorded.lock().push(line);
                 #[allow(
                     clippy::let_underscore_must_use,
                     reason = "the acknowledgement fails only when the call under test stopped \
@@ -945,6 +920,57 @@ mod unit_tests {
         lines
     }
 
+    fn untraced(lines: &Mutex<Vec<Value>>) -> Vec<Value> {
+        let mut lines = lines.lock().clone();
+        for line in &mut lines {
+            let trace = line
+                .as_object_mut()
+                .and_then(|fields| fields.remove("traceId"))
+                .expect("every line carries its trace");
+            serde_json::from_value::<dekopon_core::TraceId>(trace).expect("a trace id");
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn a_long_connection_keeps_no_finished_watchers() {
+        let driver = Arc::new(LocalDriver::default());
+        let lines = connect(&driver, 7);
+        for sent in 1..=3 {
+            let (answer, ended) = tokio::sync::oneshot::channel();
+            answer.send(MessageOutcome::Answered.into()).unwrap();
+            driver.watch(7, ended, tracing::Span::none());
+            while driver.connections.lock()[&7].open_turns > 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(lines.lock().len(), sent);
+        }
+        assert_eq!(driver.connections.lock()[&7].tasks.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_full_gateway_refuses_before_a_file_is_sent() {
+        let directory = private_directory();
+        let path = directory.path().join("dev.sock");
+        let mut transport = transport(path.clone());
+        transport.turns = Arc::new(Semaphore::refusing("local.turns", 1));
+        let _held = transport.turns.try_acquire().unwrap();
+        transport.connect().await.unwrap();
+        let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let request = json!({"subject": SUBJECT, "files": [{"name": "a.txt", "bytes": 4}]});
+        client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(client).lines();
+        let line = tokio::select! {
+            line = lines.next_line() => line.unwrap().unwrap(),
+            event = transport.next() => panic!("a refused message was delivered: {event:?}"),
+        };
+        let line: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(line["outcome"], "busy");
+    }
+
     #[tokio::test]
     async fn steering_ack_preserves_the_local_reaction_frame() {
         let driver = LocalDriver::default();
@@ -955,7 +981,7 @@ mod unit_tests {
             .seen(&LivenessTarget::Local { connection: 7 })
             .await
             .expect("line written");
-        assert_eq!(*lines.lock(), [json!({ "reaction": true })]);
+        assert_eq!(untraced(&lines), [json!({ "reaction": true })]);
     }
 
     #[tokio::test]
@@ -964,6 +990,20 @@ mod unit_tests {
         let lines = connect(&driver, 7);
         let target = LivenessTarget::Local { connection: 7 };
         let text = streamed();
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing::Instrument as _;
+        use tracing_subscriber::prelude::*;
+
+        let (provider, _) = crate::tests::exporting_provider();
+        let _subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("local")))
+            .set_default();
+        let received =
+            crate::transport::receive_span(dekopon_broker_protocol::ChatTransportKind::Local);
+        let trace = received
+            .in_scope(dekopon_agent::current_trace_parent)
+            .unwrap()
+            .trace();
 
         driver
             .typing()
@@ -1005,19 +1045,6 @@ mod unit_tests {
             .await
             .expect("a later delta re-emits the same message");
         assert_eq!(again, streaming, "cumulative text stays in one message");
-        use opentelemetry::trace::TracerProvider as _;
-        use tracing::Instrument as _;
-        use tracing_subscriber::prelude::*;
-
-        let (provider, _) = crate::tests::exporting_provider();
-        let _subscriber = tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("local")))
-            .set_default();
-        let received = super::receive_span(dekopon_broker_protocol::ChatTransportKind::Local);
-        let trace = received
-            .in_scope(dekopon_agent::current_trace_parent)
-            .unwrap()
-            .trace();
         stream
             .finalize(&streaming, &OutboundReply::text("the answer"), 0)
             .instrument(received.clone())
@@ -1032,9 +1059,11 @@ mod unit_tests {
             .await
             .expect("the line is written");
 
-        let lines = lines.lock().clone();
+        for answered in &lines.lock()[8..] {
+            assert_eq!(answered["traceId"], json!(trace));
+        }
         assert_eq!(
-            lines,
+            untraced(&lines),
             vec![
                 json!({ "typing": true }),
                 json!({ "status": "working" }),
@@ -1044,8 +1073,8 @@ mod unit_tests {
                 json!({ "progress": { "id": "m1", "deleted": true } }),
                 json!({ "delta": { "id": "m2", "text": text.text.as_str(), "cancel": true } }),
                 json!({ "delta": { "id": "m2", "text": text.text.as_str(), "cancel": true } }),
-                json!({ "reply": "the answer", "id": "m2", "traceId": trace }),
-                json!({ "reply": "a reply", "traceId": trace }),
+                json!({ "reply": "the answer", "id": "m2" }),
+                json!({ "reply": "a reply" }),
             ]
         );
         assert_eq!(posted.target, target, "every line names its connection");
@@ -1081,7 +1110,7 @@ mod unit_tests {
             .expect("the line is written");
 
         assert_eq!(
-            lines.lock().clone(),
+            untraced(&lines),
             vec![json!({
                 "delta": {
                     "id": "m1",
@@ -1161,7 +1190,7 @@ mod unit_tests {
                 let refusal: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(
                     refusal["reply"],
-                    "This subject is not listed in allowedSubjects."
+                    "This subject is not listed in allowedSubjects. The gateway's owner can add it."
                 );
                 serde_json::from_value::<dekopon_core::TraceId>(refusal["traceId"].clone())
                     .unwrap();
@@ -1206,7 +1235,9 @@ mod unit_tests {
             panic!("a stop line is a cancel request, not a message");
         };
         assert_eq!(request.transport, "dev");
-        assert_eq!(request.place.key(), "session-7");
+        assert!(
+            matches!(&request.place, crate::transport::StopPlace::Conversation(place) if place.key() == "session-7")
+        );
         assert_eq!(request.subject, SUBJECT);
         assert_eq!(
             request.via,
@@ -1215,15 +1246,18 @@ mod unit_tests {
         );
 
         let mut lines = BufReader::new(reader).lines();
-        let acknowledgement = lines
-            .next_line()
-            .await
-            .expect("the connection stays open")
-            .expect("the acknowledgement was written");
-        assert_eq!(
-            serde_json::from_str::<Value>(&acknowledgement).expect("a JSON line"),
-            json!({ "cancel": { "acked": true } })
-        );
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            let line = lines
+                .next_line()
+                .await
+                .expect("the connection stays open")
+                .expect("every request is answered");
+            answers.push(serde_json::from_str::<Value>(&line).expect("a JSON line"));
+        }
+        assert_eq!(answers[0]["outcome"], "refused");
+        assert_eq!(answers[1]["outcome"], "refused");
+        assert_eq!(answers[2]["cancel"], json!({ "acked": true }));
     }
 
     #[tokio::test(flavor = "multi_thread")]

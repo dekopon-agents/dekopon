@@ -17,6 +17,7 @@ use dekopon_process::{
 };
 use dekopon_process::{LimitExceeded, RetainedBytes, ShellThreads, ThreadName};
 use eval::{Engine, Flow, Text, Value};
+pub(crate) use lex::Bracket;
 use parse::{Program, Refusal};
 use regex_bites::Regex;
 

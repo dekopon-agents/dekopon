@@ -5,7 +5,6 @@ use std::{
 };
 
 use dekopon_concurrency::offload;
-use dekopon_core::CallUsage;
 use dekopon_storage_host::{
     Durability, Expect, FileStat, Op, OpenOptions, QueueError, QuotaLimit, StagedFile,
     StorageEvidence, StorageHandle, StorageHostError, WorkspaceError, WorkspaceFile,
@@ -51,42 +50,6 @@ pub struct WorkspaceFileResource {
 #[derive(Debug)]
 pub struct StagedFileResource {
     staged: Option<StagedFile>,
-}
-
-#[derive(Debug)]
-pub struct CommitHold {
-    pub held: tokio::sync::oneshot::Sender<Option<CallUsage>>,
-    pub write: tokio::sync::oneshot::Receiver<dekopon_broker_protocol::HeldWrite>,
-}
-
-pub(crate) enum Settled {
-    Write(dekopon_broker_protocol::HeldWrite),
-    Gone,
-    Expired,
-}
-
-impl CommitHold {
-    pub(crate) async fn wait(self, usage: Option<CallUsage>, remaining: Duration) -> Settled {
-        if remaining.is_zero() {
-            return Settled::Expired;
-        }
-        let deadline = tokio::time::Instant::now().checked_add(remaining);
-        if self.held.send(usage).is_err() {
-            return Settled::Gone;
-        }
-        let decision = match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, self.write).await {
-                // A ready write wins Tokio's timeout race even when the deadline already passed.
-                Ok(decision) if tokio::time::Instant::now() < deadline => decision,
-                Ok(_) | Err(_) => return Settled::Expired,
-            },
-            None => self.write.await,
-        };
-        match decision {
-            Ok(write) => Settled::Write(write),
-            Err(_) => Settled::Gone,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -158,20 +121,6 @@ impl StorageState {
             Self::Active { .. } | Self::Workspace { .. } => false,
         }
     }
-    pub(crate) fn holds_commits(&self) -> bool {
-        match self {
-            Self::Workspace {
-                session, violation, ..
-            } => {
-                violation.is_none()
-                    && session
-                        .as_ref()
-                        .is_some_and(|session| session.has_commits())
-            }
-            Self::Disabled { .. } | Self::Active { .. } => false,
-        }
-    }
-
     pub(crate) const fn violation(&self) -> Option<StorageRejection> {
         match self {
             Self::Active { violation, .. } | Self::Workspace { violation, .. } => *violation,
@@ -904,12 +853,12 @@ pub(crate) fn new_table() -> ResourceTable {
 }
 
 mod current {
-    use crate::bindings::dekopon::storage0_2_0::{durable_files as durable, jsonl};
+    use crate::bindings::dekopon::storage0_2_0::durable_files as durable;
     include!("storage/namespace.rs");
 }
 
 mod legacy {
-    use crate::bindings::dekopon::storage0_1_3::{durable_files as durable, jsonl};
+    use crate::bindings::dekopon::storage0_1_3::durable_files as durable;
     include!("storage/namespace.rs");
 }
 
@@ -929,7 +878,7 @@ mod tests {
 
     use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
     use dekopon_storage_host::{
-        GrantContinuity, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
+        OpenOptions, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
     };
 
     use super::StorageState;
@@ -941,32 +890,12 @@ mod tests {
             "storage-probe".parse().expect("provider"),
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
-            StorageScope::PrivateConversation,
+            StorageScope::SharedConversation,
             "provider-test".parse().expect("agent"),
-            "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
             "slack",
             "probe-transport",
             "c0123abc",
             "c0123abc:1712345678.000100",
-            GrantContinuity::Relaxed,
-        )
-    }
-
-    fn jsonl_request(invocation: &str, access: StorageAccess) -> StorageGrantRequest {
-        StorageGrantRequest::new(
-            invocation.parse().expect("invocation"),
-            "memory.chat.record".parse().expect("capability"),
-            "memory-chat".parse().expect("provider"),
-            StorageInterface::Jsonl,
-            access,
-            StorageScope::PrivateConversation,
-            "provider-test".parse().expect("agent"),
-            "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
-            "slack",
-            "probe-transport",
-            "c0123abc",
-            "c0123abc:1712345678.000100",
-            GrantContinuity::Relaxed,
         )
     }
 
@@ -1024,14 +953,21 @@ mod tests {
         )
         .expect("host");
         let mut transaction = host
-            .begin(
-                host.grant(jsonl_request("drain-budget", StorageAccess::ReadWrite))
-                    .expect("grant"),
-            )
+            .begin(host.grant(request("drain-budget")).expect("grant"))
             .expect("transaction");
+        let file = transaction
+            .vfs_open(
+                "turns.db",
+                OpenOptions {
+                    write: true,
+                    create: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .expect("open");
         transaction
-            .jsonl_append("turns.jsonl", 0, br#"{"provisional":true}"#)
-            .expect("provisional append");
+            .vfs_write_at(file, 0, b"provisional")
+            .expect("provisional write");
         let mut state = StorageState::active(transaction);
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         assert!(
@@ -1059,21 +995,24 @@ mod tests {
 
         let mut reader = host
             .begin(
-                host.grant(jsonl_request("drain-budget-read", StorageAccess::ReadOnly))
+                host.grant(request("drain-budget-read"))
                     .expect("read grant"),
             )
             .expect("reader");
-        let expected = b"{\"provisional\":true}\n";
+        let file = reader
+            .vfs_open(
+                "turns.db",
+                OpenOptions {
+                    read: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .expect("persisted file");
         assert_eq!(
-            reader.jsonl_size("turns.jsonl").expect("persisted size"),
-            expected.len() as u64
+            reader.vfs_read_at(file, 0, 1024).expect("persisted bytes"),
+            b"provisional"
         );
-        let chunk = reader
-            .jsonl_read_chunk("turns.jsonl", 0, 1024)
-            .expect("persisted record");
-        assert_eq!(chunk.bytes, expected);
-        assert_eq!(chunk.next_offset, expected.len() as u64);
-        assert!(chunk.eof);
+        reader.vfs_close(file).expect("close");
         reader.finish_read().expect("finish reader");
     }
 
@@ -1143,36 +1082,16 @@ mod workspace_tests {
     use dekopon_capability::{
         ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
     };
-    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest, StorageHost, StorageLimits};
+    use dekopon_storage_host::{StorageGrantRequest, StorageHost, StorageLimits};
     use wasmtime::component::Resource;
 
-    use super::{CommitHold, Settled, StorageState, Transaction, ws};
-    use crate::bindings::dekopon::storage0_2_0::jsonl;
+    use super::{StorageState, Transaction, ws};
+    use crate::bindings::dekopon::storage0_2_0::durable_files;
     use crate::{
         BrokerHostLimits, BrokerHostOptions, Runtime, StorageRejection, StoreState,
         clock::ClockState, http::HttpState, settings::SettingsState,
     };
     use ws::{Host as _, HostStagedFile as _};
-
-    #[tokio::test(start_paused = true)]
-    async fn a_ready_commit_loses_to_an_elapsed_hold_deadline() {
-        use dekopon_broker_protocol::HeldWrite;
-        use tokio::sync::oneshot;
-
-        let (held, signal) = oneshot::channel();
-        let (send, write) = oneshot::channel();
-        let remaining = Duration::from_secs(1);
-        let settlement = CommitHold { held, write }.wait(None, remaining);
-        tokio::pin!(settlement);
-        tokio::select! {
-            biased;
-            _ = &mut settlement => panic!("the hold settled without a decision"),
-            signal = signal => assert_eq!(signal.unwrap(), None),
-        }
-        tokio::time::advance(remaining).await;
-        send.send(HeldWrite::Commit).unwrap();
-        assert!(matches!(settlement.await, Settled::Expired));
-    }
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -1203,12 +1122,10 @@ mod workspace_tests {
                 access,
                 StorageScope::SharedConversation,
                 "ergo".parse().expect("agent"),
-                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                 "slack",
                 "scientist-slack",
                 "c0cdh8pfhkk",
                 "unused",
-                GrantContinuity::Relaxed,
             )
             .with_workspace(
                 ConversationLevel::Thread,
@@ -1290,7 +1207,7 @@ mod workspace_tests {
         let mut violated = fixture.state(StorageAccess::ReadWrite);
         commit(&mut violated, "f", b"violated").await;
         assert!(
-            jsonl::Host::size(&mut violated, "turns.jsonl".to_owned())
+            durable_files::Host::stat(&mut violated, "turns.db".to_owned())
                 .await
                 .expect("host")
                 .is_err()

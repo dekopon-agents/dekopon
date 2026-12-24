@@ -6,6 +6,7 @@ mod nested;
 use depth::Depth;
 use nested::Construct;
 mod refusal;
+mod unexpanded;
 use refusal::{Found, TooDeep};
 pub(crate) use refusal::{ParseError, Refusal};
 
@@ -215,6 +216,35 @@ impl<'a> Parser<'a> {
                 .last()
                 .map_or(self.start_line, |token| token.line),
         }
+    }
+
+    fn as_written(&mut self) -> String {
+        let source = self.source;
+        self.peek()
+            .and_then(|token| source.get(token.offset..token.end))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn refuse_braces(&mut self, word: &Word) -> Result<(), ParseError> {
+        if !unexpanded::has_brace_expansion(word) {
+            return Ok(());
+        }
+        let refusal = Refusal::BraceExpansion {
+            word: self.as_written(),
+        };
+        Err(ParseError::refused(self.line(), refusal))
+    }
+
+    fn refuse_expansions(&mut self, word: &Word) -> Result<(), ParseError> {
+        self.refuse_braces(word)?;
+        if !unexpanded::is_file_pattern(word) {
+            return Ok(());
+        }
+        let refusal = Refusal::FilePattern {
+            word: self.as_written(),
+        };
+        Err(ParseError::refused(self.line(), refusal))
     }
 
     fn skip_newlines(&mut self) {
@@ -463,6 +493,7 @@ impl<'a> Parser<'a> {
 
         let mut words = Vec::new();
         while let Some(TokenKind::Word(word)) = self.peek_kind().cloned() {
+            self.refuse_expansions(&word)?;
             self.position += 1;
             words.push(word);
         }
@@ -734,6 +765,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError::refused(line, Refusal::ExpectedRedirectBuffer));
                     };
                     let word = word.clone();
+                    self.refuse_braces(&word)?;
                     self.position += 1;
                     self.lex_position = after;
                     redirects.push(Redirect {
@@ -780,7 +812,10 @@ impl<'a> Parser<'a> {
             self.lex_position = Position::List;
             let line = self.line();
             match self.peek_kind().cloned() {
-                Some(TokenKind::Word(word)) => items.push(ListItem::Plain(word)),
+                Some(TokenKind::Word(word)) => {
+                    self.refuse_expansions(&word)?;
+                    items.push(ListItem::Plain(word));
+                }
                 Some(TokenKind::KeyedItem(item)) => items.push(item),
                 Some(TokenKind::Newline) => {}
                 Some(TokenKind::RightParen) => {
@@ -812,6 +847,7 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek_kind().cloned() {
                 Some(TokenKind::Word(word)) => {
+                    self.refuse_braces(&word)?;
                     self.position += 1;
                     self.lex_position = Position::Argument;
                     words.push(word);
@@ -1535,7 +1571,7 @@ mod tests {
                 Word {
                     parts: vec![WordPart::Parameter(crate::ast::Parameter::Named {
                         name: "x".to_owned(),
-                        indices: vec![],
+                        index: None,
                         length: false,
                         modifier: crate::ast::Modifier::Default {
                             colon: true,
@@ -1559,7 +1595,7 @@ mod tests {
                     parts: vec![WordPart::DoubleQuoted(vec![WordPart::Parameter(
                         crate::ast::Parameter::Named {
                             name: "x".to_owned(),
-                            indices: vec![],
+                            index: None,
                             length: false,
                             modifier: crate::ast::Modifier::Default {
                                 colon: true,
@@ -1920,7 +1956,7 @@ mod tests {
             .as_ref()
             .and_then(crate::ast::HereDocument::body)
             .expect("a here-document");
-        assert_eq!(body.as_literal(), Some("{\"a\": 1}"));
+        assert_eq!(body.as_literal(), Some("{\"a\": 1}\n"));
     }
 
     #[test]

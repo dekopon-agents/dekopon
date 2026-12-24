@@ -44,7 +44,6 @@ const MAX_SEAL_BYTES: u64 = 4096;
 const WHATSAPP_MEDIA_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MovedThrough {
     through: String,
 }
@@ -127,13 +126,13 @@ impl RecallFailure {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 struct Seal {
     at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct FollowMarker {
     pub at_ms: u64,
     pub until_ms: u64,
@@ -390,8 +389,10 @@ impl Journal {
         journal.agent_bytes = limits.agent_bytes;
         journal.max_bytes_per_agent = limits.max_bytes_per_agent;
         journal.reset_legacy_files()?;
-        let mut boot = journal.recover_crashed_load()?;
-        boot.reset = boot.reset.saturating_add(journal.expire(now)?);
+        let mut boot = Boot {
+            reset: journal.expire(now)?,
+            ..Boot::default()
+        };
         journal.enforce_caps()?;
         journal.load_files(queue, &mut boot)?;
         Ok((journal, boot))
@@ -481,37 +482,37 @@ impl Journal {
     ) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
         *self.assets.lock() = Some(std::sync::Arc::downgrade(assets));
-        self.sync_assets()
-    }
-
-    fn finish_pending_assets(&self, stem: &str, next_id: u64) -> Result<(), JournalError> {
-        self.sync_assets()?;
-        if let Some(assets) = self
-            .assets
-            .lock()
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            assets
-                .lock()
-                .finish_pending(stem, next_id)
-                .map_err(blob_error)?;
-        }
-        Ok(())
-    }
-
-    fn sync_assets(&self) -> Result<(), JournalError> {
-        let Some(assets) = self
-            .assets
-            .lock()
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        else {
-            return Ok(());
-        };
         let mut references = HashSet::new();
         self.visit_headers(|stem, header| references.extend(header.stored_keys(stem)))?;
         assets.lock().reconcile(&references).map_err(blob_error)
+    }
+
+    fn attached_assets(&self) -> Option<Arc<Mutex<crate::asset::Retention>>> {
+        self.assets
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
+    fn asset_references(&self, stem: &str) -> Result<HashSet<StoredKey>, JournalError> {
+        Ok(self
+            .record_snapshot(stem, true)?
+            .iter()
+            .flat_map(|snapshot| &snapshot.records)
+            .flat_map(|head| head.header.stored_keys(stem))
+            .collect())
+    }
+
+    fn finish_pending_assets(&self, stem: &str, next_id: u64) -> Result<(), JournalError> {
+        let Some(assets) = self.attached_assets() else {
+            return Ok(());
+        };
+        let references = HashMap::from([(stem.to_owned(), self.asset_references(stem)?)]);
+        let mut assets = assets.lock();
+        assets
+            .reconcile_conversations(references)
+            .and_then(|()| assets.finish_pending(stem, next_id))
+            .map_err(blob_error)
     }
 
     fn visit_headers(
@@ -547,7 +548,7 @@ impl Journal {
 
     pub fn seal(&self, stem: &str, at: SystemTime) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
+        let _assets = AssetSync::of(self, stem);
         let path = self.seal_path(stem);
         let temporary = path.with_extension("sealed.tmp");
         let mut file = OpenOptions::new()
@@ -705,6 +706,7 @@ impl Journal {
             let seal = match notice {
                 PreviousTurn::TimedOut => None,
                 PreviousTurn::Stopped { .. }
+                | PreviousTurn::StoppedPartway { .. }
                 | PreviousTurn::Refused { .. }
                 | PreviousTurn::Unconfirmed { .. } => seal_ms,
             };
@@ -760,7 +762,7 @@ impl Journal {
 
     pub(crate) fn reset(&self, corrupt: CorruptStem) {
         let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
+        let _assets = AssetSync::of(self, &corrupt.0);
         remove(&self.path(&corrupt.0));
         *self.markers.lock() = None;
         dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
@@ -783,7 +785,7 @@ impl Journal {
         entry: &Entry<'_>,
     ) -> Result<Option<records::Header>, AppendError> {
         let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
+        let _assets = AssetSync::of(self, stem);
         let path = self.path(stem);
         let next_record_id = match File::open(&path) {
             Ok(file) => match walk::window(file, NonZeroUsize::MIN) {
@@ -851,13 +853,7 @@ impl Journal {
             result
         })?;
         self.retain_spools(header.spools());
-        // Ownership transfers before fallible scans can encounter another corrupt journal file.
-        if let Some(assets) = self
-            .assets
-            .lock()
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        {
+        if let Some(assets) = self.attached_assets() {
             assets.lock().retain_record(header.stored_keys(stem));
         }
         let sync = || {
@@ -890,10 +886,10 @@ impl Journal {
     ) {
         let mut retired = Vec::new();
         let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
+        let mut assets = AssetSync::of(self, stem);
         let maintained = (|| -> Result<(), JournalError> {
             // File mtimes are wall-clock, so the directory sweep never runs on a caller's clock.
-            let _reset = self.sweep(SystemTime::now(), false, &mut retired)?;
+            let _reset = self.sweep(SystemTime::now(), false, &mut assets, &mut retired)?;
             let path = self.path(stem);
             let horizon = millis(now).saturating_sub(duration_millis(self.age_for(stem)));
             match sweep_file(&path, horizon) {
@@ -909,9 +905,11 @@ impl Journal {
                 Err(error) => return Err(error),
             }
             if let Some((agent, _)) = stem.split_once('/') {
-                self.enforce_agent_cap(agent, requeue, &mut retired)?;
+                self.enforce_agent_cap(agent, requeue, &mut assets, &mut retired)?;
             }
-            self.finish_pending_assets(stem, next_asset_id)
+            self.finish_pending_assets(stem, next_asset_id)?;
+            assets.changed.remove(stem);
+            Ok(())
         })();
         if let Err(error) = maintained {
             dekopon_core::warn_event!(
@@ -931,7 +929,7 @@ impl Journal {
     ) -> Result<BTreeSet<TurnId>, JournalError> {
         let mut retired = Vec::new();
         let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
+        let _assets = AssetSync::of(self, stem);
         let path = self.path(stem);
         match records::scan_path(&path) {
             Ok(snapshot) => {
@@ -961,13 +959,13 @@ impl Journal {
     fn enforce_caps(&self) -> Result<(), JournalError> {
         let mut retired = Vec::new();
         let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
+        let mut assets = AssetSync::new(self);
         for entry in fs::read_dir(&self.dir)? {
             let path = entry?.path();
             if is_agent_directory(&path)?
                 && let Some(agent) = path.file_name().and_then(|name| name.to_str())
             {
-                self.enforce_agent_cap(agent, &mut |_replacement| {}, &mut retired)?;
+                self.enforce_agent_cap(agent, &mut |_replacement| {}, &mut assets, &mut retired)?;
             }
         }
         Ok(())
@@ -978,6 +976,7 @@ impl Journal {
         &self,
         agent: &str,
         requeue: &mut dyn FnMut(Replacement),
+        assets: &mut AssetSync<'_>,
         retired: &mut Vec<Stored>,
     ) -> Result<(), JournalError> {
         let limit = self.agent_cap(agent);
@@ -1004,6 +1003,7 @@ impl Journal {
             let snapshot = match records::scan_path(path) {
                 Ok(snapshot) => snapshot,
                 Err(JournalError::Corrupt) => {
+                    assets.changed.insert(agent_stem(agent, path));
                     remove(path);
                     total = total.saturating_sub(*size);
                     continue;
@@ -1031,11 +1031,12 @@ impl Journal {
         }
         for (index, ids) in cut {
             let path = &files[index].0;
+            let stem = agent_stem(agent, path);
+            assets.changed.insert(stem.clone());
             let rewritten = records::rewrite_path(path, |header| !ids.contains(&header.id))?;
             self.retire(&rewritten.spools, Reason::AgentCap, retired);
             expired(&rewritten.evicted, Expiry::AgentCap);
-            let file = path.file_stem().unwrap_or_default().to_string_lossy();
-            requeue(rewritten.replacement(&format!("{agent}/{file}")));
+            requeue(rewritten.replacement(&stem));
             if rewritten.survivors == 0 {
                 remove(path);
             }
@@ -1079,7 +1080,7 @@ impl Journal {
     fn expire(&self, now: SystemTime) -> Result<u32, JournalError> {
         let mut retired = Vec::new();
         let _lock = self.lock.lock();
-        self.sweep(now, true, &mut retired)
+        self.sweep(now, true, &mut AssetSync::new(self), &mut retired)
     }
 
     // Follow markers expire by their lifecycle deadline, not the journal window's file mtime.
@@ -1087,6 +1088,7 @@ impl Journal {
         &self,
         now: SystemTime,
         records: bool,
+        assets: &mut AssetSync<'_>,
         retired: &mut Vec<Stored>,
     ) -> Result<u32, JournalError> {
         let mut reset = 0_u32;
@@ -1096,6 +1098,7 @@ impl Journal {
             let entry = entry?;
             let path = entry.path();
             if is_agent_directory(&path)? {
+                let agent = path.file_name().unwrap_or_default().to_string_lossy();
                 for file in fs::read_dir(&path)? {
                     let file = file?;
                     let file_path = file.path();
@@ -1114,6 +1117,7 @@ impl Journal {
                         continue;
                     }
                     if expired_file()? {
+                        assets.changed.insert(agent_stem(&agent, &file_path));
                         let mut evicted = Vec::new();
                         let mut spools = Vec::new();
                         match records::scan_path(&file_path) {
@@ -1132,13 +1136,10 @@ impl Journal {
                             expired(&evicted, Expiry::FileAge);
                         }
                     } else if records {
-                        let stem = format!(
-                            "{}/{}",
-                            path.file_name().unwrap_or_default().to_string_lossy(),
-                            file_path.file_stem().unwrap_or_default().to_string_lossy()
-                        );
+                        let stem = agent_stem(&agent, &file_path);
                         let horizon =
                             millis(now).saturating_sub(duration_millis(self.age_for(&stem)));
+                        assets.changed.insert(stem);
                         match sweep_file(&file_path, horizon) {
                             Ok(rewritten) => {
                                 self.retire(&rewritten.spools, Reason::RecordAge, retired);
@@ -1216,17 +1217,61 @@ fn reset_file(path: &Path) -> NonZeroU64 {
     NonZeroU64::MIN
 }
 
-struct AssetSync<'a>(&'a Journal);
+// Dropped while its holder still has the writer lock, so nothing else can change these files.
+struct AssetSync<'a> {
+    journal: &'a Journal,
+    changed: BTreeSet<String>,
+}
+
+impl<'a> AssetSync<'a> {
+    fn new(journal: &'a Journal) -> Self {
+        Self {
+            journal,
+            changed: BTreeSet::new(),
+        }
+    }
+
+    fn of(journal: &'a Journal, stem: &str) -> Self {
+        Self {
+            journal,
+            changed: BTreeSet::from([stem.to_owned()]),
+        }
+    }
+}
+
 impl Drop for AssetSync<'_> {
     fn drop(&mut self) {
-        if let Err(error) = self.0.sync_assets() {
+        let failed = |error: JournalError| {
             dekopon_core::warn_event!(
                 event: "gateway_asset_reclaim_failed",
                 class: error.label(),
                 error: &error
             );
+        };
+        let Some(assets) = self.journal.attached_assets() else {
+            return;
+        };
+        let mut conversations = HashMap::new();
+        for stem in std::mem::take(&mut self.changed) {
+            match self.journal.asset_references(&stem) {
+                Ok(references) => {
+                    conversations.insert(stem, references);
+                }
+                Err(error) => failed(error),
+            }
+        }
+        if conversations.is_empty() {
+            return;
+        }
+        if let Err(error) = assets.lock().reconcile_conversations(conversations) {
+            failed(blob_error(error));
         }
     }
+}
+
+fn agent_stem(agent: &str, path: &Path) -> String {
+    let file = path.file_stem().unwrap_or_default().to_string_lossy();
+    format!("{agent}/{file}")
 }
 
 fn is_agent_directory(path: &Path) -> io::Result<bool> {

@@ -9,6 +9,7 @@ pub const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 
 const MAX_COMMAND_WORD_CHARS: usize = 32;
 const MAX_NOTE_CHARS: usize = 100;
+const MAX_STEP_COMMAND_CHARS: usize = 150;
 const NOTE_FORMAT_CHARACTERS: &[char] = &[
     '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}',
     '\u{202d}', '\u{202e}', '\u{2060}', '\u{2061}', '\u{2062}', '\u{2063}', '\u{2064}', '\u{2066}',
@@ -58,6 +59,14 @@ pub enum ProgressEvent {
         outcome: ToolOutcome,
         duration: Duration,
     },
+    // One call of the shell tool, whatever its script runs.
+    StepStarted {
+        doing: Option<ProgressNote>,
+        command: Option<StepCommand>,
+    },
+    StepFinished {
+        outcome: StepOutcome,
+    },
     Attachment {
         index: u32,
         media_type: String,
@@ -100,6 +109,48 @@ impl CommandWord {
     }
 }
 
+// Unlike a note it keeps `<`, `>` and `@`, so a driver escapes it wherever the chat reads markup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepCommand(String);
+
+impl StepCommand {
+    #[must_use]
+    pub fn of(script: &str) -> Option<Self> {
+        let mut lines = script
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        let first = lines.find(|line| !line.starts_with('#'))?;
+        let more = lines.count();
+        let mut shown: String = first
+            .chars()
+            .take(MAX_STEP_COMMAND_CHARS)
+            .map(|character| {
+                if character.is_control() {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect();
+        if first.chars().nth(MAX_STEP_COMMAND_CHARS).is_some() {
+            shown.pop();
+            shown.push('…');
+        }
+        match more {
+            0 => {}
+            1 => shown.push_str(" +1 line"),
+            more => shown.push_str(&format!(" +{more} lines")),
+        }
+        Some(Self(shown))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgressNote(String);
 
@@ -107,6 +158,11 @@ impl ProgressNote {
     pub(crate) fn new(raw: &str) -> Option<Self> {
         let note = Self::cleaned(raw);
         (!note.0.is_empty()).then_some(note)
+    }
+
+    #[must_use]
+    pub fn checklist(&self) -> Option<&str> {
+        self.0.strip_prefix("plan: ")
     }
 
     #[must_use]
@@ -171,6 +227,38 @@ impl ToolOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Finished,
+    Stopped,
+    TimedOut,
+    Refused,
+}
+
+impl StepOutcome {
+    pub(crate) fn of(exit: dekopon_process::ExitCode, stopped: bool) -> Self {
+        if stopped || exit == dekopon_process::ExitCode::CANCELLED {
+            Self::Stopped
+        } else if exit == dekopon_process::ExitCode::TIMEOUT {
+            Self::TimedOut
+        } else if exit == dekopon_process::ExitCode::DENIED {
+            Self::Refused
+        } else {
+            Self::Finished
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::Stopped => "stopped",
+            Self::TimedOut => "timed-out",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureClass {
     StepBudget,
     Model,
@@ -191,9 +279,13 @@ impl FailureClass {
     pub fn of(error: &PromptError) -> Option<Self> {
         match error {
             PromptError::Cancelled
-            | PromptError::Model(InferenceError::Cancelled | InferenceError::OverBudget(_)) => None,
+            | PromptError::Model(InferenceError::Cancelled | InferenceError::OverBudget(_))
+            | PromptError::OutOfTokens(_)
+            | PromptError::OutOfTime { .. } => None,
             PromptError::MaxSteps { .. } => Some(Self::StepBudget),
-            PromptError::ZeroSteps => Some(Self::Internal),
+            PromptError::ZeroSteps | PromptError::Model(InferenceError::Unsaved(_)) => {
+                Some(Self::Internal)
+            }
             PromptError::Model(_)
             | PromptError::UnknownTool(_)
             | PromptError::TooManyToolCalls { .. }
@@ -238,6 +330,7 @@ pub enum CancelVia {
     NativeStop,
     Button,
     StopReply,
+    MainBox,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,14 +356,37 @@ pub trait ProgressSink: Send + Sync {
     fn child_started(&self, _model: &str) {}
 
     fn child_answered(&self, _upstream: &str) {}
+
+    fn helper_model(&self, _duration: Duration) {}
+
+    fn tools_done(&self) {}
 }
 
 #[cfg(test)]
 mod tests {
     use dekopon_model::error::InferenceError;
 
-    use super::{CommandWord, FailureClass, MAX_COMMAND_WORD_CHARS, ProgressNote};
+    use super::{CommandWord, FailureClass, MAX_COMMAND_WORD_CHARS, ProgressNote, StepCommand};
     use crate::prompt::PromptError;
+
+    #[test]
+    fn a_step_shows_its_first_command_as_written_and_counts_the_lines_after_it() {
+        let whole = "x".repeat(150);
+        let cut = format!("{}…", "x".repeat(149));
+        for (script, shown) in [
+            ("gh pr view 12", Some("gh pr view 12")),
+            ("rg '<@U123>' `pwd`\n", Some("rg '<@U123>' `pwd`")),
+            ("rg\ta", Some("rg a")),
+            ("\n# why\n  ls -l\n\ncat a\n", Some("ls -l +1 line")),
+            ("a\nb\nc\nd", Some("a +3 lines")),
+            (&whole, Some(whole.as_str())),
+            (&"x".repeat(400), Some(cut.as_str())),
+            ("# nothing\n\n", None),
+        ] {
+            let command = StepCommand::of(script);
+            assert_eq!(command.as_ref().map(StepCommand::as_str), shown);
+        }
+    }
 
     #[test]
     fn a_note_deletes_mention_and_markdown_delimiters() {

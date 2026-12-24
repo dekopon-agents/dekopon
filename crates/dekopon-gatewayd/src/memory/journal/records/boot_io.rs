@@ -37,10 +37,8 @@ fn a_journal_that_cannot_be_appended_fails_boot_and_survives_the_next_one() {
     let failed = boot(dir.path());
     chmod(&path, 0o600);
     assert!(matches!(failed, Err(JournalError::Io { .. })));
-    assert!(!dir.path().join("loading.marker").exists());
     let (journal, boot) = boot(dir.path()).unwrap();
     assert_eq!(boot.reset, 0);
-    assert_eq!(boot.crashed_files, 0);
     assert_eq!(boot.requeued, 1);
     let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
     assert_eq!(snapshot.records.len(), 1);
@@ -61,10 +59,8 @@ fn an_unreadable_journal_fails_boot_and_is_kept() {
     }
     assert!(matches!(failed, Err(JournalError::Io { .. })));
     assert!(kept);
-    assert!(!dir.path().join("loading.marker").exists());
     let (_journal, boot) = boot(dir.path()).unwrap();
     assert_eq!(boot.reset, 0);
-    assert_eq!(boot.crashed_files, 0);
 }
 
 #[test]
@@ -82,10 +78,8 @@ fn a_partial_boot_append_is_truncated_before_boot_fails() {
     let failed = boot(dir.path());
     assert!(matches!(failed, Err(JournalError::Io { .. })));
     assert_eq!(fs::metadata(&path).unwrap().len(), length);
-    assert!(!dir.path().join("loading.marker").exists());
     let (journal, boot) = boot(dir.path()).unwrap();
     assert_eq!(boot.reset, 0);
-    assert_eq!(boot.crashed_files, 0);
     assert_eq!(boot.requeued, 1);
     let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
     assert_eq!(snapshot.records[0].header.summaries[0], Slot::Queued);
@@ -116,5 +110,4 @@ fn an_attachment_with_more_summaries_than_parts_is_reset_at_boot() {
     assert_eq!(boot.reset, 1);
     assert!(boot.tasks.is_empty());
     assert!(!path.exists());
-    assert!(!dir.path().join("loading.marker").exists());
 }
