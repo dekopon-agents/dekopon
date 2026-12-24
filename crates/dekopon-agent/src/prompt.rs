@@ -2472,7 +2472,7 @@ then `[exit code: N]`.
 
 - `a & b & wait` runs slow, independent commands concurrently and prints what each wrote. \
 Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.
-- Provider `--help` pages are below, or run `<word> --help`. \
+- Provider `--help` pages: below, or run `<word> --help`. \
 `cap --list` prints granted capability IDs. Report refusals. Grants cannot escalate.
 - Files: an unquoted `chat-asset:N` word hands that file to a command: \
 `asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
