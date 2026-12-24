@@ -5,9 +5,11 @@ use dekopon_process::pipe::CHUNK_BYTES;
 use regex_bites::Regex;
 
 use crate::{
-    builtins::{Builtin, CommandFailure, parse_flags},
+    builtins::{Builtin, CommandFailure, awk::Bracket, parse_flags},
     limits::Budget,
 };
+
+use super::basic::{Basic, Plain};
 
 const BLANKS: [char; 2] = [' ', '\t'];
 const SEPARATORS: [char; 4] = [' ', '\t', ';', '\n'];
@@ -392,7 +394,7 @@ struct Substitution {
 #[derive(Clone, Debug)]
 enum Matcher {
     Literal { needle: String, ignore_case: bool },
-    Extended(Regex),
+    Regex(Regex),
 }
 
 impl Substitution {
@@ -416,7 +418,7 @@ impl Substitution {
         let Some((pattern, replacement, flags)) = split_unescaped(characters.as_str(), delimiter)
         else {
             return Err(CommandFailure::usage(format!(
-                "sed: {script:?} must be formatted as s{delimiter}pattern{delimiter}replacement{delimiter}flags"
+                "sed: {script:?} must be formatted as s{delimiter}pattern{delimiter}replacement{delimiter}flags; a `[` in the pattern runs to its `]`, so write `\\[` for the character itself"
             )));
         };
 
@@ -447,24 +449,27 @@ impl Substitution {
             ));
         }
 
-        // Without the extended flag, a bare caret or dollar sign in the pattern is rejected as an
-        // error instead of matched literally, because real sed reads them as anchors and a silent
-        // literal match would leave input unchanged with no warning.
         let matcher = if extended {
-            Matcher::Extended(super::extended_pattern("sed", &pattern, ignore_case)?)
+            Matcher::Regex(super::extended_pattern("sed", &pattern, ignore_case)?)
         } else {
-            if pattern.starts_with('^') || super::ends_with_anchor(&pattern) {
-                return Err(CommandFailure::usage(format!(
-                    "sed: {pattern:?} anchors with `^`/`$`, which this substitution does not support without `-E`; match the literal text, use `-E` for a real regular expression, or use `grep` for anchored selection"
-                )));
-            }
-            Matcher::Literal {
-                needle: if ignore_case {
-                    super::literal_pattern("sed", &pattern)?.to_lowercase()
-                } else {
-                    super::literal_pattern("sed", &pattern)?
+            let Basic { extended, plain } =
+                super::basic_pattern("sed", &pattern, ignore_case, &mut 0)?;
+            match plain {
+                Some(Plain {
+                    needle,
+                    anchored_start: false,
+                    anchored_end: false,
+                }) => Matcher::Literal {
+                    needle: if ignore_case {
+                        needle.to_lowercase()
+                    } else {
+                        needle
+                    },
+                    ignore_case,
                 },
-                ignore_case,
+                Some(_) | None => {
+                    Matcher::Regex(super::basic_regex("sed", &pattern, &extended, ignore_case)?)
+                }
             }
         };
         // An ampersand in the replacement text is rejected rather than treated as a literal
@@ -527,7 +532,7 @@ impl Substitution {
         visit: impl FnMut(Range<usize>, &mut Budget) -> Result<bool, CommandFailure>,
     ) -> Result<(), CommandFailure> {
         match &self.matcher {
-            Matcher::Extended(regex) => visit_each(
+            Matcher::Regex(regex) => visit_each(
                 regex
                     .find_iter(line)
                     .map(|found| found.start()..found.end()),
@@ -662,9 +667,10 @@ fn split_unescaped(body: &str, delimiter: char) -> Option<(String, String, &str)
     let mut pattern = String::new();
     let mut replacement = String::new();
     let mut in_pattern = true;
-    let mut characters = body.char_indices();
+    let mut bracket = Bracket::Outside;
+    let mut characters = body.char_indices().peekable();
     while let Some((at, character)) = characters.next() {
-        if character == delimiter {
+        if character == delimiter && bracket == Bracket::Outside {
             if !in_pattern {
                 return Some((pattern, replacement, &body[at + delimiter.len_utf8()..]));
             }
@@ -676,12 +682,26 @@ fn split_unescaped(body: &str, delimiter: char) -> Option<(String, String, &str)
         } else {
             &mut replacement
         };
-        if character != '\\' {
+        let next = characters.peek().map(|(_, next)| *next);
+        if in_pattern && bracket.starts_class(character, next) {
+            field.push(character);
+            if let Some((_, marker)) = characters.next() {
+                field.push(marker);
+                bracket = Bracket::Class(marker);
+            }
+            continue;
+        }
+        if in_pattern {
+            bracket.character(character, false);
+        }
+        let in_bracket = bracket != Bracket::Outside;
+        if character != '\\' || (in_bracket && !next.is_some_and(|next| "\\ntrfva".contains(next)))
+        {
             field.push(character);
             continue;
         }
         match characters.next() {
-            Some((_, escaped)) if escaped == delimiter => {
+            Some((_, escaped)) if escaped == delimiter && !in_bracket => {
                 if !in_pattern {
                     field.push('\\');
                 }
@@ -689,6 +709,10 @@ fn split_unescaped(body: &str, delimiter: char) -> Option<(String, String, &str)
             }
             Some((_, 'n')) => field.push('\n'),
             Some((_, 't')) => field.push('\t'),
+            Some((_, 'r')) => field.push('\r'),
+            Some((_, 'f')) => field.push('\x0c'),
+            Some((_, 'v')) => field.push('\x0b'),
+            Some((_, 'a')) => field.push('\x07'),
             Some((_, other)) => {
                 field.push('\\');
                 field.push(other);
@@ -980,38 +1004,54 @@ mod tests {
     }
 
     #[test]
-    fn regex_syntax_and_anchors_are_rejected_rather_than_silently_literal() {
-        for script in [
-            "s/^ *//",
-            "s/[0-9]*//g",
-            "s/^foo/bar/",
-            "s/foo$/bar/",
-            "s/a|b/x/",
-            "s/x/[&]/",
-        ] {
-            let failure = Script::parse(script, false).expect_err(script);
-            let message = format!("{failure:?}");
-            assert!(
-                message.contains("literal text")
-                    || message.contains("anchors")
-                    || message.contains("matched text"),
-                "{script}: {message}"
-            );
-        }
-        assert_eq!(
-            sed(&[r"s/\[x\]/y/"], json!("a [x] b")).value,
-            json!("a y b")
-        );
+    fn an_ampersand_in_a_replacement_is_refused_unless_escaped() {
+        assert_refused(&["s/x/[&]/"], "matched text");
         assert_eq!(sed(&[r"s/x/a\&b/"], json!("x")).value, json!("a&b"));
     }
 
     #[test]
-    fn an_escaped_dollar_is_substituted_rather_than_rejected_as_an_anchor() {
+    fn delimiters_and_escapes_in_a_pattern_split_as_gnu_sed_splits_them() {
+        // Each row is what GNU sed 4.10 prints.
+        for (script, input, expected) in [
+            ("s/[^/]*$//", "a/b/c\n", "a/b/\n"),
+            (r"s/[\/]/X/g", "a\\/b\n", "aXXb\n"),
+            (r"s/[\]/X/g", "a\\]b\n", "aX]b\n"),
+            (r"s/[\\n]/X/g", "\\n\n", "XX\n"),
+            ("s/[]/]/X/g", "a]b\n", "aXb\n"),
+            ("s/[^]/]/X/g", "a/b\n", "X/X\n"),
+            ("s/[[:alpha:]/]/X/g", "a/1:b\n", "XX1:X\n"),
+            (r"s/\[/X/", "a[b\n", "aXb\n"),
+            (r"s/[\t]/X/g", "at\t\\\n", "atX\\\n"),
+            (r"s/\r$//", "a\r\n", "a\n"),
+            (r"s/$/\r/", "a\n", "a\r\n"),
+            (r"s|a\|b|X|", "a|b\n", "X\n"),
+            (r"s+a\+b+X+", "a+b\n", "X\n"),
+            (r"s.a\.b.X.", "axb\n", "X\n"),
+            ("s/x*/-/g", "abc\n", "-a-b-c-\n"),
+            ("s/^ *//", "  a b\n", "a b\n"),
+            ("s/^a/X/g", "aaa\n", "Xaa\n"),
+            ("s/a$/X/", "aaa\n", "aaX\n"),
+        ] {
+            assert_eq!(
+                std::str::from_utf8(&sed_bytes(&[script], input.as_bytes())),
+                Ok(expected),
+                "{script}"
+            );
+        }
+        assert_eq!(sed_bytes(&["-E", "s/[^/]+$//"], b"a/b/c\n"), b"a/b/\n");
+        assert_refused(&["s/[/X/"], r"write `\[` for the character itself");
+    }
+
+    #[test]
+    fn an_escaped_dollar_is_text_and_a_bare_one_an_anchor() {
         assert_eq!(
             sed(&[r"s/price\$/cost/"], json!("the price$ line")).value,
             json!("the cost line")
         );
-        assert!(Script::parse(r"s/price\\$/x/", false).is_err());
+        assert_eq!(
+            sed(&[r"s/price\\$/cost/"], json!(r"the price\")).value,
+            json!("the cost")
+        );
     }
 
     #[test]
@@ -1059,13 +1099,6 @@ mod tests {
             );
         }
         assert!(Script::parse(r"s/a/\\1/", true).is_ok());
-    }
-
-    #[test]
-    fn without_the_e_flag_a_regex_is_still_refused_by_name() {
-        let failure =
-            run_test(Builtin::Sed, &["s/^ *//"], json!("  x")).expect_err("literal by default");
-        assert!(format!("{failure:?}").contains("anchors"), "{failure:?}");
     }
 
     #[test]
