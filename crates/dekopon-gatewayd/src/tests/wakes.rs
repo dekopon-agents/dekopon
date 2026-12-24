@@ -57,7 +57,6 @@ pub(super) fn wake_store_with_horizon(directory: &Path, horizon: Duration) -> Ar
 fn wake_bounds(horizon: Duration) -> WakeBounds {
     worker_executable();
     WakeBounds {
-        max_per_subject: 4,
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
         min_interval: Duration::from_secs(1),
@@ -854,6 +853,31 @@ fn pending_wakes_survive_a_restart() {
         ["first", "second"]
     );
     assert_eq!(once(&store, "third", now), WakeId(3));
+}
+
+#[test]
+fn one_person_can_have_more_than_twenty_pending_reminders() {
+    let directory = temporary();
+    let now = SystemTime::now();
+    let store = restored_wakes(directory.path(), WakeBounds::default());
+    let set: Vec<_> = (1..=21)
+        .map(|number| once(&store, &format!("reminder {number}"), now))
+        .collect();
+    let listed = |store: &WakeStore| -> Vec<_> {
+        store
+            .list(anchor().subject(), now)
+            .into_iter()
+            .map(|wake| match wake {
+                ListedWake::Ahead(summary) => summary.id,
+                ListedWake::WaitingItsTurn { id, .. } => panic!("wake {id} isn't due"),
+            })
+            .collect()
+    };
+    assert_eq!(listed(&store), set);
+    drop(store);
+
+    let restored = restored_wakes(directory.path(), WakeBounds::default());
+    assert_eq!(listed(&restored), set);
 }
 
 #[test]
