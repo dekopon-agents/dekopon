@@ -1,6 +1,4 @@
 {
-  "dekopon-agent:example:compare_models:crates/dekopon-agent/examples/compare_models.rs": 0.0,
-  "dekopon-agent:example:script_tool_eval:crates/dekopon-agent/examples/script_tool_eval.rs": 0.51,
   "dekopon-agent:lib:dekopon_agent:crates/dekopon-agent/src/lib.rs": 1.1,
   "dekopon-agent:test:compare_models:crates/dekopon-agent/tests/compare_models.rs": 0.02,
   "dekopon-broker-host:lib:dekopon_broker_host:crates/dekopon-broker-host/src/lib.rs": 3.64,
