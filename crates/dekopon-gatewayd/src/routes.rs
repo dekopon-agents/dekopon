@@ -98,6 +98,12 @@ impl BoundRoute {
         })
     }
 
+    pub(crate) fn lists(&self, event: GithubEvent) -> bool {
+        self.github_events
+            .as_ref()
+            .is_some_and(|events| events.contains(&event))
+    }
+
     pub(crate) fn supports_follow(&self, conversation: &Conversation) -> bool {
         self.follow && conversation.kind != dekopon_broker_protocol::ConversationKind::DirectMessage
     }
@@ -375,12 +381,7 @@ impl RoutingTable {
     ) -> Option<&BoundRoute> {
         self.find(transport, conversation, subject)
             .map(|(_, route)| route)
-            .filter(|route| {
-                route
-                    .github_events
-                    .as_ref()
-                    .is_some_and(|events| events.contains(&event))
-            })
+            .filter(|route| route.lists(event))
     }
 
     pub fn route(&self, message: &InboundMessage) -> Option<&BoundRoute> {

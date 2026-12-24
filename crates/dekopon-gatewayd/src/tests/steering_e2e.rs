@@ -473,7 +473,7 @@ async fn the_pending_message_past_capacity_gets_busy_with_the_mailbox_cause() {
         )
         .await;
     }
-    assert_eq!(driver.replies(), [BUSY_REPLY]);
+    assert_eq!(driver.replies(), [CAPACITY_REPLY]);
     let events = capture.events();
     let admission = events
         .iter()
@@ -494,7 +494,7 @@ async fn the_pending_message_past_capacity_gets_busy_with_the_mailbox_cause() {
     ));
     models.release();
     finish_run(held).await;
-    assert_eq!(driver.replies(), [BUSY_REPLY, "finished"]);
+    assert_eq!(driver.replies(), [CAPACITY_REPLY, "finished"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

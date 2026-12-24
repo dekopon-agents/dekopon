@@ -964,11 +964,12 @@ async fn a_turn_refused_for_lack_of_room_leaves_the_waiting_reply_its_own_turn()
         assert!(due.is_some());
         room.running.gate.resize(0);
         room.turn().await;
-        assert_eq!(room.driver.replies(), ["409."], "{text}: refused");
+        let refusal = crate::session::CAPACITY_REPLY;
+        assert_eq!(room.driver.replies(), ["409.", refusal], "{text}");
         assert_eq!(room.pending.deadline(), due, "{text}");
         room.running.gate.resize(4);
         room.after_the_quiet_time().await;
-        assert_eq!(room.driver.replies(), ["409.", "412 then."]);
+        assert_eq!(room.driver.replies(), ["409.", refusal, "412 then."]);
         assert_eq!(room.last_asker(), held.subject);
     }
 }
@@ -1049,5 +1050,28 @@ async fn a_leave_after_a_pressed_choice_ends_the_followed_thread_for_the_asker_t
         );
         assert_eq!(ownership.released.lock().len(), usize::from(leaving));
         assert!(ownership.claimed.lock().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bystanders_stop_during_the_first_turn_keeps_its_answer_from_starting_a_follow() {
+    for place in PLACES {
+        let directory = temporary();
+        let mut room = Room::open(
+            directory.path(),
+            SlackExperience::Agent,
+            vec![place.tag(ALICE, ASKED), place.reply(BOB, SECOND, "stop")],
+            vec![listing(STAY)],
+            ModelScript::new([answer("409.")]),
+        )
+        .await;
+        let (replying, release) = room.driver.hold(Step::Reply);
+        let tag = room.hear().await;
+        reached(replying).await;
+        room.hear().await;
+        release.send(()).unwrap();
+        room.settle().await;
+        assert_eq!(room.driver.replies(), ["409."], "{place:?}");
+        assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{place:?}");
     }
 }

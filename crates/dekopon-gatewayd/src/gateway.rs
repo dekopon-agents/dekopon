@@ -13,7 +13,9 @@ use dekopon_broker_protocol::{
     InvocationRequest, InvokeAssets, Trigger, UpcallExit, gateway_control::ServingConfig,
 };
 use dekopon_concurrency::offload;
-use dekopon_core::{MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain};
+use dekopon_core::{
+    MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain, github::GithubBatch,
+};
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
 use dekopon_model_token_governor::Metering;
 use sha2::{Digest, Sha256};
@@ -773,6 +775,7 @@ impl Gateway {
         if let Some(store) = &self.runner.wakes {
             store.stop_checks();
         }
+        self.runner.gate.close_line();
         drop(wake_query);
         let deadline = tokio::time::Instant::now() + grace;
         let reply_budget = (grace / 5).min(Duration::from_secs(5));
@@ -959,7 +962,7 @@ impl Gateway {
             message.tracking.finished(MessageOutcome::Unrouted);
             return;
         };
-        if !addressed && message.trigger_instructions.is_some() && route.trigger.is_none() {
+        if !addressed && trigger_removed(route, &message) {
             session::record_admission(&message, "ignored", 0, Some("trigger-removed"));
             return;
         }
@@ -1408,14 +1411,15 @@ impl Gateway {
             )
             && store.matches_subscription(&route.agent, batch.lead())
         {
-            let Some(permit) = self
-                .runner
-                .gate
-                .admit_probe((message.transport.clone(), message.conversation.key()))
-            else {
+            let Ok(mut waiting) = self.runner.gate.wait_for_subscription_check() else {
                 session::record_admission(&message, "busy", 0, Some("subscription-admission"));
                 ticket.answer(transport::github::Acked::Busy);
                 return;
+            };
+            let ticket = if waiting.has_place() {
+                ticket
+            } else {
+                ticket.queued()
             };
             let runner = Arc::clone(&self.runner);
             let active = Arc::clone(&self.active);
@@ -1427,6 +1431,10 @@ impl Gateway {
             let receipt = message.receive_span.clone();
             let span = receipt.clone();
             sessions.spawn(async move {
+                if waiting.subscription_check().await.is_err() {
+                    session::record_admission(&message, "busy", 0, Some("subscription-admission"));
+                    return;
+                }
                 match session::connect(&runner, &route, &message).await {
                     Ok(leg) => drop(leg),
                     Err(error) => {
@@ -1464,7 +1472,7 @@ impl Gateway {
                         return;
                     }
                 };
-                drop(permit);
+                drop(waiting);
                 if !delivery.matched && closed
                 {
                     session::record_admission(&message, "ignored", 0, None);
@@ -1598,7 +1606,7 @@ impl Gateway {
             (generation.serving(self.calls.as_ref()), asker, delivery),
             move |message, _| {
                 let generation = active.load();
-                let route = generation.routes.route(message)?;
+                let route = current_route(&generation, message)?;
                 Some((route.clone(), generation.serving(calls.as_ref())))
             },
         ));
@@ -1703,6 +1711,38 @@ fn persist_follow_leave(
     }
 }
 
+fn trigger_removed(route: &crate::routes::BoundRoute, message: &InboundMessage) -> bool {
+    message.trigger_instructions.is_some() && route.trigger.is_none()
+}
+
+// A reload may have stopped listing what a waiting message was admitted for.
+fn current_route<'a>(
+    generation: &'a ServingGeneration,
+    message: &mut InboundMessage,
+) -> Option<&'a crate::routes::BoundRoute> {
+    let route = generation.routes.route(message)?;
+    if message.addressed != Some(true) && trigger_removed(route, message) {
+        session::record_admission(message, "ignored", 0, Some("trigger-removed"));
+        return None;
+    }
+    let MessageId::Github(batch) = &message.message_id else {
+        return Some(route);
+    };
+    let (listed, removed): (Vec<_>, Vec<_>) = batch
+        .events()
+        .iter()
+        .cloned()
+        .partition(|event| route.lists(event.event));
+    let Ok(removed) = GithubBatch::from_events(removed) else {
+        return Some(route);
+    };
+    message.message_id = MessageId::Github(Box::new(removed));
+    session::record_admission(message, "ignored", 0, Some("event-removed"));
+    let listed = GithubBatch::from_events(listed).ok()?;
+    message.message_id = MessageId::Github(Box::new(listed));
+    Some(route)
+}
+
 fn answers(generation: &ServingGeneration, message: &InboundMessage) -> bool {
     let agent = match &message.message_id {
         MessageId::Job { agent, .. } | MessageId::Subagent { agent, .. } => agent,
@@ -1723,14 +1763,14 @@ async fn run_routed_delivery(
     active: Arc<ArcSwap<ServingGeneration>>,
     drivers: Arc<BTreeMap<String, Arc<dyn ChatDriver>>>,
     calls: Option<Arc<LiveCalls>>,
-    message: InboundMessage,
+    mut message: InboundMessage,
     (ticket, delivery): (
         Option<transport::github::AdmissionTicket>,
         Option<wake::DeliveryTicket>,
     ),
 ) {
     let generation = active.load_full();
-    let Some(route) = generation.routes.route(&message).cloned() else {
+    let Some(route) = current_route(&generation, &mut message).cloned() else {
         session::record_admission(&message, "ignored", 0, Some("route-lost"));
         if let Some(ticket) = ticket {
             ticket.answer(transport::github::Acked::Ignored);
@@ -1754,7 +1794,7 @@ async fn run_routed_delivery(
         (serving, ticket.map(session::Asker::Github), delivery),
         move |message, _| {
             let generation = active.load();
-            let route = generation.routes.route(message)?;
+            let route = current_route(&generation, message)?;
             (!wake::space_wake(message) || route.agent == agent).then_some(())?;
             Some((route.clone(), generation.serving(calls.as_ref())))
         },
