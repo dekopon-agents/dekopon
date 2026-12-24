@@ -40,7 +40,7 @@ impl GrantDigest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RetirementTold {
     pub grant: GrantDigest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +66,7 @@ pub(crate) struct TurnRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RoomMessage {
     pub author: dekopon_core::Subject,
     pub message_id: String,
@@ -74,7 +74,7 @@ pub(crate) struct RoomMessage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct AssetRow {
     pub id: u64,
     pub at_ms: u64,
@@ -87,7 +87,7 @@ pub(crate) struct AssetRow {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SummaryPlan {
     pub model: String,
     pub parts: Vec<NonZeroU32>,
@@ -128,14 +128,12 @@ impl Slot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SummaryError {
     pub kind: SummaryFailure,
     pub detail: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) enum SummaryFailure {
     Timeout,
     Refused,
@@ -166,7 +164,6 @@ impl SummaryFailure {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct ArrivedAsset {
     pub item: u32,
     pub number: AssetNumber,
@@ -200,7 +197,7 @@ impl Subject {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SlotLine {
     pub at_ms: u64,
     pub record: RecordId,
@@ -283,7 +280,7 @@ mod io_kind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PinLine {
     pub at_ms: u64,
     pub record: RecordId,
@@ -293,7 +290,7 @@ pub(crate) struct PinLine {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ChoiceLine {
     pub at_ms: u64,
     pub record: RecordId,
