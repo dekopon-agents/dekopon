@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use tracing::Span;
 
-use super::{Observation, SlackReplier, SlackTransport, arrival, canonical_timestamp};
+use super::{Observation, SlackReplier, SlackTransport, Unresolved, arrival, canonical_timestamp};
 use crate::transport::{
     InboundMessage, MessageId, ReplyTarget, SlackRoomText, TransportError, TransportEvent,
     bound_inbound, record_conversation,
@@ -154,17 +154,17 @@ impl<'a> Reaction<'a> {
 }
 
 impl SlackTransport {
-    pub(super) async fn human_reactor(&self, user: &str) -> bool {
+    pub(super) async fn human_reactor(&self, user: &str) -> Result<bool, Unresolved> {
         let reactor = match self.replier.lookup("users.info", &[("user", user)]).await {
             Ok(body) => body,
             Err(error) => {
                 tracing::debug!(event = "gateway_slack_reaction_ignored", cause = "user-unresolved", %error, "gateway.slack.reaction.ignored");
-                return false;
+                return Err(Unresolved);
             }
         };
-        reactor["user"]["id"].as_str() == Some(user)
+        Ok(reactor["user"]["id"].as_str() == Some(user)
             && reactor["user"]["is_bot"].as_bool() == Some(false)
-            && reactor["user"]["is_app_user"].as_bool() != Some(true)
+            && reactor["user"]["is_app_user"].as_bool() != Some(true))
     }
 
     pub(super) async fn answer_reaction(
@@ -211,7 +211,7 @@ impl SlackTransport {
         match gesture {
             Gesture::Leave => return Ok(()),
             Gesture::Rate(name) => {
-                if self.human_reactor(user).await {
+                if self.human_reactor(user).await == Ok(true) {
                     self.seen.insert(key);
                     tracing::info!(
                         target: "dekopon_gatewayd::audit",
@@ -245,7 +245,7 @@ impl SlackTransport {
         else {
             return Ok(());
         };
-        if !route.accepts_reaction(&turn.agent) || !self.human_reactor(user).await {
+        if !route.accepts_reaction(&turn.agent) || self.human_reactor(user).await != Ok(true) {
             return Ok(());
         }
         self.seen.insert(key);

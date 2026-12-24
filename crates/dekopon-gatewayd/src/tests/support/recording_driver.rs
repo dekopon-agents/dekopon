@@ -291,6 +291,10 @@ pub(crate) struct RecordingThreadOwnership {
 }
 
 impl ThreadOwnership for RecordingThreadOwnership {
+    fn owns(&self, claim: &ThreadClaim) -> bool {
+        self.claimed.lock().contains(claim)
+    }
+
     fn claim(&self, claim: ThreadClaim) {
         self.claimed.lock().push(claim);
     }

@@ -480,6 +480,28 @@ impl FollowTable {
         result.map_err(|StoreFailed| FollowError::Store)
     }
 
+    pub(crate) fn commit_following(
+        &self,
+        store: &DurableStore,
+        key: &str,
+        conversation: ConversationKey,
+        mut changes: Vec<(ConversationKey, Change)>,
+    ) -> Result<(), StoreFailed> {
+        // A leave erases its marker under this lock, so none is written back after it.
+        let _disk = self.disk.lock();
+        let marker = self
+            .resident
+            .lock()
+            .get(key)
+            .map(|marked| marked.marker)
+            .filter(|marker| millis(SystemTime::now()) < marker.until_ms);
+        if let Some(marker) = marker {
+            let key = key.to_owned();
+            changes.push((conversation, Change::Follow(FollowRow { key, marker })));
+        }
+        store.commit(changes)
+    }
+
     fn mark(&self, now: SystemTime, home: FollowHome) -> Result<Marked, FollowError> {
         let at_ms = millis(now);
         let until_ms = at_ms

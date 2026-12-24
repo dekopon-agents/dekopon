@@ -16,10 +16,11 @@ use tokio::{
 
 use crate::{
     collection::disposition,
+    follow::FollowTable,
     store::{Change, ConversationKey, DurableStore, MessageRow, SavedId, StoreFailed, millis},
     transport::{
-        CancelRequest, InboundMessage, MessageId, OwnerStop, TransportError, TransportEvent,
-        github, receive_span, slack::question::Press,
+        CancelRequest, InboundMessage, MessageId, OwnerStop, ThreadClaim, ThreadOwnership,
+        TransportError, TransportEvent, github, receive_span, slack::question::Press,
     },
 };
 
@@ -441,7 +442,8 @@ impl Restart {
     }
 
     pub(crate) fn held(&self) -> usize {
-        self.waiting.lock().held.len()
+        let waiting = self.waiting.lock();
+        waiting.held.iter().map(|held| held.rows.len()).sum()
     }
 
     pub(crate) fn take_dropped(&self) -> Vec<Held> {
@@ -488,6 +490,7 @@ impl Restart {
         &self,
         saving: &Saving,
         message: InboundMessage,
+        listening: Listening,
     ) -> Result<(), Unsaved> {
         let Ok(transport) = message.transport.parse::<TransportId>() else {
             return Err(Unsaved::NoOriginal);
@@ -515,8 +518,9 @@ impl Restart {
             ));
             rows.push((key.clone(), id));
         }
+        let store = Arc::clone(&saving.store);
         saving
-            .commit(changes)
+            .within(offloaded(move || listening.commit(&store, key, changes)))
             .await
             .map_err(|StoreFailed| Unsaved::Store)?;
         self.waiting.lock().held.push(Held { rows, message });
@@ -528,13 +532,39 @@ pub(crate) async fn forget(
     store: &Arc<DurableStore>,
     rows: impl IntoIterator<Item = Row>,
 ) -> Result<(), StoreFailed> {
-    commit(store, removals(rows)).await
+    let removals = rows
+        .into_iter()
+        .map(|(key, id)| (key, Change::RemoveMessage(id)))
+        .collect();
+    let store = Arc::clone(store);
+    offloaded(move || store.commit(removals)).await
 }
 
-fn removals(rows: impl IntoIterator<Item = Row>) -> Vec<(ConversationKey, Change)> {
-    rows.into_iter()
-        .map(|(key, id)| (key, Change::RemoveMessage(id)))
-        .collect()
+// A oneShot route keeps these in memory only, and without them the next start would drop a saved
+// line that nobody addressed to the agent.
+#[derive(Default)]
+pub(crate) struct Listening {
+    pub(crate) follow: Option<(Arc<FollowTable>, String)>,
+    pub(crate) ownership: Option<(Arc<dyn ThreadOwnership>, ThreadClaim)>,
+}
+
+impl Listening {
+    fn commit(
+        self,
+        store: &DurableStore,
+        key: ConversationKey,
+        mut changes: Vec<(ConversationKey, Change)>,
+    ) -> Result<(), StoreFailed> {
+        if let Some((ownership, claim)) = self.ownership
+            && ownership.owns(&claim)
+        {
+            changes.push((key.clone(), Change::Claim(claim)));
+        }
+        match self.follow {
+            Some((table, follow)) => table.commit_following(store, &follow, key, changes),
+            None => store.commit(changes),
+        }
+    }
 }
 
 pub(crate) struct Saving {
@@ -543,8 +573,11 @@ pub(crate) struct Saving {
 }
 
 impl Saving {
-    async fn commit(&self, changes: Vec<(ConversationKey, Change)>) -> Result<(), StoreFailed> {
-        match timeout_at(self.until, commit(&self.store, changes)).await {
+    async fn within(
+        &self,
+        write: impl Future<Output = Result<(), StoreFailed>>,
+    ) -> Result<(), StoreFailed> {
+        match timeout_at(self.until, write).await {
             Ok(committed) => committed,
             Err(_) => {
                 dekopon_core::error_event!(
@@ -560,7 +593,7 @@ impl Saving {
         &self,
         rows: impl IntoIterator<Item = Row>,
     ) -> Result<(), StoreFailed> {
-        self.commit(removals(rows)).await
+        self.within(forget(&self.store, rows)).await
     }
 
     pub(crate) async fn forget_held(&self, held: &[Held]) -> Result<(), StoreFailed> {
@@ -573,15 +606,10 @@ pub(crate) async fn finished_row(rows: &mut Option<Receiver<Row>>) -> Option<Row
     rows.as_mut()?.recv().await
 }
 
-async fn commit(
-    store: &Arc<DurableStore>,
-    changes: Vec<(ConversationKey, Change)>,
+async fn offloaded(
+    write: impl FnOnce() -> Result<(), StoreFailed> + Send + 'static,
 ) -> Result<(), StoreFailed> {
-    if changes.is_empty() {
-        return Ok(());
-    }
-    let store = Arc::clone(store);
-    match offload(move || store.commit(changes)).await {
+    match offload(write).await {
         Ok(committed) => committed,
         Err(error) => {
             dekopon_core::error_event!(

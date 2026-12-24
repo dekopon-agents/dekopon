@@ -13,7 +13,7 @@ use super::{Gateway, observe_tick};
 use crate::{
     collection::disposition,
     follow, observe_session,
-    restart::{Arrival, Kept, Row, Saving, Unsaved, finished_row},
+    restart::{Arrival, Kept, Listening, Row, Saving, Unsaved, finished_row},
     store::StoreFailed,
     transport::{InboundMessage, MessageId, Status, TransportEvent, github::Acked},
     wake,
@@ -381,7 +381,8 @@ impl Gateway {
             return Kept::NotSaved;
         };
         let sign = self.sign(&message, Status::Working);
-        match self.restart.save(saving, message).await {
+        let listening = self.listening(&message);
+        match self.restart.save(saving, message, listening).await {
             Ok(()) => {
                 disposition(&received, "saved");
                 stopping.signs.spawn(sign);
@@ -395,6 +396,22 @@ impl Gateway {
                 }
                 Kept::NotSaved
             }
+        }
+    }
+
+    fn listening(&self, message: &InboundMessage) -> Listening {
+        let generation = self.active.load();
+        Listening {
+            follow: generation
+                .routes
+                .route(message)
+                .filter(|route| route.supports_follow(&message.conversation))
+                .map(|route| route.follow_key(&message.conversation))
+                .and_then(|key| Some((Arc::clone(self.runner.follow.as_ref()?), key))),
+            ownership: message.thread_continuation.as_ref().and_then(|thread| {
+                let ownership = self.runner.thread_ownership.get(&message.transport)?;
+                Some((Arc::clone(ownership), thread.claim.clone()))
+            }),
         }
     }
 

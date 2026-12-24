@@ -3,7 +3,7 @@ use crate::{
     follow::{FollowHome, FollowTable},
     gateway::CurrentGeneration,
     restart::{Intake, OnStop, Phase, Resume},
-    store::DurableStore,
+    store::{ConversationKey, DurableStore},
     transport::recovery::RecoveringTransport,
 };
 use tokio::sync::oneshot;
@@ -90,6 +90,7 @@ impl LiveSocket {
 
 struct Life {
     directory: tempfile::TempDir,
+    follows: Arc<FollowTable>,
     model: Arc<InterruptibleModel>,
     driver: Arc<RecordingDriver>,
     gate: SessionGate,
@@ -147,12 +148,12 @@ impl Boot {
         let routes = Arc::new(
             RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),
         );
-        let (follows, messages) = match &self.store {
+        let (follows, owned, messages) = match &self.store {
             Some(store) => {
                 let rows = store.restore(SystemTime::now()).expect("restores");
-                (rows.follows, rows.messages)
+                (rows.follows, rows.ownership, rows.messages)
             }
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
         let table = Arc::new(FollowTable::restored(
             self.store.clone(),
@@ -179,7 +180,7 @@ impl Boot {
             self.max_concurrent,
         ))
         .expect("one owner");
-        runner.follow = Some(table);
+        runner.follow = Some(Arc::clone(&table));
         runner.durable = self.store.clone();
 
         let gate = runner.gate.clone();
@@ -187,6 +188,12 @@ impl Boot {
         let (mut resume, mut restart) = Resume::new(intake.clone(), messages);
         let mut transport = RecoveringTransport::new(build(generation));
         let name = transport.name().to_owned();
+        if let Some(ownership) = transport.thread_ownership() {
+            for (_, claim) in owned {
+                ownership.claim(claim);
+            }
+            runner.thread_ownership.insert(name.clone(), ownership);
+        }
         let on_stop = transport.resume(&mut resume);
         let (sender, receiver) =
             dekopon_concurrency::Queue::backpressure("gateway.inbound", crate::INBOUND_BUFFER);
@@ -223,6 +230,7 @@ impl Boot {
         });
         Life {
             directory,
+            follows: table,
             model,
             driver,
             gate,
@@ -530,29 +538,96 @@ async fn mentions_saved_by_a_stopping_gateway(
     assert_eq!(saved(store), mentions.len());
 }
 
-#[tokio::test]
-async fn a_saved_mention_is_answered_while_slack_refuses_the_channel_lookup() {
-    const LOOKUP: &str = "/api/conversations.info";
-    let directory = temporary();
-    let store = durable_store(directory.path());
-    mentions_saved_by_a_stopping_gateway(&store, &several()[..1]).await;
-
-    let socket = LiveSocket::slack();
+fn slack_life_refusing_the_channel_lookup(
+    socket: &LiveSocket,
+) -> impl FnOnce(CurrentGeneration) -> Box<dyn ChatTransport> {
     let handler = slack_handler(vec![socket.url.clone()]);
     let http = spawn_raw_http_mock(move |path| {
-        let (status, body) = if path.starts_with(LOOKUP) {
+        let (status, body) = if path.starts_with("/api/conversations.info") {
             (429, json!({"ok": false, "error": "ratelimited"}))
         } else {
             (200, handler(path, ""))
         };
         (status, "application/json", body.to_string().into_bytes())
     });
-    let base = http.base.clone();
+    move |generation| Box::new(slack(&http.base).with_generation(generation))
+}
+
+#[tokio::test]
+async fn a_saved_mention_is_answered_while_slack_refuses_the_channel_lookup() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    mentions_saved_by_a_stopping_gateway(&store, &several()[..1]).await;
+
+    let socket = LiveSocket::slack();
     let next = Boot::slack(&store)
-        .start(move |generation| Box::new(slack(&base).with_generation(generation)))
+        .start(slack_life_refusing_the_channel_lookup(&socket))
         .await;
     assert_eq!(next.replied(1).await, ["answered"]);
     assert_eq!(asked_about(&next.model, "the second question"), 1);
+}
+
+#[tokio::test]
+async fn a_message_a_stopping_gateway_cannot_place_is_left_for_the_next() {
+    let mention = || app_mention(ALICE, "1700000000.000002", None, "<@u0botbot> a mention");
+    let untyped = || {
+        let mut line = channel_message(ALICE, "1700000000.000002", None, "<@u0botbot> a mention");
+        line.as_object_mut()
+            .expect("an event")
+            .remove("channel_type");
+        line
+    };
+    for event in [mention(), untyped()] {
+        let directory = temporary();
+        let store = durable_store(directory.path());
+        let mut socket = LiveSocket::slack();
+        let mut life = Boot::slack(&store)
+            .holding_the_first_turn()
+            .start(slack_life_refusing_the_channel_lookup(&socket))
+            .await;
+        socket.send(events_envelope(
+            "first",
+            direct_message(ALICE, "1700000000.000001", "a long question"),
+        ));
+        socket.acknowledged("first").await;
+        life.model.wait_until_entered().await;
+        life.stopping().await;
+        socket.send(events_envelope("unplaced", event.clone()));
+        // The next acknowledgment being this one's shows the one before it was withheld.
+        socket.send(events_envelope("second", second_question()));
+        socket.acknowledged("second").await;
+        assert_eq!(saved(&store), 1);
+        life.model.release();
+        life.ended().await;
+
+        let mut socket = LiveSocket::slack();
+        let mut boot = Boot::slack(&store);
+        boot.answers = vec!["answered"; 2];
+        let next = boot.start(slack_life(&socket)).await;
+        socket.send(events_envelope("unplaced", event));
+        socket.acknowledged("unplaced").await;
+        next.answered_once_beside("sent while stopping", "a mention")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_thumbs_down_a_stopping_gateway_cannot_look_up_is_not_acknowledged() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    // This Slack answers `reactions.get` with an error.
+    let (mut socket, mut life) = held_slack(&store).await;
+    life.stopping().await;
+    socket.send(events_envelope(
+        "thumbs-down",
+        json!({"type": "reaction_added", "reaction": "-1", "user": ALICE, "item_user": BOT_USER,
+            "item": {"type": "message", "channel": "c0123abc", "ts": "1700000000.000005"},
+            "event_ts": "1700000000.000006"}),
+    ));
+    socket.send(events_envelope("second", second_question()));
+    socket.acknowledged("second").await;
+    life.model.release();
+    life.ended().await;
 }
 
 #[tokio::test]
@@ -659,33 +734,56 @@ fn followed_conversation() -> Conversation {
     }
 }
 
-fn follow_the_thread(store: &Arc<DurableStore>) {
-    let key = crate::follow::follow_key(
+fn thread_follow_key() -> String {
+    crate::follow::follow_key(
         "scientist-slack",
         "reviewer",
         Some(TEAM),
         "c0123abc:1700000000.000001",
-    );
-    Arc::new(FollowTable::restored(
-        Some(Arc::clone(store)),
-        Vec::new(),
-        SystemTime::now(),
-    ))
-    .stay_and_write(
-        &key,
-        FollowHome::Conversation(crate::store::ConversationKey::of(
-            &"scientist-slack".parse().expect("transport"),
-            &followed_conversation(),
-        )),
-        SystemTime::now(),
     )
-    .expect("the thread is followed");
 }
 
-fn followed_boot(store: &Arc<DurableStore>) -> Boot {
+fn thread_home() -> ConversationKey {
+    ConversationKey::of(
+        &"scientist-slack".parse().expect("transport"),
+        &followed_conversation(),
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RouteMemory {
+    Persistent,
+    OneShot,
+}
+
+impl RouteMemory {
+    const ALL: [Self; 2] = [Self::Persistent, Self::OneShot];
+
+    const fn mode(self) -> &'static str {
+        match self {
+            Self::Persistent => "persistent",
+            Self::OneShot => "oneShot",
+        }
+    }
+
+    fn home(self) -> FollowHome {
+        match self {
+            Self::Persistent => FollowHome::Conversation(thread_home()),
+            Self::OneShot => FollowHome::Memory,
+        }
+    }
+
+    fn follow(self, life: &Life) {
+        life.follows
+            .stay_and_write(&thread_follow_key(), self.home(), SystemTime::now())
+            .expect("the thread is followed");
+    }
+}
+
+fn followed_boot(store: &Arc<DurableStore>, memory: RouteMemory) -> Boot {
     let mut boot = Boot::slack(store);
     boot.route["conversation"] = json!({"kind": ["channel"]});
-    boot.route["memory"] = json!({"mode": "persistent"});
+    boot.route["memory"] = json!({"mode": memory.mode()});
     boot
 }
 
@@ -698,54 +796,171 @@ fn followed_line() -> Value {
     )
 }
 
-async fn the_next_gateway_answers_the_line(store: &Arc<DurableStore>) {
+async fn answers_to_the_saved_line(boot: Boot) -> usize {
     let socket = LiveSocket::slack();
-    let next = followed_boot(store).start(slack_life(&socket)).await;
+    let store = Arc::clone(boot.store.as_ref().expect("a store"));
+    let next = boot.start(slack_life(&socket)).await;
     for _ in 0..30 {
         // The restored line waits for more lines, as a new one does.
         tokio::time::sleep(Duration::from_millis(300)).await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::time::resume();
-        if !next.driver.replies().is_empty() {
+        if !next.driver.replies().is_empty() || saved(&store) == 0 {
             break;
         }
     }
-    assert_eq!(next.driver.replies(), ["answered"]);
-    assert_eq!(asked_about(&next.model, "a line nobody addressed"), 1);
+    until("the line is answered or dropped", || saved(&store) == 0).await;
+    let asked = asked_about(&next.model, "a line nobody addressed");
+    next.replied(asked).await;
+    asked
 }
 
 #[tokio::test]
 async fn a_line_waiting_in_a_followed_thread_is_answered_after_the_restart() {
-    let directory = temporary();
-    let store = durable_store(directory.path());
-    follow_the_thread(&store);
-    let mut socket = LiveSocket::slack();
-    let mut life = followed_boot(&store).start(slack_life(&socket)).await;
-    socket.send(events_envelope("line", followed_line()));
-    socket.acknowledged("line").await;
-    life.stopping().await;
-    let model = Arc::clone(&life.model);
-    life.ended().await;
-    assert_eq!(model.requests(), 0);
-    assert_eq!(saved(&store), 1);
-    the_next_gateway_answers_the_line(&store).await;
+    for memory in RouteMemory::ALL {
+        let directory = temporary();
+        let store = durable_store(directory.path());
+        let mut socket = LiveSocket::slack();
+        let mut life = followed_boot(&store, memory)
+            .start(slack_life(&socket))
+            .await;
+        memory.follow(&life);
+        socket.send(events_envelope("line", followed_line()));
+        socket.acknowledged("line").await;
+        life.stopping().await;
+        let model = Arc::clone(&life.model);
+        life.ended().await;
+        assert_eq!(model.requests(), 0);
+        assert_eq!(saved(&store), 1);
+        assert_eq!(
+            answers_to_the_saved_line(followed_boot(&store, memory)).await,
+            1,
+            "{memory:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_line_sent_to_a_stopping_gateway_is_dropped_once_its_thread_is_left() {
+    for memory in RouteMemory::ALL {
+        let directory = temporary();
+        let store = durable_store(directory.path());
+        let mut socket = LiveSocket::slack();
+        let mut life = followed_boot(&store, memory)
+            .holding_the_first_turn()
+            .start(slack_life(&socket))
+            .await;
+        socket.send(events_envelope(
+            "first",
+            app_mention(ALICE, "1700000000.000009", None, "<@u0botbot> elsewhere"),
+        ));
+        socket.acknowledged("first").await;
+        life.model.wait_until_entered().await;
+        memory.follow(&life);
+        life.stopping().await;
+        socket.send(events_envelope("line", followed_line()));
+        socket.acknowledged("line").await;
+        let follows = || {
+            store
+                .restore(SystemTime::now())
+                .expect("restores")
+                .follows
+                .len()
+        };
+        assert_eq!((saved(&store), follows()), (1, 1), "{memory:?}");
+        life.follows
+            .leave(&thread_follow_key())
+            .expect("the thread is left");
+        assert_eq!(follows(), 0, "{memory:?}");
+        life.model.release();
+        life.ended().await;
+        assert_eq!(
+            answers_to_the_saved_line(followed_boot(&store, memory)).await,
+            0,
+            "{memory:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn a_followed_line_behind_a_running_turn_is_answered_after_the_restart() {
+    for memory in RouteMemory::ALL {
+        let directory = temporary();
+        let store = durable_store(directory.path());
+        let mut socket = LiveSocket::slack();
+        let mut life = followed_boot(&store, memory)
+            .holding_the_first_turn()
+            .start(slack_life(&socket))
+            .await;
+        memory.follow(&life);
+        socket.send(events_envelope(
+            "mention",
+            app_mention(
+                "u7other",
+                "1700000000.000001",
+                None,
+                "<@u0botbot> a long question",
+            ),
+        ));
+        socket.acknowledged("mention").await;
+        life.model.wait_until_entered().await;
+        socket.send(events_envelope("line", followed_line()));
+        socket.acknowledged("line").await;
+        let mut line = message("");
+        line.transport = "scientist-slack".to_owned();
+        line.conversation = followed_conversation();
+        until("the line waits behind the turn", || {
+            life.gate.has_waiting(&line)
+        })
+        .await;
+        life.stopping().await;
+        until("the line is saved", || saved(&store) == 1).await;
+        life.model.release();
+        let model = Arc::clone(&life.model);
+        life.ended().await;
+        assert_eq!(model.requests(), 1);
+        assert_eq!(
+            answers_to_the_saved_line(followed_boot(&store, memory)).await,
+            1,
+            "{memory:?}"
+        );
+    }
+}
+
+fn agent_life(socket: &LiveSocket) -> impl FnOnce(CurrentGeneration) -> Box<dyn ChatTransport> {
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    move |generation| {
+        Box::new(
+            slack_with(
+                &http.base,
+                SlackExperience::Agent,
+                LivenessConfig::default(),
+            )
+            .with_generation(generation),
+        )
+    }
+}
+
+fn agent_boot(store: &Arc<DurableStore>) -> Boot {
+    let mut boot = Boot::slack(store);
+    boot.transport["experience"] = json!("agent");
+    boot
+}
+
+#[tokio::test]
+async fn an_unmentioned_line_in_its_askers_own_thread_is_answered_after_the_restart() {
     let directory = temporary();
     let store = durable_store(directory.path());
-    follow_the_thread(&store);
     let mut socket = LiveSocket::slack();
-    let mut life = followed_boot(&store)
+    let mut life = agent_boot(&store)
         .holding_the_first_turn()
-        .start(slack_life(&socket))
+        .start(agent_life(&socket))
         .await;
     socket.send(events_envelope(
         "mention",
         app_mention(
-            "u7other",
+            ALICE,
             "1700000000.000001",
             None,
             "<@u0botbot> a long question",
@@ -753,22 +968,49 @@ async fn a_followed_line_behind_a_running_turn_is_answered_after_the_restart() {
     ));
     socket.acknowledged("mention").await;
     life.model.wait_until_entered().await;
+    life.stopping().await;
     socket.send(events_envelope("line", followed_line()));
     socket.acknowledged("line").await;
-    let mut line = message("");
-    line.transport = "scientist-slack".to_owned();
-    line.conversation = followed_conversation();
-    until("the line waits behind the turn", || {
-        life.gate.has_waiting(&line)
+    life.model.release();
+    life.ended().await;
+    assert_eq!(saved(&store), 1);
+
+    let socket = LiveSocket::slack();
+    let next = agent_boot(&store).start(agent_life(&socket)).await;
+    assert_eq!(next.replied(1).await, ["answered"]);
+    assert_eq!(asked_about(&next.model, "a line nobody addressed"), 1);
+}
+
+#[tokio::test]
+async fn a_stop_in_the_main_box_drops_a_message_saved_from_another_thread() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let mut socket = LiveSocket::slack();
+    let mut life = agent_boot(&store)
+        .holding_the_first_turn()
+        .start(agent_life(&socket))
+        .await;
+    socket.send(events_envelope(
+        "first",
+        direct_message(ALICE, "1700000000.000001", "a long question"),
+    ));
+    socket.acknowledged("first").await;
+    life.model.wait_until_entered().await;
+    life.stopping().await;
+    socket.send(events_envelope("second", second_question()));
+    socket.acknowledged("second").await;
+    assert_eq!(saved(&store), 1);
+    socket.send(events_envelope(
+        "stop",
+        direct_message(ALICE, "1700000000.000003", "stop"),
+    ));
+    socket.acknowledged("stop").await;
+    assert_eq!(saved(&store), 0);
+    until("the running turn is interrupted", || {
+        life.model.interrupted.load(Ordering::SeqCst) == 1
     })
     .await;
-    life.stopping().await;
-    until("the line is saved", || saved(&store) == 1).await;
-    life.model.release();
-    let model = Arc::clone(&life.model);
     life.ended().await;
-    assert_eq!(model.requests(), 1);
-    the_next_gateway_answers_the_line(&store).await;
 }
 
 fn discord_life(socket: &LiveSocket) -> impl FnOnce(CurrentGeneration) -> Box<dyn ChatTransport> {
@@ -1396,7 +1638,10 @@ async fn a_saved_message_is_answered_under_the_trace_it_was_received_in() {
         store: Arc::clone(&store),
         until: tokio::time::Instant::now() + WAIT,
     };
-    restart.save(&saving, question).await.expect("saves");
+    restart
+        .save(&saving, question, crate::restart::Listening::default())
+        .await
+        .expect("saves");
     let rows = store.restore(SystemTime::now()).expect("restores").messages;
     let (mut resume, _restart) = Resume::new(Intake::default(), rows);
     let mut saved = resume.saved("dev");

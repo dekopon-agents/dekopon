@@ -362,9 +362,16 @@ impl SlackTransport {
                 .instrument(received.clone())
                 .await?;
         } else {
-            self.accept_observed(&frame, &received, observed)
+            match self
+                .accept_observed(&frame, &received, observed)
                 .instrument(received.clone())
-                .await?;
+                .await
+            {
+                Ok(()) => {}
+                // Without an acknowledgment Slack sends it again, to a gateway that may resolve it.
+                Err(ReadError::Unresolved) => return Ok(()),
+                Err(ReadError::Transport(error)) => return Err(error),
+            }
             if !self.pending.is_empty() {
                 self.keep_only_what_answers(&mut frame);
                 self.keep_original(Original::of(&frame, &received).as_ref());
@@ -445,7 +452,9 @@ impl SlackTransport {
         .await;
         match read {
             Ok(()) => self.keep_original(Some(&original)),
-            Err(error) => unreadable(&self.name, &received, &error),
+            // The lookup has logged why, and a saved message names its channel's type.
+            Err(ReadError::Unresolved) => {}
+            Err(ReadError::Transport(error)) => unreadable(&self.name, &received, &error),
         }
     }
 
@@ -661,7 +670,10 @@ impl SlackTransport {
                     table.active_invitations(SystemTime::now())
                 }),
         });
-        self.accept_observed(frame, received, observed).await
+        match self.accept_observed(frame, received, observed).await {
+            Ok(()) | Err(ReadError::Unresolved) => Ok(()),
+            Err(ReadError::Transport(error)) => Err(error),
+        }
     }
 
     #[cfg(test)]
@@ -677,8 +689,14 @@ impl SlackTransport {
             thread_invitation: self.thread_invitation_at_receipt(Some(team), event),
             invitations: Arc::default(),
         });
-        self.routable_observed(team, event, received, observed)
+        match self
+            .routable_observed(team, event, received, observed)
             .await
+        {
+            Ok(message) => Ok(message),
+            Err(ReadError::Unresolved) => Ok(None),
+            Err(ReadError::Transport(error)) => Err(error),
+        }
     }
 
     async fn accept_observed(
@@ -686,11 +704,11 @@ impl SlackTransport {
         frame: &Value,
         received: &Span,
         observed: Option<Observation>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<(), ReadError> {
         match frame["type"].as_str() {
             Some("disconnect") => {
                 self.socket = None;
-                return Err(TransportError::Closed);
+                return Err(TransportError::Closed.into());
             }
             Some("events_api") => {}
             _ => return Ok(()),
@@ -742,7 +760,7 @@ impl SlackTransport {
         payload: &Value,
         received: &Span,
         observed: Option<Observation>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<(), ReadError> {
         let Some(reaction) = Reaction::parse(payload, self.identity.user_id.as_deref()) else {
             return Ok(());
         };
@@ -753,9 +771,9 @@ impl SlackTransport {
         match reaction.gesture {
             reactions::Gesture::Leave => {}
             reactions::Gesture::Wake | reactions::Gesture::Rate(_) => {
-                return self
+                return Ok(self
                     .answer_reaction(team, payload, reaction, received, observed.as_ref())
-                    .await;
+                    .await?);
             }
         }
         let Some(generation) = self.generation.clone() else {
@@ -772,7 +790,7 @@ impl SlackTransport {
             Ok(body) => body,
             Err(error) => {
                 tracing::debug!(event = "gateway_follow_reaction_ignored", cause = "message-unresolved", error = %error, "gateway.follow.reaction.ignored");
-                return Ok(());
+                return Err(ReadError::Unresolved);
             }
         };
         let target = &message["message"];
@@ -786,12 +804,9 @@ impl SlackTransport {
         let root = target["thread_ts"]
             .as_str()
             .filter(|root| canonical_timestamp(root));
-        let Some(posted_in) = self
+        let posted_in = self
             .channel_kind(team, channel, event, received, None)
-            .await
-        else {
-            return Ok(());
-        };
+            .await?;
         if root.is_none() && posted_in != SlackChannelKind::Mpim {
             return Ok(());
         }
@@ -821,7 +836,7 @@ impl SlackTransport {
         {
             return Ok(());
         }
-        if !self.human_reactor(user).await {
+        if !self.human_reactor(user).await? {
             return Ok(());
         }
         let subject = Subject::slack_user(team, user)
@@ -861,7 +876,7 @@ impl SlackTransport {
         event: &Value,
         received: &Span,
         observed: Option<Observation>,
-    ) -> Result<Option<InboundMessage>, TransportError> {
+    ) -> Result<Option<InboundMessage>, ReadError> {
         let (Some(user), Some(channel), Some(ts)) = (
             event["user"].as_str(),
             event["channel"].as_str(),
@@ -905,12 +920,9 @@ impl SlackTransport {
         let explicitly_addressed = event["type"].as_str() == Some("app_mention")
             || self.identity.is_addressed(&bound_inbound(top_text));
         let mention_ts = explicitly_addressed.then_some(ts);
-        let Some(posted_in) = self
+        let posted_in = self
             .channel_kind(team, channel, event, received, mention_ts)
-            .await
-        else {
-            return Ok(None);
-        };
+            .await?;
         let kind = posted_in.conversation_kind(thread_ts.is_some());
         // Image alt text is peer-chosen, so it alone never carries an unaddressed message into a
         // room, where it could ride a follow or an inherited thread.
@@ -1210,7 +1222,7 @@ impl SlackTransport {
         event: &Value,
         received: &Span,
         mention_ts: Option<&str>,
-    ) -> Option<SlackChannelKind> {
+    ) -> Result<SlackChannelKind, Unresolved> {
         let key = format!("{team}:{channel}");
         let kind = if let Some(kind) = event["channel_type"]
             .as_str()
@@ -1218,18 +1230,18 @@ impl SlackTransport {
         {
             kind
         } else if let Some(kind) = self.channel_kinds.get(&key) {
-            return Some(*kind);
+            return Ok(*kind);
         } else {
             match self.lookup_channel_kind(channel).await {
                 Ok(kind) => kind,
                 Err(error) => {
                     error.record_drop(received, &self.name, team, channel, mention_ts);
-                    return None;
+                    return Err(Unresolved);
                 }
             }
         };
         self.channel_kinds.insert(key, kind);
-        Some(kind)
+        Ok(kind)
     }
 
     async fn lookup_channel_kind(
@@ -1312,6 +1324,26 @@ impl SlackTransport {
                 .to_string(),
             via: CancelVia::NativeStop,
         }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Unresolved;
+
+enum ReadError {
+    Unresolved,
+    Transport(TransportError),
+}
+
+impl From<Unresolved> for ReadError {
+    fn from(Unresolved: Unresolved) -> Self {
+        Self::Unresolved
+    }
+}
+
+impl From<TransportError> for ReadError {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
     }
 }
 
@@ -4034,14 +4066,14 @@ impl SlackThreadOwnership {
             owned: Mutex::new("slack.owned", OwnedThreads::new(capacity)),
         }
     }
+}
 
+impl ThreadOwnership for SlackThreadOwnership {
     fn owns(&self, claim: &ThreadClaim) -> bool {
         let key = SlackThreadKey::from_claim(claim);
         self.owned.lock().contains(&key)
     }
-}
 
-impl ThreadOwnership for SlackThreadOwnership {
     fn claim(&self, claim: ThreadClaim) {
         let key = SlackThreadKey::from_claim(&claim);
         self.owned.lock().claim(key);

@@ -296,17 +296,17 @@ where
     let (mut resume, mut restart) =
         restart::Resume::new(restart::Intake::default(), restored.messages);
     let refusal = StartRefusal::for_services(built_transports.len());
-    for transport in built_transports {
-        let mut transport = register_transport(
-            transport,
-            &mut drivers,
-            &mut asset_fetchers,
-            &mut thread_ownership,
-        );
-        let on_stop = transport.resume(&mut resume);
-        let reader = readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
-        restart.listeners.add(on_stop, reader);
-    }
+    let transports: Vec<_> = built_transports
+        .into_iter()
+        .map(|transport| {
+            register_transport(
+                transport,
+                &mut drivers,
+                &mut asset_fetchers,
+                &mut thread_ownership,
+            )
+        })
+        .collect();
     for (key, claim) in restored.ownership {
         if let Some(ownership) = key
             .transport()
@@ -314,6 +314,12 @@ where
         {
             ownership.claim(claim);
         }
+    }
+    // A saved line is read as soon as its service connects, so its thread must be owned by then.
+    for mut transport in transports {
+        let on_stop = transport.resume(&mut resume);
+        let reader = readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
+        restart.listeners.add(on_stop, reader);
     }
 
     let journal_dir = config.journal.as_ref().map(|journal| journal.dir.clone());

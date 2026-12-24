@@ -829,6 +829,7 @@ pub(crate) trait ChatTransport: Send {
 }
 
 pub(crate) trait ThreadOwnership: Send + Sync {
+    fn owns(&self, claim: &ThreadClaim) -> bool;
     fn claim(&self, claim: ThreadClaim);
     fn revoke(&self, claim: &ThreadClaim);
     fn release_thread(&self, claim: &ThreadClaim);
