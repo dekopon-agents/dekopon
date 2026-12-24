@@ -187,63 +187,73 @@ async fn an_asset_summary_replays_to_every_participant_of_a_space() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_native_pin_steps_down_when_the_reply_model_cannot_see_images() {
-    let world = World::new();
-    let header = world.arrive(&["image/png"], Some(b"pixels"), 1);
-    world.generate(&header, 0, "caption").await;
-    pin(&world, &header, 0, "native");
-    let first = project_world(&world, &[], NativeInputs::ALL);
-    assert_eq!(first.assets.rungs.native, 1);
-    let down = project_world(
-        &world,
-        &first.prior,
-        NativeInputs {
-            images: false,
-            documents: true,
-            audio: crate::asset::AudioFormats::NONE,
-            listener: crate::asset::AudioFormats::NONE,
-        },
-    );
-    assert_eq!(down.assets.rungs.summary, 1);
-    assert_eq!(down.assets.native_unshowable, 1);
-    assert_eq!(down.prior[0].assets[0].pin, Some(Rung::Native));
-    let restored = project_world(&world, &down.prior, NativeInputs::ALL);
-    assert_eq!(restored.assets.rungs.native, 1);
-    let down_request = request(&world, down).await;
-    assert!(
-        down_request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| {
-                message["content"].as_str().is_some_and(|text| {
-                    text.contains("[gateway: chat-asset:1 summary 1/1 — caption]")
+async fn a_native_pin_steps_down_when_the_reply_model_cannot_see_its_kind() {
+    for (mime, bytes) in [
+        ("image/png", b"pixels".as_slice()),
+        ("application/pdf", b"%PDF-1.4 report"),
+    ] {
+        let world = World::new();
+        let header = world.arrive(&[mime], Some(bytes), 1);
+        world.generate(&header, 0, "caption").await;
+        pin(&world, &header, 0, "native");
+        let first = project_world(&world, &[], NativeInputs::ALL);
+        assert_eq!(first.assets.rungs.native, 1);
+        let down = project_world(
+            &world,
+            &first.prior,
+            NativeInputs {
+                images: mime != "image/png",
+                documents: mime != "application/pdf",
+                audio: crate::asset::AudioFormats::NONE,
+                listener: crate::asset::AudioFormats::NONE,
+            },
+        );
+        assert_eq!(down.assets.rungs.summary, 1);
+        assert_eq!(down.assets.native_unshowable, 1);
+        assert_eq!(down.assets.native_bytes, 0);
+        assert_eq!(down.prior[0].assets[0].pin, Some(Rung::Native));
+        let restored = project_world(&world, &down.prior, NativeInputs::ALL);
+        assert_eq!(restored.assets.rungs.native, 1);
+        let down_request = request(&world, down).await;
+        assert!(
+            down_request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["content"].as_str().is_some_and(|text| {
+                        text.contains("[gateway: chat-asset:1 summary 1/1 — caption]")
+                    })
                 })
-            })
-    );
-    assert_eq!(
-        request(&world, first).await,
-        request(&world, restored).await
-    );
+        );
+        assert_eq!(
+            request(&world, first).await,
+            request(&world, restored).await
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_pin_on_an_image_without_image_modality_is_unavailable() {
     let world = World::new();
-    let header = world.arrive(&["image/png", "text/plain"], Some(b"contents"), 1);
-    for index in 0..2 {
+    let header = world.arrive(
+        &["image/png", "text/plain", "application/pdf"],
+        Some(b"contents"),
+        1,
+    );
+    for index in 0..3 {
         world.generate(&header, index, "caption").await;
     }
-    let tools = memory_tools(
-        &world,
-        NativeInputs {
-            images: false,
-            documents: true,
-            audio: crate::asset::AudioFormats::NONE,
-            listener: crate::asset::AudioFormats::NONE,
-        },
-    );
-    for asset in &header.arrived {
+    for (asset, images) in header.arrived.iter().zip([false, false, true]) {
+        let tools = memory_tools(
+            &world,
+            NativeInputs {
+                images,
+                documents: !images,
+                audio: crate::asset::AudioFormats::NONE,
+                listener: crate::asset::AudioFormats::NONE,
+            },
+        );
         assert!(
             matches!(tools.set_pin(Target::Asset(asset.number), "native"), Err(MemoryRefusal::RepresentationUnavailable { available }) if available == [Rung::Summary(NonZeroU8::MIN), Rung::Metadata])
         );
@@ -450,39 +460,6 @@ async fn attachment_memory_off_refuses_asset_pins_and_keeps_their_replay_inert()
     assert!(projected.prior[0].assets.is_empty());
     assert_eq!(request(&world, projected).await, baseline);
     let restored = project_world(&world, &[], NativeInputs::ALL);
-    assert_eq!(restored.assets.rungs.native, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_text_only_route_cannot_pin_or_replay_a_native_pdf() {
-    let world = World::new();
-    let header = world.arrive(&["application/pdf"], Some(b"%PDF-1.4 report"), 1);
-    world.generate(&header, 0, "description").await;
-    pin(&world, &header, 0, "native");
-    let first = project_world(&world, &[], NativeInputs::ALL);
-    assert_eq!(first.assets.rungs.native, 1);
-    let text_only = NativeInputs {
-        images: false,
-        documents: false,
-        audio: crate::asset::AudioFormats::NONE,
-        listener: crate::asset::AudioFormats::NONE,
-    };
-    let tools = memory_tools(&world, text_only);
-    let target = Target::Asset(header.arrived[0].number);
-    assert!(matches!(
-        tools.set_pin(target, "native"),
-        Err(MemoryRefusal::RepresentationUnavailable { available }) if available == [Rung::Summary(NonZeroU8::MIN), Rung::Metadata]
-    ));
-    let down = project_world(&world, &first.prior, text_only);
-    assert_eq!(down.assets.native_unshowable, 1);
-    assert_eq!(down.assets.rungs.summary, 1);
-    assert_eq!(down.assets.native_bytes, 0);
-    assert!(
-        down.messages
-            .iter()
-            .all(|message| message.parts().is_none())
-    );
-    let restored = project_world(&world, &down.prior, NativeInputs::ALL);
     assert_eq!(restored.assets.rungs.native, 1);
 }
 

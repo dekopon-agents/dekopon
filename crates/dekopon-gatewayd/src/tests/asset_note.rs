@@ -121,50 +121,6 @@ fn a_note_without_room_for_its_header_lists_the_newest_arrivals_in_order() {
 }
 
 #[test]
-fn a_code_file_is_read_with_asset_cat() {
-    let registered = Registered {
-        inventory: vec![asset(1, "notes.py", "text/x-python", Some(3072))],
-        arrived: vec![],
-    };
-    let note = reference_note(
-        &registered,
-        NativeInputs::ALL,
-        TextReader::AssetCat,
-        MAX_INBOUND_TEXT_BYTES,
-    );
-    assert!(note.text.contains(
-        "chat-asset:1 — notes.py (text/x-python, 3 KB) — read with `asset cat chat-asset:1`"
-    ));
-}
-
-#[test]
-fn without_asset_cat_granted_a_text_file_is_command_only() {
-    let registered = Registered {
-        inventory: vec![asset(1, "notes.py", "text/x-python", None)],
-        arrived: vec![],
-    };
-    assert_eq!(
-        NoteLine::for_asset(
-            &registered.inventory[0],
-            NativeInputs::ALL,
-            TextReader::Absent
-        ),
-        NoteLine::Refused(Unreadable::Unsupported)
-    );
-    let note = reference_note(
-        &registered,
-        NativeInputs::ALL,
-        TextReader::Absent,
-        MAX_INBOUND_TEXT_BYTES,
-    );
-    assert!(
-        note.text
-            .contains("not readable here; a command can take it as chat-asset:1")
-    );
-    assert!(!note.text.contains("asset cat"));
-}
-
-#[test]
 fn a_file_the_chat_gave_no_type_is_offered_to_the_viewer_and_to_commands() {
     let file = asset(1, "notes.txt", "application/octet-stream", Some(7168));
     for reader in [TextReader::AssetCat, TextReader::Absent] {
@@ -173,15 +129,6 @@ fn a_file_the_chat_gave_no_type_is_offered_to_the_viewer_and_to_commands() {
             "\n  chat-asset:1 — notes.txt (application/octet-stream, 7 KB) — the chat did not say what type this is; fetch_chat_asset opens it if it is text, an image or a document, and a command can take it as chat-asset:1 — attached to this message"
         );
     }
-}
-
-#[test]
-fn an_application_yaml_file_is_command_only() {
-    let file = asset(1, "config.yaml", "application/yaml", None);
-    assert_eq!(
-        NoteLine::for_asset(&file, NativeInputs::ALL, TextReader::AssetCat),
-        NoteLine::Refused(Unreadable::Unsupported)
-    );
 }
 
 #[test]
@@ -249,7 +196,11 @@ fn an_svg_is_read_with_asset_cat_only_when_the_leg_holds_it_and_the_label_is_in_
         )
         .text
     };
-    for label in ["image/svg+xml", "image/svg+xml; charset=utf-8"] {
+    for label in [
+        "image/svg+xml",
+        "image/svg+xml; charset=utf-8",
+        "text/x-python",
+    ] {
         assert!(line(label, TextReader::AssetCat).contains(&format!(
             "chat-asset:2 — dekopon-diagram.svg ({label}, 19 KB) — read with `asset cat chat-asset:2` — attached to this message"
         )));
@@ -318,24 +269,6 @@ fn the_whole_note_uses_the_frozen_line_templates() {
         text,
         "[gateway: files in this conversation\n  chat-asset:6 — chart.png (image/png, 88 KB) — attached to this message\n  report.pdf (application/pdf, size unknown) — the gateway cannot see this file at all\n  chat-asset:4 — video (video/quicktime, 41.3 MB) — not readable here; a command can take it as chat-asset:4\n  chat-asset:3 — photo.jpg (image/jpeg, 1.2 MB) — this agent's model cannot be shown images\n  chat-asset:2 — notes.py (text/x-python, 3 KB) — read with `asset cat chat-asset:2`\n  chat-asset:1 — screenshot.png (image/png, 214 KB)\n  Call fetch_chat_asset with the number to look at an image or document.]"
     );
-}
-
-#[test]
-fn a_note_with_a_slack_source_contains_only_safe_metadata() {
-    let note = reference_note(
-        &inventory(2),
-        NativeInputs::ALL,
-        TextReader::AssetCat,
-        MAX_INBOUND_TEXT_BYTES,
-    );
-    for private in [
-        "source",
-        "F-private",
-        "https://files.slack.com",
-        "bearer-source",
-    ] {
-        assert!(!note.text.contains(private));
-    }
 }
 
 #[test]

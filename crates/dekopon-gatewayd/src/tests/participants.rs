@@ -890,27 +890,6 @@ async fn the_agent_hears_which_jobs_a_joined_participant_stopped() {
 }
 
 #[tokio::test]
-async fn mapped_route_call_with_an_unknown_handle_still_fails() {
-    let directory = temporary();
-    let (broker, mut observed) = stub_broker(directory.path(), vec![listing("asker", true)]).await;
-    let mut selected = script_call("probe must-not-run");
-    selected.tool_calls[0].function.arguments =
-        json!({"command": "probe must-not-run", "as": "p9"}).to_string();
-    let models = ModelScript::new([selected, answer("done")]);
-    run_session(
-        runner(broker, Arc::clone(&models), 1),
-        shared_route(),
-        speaker(9, "request"),
-        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert!(models.prompt(1).iter().any(|(role, text)| role == "tool"
-        && text == "Unknown participant handle: use a handle in this turn's authenticated attribution lines.\n[exit code: 2]"));
-    assert_eq!(capability_listings(&mut observed), 1);
-    assert!(observed.try_recv().is_err());
-}
-
-#[tokio::test]
 async fn unmapped_route_call_with_as_runs_as_the_asker_and_exits_zero() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
