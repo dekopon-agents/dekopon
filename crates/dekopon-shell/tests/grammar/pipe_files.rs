@@ -197,3 +197,106 @@ fn a_file_handed_over_by_a_pipe_is_counted_once() {
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{}", outcome.output);
     assert_eq!(outcome.output, (960 * 1024).to_string());
 }
+
+#[test]
+fn a_job_the_last_command_waited_for_keeps_its_file_over_an_earlier_command() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        (
+            "echo first > x | { cat; echo last > x & wait; cat x; }; cat x",
+            "last\n[1]\nlast",
+        ),
+        (
+            "echo p > x | { cat; echo own > x; { echo job >> x; } & wait; }; cat x",
+            "[1]\nown\njob",
+        ),
+        (
+            "echo p > x | { cat; true | { echo job > x & wait; }; }; cat x",
+            "[1]\njob",
+        ),
+        (
+            "echo p > x | { cat; { echo job > x & wait; } | cat; }; cat x",
+            "[1]\njob",
+        ),
+        (
+            "echo p > x | { cat; echo job > x & wait; } | cat; cat x",
+            "[1]\njob",
+        ),
+        (
+            "{ echo job > x & wait; } | { cat; true >> x & wait; }; cat x",
+            "[1]\n[2]\njob",
+        ),
+        (
+            "echo one > x & echo two > x & { wait 2; } | { cat; echo own > x; wait 1; }; cat x",
+            "[1]\n[2]\none",
+        ),
+    ] {
+        let outcome = shell.run(script, &WithJobs::default());
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_file_the_last_command_replaced_takes_no_output_of_an_earlier_job() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for (script, expected) in [
+        (
+            "{ { echo job & } > x; echo $!; } | { read n; wait $n; echo c > x; }; cat x",
+            "[1]\nc",
+        ),
+        (
+            "{ echo job & } > x; { wait; } | { cat; echo c > x; }; cat x",
+            "[1]\nc",
+        ),
+        (
+            "{ echo job & } 2> x >&2; { wait; } | { cat; echo c > x; }; cat x",
+            "c",
+        ),
+        (
+            "{ echo job & } > x; { wait 1; } | { cat; echo c > x & wait 2; }; cat x",
+            "[1]\n[2]\nc",
+        ),
+        (
+            "{ echo job & } > x; { wait; } | { cat; echo c > x; true | echo d >> x; }; cat x",
+            "[1]\nc\nd",
+        ),
+        (
+            "{ echo job & } > x; { wait; } | { cat; echo c > x; } | cat; cat x",
+            "[1]\nc",
+        ),
+        ("{ echo job & } > x; { wait; } | cat; cat x", "[1]\njob"),
+        (
+            "{ echo job & } > x; { wait; } | { cat; echo c >> x; }; sort x",
+            "[1]\nc\njob",
+        ),
+    ] {
+        let outcome = shell.run(script, &WithJobs::default());
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_refused_redirect_leaves_a_newer_file_alone() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"echo old > x; { awk 'BEGIN { for (i = 0; i < 512; i++) printf "%01024d", i }' > h; for i in 1 2 3 4 5; do cat h >> h; done; true > x | cat; } & echo new > x; wait; cat x"#,
+        &WithJobs::default(),
+    );
+    assert!(outcome.output.contains("33554432 bytes"), "{outcome:?}");
+    assert!(outcome.output.ends_with("\nnew"), "{outcome:?}");
+}
+
+#[test]
+fn functions_and_options_of_an_earlier_command_stay_its_own() {
+    for (script, expected) in [
+        (
+            "f() { echo outer; }; { f() { echo inner; }; f; } | cat; f",
+            "inner\nouter",
+        ),
+        (
+            "{ set -o pipefail; echo ok; } | cat; false | true; echo $?",
+            "ok\n0",
+        ),
+    ] {
+        assert_eq!(output(script), expected, "{script}");
+    }
+}

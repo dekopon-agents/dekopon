@@ -43,7 +43,10 @@ use crate::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
         Resolution, xargs,
     },
-    job::{Collection, Files, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Written},
+    job::{
+        Change, Collection, Files, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Writer,
+        WrittenFiles,
+    },
     limits::{Budget, OutputBuffer},
     parser::{
         ParseError, Refusal, expanded_pattern, parse, parse_subscript, pattern_metacharacter,
@@ -2008,7 +2011,8 @@ impl<'a> Evaluator<'a> {
                     }
                     let pending = fatal.as_ref().or(executed.as_ref().err());
                     let landed = self.land_stage(outcome.forwarded, outcome.files, pending);
-                    fatal = fatal.or(landed.err());
+                    let failure = landing_failure(pending, landed);
+                    fatal = fatal.or(failure);
                 }
                 Err(StageFailure::Refused(message)) => {
                     self.write_line(&message);
@@ -2020,8 +2024,8 @@ impl<'a> Evaluator<'a> {
         let collected = deferred.map_or(Ok(()), |ready| {
             self.collect_waited(ready, executed.as_ref().err())
         });
-        self.jobs.last_command_wrote.clear();
-        collected?;
+        self.jobs.last_command_wrote = WrittenFiles::default();
+        let executed = landing_failure(executed.as_ref().err(), collected).map_or(executed, Err);
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
         let last = match executed? {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
@@ -2048,14 +2052,12 @@ impl<'a> Evaluator<'a> {
         Ok((status, None))
     }
 
-    fn protect_last_writes(&mut self, before: BTreeMap<String, Written>) {
+    fn protect_last_writes(&mut self, before: WrittenFiles) {
         let by_last = std::mem::replace(&mut self.jobs.written, before);
-        self.jobs.last_command_wrote = by_last
-            .iter()
-            .filter(|(_, written)| written.outranks_earlier_commands())
-            .map(|(name, _)| name.clone())
-            .collect();
-        self.jobs.written.extend(by_last);
+        for (name, written) in by_last.iter() {
+            self.jobs.written.mark(name, *written);
+        }
+        self.jobs.last_command_wrote = by_last;
     }
 
     fn land_stage(
@@ -2171,10 +2173,7 @@ impl<'a> Evaluator<'a> {
                         false
                     }
                 });
-                stage
-                    .jobs
-                    .written
-                    .retain(|_, written| written.by_the_command_itself());
+                stage.jobs.written.drop_files_of_jobs();
                 let tree = stage.budget.tree().clone();
                 StageOutcome {
                     files: stage.take_written(&tree),
@@ -2561,7 +2560,7 @@ impl<'a> Evaluator<'a> {
         self.shared_charges.clear();
         let mut buffers = Arc::unwrap_or_clone(std::mem::take(&mut self.buffers));
         std::mem::take(&mut self.jobs.written)
-            .into_iter()
+            .into_files()
             .filter_map(|(name, written)| {
                 let bytes = buffers.remove(&name)?;
                 Some(tree.retain(bytes.prefix.len() as u64).map(|charge| {
@@ -2578,24 +2577,29 @@ impl<'a> Evaluator<'a> {
 
     fn keep_files(&mut self, files: Files, job: Option<JobId>) -> Result<(), LimitExceeded> {
         for (name, file) in files {
-            let written = match (file.written, job) {
-                (Written::Created, _) if self.buffers.contains_key(&name) => continue,
-                (Written::Created, _) => Written::Created,
-                (Written::Collected | Written::Changed, None) => file.written,
-                (Written::Collected | Written::Changed, Some(id)) => {
-                    let published = &mut self.jobs.published;
-                    if published.get(&name).is_some_and(|newer| *newer > id) {
-                        continue;
+            let mut written = file.written;
+            if let Some(id) = job {
+                written.by = Writer::Jobs;
+                match written.change {
+                    Change::Created => {}
+                    Change::Appended | Change::Replaced => {
+                        let published = &mut self.jobs.published;
+                        if published.get(&name).is_some_and(|newer| *newer > id) {
+                            continue;
+                        }
+                        published.insert(name.clone(), id);
                     }
-                    published.insert(name.clone(), id);
-                    Written::Collected
                 }
-            };
-            if self.jobs.last_command_wrote.contains(&name) {
+            }
+            match written.change {
+                Change::Created if self.buffers.contains_key(&name) => continue,
+                Change::Created | Change::Appended | Change::Replaced => {}
+            }
+            if self.jobs.last_command_outranks_file(&name, job) {
                 continue;
             }
             self.unshare_buffers()?;
-            self.jobs.written.insert(name.clone(), written);
+            self.jobs.written.mark(&name, written);
             self.buffer_charges.insert(name.clone(), vec![file.charge]);
             Arc::make_mut(&mut self.buffers).insert(name, file.bytes);
         }
@@ -2905,14 +2909,14 @@ impl<'a> Evaluator<'a> {
     fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), LimitExceeded> {
         for sink in sinks {
             if let Sink::Buffer { name, append } = sink {
-                let written = match (*append, self.buffers.contains_key(name)) {
+                let change = match (*append, self.buffers.contains_key(name)) {
                     (true, true) => continue,
-                    (true, false) => Written::Created,
-                    (false, _) => Written::Changed,
+                    (true, false) => Change::Created,
+                    (false, _) => Change::Replaced,
                 };
-                self.jobs.written.insert(name.clone(), written);
                 self.unshare_buffers()?;
                 Arc::make_mut(&mut self.buffers).insert(name.clone(), CapturedBytes::default());
+                self.jobs.written.mark_command(name, change);
                 self.buffer_charges.remove(name);
             }
         }
@@ -3040,7 +3044,7 @@ impl<'a> Evaluator<'a> {
         } else {
             buffer.append(&bytes.prefix, bytes.omitted);
         }
-        self.jobs.written.insert(name.to_owned(), Written::Changed);
+        self.jobs.written.mark_command(name, Change::Appended);
         Ok(())
     }
 
@@ -3350,7 +3354,7 @@ impl<'a> Evaluator<'a> {
         if length > 0 {
             self.jobs
                 .written
-                .insert(destination.to_owned(), Written::Changed);
+                .mark_command(destination, Change::Appended);
         }
         Ok(())
     }
@@ -5528,7 +5532,19 @@ struct BufferStorage<'a> {
     buffers: &'a mut Arc<BTreeMap<String, CapturedBytes>>,
     charges: &'a mut BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     shared_charges: &'a mut Vec<dekopon_process::RetainedBytes>,
-    written: &'a mut BTreeMap<String, Written>,
+    written: &'a mut WrittenFiles,
+}
+
+fn landing_failure(
+    pending: Option<&FatalError>,
+    landed: Result<(), FatalError>,
+) -> Option<FatalError> {
+    let error = landed.err()?;
+    if pending.is_some() {
+        tracing::debug!(?error, "shell.pipeline.landing_failed");
+        return None;
+    }
+    Some(error)
 }
 
 fn append_buffer_bytes(
@@ -5572,7 +5588,7 @@ fn append_charged_buffer(
         }
     }
     buffer.append(bytes, Omitted::default());
-    storage.written.insert(name.to_owned(), Written::Changed);
+    storage.written.mark_command(name, Change::Appended);
     Ok(())
 }
 

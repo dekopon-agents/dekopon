@@ -241,6 +241,11 @@ impl StageOut {
         id: JobId,
         result: &Arc<crate::JobResult>,
     ) -> Result<(), FatalError> {
+        if let Destination::Buffer(name, _) = &self.destination
+            && evaluator.jobs.last_command_outranks_output(name, id)
+        {
+            return Ok(());
+        }
         if self.terminal()
             && let Some(bytes) = evaluator
                 .output

@@ -377,26 +377,61 @@ impl JobSeed {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Written {
-    Created,
-    Collected,
-    Changed,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Writer {
+    Jobs,
+    Command,
 }
 
-impl Written {
-    pub(crate) const fn by_the_command_itself(self) -> bool {
-        match self {
-            Self::Created | Self::Changed => true,
-            Self::Collected => false,
-        }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Change {
+    Created,
+    Appended,
+    Replaced,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Written {
+    pub(crate) by: Writer,
+    pub(crate) change: Change,
+}
+
+#[derive(Default)]
+pub(crate) struct WrittenFiles(BTreeMap<String, Written>);
+
+impl WrittenFiles {
+    pub(crate) fn mark(&mut self, name: &str, written: Written) {
+        self.0
+            .entry(name.to_owned())
+            .and_modify(|before| {
+                before.by = before.by.max(written.by);
+                before.change = before.change.max(written.change);
+            })
+            .or_insert(written);
     }
 
-    pub(crate) const fn outranks_earlier_commands(self) -> bool {
-        match self {
-            Self::Changed => true,
-            Self::Created | Self::Collected => false,
-        }
+    pub(crate) fn mark_command(&mut self, name: &str, change: Change) {
+        let by = Writer::Command;
+        self.mark(name, Written { by, change });
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Written)> {
+        self.0.iter()
+    }
+
+    pub(crate) fn into_files(self) -> impl Iterator<Item = (String, Written)> {
+        self.0.into_iter()
+    }
+
+    pub(crate) fn drop_files_of_jobs(&mut self) {
+        self.0.retain(|_, written| match written.by {
+            Writer::Command => true,
+            Writer::Jobs => false,
+        });
     }
 }
 
@@ -445,7 +480,33 @@ pub(crate) struct ScriptJobs {
     pub(crate) ready: Vec<Waited>,
     pub(crate) at_join: Option<Vec<Waited>>,
     pub(crate) forwarded: Option<Vec<Waited>>,
-    pub(crate) written: BTreeMap<String, Written>,
-    pub(crate) last_command_wrote: BTreeSet<String>,
+    pub(crate) written: WrittenFiles,
+    pub(crate) last_command_wrote: WrittenFiles,
     pub(crate) published: BTreeMap<String, JobId>,
+}
+
+impl ScriptJobs {
+    pub(crate) fn last_command_outranks_file(&self, name: &str, job: Option<JobId>) -> bool {
+        let Some(last) = self.last_command_wrote.0.get(name) else {
+            return false;
+        };
+        match (last.change, last.by, job) {
+            (Change::Created, _, _) | (_, Writer::Jobs, Some(_)) => false,
+            (Change::Appended | Change::Replaced, Writer::Command, _)
+            | (Change::Appended | Change::Replaced, Writer::Jobs, None) => true,
+        }
+    }
+
+    pub(crate) fn last_command_outranks_output(&self, name: &str, job: JobId) -> bool {
+        let Some(last) = self.last_command_wrote.0.get(name) else {
+            return false;
+        };
+        match (last.change, last.by) {
+            (Change::Created | Change::Appended, _) => false,
+            (Change::Replaced, Writer::Command) => true,
+            (Change::Replaced, Writer::Jobs) => {
+                self.published.get(name).is_some_and(|newer| *newer > job)
+            }
+        }
+    }
 }
