@@ -62,7 +62,7 @@ use crate::{
         record::{GrantDigest, RetirementTold, RoomMessage},
     },
     message_status::{Stage, Tracking, TurnEnd},
-    metering::ChatProviderGovernor,
+    metering::{ChatProviderGovernor, Reports},
     progress::{
         CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
         UndeliveredAnswer, Visibility, stopped_partway,
@@ -1939,6 +1939,7 @@ pub(crate) struct SessionRunner {
     pub thread_ownership: HashMap<String, Arc<dyn ThreadOwnership>>,
     pub wakes: Option<Arc<crate::wake::WakeStore>>,
     pub durable: Option<Arc<crate::store::DurableStore>>,
+    pub footer_templates: Arc<crate::progress::FooterTemplates>,
     pub mail: Arc<crate::store::MailStore>,
     pub jobs: Arc<crate::jobs::Jobs>,
     pub metering: Arc<dekopon_model_token_governor::Metering>,
@@ -2491,6 +2492,7 @@ async fn run_admitted(
         progress.cooldown_skips = tracing::field::Empty,
     );
     let arriving = std::mem::take(&mut message.assets);
+    let timing = crate::progress::TurnTiming::start(admission.admitted_at, message.arrival);
     let Ended {
         outcome,
         failure,
@@ -2505,7 +2507,7 @@ async fn run_admitted(
         driver,
         TurnStart {
             cancellation,
-            timing: crate::progress::TurnTiming::start(admission.admitted_at),
+            timing,
             calls: serving.calls.clone(),
             arriving,
         },
@@ -2956,7 +2958,7 @@ async fn session_turn(
         (!shared_state && !shared_room).then(|| message.subject.name()),
     );
     let mut seal_key = if shared_room && message.is_slack_group_dm() {
-        key.slack_room(slack_history::room_thread(route, message))
+        key.slack_room(route.session_thread(&message.conversation))
     } else {
         key.clone()
     };
@@ -3377,7 +3379,7 @@ async fn session_turn(
     // The room scopes both replay and record tools. The live leg still belongs to the sender.
     let room = room_message
         .as_ref()
-        .map(|_| key.slack_room(slack_history::room_thread(route, message)));
+        .map(|_| key.slack_room(route.session_thread(&message.conversation)));
     let journal_key = room.as_ref().unwrap_or(&key);
     let grant = GrantDigest::of(&granted);
     let audience = match &room {
@@ -3958,8 +3960,19 @@ async fn session_turn(
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ));
-    if let Some(fields) = personalization.footer() {
-        sink.custom_footer(fields, timing);
+    let fields = personalization.footer();
+    let template = crate::progress::takes_template(message.transport_kind).then(|| {
+        crate::progress::TemplateSlot {
+            templates: Arc::clone(&runner.footer_templates),
+            conversation: route.session_key(&message.conversation),
+        }
+    });
+    if fields.is_some() || template.is_some() {
+        sink.custom_footer(crate::progress::CustomFooter {
+            fields,
+            template,
+            timing,
+        });
     }
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),
@@ -4287,7 +4300,7 @@ async fn session_turn(
                             &metering,
                             &agent_id,
                             config,
-                            Some(Arc::clone(&adapter)),
+                            Some(Reports::Answering(Arc::clone(&adapter))),
                         )
                     })
             };
@@ -4588,7 +4601,13 @@ async fn session_turn(
                 models
                     .client_bound(config, model_runtime.clone(), listen_cancel)
                     .map(|model| {
-                        ChatProviderGovernor::wrap(model, &metering, &agent_id, config, None)
+                        ChatProviderGovernor::wrap(
+                            model,
+                            &metering,
+                            &agent_id,
+                            config,
+                            Some(Reports::Helping(Arc::clone(&progress_sink))),
+                        )
                     })
                     .inspect_err(|error| {
                         dekopon_core::error_event!(
