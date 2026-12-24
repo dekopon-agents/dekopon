@@ -350,7 +350,6 @@ impl BlockingCommands {
             capability: format!("probe.{}", argv.first()?),
             input: json!({}),
             secret_use: None,
-            report: None,
         }))
     }
 }

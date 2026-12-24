@@ -71,11 +71,7 @@ async fn quick_broker_help_followed_by_decline_keeps_native_slack_quiet() {
         directory.path(),
         vec![
             probe_listing(),
-            ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-                stdout: "Usage: probe upper --text TEXT".into(),
-                stderr: String::new(),
-                status: 0,
-            }),
+            rendered("Usage: probe upper --text TEXT", "", 0),
         ],
     )
     .await;

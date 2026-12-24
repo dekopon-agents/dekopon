@@ -1571,13 +1571,7 @@ async fn running_results_keep_the_window_the_notice_and_the_full_wait() {
             directory.path(),
             vec![
                 plain_response(probe_listing()),
-                plain_response(ResponseEnvelope::command_run(
-                    dekopon_broker_protocol::CommandRunOutcome::Rendered {
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        status: 0,
-                    },
-                )),
+                plain_response(rendered("", "", 0)),
             ],
             &[],
             Some(Arc::clone(&gate)),

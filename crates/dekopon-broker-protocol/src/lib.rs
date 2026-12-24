@@ -1267,7 +1267,6 @@ impl ResponseEnvelope {
             } => *continuity_policy = policy,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1284,7 +1283,6 @@ impl ResponseEnvelope {
             BrokerResponse::Capabilities { github_login, .. } => *github_login = login,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1301,7 +1299,6 @@ impl ResponseEnvelope {
             BrokerResponse::Capabilities { space, .. } => *space = grants,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1320,7 +1317,6 @@ impl ResponseEnvelope {
             } => *retired_workspaces = retired,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1373,14 +1369,6 @@ impl ResponseEnvelope {
                 continuity_policy: ContinuityPolicy::Paranoid,
                 retired_workspaces: Vec::new(),
             },
-        }
-    }
-
-    #[must_use]
-    pub const fn command_run(result: CommandRunOutcome) -> Self {
-        Self {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::CommandRun { result },
         }
     }
 
@@ -1504,9 +1492,6 @@ pub enum BrokerResponse {
         removed: Vec<u64>,
         #[serde(default)]
         sent: Vec<u64>,
-    },
-    CommandRun {
-        result: CommandRunOutcome,
     },
     Upcall {
         parent: InvocationId,
@@ -2033,8 +2018,7 @@ impl BrokerClient {
                     Err(source) => Err(ClientError::MalformedRefusal { source }),
                 }
             }
-            BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Ran { .. }
+            BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
@@ -2107,7 +2091,6 @@ impl BrokerClient {
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2173,7 +2156,6 @@ impl BrokerClient {
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2216,7 +2198,6 @@ impl BrokerClient {
                 response @ (BrokerResponse::Ran { .. }
                 | BrokerResponse::Capabilities { .. }
                 | BrokerResponse::Invocation { .. }
-                | BrokerResponse::CommandRun { .. }
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
                 | BrokerResponse::WouldPass { .. }
@@ -2270,7 +2251,6 @@ impl BrokerClient {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2318,7 +2298,6 @@ impl BrokerClient {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2344,7 +2323,6 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
@@ -2377,7 +2355,6 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2398,7 +2375,6 @@ impl BrokerClient {
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2593,7 +2569,6 @@ fn validate_response_descriptors(
         }
         | BrokerResponse::Spools { .. }
         | BrokerResponse::WouldPass { .. }
-        | BrokerResponse::CommandRun { .. }
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Generation { .. } => 0,
