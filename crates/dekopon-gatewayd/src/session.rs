@@ -746,7 +746,7 @@ struct Running {
     company: Company,
     cancellation: SessionCancellation,
     aborts: u8,
-    received_at: tokio::time::Instant,
+    asked_at: tokio::time::Instant,
     mapping: participants::Mapping,
     joined: BTreeSet<Subject>,
     refused: BTreeSet<Subject>,
@@ -919,7 +919,7 @@ impl Running {
             native_conversation: message.conversation.clone(),
             cancellation: SessionCancellation::new(),
             aborts: 0,
-            received_at: message.received_at,
+            asked_at: message.asked_at(),
             mapping: participants::Mapping::for_turn(message),
             participation: TurnParticipation::of(message),
             joined: BTreeSet::new(),
@@ -1484,7 +1484,7 @@ impl Mailbox {
             if followup.scope != JoinScope::WithPost {
                 keep = followup.asker().is_none_or(|by| {
                     !scope.includes(
-                        followup.message.received_at.into_std(),
+                        followup.message.asked_at().into_std(),
                         followup.plan.following(),
                     ) || !request.is_from(by, &followup.message.conversation)
                 });
@@ -1505,7 +1505,7 @@ impl Mailbox {
         }
         for running in &mut self.active {
             let own_root = scope.includes(
-                running.received_at.into_std(),
+                running.asked_at.into_std(),
                 running.lead.cause.invitation().is_some(),
             ) && request.place.is(&running.native_conversation);
             if own_root {
@@ -2113,6 +2113,21 @@ pub(crate) struct SessionRunner {
 }
 
 impl SessionRunner {
+    pub(crate) fn end_invitation(
+        &self,
+        table: &crate::follow::FollowTable,
+        key: &str,
+        invitation: u64,
+        stop: &CancelRequest,
+    ) -> Option<Vec<crate::jobs::StoppedJob>> {
+        // The invitation goes first: once it's gone its turns start no more jobs, so the jobs found next are all of them.
+        if !table.suspend_invitation(key, invitation) {
+            return None;
+        }
+        self.gate.cancel_invitation(key, invitation, stop);
+        Some(self.jobs.cancel_invitation(key, invitation, stop))
+    }
+
     pub(crate) fn offers(&self) -> Option<&Arc<crate::wake::WakeStore>> {
         self.wakes.as_ref().or_else(|| self.jobs.ended_jobs())
     }
@@ -3300,15 +3315,13 @@ async fn session_turn(
     };
     let reminder = message.message_id.reminder();
     let follow = runner.follow.as_ref().filter(|_| route.follow);
-    if message.is_slack_room()
-        && matches!(
-            message.message_id,
-            MessageId::Native(_)
-                | MessageId::QuestionAnswer(_)
-                | MessageId::Follow(..)
-                | MessageId::Subagent { .. }
-        )
-        && let Some(table) = follow
+    if matches!(
+        message.message_id,
+        MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Follow(..)
+            | MessageId::Subagent { .. }
+    ) && let Some(table) = follow
     {
         table
             .wait_for_group_stop(&route.follow_key(&message.conversation))
@@ -3319,15 +3332,15 @@ async fn session_turn(
     }
     let invited = match &message.message_id {
         MessageId::Follow(_, id) => Some((route.follow_key(&message.conversation), *id)),
-        MessageId::Subagent { .. } => message
-            .message_id
-            .asked_under()
-            .map(|(key, id)| (key.to_owned(), id)),
-        MessageId::Native(_)
+        MessageId::Job { .. }
+        | MessageId::Subagent { .. }
+        | MessageId::Native(_)
         | MessageId::QuestionAnswer(_)
         | MessageId::Github(_)
-        | MessageId::Wake { .. }
-        | MessageId::Job { .. } => None,
+        | MessageId::Wake { .. } => message
+            .message_id
+            .job_invitation()
+            .map(|(key, id)| (key.to_owned(), id)),
     };
     let invitation = if let Some((key, id)) = invited {
         let Some(invitation) = follow.and_then(|table| table.running_invitation(key, id)) else {
@@ -3929,7 +3942,10 @@ async fn session_turn(
         .map(Opening::Previous);
     // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
     let stopped_jobs = (!cancellation.signal().is_cancelled())
-        .then(|| runner.jobs.take_untold_stops(&key))
+        .then(|| {
+            let chat = route.follow_key(&message.conversation);
+            runner.jobs.take_untold_stops(&key, &chat)
+        })
         .flatten();
     let stop_notice = stop_notice
         .into_iter()
@@ -4138,10 +4154,7 @@ async fn session_turn(
         .get(&message.conversation.kind)
         .cloned()
         .unwrap_or_default();
-    let mut leg = leg.with_cancel_signal(cancellation.signal());
-    if let Some(invitation) = &invitation {
-        leg = leg.with_send_gate(invitation.gate.clone());
-    }
+    let leg = leg.with_cancel_signal(cancellation.signal());
     let detail = personalization
         .progress_detail()
         .unwrap_or(route.progress_detail);
@@ -4412,7 +4425,7 @@ async fn session_turn(
         .zip(Anchor::from_inbound(message, route))
         .map(|(store, anchor)| {
             SessionWakes::new(
-                (anchor, message.received_at.into_std()),
+                (anchor, message.asked_at().into_std()),
                 identifiers.clone(),
                 Arc::clone(store),
                 runner.broker.clone(),
@@ -5364,7 +5377,7 @@ async fn session_turn(
                     Terminal::Question(Box::new(crate::transport::slack::question::Pending {
                         question,
                         request: crate::transport::bound_inbound(&steers.user_text(&message.text)),
-                        received: message.received_at.into_std(),
+                        received: message.asked_at().into_std(),
                         agent: route.agent.clone(),
                         conversation: message.conversation.clone(),
                         subject: message.subject.name().clone(),
@@ -5399,7 +5412,7 @@ async fn session_turn(
                         .or_insert(notice);
                 }
                 if let Some(stopped_jobs) = stopped_jobs {
-                    runner.jobs.keep_untold_stops(&key, stopped_jobs);
+                    runner.jobs.keep_untold_stops(stopped_jobs);
                 }
             }
             (
@@ -5501,17 +5514,13 @@ async fn session_turn(
         && let Some(table) = runner.follow.as_ref()
         && let Some(target) = leave_request
     {
-        let key = route.follow_key(&message.conversation);
         match target {
-            crate::follow::LeaveTarget::Route => Some((Arc::clone(table), key, None)),
-            crate::follow::LeaveTarget::Invitation(Some(id)) => {
-                if let Some(stop) = table.begin_group_stop(&key, id, SystemTime::now()) {
-                    // Keep later writes pending while the transport delivers the farewell.
-                    stop.drain_writes().await;
-                    Some((Arc::clone(table), key, Some(stop)))
-                } else {
-                    None
-                }
+            crate::follow::LeaveTarget::Route | crate::follow::LeaveTarget::Invitation(Some(_)) => {
+                Some((
+                    Arc::clone(table),
+                    route.follow_key(&message.conversation),
+                    target,
+                ))
             }
             crate::follow::LeaveTarget::Invitation(None) => None,
         }
@@ -5637,49 +5646,37 @@ async fn session_turn(
             | MessageOutcome::RouteLost
             | MessageOutcome::Unrouted => false,
         };
-        if let Some((table, key, stop)) = leave {
+        if let Some((table, key, target)) = leave {
             let index = route.route_index;
-            let (transitioned, expected) = if let Some(stop) = &stop {
-                if let Some(_exclusive) = stop.suspend(&table, &key).await {
-                    let request = CancelRequest::of(message);
-                    runner
-                        .gate
-                        .cancel_invitation(&key, stop.invitation, &request);
-                    runner
-                        .jobs
-                        .cancel_invitation(&key, stop.invitation, &request);
-                    (true, Some(stop.invitation))
-                } else {
-                    (false, Some(stop.invitation))
-                }
-            } else {
-                (table.suspend(&key), None)
+            let (invited, by_route) = match target {
+                crate::follow::LeaveTarget::Route => (table.invited(&key).map(|(id, _)| id), true),
+                crate::follow::LeaveTarget::Invitation(id) => (id, false),
             };
-            if transitioned || expected.is_none() {
+            let left = invited.filter(|&id| {
+                runner
+                    .end_invitation(&table, &key, id, &CancelRequest::of(message))
+                    .is_some()
+            });
+            if left.is_some() || by_route {
                 release_thread_ownership(runner, message).await;
             }
-            match offload(move || match expected {
-                Some(id) if transitioned => table.finish_group_stop(&key, id),
-                Some(_) => Ok(()),
-                None => table.leave(&key),
-            })
-            .await
-            {
-                Ok(Ok(())) if transitioned => tracing::info!(
-                    audit.event = "gateway.follow",
-                    operation = "self-left",
-                    cause = "leave",
-                    route = index,
-                    "gateway.follow"
-                ),
-                Ok(Ok(())) => {}
-                _ => dekopon_core::warn_event!(
-                    audit.event = "gateway.follow",
-                    operation = "refused",
-                    route = index,
-                    reason = "persistence",
-                    "gateway.follow"
-                ),
+            if let Some(id) = left {
+                match offload(move || table.finish_group_stop(&key, id)).await {
+                    Ok(Ok(())) => tracing::info!(
+                        audit.event = "gateway.follow",
+                        operation = "self-left",
+                        cause = "leave",
+                        route = index,
+                        "gateway.follow"
+                    ),
+                    _ => dekopon_core::warn_event!(
+                        audit.event = "gateway.follow",
+                        operation = "refused",
+                        route = index,
+                        reason = "persistence",
+                        "gateway.follow"
+                    ),
+                }
             }
         }
         if let Some(invitation) = &invitation

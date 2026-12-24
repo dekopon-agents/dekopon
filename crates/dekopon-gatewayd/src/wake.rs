@@ -707,9 +707,7 @@ impl SessionWakes {
             })?
             .with_identifiers(self.identifiers.clone());
         if let Some(invitation) = &self.invitation {
-            leg = leg
-                .with_cancel_signal(invitation.signal.clone())
-                .with_send_gate(invitation.gate.clone());
+            leg = leg.with_cancel_signal(invitation.signal.clone());
         }
         let run = self
             .job_control
