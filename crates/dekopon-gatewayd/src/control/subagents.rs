@@ -490,6 +490,7 @@ pub(super) fn openapi() -> serde_json::Value {
 async fn the_spawn_command_accepts_the_same_model_segments_as_the_listener() {
     use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 
+    dekopon_broker_host::enable_test_component_memoization();
     let provider = BrokerProviderRegistry::load(
         [dekopon_test_support::provider_fixture(
             "gateway-control-provider.wasm",

@@ -11,8 +11,10 @@ mod ifs;
 use case_pattern::PatternChar;
 mod file_operand;
 mod nesting;
+mod several_files;
 pub(crate) mod stage_out;
 use ifs::{Action, Boundary, Ifs, Kind};
+use several_files::{Reading, Several, status_of};
 use stage_out::{Destination, OutputMode, StageOut, WriteTarget};
 
 use std::{
@@ -107,8 +109,21 @@ enum ParsedStream<'a> {
     Cat(&'a [String]),
     Base64(&'a [String]),
     Lines(builtins::text::lines::Selection),
+    Headed(
+        builtins::text::lines::Selection,
+        builtins::text::lines::Heading<'a>,
+    ),
     Text(builtins::text::stream::Operation),
+    TextIn(
+        &'a builtins::text::stream::Operation,
+        builtins::text::stream::InFile<'a>,
+    ),
     Extra(builtins::text::extra::Operation),
+    WcRow(
+        builtins::text::extra::WcColumns,
+        &'a str,
+        &'a mut builtins::text::extra::WcCounts,
+    ),
     Jq(builtins::jq::Options),
     Awk(builtins::awk::Options),
     Number(&'a mut builtins::misc::LineNumbers),
@@ -129,8 +144,11 @@ impl ParsedStream<'_> {
             Self::Cat(_)
             | Self::Base64(_)
             | Self::Lines(_)
+            | Self::Headed(..)
             | Self::Text(_)
+            | Self::TextIn(..)
             | Self::Extra(_)
+            | Self::WcRow(..)
             | Self::Jq(_)
             | Self::Number(_) => {}
         }
@@ -140,8 +158,19 @@ impl ParsedStream<'_> {
                 builtins::text::lines::run(selection, &mut reader, budget, emit)
                     .map(|()| ExitCode::SUCCESS)
             }
+            Self::Headed(selection, heading) => {
+                builtins::text::lines::run_headed(selection, heading, &mut reader, budget, emit)
+                    .map(|()| ExitCode::SUCCESS)
+            }
             Self::Text(operation) => {
-                builtins::text::stream::run_parsed(operation, &mut reader, budget, emit)
+                builtins::text::stream::run_parsed(&operation, None, &mut reader, budget, emit)
+            }
+            Self::TextIn(operation, file) => {
+                builtins::text::stream::run_parsed(operation, Some(file), &mut reader, budget, emit)
+            }
+            Self::WcRow(columns, name, total) => {
+                builtins::text::extra::wc_row(columns, (name, total), &mut reader, budget, emit)
+                    .map(|()| ExitCode::SUCCESS)
             }
             Self::Extra(operation) => {
                 builtins::text::extra::run_parsed(operation, &mut reader, budget, emit)
@@ -172,10 +201,11 @@ impl ParsedStream<'_> {
     fn slice(&self) -> Vec<String> {
         use builtins::text::lines::Selection;
         match self {
-            Self::Lines(Selection::First(count)) => {
+            Self::Lines(Selection::First(count)) | Self::Headed(Selection::First(count), _) => {
                 vec!["--lines".to_owned(), format!("1:{count}")]
             }
-            Self::Lines(Selection::FirstBytes(count)) => {
+            Self::Lines(Selection::FirstBytes(count))
+            | Self::Headed(Selection::FirstBytes(count), _) => {
                 vec!["--limit".to_owned(), count.to_string()]
             }
             Self::Lines(
@@ -184,10 +214,19 @@ impl ParsedStream<'_> {
                 | Selection::From(_)
                 | Selection::FromByte(_),
             )
+            | Self::Headed(
+                Selection::Last(_)
+                | Selection::LastBytes(_)
+                | Selection::From(_)
+                | Selection::FromByte(_),
+                _,
+            )
             | Self::Cat(_)
             | Self::Base64(_)
             | Self::Text(_)
+            | Self::TextIn(..)
             | Self::Extra(_)
+            | Self::WcRow(..)
             | Self::Jq(_)
             | Self::Awk(_)
             | Self::Number(_) => Vec::new(),
@@ -294,34 +333,36 @@ impl Builtin {
             }
             Self::Cap => return evaluator.run_simple_builtin(builtins::cap::cap, arguments, input),
             Self::Head => builtins::text::lines::head(arguments)
-                .map(|(operation, operand)| (ParsedStream::Lines(operation), operand)),
+                .map(|(selection, files)| Several::Lines(selection).over(files)),
             Self::Tail => builtins::text::lines::tail(arguments)
-                .map(|(operation, operand)| (ParsedStream::Lines(operation), operand)),
-            Self::Grep => builtins::text::stream::grep(arguments)
-                .map(|(operation, operand)| (ParsedStream::Text(operation), operand)),
+                .map(|(selection, files)| Several::Lines(selection).over(files)),
+            Self::Grep => builtins::text::stream::grep(arguments, evaluator.directory_search())
+                .map(|(operation, files)| Several::Grep(operation).over(files)),
             Self::Sed => builtins::text::stream::sed(arguments)
-                .map(|(operation, operand)| (ParsedStream::Text(operation), operand)),
+                .map(|(operation, operand)| Reading::One(ParsedStream::Text(operation), operand)),
             Self::Cut => builtins::text::extra::cut(arguments)
-                .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
+                .map(|(operation, operand)| Reading::One(ParsedStream::Extra(operation), operand)),
             Self::Uniq => builtins::text::extra::uniq(arguments)
-                .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
+                .map(|(operation, operand)| Reading::One(ParsedStream::Extra(operation), operand)),
             Self::Wc => builtins::text::extra::wc(arguments)
-                .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
+                .map(|(columns, files)| Several::Wc(columns).over(files)),
             Self::Sort => builtins::text::extra::sort(arguments)
-                .map(|(operation, operand)| (ParsedStream::Extra(operation), operand)),
+                .map(|(operation, operand)| Reading::One(ParsedStream::Extra(operation), operand)),
             Self::Jq => builtins::jq::options(arguments)
-                .map(|(options, operand)| (ParsedStream::Jq(options), operand)),
+                .map(|(options, files)| Several::Jq(options).over(files)),
             Self::Awk => builtins::awk::parse(arguments, &evaluator.budget)
-                .map(|(options, operand)| (ParsedStream::Awk(options), operand))
+                .map(|(options, operand)| Reading::One(ParsedStream::Awk(options), operand))
                 .map_err(CommandFailure::from),
             Self::Cat => match builtins::misc::cat_mode(arguments) {
-                Ok(builtins::misc::CatMode::Copy) => Ok((ParsedStream::Cat(arguments), None)),
+                Ok(builtins::misc::CatMode::Copy) => {
+                    Ok(Reading::One(ParsedStream::Cat(arguments), None))
+                }
                 Ok(builtins::misc::CatMode::Number(names)) => {
                     return evaluator.cat_numbered(&names, input, stdout_sink);
                 }
                 Err(failure) => Err(failure),
             },
-            Self::Base64 => Ok((ParsedStream::Base64(arguments), None)),
+            Self::Base64 => Ok(Reading::One(ParsedStream::Base64(arguments), None)),
             Self::Xargs => return evaluator.run_xargs(arguments, input, stdout_sink),
         };
         evaluator.run_stream(self.name(), parsed, input, stdout_sink)
@@ -761,7 +802,6 @@ fn execute(
         last_status: ExitCode::SUCCESS,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs::default(),
-        tail: TailHold::Off,
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&program)
@@ -846,7 +886,6 @@ fn evaluate_seed(
             local: scope.local,
             ..Default::default()
         },
-        tail: TailHold::Off,
     };
     let (exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
         evaluator.adopt()?;
@@ -1024,36 +1063,6 @@ struct Evaluator<'a> {
     last_status: ExitCode,
     last_substitution_status: ExitCode,
     jobs: ScriptJobs,
-    tail: TailHold<'a>,
-}
-
-fn dispatch<'a>(
-    invoker: &'a dyn CapabilityInvoker,
-    hold: bool,
-    call: crate::RunCall,
-    streams: crate::Streams,
-    tree: &TreeContext,
-) -> (crate::RunResult, Option<crate::HeldCommit<'a>>) {
-    if hold {
-        invoker.run_holding_commit(call, streams, tree)
-    } else {
-        (invoker.run(call, streams, tree), None)
-    }
-}
-
-#[derive(Default)]
-enum TailHold<'a> {
-    #[default]
-    Off,
-    Armed,
-    Held(Box<HeldTail<'a>>),
-}
-
-struct HeldTail<'a> {
-    capability: String,
-    commit: crate::HeldCommit<'a>,
-    stderr: Sink,
-    span: tracing::Span,
 }
 
 pub(crate) struct JobScope {
@@ -1888,18 +1897,6 @@ impl<'a> Evaluator<'a> {
         let Some((last, producers)) = pipeline.commands.split_last() else {
             return Ok((ExitCode::SUCCESS, None));
         };
-        let outer = std::mem::take(&mut self.tail);
-        let executed = self.execute_stages(pipeline, last, producers);
-        self.tail = outer;
-        executed
-    }
-
-    fn execute_stages(
-        &mut self,
-        pipeline: &Pipeline,
-        last: &Command,
-        producers: &[Command],
-    ) -> Result<(ExitCode, Option<Flow>), FatalError> {
         let permits = self
             .budget
             .tree()
@@ -1957,10 +1954,6 @@ impl<'a> Evaluator<'a> {
                 telemetry::record_compound_stage(span);
             }
             let _entered_compound = compound_span.as_ref().map(tracing::Span::enter);
-            self.tail = match (producers.is_empty(), last) {
-                (false, Command::Simple(_)) => TailHold::Armed,
-                (true, _) | (false, Command::Compound { .. }) => TailHold::Off,
-            };
             let executed = self.tested(pipeline.negated, |evaluator| {
                 evaluator.execute_command(last, input)
             });
@@ -1976,7 +1969,6 @@ impl<'a> Evaluator<'a> {
             (outcomes, diagnostics, executed, last_trace)
         });
         self.shared_charges.clear();
-        let tail = std::mem::take(&mut self.tail);
         let deferred =
             parent_join.and_then(|parent| std::mem::replace(&mut self.jobs.at_join, parent));
 
@@ -2018,22 +2010,10 @@ impl<'a> Evaluator<'a> {
             self.collect_waited(ready, executed.as_ref().err())?;
         }
         diagnostics.write(&mut self.stderr_capture, &mut self.output);
-        let executed = executed.inspect_err(|error| {
-            // A fatal stage abandons the write without sending a settlement frame.
-            if let TailHold::Held(held) = &tail {
-                let status = telemetry::fatal_exit_code(error);
-                held.span.record("shell.command.exit_code", status.get());
-                held.span.record("outcome", telemetry::fatal_outcome(error));
-                self.counters.record_status(status);
-            }
-        })?;
-        let mut last = match executed {
+        let last = match executed? {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
             Executed::Result(result) => result,
         };
-        if let TailHold::Held(held) = tail {
-            self.settle_tail(*held, &stages, &mut last)?;
-        }
         stages.push(last.status);
 
         let mut status = last.status;
@@ -2250,7 +2230,6 @@ impl<'a> Evaluator<'a> {
                 forwarded: Some(Vec::new()),
                 ..Default::default()
             },
-            tail: TailHold::Off,
         })
     }
 
@@ -2802,9 +2781,6 @@ impl<'a> Evaluator<'a> {
             self.active_buffer = Some((name.clone(), self.captures.len()));
         }
         let executed = self.run_argv(&mut argv, input, literal_help, &stdout);
-        if let TailHold::Held(held) = &mut self.tail {
-            held.stderr = stderr.clone();
-        }
         if stdout != Sink::Value {
             self.active_buffer = active_buffer;
         }
@@ -3078,14 +3054,9 @@ impl<'a> Evaluator<'a> {
                 telemetry::fatal_outcome(fatal),
             ),
         };
-        if let TailHold::Held(held) = &mut self.tail {
-            // The stage owns the command's terminal status until the broker replies.
-            held.span = span.clone();
-        } else {
-            span.record("shell.command.exit_code", status.get());
-            span.record("outcome", outcome);
-            self.counters.record_status(status);
-        }
+        span.record("shell.command.exit_code", status.get());
+        span.record("outcome", outcome);
+        self.counters.record_status(status);
         if traced && let Ok(Executed::Result(result)) = &executed {
             telemetry::record_output(&span, &result.value);
         }
@@ -3098,12 +3069,15 @@ impl<'a> Evaluator<'a> {
     fn run_stream(
         &mut self,
         name: &str,
-        parsed: Result<(ParsedStream<'_>, Option<String>), CommandFailure>,
+        parsed: Result<Reading<'_>, CommandFailure>,
         input: StageInput,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         let (parsed, operand) = match parsed {
-            Ok(parsed) => parsed,
+            Ok(Reading::One(parsed, operand)) => (parsed, operand),
+            Ok(Reading::Several(several, files)) => {
+                return self.run_several(name, (several, &files), input, stdout_sink);
+            }
             Err(failure) => return self.failed(failure),
         };
         let mode = match &parsed {
@@ -3118,21 +3092,39 @@ impl<'a> Evaluator<'a> {
             ParsedStream::Base64(_) => OutputMode::Base64,
             ParsedStream::Awk(_) => OutputMode::Awk,
             ParsedStream::Lines(_)
+            | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
+            | ParsedStream::TextIn(..)
             | ParsedStream::Extra(_)
+            | ParsedStream::WcRow(..)
             | ParsedStream::Jq(_)
             | ParsedStream::Number(_) => OutputMode::Lines,
         };
         let mut output = StageOut::new(self, stdout_sink, mode);
         let outcome = match parsed {
             ParsedStream::Cat(arguments) => {
-                builtins::misc::cat_stream(arguments, |name| output.named(self, name, stdout_sink))
-                    .map(|()| ExitCode::SUCCESS)
+                let mut failed = None;
+                builtins::misc::cat_stream(arguments, |file| {
+                    match output.named(self, file, stdout_sink) {
+                        Err(failure) if arguments.len() > 1 => {
+                            let status = self
+                                .absorb(failure.naming(name, file))
+                                .map_err(CommandFailure::Fatal)?;
+                            failed.get_or_insert(status);
+                            Ok(!self.reader_gone)
+                        }
+                        outcome => outcome,
+                    }
+                })
+                .map(|()| status_of(failed))
             }
             parsed @ (ParsedStream::Base64(_)
             | ParsedStream::Lines(_)
+            | ParsedStream::Headed(..)
             | ParsedStream::Text(_)
+            | ParsedStream::TextIn(..)
             | ParsedStream::Extra(_)
+            | ParsedStream::WcRow(..)
             | ParsedStream::Jq(_)
             | ParsedStream::Awk(_)
             | ParsedStream::Number(_)) => {
@@ -3150,25 +3142,14 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Executed, FatalError> {
         let mut output = StageOut::new(self, stdout_sink, OutputMode::Lines);
         let mut numbers = builtins::misc::LineNumbers::default();
-        let mut input = Some(input);
-        let mut outcome = Ok(ExitCode::SUCCESS);
-        for name in if names.is_empty() { &["-"] } else { names } {
-            let stage = match *name {
-                "-" => input.take(),
-                _ => None,
-            }
-            .unwrap_or_else(|| StageInput::Piped(PipeReader::default()));
-            outcome = self.run_operand(
-                "cat",
-                Some(name),
-                ParsedStream::Number(&mut numbers),
-                stage,
-                &mut output,
-            );
-            if outcome.is_err() || self.reader_gone {
-                break;
-            }
-        }
+        let names = if names.is_empty() { &["-"] } else { names };
+        let outcome = self
+            .each_file("cat", names, input, |evaluator, file, input| {
+                let parsed = ParsedStream::Number(&mut numbers);
+                evaluator.run_one_of("cat", file, parsed, input, &mut output)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .map(status_of);
         self.finish_stream(outcome, output)
     }
 
@@ -3319,8 +3300,6 @@ impl<'a> Evaluator<'a> {
         literal_help: bool,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
-        // The pipeline's hold belongs to this dispatch, before a builtin or function can run nested commands.
-        let hold = self.take_armed();
         let Some(resolution) = resolution else {
             if let Some(executed) = self.run_control_word(command, arguments, input)? {
                 return Ok(executed);
@@ -3358,7 +3337,7 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                let outcome = self.run_provider(call, input, stdout_sink, hold);
+                let outcome = self.run_provider(call, input, stdout_sink);
                 self.completed(outcome)
             }
             Resolution::NotFound => {
@@ -3366,7 +3345,7 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                match self.run_provider(call, input, stdout_sink, hold) {
+                match self.run_provider(call, input, stdout_sink) {
                     Err(CommandFailure::Fatal(FatalError::Limit(
                         error @ LimitExceeded::ShellThreads { .. },
                     ))) => {
@@ -3385,7 +3364,6 @@ impl<'a> Evaluator<'a> {
         call: crate::RunCall,
         input: StageInput,
         sink: &Sink,
-        hold: bool,
     ) -> Result<CommandResult, CommandFailure> {
         self.budget.check_deadline()?;
         let mut capability = call.word.clone();
@@ -3442,7 +3420,7 @@ impl<'a> Evaluator<'a> {
         let joined = thread::scope(|scope| {
             let call = call_permit.spawn(scope, CALL_THREAD, || {
                 tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| dispatch(invoker, hold, call, streams, &tree))
+                    span.in_scope(|| invoker.run(call, streams, &tree))
                 })
             })?;
             let feeder = feed.map(|((mut reader, socket, inherited), permit)| {
@@ -3474,7 +3452,6 @@ impl<'a> Evaluator<'a> {
                 )));
             }
         };
-        let (result, held) = result;
         let result = match result {
             crate::RunResult::Invoked {
                 capability: reported,
@@ -3523,89 +3500,8 @@ impl<'a> Evaluator<'a> {
                 });
             }
         }
-        self.hold_tail(capability, held);
         copied.status = status;
         Ok(copied)
-    }
-
-    fn hold_tail(&mut self, capability: String, held: Option<crate::HeldCommit<'a>>) {
-        if let Some(commit) = held {
-            self.tail = TailHold::Held(Box::new(HeldTail {
-                capability,
-                commit,
-                stderr: Sink::Diagnostics,
-                span: tracing::Span::none(),
-            }));
-        }
-    }
-
-    fn take_armed(&mut self) -> bool {
-        match std::mem::take(&mut self.tail) {
-            TailHold::Armed => true,
-            TailHold::Off => false,
-            held @ TailHold::Held(_) => {
-                self.tail = held;
-                false
-            }
-        }
-    }
-
-    fn settle_tail(
-        &mut self,
-        held: HeldTail<'_>,
-        producers: &[ExitCode],
-        last: &mut CommandResult,
-    ) -> Result<(), FatalError> {
-        let HeldTail {
-            capability,
-            commit,
-            stderr,
-            span,
-        } = held;
-        let upstream = producers.iter().all(|stage| *stage == ExitCode::SUCCESS);
-        let result = commit.settle(if upstream {
-            crate::Settle::Commit
-        } else {
-            crate::Settle::Discard
-        });
-        last.status = ExitCode::from(&result);
-        span.record("shell.command.exit_code", last.status.get());
-        span.record("outcome", telemetry::outcome_label(last.status));
-        self.counters.record_status(last.status);
-
-        // Resolve and open redirects once, at command start. Only the late diagnostics
-        // arrive here, after the producers have joined and the broker has replied.
-        let mut capture = self.capture_stderr(&stderr);
-        if !upstream {
-            capture.push(&format!(
-                "{capability}: write discarded: an earlier stage of the pipeline failed"
-            ));
-        }
-        match result {
-            CapabilityCallResult::Succeeded => {}
-            CapabilityCallResult::SucceededWithStderr(stderr)
-            | CapabilityCallResult::Exited { stderr, .. } => {
-                for line in stderr.lines() {
-                    capture.push(line);
-                }
-            }
-            CapabilityCallResult::Denied { reason } => {
-                capture.push(&denied(&capability, &reason));
-            }
-            CapabilityCallResult::Failed { error, detail } => {
-                capture.push(&call_failed(&capability, &error, detail.as_ref()));
-            }
-            CapabilityCallResult::NotFound => {
-                capture.push(&call_not_found(&capability));
-            }
-        }
-        let diagnostics = capture.finish();
-        if stderr == Sink::Value {
-            merge_diagnostics(last, diagnostics);
-            Ok(())
-        } else {
-            self.route_diagnostics(diagnostics, &stderr)
-        }
     }
 
     fn call_permits<F>(

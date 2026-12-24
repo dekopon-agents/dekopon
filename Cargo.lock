@@ -1570,6 +1570,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "mime",
+ "mime_guess",
  "minijinja",
  "opentelemetry",
  "opentelemetry_sdk",

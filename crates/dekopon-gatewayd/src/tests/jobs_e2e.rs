@@ -2330,7 +2330,6 @@ pub(super) fn attested(
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }

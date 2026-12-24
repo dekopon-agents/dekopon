@@ -389,6 +389,8 @@ pub struct SecretUseGrant {
     pub sink: SecretSinkKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basic_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub allowed_methods: Vec<String>,
     pub allowed_paths: Vec<HttpPathRule>,
@@ -453,6 +455,7 @@ impl SecretUseGrant {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
+                    | SecretSinkKind::HttpHeader
                     | SecretSinkKind::VmPrecondition,
                     HttpPathRule::Exact { .. } | HttpPathRule::SegmentPrefix { .. },
                 ) => {}
@@ -467,13 +470,34 @@ impl SecretUseGrant {
             (
                 SecretSinkKind::HttpBearer
                 | SecretSinkKind::HttpBot
+                | SecretSinkKind::HttpHeader
                 | SecretSinkKind::VmPrecondition
                 | SecretSinkKind::VmEgressProfile,
                 None,
             ) => {}
             _ => return Err(SecretUseGrantError::InvalidUsername),
         }
-        Ok(())
+        match (self.sink, self.header.as_deref()) {
+            (SecretSinkKind::HttpHeader, Some(header)) if is_http_token(header) => Ok(()),
+            (SecretSinkKind::HttpHeader, Some(_)) => Err(SecretUseGrantError::InvalidHeader),
+            (SecretSinkKind::HttpHeader, None) => Err(SecretUseGrantError::MissingHeader),
+            (
+                SecretSinkKind::HttpBearer
+                | SecretSinkKind::HttpBasic
+                | SecretSinkKind::HttpBot
+                | SecretSinkKind::VmPrecondition
+                | SecretSinkKind::VmEgressProfile,
+                None,
+            ) => Ok(()),
+            (
+                SecretSinkKind::HttpBearer
+                | SecretSinkKind::HttpBasic
+                | SecretSinkKind::HttpBot
+                | SecretSinkKind::VmPrecondition
+                | SecretSinkKind::VmEgressProfile,
+                Some(_),
+            ) => Err(SecretUseGrantError::UnexpectedHeader),
+        }
     }
 }
 
@@ -500,6 +524,12 @@ pub enum SecretUseGrantError {
     InvalidMapRevision,
     #[error("secret sink and Basic username do not agree")]
     InvalidUsername,
+    #[error("an httpHeader binding needs `header`, the request header that carries the secret")]
+    MissingHeader,
+    #[error("`header` is not an HTTP header name")]
+    InvalidHeader,
+    #[error("only an httpHeader binding takes `header`")]
+    UnexpectedHeader,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]

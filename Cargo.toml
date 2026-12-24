@@ -203,17 +203,21 @@ debug = "line-tables-only"
 
 # Every broker boot compiles provider components with Cranelift. Unoptimized, that compile is
 # ~90% of `cargo test` CPU; optimizing just the compiler crates cuts suite CPU 8x.
+# Their checks on themselves stay off: they are slow, and Cranelift's debug assertions also turn on
+# its `log::trace!` calls, which every test that captures logs then records.
+# `sha2` is here because tests hash tens of megabytes.
 [profile.dev.package]
-cranelift-codegen = { opt-level = 3 }
-cranelift-bforest = { opt-level = 3 }
-cranelift-entity = { opt-level = 3 }
-cranelift-frontend = { opt-level = 3 }
-cranelift-control = { opt-level = 3 }
-cranelift-bitset = { opt-level = 3 }
-cranelift-assembler-x64 = { opt-level = 3 }
-regalloc2 = { opt-level = 3 }
-wasmparser = { opt-level = 3 }
-wasmtime-environ = { opt-level = 3 }
-wasmtime-internal-cranelift = { opt-level = 3 }
-gimli = { opt-level = 3 }
+cranelift-codegen = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-bforest = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-entity = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-frontend = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-control = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-bitset = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+cranelift-assembler-x64 = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+regalloc2 = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+wasmparser = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+wasmtime-environ = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+wasmtime-internal-cranelift = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+gimli = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+sha2 = { opt-level = 3 }
 "*" = { debug = false }

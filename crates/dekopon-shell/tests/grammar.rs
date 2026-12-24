@@ -362,13 +362,13 @@ fn converted_builtin_argv_keeps_clusters_values_and_refusals_local() {
     let result = run("grep --bogus; echo after");
     assert_eq!(
         result.output,
-        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)\nafter"
+        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)\nafter"
     );
     assert_eq!(result.exit_code.get(), 0);
     let result = run("printf 'unread\\n' | { grep --bogus; cat; }");
     assert_eq!(
         result.output,
-        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
+        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
     );
     let result = run("head -n 3 --help; echo after");
     assert!(result.output.contains("--help"), "{result:?}");
@@ -1668,9 +1668,7 @@ fn text_operands_read_exact_named_buffers_without_host_paths() {
         missing.output.contains("wc: /tmp/epic.txt: no such buffer, nor a readable workspace file: this agent has no `fs.read`"),
         "{missing:?}"
     );
-    for command in [
-        "grep a", "sort", "uniq", "wc -l", "cut -f 1", "head", "tail", "jq .",
-    ] {
+    for command in ["sort", "uniq", "cut -f 1"] {
         let outcome = run(&format!("echo a | {command} first second"));
         assert_eq!(outcome.exit_code.get(), 2, "{command}: {outcome:?}");
         assert!(
@@ -1935,12 +1933,12 @@ fn help_interception_decides_on_the_unexpanded_word_not_the_expanded_string() {
     assert_eq!(output(r#"x=--help; echo "$x""#), "--help");
     assert_eq!(
         output(r#"pat=--help; grep "$pat""#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
     );
     assert_eq!(output(r#"printf 'a\n--help\n' | xargs echo"#), "a\n--help");
     assert_eq!(
         output(r#"f() { "$@" --help; }; f grep -v"#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -m N -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
     );
 }
 
@@ -4016,44 +4014,20 @@ fn exit_in_a_non_final_stage_ends_only_that_stage() {
 #[derive(Default)]
 struct Workspace {
     files: Mutex<BTreeMap<String, String>>,
-    settled: Mutex<Vec<dekopon_shell::Settle>>,
 }
 
 impl Workspace {
     fn seeded() -> Self {
         Self {
             files: Mutex::new(BTreeMap::from([("out".to_owned(), "old".to_owned())])),
-            settled: Mutex::default(),
         }
     }
 
-    fn run(&self, script: &str) -> (String, String, Vec<dekopon_shell::Settle>) {
+    fn run(&self, script: &str) -> (String, String) {
         let output = Interpreter::new(Limits::default(), shell_threads())
             .run(script, self)
             .output;
-        (
-            output,
-            self.files.lock()["out"].clone(),
-            self.settled.lock().clone(),
-        )
-    }
-
-    fn put(streams: dekopon_shell::Streams) -> (dekopon_shell::RunResult, String) {
-        let mut bytes = String::new();
-        if let Some(stdin) = streams.stdin {
-            std::io::Read::read_to_string(
-                &mut std::os::unix::net::UnixStream::from(stdin),
-                &mut bytes,
-            )
-            .unwrap();
-        }
-        let ran = dekopon_shell::RunResult::Invoked {
-            capability: "fs.put".to_owned(),
-            input: json!({}),
-            secret_use: None,
-            result: CapabilityCallResult::Succeeded,
-        };
-        (ran, bytes)
+        (output, self.files.lock()["out"].clone())
     }
 }
 
@@ -4072,30 +4046,21 @@ impl CapabilityInvoker for Workspace {
         streams: dekopon_shell::Streams,
         _tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
-        let (ran, bytes) = Self::put(streams);
+        let mut bytes = String::new();
+        if let Some(stdin) = streams.stdin {
+            std::io::Read::read_to_string(
+                &mut std::os::unix::net::UnixStream::from(stdin),
+                &mut bytes,
+            )
+            .unwrap();
+        }
         self.files.lock().insert(workspace_path(&call), bytes);
-        ran
-    }
-
-    fn run_holding_commit(
-        &self,
-        call: dekopon_shell::RunCall,
-        streams: dekopon_shell::Streams,
-        _tree: &TreeContext,
-    ) -> (
-        dekopon_shell::RunResult,
-        Option<dekopon_shell::HeldCommit<'_>>,
-    ) {
-        let (ran, bytes) = Self::put(streams);
-        let path = workspace_path(&call);
-        let held = dekopon_shell::HeldCommit::new(move |settle| {
-            self.settled.lock().push(settle);
-            if settle == dekopon_shell::Settle::Commit {
-                self.files.lock().insert(path, bytes);
-            }
-            CapabilityCallResult::Succeeded
-        });
-        (ran, Some(held))
+        dekopon_shell::RunResult::Invoked {
+            capability: "fs.put".to_owned(),
+            input: json!({}),
+            secret_use: None,
+            result: CapabilityCallResult::Succeeded,
+        }
     }
 
     fn invoke(
@@ -4115,26 +4080,32 @@ fn workspace_path(call: &dekopon_shell::RunCall) -> String {
 }
 
 #[test]
-fn a_failed_producer_leaves_the_old_file_with_or_without_pipefail() {
-    use dekopon_shell::Settle::Discard;
-    let discarded = "fs.put: write discarded: an earlier stage of the pipeline failed";
+fn a_failed_producer_lands_what_it_wrote_with_or_without_pipefail() {
     for (script, expected) in [
         (
             "{ echo first; exit 7; } | put; echo ${PIPESTATUS[@]}",
-            format!("{discarded}\n7 0"),
+            "7 0",
         ),
         (
             "set -o pipefail; { echo first; exit 7; } | put; echo $?",
-            format!("{discarded}\n7"),
+            "7",
         ),
     ] {
-        let workspace = Workspace::seeded();
         assert_eq!(
-            workspace.run(script),
-            (expected, "old".to_owned(), vec![Discard]),
+            Workspace::seeded().run(script),
+            (expected.to_owned(), "first\n".to_owned()),
             "{script}"
         );
     }
+}
+
+#[test]
+fn a_producer_ended_by_a_limit_lands_what_it_wrote() {
+    let (output, written) = Workspace::seeded()
+        .run("recurse() { recurse; }; { echo first; recurse; } | put; echo after");
+    assert_eq!(written, "first\n");
+    assert!(output.contains("recursion"), "{output}");
+    assert!(!output.contains("after"), "{output}");
 }
 
 #[test]
@@ -4145,26 +4116,21 @@ fn a_succeeding_producer_commits_the_final_stage_write() {
             workspace.run(&format!(
                 "word={word}; echo first | \"$word\"; echo ${{PIPESTATUS[@]}}"
             )),
-            (
-                "0 0".to_owned(),
-                "first\n".to_owned(),
-                vec![dekopon_shell::Settle::Commit]
-            ),
+            ("0 0".to_owned(), "first\n".to_owned()),
             "{word}"
         );
     }
 }
 
 #[test]
-fn a_final_function_or_xargs_runs_all_its_writes_without_a_pipeline_hold() {
+fn a_final_function_or_xargs_runs_all_its_writes() {
     for script in [
         "f() { put a; put b; }; { echo first; exit 7; } | f",
         "{ echo a; echo b; exit 7; } | xargs put",
     ] {
         let workspace = Workspace::seeded();
-        let (output, _, settled) = workspace.run(script);
+        let (output, _) = workspace.run(script);
         assert_eq!(output, "", "{script}");
-        assert!(settled.is_empty(), "{script}");
         let files = workspace.files.lock();
         assert_eq!(files["a"], "", "{script}");
         assert_eq!(files["b"], "", "{script}");
@@ -4177,9 +4143,7 @@ fn a_write_outside_the_final_stage_of_a_pipeline_commits_as_it_ends() {
         ("{ echo first; exit 7; } | put | cat", "first\n"),
         ("put", ""),
     ] {
-        let workspace = Workspace::seeded();
-        let (_, written, settled) = workspace.run(script);
-        assert_eq!((written.as_str(), settled), (file, Vec::new()), "{script}");
+        assert_eq!(Workspace::seeded().run(script).1, file, "{script}");
     }
 }
 

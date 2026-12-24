@@ -407,21 +407,7 @@ impl BufferedHttpClient {
     }
 
     async fn signed_api_request(&mut self, request: &mut Request) -> Result<Response, HttpError> {
-        let span = tracing::info_span!(
-            "http.request",
-            "url.full" = request.uri,
-            "http.request.method" = "GET",
-            "server.address" = tracing::field::Empty,
-            "http.response.status_code" = tracing::field::Empty,
-            "dekopon.http.request.accounted_bytes" = tracing::field::Empty,
-            "dekopon.http.response.accounted_bytes" = tracing::field::Empty,
-            "error.code" = tracing::field::Empty,
-            "error.message" = tracing::field::Empty,
-            "dekopon.http.byte_limit.key" = tracing::field::Empty,
-            "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty
-        );
+        let span = self.open_request_span(request);
         let index = self.evidence.len();
         let mut in_flight = super::InFlight::armed(&span);
         let api = self
@@ -2088,6 +2074,7 @@ mod tests {
         );
         for storage_over in [false, true] {
             let capture = CaptureLayer::workspace();
+            let mut api = String::new();
             let result = async {
                 let (destination, _storage) = fake_storage(vec![b'x'; 70000], 2).await;
                 let response = if storage_over {
@@ -2099,6 +2086,7 @@ mod tests {
                     api_over.clone()
                 };
                 let (uri, ceilings, _api) = tls_api(response.into_bytes()).await;
+                api.clone_from(&uri);
                 let mut parent = authenticated_api(&uri, ceilings);
                 parent.grant.as_mut().unwrap().max_response_bytes = 4096;
                 parent.signed_download_destination = Some(destination);
@@ -2134,6 +2122,12 @@ mod tests {
                 "maxResponseBytes"
             ));
             assert!(span_field("dekopon.http.byte_limit.bytes", "4096"));
+            assert!(span_field("url.full", api.as_str()));
+            assert!(span_field(
+                "server.address",
+                Url::parse(&api).unwrap().authority()
+            ));
+            assert_eq!(capture.spans_text().matches("url.full=").count(), 1);
             assert_eq!(
                 capture
                     .events_where(
