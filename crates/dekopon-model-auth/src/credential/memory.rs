@@ -152,6 +152,14 @@ impl<S: Subscription> LockedStore<S> for CredentialMemory<S> {
         }
     }
 
+    fn recover(
+        &self,
+        _rejected: Option<&Redacted<String>>,
+        error: S::Error,
+    ) -> Result<S::Credentials, S::Error> {
+        Err(error)
+    }
+
     async fn acquire_lock(&self, _permit: &Arc<Permit>, _timeout: Duration) -> Result<(), Failure> {
         Ok(())
     }

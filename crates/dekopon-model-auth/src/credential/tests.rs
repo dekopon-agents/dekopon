@@ -1,8 +1,8 @@
-use std::{io, sync::Arc};
+use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
 use dekopon_core::Redacted;
 
-use super::{CredentialMemory, RefreshClient, Subscription};
+use super::{CredentialFile, CredentialMemory, RefreshClient, Subscription, load};
 
 type PendingWrite = (
     Redacted<Vec<u8>>,
@@ -64,4 +64,65 @@ pub(crate) async fn interrupted_drain<S: Subscription>(
     assert!(memory.admission.is_closed());
     memory.drain().await;
     assert!(pending.try_recv().is_err());
+}
+
+pub(crate) fn set_writable(folder: &Path, writable: bool) {
+    let mode = if writable { 0o700 } else { 0o500 };
+    fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+pub(crate) async fn rotate_into_a_read_only_folder<S: Subscription>(
+    holder: &Arc<CredentialFile<S>>,
+    client: &RefreshClient,
+    accepted: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+) {
+    let spent = load::<S>(holder.path()).unwrap();
+    let mut rotation = Box::pin(holder.current(client));
+    tokio::select! {
+        _ = &mut rotation => panic!("returned before the token endpoint answered"),
+        ready = accepted => ready.unwrap(),
+    }
+    set_writable(holder.path().parent().unwrap(), false);
+    release.send(()).unwrap();
+    rotation.await.unwrap();
+    assert!(load::<S>(holder.path()).unwrap() == spent);
+    assert!(holder.snapshot().unwrap() != spent);
+}
+
+pub(crate) async fn unsaved_until_the_folder_is_writable<S: Subscription>(
+    holder: &Arc<CredentialFile<S>>,
+    client: &RefreshClient,
+    accepted: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    save_failed: &str,
+) {
+    use tracing_subscriber::prelude::*;
+
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _guard = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let failures = || {
+        capture
+            .records()
+            .iter()
+            .filter(|record| record.field("event") == Some(save_failed))
+            .count()
+    };
+    let path = holder.path();
+    let spent = load::<S>(path).unwrap();
+    rotate_into_a_read_only_folder(holder, client, accepted, release).await;
+    let rotated = holder.snapshot().unwrap();
+    assert_eq!(failures(), 1);
+
+    holder.current(client).await.unwrap();
+    assert!(load::<S>(path).unwrap() == spent);
+    assert!(holder.snapshot().unwrap() == rotated);
+    assert_eq!(failures(), 2);
+
+    set_writable(path.parent().unwrap(), true);
+    holder.current(client).await.unwrap();
+    assert!(load::<S>(path).unwrap() == rotated);
+    assert_eq!(failures(), 2);
 }
