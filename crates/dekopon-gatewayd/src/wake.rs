@@ -29,11 +29,12 @@ use crate::{
 mod delivery;
 pub(crate) mod store;
 
+pub(crate) use crate::store::Owed;
 pub(crate) use delivery::{
     Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport, Replay, TickEnd,
     TickResult,
 };
-pub(crate) use store::{Fired, Owed, Resolved, Tick, WakeStore};
+pub(crate) use store::{Fired, Resolved, Tick, WakeStore};
 
 pub(crate) const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
 

@@ -1229,18 +1229,20 @@ async fn a_reminder_whose_model_fails_posts_its_note_and_waits_for_a_chat_that_i
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_the_model_answered_owes_a_chat_that_is_down_only_its_note() {
+    use dekopon_model::error::{InferenceError, ProviderFailure};
     let undelivered = "Reminder: send the report\n\nI couldn't deliver my answer.";
-    let ran = || Some(script_call("echo sent"));
+    let ran = || Ok(script_call("echo sent"));
+    let down = || Err(InferenceError::Provider(ProviderFailure::new(503, "down")));
     for (turns, told) in [
-        (vec![Some(answer("done"))], undelivered),
-        (vec![ran(), Some(answer("done"))], undelivered),
-        (vec![ran(), None], "Reminder: send the report\n\nStopped:"),
+        (vec![Ok(answer("done"))], undelivered),
+        (vec![ran(), Ok(answer("done"))], undelivered),
+        (vec![ran(), down()], "Reminder: send the report\n\nStopped:"),
     ] {
         let directory = temporary();
         let broker = broker_back(directory.path(), Vec::new());
         let asked = turns.len();
-        let again = std::iter::repeat_with(|| Some(answer("again"))).take(20);
-        let models = ModelScript::scripted(turns.into_iter().chain(again));
+        let again = || std::iter::repeat_with(ran).take(20);
+        let models = ModelScript::results(turns.into_iter().chain(again()));
         let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
         room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
         let anchor = channel_anchor();
@@ -1249,12 +1251,22 @@ async fn a_reminder_the_model_answered_owes_a_chat_that_is_down_only_its_note() 
         room.offered(5).await;
         assert_eq!(models.requests(), asked);
         assert_eq!(wakes::stored_wakes(&room.store).len(), 1);
+        serving.stop().await;
+
+        let directory = room.into_directory();
+        let broker = socket(directory.path());
+        let models = ModelScript::results(again());
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
+        let serving = room.serve().await;
+        room.until(|| room.chat.refusals.load(Ordering::SeqCst) < usize::MAX - 2)
+            .await;
         room.chat.refusals.store(0, Ordering::SeqCst);
         room.until(|| !room.chat.posted().is_empty()).await;
         let posted = room.chat.posted().remove(0);
         assert!(posted.starts_with(told), "{posted}");
         room.posted_once_and_settled(&[&posted]).await;
-        assert_eq!(models.requests(), asked);
+        assert_eq!(models.requests(), 0);
         assert!(wakes::stored_wakes(&room.store).is_empty());
         serving.stop().await;
     }

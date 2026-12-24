@@ -263,6 +263,25 @@ pub(crate) struct PendingDelivery {
     pub(crate) notice: String,
     #[serde(default, skip_serializing_if = "CheckState::is_ready")]
     pub(crate) digest_check: CheckState,
+    #[serde(default, skip_serializing_if = "Owed::is_turn")]
+    pub(crate) owed: Owed,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Owed {
+    #[default]
+    Turn,
+    Post(String),
+}
+
+impl Owed {
+    const fn is_turn(&self) -> bool {
+        match self {
+            Self::Turn => true,
+            Self::Post(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -25,7 +25,7 @@ use crate::{
     pr_subscription::PullRequestLinkTarget,
     store::{
         AnchorRow, Change, CheckOutput, CheckState, ConversationKey, Durability, DurableStore,
-        JobRow, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
+        JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
         WatchRow, millis,
     },
     transport::{InboundMessage, ReplyTarget},
@@ -75,13 +75,6 @@ struct Wake {
 struct Pending {
     delivery: PendingDelivery,
     offer: Offer,
-    owed: Owed,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Owed {
-    Turn,
-    Post(String),
 }
 
 impl Pending {
@@ -94,9 +87,9 @@ impl Pending {
                     None => note.to_owned(),
                 },
                 digest_check: CheckState::Ready,
+                owed: Owed::Turn,
             },
             offer: Offer::InFlight,
-            owed: Owed::Turn,
         }
     }
 
@@ -248,7 +241,7 @@ impl Wake {
             text: pending.delivery.text.clone(),
             notice: pending.delivery.notice.clone(),
             origin: self.origin(pending),
-            owed: pending.owed.clone(),
+            owed: pending.delivery.owed.clone(),
         })
     }
 
@@ -335,11 +328,7 @@ impl Wake {
             next_at: at(row.next_at_ms),
             kind,
             run_as,
-            pending: row.pending.map(|delivery| Pending {
-                delivery,
-                offer,
-                owed: Owed::Turn,
-            }),
+            pending: row.pending.map(|delivery| Pending { delivery, offer }),
         };
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -1398,19 +1387,12 @@ impl WakeStore {
                 return Ok(());
             }
             DeliveryDisposition::Unposted(text) => {
-                if let Delivered::Wake(id) = delivered
-                    && let Some(pending) = self
-                        .state
-                        .lock()
-                        .wakes
-                        .iter_mut()
-                        .find(|wake| wake.id == id)
-                        .and_then(|wake| wake.pending.as_mut())
-                {
-                    pending.owed = Owed::Post(text);
-                }
+                let saved = match delivered {
+                    Delivered::Wake(id) => self.owe_post(id, text),
+                    Delivered::Job(_) => Ok(()),
+                };
                 self.reoffer(delivered, SystemTime::now());
-                return Ok(());
+                return saved;
             }
         }
         match delivered {
@@ -1429,6 +1411,25 @@ impl WakeStore {
             Delivered::Job(id) => self.retire_jobs(&mut self.state.lock(), |job| {
                 job.id() == id && job.key == conversation
             }),
+        }
+    }
+
+    // A failed save still leaves the text owed here, so this process never runs the turn again.
+    fn owe_post(&self, id: WakeId, text: String) -> Result<(), StoreFailed> {
+        let mut state = self.state.lock();
+        let Some(wake) = state.wakes.iter_mut().find(|wake| wake.id == id) else {
+            return Ok(());
+        };
+        let before = wake.clone();
+        if let Some(pending) = &mut wake.pending {
+            pending.delivery.owed = Owed::Post(text);
+        }
+        match &self.durable {
+            Some(store) => store.commit(changes(
+                std::slice::from_ref(&before),
+                std::slice::from_ref(wake),
+            )),
+            None => Ok(()),
         }
     }
 
