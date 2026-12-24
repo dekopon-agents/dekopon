@@ -10,14 +10,14 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{
         FailurePhase, InferenceError, PlainName, ProtocolFailure, ProviderCode, RequestError,
-        TransportFailure, Upstream, UpstreamCause,
+        TransportFailure, Upstream, UpstreamCause, WireError,
     },
     http::{InferenceHttp, Progress, record_phase},
     inference::{Attempt, GenerateRequest, Provider, StreamEvent},
     model::{AssistantTurn, ModelKey, ModelMessage, OpaqueReasoning},
     openai::{
-        CacheControl, ChunkError, FinishReason, OpenAiTool, WireMessage, WireToolCall,
-        complete_turn, stream_failure,
+        CacheControl, FinishReason, OpenAiTool, WireMessage, WireToolCall, complete_turn,
+        stream_failure,
     },
     replay::ReplayMessage,
     sse::SseEvent,
@@ -508,7 +508,7 @@ struct RouterChunk {
 #[derive(Deserialize)]
 struct RouterError {
     #[serde(flatten)]
-    error: ChunkError,
+    error: WireError,
     #[serde(default)]
     metadata: Value,
 }
