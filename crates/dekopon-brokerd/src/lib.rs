@@ -78,62 +78,7 @@ pub use socket::{SocketError, SocketGuard, current_uid};
 
 pub const HARD_MAX_PROVIDERS: usize = 64;
 
-#[derive(Debug, PartialEq, Eq)]
-struct FdBudget {
-    spools_per_invocation: usize,
-    wasm_providers: usize,
-    nominal_in_flight: usize,
-    max_concurrent_invocations: usize,
-    worst_case_in_flight: usize,
-    in_flight_saturated: bool,
-    fd_soft_limit: u64,
-    fd_hard_limit: u64,
-    fd_soft_unlimited: bool,
-    fd_hard_unlimited: bool,
-}
-
-impl FdBudget {
-    fn new(
-        spools_per_invocation: usize,
-        wasm_providers: usize,
-        max_concurrent_invocations: usize,
-        limits: rustix::process::Rlimit,
-    ) -> Self {
-        let nominal = wasm_providers.checked_mul(spools_per_invocation);
-        let worst_case = max_concurrent_invocations.checked_mul(spools_per_invocation);
-        Self {
-            spools_per_invocation,
-            wasm_providers,
-            nominal_in_flight: nominal.unwrap_or(usize::MAX),
-            max_concurrent_invocations,
-            worst_case_in_flight: worst_case.unwrap_or(usize::MAX),
-            in_flight_saturated: nominal.is_none() || worst_case.is_none(),
-            fd_soft_limit: limits.current.unwrap_or(u64::MAX),
-            fd_hard_limit: limits.maximum.unwrap_or(u64::MAX),
-            fd_soft_unlimited: limits.current.is_none(),
-            fd_hard_unlimited: limits.maximum.is_none(),
-        }
-    }
-
-    fn log(&self) {
-        tracing::info!(
-            event = "broker_fd_budget",
-            spools_per_invocation = self.spools_per_invocation,
-            wasm_providers = self.wasm_providers,
-            nominal_in_flight = self.nominal_in_flight,
-            max_concurrent_invocations = self.max_concurrent_invocations,
-            worst_case_in_flight = self.worst_case_in_flight,
-            in_flight_saturated = self.in_flight_saturated,
-            fd_soft_limit = self.fd_soft_limit,
-            fd_hard_limit = self.fd_hard_limit,
-            fd_soft_unlimited = self.fd_soft_unlimited,
-            fd_hard_unlimited = self.fd_hard_unlimited,
-            "broker.fd_budget"
-        );
-    }
-}
-
-fn raise_nofile_limit() -> rustix::process::Rlimit {
+fn raise_nofile_limit() {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
     let limits = getrlimit(Resource::Nofile);
@@ -152,7 +97,6 @@ fn raise_nofile_limit() -> rustix::process::Rlimit {
             error: &error
         );
     }
-    getrlimit(Resource::Nofile)
 }
 
 pub async fn telemetry_settings(
@@ -182,25 +126,7 @@ async fn serve<F>(
 where
     F: Future<Output = ()> + Send,
 {
-    serve_with_reload(config_path, shutdown, deadline, poll, |lock, uid| {
-        lock.map(|lock| self_reload::watch_lock(lock, uid, poll))
-    })
-    .await
-}
-
-async fn serve_with_reload<F, S, R>(
-    config_path: impl AsRef<Path>,
-    shutdown: F,
-    deadline: ShutdownDeadline,
-    poll: Duration,
-    seed: S,
-) -> Result<(), BrokerdError>
-where
-    F: Future<Output = ()> + Send,
-    S: FnOnce(Option<lock_watch::LoadedLock>, u32) -> Option<R>,
-    R: Future<Output = self_reload::BrokerStop> + Send + 'static,
-{
-    let fd_limits = raise_nofile_limit();
+    raise_nofile_limit();
     let (candidate, report) = load_candidate(config_path.as_ref(), Mode::Boot).await;
     for warning in &report.warnings {
         warning.log();
@@ -211,20 +137,9 @@ where
             return Err(BrokerdError::from_problems(report.problems));
         }
     };
-    FdBudget::new(
-        candidate.assets.as_ref().map_or(
-            dekopon_http_host::asset::AssetDirectory::default_max_live_spools(),
-            dekopon_http_host::asset::AssetDirectory::max_live_spools_per_invocation,
-        ),
-        candidate.ready.registry.manifests().len(),
-        candidate.limits.max_connections,
-        fd_limits,
-    )
-    .log();
     let uid = current_uid();
     let limits = candidate.limits;
     let socket_path = candidate.socket_path.clone();
-    let provider_lock = candidate.provider_lock.clone();
     let storage = candidate.storage.clone();
     let coordination = Arc::new(Coordination::new(
         config_path.as_ref().to_path_buf(),
@@ -239,9 +154,6 @@ where
     tracing::info!(event = "broker_started", "broker.started");
     let mut reload = tokio::task::JoinSet::new();
     reload.spawn(self_reload::poll(Arc::clone(&coordination), poll));
-    if let Some(task) = seed(provider_lock, uid) {
-        reload.spawn(task);
-    }
     let mut reload_stop = Ok(());
     let stop = async {
         tokio::select! {
@@ -472,8 +384,11 @@ pub struct AccessSnapshot {
     pub peers: BTreeMap<u32, MappedPeer>,
 }
 
-pub async fn check_access(path: &Path) -> Result<AccessSnapshot, BrokerdError> {
-    let (loaded, report) = load_candidate(path, Mode::Access).await;
+pub async fn check_access(
+    path: &Path,
+    store: Option<&Path>,
+) -> Result<AccessSnapshot, BrokerdError> {
+    let (loaded, report) = load_candidate(path, Mode::Access { store }).await;
     if !report.problems.is_empty() {
         return Err(BrokerdError::from_problems(report.problems));
     }
@@ -557,7 +472,9 @@ enum Mode<'a> {
         materialized: bool,
     },
     Diff,
-    Access,
+    Access {
+        store: Option<&'a Path>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -804,7 +721,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let mut report = CheckReport {
         materialized: match &mode {
             Mode::Check { materialized, .. } => *materialized,
-            Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
+            Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access { .. } => false,
         },
         ..CheckReport::default()
     };
@@ -816,7 +733,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 .as_ref()
                 .is_some_and(|providers| providers.verification == ProviderVerification::Relaxed)
         }
-        Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
+        Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access { .. } => false,
     };
     if relaxed {
         for stage in [Stage::Providers, Stage::Workflows] {
@@ -837,8 +754,8 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             locked_providers: active.locked_providers.as_deref(),
             provider_lock: active.provider_lock.as_ref(),
         },
-        Mode::Check { .. } => LoadMode::Check,
-        Mode::Diff | Mode::Access => LoadMode::Diff,
+        Mode::Check { .. } | Mode::Access { store: Some(_) } => LoadMode::Check,
+        Mode::Diff | Mode::Access { store: None } => LoadMode::Diff,
     };
     let essential = match &mode {
         Mode::Check {
@@ -851,7 +768,9 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 None
             }
         },
-        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access => None,
+        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access { .. } => {
+            None
+        }
     };
     let mut provider_lock_file = None;
     let Some(mut config) = (match config::load_in(config_path, uid, load_mode).await {
@@ -885,7 +804,32 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let (providers_resolved, residents) = match mode {
         Mode::Boot => (true, Residents::Open),
         Mode::Reload(active) => (true, Residents::Borrow(active)),
-        Mode::Diff | Mode::Access => (true, Residents::Check(CheckStorage::ReadOnly)),
+        Mode::Diff | Mode::Access { store: None } => {
+            (true, Residents::Check(CheckStorage::ReadOnly))
+        }
+        Mode::Access {
+            store: Some(directory),
+        } => {
+            let store = directory.join(PROVIDER_STORE_DIRECTORY);
+            let sources = if config.providers.is_empty() {
+                provider_manager::load_locked_sources(
+                    &directory.join(PROVIDER_LOCK_FILE),
+                    &store,
+                    uid,
+                )
+                .await
+                .map_err(BrokerdError::ProviderSet)
+            } else {
+                Err(BrokerdError::ProviderSetUnused)
+            };
+            let resolved = keep(&mut report.problems, sources)
+                .map(|sources| config.use_locked(sources, &store))
+                .is_some();
+            // The check may have run another build, whose compiled artifacts this one cannot read.
+            config.host_options.compiled_cache_mode =
+                dekopon_broker_host::CompiledCacheMode::Publisher;
+            (resolved, Residents::Check(CheckStorage::ReadOnly))
+        }
         Mode::Check { providers, .. } => {
             if config.identities.is_empty() {
                 report.warnings.push(StartupWarning::IdentitiesRequired);
@@ -917,14 +861,8 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 (true, Some(providers)) => {
                     provider_lock_file = Some(providers.store.join(PROVIDER_LOCK_FILE));
                     match resolve_provider_set(providers, uid, &mut report).await {
-                        Ok((sources, cwasm_dir)) => {
-                            config.host_options.cwasm_dir =
-                                (!config.compile_on_load).then_some(cwasm_dir);
-                            config.providers = sources
-                                .iter()
-                                .map(|source| source.path().to_path_buf())
-                                .collect();
-                            config.locked_providers = Some(sources);
+                        Ok((sources, store)) => {
+                            config.use_locked(sources, &store);
                             true
                         }
                         Err(error) => {
@@ -1127,13 +1065,27 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         (Err(_), Some(_)) => report.skipped(Stage::Workflows),
         (Ok(_) | Err(_), None) => {}
     }
-    report.problems.extend(
-        report
-            .credential_access
-            .iter()
-            .flat_map(|access| access.warnings.iter().cloned())
-            .map(BrokerdError::CredentialAccess),
-    );
+    let found = report
+        .credential_access
+        .iter()
+        .flat_map(|access| access.warnings.iter().cloned())
+        .collect::<Vec<_>>();
+    for warning in found {
+        match warning {
+            CredentialWarning::Refused { .. } => {
+                report
+                    .warnings
+                    .push(StartupWarning::RefusedCommand(warning));
+            }
+            CredentialWarning::Unlisted { .. }
+            | CredentialWarning::Unbound { .. }
+            | CredentialWarning::UnknownAgent { .. } => {
+                report
+                    .problems
+                    .push(BrokerdError::CredentialAccess(warning));
+            }
+        }
+    }
     match prepared {
         Ok(ready) if report.problems.is_empty() => {
             let digest = match digest {
@@ -1495,6 +1447,7 @@ impl RawCandidate {
 }
 
 const PROVIDER_LOCK_FILE: &str = "providers.lock.yaml";
+const PROVIDER_STORE_DIRECTORY: &str = "store";
 
 async fn resolve_provider_set(
     providers: CheckProviders,
@@ -1514,7 +1467,7 @@ async fn resolve_provider_set(
         }
     }
     let lock_file = providers.store.join(PROVIDER_LOCK_FILE);
-    let store = providers.store.join("store");
+    let store = providers.store.join(PROVIDER_STORE_DIRECTORY);
     let manager = ProviderManager::new(ProviderManagerOptions {
         paths: ProviderManagerPaths {
             provider_set: Some(providers.provider_set),
@@ -1566,7 +1519,7 @@ async fn resolve_provider_set(
     let sources = provider_manager::load_locked_sources(&lock_file, &store, uid)
         .await
         .map_err(BrokerdError::ProviderSet)?;
-    Ok((sources, store.join("cwasm")))
+    Ok((sources, store))
 }
 
 fn scratch_host(
@@ -2075,6 +2028,8 @@ pub enum StartupWarning {
     SecretRequired { policy: String, secret: String },
     #[error("{0}")]
     SecretLint(String),
+    #[error("{0}")]
+    RefusedCommand(CredentialWarning),
     #[error("no identities; boot requires them, from a fragment or the chart's peers.yaml")]
     IdentitiesRequired,
     #[error("{stage} not checked: a stage it needs failed")]
@@ -2124,6 +2079,11 @@ impl StartupWarning {
             Self::SecretLint(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "secret-lint" },
+                "{warning}"
+            ),
+            Self::RefusedCommand(warning) => dekopon_core::warn_event!(
+                target: "dekopon_brokerd::audit",
+                { audit.event = "config.startup.warning", reason = warning.reason() },
                 "{warning}"
             ),
             Self::ScopeKinds { .. } => dekopon_core::warn_event!(
@@ -2234,12 +2194,14 @@ pub enum BrokerdError {
     #[error("configuration validation did not complete for {}", path.display())]
     DiffIncomplete { path: PathBuf },
     #[error(
-        "the configured providerSet lock and store are both absent; sync the providers before checking access"
+        "the configured providerSet lock and store are both absent; sync the providers, or pass the --store directory `dekopon-brokerd check` filled"
     )]
     MissingProviderArtifacts,
     #[error("the configuration names a providerSet; check it with --provider-set and --store")]
     ProviderSetRequired,
-    #[error("the configuration names provider paths; --provider-set does not apply to it")]
+    #[error(
+        "the configuration names provider paths; --provider-set and --store do not apply to it"
+    )]
     ProviderSetUnused,
     #[error("the provider set could not be resolved")]
     ProviderSet(#[source] ProviderManagerError),
@@ -2339,6 +2301,8 @@ fn render_errors(problems: &[BrokerdError]) -> String {
 mod control_reload_tests;
 #[cfg(test)]
 mod credential_tests;
+#[cfg(test)]
+mod login_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]

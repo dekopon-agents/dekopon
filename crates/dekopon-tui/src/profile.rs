@@ -7,7 +7,5 @@ pub struct OperatorProfile {
     pub name: String,
     pub agent: AgentId,
     pub subject: Subject,
-    pub model: Option<String>,
-    pub max_steps: Option<u32>,
     pub max_capability_calls: Option<u32>,
 }

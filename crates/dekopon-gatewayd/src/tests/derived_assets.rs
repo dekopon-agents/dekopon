@@ -27,9 +27,9 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
         let directory = temporary();
         let (broker,mut observed)=stub_broker_assets(directory.path(), (0..3).flat_map(|edit| vec![
             plain_response(ResponseEnvelope::capabilities(vec![capability("gpt-image.edit")],vec!["gpt-image".to_owned()], BTreeMap::new())),
-            plain_response(ResponseEnvelope::command_run(serde_json::from_value(json!({"outcome":"proposed","capability":"gpt-image.edit","input":{"prompt":"purple sky","images":[format!("chat-asset:{}", edit + 1)]}})).unwrap())),
+            plain_response(invoked("gpt-image.edit", json!({"prompt":"purple sky","images":[format!("chat-asset:{}", edit + 1)]}))),
             asset_response(&[PNG, &[edit as u8]].concat(), "image/png"),
-            plain_response(ResponseEnvelope::command_run(serde_json::from_value(json!({"outcome":"proposed", "capability":"gpt-image.edit", "input":{}})).unwrap())),
+            plain_response(invoked("gpt-image.edit", json!({}))),
             queued_response(edit + 2),
         ]).collect()).await;
         let models = ModelScript::new((0..3).flat_map(|edit| {
@@ -252,13 +252,9 @@ async fn derived_two_turns(
             .collect();
         ResponseEnvelope::capabilities(capabilities, vec!["convert".to_owned()], BTreeMap::new())
     };
-    let proposal = ResponseEnvelope::command_run(
-        serde_json::from_value(json!({
-            "outcome": "proposed",
-            "capability": "convert.image",
-            "input": {"format":"png", "source":"chat-asset:1"}
-        }))
-        .unwrap(),
+    let proposal = invoked(
+        "convert.image",
+        json!({"format":"png", "source":"chat-asset:1"}),
     );
     let converted = |bytes: &[u8], derived: bool| {
         let (success, descriptors) = asset_response(bytes, "image/png");
@@ -454,13 +450,24 @@ async fn a_one_shot_conversation_under_one_grant_keeps_its_inventory_and_reuses(
 async fn generated_only_session_publishes_fetch_tool_and_reuses_result_before_next_turn() {
     let directory = temporary();
     let png = b"\x89PNG\r\n\x1a\nfirst generated image";
-    let (broker, mut observed) = stub_broker_assets(directory.path(), vec![
-        plain_response(ResponseEnvelope::capabilities(vec![capability("gpt-image.edit")], vec!["gpt-image".to_owned()], BTreeMap::new())),
-        plain_response(ResponseEnvelope::command_run(serde_json::from_value(json!({"outcome":"proposed", "capability":"gpt-image.edit", "input":{"prompt":"first"}})).unwrap())),
-        asset_response(png, "image/png"),
-        plain_response(ResponseEnvelope::command_run(serde_json::from_value(json!({"outcome":"proposed", "capability":"gpt-image.edit", "input":{"prompt":"edit result", "images":["chat-asset:1"]}})).unwrap())),
-        asset_response(b"second generated image", "image/png"),
-    ]).await;
+    let (broker, mut observed) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(ResponseEnvelope::capabilities(
+                vec![capability("gpt-image.edit")],
+                vec!["gpt-image".to_owned()],
+                BTreeMap::new(),
+            )),
+            plain_response(invoked("gpt-image.edit", json!({"prompt":"first"}))),
+            asset_response(png, "image/png"),
+            plain_response(invoked(
+                "gpt-image.edit",
+                json!({"prompt":"edit result", "images":["chat-asset:1"]}),
+            )),
+            asset_response(b"second generated image", "image/png"),
+        ],
+    )
+    .await;
     let models = ModelScript::new([
         script_call("gpt-image edit --prompt first"),
         AssistantTurn::new(

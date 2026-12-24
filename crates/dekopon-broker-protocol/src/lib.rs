@@ -26,13 +26,8 @@ mod conversation;
 #[cfg(unix)]
 mod descriptor;
 mod left_work;
-#[cfg(unix)]
-mod send_gate;
 pub use left_work::{LeftWork, WorkLogin, WorkPhase, WorkSink};
-#[cfg(unix)]
-pub use send_gate::{SendDecision, SendGate};
 pub mod gateway_control;
-mod grant;
 #[cfg(unix)]
 pub use descriptor::DescriptorStream;
 #[cfg(unix)]
@@ -52,7 +47,6 @@ use dekopon_core::{
 };
 use dekopon_provider_sdk::ProviderCapability;
 pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse};
-pub use grant::{Grant, GrantId, PlanReading, Tally, UsageClasses};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
@@ -1035,7 +1029,6 @@ pub const MAX_ASSET_ROWS: usize = MAX_ASSET_DESCRIPTORS;
 pub const MAX_ASSET_DESCRIPTORS: usize = 5;
 pub const MAX_DECODED_INPUT_BYTES: usize =
     MAX_ASSET_DESCRIPTORS * dekopon_core::asset::MAX_DECODED_DOCUMENT_BYTES;
-pub const MAX_STREAM_DESCRIPTORS: usize = 2;
 pub const MAX_DESCRIPTORS_PER_FRAME: usize = 8;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1272,7 +1265,6 @@ impl ResponseEnvelope {
             } => *continuity_policy = policy,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1289,7 +1281,6 @@ impl ResponseEnvelope {
             BrokerResponse::Capabilities { github_login, .. } => *github_login = login,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1306,7 +1297,6 @@ impl ResponseEnvelope {
             BrokerResponse::Capabilities { space, .. } => *space = grants,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1325,7 +1315,6 @@ impl ResponseEnvelope {
             } => *retired_workspaces = retired,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1378,14 +1367,6 @@ impl ResponseEnvelope {
                 continuity_policy: ContinuityPolicy::Paranoid,
                 retired_workspaces: Vec::new(),
             },
-        }
-    }
-
-    #[must_use]
-    pub const fn command_run(result: CommandRunOutcome) -> Self {
-        Self {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::CommandRun { result },
         }
     }
 
@@ -1509,9 +1490,6 @@ pub enum BrokerResponse {
         removed: Vec<u64>,
         #[serde(default)]
         sent: Vec<u64>,
-    },
-    CommandRun {
-        result: CommandRunOutcome,
     },
     Upcall {
         parent: InvocationId,
@@ -1886,7 +1864,6 @@ pub struct BrokerClient {
     expected_server_uid: u32,
     limits: FrameLimits,
     connect_window: Duration,
-    send_gate: Option<SendGate>,
     work_sink: Option<WorkSink>,
 }
 
@@ -1962,18 +1939,8 @@ impl BrokerClient {
             expected_server_uid,
             limits: limits.validate().map_err(ClientError::Limits)?,
             connect_window: Duration::ZERO,
-            send_gate: None,
             work_sink: None,
         })
-    }
-
-    pub fn set_send_gate(&mut self, gate: SendGate) {
-        self.send_gate = Some(gate);
-    }
-
-    #[must_use]
-    pub const fn send_gate(&self) -> Option<&SendGate> {
-        self.send_gate.as_ref()
     }
 
     pub fn set_work_sink(&mut self, sink: WorkSink) {
@@ -2049,8 +2016,7 @@ impl BrokerClient {
                     Err(source) => Err(ClientError::MalformedRefusal { source }),
                 }
             }
-            BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Ran { .. }
+            BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
@@ -2112,7 +2078,6 @@ impl BrokerClient {
                     },
                 },
                 &descriptors,
-                self.send_gate.as_ref(),
             )
             .await?;
         let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
@@ -2124,7 +2089,6 @@ impl BrokerClient {
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2171,7 +2135,6 @@ impl BrokerClient {
                     shape,
                 ),
                 &descriptors,
-                self.send_gate.as_ref(),
             )
             .await?;
         let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
@@ -2191,7 +2154,6 @@ impl BrokerClient {
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2234,7 +2196,6 @@ impl BrokerClient {
                 response @ (BrokerResponse::Ran { .. }
                 | BrokerResponse::Capabilities { .. }
                 | BrokerResponse::Invocation { .. }
-                | BrokerResponse::CommandRun { .. }
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
                 | BrokerResponse::WouldPass { .. }
@@ -2288,7 +2249,6 @@ impl BrokerClient {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2317,7 +2277,6 @@ impl BrokerClient {
                     },
                 },
                 &[source],
-                None,
             )
             .await?;
         let (response, descriptors) = stream
@@ -2337,7 +2296,6 @@ impl BrokerClient {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2363,7 +2321,6 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
@@ -2396,7 +2353,6 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2417,7 +2373,6 @@ impl BrokerClient {
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2435,7 +2390,7 @@ impl BrokerClient {
         &self,
         request: RequestEnvelope,
     ) -> Result<(BrokerResponse, Vec<OwnedFd>), ClientError> {
-        let mut stream = self.open(request, &[], None).await?;
+        let mut stream = self.open(request, &[]).await?;
         let (response, descriptors) = stream
             .read_frame::<ResponseEnvelope>(self.limits)
             .await
@@ -2449,7 +2404,6 @@ impl BrokerClient {
         &self,
         request: RequestEnvelope,
         descriptors: &[BorrowedFd<'_>],
-        gate: Option<&SendGate>,
     ) -> Result<DescriptorStream, ClientError> {
         request
             .request
@@ -2473,14 +2427,7 @@ impl BrokerClient {
             });
         }
         let mut stream = DescriptorStream::new(stream);
-        let write = {
-            let _permit = match gate {
-                Some(gate) => Some(gate.acquire().await?),
-                None => None,
-            };
-            stream.write_frame(&request, descriptors, self.limits).await
-        };
-        if let Err(source) = write {
+        if let Err(source) = stream.write_frame(&request, descriptors, self.limits).await {
             return Err(refusal_after_write_failure(&mut stream, source, self.limits).await);
         }
         Ok(stream)
@@ -2620,7 +2567,6 @@ fn validate_response_descriptors(
         }
         | BrokerResponse::Spools { .. }
         | BrokerResponse::WouldPass { .. }
-        | BrokerResponse::CommandRun { .. }
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Generation { .. } => 0,
@@ -2656,8 +2602,6 @@ async fn validate_socket_path(path: &Path, expected_uid: u32) -> Result<(), Clie
 #[cfg(unix)]
 #[derive(Debug, Error)]
 pub enum ClientError {
-    #[error("the request is no longer admitted")]
-    AdmissionEnded,
     #[error("could not inspect broker socket")]
     SocketMetadata {
         #[source]

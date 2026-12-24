@@ -442,7 +442,7 @@ fn with_budget(runner: Arc<SessionRunner>, limit: u64, spent: u64) -> Arc<Sessio
         dekopon_model_token_governor::Metering::system_clock(),
     );
     metering.restore(
-        now,
+        &dekopon_model_token_governor::Openings::new(),
         &[dekopon_model_token_governor::HistoryRow {
             agent,
             model: "local-qwen".to_owned(),
@@ -2346,12 +2346,7 @@ fn stay_responses() -> Vec<ResponseEnvelope> {
             vec!["follow".into()],
             BTreeMap::new(),
         ),
-        ResponseEnvelope::command_run(
-            serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "dekopon-provider-follow.stay", "input": {}
-            }))
-            .unwrap(),
-        ),
+        invoked("dekopon-provider-follow.stay", json!({})),
         ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
     ]
 }
@@ -3205,6 +3200,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
             record::GrantDigest,
         },
     };
+    let (capture, _guard) = capture_spans();
     let directory = temporary();
     let journal_dir = temporary();
     let (broker, mut frames) =
@@ -3286,7 +3282,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
     assert!(journal.record_snapshot(&stem, true).unwrap().is_none());
     drain(&runner, post(Some(plan), vec![registered.arrived], None)).await;
     for part in 0..2 {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        let generated = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let joined = counts.joined.notified();
                 let snapshot = journal.record_snapshot(&stem, true).unwrap().unwrap();
@@ -3299,8 +3295,21 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
                 joined.await;
             }
         })
-        .await
-        .unwrap();
+        .await;
+        if generated.is_err() {
+            let snapshot = journal.record_snapshot(&stem, true).unwrap().unwrap();
+            let head = &snapshot.records[0];
+            panic!(
+                "the file's part {} was not summarized\nfile: {:?}\nrecord: {:?}\nfiles enqueued: {:?}, deferred: {:?}; summaries evicted: {:?}\n{}",
+                part + 1,
+                head.header.arrived[0].join(&head.asset_lines).summaries,
+                head.slots(crate::memory::record::Subject::Record),
+                counts.asset_enqueued,
+                counts.asset_deferred,
+                counts.evicted,
+                capture.text(),
+            );
+        }
         runner.summaries.as_ref().unwrap().wait_assets().await;
         if part == 0 {
             let recalled = journal.record_snapshot(&stem, true).unwrap();
@@ -3660,13 +3669,7 @@ async fn go_on_after_a_stop_mid_script(script: &str) -> (String, Vec<RequestEnve
             BTreeMap::new(),
         )
     };
-    let printed = |stdout: &str| {
-        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-            stdout: stdout.to_owned(),
-            stderr: String::new(),
-            status: 0,
-        })
-    };
+    let printed = |stdout: &str| rendered(stdout, "", 0);
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![listing(), printed("saved note-1\n"), printed(""), listing()],
@@ -3775,13 +3778,7 @@ async fn unanswered_write(directory: &Path) -> (ResolvedBroker, Arc<HeldRun>) {
             BTreeMap::new(),
         ))
     };
-    let late = plain_response(ResponseEnvelope::command_run(
-        dekopon_broker_protocol::CommandRunOutcome::Rendered {
-            stdout: String::new(),
-            stderr: String::new(),
-            status: 0,
-        },
-    ));
+    let late = plain_response(rendered("", "", 0));
     let write = Arc::new(HeldRun::default());
     let (broker, _) = scripted_broker(
         directory,

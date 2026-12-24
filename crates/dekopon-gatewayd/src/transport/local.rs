@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use dekopon_agent::{BudgetLimit, CancelSource};
 use dekopon_core::base64::{Base64Display, STANDARD};
 use dekopon_core::{Subject, TraceId};
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join_all};
 use serde_json::{Value, json};
 use tokio::{
     io::AsyncWriteExt as _,
@@ -27,7 +27,11 @@ use tokio::{
 };
 use tracing::Instrument as _;
 
-use self::{connection::Connection, wire::Outcome};
+use self::{
+    connection::Connection,
+    place::{KEPT_BYTES, Kept, Places},
+    wire::Outcome,
+};
 
 use crate::{
     config::{LivenessMode, LivenessSettings},
@@ -35,7 +39,7 @@ use crate::{
     progress::ProgressText,
     session::MessageOutcome,
     transport::{
-        AckToken, CancelButton, CancelPress, ChatDriver, ChatTransport, InboundReaction,
+        AckToken, CallLine, CancelButton, CancelPress, ChatDriver, ChatTransport, InboundReaction,
         LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus, OutboundReply,
         ProgressLimits, ProgressMessage, ReplyTarget, Status, SteerAck, StreamLimits, StreamedText,
         TextStream, TransportError, TransportEvent, TransportIdentity, TypingLease,
@@ -43,11 +47,15 @@ use crate::{
 };
 
 mod connection;
+mod place;
 mod upload;
 pub(crate) mod wire;
 
+pub(crate) use place::{Owed, Place};
+
 const INBOUND_BUFFER: usize = 64;
 const OUTBOUND_BUFFER: usize = 16;
+const CALL_LINES: usize = 256;
 const OPEN_TURNS: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPING_RENEWAL: Duration = Duration::from_secs(8);
@@ -102,9 +110,11 @@ impl LocalTransport {
             let (reader, writer) = stream.into_split();
             let (sender, receiver) =
                 dekopon_concurrency::Queue::backpressure("local.outbound", OUTBOUND_BUFFER);
+            let (calls, call_lines) =
+                dekopon_concurrency::Queue::refusing("local.calls", CALL_LINES);
             let mut tasks = JoinSet::new();
-            tasks.spawn(write(writer, receiver));
-            driver.register(connection.id(), sender, tasks);
+            tasks.spawn(write(writer, receiver, call_lines));
+            driver.register(connection.id(), (sender, calls), tasks);
             connection.read(reader).await;
             driver.stop_reading(connection.id());
         }
@@ -114,8 +124,18 @@ impl LocalTransport {
 async fn write(
     mut writer: tokio::net::unix::OwnedWriteHalf,
     mut lines: dekopon_concurrency::Receiver<LocalWrite>,
+    mut calls: dekopon_concurrency::Receiver<LocalWrite>,
 ) {
-    while let Some(LocalWrite { line, ack }) = lines.recv().await {
+    loop {
+        // A turn's calls are all queued before its answer, so taking them first keeps the order.
+        let LocalWrite { line, ack } = tokio::select! {
+            biased;
+            Some(call) = calls.recv() => call,
+            next = lines.recv() => match next {
+                Some(line) => line,
+                None => return,
+            },
+        };
         let written = match writer.write_all(&line).await {
             Ok(()) => writer.flush().await,
             Err(error) => Err(error),
@@ -194,14 +214,36 @@ impl ChatTransport for LocalTransport {
 }
 
 pub(crate) struct LocalDriver {
-    connections: Mutex<BTreeMap<u64, LocalWriter>>,
+    state: Mutex<State>,
     messages: AtomicU64,
+}
+
+#[derive(Default)]
+struct State {
+    connections: BTreeMap<u64, LocalWriter>,
+    places: Places,
+    kept: Kept,
+}
+
+impl State {
+    fn hears(&self, connection: u64) -> bool {
+        self.connections
+            .get(&connection)
+            .is_some_and(|writer| writer.reading || writer.open_turns > 0)
+    }
+
+    fn listeners(&self, place: &Place) -> impl Iterator<Item = u64> {
+        self.connections
+            .iter()
+            .filter(move |(_, writer)| writer.listening.contains(place))
+            .map(|(connection, _)| *connection)
+    }
 }
 
 impl Default for LocalDriver {
     fn default() -> Self {
         Self {
-            connections: Mutex::new("local.connections", BTreeMap::new()),
+            state: Mutex::new("local.state", State::default()),
             messages: AtomicU64::default(),
         }
     }
@@ -209,14 +251,32 @@ impl Default for LocalDriver {
 
 struct LocalWriter {
     sender: Sender<LocalWrite, Backpressure>,
+    calls: Sender<LocalWrite, Refuse>,
+    calls_dropped: u32,
     // Shutdown aborts the readers before sessions finish sending their replies.
     tasks: JoinSet<()>,
     open_turns: usize,
+    ending: usize,
     reading: bool,
+    listening: Vec<Place>,
+    asked: Vec<Place>,
+}
+
+impl LocalWriter {
+    fn reap(&mut self) {
+        while let Some(finished) = self.tasks.try_join_next() {
+            if let Err(error) = finished {
+                dekopon_core::error_event!(
+                    event: "gateway_local_task_failed",
+                    class: dekopon_core::TaskOutcome::from_join_error(error).category()
+                );
+            }
+        }
+    }
 }
 
 struct LocalWrite {
-    line: Vec<u8>,
+    line: Arc<Vec<u8>>,
     ack: oneshot::Sender<bool>,
 }
 
@@ -242,6 +302,8 @@ struct AnswerLine<'a> {
     id: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<AnswerImage<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    late: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -276,40 +338,144 @@ impl serde::Serialize for Base64Data<'_> {
     }
 }
 
+#[allow(
+    clippy::map_err_ignore,
+    reason = "every line this transport writes is a serde_json::Value or one of the structs \
+              above, none of which holds a non-string map key or a non-finite float, so \
+              serialization has no failure to report"
+)]
+fn rendered<T>(line: &T, trace_id: TraceId) -> Result<Arc<Vec<u8>>, TransportError>
+where
+    T: serde::Serialize + ?Sized,
+{
+    super::compact_json(&Traced { line, trace_id }, b"\n")
+        .map(Arc::new)
+        .map_err(|_| TransportError::Response)
+}
+
 impl LocalDriver {
     fn register(
         &self,
         connection: u64,
-        sender: Sender<LocalWrite, Backpressure>,
+        (sender, calls): (Sender<LocalWrite, Backpressure>, Sender<LocalWrite, Refuse>),
         tasks: JoinSet<()>,
     ) {
-        self.connections.lock().insert(
+        self.state.lock().connections.insert(
             connection,
             LocalWriter {
                 sender,
+                calls,
+                calls_dropped: 0,
                 tasks,
                 open_turns: 0,
+                ending: 0,
                 reading: true,
+                listening: Vec::new(),
+                asked: Vec::new(),
             },
         );
     }
 
+    fn place(
+        &self,
+        person: &Subject,
+        conversation: &dekopon_broker_protocol::Conversation,
+    ) -> Place {
+        self.state.lock().places.of(person, conversation)
+    }
+
     fn forget(&self, connection: u64) {
-        self.connections.lock().remove(&connection);
+        self.state.lock().connections.remove(&connection);
     }
 
     // A client that half-closed its side has sent its last request and still waits for the answer.
+    // One that is gone looks the same, so only an open side keeps listening.
     fn stop_reading(&self, connection: u64) {
-        self.release_when_idle(connection, |writer| writer.reading = false);
+        if let Some(writer) = self.state.lock().connections.get_mut(&connection) {
+            writer.reading = false;
+            writer.listening.clear();
+        }
+        self.release_when_idle(connection);
     }
 
-    fn release_when_idle(&self, connection: u64, change: impl FnOnce(&mut LocalWriter)) {
-        let mut connections = self.connections.lock();
-        if let Some(writer) = connections.get_mut(&connection) {
-            change(writer);
-            if !writer.reading && writer.open_turns == 0 {
-                connections.remove(&connection);
+    fn release_when_idle(&self, connection: u64) {
+        let mut state = self.state.lock();
+        let ending = state
+            .connections
+            .get(&connection)
+            .is_some_and(|writer| writer.ending > 0);
+        if !ending && !state.hears(connection) {
+            state.connections.remove(&connection);
+        }
+    }
+
+    async fn enter(self: &Arc<Self>, connection: u64, place: &Place, listen: bool) -> Owed {
+        let owed = place.owe();
+        let mut lines = {
+            let mut state = self.state.lock();
+            let State {
+                connections, kept, ..
+            } = &mut *state;
+            if let Some(writer) = connections.get_mut(&connection) {
+                if !writer.asked.contains(place) {
+                    writer.asked.push(place.clone());
+                }
+                if listen && !writer.listening.contains(place) {
+                    writer.reap();
+                    writer.listening.push(place.clone());
+                    writer.tasks.spawn(Self::settle(
+                        Arc::downgrade(self),
+                        connection,
+                        place.clone(),
+                        dekopon_agent::session_trace_parent().trace(),
+                    ));
+                }
             }
+            kept.take(place)
+        };
+        while let Some((arrival, line)) = lines.pop_first() {
+            if let Err(error) = self.send(connection, Arc::clone(&line)).await {
+                lines.insert(arrival, line);
+                let dropped = self.state.lock().kept.put_back(place, lines);
+                tracing::debug!(error = %error, dropped, "gateway.local.kept.undelivered");
+                break;
+            }
+        }
+        owed
+    }
+
+    async fn settle(driver: Weak<Self>, connection: u64, place: Place, trace: TraceId) {
+        let (driver, listened) = loop {
+            place.settled().await;
+            let Some(driver) = driver.upgrade() else {
+                return;
+            };
+            let mut state = driver.state.lock();
+            // A message that came since found this place still listened to and started no new wait.
+            if place.owed() > 0 {
+                continue;
+            }
+            let listened = state
+                .connections
+                .get_mut(&connection)
+                .is_some_and(|writer| {
+                    let before = writer.listening.len();
+                    writer.listening.retain(|listening| *listening != place);
+                    writer.listening.len() < before
+                });
+            drop(state);
+            break (driver, listened);
+        };
+        if !listened {
+            return;
+        }
+        let ended = json!({ "listen": { "ended": true } });
+        let sent = match rendered(&ended, trace) {
+            Ok(line) => driver.send(connection, line).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
+            tracing::debug!(error = %error, "gateway.local.listen.unended");
         }
     }
 
@@ -317,21 +483,15 @@ impl LocalDriver {
         self: &Arc<Self>,
         connection: u64,
         ended: oneshot::Receiver<TurnEnd>,
+        owed: Owed,
         received: tracing::Span,
     ) {
         let driver = Arc::downgrade(self);
-        let mut connections = self.connections.lock();
-        let Some(writer) = connections.get_mut(&connection) else {
+        let mut state = self.state.lock();
+        let Some(writer) = state.connections.get_mut(&connection) else {
             return;
         };
-        while let Some(finished) = writer.tasks.try_join_next() {
-            if let Err(error) = finished {
-                dekopon_core::error_event!(
-                    event: "gateway_local_task_failed",
-                    class: dekopon_core::TaskOutcome::from_join_error(error).category()
-                );
-            }
-        }
+        writer.reap();
         writer.open_turns += 1;
         writer.tasks.spawn(
             async move {
@@ -353,6 +513,12 @@ impl LocalDriver {
                 let Some(driver) = driver.upgrade() else {
                     return;
                 };
+                // A client may leave as soon as it reads the outcome, so nothing later is sent to one
+                // that has no other turn open and sends nothing more.
+                if let Some(writer) = driver.state.lock().connections.get_mut(&connection) {
+                    writer.open_turns -= 1;
+                    writer.ending += 1;
+                }
                 if let Err(error) = driver.close(connection, outcome, reason).await {
                     tracing::debug!(
                         event = "gateway_local_outcome_undelivered",
@@ -360,7 +526,11 @@ impl LocalDriver {
                         "gateway.local.outcome.undelivered"
                     );
                 }
-                driver.release_when_idle(connection, |writer| writer.open_turns -= 1);
+                if let Some(writer) = driver.state.lock().connections.get_mut(&connection) {
+                    writer.ending -= 1;
+                }
+                drop(owed);
+                driver.release_when_idle(connection);
             }
             .instrument(received),
         );
@@ -375,38 +545,30 @@ impl LocalDriver {
         self.emit(connection, &EndingLine { reply, outcome }).await
     }
 
+    async fn emit<T>(&self, connection: u64, line: &T) -> Result<(), TransportError>
+    where
+        T: serde::Serialize + ?Sized,
+    {
+        let line = rendered(line, dekopon_agent::session_trace_parent().trace())?;
+        self.send(connection, line).await
+    }
+
     #[allow(
         clippy::map_err_ignore,
         reason = "both discards are the same hung-up connection: SendError hands back the \
                   LocalWrite this call just built, and oneshot::error::RecvError is a unit struct \
                   meaning the writer task dropped the acknowledgement"
     )]
-    async fn emit<T>(&self, connection: u64, line: &T) -> Result<(), TransportError>
-    where
-        T: serde::Serialize + ?Sized,
-    {
+    async fn send(&self, connection: u64, line: Arc<Vec<u8>>) -> Result<(), TransportError> {
         let sender = self
-            .connections
+            .state
             .lock()
+            .connections
             .get(&connection)
             .map(|writer| writer.sender.clone());
         let Some(sender) = sender else {
             return Err(TransportError::Closed);
         };
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "every line this transport writes is a serde_json::Value or one of the \
-                      structs above, none of which holds a non-string map key or a non-finite \
-                      float, so serialization has no failure to report"
-        )]
-        let line = super::compact_json(
-            &Traced {
-                line,
-                trace_id: dekopon_agent::session_trace_parent().trace(),
-            },
-            b"\n",
-        )
-        .map_err(|_| TransportError::Response)?;
         let (ack, received) = oneshot::channel();
         let written = tokio::time::timeout(WRITE_TIMEOUT, async {
             sender
@@ -425,6 +587,71 @@ impl LocalDriver {
                 self.forget(connection);
                 Err(TransportError::Closed)
             }
+        }
+    }
+
+    // The connection that asked, then everyone listening there; with neither, the answer is kept.
+    async fn tell(
+        &self,
+        connection: u64,
+        place: &Place,
+        text: &str,
+        images: &[super::hydration::HydratedImage],
+    ) -> Result<(), TransportError> {
+        let asking = self.state.lock().hears(connection);
+        let mut heard = asking
+            && self
+                .emit(connection, &Self::answer(text, images, None))
+                .await
+                .is_ok();
+        let late = |text: &str, images: &[super::hydration::HydratedImage]| {
+            rendered(
+                &AnswerLine {
+                    late: true,
+                    ..Self::answer(text, images, None)
+                },
+                dekopon_agent::session_trace_parent().trace(),
+            )
+        };
+        let mut told = BTreeSet::from([connection]);
+        let mut line = None;
+        loop {
+            let listeners: Vec<_> = {
+                let mut state = self.state.lock();
+                let listeners: Vec<_> = state
+                    .listeners(place)
+                    .filter(|listener| !told.contains(listener))
+                    .collect();
+                if listeners.is_empty() {
+                    if heard {
+                        return Ok(());
+                    }
+                    // Kept under the same lock, so a client that starts listening finds it.
+                    if let Some(line) = line.take() {
+                        let dropped = state.kept.push(place.clone(), line);
+                        drop(state);
+                        tracing::info!(
+                            event = "gateway_local_result_kept",
+                            dropped,
+                            "gateway.local.result.kept"
+                        );
+                        return Ok(());
+                    }
+                }
+                listeners
+            };
+            let whole = late(text, images)?;
+            let sent = listeners
+                .iter()
+                .map(|listener| self.send(*listener, Arc::clone(&whole)));
+            heard |= join_all(sent).await.iter().any(Result::is_ok);
+            told.extend(listeners);
+            line = Some(if whole.len() > KEPT_BYTES {
+                let text = format!("{text}\n[gateway: this answer's files were too large to keep]");
+                late(&text, &[])?
+            } else {
+                whole
+            });
         }
     }
 
@@ -463,6 +690,7 @@ impl LocalDriver {
                     data: Base64Data(&image.bytes),
                 })
                 .collect(),
+            late: false,
         }
     }
 
@@ -477,6 +705,21 @@ impl LocalDriver {
             });
         }
         let connection = Self::connection(&message.target)?;
+        // Refusing here sends the answer through `reply`, which tells everyone listening.
+        let overheard = {
+            let state = self.state.lock();
+            state.connections.get(&connection).is_some_and(|asking| {
+                asking
+                    .asked
+                    .iter()
+                    .any(|place| state.listeners(place).any(|other| other != connection))
+            })
+        };
+        if overheard {
+            return Err(TransportError::Service {
+                code: "answer-has-listeners".into(),
+            });
+        }
         self.emit(
             connection,
             &Self::answer(&reply.text, &[], Some(message.id.as_str())),
@@ -499,11 +742,41 @@ impl ChatDriver for LocalDriver {
         let OutboundReply { text, images, .. } = reply;
         super::hydration::validate_file_types(&images)?;
         let images = super::hydration::hydrate_images(images).await?;
-        let &ReplyTarget::Local { connection } = target else {
+        let ReplyTarget::Local { connection, place } = target else {
             return Err(TransportError::Response);
         };
-        self.emit(connection, &Self::answer(&text, &images, None))
-            .await
+        self.tell(*connection, place, &text, &images).await
+    }
+
+    fn call_line(&self, target: &ReplyTarget, call: &CallLine<'_>, trace: TraceId) {
+        let ReplyTarget::Local { connection, place } = target else {
+            return;
+        };
+        let line = match rendered(&json!({ "call": call }), trace) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::debug!(error = %error, "gateway.local.call.unrendered");
+                return;
+            }
+        };
+        let mut state = self.state.lock();
+        let asking = state.hears(*connection);
+        for (hearer, writer) in &mut state.connections {
+            if !(asking && hearer == connection || writer.listening.contains(place)) {
+                continue;
+            }
+            let (ack, _unawaited) = oneshot::channel();
+            let line = Arc::clone(&line);
+            if let Err(error) = writer.calls.try_send(LocalWrite { line, ack }) {
+                writer.calls_dropped += 1;
+                tracing::debug!(
+                    event = "gateway_local_call_dropped",
+                    count = writer.calls_dropped,
+                    error = %error,
+                    "gateway.local.call.dropped"
+                );
+            }
+        }
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
@@ -847,15 +1120,16 @@ mod unit_tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     use super::{
-        LocalDriver, LocalTransport, LocalWrite, MessageOutcome, OUTBOUND_BUFFER, Semaphore,
-        WRITE_TIMEOUT,
+        CALL_LINES, KEPT_BYTES, LocalDriver, LocalTransport, LocalWrite, MessageOutcome,
+        OUTBOUND_BUFFER, Place, Semaphore, WRITE_TIMEOUT,
     };
     use crate::{
         config::{LivenessMode, LivenessSettings},
         progress::ProgressText,
         transport::{
-            AckToken, CancelPress, ChatDriver as _, ChatTransport as _, LivenessTarget, MessageRef,
-            OutboundReply, ReplyTarget, Status, StreamedText, TransportEvent,
+            AckToken, CallLine, CancelPress, ChatDriver as _, ChatTransport as _, LivenessTarget,
+            MessageRef, OutboundReply, ReplyTarget, Status, StreamedText, TransportEvent,
+            hydration::HydratedImage,
         },
     };
 
@@ -901,11 +1175,17 @@ mod unit_tests {
             "local.outbound",
             OUTBOUND_BUFFER,
         );
+        let (calls, mut call_lines) =
+            dekopon_concurrency::Queue::<LocalWrite>::refusing("local.calls", CALL_LINES);
         let lines = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&lines);
         let mut writes = tokio::task::JoinSet::new();
         writes.spawn(async move {
-            while let Some(write) = receiver.recv().await {
+            while let Some(write) = tokio::select! {
+                biased;
+                Some(call) = call_lines.recv() => Some(call),
+                line = receiver.recv() => line,
+            } {
                 let line = serde_json::from_slice::<Value>(&write.line).expect("a JSON line");
                 recorded.lock().push(line);
                 #[allow(
@@ -916,7 +1196,7 @@ mod unit_tests {
                 let _ = write.ack.send(true);
             }
         });
-        driver.register(connection, sender, writes);
+        driver.register(connection, (sender, calls), writes);
         lines
     }
 
@@ -939,13 +1219,169 @@ mod unit_tests {
         for sent in 1..=3 {
             let (answer, ended) = tokio::sync::oneshot::channel();
             answer.send(MessageOutcome::Answered.into()).unwrap();
-            driver.watch(7, ended, tracing::Span::none());
-            while driver.connections.lock()[&7].open_turns > 0 {
+            driver.watch(7, ended, Place::default().owe(), tracing::Span::none());
+            while driver.state.lock().connections[&7].ending > 0
+                || driver.state.lock().connections[&7].open_turns > 0
+            {
                 tokio::task::yield_now().await;
             }
             assert_eq!(lines.lock().len(), sent);
         }
-        assert_eq!(driver.connections.lock()[&7].tasks.len(), 2);
+        assert_eq!(driver.state.lock().connections[&7].tasks.len(), 2);
+    }
+
+    #[test]
+    fn call_lines_past_a_full_queue_are_dropped_and_counted() {
+        let driver = LocalDriver::default();
+        let (sender, _lines) =
+            dekopon_concurrency::Queue::<LocalWrite>::backpressure("local.outbound", 1);
+        let (calls, _unread) =
+            dekopon_concurrency::Queue::<LocalWrite>::refusing("local.calls", CALL_LINES);
+        driver.register(7, (sender, calls), tokio::task::JoinSet::new());
+        let target = ReplyTarget::Local {
+            connection: 7,
+            place: Place::default(),
+        };
+        for id in 0..CALL_LINES as u32 + 2 {
+            driver.call_line(
+                &target,
+                &CallLine::Started {
+                    id,
+                    command: "probe",
+                },
+                dekopon_agent::session_trace_parent().trace(),
+            );
+        }
+        assert_eq!(driver.state.lock().connections[&7].calls_dropped, 2);
+    }
+
+    #[tokio::test]
+    async fn conversations_that_share_a_name_share_no_line_no_result_and_no_wait() {
+        let driver = Arc::new(LocalDriver::default());
+        let me = SUBJECT.parse().unwrap();
+        let other = "drn:tel:number::16035550100".parse().unwrap();
+        let direct = json!({"kind": "directMessage", "id": "ops"});
+        let addresses: Vec<_> = [
+            (&me, direct.clone()),
+            (&other, direct),
+            (&me, json!({"kind": "channel", "id": "ops"})),
+            (
+                &me,
+                json!({"kind": "channel", "id": "ops", "container": "a"}),
+            ),
+            (
+                &me,
+                json!({"kind": "channel", "id": "ops", "container": "b"}),
+            ),
+        ]
+        .into_iter()
+        .map(|(person, address)| driver.place(person, &serde_json::from_value(address).unwrap()))
+        .collect();
+        let trace = dekopon_agent::session_trace_parent().trace();
+        for (at, place) in addresses.iter().enumerate() {
+            let target = ReplyTarget::Local {
+                connection: 99,
+                place: place.clone(),
+            };
+            driver
+                .reply(&target, OutboundReply::text(format!("kept {at}")))
+                .await
+                .unwrap();
+        }
+        let mut heard = Vec::new();
+        let mut owed = Vec::new();
+        for (connection, place) in (0..).zip(&addresses) {
+            heard.push(connect(&driver, connection));
+            owed.push(driver.enter(connection, place, true).await);
+        }
+        for (at, place) in addresses.iter().enumerate() {
+            let target = ReplyTarget::Local {
+                connection: 99,
+                place: place.clone(),
+            };
+            let call = CallLine::Started {
+                id: at as u32,
+                command: "probe",
+            };
+            driver.call_line(&target, &call, trace);
+            driver
+                .reply(&target, OutboundReply::text(format!("live {at}")))
+                .await
+                .unwrap();
+        }
+        drop(owed.remove(0));
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        for (at, lines) in heard.iter().enumerate() {
+            assert_eq!(
+                untraced(lines)[..3],
+                [
+                    json!({"reply": format!("kept {at}"), "late": true}),
+                    json!({"call": {"state": "started", "id": at, "command": "probe"}}),
+                    json!({"reply": format!("live {at}"), "late": true}),
+                ]
+            );
+            assert_eq!(
+                driver.state.lock().connections[&(at as u64)]
+                    .listening
+                    .len(),
+                usize::from(at > 0)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_listener_of_the_same_conversation_keeps_an_answer_out_of_its_progress_message()
+    {
+        let driver = Arc::new(LocalDriver::default());
+        let person = SUBJECT.parse().unwrap();
+        let place = |name: &str| {
+            driver.place(
+                &person,
+                &crate::transport::local::wire::conversation(name.to_owned()),
+            )
+        };
+        let (review, deploy) = (place("review"), place("deploy"));
+        let asking = connect(&driver, 1);
+        let _listening = connect(&driver, 2);
+        let _asked = driver.enter(1, &review, false).await;
+        let _elsewhere = driver.enter(2, &deploy, true).await;
+        let message = MessageRef {
+            target: LivenessTarget::Local { connection: 1 },
+            id: "m1".to_owned(),
+        };
+        let answer = OutboundReply::text("the answer");
+        driver.finalize_in_place(&message, &answer).await.unwrap();
+        assert_eq!(
+            untraced(&asking),
+            [json!({"reply": "the answer", "id": "m1"})]
+        );
+        let _here = driver.enter(2, &review, true).await;
+        assert!(driver.finalize_in_place(&message, &answer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_files_too_large_to_keep_is_kept_as_text() {
+        let driver = Arc::new(LocalDriver::default());
+        let place = Place::default();
+        let image = HydratedImage {
+            filename: "plot.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes: vec![0; KEPT_BYTES],
+        };
+        driver
+            .tell(1, &place, "The plot.", &[image])
+            .await
+            .expect("an answer nobody hears is kept");
+        let lines = connect(&driver, 7);
+        drop(driver.enter(7, &place, false).await);
+        let heard = untraced(&lines);
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0]["late"], true);
+        assert_eq!(heard[0].get("images"), None);
+        let said = heard[0]["reply"].as_str().expect("the text");
+        assert!(said.starts_with("The plot.\n[gateway: "), "{said}");
     }
 
     #[tokio::test]
@@ -1052,7 +1488,10 @@ mod unit_tests {
             .expect("the line is written");
         driver
             .reply(
-                &ReplyTarget::Local { connection: 7 },
+                &ReplyTarget::Local {
+                    connection: 7,
+                    place: Default::default(),
+                },
                 OutboundReply::text("a reply"),
             )
             .instrument(received)
@@ -1176,6 +1615,8 @@ mod unit_tests {
             for request in [
                 json!({ "subject": SUBJECT, "text": "hello" }),
                 json!({ "subject": SUBJECT, "stop": true }),
+                json!({ "text": "hello" }),
+                json!({ "stop": true }),
             ] {
                 writer
                     .write_all(format!("{request}\n").as_bytes())
@@ -1190,7 +1631,11 @@ mod unit_tests {
                 let refusal: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(
                     refusal["reply"],
-                    "This subject is not listed in allowedSubjects. The gateway's owner can add it."
+                    if request["subject"].is_null() {
+                        "This connection does not list exactly one person, so say who you are: --as SUBJECT, or \"subject\" in a request."
+                    } else {
+                        "This subject is not listed in allowedSubjects. The gateway's owner can add it."
+                    }
                 );
                 serde_json::from_value::<dekopon_core::TraceId>(refusal["traceId"].clone())
                     .unwrap();
@@ -1374,7 +1819,9 @@ mod unit_tests {
             "local.outbound",
             OUTBOUND_BUFFER,
         );
-        driver.register(5, sender, tokio::task::JoinSet::new());
+        let (calls, _unread) =
+            dekopon_concurrency::Queue::<LocalWrite>::refusing("local.calls", CALL_LINES);
+        driver.register(5, (sender, calls), tokio::task::JoinSet::new());
         let target = LivenessTarget::Local { connection: 5 };
         let status = driver.status().expect("a native status is implemented");
 

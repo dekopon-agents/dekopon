@@ -14,7 +14,15 @@ async fn host_stub_broker(
 }
 
 use super::*;
-use crate::wake::Anchor;
+use crate::{
+    pr_subscription::{FinishedRun, News, PullRequestReport, RunAttempt},
+    wake::{Anchor, WakeStore},
+};
+use dekopon_agent::wake::{
+    CancelledWake, Subscribed, SubscriptionSummary, WakeRefusal, WakeRegistrar as _,
+};
+use dekopon_core::github::PullRequestRef;
+use std::time::SystemTime;
 
 pub(super) fn subscription_anchor() -> Anchor {
     Anchor::from_inbound(&owned_slack_message("review", false), &journal_route())
@@ -23,24 +31,82 @@ pub(super) fn subscription_anchor() -> Anchor {
         .unwrap()
 }
 
-pub(super) fn subscription_target(
-    repo: &str,
-    number: u64,
-) -> crate::pr_subscription::PullRequestLinkTarget {
-    crate::pr_subscription::PullRequestLinkTarget {
+pub(super) fn subscription_target(repo: &str, number: u64) -> PullRequestRef {
+    PullRequestRef {
         repository: dekopon_core::github::RepoFullName::new(repo).unwrap(),
         number: number.try_into().unwrap(),
     }
 }
+
+pub(super) const FOLLOWED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+pub(super) fn follow(store: &WakeStore, anchor: Anchor, now: SystemTime) -> SubscriptionSummary {
+    let target = subscription_target("acme/widget", 17);
+    match store
+        .subscribe(anchor, (target, "say how it went".into()), now, FOLLOWED)
+        .unwrap()
+    {
+        Subscribed::New(summary) => summary,
+        Subscribed::Again { .. } => panic!("already followed"),
+    }
+}
+
+fn report(news: News) -> PullRequestReport {
+    let PullRequestRef { repository, number } = subscription_target("acme/widget", 17);
+    PullRequestReport {
+        repository,
+        numbers: vec![number],
+        news,
+    }
+}
+
+pub(super) fn finished(id: u64, attempt: i64) -> PullRequestReport {
+    report(News::RunFinished(FinishedRun {
+        run: RunAttempt {
+            id: id.try_into().unwrap(),
+            attempt,
+        },
+        workflow: "ci.yml".into(),
+        number: i64::try_from(id).unwrap(),
+        conclusion: dekopon_core::github::GithubWord::new("failure").unwrap(),
+        commit: dekopon_core::github::Sha::new(&"a".repeat(40)).unwrap(),
+    }))
+}
+
+fn only(due: crate::wake::store::Due) -> crate::wake::Delivery {
+    let mut fired = due.fired;
+    assert_eq!(fired.len(), 1);
+    fired.pop().unwrap()
+}
+
+fn begun(delivery: crate::wake::Delivery) -> (String, crate::wake::DeliveryTicket) {
+    let message = delivery.fired.into_inbound();
+    let MessageId::Wake { turn, .. } = &message.message_id else {
+        panic!("a wake")
+    };
+    let text = turn
+        .start_retold()
+        .map_or_else(|| message.text.clone(), |words| words.text);
+    (text, delivery.ticket)
+}
+
+const HANDLED: crate::wake::DeliveryDisposition = crate::wake::DeliveryDisposition::Handled;
 
 #[test]
 fn the_sixty_fifth_subscription_is_refused_per_agent_across_channels() {
     let directory = temporary();
     let store = wakes::wake_store(directory.path());
     let anchor = subscription_anchor();
-    let now = std::time::SystemTime::now();
+    let now = SystemTime::now();
+    let ask = |anchor: Anchor, number| {
+        store.subscribe(
+            anchor,
+            (subscription_target("acme/widget", number), "note".into()),
+            now,
+            FOLLOWED,
+        )
+    };
     for number in 1..=64 {
-        let target = subscription_target("acme/widget", number);
         let mut message = owned_slack_message("review", false);
         message.conversation.id = if number % 2 == 0 { "cfirst" } else { "csecond" }.into();
         message.reply = ReplyTarget::Slack {
@@ -51,42 +117,337 @@ fn the_sixty_fifth_subscription_is_refused_per_agent_across_channels() {
             .unwrap()
             .as_space()
             .unwrap();
-        store.subscribe(channel, target, now).unwrap();
+        ask(channel, number).unwrap();
     }
-    let target = subscription_target("acme/widget", 65);
     assert_eq!(
-        store.subscribe(anchor.clone(), target, now),
-        Err(dekopon_agent::wake::WakeRefusal::SubscriptionsFull { maximum: 64 })
+        ask(anchor.clone(), 65),
+        Err(WakeRefusal::SubscriptionsFull { maximum: 64 })
     );
     assert_eq!(wakes::stored_wakes(&store).len(), 64);
 }
 
 #[test]
-fn a_subscription_expires_at_its_fourteen_day_deadline_without_firing() {
+fn following_the_same_pull_request_again_renews_it_and_hands_back_the_old_note() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let first = follow(&store, subscription_anchor(), now);
+    let later = now + Duration::from_secs(60);
+    let target = first.pull_request.clone();
+    let again = store
+        .subscribe(
+            subscription_anchor(),
+            (target, "new note".into()),
+            later,
+            FOLLOWED,
+        )
+        .unwrap();
+    assert_eq!(
+        again,
+        Subscribed::Again {
+            now: SubscriptionSummary {
+                note: "new note".into(),
+                expires_in: FOLLOWED,
+                ..first.clone()
+            },
+            previous_note: first.note,
+        }
+    );
+    assert_eq!(wakes::stored_wakes(&store).len(), 1);
+}
+
+#[test]
+fn a_follow_whose_time_runs_out_gets_one_last_turn_that_says_so() {
+    let (capture, _guard) = capture_spans();
     let directory = temporary();
     let store = wakes::wake_store(directory.path());
     let anchor = subscription_anchor();
-    let created = std::time::SystemTime::now();
-    let target = subscription_target("acme/widget", 17);
-    let summary = store
-        .subscribe(anchor.clone(), target.clone(), created)
-        .unwrap();
-    let expiry = Duration::from_secs(14 * 24 * 60 * 60);
-    assert_eq!(summary.due_in, expiry);
-    let repeated = store
-        .subscribe(anchor.clone(), target, created + Duration::from_secs(60))
-        .unwrap();
-    assert_eq!(repeated.id, summary.id);
-    assert_eq!(repeated.due_in, expiry - Duration::from_secs(60));
-    let due = store.take_due(created + expiry).unwrap();
-    assert!(due.fired.is_empty());
-    assert!(due.ticks.is_empty());
+    let now = SystemTime::now() - FOLLOWED;
+    follow(&store, anchor.clone(), now);
+    let ended = now + FOLLOWED;
     assert!(
         store
-            .list_subscriptions(&anchor, created + expiry)
-            .unwrap()
+            .list_subscriptions(&anchor, Some(&anchor), ended)
             .is_empty()
     );
+    assert!(!store.follows(&finished(1, 1), ended));
+    let (text, ticket) = begun(only(store.take_due(ended).unwrap()));
+    assert!(text.contains("say how it went"), "{text}");
+    assert!(text.contains("Time ran out"), "{text}");
+    ticket.settle(HANDLED).unwrap();
+    assert!(wakes::stored_wakes(&store).is_empty());
+    assert!(store.next_at().is_none());
+    assert_eq!(recorded(&capture, "expired"), 1);
+}
+
+fn recorded(capture: &dekopon_test_support::CaptureLayer, operation: &str) -> usize {
+    capture
+        .events_where(
+            "dekopon_gatewayd::wake::store",
+            &[("subscription.operation", operation)],
+        )
+        .len()
+}
+
+#[test]
+fn a_closed_pull_request_gets_one_last_turn_with_the_runs_still_untold() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    follow(&store, subscription_anchor(), now);
+    store.hear(&finished(1, 1), now).unwrap();
+    store
+        .hear(&report(News::Closed { merged: true }), now)
+        .unwrap();
+    assert!(!store.follows(&finished(2, 1), now));
+    let (text, ticket) = begun(only(store.take_due(now).unwrap()));
+    assert!(text.contains("ci.yml #1 finished: failure"), "{text}");
+    assert!(text.contains("It was merged"), "{text}");
+    ticket.settle(HANDLED).unwrap();
+    assert!(wakes::stored_wakes(&store).is_empty());
+    assert_eq!(recorded(&capture, "closed"), 1);
+    assert_eq!(recorded(&capture, "expired"), 0);
+}
+
+#[test]
+fn runs_heard_during_a_turn_share_the_next_one() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    follow(&store, subscription_anchor(), now);
+    store.hear(&finished(1, 1), now).unwrap();
+    let (first, ticket) = begun(only(store.take_due(now).unwrap()));
+    for id in [2, 3] {
+        store.hear(&finished(id, 1), now).unwrap();
+    }
+    assert!(store.take_due(now).unwrap().fired.is_empty());
+    ticket.settle(HANDLED).unwrap();
+    let (second, ticket) = begun(only(store.take_due(SystemTime::now()).unwrap()));
+    assert!(
+        first.contains("#1 finished") && !first.contains("#2"),
+        "{first}"
+    );
+    assert!(
+        second.contains("#2 finished") && second.contains("#3 finished"),
+        "{second}"
+    );
+    assert!(!second.contains("#1 finished"), "{second}");
+    ticket.settle(HANDLED).unwrap();
+    assert!(store.take_due(SystemTime::now()).unwrap().fired.is_empty());
+    assert_eq!(wakes::stored_wakes(&store).len(), 1);
+}
+
+#[test]
+fn a_run_heard_while_a_turn_waits_in_line_joins_that_turn() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    follow(&store, subscription_anchor(), now);
+    store.hear(&finished(1, 1), now).unwrap();
+    let waiting = only(store.take_due(now).unwrap());
+    store.hear(&finished(2, 1), now).unwrap();
+    let (text, ticket) = begun(waiting);
+    assert!(
+        text.contains("#1 finished") && text.contains("#2 finished"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    assert!(store.take_due(SystemTime::now()).unwrap().fired.is_empty());
+}
+
+#[test]
+fn a_turn_that_could_not_run_is_offered_again_with_what_came_in_since() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    follow(&store, subscription_anchor(), now);
+    store.hear(&finished(1, 1), now).unwrap();
+    let (_, ticket) = begun(only(store.take_due(now).unwrap()));
+    store.hear(&finished(2, 1), now).unwrap();
+    ticket
+        .settle(crate::wake::DeliveryDisposition::Rejected)
+        .unwrap();
+    let again = store.next_at().unwrap();
+    let (text, ticket) = begun(only(store.take_due(again).unwrap()));
+    assert!(
+        text.contains("#1 finished") && text.contains("#2 finished"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    assert!(store.take_due(SystemTime::now()).unwrap().fired.is_empty());
+}
+
+#[test]
+fn a_repeated_run_is_heard_once_and_a_new_attempt_again_even_after_a_restart() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    follow(&store, subscription_anchor(), now);
+    store.hear(&finished(1, 1), now).unwrap();
+    let (_, ticket) = begun(only(store.take_due(now).unwrap()));
+    ticket.settle(HANDLED).unwrap();
+    let bounds = store.bounds();
+    drop(store);
+    let store = wakes::restored_wakes(directory.path(), bounds);
+    assert!(!store.follows(&finished(1, 1), now));
+    assert!(store.follows(&finished(1, 2), now));
+}
+
+#[test]
+fn a_gateway_killed_after_saving_a_run_or_during_its_turn_tells_every_run_after_the_restart() {
+    for killed_during_a_turn in [false, true] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let now = SystemTime::now();
+        follow(&store, subscription_anchor(), now);
+        store.hear(&finished(1, 1), now).unwrap();
+        let _turn = killed_during_a_turn.then(|| begun(only(store.take_due(now).unwrap())));
+        store.hear(&finished(2, 1), now).unwrap();
+        let killed = temporary();
+        fs::create_dir(killed.path().join("wakes")).unwrap();
+        for file in fs::read_dir(directory.path().join("wakes")).unwrap() {
+            let file = file.unwrap();
+            fs::copy(
+                file.path(),
+                killed.path().join("wakes").join(file.file_name()),
+            )
+            .unwrap();
+        }
+        let store = wakes::restored_wakes(killed.path(), store.bounds());
+        let due = store.next_at().unwrap();
+        let (text, ticket) = begun(only(store.take_due(due).unwrap()));
+        assert!(
+            text.contains("#1 finished") && text.contains("#2 finished"),
+            "{text}"
+        );
+        ticket.settle(HANDLED).unwrap();
+        assert!(store.take_due(SystemTime::now()).unwrap().fired.is_empty());
+    }
+}
+
+#[test]
+fn a_direct_messages_follow_is_the_persons_to_list_and_cancel() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let person = Anchor::from_inbound(&wakes::slack_message("follow"), &journal_route()).unwrap();
+    let space = subscription_anchor();
+    let id = follow(&store, person.clone(), now).id;
+    let bounds = store.bounds();
+    drop(store);
+    let store = wakes::restored_wakes(directory.path(), bounds);
+    assert_eq!(store.list_subscriptions(&person, None, now).len(), 1);
+    assert_eq!(
+        store.cancel_subscription(&space, Some(&space), id),
+        Err(WakeRefusal::NotFound)
+    );
+    assert_eq!(
+        store.cancel_for(&person, None, id),
+        Err(WakeRefusal::NotFound)
+    );
+    assert_eq!(
+        store.cancel_subscription(&person, None, id),
+        Ok(CancelledWake::BeforeItsTurn)
+    );
+    assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn a_follow_cancelled_while_its_turn_waits_never_starts_it() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let id = follow(&store, anchor.clone(), now).id;
+    store.hear(&finished(1, 1), now).unwrap();
+    let crate::wake::Delivery {
+        fired,
+        ticket: _ticket,
+    } = only(store.take_due(now).unwrap());
+    let waiting = fired.into_inbound();
+    assert_eq!(
+        store.cancel_subscription(&anchor, Some(&anchor), id),
+        Ok(CancelledWake::BeforeItsTurn)
+    );
+    assert!(!waiting.message_id.starts_its_turn());
+}
+
+async fn asks_to_follow(
+    message: &InboundMessage,
+    events: Value,
+    ids: Value,
+) -> Result<Subscribed, WakeRefusal> {
+    let directory = temporary();
+    let mut document = document(directory.path());
+    document["transports"][0] =
+        json!({"kind":"githubWebhook","name":"github","bind":"127.0.0.1:9080","secretEnv":"PATH"});
+    document["routes"][0]["transport"] = json!("github");
+    document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+    document["routes"][0]["conversation"] =
+        json!({"kind":["channel"],"container":"acme","ids":ids});
+    document["routes"][0]["githubEvents"] = events;
+    let config = resolved(directory.path(), &document).await;
+    let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    crate::wake::SessionWakes::new(
+        (
+            Anchor::from_inbound(message, &journal_route()).unwrap(),
+            std::time::Instant::now(),
+        ),
+        dekopon_agent::IdSequence::for_session(),
+        wakes::wake_store(directory.path()),
+        (
+            ResolvedBroker {
+                socket_path: directory.path().join("absent.sock"),
+                server_uid: crate::current_uid(),
+                frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+            },
+            Arc::new(routes),
+        ),
+        dekopon_shell::Interpreter::new(
+            dekopon_process::Limits::default(),
+            dekopon_test_support::shell_threads(),
+        ),
+        None,
+    )
+    .subscribe(subscription_target("acme/widget", 17), "note".into())
+}
+
+#[tokio::test]
+async fn a_repository_whose_runs_no_route_lists_is_refused_with_the_timed_form() {
+    let message = wakes::slack_message("follow");
+    let heard = asks_to_follow(&message, json!(["workflow_run"]), json!(["acme.widget"])).await;
+    assert!(matches!(heard, Ok(Subscribed::New(_))));
+    for (events, ids) in [
+        (json!(["pull_request"]), json!(["acme.widget"])),
+        (json!(["workflow_run"]), json!(["acme.other"])),
+    ] {
+        let refused = asks_to_follow(&message, events, ids).await.unwrap_err();
+        assert_eq!(
+            refused,
+            WakeRefusal::RunsNotRouted(subscription_target("acme/widget", 17))
+        );
+        let refusal = refused.to_string();
+        assert!(
+            refusal.contains("wake when 'gh pr checks 17 -R acme/widget"),
+            "{refusal}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_whatsapp_follow_ends_while_its_last_turn_can_still_be_sent() {
+    let mut message = wakes::slack_message("follow");
+    message.transport_kind = dekopon_broker_protocol::ChatTransportKind::Whatsapp;
+    let Subscribed::New(summary) =
+        asks_to_follow(&message, json!(["workflow_run"]), json!(["acme.widget"]))
+            .await
+            .unwrap()
+    else {
+        panic!("a new follow")
+    };
+    assert!(summary.expires_in <= Duration::from_secs(23 * 60 * 60));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -125,7 +486,9 @@ pub(super) fn subscription_wake() -> InboundMessage {
     message.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: "review".into(),
-        origin: crate::wake::WakeOrigin::Subscription(subscription_target("acme/widget", 17)),
+        origin: crate::wake::WakeOrigin::Subscription,
+        owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     message.thread_continuation = None;
     message
@@ -289,212 +652,4 @@ async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_ca
             1
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability_work() {
-    for max_steps in [2, 3] {
-        let directory = temporary();
-        let (broker, mut observed) = host_stub_broker(
-            directory.path(),
-            vec![
-                probe_listing(),
-                upper_proposal("done"),
-                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-            ],
-        )
-        .await;
-        let models = ModelScript::new([
-            script_call("probe upper --text done"),
-            decline_reply(),
-            answer("I ran a capability but refreshed no GitHub review."),
-        ]);
-        let running = runner(broker, Arc::clone(&models), 4);
-        let http = spawn_http_mock(slack_handler(Vec::new()));
-        let transport = slack_with(
-            &http.base,
-            SlackExperience::Classic,
-            LivenessConfig::default(),
-        );
-        let mut bound = route(model_config());
-        bound.transport = "scientist-slack".into();
-        bound.limits.max_steps = max_steps;
-        run_session(running, bound, subscription_wake(), transport.driver()).await;
-        assert_eq!(models.requests(), 3);
-        let mut invocations = 0;
-        while let Ok(request) = observed.try_recv() {
-            if let BrokerRequest::Run { word, .. } = request.request {
-                assert_eq!(word, "probe");
-                invocations += 1;
-            }
-        }
-        assert_eq!(invocations, 1);
-        let posts = http
-            .calls()
-            .into_iter()
-            .filter(|(path, _)| path == "/api/chat.postMessage")
-            .collect::<Vec<_>>();
-        assert_eq!(posts.len(), 1);
-        let body: Value = serde_json::from_str(&posts[0].1).unwrap();
-        let report = "I ran a capability but refreshed no GitHub review.".to_owned();
-        assert_eq!(
-            body["text"],
-            if max_steps == 2 {
-                format!("{report}\n\n{}", crate::session::MAX_STEPS_REPLY)
-            } else {
-                report
-            }
-        );
-    }
-}
-
-#[test]
-fn only_a_successful_review_of_the_subscribed_target_confirms_a_refresh() {
-    use dekopon_agent::prompt::ReviewProgress;
-    use dekopon_shell::CapabilityCallResult;
-    let review_target = subscription_target("acme/widget", 17);
-    let target = json!({"owner":"acme","repo":"widget","number":17});
-    for (capability, input, outcome) in [
-        (
-            "other.write",
-            target.clone(),
-            CapabilityCallResult::Succeeded,
-        ),
-        (
-            "gh.pull-request.comment",
-            target.clone(),
-            CapabilityCallResult::Failed {
-                error: "failed".into(),
-                detail: None,
-            },
-        ),
-        (
-            "gh.pull-request.comment",
-            target.clone(),
-            CapabilityCallResult::Denied {
-                reason: "policy".into(),
-            },
-        ),
-        (
-            "gh.pull-request.comment",
-            target.clone(),
-            CapabilityCallResult::Exited {
-                status: std::num::NonZeroU8::new(1).unwrap(),
-                stderr: "failed".into(),
-            },
-        ),
-        (
-            "gh.pull-request.comment",
-            target.clone(),
-            CapabilityCallResult::NotFound,
-        ),
-        (
-            "gh.pull-request.comment",
-            json!({"owner":"acme","repo":"widget","number":18}),
-            CapabilityCallResult::Succeeded,
-        ),
-        (
-            "gh.pull-request.comment",
-            json!({"owner":"acme","repo":"other","number":17}),
-            CapabilityCallResult::Succeeded,
-        ),
-        (
-            "gh.pull-request.comment",
-            json!({"owner":"other","repo":"widget","number":17}),
-            CapabilityCallResult::Succeeded,
-        ),
-    ] {
-        let progress = Arc::new(ReviewProgress::default());
-        let observer = crate::wake::ReviewSubscriptions::Refresh {
-            target: review_target.clone(),
-            progress: Arc::clone(&progress),
-        };
-        assert_eq!(
-            observer.reviewed(capability, &input, outcome.clone()),
-            outcome
-        );
-        assert!(!progress.permits_decline(1));
-        observer.reviewed(
-            "gh.pull-request.comment",
-            &target,
-            CapabilityCallResult::Succeeded,
-        );
-        assert!(!progress.permits_decline(1));
-        assert!(!progress.permits_decline(2));
-    }
-    for outcome in [
-        CapabilityCallResult::Succeeded,
-        CapabilityCallResult::SucceededWithStderr("notice".into()),
-    ] {
-        let progress = Arc::new(ReviewProgress::default());
-        let observer = crate::wake::ReviewSubscriptions::Refresh {
-            target: review_target.clone(),
-            progress: Arc::clone(&progress),
-        };
-        assert_eq!(
-            observer.reviewed("gh.pull-request.comment", &target, outcome.clone()),
-            outcome
-        );
-        assert!(progress.permits_decline(1));
-        observer.reviewed(
-            "gh.pull-request.comment",
-            &target,
-            CapabilityCallResult::Succeeded,
-        );
-        assert!(progress.permits_decline(2));
-    }
-}
-
-#[test]
-fn a_subscription_close_is_recorded_separately_from_deadline_expiry() {
-    let (capture, _guard) = capture_spans();
-    let directory = temporary();
-    let store = wakes::wake_store(directory.path());
-    let now = std::time::SystemTime::now();
-    for (number, created) in [
-        (17, now),
-        (18, now - Duration::from_secs(14 * 24 * 60 * 60)),
-    ] {
-        let target = subscription_target("acme/widget", number);
-        store
-            .subscribe(subscription_anchor(), target, created)
-            .unwrap();
-    }
-    let event = serde_json::from_value(json!({
-        "delivery":"closed", "event":"pull_request", "action":"closed", "number":17,
-        "repository":{"id":10,"fullName":"acme/widget"}, "actor":{"id":1},
-        "kind":"none", "authorSet":{"actorLogin":"alice"},
-    }))
-    .unwrap();
-    let delivery = store
-        .deliver_subscriptions(subscription_anchor().agent(), &event, now)
-        .unwrap();
-    assert!(delivery.matched);
-    assert!(delivery.fired.is_empty());
-    assert!(
-        store
-            .list_subscriptions(&subscription_anchor(), now)
-            .unwrap()
-            .is_empty()
-    );
-    for (operation, number) in [("closed", "17"), ("expired", "18")] {
-        let records = capture.events_where(
-            "dekopon_gatewayd::wake::store",
-            &[("subscription.operation", operation)],
-        );
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].field("github.number"), Some(number));
-    }
-}
-
-pub(super) fn synchronize_event(
-    repository: &str,
-    number: u64,
-) -> dekopon_core::github::GithubEvent {
-    serde_json::from_value(json!({
-        "delivery":"synchronize", "event":"pull_request", "action":"synchronize", "number":number,
-        "repository":{"id":10,"fullName":repository}, "actor":{"id":1},
-        "kind":"none", "authorSet":{"actorLogin":"alice"},
-    }))
-    .unwrap()
 }

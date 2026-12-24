@@ -142,10 +142,6 @@ impl AssetDirectory {
         DEFAULT_MAX_LIVE_SPOOLS
     }
 
-    pub fn max_live_spools_per_invocation(&self) -> usize {
-        self.slots.capacity()
-    }
-
     pub fn new(root: PathBuf, maximum: u64) -> Self {
         let budget = usize::try_from(maximum).map_or(Semaphore::MAX_PERMITS, |maximum| {
             maximum.min(Semaphore::MAX_PERMITS)
@@ -592,7 +588,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory = AssetDirectory::new(root.path().to_owned(), 0).with_max_live_spools(1);
         let [first, second] = [(); 2].map(|()| directory.invocation(AssetJobs::default()));
-        assert_eq!(first.max_live_spools_per_invocation(), 1);
+        assert_eq!(first.slots.capacity(), 1);
         let held = first.allocate().await.unwrap();
         assert!(matches!(
             first.allocate().await,
@@ -602,10 +598,7 @@ mod tests {
         drop(held);
         first.allocate().await.unwrap();
         let unbounded = directory.with_max_live_spools(usize::MAX);
-        assert_eq!(
-            unbounded.max_live_spools_per_invocation(),
-            Semaphore::MAX_PERMITS
-        );
+        assert_eq!(unbounded.slots.capacity(), Semaphore::MAX_PERMITS);
     }
 
     #[tokio::test]

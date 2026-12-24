@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use crate::script_process::worker::Printer;
 use crate::window::{Counts, Window, ceiling};
 use dekopon_concurrency::{Mutex, MutexGuard};
 use dekopon_core::spool::{CopyStatus, Receipt};
@@ -24,6 +25,7 @@ pub struct Budget {
     audience: Audience,
     pub(crate) limits: Limits,
     tree: TreeContext,
+    printer: Option<Printer>,
 }
 
 impl Budget {
@@ -46,7 +48,13 @@ impl Budget {
             audience: Audience::Model,
             limits,
             tree,
+            printer: None,
         }
+    }
+
+    pub(crate) fn printing_to(mut self, printer: Printer) -> Self {
+        self.printer = Some(printer);
+        self
     }
 
     pub(crate) fn internal(mut self) -> Self {
@@ -69,6 +77,7 @@ impl Budget {
 
     pub(crate) fn output(&self) -> OutputBuffer {
         let mut output = OutputBuffer::new(&self.limits);
+        output.printer = self.printer.clone();
         match self.audience {
             Audience::Child => output.child = Some(ChildOutput::default()),
             Audience::Model | Audience::Internal => {
@@ -94,6 +103,7 @@ impl Budget {
             audience: self.audience,
             limits: self.limits,
             tree: self.tree.clone(),
+            printer: None,
         }
     }
 
@@ -173,6 +183,7 @@ pub struct OutputBuffer {
     whole: Option<Arc<Mutex<Capture>>>,
     copy: Spill,
     child: Option<ChildOutput>,
+    printer: Option<Printer>,
 }
 
 #[derive(Debug, Default)]
@@ -570,6 +581,7 @@ impl OutputBuffer {
             whole: None,
             copy: Spill::Held,
             child: None,
+            printer: None,
         }
     }
 
@@ -717,6 +729,7 @@ impl OutputBuffer {
     }
 
     pub(crate) fn show_fragment(&mut self, fragment: &str) {
+        self.print(fragment);
         for (index, part) in fragment.split('\n').enumerate() {
             if index != 0 {
                 self.flush_pending();
@@ -738,6 +751,7 @@ impl OutputBuffer {
     pub fn push_block(&mut self, block: &str) {
         self.push_fragment(block);
         if !self.capture(b"\n") {
+            self.print("\n");
             self.flush_pending();
         }
     }
@@ -761,6 +775,12 @@ impl OutputBuffer {
                 .map(|call| clamp_line(call, MAX_STOPPED_CALL_BYTES))
                 .collect::<Vec<_>>()
                 .join("\n");
+        }
+    }
+
+    fn print(&self, text: &str) {
+        if let Some(printer) = &self.printer {
+            printer.print(text);
         }
     }
 

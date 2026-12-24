@@ -130,7 +130,7 @@ fn authorized_with(
 }
 
 fn probe() -> PathBuf {
-    provider_fixture("memory-reservation-probe-provider.wasm")
+    provider_fixture("cli-probe-provider.wasm")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -270,7 +270,7 @@ async fn compiled_artifact_spans_distinguish_cold_warm_bypass_and_failure() {
         2
     );
     capture.clear();
-    warm.run_command("recall", &["recall".to_owned()], false)
+    warm.run_command("probe", &["--help".to_owned()], false)
         .await
         .expect("mapped command");
     assert!(recordings(&capture, "provider.compile").is_empty());
@@ -360,7 +360,7 @@ async fn a_load_describes_once_and_a_run_adds_exactly_one_more() {
     let registry = BrokerProviderRegistry::load([probe()], BrokerHostLimits::default())
         .await
         .expect("command-word provider loads");
-    assert_eq!(registry.command_words(), vec!["recall".to_owned()]);
+    assert_eq!(registry.command_words(), vec!["probe".to_owned()]);
     assert_one_store_each(&capture, "provider.describe", 1);
     assert_eq!(
         capture
@@ -378,9 +378,9 @@ async fn a_load_describes_once_and_a_run_adds_exactly_one_more() {
     );
 
     let outcome = registry
-        .run_command("recall", &["recall".to_owned()], true)
+        .run_command("probe", &["count".to_owned(), "-".to_owned()], true)
         .await
-        .expect("the probe rewrites its word");
+        .expect("the word proposes");
     assert!(
         matches!(outcome, CommandRunOutcome::Proposed { .. }),
         "{outcome:?}"
@@ -403,13 +403,13 @@ async fn a_load_describes_once_and_a_run_adds_exactly_one_more() {
             &capture,
             "provider.run_command",
             "command.arguments",
-            r#"["recall"]"#
+            r#"["count","-"]"#
         ),
         "{rendered}"
     );
     assert_eq!(
         recorded(&capture, "provider.run_command", "command.arguments.bytes"),
-        vec![10],
+        vec![13],
         "{rendered}"
     );
     assert!(
@@ -454,8 +454,8 @@ async fn command_input_beyond_the_bound_is_refused_before_a_store_exists() {
 
     let error = registry
         .run_command(
-            "recall",
-            &["recall".to_owned(), "more than eight".to_owned()],
+            "probe",
+            &["upper".to_owned(), "more than eight".to_owned()],
             false,
         )
         .await
@@ -464,7 +464,7 @@ async fn command_input_beyond_the_bound_is_refused_before_a_store_exists() {
         matches!(
             error,
             BrokerHostError::CommandInputTooLarge {
-                length: 21,
+                length: 20,
                 maximum: 8,
                 ..
             }
@@ -486,13 +486,13 @@ async fn command_input_beyond_the_bound_is_refused_before_a_store_exists() {
             &capture,
             "provider.run_command",
             "command.arguments",
-            r#"["recall","more than eight"]"#
+            r#"["upper","more than eight"]"#
         ),
         "{refused:?}"
     );
     assert_eq!(
         recorded(&capture, "provider.run_command", "command.arguments.bytes"),
-        vec![28],
+        vec![27],
         "{refused:?}"
     );
     assert!(

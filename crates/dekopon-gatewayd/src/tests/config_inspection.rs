@@ -6,13 +6,10 @@ async fn agent_config_inspection_shows_the_instructions_the_turn_received() {
     const PRIVATE: &str = "Use this private instruction.";
     for (enabled, expected) in [(true, PRIVATE), (false, AUTHORED)] {
         let directory = temporary();
-        let store = crate::store::DurableStore::acquire(
-            &crate::store::DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: crate::store::SyncMode::Normal,
-            },
-            &crate::store::LegacyInputs::default(),
-        )
+        let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
         .unwrap()
         .store;
         store

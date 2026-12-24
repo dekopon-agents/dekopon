@@ -1,0 +1,445 @@
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::Output,
+};
+
+use dekopon_broker::{
+    Attestation, ChatScopeClaim, ChatTransportKind, Conversation, ConversationKind, Trigger,
+};
+use dekopon_brokerd::{AccessSnapshot, sample_conversation};
+use dekopon_core::{AttestedSubject, SecretUseProposal, Subject};
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+
+use crate::{binary, stderr, stdout};
+
+const GATEWAY: &str = r#"
+apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: catalog.yaml
+broker: {socketPath: broker.sock, serverUid: 501}
+transports:
+  - {name: discord, kind: discordGateway, botTokenEnv: EXAMPLE_DISCORD}
+  - {name: slack, kind: slackSocketMode, appTokenEnv: EXAMPLE_APP, botTokenEnv: EXAMPLE_BOT}
+models:
+  - {name: chat, kind: openaiCompatible, model: local, endpoint: "http://127.0.0.1:11434/v1", timeoutMs: 120000, classes: [reasoning]}
+routes:
+  - {transport: discord, conversation: {kind: [channel]}, agent: tracker-bot}
+  - {transport: slack, conversation: {kind: [channel]}, agent: tracker-bot}
+  - {transport: slack, conversation: {kind: [directMessage]}, agent: plain-bot}
+"#;
+
+const CATALOG: &str = "
+apiVersion: dekopon.dev/v1alpha1
+kind: Agent
+metadata: {name: tracker-bot}
+spec: {description: Searches a tracker, enabled: true, modelClass: reasoning}
+---
+apiVersion: dekopon.dev/v1alpha1
+kind: Agent
+metadata: {name: plain-bot}
+spec: {description: Holds no login, enabled: true, modelClass: reasoning}
+";
+
+const BROKER: &str = r#"
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: broker.sock
+providerSet: {lockPath: absent/providers.lock.yaml, storePath: absent/store}
+policiesPath: policy.cedar
+secretMapPath: secret-map.yaml
+identities:
+  - {uid: 501, principal: gateway, attestor: {namespaces: ["drn:discord:*:*:*", "drn:slack:*:team:*"]}}
+principals:
+  ana: {subjects: ["drn:discord:user::1", "drn:slack:user:team:u1"], groups: [people]}
+  ben: {subjects: ["drn:discord:user::2"], groups: [people]}
+  cai: {subjects: ["drn:discord:user::3"], groups: [people]}
+capabilities:
+  cli-probe:
+    constraints: {timeoutMs: 30000}
+    capabilities: {cli-probe.upper: {}}
+  http-probe:
+    constraints:
+      timeoutMs: 30000
+      http: {allowedHosts: [tracker.test], allowedMethods: [GET, PUT, DELETE], maxRequests: 2, maxRequestBytes: 1024, maxResponseBytes: 1024}
+    capabilities: {http-probe.fetch: {}, http-probe.conditional-write: {}, http-probe.purge: {}}
+agents:
+  tracker-bot:
+    credentials:
+      http-probe: {default: ["drn:secret:tracker/app"], pick: ["drn:secret:tracker/public"]}
+  plain-bot:
+    credentials:
+      http-probe: {default: []}
+"#;
+
+const SECRET_MAP: &str = "
+apiVersion: dekopon.dev/secret-map/v1alpha1
+mapRevision: tracker
+secrets:
+  - drn: drn:secret:tracker/app
+    source: {kind: secureFile, path: /run/tracker-app}
+    destinations: [tracker.test]
+    bindings:
+      - {id: app, capabilities: [http-probe.fetch], sink: httpBearer, allowedHosts: [tracker.test], allowedMethods: [GET], allowedPaths: [{match: segmentPrefix, path: /}]}
+  - drn: drn:secret:tracker/public
+    source: {kind: secureFile, path: /run/tracker-public}
+    destinations: [tracker.test]
+    bindings:
+      - {id: public, capabilities: [http-probe.conditional-write], sink: httpBearer, allowedHosts: [tracker.test], allowedMethods: [GET], allowedPaths: [{match: segmentPrefix, path: /}]}
+";
+
+const PROMPT: &str = r#"
+@id("prompt")
+permit(principal in Dekopon::Group::"people", action == Dekopon::Action::"agent.prompt", resource);
+@id("no-web")
+permit(principal in Dekopon::Group::"people", action == Dekopon::Action::"cli-probe.upper", resource);
+@id("purge")
+permit(principal in Dekopon::Group::"people", action == Dekopon::Action::"http-probe.purge", resource)
+when { context has transportKind && context.transportKind == "discord" };
+@id("write")
+permit(principal == Dekopon::Principal::"ana", action == Dekopon::Action::"http-probe.conditional-write", resource)
+when { context has transportKind && context.transportKind == "discord" };
+"#;
+
+const SEARCH: &str = r#"
+@id("search")
+permit(principal == Dekopon::Principal::"ana", action == Dekopon::Action::"http-probe.fetch", resource);
+"#;
+
+const APP_ONLY_ON_SLACK: &str = r#"
+@id("app-only-on-slack")
+forbid(principal, action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"drn:secret:tracker/app")
+unless { context has transportKind && context.transportKind == "slack" };
+"#;
+
+const APP_IN_ONE_THREAD: &str = r#"
+@id("app-in-one-thread")
+forbid(principal, action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"drn:secret:tracker/app")
+unless { (context has transportKind && context.transportKind == "slack")
+    || (context has conversation && context.conversation has thread && context.conversation.thread == "77") };
+"#;
+
+const PUBLIC: &str = r#"
+@id("public")
+permit(principal in Dekopon::Group::"people", action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"drn:secret:tracker/public");
+"#;
+
+const PURGE_WARNING: &str = "warning: tracker-bot  http-probe.purge: allowed, but none of this agent's logins is listed for it\n";
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).expect("write fixture");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("private fixture");
+}
+
+struct Deployment {
+    root: TempDir,
+}
+
+impl Deployment {
+    fn new(policy: &str, broker: &str, secret_map: &str) -> Self {
+        let root = tempfile::tempdir().expect("fixture");
+        let blobs = root.path().join("checked/store/blobs/sha256");
+        fs::create_dir_all(&blobs).expect("provider store");
+        for directory in blobs.ancestors().take(5) {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                .expect("private directory");
+        }
+        let providers = ["cli-probe", "http-probe"].map(|provider| {
+            let name = format!("{provider}-provider.wasm");
+            let component =
+                fs::read(dekopon_test_support::provider_fixture(&name)).expect("checked provider");
+            let digest = Sha256::digest(&component)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            write_private(&blobs.join(format!("{digest}.wasm")), &component);
+            json!({
+                "source": format!("ghcr.io/example/{provider}:1.0.0"),
+                "resolvedVersion": "1.0.0",
+                "manifestDigest": format!("sha256:{}", "1".repeat(64)),
+                "componentDigest": format!("sha256:{digest}"),
+                "componentBytes": component.len(),
+                "providerId": provider,
+            })
+        });
+        let lock =
+            json!({"apiVersion": "dekopon.dev/provider-lock/v1alpha1", "providers": providers});
+        for (name, text) in [
+            ("checked/providers.lock.yaml", lock.to_string().as_str()),
+            ("gateway.yaml", GATEWAY),
+            ("catalog.yaml", CATALOG),
+            ("broker.yaml", broker),
+            ("secret-map.yaml", secret_map),
+            ("policy.cedar", policy),
+        ] {
+            write_private(&root.path().join(name), text.as_bytes());
+        }
+        Self { root }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        let elsewhere = tempfile::tempdir().expect("a folder with no checkout");
+        binary()
+            .env_clear()
+            .current_dir(elsewhere.path())
+            .arg("access")
+            .args([self.path("gateway.yaml"), self.path("broker.yaml")])
+            .args(arguments)
+            .output()
+            .expect("the console binary starts")
+    }
+
+    fn check(&self) -> Output {
+        self.run(&["--store", self.path("checked").to_str().expect("UTF-8")])
+    }
+
+    async fn snapshot(&self) -> AccessSnapshot {
+        dekopon_brokerd::check_access(&self.path("broker.yaml"), Some(&self.path("checked")))
+            .await
+            .expect("broker configuration")
+    }
+}
+
+fn gaps(output: &Output) -> String {
+    let report = stdout(output);
+    let (_, gaps) = report.split_once("\n\n").expect("gaps follow the listing");
+    gaps.to_owned()
+}
+
+fn chat(
+    transport: ChatTransportKind,
+    kind: ConversationKind,
+    thread: Option<&str>,
+) -> Conversation {
+    let mut conversation = sample_conversation(transport, kind, &subject(transport));
+    if let Some(thread) = thread {
+        conversation.thread = Some(thread.to_owned());
+    }
+    conversation
+}
+
+fn subject(transport: ChatTransportKind) -> Subject {
+    if transport == ChatTransportKind::Slack {
+        "drn:slack:user:team:u1"
+    } else {
+        "drn:discord:user::1"
+    }
+    .parse()
+    .expect("subject")
+}
+
+fn a_live_call_gets_a_login(
+    snapshot: &AccessSnapshot,
+    transport: ChatTransportKind,
+    conversation: Conversation,
+    capability: &str,
+) -> bool {
+    let peer = &snapshot.peers[&501];
+    let claim = Attestation {
+        subjects: AttestedSubject::one(subject(transport)).expect("subject"),
+        agent: "tracker-bot".parse().expect("agent"),
+        scope: Some(ChatScopeClaim {
+            transport: transport.to_string().parse().expect("transport"),
+            kind: transport,
+            conversation,
+            level: None,
+            participant: None,
+            github: None,
+            delivery: None,
+            trigger: Trigger::Message,
+        }),
+        invocation: None,
+    };
+    let broker = &snapshot.broker;
+    let (context, refusal) = broker.resolve_context(&peer.context, peer.attestor.as_ref(), &claim);
+    assert!(refusal.is_none(), "the person may prompt the agent");
+    let capability = capability.parse().expect("capability");
+    let named = |secret: &str| {
+        Some(SecretUseProposal::HttpBearer {
+            secret: secret.parse().expect("secret"),
+        })
+    };
+    [
+        None,
+        named("drn:secret:tracker/app"),
+        named("drn:secret:tracker/public"),
+    ]
+    .into_iter()
+    .any(|login| {
+        let mut decision = broker
+            .authorize_invocation(&context, &capability)
+            .unwrap_or_else(|refusal| panic!("the call is allowed: {}", refusal.reason));
+        broker
+            .check_login(&context, &capability, login, &mut decision)
+            .is_ok()
+    })
+}
+
+#[tokio::test]
+async fn a_call_no_open_login_is_listed_for_fails_the_check_as_the_broker_refuses_it() {
+    let deployment = Deployment::new(
+        &[PROMPT, SEARCH, APP_ONLY_ON_SLACK, PUBLIC].concat(),
+        BROKER,
+        SECRET_MAP,
+    );
+    let output = deployment.check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = stdout(&output);
+    let (_, without_a_login) = report.split_once("slack -> plain-bot").expect("route");
+    assert!(
+        without_a_login.contains("tools=cli-probe.upper, http-probe.fetch"),
+        "{report}"
+    );
+    assert_eq!(
+        gaps(&output),
+        format!(
+            "tracker-bot  drn:discord:user::1  discord channel */*
+  http-probe.fetch: allowed, but drn:secret:tracker/public, the login open here, isn't listed for it
+tracker-bot  drn:discord:user::1  discord thread */*
+  http-probe.fetch: allowed, but drn:secret:tracker/public, the login open here, isn't listed for it
+{PURGE_WARNING}"
+        )
+    );
+    assert!(
+        stderr(&output).contains("no login open to them is listed for"),
+        "{output:?}"
+    );
+
+    let snapshot = deployment.snapshot().await;
+    for (transport, capability, covered) in [
+        (ChatTransportKind::Discord, "http-probe.fetch", false),
+        (
+            ChatTransportKind::Discord,
+            "http-probe.conditional-write",
+            true,
+        ),
+        (ChatTransportKind::Discord, "http-probe.purge", false),
+        (ChatTransportKind::Discord, "cli-probe.upper", true),
+        (ChatTransportKind::Slack, "http-probe.fetch", true),
+    ] {
+        assert_eq!(
+            a_live_call_gets_a_login(
+                &snapshot,
+                transport,
+                chat(transport, ConversationKind::Channel, None),
+                capability,
+            ),
+            covered,
+            "{transport} {capability}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn listing_the_call_for_the_open_login_or_taking_the_call_away_clears_the_gap() {
+    let listed = SECRET_MAP.replace(
+        "[http-probe.conditional-write]",
+        "[http-probe.conditional-write, http-probe.fetch]",
+    );
+    let covered = Deployment::new(
+        &[PROMPT, SEARCH, APP_ONLY_ON_SLACK, PUBLIC].concat(),
+        BROKER,
+        &listed,
+    );
+    let taken = Deployment::new(
+        &[PROMPT, APP_ONLY_ON_SLACK, PUBLIC].concat(),
+        BROKER,
+        SECRET_MAP,
+    );
+    for output in [covered.check(), taken.check()] {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(gaps(&output), PURGE_WARNING);
+    }
+    assert!(
+        covered.path("checked/store/cwasm").is_dir(),
+        "the next run reuses the compiled providers"
+    );
+    assert!(a_live_call_gets_a_login(
+        &covered.snapshot().await,
+        ChatTransportKind::Discord,
+        chat(ChatTransportKind::Discord, ConversationKind::Channel, None),
+        "http-probe.fetch",
+    ));
+}
+
+#[tokio::test]
+async fn a_login_open_in_some_thread_is_a_gap_only_outside_threads() {
+    let deployment = Deployment::new(
+        &[PROMPT, SEARCH, APP_IN_ONE_THREAD, PUBLIC].concat(),
+        BROKER,
+        SECRET_MAP,
+    );
+    let output = deployment.check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let gaps = gaps(&output);
+    assert!(gaps.contains("discord channel */*"), "{gaps}");
+    assert!(!gaps.contains("discord thread"), "{gaps}");
+
+    let snapshot = deployment.snapshot().await;
+    for (kind, thread, covered) in [
+        (ConversationKind::Channel, None, false),
+        (ConversationKind::Thread, Some("77"), true),
+    ] {
+        assert_eq!(
+            a_live_call_gets_a_login(
+                &snapshot,
+                ChatTransportKind::Discord,
+                chat(ChatTransportKind::Discord, kind, thread),
+                "http-probe.fetch",
+            ),
+            covered,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn a_call_whose_listed_logins_are_all_closed_names_them() {
+    let output = Deployment::new(
+        &[PROMPT, SEARCH, APP_ONLY_ON_SLACK].concat(),
+        BROKER,
+        SECRET_MAP,
+    )
+    .check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let gaps = gaps(&output);
+    for line in [
+        "  http-probe.fetch: allowed, but drn:secret:tracker/app, the login listed for it, is closed here\n",
+        "  http-probe.conditional-write: allowed, but drn:secret:tracker/public, the login listed for it, is closed here\n",
+    ] {
+        assert!(gaps.contains(line), "{gaps}");
+    }
+}
+
+#[test]
+fn a_call_marked_as_needing_no_login_is_not_reported() {
+    let output = Deployment::new(
+        &[PROMPT, PUBLIC].concat(),
+        &BROKER.replace(
+            r#"default: ["drn:secret:tracker/app"]"#,
+            r#"default: ["drn:secret:tracker/app", "drn:secret:tracker/none"]"#,
+        ),
+        &format!(
+            "{SECRET_MAP}  - drn: drn:secret:tracker/none
+    destinations: [tracker.test]
+    bindings:
+      - {{id: none, capabilities: [http-probe.purge], sink: none, allowedHosts: [tracker.test], allowedMethods: [DELETE], allowedPaths: [{{match: segmentPrefix, path: /}}]}}
+"
+        ),
+    )
+    .check();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!stdout(&output).contains("allowed, but"), "{output:?}");
+}
+
+#[test]
+fn providers_that_were_never_synced_point_to_the_store_flag() {
+    let output = Deployment::new(PROMPT, BROKER, SECRET_MAP).run(&[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr(&output).contains("--store"), "{output:?}");
+}

@@ -97,7 +97,7 @@ impl Workspace {
         let Err(refusal) = reserve() else {
             return Ok(());
         };
-        if self.config.reclaim_budget().is_none() || refusal.limit != QuotaLimit::TotalBytes {
+        if self.config.reclaim_budget().is_none() || !refusal.limit.spans_all_pools() {
             return Err(refusal);
         }
         let Ok(_guard) = self.reclaiming.lock([()], None) else {
@@ -109,7 +109,7 @@ impl Workspace {
             let Err(refusal) = reserve() else {
                 return Ok(());
             };
-            if refusal.limit != QuotaLimit::TotalBytes || refusal.requested > refusal.cap {
+            if !refusal.limit.spans_all_pools() || refusal.requested > refusal.cap {
                 return Err(refusal);
             }
             let (_, mut idle) = self.candidates(Reason::Budget);
@@ -124,7 +124,9 @@ impl Workspace {
                 open();
             }
             match self.retire(prefix, Reason::Budget) {
-                Ok(Retirement::InUse) if started.elapsed() < self.shared.lock_timeout => continue,
+                Ok(Retirement::InUse) if started.elapsed() < self.shared.bounds.lock_timeout => {
+                    continue;
+                }
                 Ok(Retirement::InUse | Retirement::Removed) => {}
                 Err(error) => crate::trace_io_failure(&error),
             }

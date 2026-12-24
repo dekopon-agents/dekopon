@@ -106,6 +106,7 @@ fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
         "Higher effort can cost more",
         "Not every model accepts every level",
         "none, minimal, low, medium, high, xhigh, max",
+        "A subagent that runs out of time answers with what it has",
         "dekopon agent spawn --model reviewer --effort high",
     ] {
         assert!(help.contains(phrase), "{help}");
@@ -266,16 +267,26 @@ fn a_refused_settings_patch_prints_the_gateways_reason() {
 }
 
 #[test]
-fn settings_help_shows_how_to_set_clear_and_preview_a_line_template() {
+fn settings_help_shows_how_to_change_progress_and_the_line_and_whom_each_reaches() {
     for (args, phrases) in [
         (
             &["settings", "--help"][..],
-            &["the line under your answers in this conversation"][..],
+            &[
+                "Show your commands while you work",
+                "the line under your answers in this conversation",
+            ][..],
         ),
-        (&["settings", "show", "--help"], &["variables", "sample"]),
+        (
+            &["settings", "show", "--help"],
+            &["variables", "sample", "progressDetail"],
+        ),
         (
             &["settings", "patch", "--help"],
             &[
+                "In a direct message it is that person's own choice",
+                "one choice for everyone there, in every thread",
+                r#"'{"set":{"progressDetail":"detailed"}}'"#,
+                r#"'{"reset":["progressDetail"]}'"#,
                 "until the gateway restarts",
                 r#"'{"set":{"footerTemplate":"#,
                 r#"'{"reset":["footerTemplate"]}'"#,
@@ -293,6 +304,7 @@ fn settings_help_shows_how_to_set_clear_and_preview_a_line_template() {
         for phrase in phrases {
             assert!(stdout.contains(phrase), "{stdout}");
         }
+        assert!(stdout.len() < 2048, "{} bytes", stdout.len());
     }
 }
 
@@ -356,7 +368,7 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
     println!("{stdout}");
     assert!(
         stdout.trim_end().ends_with(
-            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'"
+            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
         ),
         "{stdout}"
     );

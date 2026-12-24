@@ -88,6 +88,9 @@ impl CapabilityInvoker for StopDuringCall {
                 detail: None,
             },
             "refused" => denied("policy"),
+            "unanswered" => CapabilityCallResult::Unanswered {
+                reason: "script-cancelled".to_owned(),
+            },
             "warned" => CapabilityCallResult::SucceededWithStderr("rate limit near\n".to_owned()),
             _ => CapabilityCallResult::Succeeded,
         };
@@ -113,6 +116,10 @@ fn a_call_that_ends_as_the_script_is_stopped_says_how_it_ended() {
         ("gh exited", "gh.issues.comment: exited 1: HTTP 422: locked"),
         ("gh failed", "gh.issues.comment: failed: provider trapped"),
         ("gh refused", "gh.issues.comment: denied: policy"),
+        (
+            "gh unanswered",
+            "gh.issues.comment: denied: script-cancelled",
+        ),
         ("gh warned", "gh.issues.comment: completed: rate limit near"),
         ("gh post", "gh.issues.comment: completed"),
         (

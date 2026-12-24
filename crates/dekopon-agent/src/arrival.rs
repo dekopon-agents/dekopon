@@ -1,3 +1,4 @@
+use crate::receipt::ReadReceipt;
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
 use dekopon_process::{JobId, SubagentId};
 use std::{
@@ -86,6 +87,9 @@ impl Words {
             Self::Fact(Fact::Opening(note)) => Some(note.render()),
             Self::Fact(Fact::Joined(capabilities)) => Some(joined(capabilities)),
             Self::Fact(Fact::Unread(mail)) => Some(mail.render()),
+            Self::Fact(Fact::Unanswered) => Some(
+                "[gateway: nobody answered your question; put it in your final answer]".to_owned(),
+            ),
             // GitHub facts are rendered after coalescing, inside the session span, and landed mail
             // when the turn takes it, so the notice never lists mail the turn has since read.
             Self::Fact(Fact::GithubBatch | Fact::MailLanded) => None,
@@ -98,6 +102,7 @@ pub enum Fact {
     GithubBatch,
     MailLanded,
     Unread(UnreadMail),
+    Unanswered,
     Joined(Vec<crate::meta::EffectiveCapabilityView>),
 }
 
@@ -190,6 +195,61 @@ pub enum PreviousTurn {
     StoppedPartway { rest: bool, reason: String },
     Refused { rest: bool, said: String },
     Unconfirmed { rest: bool, said: String },
+    UndeliveredFiles(UndeliveredFiles),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndeliveredFiles {
+    pub failed: Vec<String>,
+    pub unconfirmed: Vec<String>,
+}
+
+impl UndeliveredFiles {
+    pub fn is_empty(&self) -> bool {
+        self.failed.is_empty() && self.unconfirmed.is_empty()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        for (kept, files) in [
+            (&mut self.failed, other.failed),
+            (&mut self.unconfirmed, other.unconfirmed),
+        ] {
+            for file in files {
+                if !kept.contains(&file) {
+                    kept.push(file);
+                }
+            }
+        }
+    }
+
+    fn render(self) -> String {
+        let shown = |files: &[String]| {
+            const SHOWN: usize = 10;
+            let more = match files.len().saturating_sub(SHOWN) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!("{}{more}", files[..files.len().min(SHOWN)].join(", "))
+        };
+        let failed = (!self.failed.is_empty()).then(|| {
+            format!(
+                "[gateway: a previous asset send did not complete: {}. Sent flags remain set; no automatic retry was made.]",
+                shown(&self.failed)
+            )
+        });
+        let unconfirmed = (!self.unconfirmed.is_empty()).then(|| {
+            format!(
+                "[gateway: a previous asset send may not have arrived: {}. The person may already have it; ask before making or sending it again.]",
+                shown(&self.unconfirmed)
+            )
+        });
+        failed
+            .into_iter()
+            .chain(unconfirmed)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 impl PreviousTurn {
@@ -226,6 +286,7 @@ impl PreviousTurn {
                 "[gateway: {} may not have been delivered ({said}). The person may have seen it.]",
                 answer(rest)
             ),
+            Self::UndeliveredFiles(files) => files.render(),
         }
     }
 }
@@ -265,7 +326,6 @@ pub enum Opening {
     Switched(String),
     Previous(PreviousTurn),
     JobsStopped(Vec<StoppedJob>),
-    AssetSendFailed(Vec<String>),
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
     MailWaiting {
@@ -327,17 +387,6 @@ impl Opening {
                     "[gateway: the person stopped {shown}{more}. A stopped job doesn't report back, and what it already did was not undone.]"
                 )
             }
-            Self::AssetSendFailed(files) => {
-                const SHOWN: usize = 10;
-                let more = match files.len().saturating_sub(SHOWN) {
-                    0 => String::new(),
-                    more => format!(" and {more} more"),
-                };
-                let shown = files[..files.len().min(SHOWN)].join(", ");
-                format!(
-                    "[gateway: a previous asset send did not complete: {shown}{more}. Sent flags remain set; no automatic retry was made.]"
-                )
-            }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
             Self::MailWaiting { unread } => {
@@ -388,10 +437,18 @@ pub fn companion(input: impl Arrival) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Expects {
+    Nothing,
+    Reply,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[must_use]
 pub struct Shown {
     pub(crate) text: String,
+    pub(crate) expects: Expects,
+    pub(crate) receipt: Option<ReadReceipt>,
 }
 
 impl Shown {
@@ -400,7 +457,20 @@ impl Shown {
     pub fn new(text: String) -> Self {
         Self {
             text: Self::bounded(text),
+            expects: Expects::Nothing,
+            receipt: None,
         }
+    }
+
+    pub fn expecting_reply(text: String) -> Self {
+        Self {
+            expects: Expects::Reply,
+            ..Self::new(text)
+        }
+    }
+
+    pub fn with_receipt(self, receipt: Option<ReadReceipt>) -> Self {
+        Self { receipt, ..self }
     }
 
     fn bounded(mut text: String) -> String {

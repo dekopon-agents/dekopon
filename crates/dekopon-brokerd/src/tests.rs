@@ -49,40 +49,6 @@ async fn polled_past(client: &dekopon_broker_protocol::BrokerClient, old: &str) 
     }
 }
 
-#[test]
-fn fd_budget_reports_provider_count_and_connection_bound_separately() {
-    let budget = super::FdBudget::new(
-        32,
-        8,
-        64,
-        rustix::process::Rlimit {
-            current: Some(8192),
-            maximum: Some(8192),
-        },
-    );
-    assert_eq!(budget.spools_per_invocation, 32);
-    assert_eq!(budget.wasm_providers, 8);
-    assert_eq!(budget.nominal_in_flight, 256);
-    assert_eq!(budget.max_concurrent_invocations, 64);
-    assert_eq!(budget.worst_case_in_flight, 2048);
-    assert_eq!(budget.fd_soft_limit, 8192);
-    assert_eq!(budget.fd_hard_limit, 8192);
-    assert!(!budget.in_flight_saturated);
-    let unbounded_config = super::FdBudget::new(
-        usize::MAX,
-        8,
-        64,
-        rustix::process::Rlimit {
-            current: None,
-            maximum: None,
-        },
-    );
-    assert!(unbounded_config.in_flight_saturated);
-    assert_eq!(unbounded_config.worst_case_in_flight, usize::MAX);
-    assert!(unbounded_config.fd_soft_unlimited);
-    assert!(unbounded_config.fd_hard_unlimited);
-}
-
 pub(super) const POLICIES: &str = r#"
 @id("chat-agent-session")
 permit(principal == Dekopon::Principal::"cpetersen",
@@ -2543,6 +2509,67 @@ async fn rotating_only_a_github_app_key_applies_once_and_reads_it_once_per_poll(
 }
 
 #[tokio::test]
+async fn a_lock_and_settings_changed_between_two_ticks_end_the_broker_with_the_lock_change() {
+    use super::self_reload::{BrokerStop, poll};
+
+    let (broker, key, owner) = generation_with_github_app_map().await;
+    let owner = std::sync::Arc::new(owner);
+    let booted = owner.active().digest.clone();
+    let settings_reads = super::private_read_witness::TrackedRead::new(&key);
+    broker.publish_lock('2');
+    write_owner_only(
+        &broker.directory.path().join("policies.cedar"),
+        format!("{POLICIES}\n@id(\"new\") permit(principal, action, resource);\n").as_bytes(),
+    );
+
+    let stop = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        poll(std::sync::Arc::clone(&owner), LOCK_POLL),
+    )
+    .await
+    .expect("the changed lock ends the task");
+
+    assert!(matches!(stop, BrokerStop::LockChanged), "{stop:?}");
+    assert_ne!(owner.active().digest, booted);
+    assert_eq!(
+        settings_reads.count(),
+        1,
+        "the tick that confirms the lock change ends before the settings"
+    );
+}
+
+#[tokio::test]
+async fn a_broker_without_a_provider_lock_still_reloads_its_settings() {
+    let fixture = ResidentFixture::boot().await;
+    assert!(fixture.active.provider_lock.is_none());
+    let booted = fixture.active.digest.clone();
+    let owner = std::sync::Arc::new(super::Coordination::new(
+        fixture.path.clone(),
+        fixture.active,
+    ));
+    write_owner_only(
+        &fixture.cedar,
+        format!("{POLICIES}\n@id(\"new\") permit(principal, action, resource);\n").as_bytes(),
+    );
+
+    let applied = async {
+        while owner.active().digest == booted {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            stop = super::self_reload::poll(std::sync::Arc::clone(&owner), LOCK_POLL) => {
+                panic!("the task ended: {stop:?}")
+            }
+            () = applied => {}
+        }
+    })
+    .await
+    .expect("the edit is applied");
+}
+
+#[tokio::test]
 async fn a_refused_reload_is_reported_once_until_a_repair_commits() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -4962,7 +4989,32 @@ impl WorkflowFixture {
         );
     }
 
-    async fn assert_login_refused(&self, matched: &str) {
+    fn add_login(&self, secret: &str, bound_to: &str, host: &str) {
+        let root = self._root.path();
+        let edit = |file: &Path, change: &dyn Fn(&mut serde_json::Value)| {
+            let mut document = serde_json::from_slice(&fs::read(file).expect("read fixture file"))
+                .expect("fixture file is JSON");
+            change(&mut document);
+            write_config(file, &document);
+        };
+        edit(&root.join("secret-map.yaml"), &|map| {
+            let mut entry = map["secrets"][0].clone();
+            entry["drn"] = json!(secret);
+            entry["destinations"] = json!([host]);
+            entry["bindings"][0]["id"] = json!("added");
+            entry["bindings"][0]["capabilities"] = json!([bound_to]);
+            entry["bindings"][0]["allowedHosts"] = json!([host]);
+            map["secrets"].as_array_mut().expect("secrets").push(entry);
+        });
+        edit(&self.config, &|config| {
+            config["capabilities"]["http-probe"]["constraints"]["http"]["allowedHosts"]
+                .as_array_mut()
+                .expect("hosts")
+                .push(json!(host));
+        });
+    }
+
+    async fn assert_login_refused(&self, told: &str, matched: &str) {
         use super::workflows::{GrantRefusal, Refused};
 
         let refusals = self.refusals().await;
@@ -4972,15 +5024,15 @@ impl WorkflowFixture {
         assert!(
             matches!(
                 &refusal.refused,
-                Refused::Grant(GrantRefusal::Login { login, reason: "secret-denied", .. })
-                    if login.as_str() == WORKFLOW_LOGIN
+                Refused::Grant(GrantRefusal::Login { logins, reason: "secret-denied", .. })
+                    if logins.as_slice() == [WORKFLOW_LOGIN.parse().expect("DRN")]
             ),
             "{refusal:?}"
         );
         assert_eq!(
             refusal.to_string(),
             format!(
-                "approve: fetch: grant: secret-denied: login {WORKFLOW_LOGIN}; the secret map must \
+                "approve: fetch: grant: secret-denied: login {WORKFLOW_LOGIN}{told}; the secret map must \
                  bind it to this call, and the agent's credentials and the policies must allow it \
                  (policies that matched: {matched})"
             )
@@ -5273,6 +5325,7 @@ forbid(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:example/login");
 "#;
+const LOGIN_CLOSED_HERE: &str = ": this login isn't open to the person asking";
 const FETCH_WITH_LOGIN: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\", --bearer, \"drn:secret:example/login\"], capability: http-probe.fetch}\n";
 const FETCH: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch}\n";
 
@@ -5281,7 +5334,9 @@ async fn a_step_naming_a_login_the_secret_map_does_not_bind_to_its_call_is_refus
     let fixture = WorkflowFixture::new();
     fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
     fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.conditional-write", "");
-    fixture.assert_login_refused("fetch-for-chat-agent").await;
+    fixture
+        .assert_login_refused("", "fetch-for-chat-agent")
+        .await;
 
     fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.fetch", "");
     assert!(fixture.refusals().await.is_empty());
@@ -5294,7 +5349,7 @@ async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
     let pick = json!([WORKFLOW_LOGIN]);
     fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused("fetch-for-chat-agent, no-login")
+        .assert_login_refused(LOGIN_CLOSED_HERE, "fetch-for-chat-agent, no-login")
         .await;
 
     fixture.log_in(&pick, "http-probe.fetch", "");
@@ -5308,7 +5363,7 @@ async fn a_step_naming_no_login_is_refused_when_the_policy_forbids_its_default()
     let default = json!({"default": [WORKFLOW_LOGIN]});
     fixture.log_in(&default, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused("fetch-for-chat-agent, no-login")
+        .assert_login_refused(LOGIN_CLOSED_HERE, "fetch-for-chat-agent, no-login")
         .await;
 
     fixture.log_in(&default, "http-probe.fetch", "");
@@ -5319,12 +5374,82 @@ async fn a_step_naming_no_login_is_refused_when_the_policy_forbids_its_default()
 async fn a_step_that_uses_no_login_passes_whatever_the_policy_says_of_logins() {
     let fixture = WorkflowFixture::new();
     fixture.write(MAPPED_SUBJECT, FETCH);
-    fixture.log_in(
-        &json!({"pick": [WORKFLOW_LOGIN]}),
-        "http-probe.fetch",
-        LOGIN_FORBIDDEN,
+    fixture.log_in(&json!([]), "http-probe.conditional-write", LOGIN_FORBIDDEN);
+    let report = super::check(&fixture.config, None, Some(&fixture.workflows)).await;
+    assert!(
+        !report
+            .problems
+            .iter()
+            .any(|problem| matches!(problem, super::BrokerdError::Workflow(_))),
+        "{report:?}"
     );
-    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_is_refused_when_its_command_has_no_login_or_only_one_to_name() {
+    for (credentials, bound_to, told) in [
+        (
+            json!([WORKFLOW_LOGIN]),
+            "http-probe.conditional-write",
+            "this command's login isn't set up here",
+        ),
+        (
+            json!({"pick": [WORKFLOW_LOGIN]}),
+            "http-probe.fetch",
+            "name a login with --secret",
+        ),
+    ] {
+        let fixture = WorkflowFixture::new();
+        fixture.write(MAPPED_SUBJECT, FETCH);
+        fixture.log_in(&credentials, bound_to, "");
+        let refusals = fixture.refusals().await;
+        let [refusal] = refusals.as_slice() else {
+            panic!("expected one refusal: {refusals:?}");
+        };
+        assert!(
+            refusal.to_string().starts_with(&format!(
+                "approve: fetch: grant: secret-unbound: login {WORKFLOW_LOGIN}: {told}; "
+            )),
+            "{refusal}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_step_with_a_default_for_each_host_passes_while_one_of_them_is_open() {
+    const OTHER: &str = "drn:secret:example/other";
+    let defaults = json!({"default": [WORKFLOW_LOGIN, OTHER]});
+    let forbid_other = LOGIN_FORBIDDEN
+        .replace("no-login", "no-other")
+        .replace(WORKFLOW_LOGIN, OTHER);
+    for (policy, passes) in [
+        (String::new(), true),
+        (LOGIN_FORBIDDEN.to_owned(), true),
+        (forbid_other.clone(), true),
+        (format!("{LOGIN_FORBIDDEN}{forbid_other}"), false),
+    ] {
+        let fixture = WorkflowFixture::new();
+        fixture.write(MAPPED_SUBJECT, FETCH);
+        fixture.log_in(&defaults, "http-probe.fetch", &policy);
+        fixture.add_login(OTHER, "http-probe.fetch", "other.test");
+        let refusals = fixture.refusals().await;
+        if passes {
+            assert!(refusals.is_empty(), "{policy}: {refusals:?}");
+            continue;
+        }
+        let [refusal] = refusals.as_slice() else {
+            panic!("expected one refusal: {refusals:?}");
+        };
+        let told = refusal.to_string();
+        assert!(
+            told.starts_with(&format!(
+                "approve: fetch: grant: secret-denied: login {WORKFLOW_LOGIN}, \
+                 {OTHER}{LOGIN_CLOSED_HERE}; "
+            )) && told
+                .ends_with("(policies that matched: fetch-for-chat-agent, no-login, no-other)"),
+            "{told}"
+        );
+    }
 }
 
 #[test]
@@ -5332,7 +5457,7 @@ fn a_refused_vm_login_prints_which_one_failed() {
     use super::workflows::{GrantRefusal, Refused};
 
     let refused = Refused::Grant(GrantRefusal::Login {
-        login: WORKFLOW_LOGIN.parse().expect("DRN"),
+        logins: vec![WORKFLOW_LOGIN.parse().expect("DRN")],
         reason: "secret-denied",
         policy_ids: vec!["fetch-for-chat-agent".to_owned()],
         detail: Some(Box::new(dekopon_core::ProviderFailureDetail::new(

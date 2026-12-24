@@ -444,9 +444,8 @@ fn indexed_appends_allocate_linearly() {
 }
 
 fn assert_small_objects_stay_text(alone: &Alone, script: &str, check: impl FnOnce(&str)) {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     let (outcome, growth) = peak_growth_within(alone, 4 * 1024 * 1024, script);
     let shown = script.get(..40).unwrap_or(script);
     assert_eq!(

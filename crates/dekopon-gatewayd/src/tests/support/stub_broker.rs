@@ -1,4 +1,5 @@
 use crate::tests::*;
+use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, RunOutcome};
 
 pub(crate) fn capability(id: &str) -> AvailableCapability {
     serde_json::from_value(json!({
@@ -35,23 +36,39 @@ pub(crate) fn probe_listing() -> ResponseEnvelope {
     )
 }
 
-pub(crate) fn refused_command(stderr: &str) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-        stdout: String::new(),
+fn ran(outcome: RunOutcome) -> ResponseEnvelope {
+    ResponseEnvelope {
+        api_version: ProtocolVersion::V1Alpha2,
+        response: BrokerResponse::Ran { outcome },
+    }
+}
+
+pub(crate) fn rendered(stdout: &str, stderr: &str, status: u8) -> ResponseEnvelope {
+    ran(RunOutcome::Rendered {
+        stdout: stdout.to_owned(),
         stderr: stderr.to_owned(),
-        status: 127,
+        status,
     })
 }
 
+pub(crate) fn invoked(capability: &str, input: Value) -> ResponseEnvelope {
+    ran(RunOutcome::Invoked {
+        capability: capability.parse().expect("valid capability fixture"),
+        input,
+        secret_use: None,
+        result: record_success(),
+        attached: Vec::new(),
+        removed: Vec::new(),
+        sent: Vec::new(),
+    })
+}
+
+pub(crate) fn refused_command(stderr: &str) -> ResponseEnvelope {
+    rendered("", stderr, 127)
+}
+
 pub(crate) fn upper_proposal(text: &str) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(
-        serde_json::from_value(json!({
-            "outcome": "proposed",
-            "capability": "cli-probe.upper",
-            "input": {"text": text}
-        }))
-        .expect("proposal fixture decodes"),
-    )
+    invoked("cli-probe.upper", json!({"text": text}))
 }
 
 #[allow(
@@ -91,6 +108,7 @@ pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.schedule-digest",
     "gateway-actions.list-wakes",
     "gateway-actions.cancel-wake",
+    "gateway-actions.subscribe",
     "gateway-actions.list-subscriptions",
     "gateway-actions.cancel-subscription",
     "gateway-actions.check-watch",
@@ -176,9 +194,7 @@ pub(crate) async fn scripted_broker(
                 };
                 reply
             };
-            if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
-                &mut response.response
-            {
+            if let BrokerResponse::Capabilities { capabilities, .. } = &mut response.response {
                 capabilities.extend(actions.iter().map(|action| capability(action)));
             }
             use std::os::fd::AsFd;

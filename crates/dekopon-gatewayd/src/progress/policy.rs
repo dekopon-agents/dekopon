@@ -24,19 +24,20 @@ use crate::{
         WorkingReaction,
     },
     progress::{
-        KeepAlive, StopCause, UndeliveredAnswer,
-        adapter::{EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
+        KeepAlive, StopCause, UNDELIVERED_REPLY, UndeliveredAnswer,
+        adapter::{CallLines, EVENT_QUEUE, ProgressAdapter, ProgressCounters, QueuedEvent, record},
         cancel_label,
         card::{Cards, Surface},
-        text::{LiveNote, ProgressDetail, ProgressText, RenderState},
+        live_answer::{Drawn, Finished, LiveAnswer},
+        text::{LiveNote, ProgressDetail, ProgressText, RenderState, Templates},
     },
     session::SessionCancellation,
     transport::{
-        ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
-        Status, StreamedText, TextStream, TransportError,
+        ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus,
+        OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream, TransportError,
         deadline::within,
         slack::{
-            Sent,
+            Sent, SlackReplier,
             card::{Phase, Steps},
             may_not_have_attached,
             plan::Plan,
@@ -57,7 +58,7 @@ const DEADLINE_MISSED: &str = "deadline";
 // What replaces the progress message. An answer whose edit may have reached Slack is never posted
 // again; a line can be.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Finalizing {
+pub(super) enum Finalizing {
     Answer,
     Line,
 }
@@ -157,6 +158,19 @@ pub(crate) enum Terminal {
     Silent,
 }
 
+impl Terminal {
+    fn failure(&self, templates: &Templates) -> Option<String> {
+        match self {
+            Self::Failed(line) => Some(line.clone()),
+            Self::Stopped(StopCause::Cancelled(CancelSource::User { .. }))
+            | Self::Answered(_)
+            | Self::Question(_)
+            | Self::Silent => None,
+            Self::Stopped(cause) => Some(cause.line(templates)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Visibility {
     Normal,
@@ -166,11 +180,25 @@ pub(crate) enum Visibility {
     QuietFollowWork,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnswerPlace {
+    Progress,
+    // The progress post hangs under an older message, in a thread the answer doesn't belong to.
+    Reply,
+}
+
 impl Visibility {
     fn defers_activity(self) -> bool {
         match self {
             Self::FollowActivity | Self::FollowWork | Self::QuietFollowWork => true,
             Self::Normal | Self::Quiet => false,
+        }
+    }
+
+    fn draws_card(self) -> bool {
+        match self {
+            Self::Normal | Self::FollowWork => true,
+            Self::Quiet | Self::FollowActivity | Self::QuietFollowWork => false,
         }
     }
 
@@ -212,6 +240,13 @@ struct Coordination {
     changed: Notify,
     accepted: dekopon_concurrency::Mutex<Option<String>>,
     posts: dekopon_concurrency::Mutex<Vec<PostReceipt>>,
+    reminder: dekopon_concurrency::Mutex<Reminder>,
+}
+
+enum Reminder {
+    Absent,
+    Note(String),
+    Unposted(String),
 }
 
 impl Default for Coordination {
@@ -221,6 +256,7 @@ impl Default for Coordination {
             changed: Notify::new(),
             accepted: dekopon_concurrency::Mutex::new("progress.accepted", None),
             posts: dekopon_concurrency::Mutex::new("progress.posts", Vec::new()),
+            reminder: dekopon_concurrency::Mutex::new("progress.reminder", Reminder::Absent),
         }
     }
 }
@@ -235,6 +271,13 @@ impl Coordination {
         !self.posts.lock().is_empty()
     }
 
+    fn take_note(&self) -> Option<String> {
+        match std::mem::replace(&mut *self.reminder.lock(), Reminder::Absent) {
+            Reminder::Note(note) => Some(note),
+            Reminder::Absent | Reminder::Unposted(_) => None,
+        }
+    }
+
     fn record_post(
         &self,
         text: &str,
@@ -244,6 +287,12 @@ impl Coordination {
         let failed: &[usize] = match result {
             Ok(()) => &[],
             Err(PostError::Partial { failed }) => failed,
+            Err(PostError::FilesUnclear) => {
+                self.posts
+                    .lock()
+                    .push(PostReceipt::Confirmed(text.to_owned()));
+                return;
+            }
             Err(PostError::Unclear { .. }) => {
                 self.posts.lock().push(PostReceipt::Unclear);
                 return;
@@ -284,7 +333,9 @@ impl Coordination {
 
     fn accept(&self, delivery: &Delivery, text: Option<String>) {
         *self.accepted.lock() = match delivery {
-            Delivery::Delivered | Delivery::MissingAttachments(_) => text,
+            Delivery::Delivered
+            | Delivery::MissingAttachments(_)
+            | Delivery::UnconfirmedAttachments => text,
             Delivery::Stopped { confirmed } | Delivery::Undelivered { confirmed, .. } => {
                 text.filter(|_| *confirmed > 0).map(|mut text| {
                     text.truncate(*confirmed);
@@ -323,10 +374,11 @@ pub(crate) struct ProgressInputs {
     pub cancellation: SessionCancellation,
     pub max_duration: Option<Duration>,
     pub visibility: Visibility,
+    pub answer: AnswerPlace,
     pub sign: Option<WaitingSign>,
 }
 
-pub(crate) fn active_stream<'a>(
+fn active_stream<'a>(
     driver: &'a dyn ChatDriver,
     settings: LivenessSettings,
     target: Option<&LivenessTarget>,
@@ -335,6 +387,50 @@ pub(crate) fn active_stream<'a>(
         driver.stream()
     } else {
         None
+    }
+}
+
+// Slack writes the answer into a message of its own, beside whatever shows the progress.
+fn writes_live_answer(
+    driver: &dyn ChatDriver,
+    settings: LivenessSettings,
+    target: Option<&LivenessTarget>,
+    reply: &ReplyTarget,
+) -> bool {
+    settings.mode == LivenessMode::Native
+        && settings.stream
+        && driver.slack().is_some()
+        && target.is_some_and(|target| SlackReplier::streams_to(target, reply))
+}
+
+pub(crate) fn shows_live_text(
+    driver: &dyn ChatDriver,
+    settings: LivenessSettings,
+    target: Option<&LivenessTarget>,
+    reply: &ReplyTarget,
+) -> bool {
+    active_stream(driver, settings, target).is_some()
+        || writes_live_answer(driver, settings, target, reply)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProgressShown {
+    Card,
+    Line,
+    Nothing,
+}
+
+impl ProgressShown {
+    pub(crate) fn of(settings: &LivenessSettings) -> Self {
+        match (settings.mode, settings.progress) {
+            (LivenessMode::Off, _) => Self::Nothing,
+            (LivenessMode::Native, ProgressSurface::Card) => Self::Card,
+            // With progress off, the agent's own progress notes still show as a line.
+            (
+                LivenessMode::Native,
+                ProgressSurface::Auto | ProgressSurface::Message | ProgressSurface::Off,
+            ) => Self::Line,
+        }
     }
 }
 
@@ -349,13 +445,14 @@ pub(crate) fn shows_card(
     settings.mode == LivenessMode::Native
         && settings.progress == ProgressSurface::Card
         && detail != ProgressDetail::Off
-        && visibility == Visibility::Normal
+        && visibility.draws_card()
         && target.is_some()
         && driver.slack().is_some()
 }
 
 pub(crate) struct ProgressPolicy {
     coordination: Arc<Coordination>,
+    counters: Arc<ProgressCounters>,
     terminal: Option<oneshot::Sender<TerminalRequest>>,
     worker: Option<tokio::task::JoinHandle<()>>,
 }
@@ -370,13 +467,20 @@ impl ProgressPolicy {
             inputs.detail,
             inputs.visibility,
         ) {
-            let (steps, taken) = watch::channel(Steps::default());
+            let (steps, taken) = watch::channel(Steps::new(inputs.detail));
             (Some(steps), Some(Cards::new(taken)))
         } else {
             (None, None)
         };
+        let live_answer = writes_live_answer(
+            inputs.driver.as_ref(),
+            inputs.settings,
+            inputs.target.as_ref(),
+            &inputs.reply,
+        );
         let counters = Arc::new(ProgressCounters {
             steps,
+            live_answer,
             session_renewal: session_status_renewal(inputs.driver.as_ref(), &inputs.settings),
             ..ProgressCounters::default()
         });
@@ -397,16 +501,23 @@ impl ProgressPolicy {
         let adapter = Arc::new(ProgressAdapter::new(
             inputs.tracking.clone(),
             inputs.transport.clone(),
+            CallLines {
+                driver: Arc::clone(&inputs.driver),
+                reply: inputs.reply.clone(),
+                trace: dekopon_agent::session_trace_parent().trace(),
+            },
             events_tx,
             text_tx,
             Arc::clone(&counters),
         ));
         let counted = Arc::clone(&counters);
+        let answers = Arc::clone(&counters);
         let surface = Pending {
             inputs,
             coordination: Arc::clone(&coordination),
             counters,
             cards,
+            live_answer: live_answer.then(|| LiveAnswer::new(text_rx.clone())),
         };
         #[expect(
             clippy::disallowed_methods,
@@ -427,11 +538,27 @@ impl ProgressPolicy {
         (
             Self {
                 coordination,
+                counters: answers,
                 terminal: Some(terminal_tx),
                 worker: Some(worker),
             },
             adapter,
         )
+    }
+
+    pub(crate) fn remind(&self, note: &str) {
+        *self.coordination.reminder.lock() = Reminder::Note(note.to_owned());
+    }
+
+    pub(crate) fn take_unposted_reminder(&self) -> Option<String> {
+        match std::mem::replace(&mut *self.coordination.reminder.lock(), Reminder::Absent) {
+            Reminder::Unposted(text) => Some(text),
+            Reminder::Absent | Reminder::Note(_) => None,
+        }
+    }
+
+    pub(crate) fn model_answered(&self) -> bool {
+        self.counters.answered.load(Ordering::Acquire)
     }
 
     pub(crate) fn seal(&self) {
@@ -478,7 +605,7 @@ impl ProgressPolicy {
     ) -> ReplyAttachments {
         let coordination = Arc::clone(&self.coordination);
         let runtime = tokio::runtime::Handle::current();
-        attachments.with_post(Box::new(move |text, images, tree| {
+        attachments.with_post(MAX_OUTBOUND_TEXT_BYTES, move |text, images, tree| {
             let Some(slack) = driver.slack() else {
                 return PostError::Unavailable.into();
             };
@@ -496,9 +623,15 @@ impl ProgressPolicy {
                         tree.remaining(),
                         slack.post_now(&target, reply, &stop, &mut sent),
                     ) => {
-                        result.unwrap_or(Err(PostError::Unclear { cause: "deadline" }))
+                        result.unwrap_or(Err(PostError::Unclear {
+                            cause: "deadline",
+                            files: sent.files,
+                        }))
                     }
-                    () = tree.cancelled() => Err(PostError::Unclear { cause: "cancelled" }),
+                    () = tree.cancelled() => Err(PostError::Unclear {
+                        cause: "cancelled",
+                        files: sent.files,
+                    }),
                 }
             });
             coordination.record_post(text, files, &outcome);
@@ -516,7 +649,7 @@ impl ProgressPolicy {
                 }
             });
             PostReport { messages, outcome }
-        }))
+        })
     }
 
     pub(crate) fn posted_text(&self) -> Option<String> {
@@ -711,6 +844,7 @@ struct Pending {
     coordination: Arc<Coordination>,
     counters: Arc<ProgressCounters>,
     cards: Option<Cards>,
+    live_answer: Option<LiveAnswer>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -726,9 +860,11 @@ pub(crate) enum Delivery {
         confirmed: usize,
         cause: &'static str,
         answer: UndeliveredAnswer,
+        files: PostFate,
     },
     Delivered,
     MissingAttachments(Vec<usize>),
+    UnconfirmedAttachments,
     Partial {
         failed_attachments: Vec<usize>,
         cause: &'static str,
@@ -738,12 +874,32 @@ pub(crate) enum Delivery {
 impl Delivery {
     pub(crate) fn accepted(&self) -> bool {
         match self {
-            Self::Delivered | Self::MissingAttachments(_) => true,
+            Self::Delivered | Self::MissingAttachments(_) | Self::UnconfirmedAttachments => true,
             Self::Partial { .. }
             | Self::Stopped { .. }
             | Self::Undelivered { .. }
             | Self::Failed { .. }
             | Self::NotDelivered => false,
+        }
+    }
+
+    pub(crate) fn may_have_landed(&self) -> bool {
+        match self {
+            Self::Delivered
+            | Self::MissingAttachments(_)
+            | Self::UnconfirmedAttachments
+            | Self::Partial { .. } => true,
+            Self::Stopped { confirmed } => *confirmed > 0,
+            Self::Undelivered {
+                confirmed, answer, ..
+            } => {
+                *confirmed > 0
+                    || match answer.fate {
+                        PostFate::Unconfirmed => true,
+                        PostFate::Refused => false,
+                    }
+            }
+            Self::Failed { .. } | Self::NotDelivered => false,
         }
     }
 
@@ -756,6 +912,7 @@ impl Delivery {
                 rest: false,
                 said,
             },
+            files: PostFate::Refused,
         }
     }
 
@@ -767,7 +924,8 @@ impl Delivery {
             Self::NotDelivered
             | Self::Stopped { .. }
             | Self::Delivered
-            | Self::MissingAttachments(_) => None,
+            | Self::MissingAttachments(_)
+            | Self::UnconfirmedAttachments => None,
         }
     }
 
@@ -787,6 +945,7 @@ impl Delivery {
                     TransportError::Undelivered {
                         confirmed,
                         fate,
+                        files,
                         source,
                     } => {
                         let reason = source.category();
@@ -799,11 +958,13 @@ impl Delivery {
                                 rest: confirmed > 0,
                                 said: UndeliveredAnswer::said(&source),
                             },
+                            files,
                         }
                     }
                     TransportError::AttachmentsMissing { failed } => {
                         Self::MissingAttachments(failed)
                     }
+                    TransportError::AttachmentsUnconfirmed => Self::UnconfirmedAttachments,
                     TransportError::PartialDelivery {
                         failed_attachments,
                         source,
@@ -833,6 +994,7 @@ impl Delivery {
                     | TransportError::Request(_)
                     | TransportError::Service { .. }
                     | TransportError::ReplyRefused { .. }
+                    | TransportError::SessionStartLimit { .. }
                     | TransportError::RestCooldown
                     | TransportError::ProgressCooldown
                     | TransportError::AssetTooLarge { .. }
@@ -880,6 +1042,7 @@ impl Pending {
     fn live(self, text: watch::Receiver<StreamedText>, now: Instant) -> Live {
         let mut live = Live::new(self.inputs, self.coordination, self.counters, text, now);
         live.cards = self.cards;
+        live.live_answer = self.live_answer;
         live
     }
 }
@@ -915,9 +1078,11 @@ struct Live {
     message: Option<MessageRef>,
     plan: Option<Plan>,
     cards: Option<Cards>,
+    live_answer: Option<LiveAnswer>,
     steers_at_post: u32,
     streaming: bool,
     visibility: Visibility,
+    answer: AnswerPlace,
     activity: Activity,
     text: watch::Receiver<StreamedText>,
     posted_on_text: bool,
@@ -936,6 +1101,8 @@ struct Live {
     status_text: StatusTextState,
     reaction: Reaction,
     sent: Option<String>,
+    // What a reader had of an answer whose partial message was removed to post it whole.
+    withdrawn: Option<String>,
     sign: Option<WaitingSign>,
 }
 
@@ -967,9 +1134,11 @@ impl Live {
             message: None,
             plan: None,
             cards: None,
+            live_answer: None,
             steers_at_post: 0,
             streaming: false,
             visibility: inputs.visibility,
+            answer: inputs.answer,
             activity: match inputs.visibility {
                 Visibility::Normal | Visibility::Quiet => Activity::Open,
                 Visibility::FollowActivity => Activity::AfterToolOr(now + FOLLOW_ACTIVITY_DELAY),
@@ -999,6 +1168,7 @@ impl Live {
             status_text: StatusTextState::Waiting,
             reaction: Reaction::Idle,
             sent: None,
+            withdrawn: None,
             sign: inputs.sign,
         }
     }
@@ -1601,7 +1771,15 @@ impl Live {
     }
 
     async fn terminal(mut self, terminal: Terminal) -> Delivery {
+        let failure = terminal.failure(&self.liveness.templates);
+        let reminder = failure.and_then(|reason| {
+            let note = self.coordination.take_note()?;
+            Some(crate::wake::reminder_text(&note, &reason))
+        });
         let terminal = match terminal {
+            Terminal::Failed(_) | Terminal::Stopped(_) if let Some(text) = &reminder => {
+                Terminal::Failed(text.clone())
+            }
             Terminal::Stopped(StopCause::Cancelled(_))
                 if self.visibility.defers_activity()
                     && self.message.is_none()
@@ -1629,23 +1807,35 @@ impl Live {
             }
         }
         self.coordination.seal();
-        // Slack may hold the card back for a while, and a Stop then still ends the answer.
-        if self.cards.is_some()
-            && self.message.is_none()
+        // Slack may hold back the card or a partial's removal, and a Stop then still ends the answer.
+        if !self.ends_in_stream(&terminal)
             && let Terminal::Answered(reply) = &terminal
-            && self.driver.text_posts(reply).is_some()
+            && (self.live_answer.is_some()
+                || (self.cards.is_some()
+                    && self.message.is_none()
+                    && self.driver.text_posts(reply).is_some()))
         {
             self.cancellation.start_delivery();
         }
         let ending = match &terminal {
-            Terminal::Silent if self.cancellation.source().is_some() => Phase::Stopped,
-            Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent => Phase::Finished,
-            Terminal::Failed(_) | Terminal::Stopped(_) => Phase::Stopped,
+            Terminal::Silent if self.cancellation.source().is_some() => Some(Phase::Stopped),
+            // A turn that declined to answer leaves nothing in the chat.
+            Terminal::Silent => None,
+            Terminal::Answered(_) | Terminal::Question(_) => Some(Phase::Finished),
+            Terminal::Failed(_) | Terminal::Stopped(_) => Some(Phase::Stopped),
         };
-        self.deliver_with_status(async |live| live.finish_cards(ending).await)
-            .await;
+        self.deliver_with_status(async |live| match ending {
+            Some(ending) => live.finish_cards(ending).await,
+            None => live.remove_cards().await,
+        })
+        .await;
         self.finish_plan().await;
         let delivered = self.deliver_terminal(terminal).await;
+        if let Some(text) = reminder
+            && !delivered.may_have_landed()
+        {
+            *self.coordination.reminder.lock() = Reminder::Unposted(text);
+        }
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
         self.cleanup().await;
         self.coordination.finish();
@@ -1707,7 +1897,20 @@ impl Live {
             reply.steps = card.final_summary();
         }
         let generation = self.text.borrow().generation;
-        let streamed = self.streamed_text();
+        let in_place = self.ends_in_stream(&terminal);
+        let streamed = self.streamed_text(&terminal);
+        if !in_place {
+            let showed = self
+                .deliver_with_status(async |live| live.withdraw_live_answer().await)
+                .await;
+            self.withdrawn = match &terminal {
+                Terminal::Answered(_) => showed,
+                Terminal::Question(_)
+                | Terminal::Failed(_)
+                | Terminal::Stopped(_)
+                | Terminal::Silent => None,
+            };
+        }
         self.stream.clear();
         if self.coordination.has_posts() {
             self.discard().await;
@@ -1715,12 +1918,14 @@ impl Live {
         let driver = Arc::clone(&self.driver);
         if let Terminal::Answered(reply) = &terminal
             && driver.slack().is_some()
+            && !in_place
             && !reply.images.is_empty()
         {
             self.cancellation.start_delivery();
         }
         if let Terminal::Answered(reply) = &mut terminal
             && driver.slack().is_some()
+            && !in_place
             && (self.message.is_none()
                 || driver
                     .text_posts(reply)
@@ -1739,8 +1944,13 @@ impl Live {
                 .deliver_with_status(async |live| live.deliver_as(reply, Finalizing::Answer).await)
                 .await;
             self.coordination.accept(&delivery, self.sent.take());
-            self.report_parts(&terminal, &delivery, generation).await;
-            delivery
+            record_terminal(
+                self.notice(&delivery).as_ref().unwrap_or(&terminal),
+                &self.counters,
+                self.edits,
+                self.keep_alives,
+            );
+            self.report_undelivered(delivery, generation).await
         } else {
             match &terminal {
                 Terminal::Answered(_) | Terminal::Question(_) => self.prepare_answer().await,
@@ -1763,33 +1973,44 @@ impl Live {
                     delivery,
                     Delivery::Undelivered { .. } | Delivery::Stopped { .. }
                 )
-                && let Some(line) = self.notice_line(self.notice(&delivery))
             {
-                self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
-                    .await;
+                return self.report_undelivered(delivery, generation).await;
             }
             delivery
         }
     }
 
-    async fn report_parts(&mut self, terminal: &Terminal, delivery: &Delivery, generation: u64) {
-        let notice = self.notice(delivery);
-        record_terminal(
-            notice.as_ref().unwrap_or(terminal),
-            &self.counters,
-            self.edits,
-            self.keep_alives,
-        );
-        let Some(line) = self.notice_line(notice) else {
-            return;
-        };
-        self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
-            .await;
+    async fn report_undelivered(&mut self, delivery: Delivery, generation: u64) -> Delivery {
+        let notice = self.notice(&delivery);
+        if let (Delivery::Stopped { confirmed: 0 }, Some(Terminal::Stopped(cause))) =
+            (&delivery, &notice)
+            && let Some(partial) = self.withdrawn.take()
+        {
+            let line = ended(&partial, &cause.line(&self.liveness.templates));
+            let told = self
+                .finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
+                .await;
+            if !told.accepted() {
+                return delivery;
+            }
+            let kept = Delivery::Stopped {
+                confirmed: partial.len(),
+            };
+            self.coordination.accept(&kept, Some(partial));
+            return kept;
+        }
+        if let Some(line) = self.notice_line(notice) {
+            self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
+                .await;
+        }
+        delivery
     }
 
     fn notice(&self, delivery: &Delivery) -> Option<Terminal> {
         match delivery {
-            Delivery::Delivered | Delivery::MissingAttachments(_) => None,
+            Delivery::Delivered
+            | Delivery::MissingAttachments(_)
+            | Delivery::UnconfirmedAttachments => None,
             Delivery::Stopped { .. } => Some(Terminal::Stopped(StopCause::Cancelled(
                 self.cancellation.source().unwrap_or(CancelSource::Operator),
             ))),
@@ -1797,7 +2018,7 @@ impl Live {
                 Some(Terminal::Failed(answer.line().to_owned()))
             }
             Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Partial { .. } => {
-                Some(Terminal::Failed("I couldn't deliver my answer.".to_owned()))
+                Some(Terminal::Failed(UNDELIVERED_REPLY.to_owned()))
             }
         }
     }
@@ -1862,7 +2083,9 @@ impl Live {
                     self.deliver(OutboundReply::text(line)).await
                 }
             },
-            Terminal::Stopped(cause) if self.posts_answer_for(cause) => Delivery::NotDelivered,
+            Terminal::Stopped(cause) if streamed.is_none() && self.posts_answer_for(cause) => {
+                Delivery::NotDelivered
+            }
             Terminal::Stopped(cause) => {
                 let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {
@@ -1952,9 +2175,117 @@ impl Live {
         }
     }
 
-    fn streamed_text(&self) -> Option<ModelText> {
-        self.streaming
-            .then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
+    fn streamed_text(&self, terminal: &Terminal) -> Option<ModelText> {
+        // Slack may have held back the message, or refused it, while the model wrote.
+        let written = match terminal {
+            Terminal::Failed(_) | Terminal::Stopped(_) => self
+                .live_answer
+                .as_ref()
+                .is_some_and(LiveAnswer::is_worth_showing),
+            Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent => false,
+        };
+        (self.streaming || written).then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
+    }
+
+    fn ends_in_stream(&self, terminal: &Terminal) -> bool {
+        self.live_answer
+            .as_ref()
+            .is_some_and(LiveAnswer::holds_current_text)
+            && match terminal {
+                Terminal::Answered(reply) => self
+                    .driver
+                    .slack()
+                    .is_some_and(|slack| slack.fits_one_message(reply)),
+                Terminal::Failed(_) | Terminal::Stopped(_) => true,
+                Terminal::Question(_) | Terminal::Silent => false,
+            }
+    }
+
+    fn writes_live_answer(&self) -> bool {
+        writes_live_answer(
+            &*self.driver,
+            self.settings,
+            self.target.as_ref(),
+            &self.reply,
+        )
+    }
+
+    // A stream that opened before the first card would show the answer above it.
+    fn may_write_answer(&self) -> bool {
+        self.coordination.running()
+            && self.live_answer.as_ref().is_some_and(|answer| {
+                answer.is_open() || !self.cards.as_ref().is_some_and(Cards::owes_a_post)
+            })
+    }
+
+    async fn write_answer(&mut self) {
+        let (Some(answer), Some(slack), Some(target)) =
+            (&mut self.live_answer, self.driver.slack(), &self.target)
+        else {
+            return;
+        };
+        match answer.draw(slack, target).await {
+            Drawn::Shown => {}
+            // Slack's own event about the same Stop may have come first.
+            Drawn::StoppedByReader if self.cancellation.source().is_some() => {}
+            Drawn::StoppedByReader => {
+                if let Err(error) = slack.reader_stopped(target) {
+                    let stopped = self.cancellation.cancel_for_owner(CancelVia::NativeStop);
+                    dekopon_core::warn_event!(
+                        event: "gateway_slack_stop_not_passed_on",
+                        class: error.category(),
+                        error: &error,
+                        transport = %self.transport,
+                        stopped
+                    );
+                }
+            }
+        }
+    }
+
+    async fn withdraw_live_answer(&mut self) -> Option<String> {
+        let (Some(answer), Some(slack)) = (self.live_answer.take(), self.driver.slack()) else {
+            return None;
+        };
+        let showed = answer.showing();
+        answer.remove(slack).await;
+        showed
+    }
+
+    // Gives the reply back when it still has to be posted whole.
+    async fn finish_live_answer(
+        &mut self,
+        mut reply: OutboundReply,
+        finalizing: Finalizing,
+    ) -> Result<Delivery, OutboundReply> {
+        let driver = Arc::clone(&self.driver);
+        let (Some(answer), Some(slack)) = (self.live_answer.take(), driver.slack()) else {
+            return Err(reply);
+        };
+        let finished = answer
+            .finish(slack, &reply, finalizing, &self.cancellation)
+            .await;
+        let message = match finished {
+            Finished::InPlace(message) => message,
+            Finished::MayHaveLanded(source) => {
+                return Ok(Delivery::unconfirmed(
+                    source.category(),
+                    UndeliveredAnswer::said(&source),
+                ));
+            }
+            Finished::Whole { showed } => {
+                self.withdrawn = showed;
+                return Err(reply);
+            }
+        };
+        self.discard().await;
+        let below = Self::images_thread(&message, &reply);
+        let images = std::mem::take(&mut reply.images);
+        self.sent = Some(reply.text);
+        Ok(match below {
+            Some(thread) => self.deliver_images(&thread, images).await,
+            None => Delivery::Delivered,
+        })
     }
 
     async fn finalize(
@@ -1963,9 +2294,17 @@ impl Live {
         generation: u64,
         finalizing: Finalizing,
     ) -> Delivery {
-        if self.message.is_some()
-            && self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
-        {
+        let reply = match self.finish_live_answer(reply, finalizing).await {
+            Ok(delivery) => return delivery,
+            Err(reply) => reply,
+        };
+        let moved = match self.answer {
+            AnswerPlace::Reply => true,
+            AnswerPlace::Progress => {
+                self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
+            }
+        };
+        if self.message.is_some() && moved {
             self.discard().await;
             return self.deliver_as(reply, finalizing).await;
         }
@@ -1979,6 +2318,13 @@ impl Live {
         finalizing: Finalizing,
     ) -> Delivery {
         if let Some(message) = self.message.clone() {
+            // The edit shows the whole answer at once, so a Stop counts before it or not at all.
+            if finalizing == Finalizing::Answer && self.writes_live_answer() {
+                self.cancellation.finish_delivery();
+                if self.cancellation.source().is_some() {
+                    return Delivery::Stopped { confirmed: 0 };
+                }
+            }
             let driver = Arc::clone(&self.driver);
             let mut below = Self::images_thread(&message, &reply)
                 .map(|thread| (thread, std::mem::take(&mut reply.images)));
@@ -2104,6 +2450,7 @@ impl Live {
         let reply = OutboundReply::with_images(String::new(), images);
         match send_answer(&*self.driver, &self.cancellation, thread, reply).await {
             Delivery::Delivered => Delivery::Delivered,
+            Delivery::UnconfirmedAttachments => Delivery::UnconfirmedAttachments,
             Delivery::Stopped { .. } => {
                 // The stopped line goes under the text, which is already in the chat.
                 self.reply = thread.clone();
@@ -2122,11 +2469,15 @@ impl Live {
                         fate: PostFate::Unconfirmed,
                         ..
                     },
+                files,
                 ..
             } => {
                 let line = may_not_have_attached(&names.join(", "));
                 Delivery::of(self.driver.reply(thread, OutboundReply::text(line)).await);
-                Delivery::MissingAttachments((0..names.len()).collect())
+                match files {
+                    PostFate::Unconfirmed => Delivery::UnconfirmedAttachments,
+                    PostFate::Refused => Delivery::MissingAttachments((0..names.len()).collect()),
+                }
             }
             Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Undelivered { .. } => {
                 Delivery::MissingAttachments((0..names.len()).collect())
@@ -2251,7 +2602,14 @@ impl Live {
         }
     }
 
+    async fn remove_cards(&mut self) {
+        if let (Some(cards), Some(slack)) = (self.cards.take(), self.driver.slack()) {
+            cards.remove(slack).await;
+        }
+    }
+
     async fn cleanup(&mut self) {
+        self.withdraw_live_answer().await;
         self.finish_cards(Phase::Stopped).await;
         self.finish_plan().await;
         self.state.note = None;
@@ -2554,6 +2912,9 @@ async fn run_live(
                 }
             }
             () = surface.stream.due() => surface.flush_stream().await,
+            () = answer_due(&mut surface.live_answer), if surface.may_write_answer() => {
+                surface.write_answer().await;
+            }
             () = card_due(&mut surface.cards) => surface.draw_card().await,
         }
         if surface.clear_obsolete_note() {
@@ -2568,6 +2929,13 @@ async fn run_live(
 async fn card_due(cards: &mut Option<Cards>) {
     match cards {
         Some(cards) => cards.due().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn answer_due(answer: &mut Option<LiveAnswer>) {
+    match answer {
+        Some(answer) => answer.due().await,
         None => std::future::pending().await,
     }
 }

@@ -814,6 +814,21 @@ async fn handle(
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(&mut stream, limits, RunOutcome::NotFound).await;
                 }
+                Err(error @ dekopon_broker_host::BrokerHostError::MemoryBudgetExhausted { .. }) => {
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
+                    return answer_run(
+                        &mut stream,
+                        limits,
+                        RunOutcome::Refused {
+                            error: dekopon_broker_protocol::ComponentFailure {
+                                code: "host-memory-budget".to_owned(),
+                                // The agent is shown the message and never the code.
+                                message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
+                            },
+                        },
+                    )
+                    .await;
+                }
                 Err(error) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(
@@ -1179,7 +1194,9 @@ struct Upcaller<'a> {
 
 fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
     WorkLogin::Named(match proposal {
-        None => return WorkLogin::Default(secret),
+        None | Some(SecretUseProposal::VmPreconditionsWithDefault { .. }) => {
+            return WorkLogin::Default(secret);
+        }
         Some(SecretUseProposal::HttpBearer { .. } | SecretUseProposal::VmPreconditions { .. }) => {
             SecretUseProposal::HttpBearer { secret }
         }
@@ -1513,11 +1530,28 @@ fn vm_work_keeps_only_the_runner_login_for_stop() {
         preconditions: vec![dekopon_core::VmPrecondition {
             name: "site".into(),
             secret: "drn:secret:farm/site".parse().unwrap(),
+            site: None,
         }],
     };
     assert_eq!(
         work_login(secret.clone(), Some(&proposal)),
         WorkLogin::Named(SecretUseProposal::HttpBearer { secret })
+    );
+}
+
+#[test]
+fn vm_work_started_with_the_default_runner_login_is_stopped_with_the_default() {
+    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
+    let proposal = SecretUseProposal::VmPreconditionsWithDefault {
+        preconditions: vec![dekopon_core::VmPrecondition {
+            name: "site".into(),
+            secret: "drn:secret:farm/site".parse().unwrap(),
+            site: None,
+        }],
+    };
+    assert_eq!(
+        work_login(secret.clone(), Some(&proposal)),
+        WorkLogin::Default(secret)
     );
 }
 

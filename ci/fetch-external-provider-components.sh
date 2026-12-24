@@ -226,7 +226,8 @@ build_provider() {
     # Wider than what the build reads; Cargo settles whether a newer file changes anything.
     changed=$(find "$directory" "$root/crates" "$root/Cargo.toml" "$root/rust-toolchain.toml" \
       "$root/ci/toolchain.env" "$root/examples/providers/build-component.sh" \
-      -path "$directory/target" -prune -o -newer "$component" -print -quit)
+      "$root/examples/providers/Cargo.toml" "$root/examples/providers/Cargo.lock" \
+      -newer "$component" -print -quit)
   fi
   if [[ -n "$changed" ]]; then
     use_pinned_wasm_tools

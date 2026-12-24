@@ -58,8 +58,7 @@ fn attestation() -> Result<Attestation, BenchError> {
 
 fn run() -> Result<(), BenchError> {
     let socket = std::env::args_os().nth(1).ok_or(BenchError::Usage)?;
-    dekopon_shell::set_jq_worker_executable(std::env::current_exe()?)
-        .map_err(BenchError::Worker)?;
+    dekopon_shell::set_worker_executable(std::env::current_exe()?).map_err(BenchError::Worker)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "owner: this benchmark worker drops the runtime at EOF; bound: two runtime threads"

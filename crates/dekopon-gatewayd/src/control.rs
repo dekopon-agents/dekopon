@@ -41,7 +41,7 @@ use crate::{
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ControlConfig {
-    bind: SocketAddr,
+    pub(crate) bind: SocketAddr,
     cert_file: PathBuf,
     key_file: PathBuf,
     issuer: String,
@@ -221,13 +221,13 @@ fn inline_schema<T: schemars::JsonSchema>() -> schemars::Schema {
 
 fn settings_openapi() -> serde_json::Value {
     let response = serde_json::json!({
-        "description": "The conversation's line template and, in a Slack direct message, the owned settings table and its schema",
+        "description": "The conversation's line template and, in a Slack direct message, the owned settings table and its schema. In a Slack channel or group direct message, the room's progressDetail",
         "content": {"application/json": {"schema": inline_schema::<crate::settings::Reply>()}}
     });
     serde_json::json!({
         "get": {
             "operationId": "readPersonalSettings",
-            "summary": "Read the line template for the authenticated conversation and, in a Slack direct message, the described settings table",
+            "summary": "Read the line template for the authenticated conversation and, in Slack, the room's progressDetail or the person's described settings table",
             "security": [{"brokerAssertion": []}],
             "responses": {
                 "200": response,
@@ -240,7 +240,7 @@ fn settings_openapi() -> serde_json::Value {
         },
         "patch": {
             "operationId": "patchPersonalSettings",
-            "summary": "Set or reset the conversation's line template or, in a Slack direct message, properties on the authenticated user's settings table",
+            "summary": "Set or reset the conversation's line template or, in Slack, the room's progressDetail or properties on the authenticated user's settings table",
             "security": [{"brokerAssertion": []}],
             "requestBody": {
                 "required": true,

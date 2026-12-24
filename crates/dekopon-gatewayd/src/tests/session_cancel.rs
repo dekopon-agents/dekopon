@@ -19,6 +19,7 @@ async fn a_native_stop_wins_the_race_and_suppresses_the_answer_and_journals_the_
         thread_ts: "1700000000.000001".to_owned(),
         message_ts: "1700000000.000001".to_owned(),
         initiator_user_id: "u9xyz".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     let route = persistent_route(model_config(), window());
@@ -117,6 +118,53 @@ async fn cancelling_a_gateway_session_wakes_its_running_shell_sleep() {
             .rendered()
             .contains(&format!("reply:{}", crate::session::STOPPED_REPLY))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_session_ends_its_wait_for_a_file_the_agent_opened() {
+    struct Endless(tokio::sync::Notify);
+    impl AssetFetcher for Endless {
+        fn fetch(
+            &self,
+            _: &AssetSourceRef,
+            _: u64,
+        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+            self.0.notify_one();
+            Box::pin(std::future::pending())
+        }
+    }
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let endless = Arc::new(Endless(tokio::sync::Notify::new()));
+    let mut runner = runner(broker, ModelScript::new([fetch_asset_call(1)]), 4);
+    Arc::get_mut(&mut runner)
+        .unwrap()
+        .asset_fetchers
+        .insert("dev".into(), Arc::clone(&endless) as Arc<dyn AssetFetcher>);
+    let mut model = model_config();
+    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+        *modalities = vec![crate::config::Modality::Image];
+    }
+    let mut inbound = message("Look at this");
+    inbound.assets = vec![pending("photo.png", "image/png", 8)];
+    let running = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route(model),
+        inbound,
+        Arc::new(RecordingDriver::default()),
+    ));
+    endless.0.notified().await;
+    assert_eq!(
+        runner
+            .gate
+            .cancel(&cancel(SUBJECT, CancelVia::NativeStop))
+            .running,
+        CancelOutcome::Cancelled
+    );
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the stop ends the download")
+        .expect("session task finishes");
 }
 
 #[tokio::test(flavor = "multi_thread")]

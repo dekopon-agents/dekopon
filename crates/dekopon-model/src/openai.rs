@@ -1,7 +1,9 @@
 use crate::{
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
-    error::{InferenceError, ProtocolFailure, ProviderFailure, RequestError, TransportFailure},
+    error::{
+        InferenceError, ProtocolFailure, ProviderFailure, RequestError, TransportFailure, WireError,
+    },
     http::{InferenceHttp, Progress, record_phase},
     inference::{Attempt, GenerateRequest, Provider, ReplayStream, StreamEvent},
     model::{
@@ -316,13 +318,13 @@ pub(crate) fn complete_turn(
     AssistantTurn::new(content, calls, usage)
 }
 
-pub(crate) fn stream_failure(error: ChunkError, secrets: DiagnosticSecrets<'_>) -> InferenceError {
+pub(crate) fn stream_failure(error: WireError, secrets: DiagnosticSecrets<'_>) -> ProviderFailure {
     let mut failure = ProviderFailure::new(
         200,
         &secrets.sanitize(error.message.as_deref().unwrap_or("no message")),
     );
-    failure.code = error.code.as_ref().map(|code| code.sanitized(secrets));
-    failure.into()
+    error.describe(&mut failure, secrets);
+    failure
 }
 
 fn record_model(id: Option<&str>, model: Option<&str>, secrets: DiagnosticSecrets<'_>) {
@@ -339,7 +341,7 @@ fn turn_from_response(
 ) -> Result<AssistantTurn, InferenceError> {
     record_model(response.id.as_deref(), response.model.as_deref(), secrets);
     if let Some(error) = response.error {
-        return Err(stream_failure(error, secrets));
+        return Err(stream_failure(error, secrets).into());
     }
     let choice = response
         .choices
@@ -650,7 +652,7 @@ struct ChatResponse {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
-    error: Option<ChunkError>,
+    error: Option<WireError>,
     #[serde(default)]
     choices: Vec<ChatChoice>,
     #[serde(default)]
@@ -787,15 +789,7 @@ struct ChatChunk {
     #[serde(default)]
     usage: Option<crate::wire::ChatUsage>,
     #[serde(default)]
-    error: Option<ChunkError>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ChunkError {
-    #[serde(default)]
-    code: Option<crate::error::ProviderCode>,
-    #[serde(default)]
-    message: Option<String>,
+    error: Option<WireError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -896,7 +890,7 @@ impl ChatStream {
             }
         }
         if let Some(error) = chunk.error {
-            return Err(stream_failure(error, secrets));
+            return Err(stream_failure(error, secrets).into());
         }
         // Overwrite, not accumulate: some endpoints send one final usage chunk, others repeat a
         // running total each chunk.
@@ -1568,6 +1562,128 @@ mod tests {
                 assert_eq!(context.request_id.as_deref(), Some("req-1"));
                 assert_eq!(context.code.as_deref(), Some("quota"));
                 assert_eq!(server.requests().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_account_or_a_full_context_is_classed_by_status_code_or_type() {
+        use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
+        use tracing::instrument::WithSubscriber as _;
+        let status = |status, error| (status, None, error);
+        let streamed = |error| (200, None, error);
+        for ((status, wait, error), class) in [
+            (status(402, json!({})), Some(OutOfCredit)),
+            ((402, Some("30"), json!({})), None),
+            (status(413, json!({})), Some(ContextTooLong)),
+            (
+                status(403, json!({"code":"insufficient_quota"})),
+                Some(OutOfCredit),
+            ),
+            (
+                status(429, json!({"type":"insufficient_quota","code":null})),
+                Some(OutOfCredit),
+            ),
+            (
+                status(429, json!({"type":"credit_balance_exhausted"})),
+                Some(OutOfCredit),
+            ),
+            (
+                status(429, json!({"code":"project_spend_limit_exceeded"})),
+                Some(OutOfCredit),
+            ),
+            (
+                status(429, json!({"code":"organization_usage_limit_exceeded"})),
+                Some(OutOfCredit),
+            ),
+            (
+                status(400, json!({"code":"context_length_exceeded"})),
+                Some(ContextTooLong),
+            ),
+            (status(400, json!({"code":"402"})), None),
+            (
+                status(
+                    400,
+                    json!({"code":"invalid_value","type":"invalid_request_error"}),
+                ),
+                None,
+            ),
+            (
+                status(400, json!({"message":"maximum context_length_exceeded"})),
+                None,
+            ),
+            (
+                status(429, json!({"code":"rate_limit_exceeded","type":"requests"})),
+                None,
+            ),
+            (
+                streamed(json!({"code":"insufficient_quota"})),
+                Some(OutOfCredit),
+            ),
+            (
+                streamed(json!({"type":"insufficient_quota"})),
+                Some(OutOfCredit),
+            ),
+            (streamed(json!({"code":402})), Some(OutOfCredit)),
+            (
+                streamed(json!({"code":"context_length_exceeded"})),
+                Some(ContextTooLong),
+            ),
+            (streamed(json!({"code":413})), Some(ContextTooLong)),
+            (
+                streamed(json!({"code":"server_error","type":{"odd":1}})),
+                None,
+            ),
+        ] {
+            let body = json!({"error":error});
+            let responses = if status == 200 {
+                vec![
+                    (true, MockResponse::sse(&format!("data: {body}\n\n"))),
+                    (false, MockResponse::json(body)),
+                ]
+            } else {
+                let refused = MockResponse::failure(status, body);
+                vec![(
+                    true,
+                    match wait {
+                        Some(wait) => refused.header("retry-after", wait),
+                        None => refused,
+                    },
+                )]
+            };
+            for (stream, response) in responses {
+                let server = MockServer::start(vec![response]);
+                let client = OpenAiClient::new(
+                    server.base_url(),
+                    "fixture",
+                    None,
+                    Duration::from_secs(2),
+                    &[],
+                )
+                .unwrap()
+                .with_streaming(stream);
+                let trace = crate::trace_capture::TraceCapture::default();
+                let failure = generate(
+                    &client,
+                    &[],
+                    &[],
+                    &CompletionOptions::default(),
+                    &mut ignored,
+                )
+                .with_subscriber(trace.subscriber())
+                .await
+                .unwrap_err();
+                assert_eq!(failure.class(), class, "{status} {error}");
+                assert_eq!(
+                    trace.field("error.class"),
+                    class.map(|class| format!("{:?}", class.as_str())),
+                    "{status} {error}"
+                );
+                assert_eq!(
+                    failure.allows_failover(),
+                    matches!(status, 402 | 429),
+                    "{status} {error}"
+                );
             }
         }
     }
