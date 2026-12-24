@@ -964,6 +964,7 @@ fn an_endless_slurp_holds_none_of_its_input_and_ends_on_the_step_budget() {
         "while true; do printf '12345678901234567890123456789012\\n'; done | jq -s .",
         Limits {
             max_value_bytes: STAGE_STACK + 4096,
+            max_steps: 10_000,
             ..Limits::default()
         },
     );
