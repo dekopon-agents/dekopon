@@ -58,6 +58,14 @@ impl Operation {
         }
     }
 
+    pub(crate) fn failure_status(&self) -> ExitCode {
+        match self {
+            // 1 would say that no line matched.
+            Self::Grep(_) => ExitCode::SYNTAX,
+            Self::Sed(_) => ExitCode::FAILURE,
+        }
+    }
+
     fn reads_last_line(&self) -> bool {
         match self {
             Self::Grep(_) => false,

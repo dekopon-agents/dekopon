@@ -4,14 +4,14 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use dekopon_agent::ProgressEvent;
+use dekopon_agent::{CancelSource, ProgressEvent};
 use dekopon_concurrency::Mutex;
 use tokio::{sync::oneshot, time::Instant};
 
 use crate::session::MessageOutcome;
 
 mod socket;
-pub(crate) use socket::listen;
+pub(crate) use socket::{GATEWAYS, chats, directory, link_chats, listen};
 pub use socket::{LookupError, lookup};
 
 const RECENT: usize = 1024;
@@ -201,11 +201,36 @@ impl Drop for Receipt {
 pub(crate) struct TurnEnd {
     pub(crate) outcome: MessageOutcome,
     pub(crate) failure: Option<&'static str>,
+    pub(crate) stopped_by: Option<CancelSource>,
+}
+
+impl From<MessageOutcome> for TurnEnd {
+    fn from(outcome: MessageOutcome) -> Self {
+        Self {
+            outcome,
+            failure: None,
+            stopped_by: None,
+        }
+    }
 }
 
 pub(crate) struct TurnWatch {
     pub(crate) answer: oneshot::Sender<TurnEnd>,
     pub(crate) held: dekopon_concurrency::Permit,
+}
+
+impl TurnWatch {
+    fn end(self, end: TurnEnd) {
+        let Self { answer, held } = self;
+        if answer.send(end).is_err() {
+            tracing::debug!(
+                event = "gateway_turn_watch_closed",
+                outcome = end.outcome.label(),
+                "gateway.turn_watch.closed"
+            );
+        }
+        drop(held);
+    }
 }
 
 #[derive(Default)]
@@ -250,23 +275,24 @@ impl Tracking {
         watchers
             .receipts
             .extend(incoming.receipts.into_iter().take(available));
-        if watchers.turn.is_none() {
+        let joined = if watchers.turn.is_none() {
             watchers.turn = incoming.turn;
+            None
+        } else {
+            incoming.turn
+        };
+        drop(watchers);
+        if let Some(joined) = joined {
+            joined.end(MessageOutcome::Steered.into());
         }
     }
 
-    pub(crate) fn finished(&self, end: TurnEnd) {
+    pub(crate) fn finished(&self, end: impl Into<TurnEnd>) {
+        let end = end.into();
         self.set(Stage::Finished(end.outcome));
         let turn = self.0.lock().turn.take();
-        if let Some(TurnWatch { answer, held }) = turn {
-            if answer.send(end).is_err() {
-                tracing::debug!(
-                    event = "gateway_turn_watch_closed",
-                    outcome = end.outcome.label(),
-                    "gateway.turn_watch.closed"
-                );
-            }
-            drop(held);
+        if let Some(turn) = turn {
+            turn.end(end);
         }
     }
 
@@ -306,6 +332,8 @@ impl Tracking {
             | ProgressEvent::RetryAnswered
             | ProgressEvent::ToolStarted { .. }
             | ProgressEvent::ToolFinished { .. }
+            | ProgressEvent::StepStarted { .. }
+            | ProgressEvent::StepFinished { .. }
             | ProgressEvent::Note { .. }
             | ProgressEvent::TextDelta { .. }
             | ProgressEvent::Attachment { .. }

@@ -125,11 +125,8 @@ API offers on a granted model. The budget bounds the spend.
 - Whoever reads the telemetry store reads every conversation.
 - If something hostile already runs as root or as the broker's user, you've lost.
 - Gateway history in memory can reach swap and core dumps; the daemon controls neither.
-- For calls the broker still authorizes, grant changes preserve relaxed chat memory and shared,
-  agent, instance and space storage. A secret reference cannot prove its upstream
-  account unchanged; only broker memory rotates, not the journal or model context. To reset one
-  `paranoid` conversation, stop the broker, move its namespace's `current` file out of the storage
-  root and restart; the next turn starts empty, keeping the old generation.
+- A grant change never resets provider storage: a call the broker still authorizes finds what was
+  stored before it.
 - A GitHub issue template can apply labels for an outsider, so never permit on a label. Logins are
   chosen by their owners; trust the numeric actor ID.
 - A GitHub webhook delivery carries no signed timestamp, so a captured delivery can be replayed.

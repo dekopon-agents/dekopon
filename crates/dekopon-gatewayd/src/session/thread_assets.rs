@@ -90,7 +90,11 @@ impl ThreadAssetImport for ThreadAssets {
         }
         let asset = match asset {
             Some(Ok(Ok(Some(asset)))) => asset,
-            Some(Ok(Ok(None))) => return failure("the image is unavailable in this Slack thread"),
+            Some(Ok(Ok(None))) => {
+                return failure(
+                    "the file is unavailable in this Slack thread. Check that the timestamp is the message that carries it, or ask for the file again.",
+                );
+            }
             Some(Ok(Err(error))) => {
                 dekopon_core::warn_event!(
                     event: "gateway_slack_attachment_lookup_failed",

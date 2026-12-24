@@ -4,6 +4,7 @@ mod mail;
 mod record;
 mod schema;
 mod settings;
+mod spend;
 pub(crate) use mail::{Delivery, Listed, MailAddress, MailStore, MailText, Message};
 pub(crate) use settings::SettingsWriteError;
 
@@ -30,8 +31,8 @@ pub use record::ConversationKey;
 use record::RecordVersion;
 pub(crate) use record::Snapshot;
 pub(crate) use record::{
-    AnchorRow, Change, CheckOutput, CheckState, FollowRow, JobRow, PendingDelivery, RepeatCheck,
-    RepeatRow, WakeRow, WakeRowKind, WatchRow,
+    AnchorRow, Change, CheckOutput, CheckState, FollowRow, JobPhase, JobRow, Owed, PendingDelivery,
+    RepeatCheck, RepeatRow, WakeRow, WakeRowKind, WatchRow,
 };
 pub use schema::SchemaVersion;
 use schema::{STEPS, Step};
@@ -543,6 +544,22 @@ impl DurableStore {
             .map(drop)
             .map_err(StoreError::from);
         result.map_err(|error| {
+            self.failed(error);
+            StoreFailed
+        })
+    }
+
+    #[track_caller]
+    fn serving<T>(
+        &self,
+        work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreFailed> {
+        // Checked and marked under the connection lock, so no write follows a failed one.
+        let mut connection = self.connection.lock();
+        if self.fatal.first.lock().is_none() {
+            return Err(StoreFailed);
+        }
+        work(&mut connection).map_err(|error| {
             self.failed(error);
             StoreFailed
         })

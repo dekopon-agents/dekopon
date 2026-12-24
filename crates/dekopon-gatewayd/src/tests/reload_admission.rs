@@ -19,11 +19,15 @@ fn a_lowered_gate_admits_again_once_held_permits_repay_the_debt() {
     };
     gate.resize(1);
     drop(a);
-    assert!(matches!(admit("c"), crate::session::Admit::Saturated(..)));
-    drop(b);
-    let crate::session::Admit::Admitted(..) = admit("c") else {
-        panic!("the lowered limit admits once the debt is repaid, without a raise");
+    let crate::session::Admit::Waiting(mut waiting) = admit("c") else {
+        panic!("the lowered limit has no place for c");
     };
+    assert!(!waiting.has_place());
+    drop(b);
+    assert!(
+        waiting.has_place(),
+        "the lowered limit admits once the debt is repaid, without a raise"
+    );
 }
 
 #[tokio::test]
@@ -69,18 +73,10 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
 
     document["sessions"] = json!({"maxConcurrent": 1});
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
-    assert!(matches!(
-        admit("second"),
-        crate::session::Admit::Saturated(..)
-    ));
-    let refusal = runner.gate.refusal();
-    assert!(refusal.is_some());
-    assert!(
-        runner.gate.refusal().is_none(),
-        "the refusal budget follows the lowered limit"
-    );
-    drop(refusal);
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    let crate::session::Admit::Waiting(mut second) = admit("second") else {
+        panic!("the lowered limit has no place for a second conversation");
+    };
 
     let digest = gateway.digest_for_test();
     document["sessions"] = json!({"maxConcurrent": tokio::sync::Semaphore::MAX_PERMITS + 1});
@@ -91,19 +87,20 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
 
     document["sessions"] = json!({"maxConcurrent": 2});
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(
-        matches!(admit("second"), crate::session::Admit::Saturated(..)),
+        !second.has_place(),
         "the first session and the probe still hold both permits of the raised limit"
     );
     drop(probe);
-    let crate::session::Admit::Admitted(second, _, _) = admit("second") else {
-        panic!("the raised limit admits a distinct conversation while the first is held");
+    assert!(
+        second.has_place(),
+        "the raised limit admits a distinct conversation while the first is held"
+    );
+    let crate::session::Admit::Waiting(third) = admit("third") else {
+        panic!("the raised limit has no place for a third conversation");
     };
-    assert!(matches!(
-        admit("third"),
-        crate::session::Admit::Saturated(..)
-    ));
+    drop(third);
     let applied = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
     assert_eq!(applied.len(), 2);
     assert!(
@@ -115,63 +112,4 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
     let crate::session::Admit::Admitted(..) = admit("third") else {
         panic!("released sessions return their permits under the reloaded limit");
     };
-}
-
-#[tokio::test]
-async fn a_max_concurrent_reload_resizes_media_collection() {
-    use dekopon_broker_protocol::{
-        BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
-    };
-    use dekopon_test_support::BrokerFixture;
-    let root = catalog_root();
-    let mut document = document(root.path());
-    document["broker"]["serverUid"] = json!(crate::current_uid());
-    document["sessions"] = json!({"maxConcurrent": 1});
-    let path = write_config(root.path(), &document);
-    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
-    let mut broker = BrokerFixture::answering(
-        root.path(),
-        [ResponseEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
-        }],
-    );
-    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 1);
-    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
-    let transport: crate::TransportConfig = serde_json::from_value(json!({
-        "kind": "whatsappCloudApi", "name": "dev", "appSecretEnv": "APP_SECRET",
-        "verifyTokenEnv": "VERIFY_TOKEN", "accessTokenEnv": "ACCESS_TOKEN",
-        "bind": "127.0.0.1:9080", "callbackPath": "/webhooks/whatsapp", "wabaId": "123",
-        "phoneNumberId": "456", "graphApiVersion": "v25.0"
-    }))
-    .unwrap();
-    let mut collector = crate::collection::Collector::new(&[transport], 1);
-    let mut sessions = tokio::task::JoinSet::new();
-    let mut follow_pending = crate::follow::Debounce::default();
-    let photo = |conversation: &str| InboundMessage {
-        transport_kind: dekopon_broker_protocol::ChatTransportKind::Whatsapp,
-        assets: vec![pending("photo.png", "image/png", 12)],
-        ..message_in(conversation, "")
-    };
-    let mut offer = |gateway: &crate::gateway::Gateway, conversation: &str| {
-        gateway.dispatch(
-            &mut sessions,
-            &mut collector,
-            &mut follow_pending,
-            photo(conversation),
-        );
-        collector.pending_for_test()
-    };
-    assert_eq!(offer(&gateway, "first"), 1);
-    assert_eq!(
-        offer(&gateway, "second"),
-        1,
-        "collection is full at the boot limit"
-    );
-
-    document["sessions"] = json!({"maxConcurrent": 2});
-    write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
-    assert_eq!(offer(&gateway, "second"), 2);
-    assert_eq!(offer(&gateway, "third"), 2);
 }

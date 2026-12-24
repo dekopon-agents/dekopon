@@ -1,14 +1,10 @@
 use super::*;
 use dekopon_agent::memory_tools::Target;
-use tools::{Durable, ForgetGrant};
+use tools::ForgetGrant;
 
 const OTHER: &str = "reviewer/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
 fn forgetful<'a>(journal: &'a Journal, stem: &str) -> JournalMemoryTools<'a> {
-    with_durable(journal, stem, Durable::Absent)
-}
-
-fn with_durable<'a>(journal: &'a Journal, stem: &str, durable: Durable) -> JournalMemoryTools<'a> {
     JournalMemoryTools::new(
         journal,
         stem.to_owned(),
@@ -18,10 +14,7 @@ fn with_durable<'a>(journal: &'a Journal, stem: &str, durable: Durable) -> Journ
             sealed_at_ms: None,
         },
     )
-    .with_forgetting(ForgetGrant {
-        summaries: None,
-        durable,
-    })
+    .with_forgetting(ForgetGrant { summaries: None })
 }
 
 fn listed(result: &str) -> Vec<u64> {
@@ -123,7 +116,6 @@ fn forgotten_records_leave_with_their_summaries_and_pins_and_stay_gone_after_a_r
         result.contains("Slack and the trace keep their own copies"),
         "{result}"
     );
-    assert!(!result.contains("Durable memory"), "{result}");
     let path = journal.path(STEM);
     let text = fs::read_to_string(&path).unwrap();
     assert!(!text.contains("Friday DEPLOY") && !text.contains("decided to deploy"));
@@ -374,16 +366,9 @@ fn a_forget_traces_its_count_and_ids_but_no_text() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());
     ten_records(&journal, STEM);
-    let tools = with_durable(&journal, STEM, Durable::Present);
+    let tools = forgetful(&journal, STEM);
     tools.find(&["deploy".to_owned()]).unwrap();
-    let result = tools
-        .forget("the Friday deploy decision", &[3, 8])
-        .unwrap()
-        .text;
-    assert!(
-        result.contains("Durable memory was not changed"),
-        "{result}"
-    );
+    tools.forget("the Friday deploy decision", &[3, 8]).unwrap();
     let events = capture.events_where(
         "dekopon_gatewayd::audit",
         &[("event", "gateway_memory_forgotten")],

@@ -6,23 +6,29 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_agent::wake::{WakeId, WakeRefusal, WakeSummary, WatchSummary};
+use dekopon_agent::wake::{
+    CancelledWake, ListedWake, WakeId, WakeRefusal, WakeSummary, WatchSummary,
+};
 use dekopon_core::github::{GithubEvent, GithubEventName, GithubThread};
-use dekopon_core::{AgentId, AttestedSubject, Subject};
-use dekopon_process::JobId;
+use dekopon_core::{AgentId, AttestedSubject, PrincipalKind, Subject};
+use dekopon_process::{CancelHandle, CancelSignal, JobId};
 use dekopon_shell::{CapabilityInvoker, Interpreter};
 
 use super::{
     Anchor, Probe, Verdict, WakeOperation, WakeOrigin, WatchPurpose,
-    delivery::{Delivered, Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, Replay},
+    delivery::{
+        Delivered, Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport, Replay,
+        TurnState, WakeTurn,
+    },
     fired_text, record_digest,
 };
 use crate::{
     config::WakeBounds,
+    jobs::FinishedJob,
     pr_subscription::PullRequestLinkTarget,
     store::{
         AnchorRow, Change, CheckOutput, CheckState, ConversationKey, Durability, DurableStore,
-        JobRow, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
+        JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
         WatchRow, millis,
     },
     transport::{InboundMessage, ReplyTarget},
@@ -72,6 +78,7 @@ struct Wake {
 struct Pending {
     delivery: PendingDelivery,
     offer: Offer,
+    turn: WakeTurn,
 }
 
 impl Pending {
@@ -84,8 +91,10 @@ impl Pending {
                     None => note.to_owned(),
                 },
                 digest_check: CheckState::Ready,
+                owed: Owed::Turn,
             },
             offer: Offer::InFlight,
+            turn: WakeTurn::default(),
         }
     }
 
@@ -210,6 +219,21 @@ impl Wake {
         }
     }
 
+    fn listed(&self, now: SystemTime) -> Option<ListedWake> {
+        let ahead = || Some(ListedWake::Ahead(self.summary(now)));
+        match &self.pending {
+            None => ahead(),
+            Some(_) if !self.removed_once_delivered() => ahead(),
+            Some(pending) => match pending.turn.state() {
+                TurnState::Waiting => Some(ListedWake::WaitingItsTurn {
+                    id: self.id,
+                    note: self.note.clone(),
+                }),
+                TurnState::Started | TurnState::Cancelled => None,
+            },
+        }
+    }
+
     fn origin(&self, pending: &Pending) -> WakeOrigin {
         match &self.kind {
             WakeKind::Subscription { target } => WakeOrigin::Subscription(target.clone()),
@@ -237,6 +261,8 @@ impl Wake {
             text: pending.delivery.text.clone(),
             notice: pending.delivery.notice.clone(),
             origin: self.origin(pending),
+            owed: pending.delivery.owed.clone(),
+            turn: pending.turn.clone(),
         })
     }
 
@@ -296,7 +322,7 @@ impl Wake {
 
     fn from_row(row: WakeRow, offer: Offer) -> Option<Self> {
         let anchor = Anchor::restored(row.anchor)?;
-        let space = anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space;
+        let space = anchor.subject().principal_kind() == PrincipalKind::Space;
         let run_as = space.then_some(RunAs::Space);
         let watch = |watch: WatchRow, purpose: WatchPurpose| WakeKind::Watch {
             probe: Probe {
@@ -323,7 +349,11 @@ impl Wake {
             next_at: at(row.next_at_ms),
             kind,
             run_as,
-            pending: row.pending.map(|delivery| Pending { delivery, offer }),
+            pending: row.pending.map(|delivery| Pending {
+                delivery,
+                offer,
+                turn: WakeTurn::default(),
+            }),
         };
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -372,6 +402,7 @@ impl Anchor {
             durability: Durability::Durable,
             level: row.level,
             room: super::SlackRoom::Outside,
+            liveness: None,
         })
     }
 
@@ -403,6 +434,8 @@ pub(crate) struct Fired {
     text: String,
     notice: String,
     origin: WakeOrigin,
+    owed: Owed,
+    turn: WakeTurn,
 }
 
 impl Fired {
@@ -430,7 +463,13 @@ impl Fired {
             ),
             WakeOrigin::Scheduled | WakeOrigin::Repeat => self.text,
         };
-        self.anchor.inbound(self.id, text, self.notice, self.origin)
+        self.anchor.inbound(
+            self.id,
+            text,
+            (self.notice, self.owed),
+            self.origin,
+            self.turn,
+        )
     }
 }
 
@@ -439,6 +478,7 @@ pub(crate) struct Tick {
     id: WakeId,
     anchor: Anchor,
     probe: Probe,
+    due: SystemTime,
 }
 
 pub(crate) enum Resolved {
@@ -454,6 +494,7 @@ impl Tick {
             id,
             anchor,
             probe: Probe::scripted_for_test("echo"),
+            due: UNIX_EPOCH,
         }
     }
 
@@ -467,6 +508,10 @@ impl Tick {
 
     pub(crate) fn run(&self, leg: &dyn CapabilityInvoker, shell: &Interpreter) -> Verdict {
         self.probe.tick(leg, shell)
+    }
+
+    pub(crate) const fn due(&self) -> SystemTime {
+        self.due
     }
 
     pub(crate) fn resolve(
@@ -613,15 +658,30 @@ pub(crate) struct SubscriptionDelivery {
     pub(crate) fired: Vec<Delivery>,
 }
 
-struct Interrupted {
+struct EndedJob {
     key: ConversationKey,
-    row: JobRow,
+    report: JobReport,
     offer: Offer,
+}
+
+impl EndedJob {
+    fn id(&self) -> JobId {
+        self.report.id()
+    }
+
+    fn withdrawn(&self) -> bool {
+        self.report.withdrawal().is_withdrawn()
+    }
+
+    fn next_at(&self) -> Option<SystemTime> {
+        let at = self.offer.at()?;
+        Some(if self.withdrawn() { UNIX_EPOCH } else { at })
+    }
 }
 
 struct State {
     wakes: Vec<Wake>,
-    jobs: Vec<Interrupted>,
+    jobs: Vec<EndedJob>,
     next_id: u32,
 }
 
@@ -629,9 +689,13 @@ pub(crate) struct WakeStore {
     durable: Option<Arc<DurableStore>>,
     bounds: WakeBounds,
     state: Mutex<State>,
+    stop: CancelHandle,
+    stopping: CancelSignal,
     me: Weak<Self>,
     #[cfg(test)]
     pub(crate) on_take_due: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) reoffer_after: std::sync::OnceLock<Duration>,
 }
 
 impl WakeStore {
@@ -677,12 +741,13 @@ impl WakeStore {
             .map_or(1, |id| id.wrapping_add(1));
         let jobs = jobs
             .into_iter()
-            .map(|(key, row)| Interrupted {
+            .map(|(key, row)| EndedJob {
                 key,
-                row,
+                report: JobReport::Restored(Box::new(row.into())),
                 offer: Offer::InFlight,
             })
             .collect();
+        let (stop, stopping) = CancelSignal::pair();
         let store = Arc::new_cyclic(|me| Self {
             durable: durable.cloned(),
             bounds,
@@ -694,9 +759,13 @@ impl WakeStore {
                     next_id,
                 },
             ),
+            stop,
+            stopping,
             me: Weak::clone(me),
             #[cfg(test)]
             on_take_due: Default::default(),
+            #[cfg(test)]
+            reoffer_after: Default::default(),
         });
         let replay = {
             let state = store.state.lock();
@@ -717,6 +786,14 @@ impl WakeStore {
         (store, replay)
     }
 
+    pub(crate) fn stop_checks(&self) {
+        self.stop.cancel();
+    }
+
+    pub(crate) const fn stopping(&self) -> &CancelSignal {
+        &self.stopping
+    }
+
     fn issue(&self, wake: &Wake) -> Option<Delivery> {
         Some(Delivery {
             fired: wake.fired()?,
@@ -728,15 +805,63 @@ impl WakeStore {
         })
     }
 
-    fn job_notice(&self, job: &Interrupted) -> JobNotice {
+    fn job_notice(&self, job: &EndedJob) -> JobNotice {
         JobNotice {
-            row: job.row.clone(),
+            report: job.report.clone(),
             ticket: DeliveryTicket::issue(
                 job.key.clone(),
-                Delivered::Job(job.row.id),
+                Delivered::Job(job.id()),
                 self.me.upgrade(),
             ),
         }
+    }
+
+    pub(crate) fn hold_job(&self, job: FinishedJob) -> DeliveryTicket {
+        let held = EndedJob {
+            key: job.key(),
+            report: JobReport::Finished(Box::new(job)),
+            offer: Offer::InFlight,
+        };
+        let ticket = self.job_notice(&held).ticket;
+        self.state.lock().jobs.push(held);
+        ticket
+    }
+
+    pub(crate) fn collected_job(&self, id: JobId) -> Result<(), StoreFailed> {
+        self.withdraw_jobs(|job| job.id() == id);
+        self.retire_jobs(&mut self.state.lock(), |job| {
+            job.id() == id && job.withdrawn()
+        })
+    }
+
+    pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
+        let state = self.state.lock();
+        let reports = state.jobs.iter().map(|job| &job.report);
+        reports
+            .filter(|report| !report.withdrawal().is_withdrawn() && withdrawn(report))
+            .inspect(|report| report.withdrawal().withdraw())
+            .cloned()
+            .collect()
+    }
+
+    fn retire_jobs(
+        &self,
+        state: &mut State,
+        retired: impl Fn(&EndedJob) -> bool,
+    ) -> Result<(), StoreFailed> {
+        let ended: Vec<_> = state
+            .jobs
+            .iter()
+            .filter(|job| retired(job) && job.report.durable())
+            .map(|job| (job.key.clone(), Change::JobEnded(job.id())))
+            .collect();
+        if !ended.is_empty()
+            && let Some(store) = &self.durable
+        {
+            store.commit(ended)?;
+        }
+        state.jobs.retain(|job| !retired(job));
+        Ok(())
     }
 
     fn delivery(&self, id: WakeId) -> Option<Delivery> {
@@ -954,10 +1079,8 @@ impl WakeStore {
         schedule: Schedule,
     ) -> Result<WakeSummary, WakeRefusal> {
         let run_as = match anchor.subject().principal_kind() {
-            dekopon_core::PrincipalKind::Person
-            | dekopon_core::PrincipalKind::Repository
-            | dekopon_core::PrincipalKind::Service => None,
-            dekopon_core::PrincipalKind::Space => {
+            PrincipalKind::Person | PrincipalKind::Repository | PrincipalKind::Service => None,
+            PrincipalKind::Space => {
                 if anchor
                     .as_space()
                     .is_none_or(|space| space.subject() != anchor.subject())
@@ -1059,39 +1182,17 @@ impl WakeStore {
         Ok(summary)
     }
 
-    pub(crate) fn cancel(&self, subject: &Subject, id: WakeId) -> Result<(), WakeRefusal> {
-        let found = self.mutate(
-            |_| WakeOperation::Expired,
-            |wakes| {
-                let before = wakes.len();
-                wakes.retain(|wake| {
-                    wake.id != id
-                        || wake.anchor.subject() != subject
-                        || wake.run_as.is_some()
-                        || wake.is_subscription()
-                });
-                wakes.len() != before
-            },
-        )?;
-        if found {
-            Ok(())
-        } else {
-            Err(WakeRefusal::NotFound)
-        }
+    pub(crate) fn list(&self, subject: &Subject, now: SystemTime) -> Vec<ListedWake> {
+        self.list_personal(now, |anchor| anchor.subject() == subject)
     }
 
-    pub(crate) fn list(&self, subject: &Subject, now: SystemTime) -> Vec<WakeSummary> {
+    fn list_personal(&self, now: SystemTime, listed: impl Fn(&Anchor) -> bool) -> Vec<ListedWake> {
         let state = self.state.lock();
         state
             .wakes
             .iter()
-            .filter(|wake| {
-                wake.anchor.subject() == subject
-                    && (wake.pending.is_none() || !wake.removed_once_delivered())
-                    && wake.run_as.is_none()
-                    && !wake.is_subscription()
-            })
-            .map(|wake| wake.summary(now))
+            .filter(|wake| listed(&wake.anchor) && wake.run_as.is_none() && !wake.is_subscription())
+            .filter_map(|wake| wake.listed(now))
             .collect()
     }
 
@@ -1100,10 +1201,16 @@ impl WakeStore {
         person: &Anchor,
         space: Option<&Anchor>,
         now: SystemTime,
-    ) -> Vec<WakeSummary> {
-        let mut summaries = self.list(person.subject(), now);
+    ) -> Vec<ListedWake> {
+        let mut listed = if person.is_direct_message() {
+            self.list(person.subject(), now)
+        } else {
+            self.list_personal(now, |anchor| {
+                anchor.subject() == person.subject() && anchor.same_chat(person)
+            })
+        };
         if let Some(space) = space {
-            summaries.extend(
+            listed.extend(
                 self.state
                     .lock()
                     .wakes
@@ -1112,13 +1219,12 @@ impl WakeStore {
                         wake.run_as.is_some()
                             && wake.anchor.same_channel(space)
                             && !wake.expired_digest(now)
-                            && (wake.pending.is_none() || !wake.removed_once_delivered())
                             && !wake.is_subscription()
                     })
-                    .map(|wake| wake.summary(now)),
+                    .filter_map(|wake| wake.listed(now)),
             );
         }
-        summaries
+        listed
     }
 
     pub(crate) fn cancel_for(
@@ -1126,30 +1232,31 @@ impl WakeStore {
         person: &Anchor,
         space: Option<&Anchor>,
         id: WakeId,
-    ) -> Result<(), WakeRefusal> {
-        let Some(space) = space else {
-            return self.cancel(person.subject(), id);
+    ) -> Result<CancelledWake, WakeRefusal> {
+        let owned = |wake: &Wake| match wake.run_as {
+            None => wake.anchor.subject() == person.subject(),
+            Some(RunAs::Space) => space.is_some_and(|space| wake.anchor.same_channel(space)),
         };
-        let found = self.mutate(
+        let removed = self.mutate(
             |_| WakeOperation::Cancelled,
             |wakes| {
-                let before = wakes.len();
-                wakes.retain(|wake| {
-                    let owned = match wake.run_as {
-                        None => wake.anchor.subject() == person.subject(),
-                        Some(RunAs::Space) => wake.anchor.same_channel(space),
-                    };
-                    let scheduled = !wake.is_subscription();
-                    !(wake.id == id && owned && scheduled)
-                });
-                before != wakes.len()
+                let index = wakes
+                    .iter()
+                    .position(|wake| wake.id == id && owned(wake) && !wake.is_subscription())?;
+                Some(wakes.remove(index))
             },
         )?;
-        if found {
-            Ok(())
-        } else {
-            Err(WakeRefusal::NotFound)
-        }
+        let wake = removed.ok_or(WakeRefusal::NotFound)?;
+        // Only after the save, so a cancel that failed leaves the turn in line.
+        Ok(match wake.pending.map(|pending| pending.turn.cancel()) {
+            None | Some(TurnState::Waiting | TurnState::Cancelled) => CancelledWake::BeforeItsTurn,
+            Some(TurnState::Started) => match wake.anchor.subject().principal_kind() {
+                PrincipalKind::Person => CancelledWake::DuringAPersonsTurn,
+                PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
+                    CancelledWake::DuringAChannelsTurn
+                }
+            },
+        })
     }
 
     pub(crate) fn next_at(&self) -> Option<SystemTime> {
@@ -1158,7 +1265,7 @@ impl WakeStore {
             Some(pending) => pending.offer.at(),
             None => Some(wake.next_at),
         });
-        let jobs = state.jobs.iter().filter_map(|job| job.offer.at());
+        let jobs = state.jobs.iter().filter_map(EndedJob::next_at);
         wakes.chain(jobs).min()
     }
 
@@ -1186,6 +1293,7 @@ impl WakeStore {
                     if wake.next_at > now {
                         return true;
                     }
+                    let due = wake.next_at;
                     match &wake.kind {
                         WakeKind::Subscription { .. } => false,
                         WakeKind::Repeat(repeat) => {
@@ -1199,6 +1307,7 @@ impl WakeStore {
                                         prev: check.prev.clone(),
                                         purpose: WatchPurpose::Ordinary,
                                     },
+                                    due,
                                 });
                             } else {
                                 fired.push(wake.fire("fired", None));
@@ -1222,6 +1331,7 @@ impl WakeStore {
                                 id: wake.id,
                                 anchor: wake.anchor.clone(),
                                 probe: probe.clone(),
+                                due,
                             });
                             true
                         }
@@ -1232,6 +1342,9 @@ impl WakeStore {
         )?;
         let jobs = {
             let mut state = self.state.lock();
+            self.retire_jobs(&mut state, |job| {
+                job.withdrawn() && job.offer.at().is_some()
+            })?;
             let mut due = Vec::new();
             for job in &mut state.jobs {
                 if job.offer.due(now) {
@@ -1251,19 +1364,40 @@ impl WakeStore {
         })
     }
 
+    pub(crate) fn put_back(&self, id: WakeId, at: SystemTime) -> Result<(), StoreFailed> {
+        self.mutate(
+            |_| WakeOperation::Expired,
+            |wakes| {
+                if let Some(wake) = wakes
+                    .iter_mut()
+                    .find(|wake| wake.id == id && wake.pending.is_none())
+                {
+                    wake.next_at = at;
+                }
+            },
+        )
+    }
+
     pub(crate) fn settle(
         &self,
         ticket: DeliveryTicket,
         disposition: DeliveryDisposition,
     ) -> Result<(), StoreFailed> {
         let (conversation, delivered) = ticket.settled();
-        let done = match disposition {
-            DeliveryDisposition::Handled | DeliveryDisposition::Orphaned => true,
-            DeliveryDisposition::Rejected => false,
-        };
-        if !done {
-            self.reoffer(delivered, SystemTime::now());
-            return Ok(());
+        match disposition {
+            DeliveryDisposition::Handled | DeliveryDisposition::Orphaned => {}
+            DeliveryDisposition::Rejected => {
+                self.reoffer(delivered, SystemTime::now());
+                return Ok(());
+            }
+            DeliveryDisposition::Unposted(text) => {
+                let saved = match delivered {
+                    Delivered::Wake(id) => self.owe_post(id, text),
+                    Delivered::Job(_) => Ok(()),
+                };
+                self.reoffer(delivered, SystemTime::now());
+                return saved;
+            }
         }
         match delivered {
             Delivered::Wake(id) => self.mutate(
@@ -1278,25 +1412,45 @@ impl WakeStore {
                     }
                 },
             ),
-            Delivered::Job(id) => {
-                let mut state = self.state.lock();
-                let durable = state
-                    .jobs
-                    .iter()
-                    .any(|job| job.row.id == id && job.key == conversation);
-                if durable && let Some(store) = &self.durable {
-                    store.commit(vec![(conversation.clone(), Change::JobEnded(id))])?;
-                }
-                state
-                    .jobs
-                    .retain(|job| !(job.row.id == id && job.key == conversation));
-                Ok(())
-            }
+            Delivered::Job(id) => self.retire_jobs(&mut self.state.lock(), |job| {
+                job.id() == id && job.key == conversation
+            }),
         }
     }
 
+    // A failed save still leaves the text owed here, so this process never runs the turn again.
+    fn owe_post(&self, id: WakeId, text: String) -> Result<(), StoreFailed> {
+        let mut state = self.state.lock();
+        let Some(wake) = state.wakes.iter_mut().find(|wake| wake.id == id) else {
+            return Ok(());
+        };
+        let before = wake.clone();
+        if let Some(pending) = &mut wake.pending {
+            pending.delivery.owed = Owed::Post(text);
+        }
+        match &self.durable {
+            Some(store) => store.commit(changes(
+                std::slice::from_ref(&before),
+                std::slice::from_ref(wake),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn reoffer_after(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(delay) = self.reoffer_after.get() {
+            return *delay;
+        }
+        REOFFER
+    }
+
     pub(super) fn reoffer(&self, delivered: Delivered, now: SystemTime) {
-        let at = Offer::At(now + REOFFER);
+        // The next start offers the row, and a check stuck on its commit would hold this lock past the deadline.
+        if self.stopping.is_cancelled() {
+            return;
+        }
+        let at = Offer::At(now + self.reoffer_after());
         let mut state = self.state.lock();
         match delivered {
             Delivered::Wake(id) => {
@@ -1307,10 +1461,11 @@ impl WakeStore {
                     .and_then(|wake| wake.pending.as_mut())
                 {
                     pending.offer = at;
+                    pending.turn = WakeTurn::default();
                 }
             }
             Delivered::Job(id) => {
-                for job in state.jobs.iter_mut().filter(|job| job.row.id == id) {
+                for job in state.jobs.iter_mut().filter(|job| job.id() == id) {
                     job.offer = at;
                 }
             }
@@ -1322,7 +1477,7 @@ impl WakeStore {
             .lock()
             .jobs
             .iter()
-            .map(|job| job.row.id)
+            .map(EndedJob::id)
             .max_by_key(|id| id.get())
     }
 

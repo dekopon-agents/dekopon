@@ -103,7 +103,7 @@ fn cut_selects_characters_from_a_near_limit_line_without_retaining_copies() {
         result.expect("only the pending line needs retention"),
         ExitCode::SUCCESS
     );
-    assert_eq!(output, "éé".as_bytes());
+    assert_eq!(output, "éé\n".as_bytes());
     assert!(budget.charge_value_bytes(text.len() as u64).is_ok());
 }
 
@@ -130,9 +130,9 @@ fn streaming_cut_selects_unsorted_overlapping_fields_and_characters() {
     for (arguments, input, expected) in [
         (vec!["-d", ":", "-f", "3,1-2,2"], "a:b:c:d\n", "a:b:c\n"),
         (vec!["-c", "3,1-2,2"], "éßγδ\n", "éßγ\n"),
-        (vec!["-d🙂", "-f1,3-4,6-"], "🙂b🙂🙂d🙂e🙂", "🙂🙂d🙂"),
-        (vec!["-d,", "-f2-"], ",b,,d", "b,,d"),
-        (vec!["-c2-3,5-"], "aé🙂bç", "é🙂ç"),
+        (vec!["-d🙂", "-f1,3-4,6-"], "🙂b🙂🙂d🙂e🙂", "🙂🙂d🙂\n"),
+        (vec!["-d,", "-f2-"], ",b,,d", "b,,d\n"),
+        (vec!["-c2-3,5-"], "aé🙂bç", "é🙂ç\n"),
     ] {
         check_cut(&arguments, input, expected);
     }
@@ -192,7 +192,7 @@ fn streaming_sort_orders_text_lexicographically() {
         sorted(&[], "pear\napple\nfig\n").expect("sort"),
         "apple\nfig\npear\n"
     );
-    assert_eq!(sorted(&[], "b\na").expect("sort"), "a\nb");
+    assert_eq!(sorted(&[], "b\na").expect("sort"), "a\nb\n");
 }
 
 #[test]

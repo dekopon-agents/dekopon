@@ -120,16 +120,7 @@ impl MailStore {
         work: impl FnOnce(&mut Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreFailed> {
         match self {
-            Self::Durable(store) => {
-                if store.fatal.first.lock().is_none() {
-                    return Err(StoreFailed);
-                }
-                let result = work(&mut store.connection.lock());
-                result.map_err(|error| {
-                    store.failed(error);
-                    StoreFailed
-                })
-            }
+            Self::Durable(store) => store.serving(work),
             Self::Memory(connection) => {
                 let result = work(&mut connection.lock());
                 result.map_err(|error| {
@@ -320,7 +311,7 @@ fn address(row: &Row<'_>, column: usize) -> Result<MailAddress, rusqlite::Error>
     })
 }
 
-fn identifier<T>(row: &Row<'_>, column: usize) -> Result<T, rusqlite::Error>
+pub(super) fn identifier<T>(row: &Row<'_>, column: usize) -> Result<T, rusqlite::Error>
 where
     T: TryFrom<String, Error = dekopon_core::IdentifierError>,
 {

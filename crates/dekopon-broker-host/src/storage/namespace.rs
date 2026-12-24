@@ -1,59 +1,5 @@
 use super::*;
 
-impl jsonl::Host for StoreState {
-    async fn size(&mut self, name: String) -> wasmtime::Result<Result<u64, jsonl::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.jsonl_size(&name))
-            .await
-            .map_err(map_jsonl_error))
-    }
-
-    async fn read_chunk(
-        &mut self,
-        name: String,
-        offset: u64,
-        max_bytes: u32,
-    ) -> wasmtime::Result<Result<jsonl::Chunk, jsonl::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.jsonl_read_chunk(&name, offset, max_bytes))
-            .await
-            .map(|chunk| jsonl::Chunk {
-                bytes: chunk.bytes,
-                next_offset: chunk.next_offset,
-                eof: chunk.eof,
-            })
-            .map_err(map_jsonl_error))
-    }
-
-    async fn append(
-        &mut self,
-        name: String,
-        expected_size: u64,
-        record: Vec<u8>,
-    ) -> wasmtime::Result<Result<u64, jsonl::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.jsonl_append(&name, expected_size, &record))
-            .await
-            .map_err(map_jsonl_error))
-    }
-
-    async fn replace(
-        &mut self,
-        name: String,
-        expected_size: u64,
-        contents: Vec<u8>,
-    ) -> wasmtime::Result<Result<(), jsonl::StorageError>> {
-        Ok(self
-            .storage
-            .call(move |tx| tx.jsonl_replace(&name, expected_size, &contents))
-            .await
-            .map_err(map_jsonl_error))
-    }
-}
-
 impl durable::HostFile for StoreState {
     async fn read_at(
         &mut self,
@@ -239,31 +185,6 @@ fn map_durability(value: durable::Durability) -> Durability {
         durable::Durability::Data => Durability::Data,
         durable::Durability::DataAndMetadata => Durability::DataAndMetadata,
         durable::Durability::Full => Durability::Full,
-    }
-}
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
-fn map_jsonl_error(error: StorageHostError) -> jsonl::StorageError {
-    match error {
-        StorageHostError::NotFound => jsonl::StorageError::NotFound,
-        StorageHostError::AlreadyExists => jsonl::StorageError::AlreadyExists,
-        StorageHostError::InvalidName => jsonl::StorageError::InvalidName,
-        StorageHostError::InvalidArgument => jsonl::StorageError::InvalidArgument,
-        StorageHostError::PermissionDenied | StorageHostError::GrantHostMismatch => {
-            jsonl::StorageError::PermissionDenied
-        }
-        StorageHostError::QuotaExceeded | StorageHostError::Arithmetic => {
-            jsonl::StorageError::QuotaExceeded
-        }
-        StorageHostError::Busy => jsonl::StorageError::Busy,
-        StorageHostError::Timeout => jsonl::StorageError::Timeout,
-        StorageHostError::Unsupported => jsonl::StorageError::Unsupported,
-        StorageHostError::Corrupt { .. } | StorageHostError::CorruptLayout { .. } => {
-            jsonl::StorageError::Corrupt
-        }
-        _ => jsonl::StorageError::Io,
     }
 }
 #[expect(

@@ -10,7 +10,7 @@ pub fn component() -> tempfile::NamedTempFile {
     let manifest = json!({
         "apiVersion": "dekopon.dev/provider/v1alpha1",
         "id": "cli-probe",
-        "description": "Parked stdio broker fixture",
+        "description": "Parked stdio broker fixture; parsing with a piped stdin never ends",
         "commandWords": ["probe"],
         "capabilities": [{
             "id": "cli-probe.upper",
@@ -50,6 +50,7 @@ pub fn component() -> tempfile::NamedTempFile {
         (data (i32.const 64) "{manifest}")
         (func (export "describe") (result i32) i32.const 0)
         (func (export "run-command") (param i32 i32 i32) (result i32)
+            local.get 2 if loop br 0 end end
             i32.const 128 i32.const 2 i32.store
             i32.const 132 i32.const 2 i32.store
             i32.const 128)
