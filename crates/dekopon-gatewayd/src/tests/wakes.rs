@@ -55,6 +55,7 @@ pub(super) fn wake_store_with_horizon(directory: &Path, horizon: Duration) -> Ar
 }
 
 fn wake_bounds(horizon: Duration) -> WakeBounds {
+    worker_executable();
     WakeBounds {
         max_per_subject: 4,
         max_subscriptions_per_agent: 64,
@@ -139,6 +140,7 @@ fn runner_with_wakes(
 }
 
 fn probe_tree() -> dekopon_process::TreeContext {
+    worker_executable();
     let limits = dekopon_process::Limits::default();
     dekopon_process::TreeContext::new(
         limits,
@@ -413,6 +415,63 @@ fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
         ),
         Err(WakeRefusal::Broken { .. })
     ));
+}
+
+#[test]
+fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
+    worker_executable();
+    const GROWS: &str = "x=aaaaaaaa; while true; do x=\"$x$x\"; done";
+    const SAID: &str = "the script needed more than 256 MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.";
+    let limits = dekopon_process::Limits {
+        max_steps: u64::MAX,
+        max_value_bytes: u64::MAX,
+        ..dekopon_process::Limits::default()
+    };
+    let threads = dekopon_test_support::shell_threads();
+    let turn = dekopon_process::TreeContext::new(
+        limits,
+        dekopon_process::CallBudget::new(1),
+        threads.clone(),
+    );
+    let shell = &dekopon_shell::Interpreter::new(limits, threads);
+    for baseline in [Baseline::Watch, Baseline::Recurring] {
+        let refused = Probe::baseline(baseline, &turn, GROWS.into(), &NoProviders, shell);
+        assert!(
+            matches!(&refused, Err(WakeRefusal::Broken { exit: 2, output }) if output.ends_with(SAID)),
+            "{refused:?}"
+        );
+    }
+
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    let probe = Probe::scripted_for_test(GROWS);
+    let every = Duration::from_secs(60);
+    let watch = Schedule::Watch {
+        probe: probe.clone(),
+        every,
+        until: Duration::from_secs(600),
+    };
+    let repeat = Schedule::Repeat {
+        every_seconds: 60.try_into().unwrap(),
+        probe: Some(probe),
+    };
+    for (schedule, left) in [(watch, 0), (repeat, 1)] {
+        store
+            .register(anchor(), "report".into(), now, schedule)
+            .unwrap();
+        let due = now + every;
+        let tick = store.take_due(due).unwrap().ticks.pop().unwrap();
+        let verdict = tick.run(&NoProviders, shell);
+        let Resolved::Fired(told) = tick.resolve(&store, verdict, due).unwrap() else {
+            panic!("the failure is told")
+        };
+        assert!(told.fired.into_inbound().text.contains(SAID));
+        told.ticket
+            .settle(crate::wake::DeliveryDisposition::Handled)
+            .unwrap();
+        assert_eq!(store.take_due(due + every).unwrap().ticks.len(), left);
+    }
 }
 
 #[test]
@@ -1702,7 +1761,7 @@ async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_qu
         let tick = due.ticks.pop().expect("the repeat survived restart");
         assert_eq!(tick.id(), id);
         let verdict = if hit.is_some() {
-            tick.run(&NoProviders, &shell)
+            tokio::task::block_in_place(|| tick.run(&NoProviders, &shell))
         } else {
             Verdict::from(outcome(exit, output, false))
         };
@@ -2061,7 +2120,7 @@ async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
     );
-    let verdict = tick.run(&NoProviders, &shell);
+    let verdict = tokio::task::block_in_place(|| tick.run(&NoProviders, &shell));
     let Resolved::Fired(hit) = tick.resolve(&store, verdict, now).unwrap() else {
         panic!("next finding")
     };

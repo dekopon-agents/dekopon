@@ -52,6 +52,7 @@ fn reviewer_and_planner() -> LocalCatalog {
 }
 
 fn bounds() -> WakeBounds {
+    worker_executable();
     WakeBounds {
         max_per_subject: 8,
         max_subscriptions_per_agent: 64,

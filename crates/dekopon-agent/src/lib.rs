@@ -1296,6 +1296,7 @@ impl BrokerLeg {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
+                () = tree.cancelled() => None,
                 () = tokio::time::sleep(tree.remaining()) => None,
                 result = async {
                     let prepared = self.prepare_run_assets(&call.argv, remaining).await?;
@@ -1365,6 +1366,7 @@ impl BrokerLeg {
                     biased;
                     outcome = pending => Some(outcome),
                     () = cancel.cancelled() => None,
+                    () = tree.cancelled() => None,
                     () = tokio::time::sleep(tree.remaining()) => None,
                 }
             })
@@ -2668,6 +2670,32 @@ mod tests {
                 CapabilityCallResult::Unanswered { reason }
                     if reason.contains("it may already have taken effect")
             ));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_call_the_broker_is_still_running_ends_when_its_script_is_cancelled() {
+            let directory = private_broker_directory();
+            let calls = dekopon_process::CallBudget::new(1);
+            let (mut leg, mut observed, _release) = stub_leg_parked(directory.path()).await;
+            leg.command_words.insert("probe".to_owned());
+            let (over, signal) = dekopon_process::CancelSignal::pair();
+            let threads = dekopon_test_support::shell_threads();
+            let tree = dekopon_process::TreeContext::new(Limits::default(), calls, threads.clone())
+                .with_parent_cancel(signal);
+            let run = tokio::task::spawn_blocking(move || {
+                dekopon_shell::Interpreter::new(Limits::default(), threads).run_with_tree(
+                    "probe upper",
+                    &leg,
+                    &tree,
+                )
+            });
+            observed.recv().await.unwrap();
+            over.cancel();
+            let outcome = tokio::time::timeout(Limits::default().timeout / 3, run)
+                .await
+                .expect("the call ends before the script's own time limit")
+                .unwrap();
+            assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
         }
 
         #[tokio::test(flavor = "multi_thread")]

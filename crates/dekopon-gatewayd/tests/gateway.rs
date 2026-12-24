@@ -990,7 +990,7 @@ async fn boot_with(
     timing: &Timing,
 ) -> Fixture {
     let _already_set =
-        dekopon_shell::set_jq_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
     let uid = dekopon_brokerd::current_uid();
 
     let broker_path = directory.path().join("broker.json");
@@ -2537,6 +2537,9 @@ mod env_file;
 #[cfg(feature = "fauxlack")]
 #[path = "gateway/fauxlack.rs"]
 mod fauxlack;
+
+#[path = "gateway/script_process.rs"]
+mod script_process;
 
 #[cfg(feature = "fauxlack")]
 #[path = "gateway/subscriptions.rs"]

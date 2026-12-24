@@ -377,9 +377,8 @@ fn ifs_recipes() -> [Recipe; 3] {
 
 #[test]
 fn deployed_recipes_run_offline_with_exact_arguments_stdin_and_order() {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     for case in recipes_1_to_5()
         .into_iter()
         .chain(recipes_6_to_10())
