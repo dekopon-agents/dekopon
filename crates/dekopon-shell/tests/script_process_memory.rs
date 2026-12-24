@@ -132,8 +132,8 @@ fn a_job_reads_a_100_mib_variable_the_gateway_never_holds() {
     let before = ALLOCATOR.max_allocated();
     let jobs = OneJob::default();
     let outcome = shell.run(
-        "x=aaaaabbbbbcccccdddddeeeee; i=0; while [ $i -lt 22 ]; do x=\"$x$x\"; i=$((i+1)); done; \
-         echo ${#x} &",
+        "part=aaaaabbbbbcccccdddddeeeee; i=0; while [ $i -lt 18 ]; do part=$part$part; i=$((i+1)); done; \
+         x=; i=0; while [ $i -lt 16 ]; do x+=$part; i=$((i+1)); done; echo ${#x} &",
         &jobs,
     );
     let grown = ALLOCATOR.max_allocated() - before;

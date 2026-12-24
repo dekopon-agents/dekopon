@@ -139,8 +139,9 @@ async fn a_jobs_files_reach_its_script_after_wait_from_a_job_inside_a_job_too() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_reads_a_100_mib_variable_within_its_own_limit() {
     let chat = Chat::with_jobs_ending_after(Duration::from_secs(30)).await;
-    let held =
-        "x=aaaaabbbbbcccccdddddeeeee; i=0; while [ $i -lt 22 ]; do x=\"$x$x\"; i=$((i+1)); done";
+    // Doubling a quoted variable holds two and a half times its result, and Linux counts stacks too.
+    let held = "part=aaaaabbbbbcccccdddddeeeee; i=0; while [ $i -lt 18 ]; do part=$part$part; i=$((i+1)); done; \
+                x=; i=0; while [ $i -lt 16 ]; do x+=$part; i=$((i+1)); done";
     let ran = chat.run(&format!("{held}; echo ${{#x}} & wait"));
     assert_eq!(ran.output, "[1]\n104857600", "{ran:?}");
 }
