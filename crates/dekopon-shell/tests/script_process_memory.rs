@@ -3,15 +3,18 @@
     clippy::unwrap_used,
     reason = "tests build runtimes freely; production sites carry their own expectation"
 )]
-use dekopon_process::Limits;
+use dekopon_process::{JobId, JobSummary, Limits};
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, ProbeRun, Streams,
+    CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, JobControl, JobRefusal,
+    JobSeed, JobWait, ProbeRun, Streams,
 };
 use parking_lot::Mutex;
 
-// This program holds one test, so what its allocator counts is that test's.
+// Each test holds `ALONE`, so what the allocator counts is that test's.
 #[global_allocator]
 static ALLOCATOR: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
+
+static ALONE: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct Provider(Mutex<Vec<String>>);
@@ -45,16 +48,21 @@ impl CapabilityInvoker for Provider {
     }
 }
 
-#[test]
-fn an_argument_over_the_message_limit_is_refused_before_the_gateway_holds_it() {
-    dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into())
-        .unwrap();
-    let provider = Provider::default();
+fn shell() -> Interpreter {
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     let limits = Limits {
         max_value_bytes: u64::MAX,
         ..Limits::default()
     };
-    let shell = Interpreter::new(limits, dekopon_test_support::shell_threads());
+    Interpreter::new(limits, dekopon_test_support::shell_threads())
+}
+
+#[test]
+fn an_argument_over_the_message_limit_is_refused_before_the_gateway_holds_it() {
+    let _alone = ALONE.lock();
+    let provider = Provider::default();
+    let shell = shell();
     let check = |script: &str| shell.run_probe(script, ProbeRun::Tick(""), &provider);
     assert_eq!(check("upper small; echo $?").output, "0");
     let before = ALLOCATOR.max_allocated();
@@ -70,4 +78,69 @@ fn an_argument_over_the_message_limit_is_refused_before_the_gateway_holds_it() {
     assert_eq!(outcome.capability_calls, 0);
     assert_eq!(*provider.0.lock(), ["upper"]);
     assert!(grown < 4 << 20, "a 32 MiB argument took {grown} bytes here");
+}
+
+#[derive(Default)]
+struct OneJob(Mutex<Vec<String>>);
+
+impl JobControl for OneJob {
+    fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
+        let tree = seed.tree().clone();
+        let ran = shell().start_seed(seed, &tree)?.run(self, &tree);
+        self.0.lock().push(ran.output.render());
+        Ok(JobId::new(1))
+    }
+
+    fn list(&self) -> Vec<JobSummary> {
+        Vec::new()
+    }
+
+    fn wait(&self, ids: &[JobId], _: &dyn Fn() -> bool) -> Vec<Result<JobWait, JobRefusal>> {
+        ids.iter().map(|_| Ok(JobWait::Interrupted)).collect()
+    }
+
+    fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
+        Err(JobRefusal::NotYours(id))
+    }
+}
+
+impl CapabilityInvoker for OneJob {
+    fn granted(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        Some(self)
+    }
+
+    fn invoke(
+        &self,
+        _: CommandProposal,
+        _: Streams,
+        _: &dekopon_process::TreeContext,
+    ) -> CapabilityCallResult {
+        CapabilityCallResult::NotFound
+    }
+}
+
+#[test]
+fn a_job_reads_a_100_mib_variable_the_gateway_never_holds() {
+    let _alone = ALONE.lock();
+    let shell = shell();
+    let small = OneJob::default();
+    assert_eq!(shell.run("x=small; echo ${#x} &", &small).output, "[1]");
+    let before = ALLOCATOR.max_allocated();
+    let jobs = OneJob::default();
+    let outcome = shell.run(
+        "x=aaaaabbbbbcccccdddddeeeee; i=0; while [ $i -lt 22 ]; do x=\"$x$x\"; i=$((i+1)); done; \
+         echo ${#x} &",
+        &jobs,
+    );
+    let grown = ALLOCATOR.max_allocated() - before;
+    assert_eq!(outcome.output, "[1]");
+    assert_eq!(*jobs.0.lock(), ["104857600"]);
+    assert!(
+        grown < 4 << 20,
+        "a 100 MiB variable took {grown} bytes here"
+    );
 }

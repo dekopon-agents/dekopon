@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Program {
     pub statements: Vec<Statement>,
 }

@@ -20,6 +20,7 @@ use several_files::{Reading, Several, status_of};
 use stage_out::{Destination, OutputMode, StageOut, WriteTarget};
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -33,6 +34,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use thiserror::Error;
 
 use crate::{
     CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed,
@@ -47,13 +49,12 @@ use crate::{
         Resolution, xargs,
     },
     job::{
-        Change, Collection, Files, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Writer,
-        WrittenFiles,
+        Change, Collection, Files, FinishedFile, FinishedFiles, JobPart, LocalJobs, ReturnedFile,
+        ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
     },
     limits::{Budget, OutputBuffer},
     parser::{
-        ParseError, Refusal, expanded_pattern, parse_defining, parse_subscript,
-        pattern_metacharacter,
+        ParseError, Refusal, Script, expanded_pattern, parse_subscript, pattern_metacharacter,
     },
     value::display,
 };
@@ -767,8 +768,8 @@ pub(crate) fn run_with_tree(
 ) -> crate::ScriptOutcome {
     let tree = budget.tree().clone();
     let calls_before = tree.calls().used();
-    let (mut output, exit_code) = match parse_defining(script) {
-        Ok((program, _)) => execute(&program, None, stdin, invoker, budget),
+    let (mut output, exit_code) = match Script::parse(script) {
+        Ok(script) => execute(script, None, stdin, invoker, budget),
         Err(error) => {
             return crate::ScriptOutcome {
                 output: syntax_error(error),
@@ -790,15 +791,16 @@ pub(crate) fn run_with_tree(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run_child(
     script: &str,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
 ) -> crate::ChildOutcome {
-    match parse_defining(script) {
-        Ok((program, _)) => {
-            let (output, exit_code) = execute(&program, None, stdin, invoker, budget);
+    match Script::parse(script) {
+        Ok(script) => {
+            let (output, exit_code) = execute(script, None, stdin, invoker, budget);
             output.into_child(exit_code)
         }
         Err(error) => crate::ChildOutcome {
@@ -814,14 +816,16 @@ pub(crate) fn syntax_error(error: ParseError) -> String {
 }
 
 pub(crate) fn execute(
-    program: &Program,
+    script: Script,
     prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
 ) -> (OutputBuffer, ExitCode) {
     let limits = budget.limits;
+    let script = Arc::new(script);
     let mut evaluator = Evaluator {
+        script: Arc::clone(&script),
         invoker,
         output: budget.output(),
         budget,
@@ -863,46 +867,98 @@ pub(crate) fn execute(
         stopped_calls: Vec::new(),
     };
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
-        evaluator.execute_program(program)
+        evaluator.execute_program(&script.program)
     });
+    evaluator.output.finish();
     (evaluator.output, exit_code)
 }
 
-pub(crate) fn run_seed(
-    seed: JobSeed,
-    invoker: &dyn CapabilityInvoker,
-    limits: Limits,
-    tree: &TreeContext,
-) -> crate::SeedOutcome {
-    let mut tree = tree.clone();
-    // This job outlives the process its script ran in.
-    tree.process = None;
-    let budget = Budget::start_tree(limits, tree);
-    evaluate_seed(seed, invoker, &budget, Execution::Root).0
+#[derive(Debug, Error)]
+pub(crate) enum CopyError {
+    #[error("its variables could not be read: {0}")]
+    Variables(#[from] std::io::Error),
+    #[error("its script could not be parsed: {0}")]
+    Script(#[from] ParseError),
+    #[error("its script has no such command")]
+    Command,
+}
+
+pub(crate) struct JobCopy {
+    script: Arc<Script>,
+    statement: Arc<Statement>,
+    scope: JobScope,
+}
+
+impl JobCopy {
+    pub(crate) fn take(script: &str, part: JobPart, variables: &Stored) -> Result<Self, CopyError> {
+        let script = Script::parse(script)?;
+        let definitions = &script.definitions;
+        let functions = part
+            .functions
+            .into_iter()
+            .map(|(name, number)| Some((name, definitions.function(number)?)))
+            .collect::<Option<_>>();
+        let (Some(statement), Some(functions)) = (definitions.job(part.statement), functions)
+        else {
+            return Err(CopyError::Command);
+        };
+        Ok(Self {
+            scope: JobScope {
+                functions,
+                variables: variables.read()?,
+            },
+            statement,
+            script: Arc::new(script),
+        })
+    }
+
+    pub(crate) fn run(
+        self,
+        progress: crate::JobProgress,
+        invoker: &dyn CapabilityInvoker,
+        budget: &Budget,
+    ) -> JobRan {
+        evaluate_job(self, progress, invoker, budget, Execution::Root).0
+    }
+}
+
+pub(crate) struct JobRan {
+    pub(crate) assets: Vec<u64>,
+    pub(crate) files: Option<Stored>,
+    pub(crate) exit_code: ExitCode,
+    pub(crate) output: OutputBuffer,
 }
 
 enum Execution {
     Root,
-    Foreground(nesting::Nesting),
+    Foreground(nesting::Nesting, Arc<LocalJobs>),
 }
 
-fn evaluate_seed(
-    seed: JobSeed,
+fn evaluate_job(
+    job: JobCopy,
+    progress: crate::JobProgress,
     invoker: &dyn CapabilityInvoker,
     budget: &Budget,
     execution: Execution,
-) -> (crate::SeedOutcome, Option<LimitExceeded>) {
-    let JobSeed {
+) -> (JobRan, Option<LimitExceeded>) {
+    let JobCopy {
+        script,
         statement,
         scope,
-        tree: parent,
-        ..
-    } = seed;
+    } = job;
     let assets = dekopon_process::JobAssets::default();
     let limits = budget.limits;
-    let nesting = match &execution {
-        Execution::Root => nesting::Nesting::root(),
-        Execution::Foreground(depth) => depth.fork(),
+    let (nesting, local, output) = match &execution {
+        Execution::Root => (
+            nesting::Nesting::root(),
+            Arc::default(),
+            budget.job_output(progress),
+        ),
+        Execution::Foreground(depth, local) => (
+            depth.fork(),
+            Arc::clone(local),
+            OutputBuffer::for_job(&limits, progress),
+        ),
     };
     let Variables {
         globals,
@@ -913,11 +969,12 @@ fn evaluate_seed(
         last_status,
     } = scope.variables;
     let mut evaluator = Evaluator {
+        script,
         invoker,
         budget: budget.for_job(assets.clone()),
         nesting,
         limits,
-        output: OutputBuffer::for_job(&limits, seed.progress),
+        output,
         globals,
         global_charges: BTreeMap::new(),
         buffer_charges: BTreeMap::new(),
@@ -945,22 +1002,40 @@ fn evaluate_seed(
         last_status,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs {
-            local: scope.local,
+            local,
             ..Default::default()
         },
         stopped_calls: Vec::new(),
     };
-    let (exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
+    let (mut exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
         evaluator.adopt()?;
+        match &execution {
+            Execution::Root => {
+                let tree = evaluator.budget.tree();
+                evaluator
+                    .frames
+                    .iter_mut()
+                    .try_for_each(|frame| frame.charge(tree))?;
+            }
+            // The copy was charged when it was made.
+            Execution::Foreground(..) => {}
+        }
         evaluator.execute_statement(&statement)
     });
-    if let Some(files) = scope.files.upgrade() {
-        let written = evaluator.take_written(&parent);
-        files.get_or_init(|| written);
-    }
+    let files = evaluator.finished_files().unwrap_or_else(|error| {
+        evaluator.output.push_block(&format!(
+            "dekopon-shell: this job's files could not be handed back: {error}"
+        ));
+        if exit_code == ExitCode::SUCCESS {
+            exit_code = ExitCode::FAILURE;
+        }
+        None
+    });
+    evaluator.output.finish();
     (
-        crate::SeedOutcome {
+        JobRan {
             assets: assets.take(),
+            files,
             exit_code,
             output: evaluator.output,
         },
@@ -998,8 +1073,8 @@ fn conclude(
                     .output
                     .push_stopped(&std::mem::take(&mut evaluator.stopped_calls));
                 match (execution, limit) {
-                    (Execution::Foreground(_), Some(_)) => telemetry::fatal_exit_code(&fatal),
-                    (Execution::Root, _) | (Execution::Foreground(_), None) => {
+                    (Execution::Foreground(..), Some(_)) => telemetry::fatal_exit_code(&fatal),
+                    (Execution::Root, _) | (Execution::Foreground(..), None) => {
                         evaluator.report_fatal(&fatal)
                     }
                 }
@@ -1008,7 +1083,6 @@ fn conclude(
     };
     evaluator.counters.record_on(&script);
 
-    evaluator.output.finish();
     (exit_code, limit)
 }
 
@@ -1101,6 +1175,7 @@ struct Substitution {
 }
 
 struct Evaluator<'a> {
+    script: Arc<Script>,
     invoker: &'a dyn CapabilityInvoker,
     budget: Budget,
     nesting: nesting::Nesting,
@@ -1137,29 +1212,19 @@ struct Evaluator<'a> {
     stopped_calls: Vec<String>,
 }
 
-pub(crate) struct JobScope {
-    pub(crate) local: Arc<crate::job::LocalJobs>,
-    pub(crate) files: std::sync::Weak<ReturnedFiles>,
-    pub(crate) functions: BTreeMap<String, Arc<Program>>,
-    pub(crate) variables: Variables,
+struct JobScope {
+    functions: BTreeMap<String, Arc<Program>>,
+    variables: Variables,
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct Variables {
+struct Variables {
     globals: Arc<BTreeMap<String, Binding>>,
     buffers: Arc<BTreeMap<String, CapturedBytes>>,
     function_names: BTreeSet<String>,
     frames: Vec<Frame>,
     options: ShellOptions,
     last_status: ExitCode,
-}
-
-impl Variables {
-    pub(crate) fn charge_frames(&mut self, tree: &TreeContext) -> Result<(), LimitExceeded> {
-        self.frames
-            .iter_mut()
-            .try_for_each(|frame| frame.charge(tree))
-    }
 }
 
 pub(crate) fn fatal_message(fatal: &FatalError) -> String {
@@ -2302,6 +2367,7 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Evaluator<'a>, LimitExceeded> {
         let frames = self.copy_frames()?;
         Ok(Evaluator {
+            script: Arc::clone(&self.script),
             invoker: self.invoker,
             budget: self.budget.fork(),
             nesting: self.nesting.fork(),
@@ -2363,10 +2429,8 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn scope(&self, files: &Arc<ReturnedFiles>) -> Result<JobScope, LimitExceeded> {
+    fn scope(&self) -> Result<JobScope, LimitExceeded> {
         Ok(JobScope {
-            local: Arc::clone(&self.jobs.local),
-            files: Arc::downgrade(files),
             functions: self.functions.clone(),
             variables: Variables {
                 globals: Arc::clone(&self.globals),
@@ -2384,13 +2448,39 @@ impl<'a> Evaluator<'a> {
         background: &Background,
         files: &Arc<ReturnedFiles>,
         completion: &crate::JobCompletion,
-    ) -> Result<JobSeed, LimitExceeded> {
+    ) -> Result<JobSeed, JobRefusal> {
+        let JobScope {
+            functions,
+            variables,
+        } = self.scope()?;
+        let definitions = &self.script.definitions;
+        let functions = functions
+            .into_iter()
+            .map(|(name, body)| Some((name, definitions.function_number(&body)?)))
+            .collect::<Option<_>>();
+        let statement = definitions.job_number(&background.statement);
+        let (Some(functions), Some(statement)) = (functions, statement) else {
+            return Err(JobRefusal::Unserved);
+        };
+        let variables = Stored::of(&variables).map_err(|error| {
+            dekopon_core::warn_event!(
+                event: "shell_job_uncopied",
+                class: "unwritten",
+                error: &error
+            );
+            JobRefusal::Uncopied
+        })?;
         Ok(JobSeed {
             progress: crate::JobProgress::for_job(self.budget.tree(), &self.limits),
             completion: completion.clone(),
-            statement: Arc::clone(&background.statement),
             text: Arc::clone(&background.text),
-            scope: self.scope(files)?,
+            script: Arc::clone(&self.script.text),
+            part: JobPart {
+                statement,
+                functions,
+            },
+            variables,
+            files: Arc::downgrade(files),
             tree: self.budget.tree().clone(),
         })
     }
@@ -2400,15 +2490,15 @@ impl<'a> Evaluator<'a> {
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
         let files = Arc::default();
         let completion = crate::JobCompletion::default();
-        let started = control
-            .start(self.seed(background, &files, &completion)?)
+        let started = self
+            .seed(background, &files, &completion)
+            .and_then(|seed| control.start(seed))
             .map(|id| (id, None))
             .or_else(|error| {
                 let reason = error.foreground_reason().ok_or(error)?;
                 self.write_line(&format!("{reason}, so this job runs in the foreground"));
                 self.nested(|evaluator| {
-                    let seed = evaluator.seed(background, &files, &completion)?;
-                    evaluator.run_foreground(control, seed)
+                    evaluator.run_foreground(control, background, &files, &completion)
                 })
             });
         Ok(match started {
@@ -2443,17 +2533,26 @@ impl<'a> Evaluator<'a> {
     fn run_foreground(
         &self,
         control: &dyn crate::JobControl,
-        seed: JobSeed,
+        background: &Background,
+        files: &ReturnedFiles,
+        completion: &crate::JobCompletion,
     ) -> Result<(JobId, Option<LimitExceeded>), JobRefusal> {
-        let completion = seed.completion.clone();
-        let text = Arc::clone(seed.text());
+        let job = JobCopy {
+            script: Arc::clone(&self.script),
+            statement: Arc::clone(&background.statement),
+            scope: self.scope()?,
+        };
         let started = std::time::Instant::now();
-        let (ran, limit) = evaluate_seed(
-            seed,
+        let (ran, limit) = evaluate_job(
+            job,
+            crate::JobProgress::for_job(self.budget.tree(), &self.limits),
             self.invoker,
             &self.budget,
-            Execution::Foreground(self.nesting.fork()),
+            Execution::Foreground(self.nesting.fork(), Arc::clone(&self.jobs.local)),
         );
+        if let Some(stored) = ran.files {
+            files.get_or_init(|| stored);
+        }
         let exit = ran.exit_code;
         let result = crate::JobResult {
             exit,
@@ -2478,7 +2577,7 @@ impl<'a> Evaluator<'a> {
         };
         let result = Arc::new(result);
         completion.publish(&result);
-        let id = control.file(text, started, result)?;
+        let id = control.file(Arc::clone(&background.text), started, result)?;
         Ok((id, limit))
     }
 
@@ -2543,7 +2642,7 @@ impl<'a> Evaluator<'a> {
             }
             inherited => {
                 if let Some(started) = inherited {
-                    self.publish_job_files(id, started.files)?;
+                    self.publish_job_files(id, &started.files)?;
                 }
                 if let Some(forwarded) = &mut self.jobs.forwarded {
                     if let Collection::Exited(_) = collection {
@@ -2588,38 +2687,48 @@ impl<'a> Evaluator<'a> {
                 },
             ));
         }
-        self.publish_job_files(id, files)?;
+        self.publish_job_files(id, &files)?;
         if first && let Some(result) = result {
             StageOut::job(output).wait_output(self, id, &result)?;
         }
         Ok(())
     }
 
-    fn publish_job_files(
-        &mut self,
-        id: JobId,
-        returned: Arc<ReturnedFiles>,
-    ) -> Result<(), LimitExceeded> {
-        let files = match Arc::try_unwrap(returned) {
-            Ok(files) => files.into_inner().transpose()?.unwrap_or_default(),
-            Err(shared) => {
-                let Some(files) = shared.get() else {
-                    return Ok(());
-                };
-                let mut copied = BTreeMap::new();
-                for (name, file) in files.as_ref().map_err(|error| *error)? {
-                    let size = file.bytes.prefix.len() as u64;
-                    let copy = ReturnedFile {
-                        written: file.written,
-                        charge: self.budget.charge_value_bytes(size)?,
-                        bytes: file.bytes.clone(),
-                    };
-                    copied.insert(name.clone(), copy);
-                }
-                copied
-            }
+    fn publish_job_files(&mut self, id: JobId, returned: &ReturnedFiles) -> Result<(), FatalError> {
+        let Some(stored) = returned.get() else {
+            return Ok(());
         };
-        self.keep_files(files, Some(id))
+        let finished: FinishedFiles<'_> = stored.read().map_err(|error| {
+            FatalError::Assertion(format!("job {id}'s files could not be read: {error}"))
+        })?;
+        let files = finished
+            .into_iter()
+            .map(|(name, FinishedFile { written, bytes })| {
+                let file = ReturnedFile {
+                    written,
+                    charge: self.budget.charge_value_bytes(bytes.held())?,
+                    bytes: bytes.into_owned(),
+                };
+                Ok((name, file))
+            })
+            .collect::<Result<Files, LimitExceeded>>()?;
+        self.keep_files(files, Some(id))?;
+        Ok(())
+    }
+
+    fn finished_files(&self) -> std::io::Result<Option<Stored>> {
+        let written = &self.jobs.written;
+        let files: FinishedFiles<'_> = written
+            .iter()
+            .filter_map(|(name, written)| {
+                let file = FinishedFile {
+                    written: *written,
+                    bytes: Cow::Borrowed(self.buffers.get(name)?),
+                };
+                Some((name.clone(), file))
+            })
+            .collect();
+        (!files.is_empty()).then(|| Stored::of(&files)).transpose()
     }
 
     fn take_written(&mut self, tree: &TreeContext) -> Result<Files, LimitExceeded> {
@@ -6495,6 +6604,12 @@ fn arithmetic(
 }
 
 #[cfg(test)]
+mod expansion_budget_tests;
+#[cfg(test)]
+mod long_match_tests;
+#[cfg(test)]
 mod nesting_tests;
+#[cfg(test)]
+mod retention_tests;
 #[cfg(test)]
 mod thread_tests;

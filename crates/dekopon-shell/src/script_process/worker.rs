@@ -9,9 +9,12 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::*;
 use crate::{
-    CapabilityDescription, CommandProposal, JobControl, interp,
-    interp::telemetry::{relay::RelayLayer, stage_read},
-    parser::parse_defining,
+    CapabilityDescription, CommandProposal, JobControl, JobProgress, interp,
+    interp::{
+        JobCopy, JobRan,
+        telemetry::{relay::RelayLayer, stage_read},
+    },
+    parser,
 };
 
 const SCRIPT_THREAD: ThreadName = ThreadName::new("sh-script");
@@ -115,16 +118,15 @@ impl Control {
 
     pub(super) fn jobs(
         &self,
-        bytes: u64,
-        request: &File,
-        spool: Option<&File>,
+        request: &Stored,
+        attached: Option<&File>,
     ) -> std::io::Result<(jobs::Served, Option<OwnedFd>)> {
         let message = Message::Jobs {
             span: current_span(),
-            bytes,
+            bytes: request.bytes,
         };
-        let files: Vec<_> = std::iter::once(request)
-            .chain(spool)
+        let files: Vec<_> = std::iter::once(&request.file)
+            .chain(attached)
             .map(|file| file.as_fd())
             .collect();
         match self.ask(&message, &files)? {
@@ -132,6 +134,36 @@ impl Control {
             Err(TooLarge { maximum }) => Err(std::io::Error::other(format!(
                 "a job request was over {maximum} bytes"
             ))),
+        }
+    }
+
+    fn surface(&self) -> Surface {
+        match self.ask(&Message::Copied, &[]) {
+            Ok(Ok((surface, _))) => surface,
+            Ok(Err(TooLarge { maximum })) => {
+                uncopied(&format!("its first message was over {maximum} bytes"))
+            }
+            Err(error) => uncopied(&error),
+        }
+    }
+
+    fn hand_back(&self, assets: Vec<u64>, files: Option<&Stored>) {
+        if assets.is_empty() && files.is_none() {
+            return;
+        }
+        let message = Message::HandBack {
+            assets,
+            files: files.map(|stored| stored.bytes),
+        };
+        let sending = files.map(|stored| stored.file.as_fd());
+        match self.ask::<()>(&message, sending.as_slice()) {
+            Ok(Ok(((), _))) => {}
+            Ok(Err(TooLarge { maximum })) => {
+                eprintln!("what a job hands back was over {maximum} bytes");
+            }
+            Err(error) => {
+                Streams::open_failed(&error);
+            }
         }
     }
 
@@ -238,24 +270,21 @@ fn gateway_gone(error: &ProtocolError) -> ! {
 
 struct Gateway {
     control: Arc<Control>,
-    participant: Option<String>,
-    granted: Vec<String>,
-    command_words: Vec<String>,
-    local_progress: bool,
+    surface: Surface,
     jobs: jobs::RemoteJobs,
 }
 
 impl CapabilityInvoker for Gateway {
     fn participant_handle(&self) -> Option<&str> {
-        self.participant.as_deref()
+        self.surface.participant.as_deref()
     }
 
     fn granted(&self) -> Vec<String> {
-        self.granted.clone()
+        self.surface.granted.clone()
     }
 
     fn command_words(&self) -> Vec<String> {
-        self.command_words.clone()
+        self.surface.command_words.clone()
     }
 
     fn command_word_help(&self) -> BTreeMap<String, String> {
@@ -288,7 +317,7 @@ impl CapabilityInvoker for Gateway {
     }
 
     fn has_local_progress(&self) -> bool {
-        self.local_progress
+        self.surface.local_progress
     }
 
     fn note(&self, text: &str, eta: Option<Duration>) {
@@ -408,7 +437,7 @@ fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), 
     let _reactor = runtime.enter();
     let mut incoming = framed(UnixStream::from(gateway))
         .map_err(|error| format!("could not watch the gateway's socket: {error}"))?;
-    let (start, _) = runtime
+    let (start, sent) = runtime
         .block_on(incoming.read_frame::<Start>(to_process()))
         .map_err(|error| format!("could not read the script: {}", error_chain(&error)))?;
     limit_memory(limit_allocator)?;
@@ -430,7 +459,7 @@ fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), 
         let first = Script {
             start,
             control: Arc::new(control),
-            stdin: None,
+            sent: sent.into_iter().next(),
         };
         let stop = first.control.stop.clone();
         let mut finished = first
@@ -509,7 +538,22 @@ fn lender(control: &Arc<Control>, kind: Borrowed) -> Lender {
 struct Script {
     start: Start,
     control: Arc<Control>,
-    stdin: Option<UnixStream>,
+    // A script's stdin, or a job's variables.
+    sent: Option<OwnedFd>,
+}
+
+enum Ready {
+    Script {
+        prev: Option<String>,
+        stdin: Option<UnixStream>,
+    },
+    Job(Box<JobCopy>),
+}
+
+// The gateway reads why from this process's stderr and has the script run the job itself.
+fn uncopied(cause: &dyn std::fmt::Display) -> ! {
+    eprintln!("this job's copy could not be taken: {cause}");
+    end_group()
 }
 
 impl Script {
@@ -518,18 +562,19 @@ impl Script {
         sockets: Vec<OwnedFd>,
         runtime: &Handle,
     ) -> std::io::Result<(Self, DescriptorStream)> {
-        let mut sockets = sockets.into_iter().map(UnixStream::from);
+        let mut sockets = sockets.into_iter();
         let socket = sockets
             .next()
+            .map(UnixStream::from)
             .ok_or_else(|| std::io::Error::other("it came without one"))?;
         let listening = framed(socket.try_clone()?)?;
         let control = Arc::new(Control::new(socket, runtime.clone())?);
-        let stdin = sockets.next();
+        let sent = sockets.next();
         Ok((
             Self {
                 start,
                 control,
-                stdin,
+                sent,
             },
             listening,
         ))
@@ -549,10 +594,7 @@ impl Script {
         let threads = threads.clone();
         let started = permit.spawn(scope, SCRIPT_THREAD, move || {
             let _done = done;
-            let relay = Arc::clone(&self.control);
-            let relayed = tracing_subscriber::registry()
-                .with(RelayLayer(move |event| relay.tell(&Message::Trace(event))));
-            tracing::subscriber::with_default(relayed, || self.interpret(threads));
+            self.interpret(threads);
         });
         match started {
             Ok(_joined_by_the_scope) => Ok(finished),
@@ -567,7 +609,7 @@ impl Script {
         let Self {
             start,
             control,
-            stdin,
+            sent,
         } = self;
         let mut tree = TreeContext::new(
             start.tree_limits,
@@ -583,30 +625,60 @@ impl Script {
         let budget = Budget::start_tree(start.limits, tree.clone())
             .read_by(start.audience)
             .through(Arc::clone(&control));
-        let stdin = stdin.map(|socket| PipeReader::from_timed_socket(socket, None, stage_read));
-        let exit = match parse_defining(&start.script) {
-            Ok((program, definitions)) => {
-                let gateway = Gateway {
-                    jobs: jobs::RemoteJobs::new(
-                        Arc::clone(&control),
-                        start.background,
-                        tree.clone(),
-                        definitions,
-                    ),
-                    control: Arc::clone(&control),
-                    participant: start.participant,
-                    granted: start.granted,
-                    command_words: start.command_words,
-                    local_progress: start.local_progress,
-                };
-                interp::execute(&program, start.prev.as_deref(), stdin, &gateway, budget).1
+        let (ready, surface) = match start.work {
+            Work::Script { prev, surface } => {
+                let stdin = sent.map(UnixStream::from);
+                (Ready::Script { prev, stdin }, surface)
             }
-            Err(error) => {
-                budget.output().push_fragment(&interp::syntax_error(error));
-                ExitCode::SYNTAX
+            Work::Job { part, variables } => {
+                let copy = copied(&start.script, part, variables, sent);
+                (Ready::Job(Box::new(copy)), control.surface())
             }
         };
+        let gateway = Gateway {
+            jobs: jobs::RemoteJobs::new(Arc::clone(&control), tree.clone()),
+            control: Arc::clone(&control),
+            surface,
+        };
+        // A job reads its copy before this, as nothing it traces can precede its first message.
+        let relay = Arc::clone(&control);
+        let relayed = tracing_subscriber::registry()
+            .with(RelayLayer(move |event| relay.tell(&Message::Trace(event))));
+        let exit = tracing::subscriber::with_default(relayed, || match ready {
+            Ready::Script { prev, stdin } => {
+                let stdin =
+                    stdin.map(|socket| PipeReader::from_timed_socket(socket, None, stage_read));
+                match parser::Script::parse(&start.script) {
+                    Ok(script) => {
+                        interp::execute(script, prev.as_deref(), stdin, &gateway, budget).1
+                    }
+                    Err(error) => {
+                        budget.output().push_fragment(&interp::syntax_error(error));
+                        ExitCode::SYNTAX
+                    }
+                }
+            }
+            Ready::Job(copy) => {
+                let progress = JobProgress::for_job(&tree, &budget.limits);
+                let JobRan {
+                    assets,
+                    files,
+                    exit_code,
+                    ..
+                } = copy.run(progress, &gateway, &budget);
+                control.hand_back(assets, files.as_ref());
+                exit_code
+            }
+        });
         control.tell(&Message::Return(tree.take_unused()));
         control.end(exit);
     }
+}
+
+fn copied(script: &str, part: JobPart, bytes: u64, sent: Option<OwnedFd>) -> JobCopy {
+    let Some(file) = sent else {
+        uncopied(&"it came without its variables");
+    };
+    JobCopy::take(script, part, &Stored::received((bytes, file)))
+        .unwrap_or_else(|error| uncopied(&error))
 }

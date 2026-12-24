@@ -4743,7 +4743,9 @@ impl StubJobs {
 fn run_job(seed: JobSeed, invoker: &dyn CapabilityInvoker) -> dekopon_shell::JobOutput {
     let tree = seed.tree().clone();
     Interpreter::new(Limits::default(), shell_threads())
-        .run_seed(seed, invoker, &tree)
+        .start_seed(seed, &tree)
+        .expect("the job takes its copy")
+        .run(invoker, &tree)
         .output
         .settle_job(|_| dekopon_shell::Kept::Spooled {
             id: "sample".into(),
@@ -5583,11 +5585,10 @@ fn a_job_seed_that_does_not_fit_its_tree_fails_before_running() {
                 max_value_bytes: 1024,
                 ..Limits::default()
             };
-            let outcome = Interpreter::new(limits, shell_threads()).run_seed(
-                seed,
-                &self.0,
-                &TreeContext::new(limits, CallBudget::new(1), shell_threads()),
-            );
+            let tree = TreeContext::new(limits, CallBudget::new(1), shell_threads());
+            let outcome = Interpreter::new(limits, shell_threads())
+                .start_seed(seed, &tree)?
+                .run(&self.0, &tree);
             assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
             assert!(
                 outcome.output.render().contains("1024 bytes"),

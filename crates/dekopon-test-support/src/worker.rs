@@ -1,7 +1,7 @@
-use std::{io::Write as _, os::unix::fs::PermissionsExt as _, process::ExitCode, sync::Once};
-
-use dekopon_process::{CallBudget, Limits, ShellThreads, TreeContext};
-use dekopon_shell::{CapabilityInvoker, Interpreter, ScriptOutcome};
+use std::{
+    io::Write as _, os::unix::fs::PermissionsExt as _, path::PathBuf, process::ExitCode,
+    sync::LazyLock,
+};
 
 // Each script starts a process, and a test has no program of its own to start for it, so its test
 // program is started again to run `serves_as_the_worker` alone.
@@ -28,8 +28,12 @@ pub fn serve_as_the_worker(limit_allocator: impl FnOnce(u64) -> Result<(), Strin
 }
 
 pub fn supply_worker() {
-    static WORKER: Once = Once::new();
-    WORKER.call_once(|| {
+    // A test may have supplied the program under test already, and that one stands.
+    let _supplied = dekopon_shell::set_worker_executable(worker_program());
+}
+
+pub fn worker_program() -> PathBuf {
+    static WORKER: LazyLock<PathBuf> = LazyLock::new(|| {
         let program = std::env::current_exe().expect("this program's path");
         let script = format!(
             "#!/bin/sh\nexec '{}' serves_as_the_worker --nocapture --test-threads=1\n",
@@ -44,32 +48,7 @@ pub fn supply_worker() {
             .expect("the worker is executable");
         let path = program.with_extension("worker");
         worker.persist(&path).expect("the worker is in place");
-        // A test may have supplied the program under test already, and that one stands.
-        let _supplied = dekopon_shell::set_worker_executable(path);
+        path
     });
-}
-
-// Runs a script in this process, as one that a background job's provider starts does.
-pub fn run_here(
-    script: &str,
-    limits: Limits,
-    threads: ShellThreads,
-    invoker: &dyn CapabilityInvoker,
-) -> ScriptOutcome {
-    let calls = CallBudget::new(limits.max_capability_calls);
-    let tree =
-        TreeContext::new(limits, calls, threads.clone()).with_cancel(invoker.cancel_signals());
-    let child = Interpreter::new(limits, threads).run_child(script, None, invoker, &tree);
-    let output = String::from_utf8_lossy(&child.output).into_owned();
-    ScriptOutcome {
-        output: output
-            .strip_suffix('\n')
-            .map(str::to_owned)
-            .unwrap_or(output),
-        exit_code: child.exit_code,
-        truncated: child.dropped_bytes != 0,
-        capability_calls: tree.calls().used(),
-        steps: tree.steps(),
-        whole: None,
-    }
+    WORKER.clone()
 }

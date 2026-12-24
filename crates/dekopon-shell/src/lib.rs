@@ -110,7 +110,7 @@ pub mod limits;
 mod script_process;
 mod window;
 pub use limits::{JobProgress, Kept, WholeOutput};
-pub use script_process::worker::run_script_process_if_requested;
+pub use script_process::{StartedSeed, worker::run_script_process_if_requested};
 pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
@@ -612,12 +612,10 @@ impl Interpreter {
         tree.tool_output = self.tool_output.clone();
         script_process::Script {
             text: script,
-            prev: None,
             invoker,
             budget: limits::Budget::start_tree(self.limits, tree),
-            background: true,
         }
-        .run()
+        .run(None)
     }
 
     pub fn run_child(
@@ -627,34 +625,22 @@ impl Interpreter {
         invoker: &dyn CapabilityInvoker,
         tree: &TreeContext,
     ) -> ChildOutcome {
-        let stdin = stdin.map(|ChildStdin(reader)| reader);
-        let budget =
-            limits::Budget::start_tree(self.limits, tree.clone()).read_by(limits::Audience::Child);
-        match &tree.process {
-            Some(process) => {
-                let child = script_process::Script {
-                    text: script,
-                    prev: None,
-                    invoker,
-                    budget,
-                    background: true,
-                };
-                let (output, exit_code) =
-                    child.joining(process, stdin.and_then(pipe::PipeReader::into_socket));
-                output.into_child(exit_code)
-            }
-            // A background job's own scripts still run beside it, in the gateway.
-            None => interp::run_child(script, stdin, invoker, budget),
-        }
+        let child = script_process::Script {
+            text: script,
+            invoker,
+            budget: limits::Budget::start_tree(self.limits, tree.clone())
+                .read_by(limits::Audience::Child),
+        };
+        let stdin = stdin.and_then(|ChildStdin(reader)| reader.into_socket());
+        let (output, exit_code) = match &tree.process {
+            Some(process) => child.joining(process, stdin),
+            None => child.in_a_process(None, stdin),
+        };
+        output.into_child(exit_code)
     }
 
-    pub fn run_seed(
-        &self,
-        seed: JobSeed,
-        invoker: &dyn CapabilityInvoker,
-        tree: &TreeContext,
-    ) -> SeedOutcome {
-        interp::run_seed(seed, invoker, self.limits, tree)
+    pub fn start_seed(&self, seed: JobSeed, tree: &TreeContext) -> Result<StartedSeed, JobRefusal> {
+        StartedSeed::new(seed, self.limits, tree)
     }
 
     pub fn run_probe(
@@ -684,12 +670,10 @@ impl Interpreter {
         tree.tool_output = self.tool_output.clone();
         script_process::Script {
             text: script,
-            prev,
             invoker,
             budget: limits::Budget::start_tree(limits, tree).read_by(limits::Audience::Internal),
-            background: false,
         }
-        .run()
+        .run(prev)
     }
 }
 
@@ -757,9 +741,38 @@ pub(crate) mod in_place {
             invoker: &dyn CapabilityInvoker,
             tree: &TreeContext,
         ) -> SeedOutcome {
-            self.0.run_seed(seed, invoker, tree)
+            let budget = Budget::start_tree(self.0.limits, tree.clone());
+            let progress = seed.progress();
+            let ran = interp::JobCopy::take(&seed.script, seed.part, &seed.variables)
+                .unwrap()
+                .run(progress, invoker, &budget);
+            if let (Some(stored), Some(held)) = (ran.files, seed.files.upgrade()) {
+                held.get_or_init(|| stored);
+            }
+            SeedOutcome {
+                assets: ran.assets,
+                exit_code: ran.exit_code,
+                output: ran.output,
+            }
         }
     }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
+
+#[cfg(test)]
+#[test]
+fn serves_as_the_worker() {
+    if let Some(code) = run_jq_worker_if_requested() {
+        std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn supply_jq_worker() {
+    let _already_set = set_worker_executable(dekopon_test_support::worker_program());
 }
 
 #[cfg(test)]

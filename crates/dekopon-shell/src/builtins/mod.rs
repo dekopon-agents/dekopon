@@ -233,6 +233,8 @@ Little gained on quick reads. Putting `a; b` in one script saves more than runni
 because each extra step costs more than a read.
 Costs: jobs share this turn's capability calls, and all chats share the slots. With no slot free the
 job runs in the foreground: same output, no time saved. It ends with the script and sends no notice.
+Each job has 256 MiB of its own. One that needs more, is killed or runs out of time ends alone, and
+--result still shows what it printed.
 A background job you don't wait for keeps running after your reply, with the same permissions and only the calls
 that are left. Its output starts another turn for you.
 In a watch's script or a digest, jobs can only read, and any still running when it ends are stopped.";

@@ -64,20 +64,33 @@ impl Definitions {
     }
 }
 
-#[cfg(test)]
-pub fn parse(source: &str) -> Result<Program, ParseError> {
-    parse_defining(source).map(|(program, _)| program)
+#[derive(Debug, Default)]
+pub(crate) struct Script {
+    pub(crate) text: Arc<str>,
+    pub(crate) program: Program,
+    pub(crate) definitions: Definitions,
 }
 
-pub(crate) fn parse_defining(source: &str) -> Result<(Program, Definitions), ParseError> {
-    #[cfg(test)]
-    {
-        SUBSTITUTION_PARSES.set(0);
-        crate::lexer::VISITS.set(0);
+impl Script {
+    pub(crate) fn parse(text: &str) -> Result<Self, ParseError> {
+        #[cfg(test)]
+        {
+            SUBSTITUTION_PARSES.set(0);
+            crate::lexer::VISITS.set(0);
+        }
+        let definitions = RefCell::default();
+        let program = parse_nested(text, Depth::top(&definitions), 1)?;
+        Ok(Self {
+            text: text.into(),
+            program,
+            definitions: definitions.into_inner(),
+        })
     }
-    let definitions = RefCell::default();
-    let program = parse_nested(source, Depth::top(&definitions), 1)?;
-    Ok((program, definitions.into_inner()))
+}
+
+#[cfg(test)]
+pub fn parse(source: &str) -> Result<Program, ParseError> {
+    Script::parse(source).map(|script| script.program)
 }
 
 fn parse_nested(source: &str, depth: Depth<'_>, start_line: usize) -> Result<Program, ParseError> {

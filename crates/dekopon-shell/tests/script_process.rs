@@ -12,10 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dekopon_process::{CallBudget, CancelSignal, ExitCode, Limits, TreeContext};
+use dekopon_process::{CallBudget, CancelSignal, ExitCode, JobId, JobSummary, Limits, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, Interpreter,
-    ProbeRun, RunCall, RunResult, ScriptOutcome, Streams,
+    JobControl, JobRefusal, JobSeed, JobWait, ProbeRun, RunCall, RunResult, ScriptOutcome,
+    StartedSeed, Streams,
 };
 use parking_lot::Mutex;
 use tracing::{field::Visit, span};
@@ -37,9 +38,38 @@ struct Provider {
     notes: Mutex<Vec<(String, Option<Duration>)>>,
     sizes: Mutex<Vec<usize>>,
     dropped: Mutex<Vec<u64>>,
+    waiting: Option<WaitingJob>,
+}
+
+// Keeps a job's process until its test runs it.
+#[derive(Default)]
+struct WaitingJob(Mutex<Option<StartedSeed>>);
+
+impl JobControl for WaitingJob {
+    fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
+        let tree = seed.tree().clone();
+        *self.0.lock() = Some(interpreter(*tree.limits()).start_seed(seed, &tree)?);
+        Ok(JobId::new(1))
+    }
+
+    fn list(&self) -> Vec<JobSummary> {
+        Vec::new()
+    }
+
+    fn wait(&self, ids: &[JobId], _: &dyn Fn() -> bool) -> Vec<Result<JobWait, JobRefusal>> {
+        ids.iter().map(|_| Ok(JobWait::Interrupted)).collect()
+    }
+
+    fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
+        Err(JobRefusal::NotYours(id))
+    }
 }
 
 impl CapabilityInvoker for Provider {
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        self.waiting.as_ref().map(|jobs| jobs as &dyn JobControl)
+    }
+
     fn cancel_signals(&self) -> Vec<CancelSignal> {
         self.cancelled.clone()
     }
@@ -687,6 +717,53 @@ fn a_process_that_ignores_a_stop_is_killed_and_the_gateway_says_the_script_ended
             "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+    });
+}
+
+fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
+    let provider = Provider {
+        waiting: Some(WaitingJob::default()),
+        ..Provider::default()
+    };
+    let limits = Limits {
+        max_steps: u64::MAX,
+        max_value_bytes: u64::MAX,
+        ..Limits::default()
+    };
+    let outcome = interpreter(limits).run(&format!("{script} &"), &provider);
+    assert_eq!(outcome.output, "[1]");
+    let tree = TreeContext::new(limits, CallBudget::new(9), shell_threads());
+    let waiting = provider.waiting.as_ref().unwrap();
+    let job = waiting.0.lock().take().unwrap();
+    (provider, job, tree)
+}
+
+#[test]
+fn a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop() {
+    let name = "a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop";
+    alone(name, || {
+        let (provider, job, tree) = job_of("{ echo said; own-script 'hold'; }");
+        let (stop, signal) = CancelSignal::pair();
+        let tree = tree.with_cancel(vec![signal]);
+        let (outcome, took) = std::thread::scope(|scope| {
+            let running = scope.spawn(|| job.run(&provider, &tree));
+            within(|| provider.sizes.lock().len() == 2);
+            let [process] = processes(0, std::process::id())[..] else {
+                panic!("one process for the job and the script in it");
+            };
+            let process = rustix::process::Pid::from_raw(process.try_into().unwrap()).unwrap();
+            rustix::process::kill_process(process, rustix::process::Signal::STOP).unwrap();
+            let asked = Instant::now();
+            stop.cancel();
+            (running.join().unwrap(), asked.elapsed())
+        });
+        assert_eq!(processes(0, std::process::id()), [] as [u32; 0]);
+        assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
+        assert_eq!(
+            outcome.output.render(),
+            "said\nprobe.upper: completed\ndekopon-shell: script cancelled"
+        );
         assert!(took >= Duration::from_secs(1), "{took:?}");
     });
 }

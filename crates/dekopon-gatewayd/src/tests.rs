@@ -119,6 +119,8 @@ mod github_webhook;
 mod group_turns;
 mod help;
 mod history_replay;
+#[path = "tests/job_processes.rs"]
+mod job_processes;
 mod job_turn_liveness;
 #[path = "tests/jobs_burn_in.rs"]
 mod jobs_burn_in;

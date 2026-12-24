@@ -42,7 +42,7 @@ pub use transcripts::{
     CODEX_RESPONSES_TOOL_CALL, CODEX_RESPONSES_TWO_DELTAS, OPENAI_CHAT_COMPLETIONS_TOOL_CALL,
     OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,
 };
-pub use worker::{run_here, serve_as_the_worker, supply_worker};
+pub use worker::{serve_as_the_worker, supply_worker, worker_program};
 
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
