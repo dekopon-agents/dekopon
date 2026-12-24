@@ -21,7 +21,7 @@ For each limit, raise for wiggle room, lower to tighten the leash.
 For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`. The default
 `maxTokens` uses the field Ollama accepts.
 
-`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime. It grants no permission.
+`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime.
 Nested jobs inherit their root deadline and share its budgets.
 
 ## Configure chat actions

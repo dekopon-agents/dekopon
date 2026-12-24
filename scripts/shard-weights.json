@@ -8,7 +8,7 @@
   "dekopon-broker-host:test:component_memo:crates/dekopon-broker-host/tests/component_memo.rs": 7.28,
   "dekopon-broker-host:test:component_memo_disabled:crates/dekopon-broker-host/tests/component_memo_disabled.rs": 0.87,
   "dekopon-broker-host:test:derivation:crates/dekopon-broker-host/tests/derivation.rs": 0.02,
-  "dekopon-broker-host:test:held_commit:crates/dekopon-broker-host/tests/held_commit.rs": 1.05,
+  "dekopon-broker-host:test:workspace_commit:crates/dekopon-broker-host/tests/workspace_commit.rs": 1.05,
   "dekopon-broker-host:test:host:crates/dekopon-broker-host/tests/host.rs": 14.08,
   "dekopon-broker-host:test:integration:crates/dekopon-broker-host/tests/integration/main.rs": 2.77,
   "dekopon-broker-host:test:spans:crates/dekopon-broker-host/tests/spans.rs": 14.8,

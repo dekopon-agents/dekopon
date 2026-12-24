@@ -1914,11 +1914,6 @@ impl WorkspaceSession {
         }
     }
 
-    #[must_use]
-    pub fn has_commits(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
     // All or none on error only: a crash between renames leaves the earlier ones published.
     pub fn finish(mut self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
         self.roots.lock().closed = true;

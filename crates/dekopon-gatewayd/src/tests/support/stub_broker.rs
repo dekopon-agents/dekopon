@@ -100,14 +100,6 @@ pub(crate) async fn stub_broker_assets(
     stub_with_host_actions(directory, responses, &[]).await
 }
 
-pub(crate) const FIXTURE_JOB_ACTIONS: &[&str] = &[
-    "gateway-actions.start-job",
-    "gateway-actions.start-read-only-probe-job",
-    "gateway-actions.list-jobs",
-    "gateway-actions.wait-jobs",
-    "gateway-actions.cancel-job",
-];
-
 pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.schedule-wake",
     "gateway-actions.watch",

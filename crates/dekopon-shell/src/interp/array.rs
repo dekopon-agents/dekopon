@@ -1,9 +1,11 @@
 use dekopon_process::{LimitExceeded, RetainedBytes};
 
 use super::{
-    Budget, CommandFailure, Evaluator, ExpansionOutput, FatalError, ListItem, Number, RetainedText,
-    VALUE_NODE_BYTES, Word, grow_charge, parse_subscript, refund_charge, text_bytes,
+    ArithExpr, Budget, CommandFailure, Evaluator, ExpansionOutput, FatalError, ListItem, Number,
+    RetainedText, VALUE_NODE_BYTES, Value, Word, grow_charge, is_variable_name, parse_subscript,
+    refund_charge, text_bytes,
 };
+use crate::ast::ArithNode;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Binding {
@@ -63,6 +65,59 @@ struct Write {
     append: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TextAccess {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TextIndex<'a> {
+    variable: &'a str,
+    subscript: &'a str,
+    expression: &'a ArithExpr,
+    access: TextAccess,
+}
+
+impl TextIndex<'_> {
+    pub(super) fn refusal(self, unset: &str) -> CommandFailure {
+        let Self {
+            variable,
+            subscript,
+            expression,
+            access,
+        } = self;
+        let key = subscript.trim();
+        let (read, write) = if is_variable_name(key) {
+            (format!(".{key}"), format!(".{key}"))
+        } else {
+            let path = format!(".[{}]", Value::from(key));
+            (format!("'{path}'"), path)
+        };
+        let (effect, advice) = match access {
+            TextAccess::Read => (
+                "give",
+                format!("To read a JSON field: echo \"${variable}\" | jq -r {read}"),
+            ),
+            TextAccess::Write => (
+                "change",
+                format!(
+                    "To set a JSON field: {variable}=$(echo \"${variable}\" | jq '{write} = \"value\"')"
+                ),
+            ),
+        };
+        // A sum can land on another index; a lone unset name is always index 0, the whole text.
+        let effect = if matches!(expression.node(), ArithNode::Variable(_)) {
+            format!(", so this would {effect} all of {variable}")
+        } else {
+            String::new()
+        };
+        CommandFailure::Fatal(FatalError::Assertion(format!(
+            "{variable}[{key}]: {variable} holds text, not an array, and {unset} isn't set{effect}. {advice}"
+        )))
+    }
+}
+
 fn bad_subscript(name: &str, text: impl std::fmt::Display) -> CommandFailure {
     CommandFailure::Fatal(FatalError::Assertion(format!(
         "{name}[{text}]: bad array subscript"
@@ -83,7 +138,12 @@ pub(super) fn resolve(name: &str, index: i64, length: usize) -> Result<usize, Co
 }
 
 impl Evaluator<'_> {
-    pub(super) fn subscript(&mut self, name: &str, word: &Word) -> Result<i64, CommandFailure> {
+    pub(super) fn subscript(
+        &mut self,
+        name: &str,
+        word: &Word,
+        on_text: Option<TextAccess>,
+    ) -> Result<i64, CommandFailure> {
         let mark = self.expansion_charges.len();
         let fields = self.expand_word_with(word, ExpansionOutput::Legacy)?;
         let text = self.join_expanded(mark, fields)?;
@@ -97,7 +157,16 @@ impl Evaluator<'_> {
                 error.reason()
             )))
         })?;
-        match self.evaluate_arithmetic(&expression)? {
+        let text_index = match (self.binding(name), on_text) {
+            (Some(Binding::Scalar(_)), Some(access)) => Some(TextIndex {
+                variable: name,
+                subscript: &text,
+                expression: &expression,
+                access,
+            }),
+            (Some(Binding::Scalar(_)), None) | (Some(Binding::Indexed(_)) | None, _) => None,
+        };
+        match self.evaluate_arithmetic_with(&expression, text_index)? {
             Number::Integer(index) => Ok(index),
             Number::Float(_) => Err(CommandFailure::Fatal(FatalError::Unsupported(format!(
                 "{name}[{text}]: an array subscript must be a whole number"
@@ -111,8 +180,9 @@ impl Evaluator<'_> {
         subscript: &Word,
         word: &Word,
         append: bool,
+        on_text: Option<TextAccess>,
     ) -> Result<Write, CommandFailure> {
-        let index = self.subscript(name, subscript)?;
+        let index = self.subscript(name, subscript, on_text)?;
         let RetainedText { text, retained } = self.expanded_assignment(word)?;
         self.expansion_charges.extend(retained);
         Ok(Write {
@@ -130,7 +200,7 @@ impl Evaluator<'_> {
         append: bool,
     ) -> Result<(), CommandFailure> {
         let mark = self.expansion_charges.len();
-        let write = self.element(name, subscript, word, append)?;
+        let write = self.element(name, subscript, word, append, Some(TextAccess::Write))?;
         self.expansion_charges.truncate(mark);
         self.write_array(name, [write], true)
     }
@@ -164,7 +234,7 @@ impl Evaluator<'_> {
                     value,
                     append,
                 } => {
-                    writes.push(self.element(name, subscript, value, *append)?);
+                    writes.push(self.element(name, subscript, value, *append, None)?);
                 }
             }
         }

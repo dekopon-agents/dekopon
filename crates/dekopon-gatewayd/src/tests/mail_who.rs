@@ -552,7 +552,7 @@ async fn a_mail_servers_recipients_in_the_body_are_listed_as_a_send_reaches_them
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_about_another_providers_capability_is_refused_without_saying_it_exists() {
     let rig = Rig::new(Some(SAME), &policy(ANYONE, "")).await;
-    for capability in ["gateway-actions.start-job", "nobody.has-this"] {
+    for capability in ["gateway-actions.ask", "nobody.has-this"] {
         assert_eq!(
             rig.ask(&rig.question(Store::Gateway, capability)).await,
             (

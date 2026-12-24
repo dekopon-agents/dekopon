@@ -13,8 +13,8 @@ use std::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker::{
-    BrokerBuildError, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial, SecretResolutionError,
-    SecretResolver, SecretUseBinding,
+    BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial,
+    SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrantError};
 use dekopon_concurrency::{OffloadTrace, offload};
@@ -55,6 +55,7 @@ use crate::github_app::{
     Installation,
 };
 
+use crate::secret_lints::Finding;
 use crate::token_issuer::{Issuer, JwtSource, SignedJwtConfigError};
 
 pub(crate) mod chatgpt;
@@ -87,14 +88,24 @@ pub(crate) enum RefreshError {
     #[error("the credential's authorization is gone and must be renewed by an operator")]
     ReauthorizationRequired,
     #[error("the credential could not be refreshed ({category})")]
-    Unavailable { category: &'static str },
+    Unavailable {
+        category: &'static str,
+        failure: LoginFailure,
+    },
 }
 
 impl RefreshError {
     const fn category(self) -> &'static str {
         match self {
             Self::ReauthorizationRequired => "reauthorization-required",
-            Self::Unavailable { category } => category,
+            Self::Unavailable { category, .. } => category,
+        }
+    }
+
+    const fn failure(self) -> LoginFailure {
+        match self {
+            Self::ReauthorizationRequired => LoginFailure::Permanent,
+            Self::Unavailable { failure, .. } => failure,
         }
     }
 }
@@ -461,11 +472,13 @@ impl Minted {
                     .await
                     .map_err(|error| RefreshError::Unavailable {
                         category: error.category(),
+                        failure: LoginFailure::Permanent,
                     })?;
                 Ok(SecretMaterial::control(key, Arc::clone(&source.operations)))
             }
             Self::SignedJwt(Issuer::Persona(_)) => Err(RefreshError::Unavailable {
                 category: "vm-precondition-required",
+                failure: LoginFailure::Permanent,
             }),
         }
     }
@@ -569,35 +582,43 @@ impl ScheduledCatalog {
             return;
         };
         for (drn, entry) in &resolver.entries {
-            if let SecretSource::OAuth2Refresh { record_path, .. } = &entry.source {
+            if let SecretSource::OAuth2Refresh {
+                record_path,
+                seed_path,
+                ..
+            } = &entry.source
+            {
                 let invalid = Arc::clone(entry.record_invalid.get_or_init(Arc::default));
                 let path = record_path.clone();
+                let seed_path = seed_path.clone();
                 let credential = drn.clone();
                 let uid = resolver.expected_uid;
                 let generation = generation.map(str::to_owned);
                 let trace = OffloadTrace::capture(None);
                 if let Err(error) = offload(move || {
-                    trace.in_scope(|| match oauth2::inspect_boot(&path, uid, &credential) {
-                        oauth2::RecordInspection::Valid => {
-                            if let Some(generation) = generation
-                                && invalid.swap(false, Ordering::Relaxed)
-                            {
-                                let digest: String = Sha256::digest(credential.as_str())
-                                    .iter()
-                                    .map(|byte| format!("{byte:02x}"))
-                                    .collect();
-                                tracing::info!(
-                                    event = "broker_credential_record_recovered",
-                                    generation.digest = generation,
-                                    credential.digest = %digest,
-                                    "broker.credential.record.recovered"
-                                );
+                    trace.in_scope(|| {
+                        match oauth2::inspect_boot(&path, seed_path.as_deref(), uid, &credential) {
+                            oauth2::RecordInspection::Valid => {
+                                if let Some(generation) = generation
+                                    && invalid.swap(false, Ordering::Relaxed)
+                                {
+                                    let digest: String = Sha256::digest(credential.as_str())
+                                        .iter()
+                                        .map(|byte| format!("{byte:02x}"))
+                                        .collect();
+                                    tracing::info!(
+                                        event = "broker_credential_record_recovered",
+                                        generation.digest = generation,
+                                        credential.digest = %digest,
+                                        "broker.credential.record.recovered"
+                                    );
+                                }
                             }
+                            oauth2::RecordInspection::Invalid => {
+                                invalid.store(true, Ordering::Relaxed);
+                            }
+                            oauth2::RecordInspection::Missing => {}
                         }
-                        oauth2::RecordInspection::Invalid => {
-                            invalid.store(true, Ordering::Relaxed);
-                        }
-                        oauth2::RecordInspection::Missing => {}
                     });
                 })
                 .await
@@ -761,6 +782,7 @@ impl SecretResolver for MapResolver {
                         event: "secret_source_resolution_failed",
                         class: error.category(),
                         error: &error,
+                        secret = %secret,
                         source_kind = "signed-jwt"
                     );
                     error.vm_failure()
@@ -777,15 +799,16 @@ impl SecretResolver for MapResolver {
         &self,
         profile: &SecretDrn,
     ) -> Result<dekopon_broker::EgressProfileMaterial, SecretResolutionError> {
-        let entry = self.entries.get(profile).ok_or(SecretResolutionError {
-            category: "missing",
-        })?;
+        let entry = self
+            .entries
+            .get(profile)
+            .ok_or(SecretResolutionError::permanent("missing"))?;
         let source = match entry.minted.as_deref() {
             Some(Minted::Chatgpt(source)) => source,
             Some(Minted::GithubApp(_) | Minted::SignedJwt(_)) | None => {
-                return Err(SecretResolutionError {
-                    category: "egress-profile-unsupported",
-                });
+                return Err(SecretResolutionError::permanent(
+                    "egress-profile-unsupported",
+                ));
             }
         };
         let token = source.pushed_token().await.map_err(|error| {
@@ -793,10 +816,12 @@ impl SecretResolver for MapResolver {
                 event: "secret_source_resolution_failed",
                 class: error.category(),
                 error: &error,
+                secret = %profile,
                 source_kind = "chatgpt-subscription"
             );
             SecretResolutionError {
                 category: error.category(),
+                failure: error.failure(),
             }
         })?;
         Ok(dekopon_broker::EgressProfileMaterial {
@@ -807,9 +832,7 @@ impl SecretResolver for MapResolver {
 
     async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
         let Some(entry) = self.entries.get(secret) else {
-            return Err(SecretResolutionError {
-                category: "missing",
-            });
+            return Err(SecretResolutionError::permanent("missing"));
         };
         let span = match &entry.source {
             SecretSource::OAuth2Refresh { .. } => tracing::info_span!(
@@ -844,10 +867,12 @@ impl SecretResolver for MapResolver {
                     event: "secret_source_resolution_failed",
                     class: error.category(),
                     error: &error,
+                    secret = %secret,
                     source_kind = entry.source.kind()
                 );
                 SecretResolutionError {
                     category: error.category(),
+                    failure: error.failure(),
                 }
             });
         }
@@ -860,10 +885,12 @@ impl SecretResolver for MapResolver {
                     event: "secret_source_resolution_failed",
                     class: error.category(),
                     error: &error,
+                    secret = %secret,
                     source_kind = entry.source.kind()
                 );
                 SecretResolutionError {
                     category: error.category(),
+                    failure: error.failure(),
                 }
             })?;
         project(bytes, &entry.projection)
@@ -873,10 +900,12 @@ impl SecretResolver for MapResolver {
                     event: "secret_projection_failed",
                     class: error.category(),
                     error: &error,
+                    secret = %secret,
                     source_kind = entry.source.kind()
                 );
                 SecretResolutionError {
                     category: error.category(),
+                    failure: error.failure(),
                 }
             })
     }
@@ -1927,7 +1956,7 @@ async fn load_with_bytes_resolving(
 ) -> Result<LoadedMap, SecretMapError> {
     let bytes = read_map_bytes(path, expected_uid, resolve).await?;
     let file = decode_map::<SecretMapFile>(path, &bytes)?;
-    let lints = lint_entries(&file.secrets, expected_uid).await;
+    let LocalFindings { unusable, warnings } = local_findings(&file.secrets, expected_uid).await;
     let validated = validate_map(file, path, expected_uid).await?;
     Ok(LoadedMap {
         catalog: validated.catalog,
@@ -1935,20 +1964,40 @@ async fn load_with_bytes_resolving(
         scheduled: validated.scheduled,
         chatgpt: validated.chatgpt,
         minted_digest: validated.minted_digest,
-        lints,
+        lints: unusable
+            .iter()
+            .map(ToString::to_string)
+            .chain(warnings)
+            .collect(),
     })
 }
 
-async fn lint_entries(entries: &[SecretEntry], uid: u32) -> Vec<String> {
-    let mut warnings = Vec::new();
+#[derive(Default)]
+struct LocalFindings {
+    unusable: Vec<SecretMapError>,
+    warnings: Vec<String>,
+}
+
+async fn local_findings(entries: &[SecretEntry], uid: u32) -> LocalFindings {
+    let mut findings = LocalFindings::default();
     for entry in entries {
-        let bytes = match &entry.source {
+        let (field, path, bytes) = match &entry.source {
             SecretSource::SecureFile { path } => {
-                read_private_file(path, uid, HARD_MAX_SOURCE_RESPONSE_BYTES).await
+                let bytes = match validate_absolute(path) {
+                    Ok(()) => read_private_file(path, uid, HARD_MAX_SOURCE_RESPONSE_BYTES)
+                        .await
+                        .map_err(MaterialError::from),
+                    Err(problem) => Err(MaterialError::Config(problem)),
+                };
+                ("secureFile", path.clone(), bytes)
             }
-            SecretSource::KubernetesProjection { root, key, .. } => {
-                read_kubernetes_projection(root, key).await
-            }
+            SecretSource::KubernetesProjection { root, key, .. } => (
+                "kubernetesProjection",
+                root.join(key),
+                read_kubernetes_projection(root, key)
+                    .await
+                    .map_err(MaterialError::from),
+            ),
             SecretSource::OnePasswordConnect { .. }
             | SecretSource::VaultKv1 { .. }
             | SecretSource::VaultKv2 { .. }
@@ -1963,7 +2012,25 @@ async fn lint_entries(entries: &[SecretEntry], uid: u32) -> Vec<String> {
             | SecretSource::GithubApp { .. }
             | SecretSource::SignedJwt(_) => continue,
         };
-        let Ok(bytes) = bytes else { continue };
+        let mut unusable = |reason| {
+            findings.unusable.push(SecretMapError::Material {
+                drn: entry.drn.clone(),
+                field,
+                path: path.clone(),
+                reason,
+            });
+        };
+        let material = bytes.and_then(|bytes| match entry.projection.pointer_problems().next() {
+            Some(problem) => Err(MaterialError::Config(problem)),
+            None => Ok(project(bytes, &entry.projection)?),
+        });
+        let material = match material {
+            Ok(material) => material,
+            Err(error) => {
+                unusable(dekopon_core::error_chain(&error));
+                continue;
+            }
+        };
         let capabilities = entry
             .bindings
             .iter()
@@ -1972,11 +2039,17 @@ async fn lint_entries(entries: &[SecretEntry], uid: u32) -> Vec<String> {
         let view = crate::secret_lints::SecretView {
             drn: &entry.drn,
             capabilities: &capabilities,
-            bytes: &bytes,
+            sinks: entry.bindings.iter().map(|binding| binding.sink).collect(),
+            bytes: &material,
         };
-        warnings.extend(crate::secret_lints::run(&view));
+        for finding in crate::secret_lints::run(&view) {
+            match finding {
+                Finding::Unusable(reason) => unusable(reason),
+                Finding::Warning(warning) => findings.warnings.push(warning),
+            }
+        }
     }
-    warnings
+    findings
 }
 
 pub(crate) async fn load_shapes(
@@ -1992,8 +2065,10 @@ pub(crate) async fn load_shapes(
         decode_map::<SecretMapFile<SourceShape>>(path, &bytes)?.secrets
     } else {
         let secrets = decode_map::<SecretMapFile>(path, &bytes)?.secrets;
-        if material_problems.is_some() {
-            lints.extend(lint_entries(&secrets, expected_uid).await);
+        if let Some(problems) = material_problems.as_deref_mut() {
+            let found = local_findings(&secrets, expected_uid).await;
+            problems.extend(found.unusable);
+            lints.extend(found.warnings);
         }
         secrets.into_iter().map(SecretEntry::shape).collect()
     };
@@ -2039,8 +2114,7 @@ pub(crate) async fn load_shapes(
         );
         if let (Some(problems), SourceShape::Resolved(source)) =
             (material_problems.as_deref_mut(), entry.source)
-            && let Err(error) =
-                check_material(entry.drn, source, &entry.projection, expected_uid).await
+            && let Err(error) = check_material(entry.drn, source, expected_uid).await
         {
             problems.push(error);
         }
@@ -2069,7 +2143,6 @@ fn entry_count_problem<S>(secrets: &[SecretEntry<S>]) -> Option<String> {
 async fn check_material(
     drn: SecretDrn,
     source: SecretSource,
-    projection: &Projection,
     uid: u32,
 ) -> Result<(), SecretMapError> {
     let failure = |field, path, reason: MaterialError| SecretMapError::Material {
@@ -2079,9 +2152,21 @@ async fn check_material(
         reason: dekopon_core::error_chain(&reason),
     };
     match source {
-        SecretSource::SecureFile { path } => check_secure_file(&path, projection, uid)
-            .await
-            .map_err(|reason| failure("secureFile", path, reason)),
+        SecretSource::OAuth2Refresh {
+            record_path,
+            seed_path,
+            ..
+        } => {
+            let seed = oauth2::read_seed(seed_path.as_deref(), uid)
+                .await
+                .map_err(|reason| {
+                    let path = seed_path.unwrap_or_default();
+                    failure("seedPath", path, reason.into())
+                })?;
+            oauth2::check_record(&record_path, seed.as_ref(), uid)
+                .await
+                .map_err(|reason| failure("recordPath", record_path, reason))
+        }
         SecretSource::GithubApp { private_key, .. } => check_github_app_key(&private_key, uid)
             .await
             .map_err(|reason| failure("privateKey", private_key, reason)),
@@ -2102,7 +2187,35 @@ async fn check_material(
                         .collect(),
                 })
         }
-        SecretSource::KubernetesProjection { .. }
+        SecretSource::ChatgptSubscription { auth_file } => {
+            validate_absolute(&auth_file).map_err(|problem| {
+                failure(
+                    "authFile",
+                    auth_file.clone(),
+                    MaterialError::Config(problem),
+                )
+            })?;
+            let credential = drn.clone();
+            let path = auth_file.clone();
+            offload(move || chatgpt::ChatGptSubscription::open(&credential, &path, uid))
+                .await
+                .map_err(|error| failure("authFile", auth_file, MaterialError::Task(error.into())))?
+                .map(drop)
+                .map_err(|problem| SecretMapError::Validation {
+                    problems: vec![problem],
+                })
+        }
+        SecretSource::KubernetesTokenRequest {
+            bootstrap_root,
+            ca_key,
+            timeout_ms,
+            ..
+        } => kubernetes_client(&bootstrap_root, &ca_key, Duration::from_millis(timeout_ms))
+            .await
+            .map(drop)
+            .map_err(|reason| failure("caKey", bootstrap_root.join(&ca_key), reason.into())),
+        SecretSource::SecureFile { .. }
+        | SecretSource::KubernetesProjection { .. }
         | SecretSource::OnePasswordConnect { .. }
         | SecretSource::VaultKv1 { .. }
         | SecretSource::VaultKv2 { .. }
@@ -2110,10 +2223,7 @@ async fn check_material(
         | SecretSource::AwsSsmParameter { .. }
         | SecretSource::GcpSecretManager { .. }
         | SecretSource::AzureKeyVault { .. }
-        | SecretSource::KubernetesApi { .. }
-        | SecretSource::KubernetesTokenRequest { .. }
-        | SecretSource::OAuth2Refresh { .. }
-        | SecretSource::ChatgptSubscription { .. } => Ok(()),
+        | SecretSource::KubernetesApi { .. } => Ok(()),
     }
 }
 
@@ -2127,22 +2237,8 @@ enum MaterialError {
     File(#[from] FileHygieneError),
     #[error(transparent)]
     Key(#[from] GithubAppError),
-    #[error("private key validation {0}")]
+    #[error("validation {0}")]
     Task(#[from] dekopon_core::TaskOutcome),
-}
-
-async fn check_secure_file(
-    path: &Path,
-    projection: &Projection,
-    uid: u32,
-) -> Result<(), MaterialError> {
-    validate_absolute(path).map_err(MaterialError::Config)?;
-    let bytes = read_private_file(path, uid, HARD_MAX_SOURCE_RESPONSE_BYTES).await?;
-    if let Some(problem) = projection.pointer_problems().next() {
-        return Err(MaterialError::Config(problem));
-    }
-    project(bytes, projection)?;
-    Ok(())
 }
 
 async fn check_github_app_key(path: &Path, uid: u32) -> Result<(), MaterialError> {
@@ -2988,7 +3084,7 @@ async fn read_private_file(path: &Path, uid: u32, maximum: usize) -> Result<Vec<
     .map_err(|join| classified(SourceError::Internal, &join))?
     .map_err(|error| {
         let mapped = match error {
-            FileHygieneError::Io { .. } => SourceError::Io,
+            FileHygieneError::Io { ref source, .. } => unread(source),
             FileHygieneError::TooLarge { .. } => SourceError::TooLarge,
             _ => SourceError::Insecure,
         };
@@ -2996,12 +3092,20 @@ async fn read_private_file(path: &Path, uid: u32, maximum: usize) -> Result<Vec<
     })
 }
 
+fn unread(error: &std::io::Error) -> SourceError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        SourceError::Missing
+    } else {
+        SourceError::Io
+    }
+}
+
 async fn read_kubernetes_projection(root: &Path, key: &str) -> Result<Vec<u8>, SourceError> {
     validate_absolute(root).map_err(|source| classified(SourceError::Config, &source))?;
     validate_one_component(key).map_err(|source| classified(SourceError::Config, &source))?;
     let root_metadata = tokio::fs::symlink_metadata(root)
         .await
-        .map_err(|source| classified(SourceError::Io, &source))?;
+        .map_err(|source| classified(unread(&source), &source))?;
     use std::os::unix::fs::PermissionsExt as _;
     if !root_metadata.is_dir() {
         return Err(SourceError::Insecure);
@@ -3020,7 +3124,7 @@ async fn read_kubernetes_projection(root: &Path, key: &str) -> Result<Vec<u8>, S
     }
     let target = tokio::fs::read_link(root.join("..data"))
         .await
-        .map_err(|source| classified(SourceError::Io, &source))?;
+        .map_err(|source| classified(unread(&source), &source))?;
     if target.components().count() != 1
         || !matches!(target.components().next(), Some(Component::Normal(_)))
     {
@@ -3039,7 +3143,7 @@ async fn read_kubernetes_projection(root: &Path, key: &str) -> Result<Vec<u8>, S
     let file = options
         .open(path)
         .await
-        .map_err(|source| classified(SourceError::Io, &source))?;
+        .map_err(|source| classified(unread(&source), &source))?;
     let metadata = file
         .metadata()
         .await
@@ -3285,15 +3389,17 @@ fn project(bytes: Vec<u8>, projection: &Projection) -> Result<Vec<u8>, SourceErr
             selected_document_scalar(&value, projection.pointer.as_deref())?
         }
     };
-    let result = if projection.decode_base64 {
+    let mut result = if projection.decode_base64 {
         let text = std::str::from_utf8(&selected)
             .map_err(|source| classified(SourceError::Malformed, &source))?;
         STANDARD
-            .decode(text)
+            .decode(without_final_newline(text.as_bytes()))
             .map_err(|source| classified(SourceError::Malformed, &source))?
     } else {
         selected
     };
+    // Editors and kubectl add it; the injected header and the echo scan must see the same bytes.
+    result.truncate(without_final_newline(&result).len());
     if result.is_empty() {
         return Err(SourceError::Empty);
     }
@@ -3301,6 +3407,13 @@ fn project(bytes: Vec<u8>, projection: &Projection) -> Result<Vec<u8>, SourceErr
         return Err(SourceError::TooLarge);
     }
     Ok(result)
+}
+
+fn without_final_newline(bytes: &[u8]) -> &[u8] {
+    bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes)
 }
 
 fn valid_json_pointer(pointer: &str) -> bool {
@@ -3557,6 +3670,25 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
 }
 
 impl SourceError {
+    const fn failure(&self) -> LoginFailure {
+        match self {
+            Self::Timeout | Self::Transport => LoginFailure::Unanswered,
+            Self::Rejected => LoginFailure::Refused,
+            Self::Config
+            | Self::Insecure
+            | Self::Io
+            | Self::ReauthorizationRequired
+            | Self::Missing
+            | Self::Integrity
+            | Self::BootstrapReflected
+            | Self::Empty
+            | Self::Expired
+            | Self::Malformed
+            | Self::TooLarge
+            | Self::Internal => LoginFailure::Permanent,
+        }
+    }
+
     pub(crate) const fn category(&self) -> &'static str {
         match self {
             Self::Config => "configuration",
@@ -3927,6 +4059,111 @@ secrets:
                 "drn:secret:github/pat is a fine-grained PAT; gh.pull-request.status needs Checks: Read (GitHub App only), expect 403s"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_shared_secret_is_named_once_for_what_its_projection_yields() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("mounted");
+        std::fs::create_dir_all(root.join("..gen")).expect("projection");
+        symlink("..gen", root.join("..data")).expect("data link");
+        let good = "made-up-fixture-key";
+        std::fs::write(
+            root.join("..gen/document"),
+            format!(r#"{{"key": "{good}"}}"#),
+        )
+        .expect("document");
+        std::fs::write(root.join("..gen/short"), "made-up").expect("short key");
+        let binding = |id: &str, sink: &str| {
+            serde_json::json!({
+                "id": id,
+                "capabilities": ["http-probe.fetch"],
+                "sink": sink,
+                "allowedHosts": ["api.example.test"],
+                "allowedMethods": ["GET"],
+                "allowedPaths": [{"match": "exact", "path": "/v1/thing"}]
+            })
+        };
+        let entry = |key: &str, projection: serde_json::Value| {
+            serde_json::json!({
+                "drn": format!("drn:secret:mounted/{key}"),
+                "source": {
+                    "kind": "kubernetesProjection",
+                    "root": root,
+                    "key": key,
+                    "declaredOrigin": "secret"
+                },
+                "projection": projection,
+                "destinations": ["api.example.test"],
+                "bindings": [
+                    binding(&format!("{key}-bearer"), "httpBearer"),
+                    binding(&format!("{key}-bot"), "httpBot")
+                ]
+            })
+        };
+        let map = directory.path().join("map.yaml");
+        let document = serde_json::json!({
+            "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+            "mapRevision": "test",
+            "secrets": [
+                entry("document", serde_json::json!({"format": "json", "pointer": "/key"})),
+                entry("short", serde_json::json!({})),
+                entry("absent", serde_json::json!({}))
+            ]
+        });
+        write(&map, document.to_string().as_bytes()).await;
+
+        let mut problems = Vec::new();
+        let mut warnings = Vec::new();
+        super::load_shapes(&map, uid(), Some(&mut problems), &mut warnings)
+            .await
+            .expect("materialized shapes");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let problems: Vec<_> = problems.iter().map(ToString::to_string).collect();
+        let path = |key| root.join(key).display().to_string();
+        assert_eq!(
+            problems,
+            [
+                format!(
+                    "drn:secret:mounted/short kubernetesProjection {}: bound credential is invalid: token secret is shorter than the 16-byte minimum",
+                    path("short")
+                ),
+                format!(
+                    "drn:secret:mounted/absent kubernetesProjection {}: source value is missing",
+                    path("absent")
+                ),
+            ]
+        );
+        let booted = super::load_with_bytes(&map, uid()).await.expect("boot");
+        assert_eq!(booted.lints, problems);
+    }
+
+    #[test]
+    fn only_the_final_newline_is_dropped_from_a_key() {
+        let raw = Projection::default();
+        let encoded = Projection {
+            decode_base64: true,
+            ..Projection::default()
+        };
+        for (document, projection, key) in [
+            (&b"key"[..], &raw, &b"key"[..]),
+            (b"key\n", &raw, b"key"),
+            (b"key\r\n", &raw, b"key"),
+            (b"key\n\n", &raw, b"key\n"),
+            (b" key \n", &raw, b" key "),
+            (b"a2V5Cg==\n", &encoded, b"key"),
+        ] {
+            assert_eq!(
+                super::project(document.to_vec(), projection).expect("a key"),
+                key
+            );
+        }
+        assert!(matches!(
+            super::project(b"\n".to_vec(), &raw),
+            Err(super::SourceError::Empty)
+        ));
     }
 
     #[tokio::test]
