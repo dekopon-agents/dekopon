@@ -3124,7 +3124,6 @@ async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
     let parent = fixture.register_reporting(
         &claim("writer", ChatTransportKind::Local, direct("second"), None),
         &tree,
-        None,
         Some(Arc::clone(&adapter) as Arc<dyn ProgressSink>),
     );
     let spawner = Spawner {

@@ -661,9 +661,8 @@ async fn a_check_that_fired_as_the_gateway_stopped_is_delivered_once_after_the_r
         // Serving polls its stop before it joins a check, so the stop always arrives first.
         let watched = Arc::clone(&store);
         let fired = std::future::poll_fn(move |_| {
-            if watched
-                .list(anchor().subject(), SystemTime::now())
-                .is_empty()
+            if let [ListedWake::WaitingItsTurn { .. }] =
+                watched.list(anchor().subject(), SystemTime::now())[..]
             {
                 std::task::Poll::Ready(())
             } else {
@@ -1354,6 +1353,7 @@ async fn a_channel_reminder_whose_work_went_unreported_says_so_under_its_note() 
         "standup".to_owned(),
         ("standup".to_owned(), crate::wake::Owed::Turn),
         crate::wake::WakeOrigin::Scheduled,
+        crate::wake::WakeTurn::default(),
     );
     run_session(
         runner(broker, models, 4),

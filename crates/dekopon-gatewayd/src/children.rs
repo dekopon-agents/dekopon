@@ -183,9 +183,6 @@ impl Children {
         running: &subagent::Running,
     ) -> Result<String, ChildRefusal> {
         let mut client = self.client().map_err(failed)?;
-        if let Some(gate) = &parent.gate {
-            client.set_send_gate(gate.clone());
-        }
         if let Some(work) = &parent.work {
             client.set_work_sink(work.clone());
         }
@@ -371,8 +368,8 @@ pub(crate) mod tests {
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
-        ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, SendDecision, SendGate,
-        Trigger, WorkPhase, WorkSink, gateway_control::Scope,
+        ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, Trigger, WorkPhase,
+        WorkSink, gateway_control::Scope,
     };
     use dekopon_config::LocalCatalog;
     use dekopon_core::{AttestedSubject, InvocationId};
@@ -906,20 +903,14 @@ pub(crate) mod tests {
             )
         }
 
-        pub(crate) fn register(
-            &self,
-            claim: &Attestation,
-            tree: &TreeContext,
-            gate: Option<&SendGate>,
-        ) -> Parent {
-            self.register_reporting(claim, tree, gate, None)
+        pub(crate) fn register(&self, claim: &Attestation, tree: &TreeContext) -> Parent {
+            self.register_reporting(claim, tree, None)
         }
 
         pub(crate) fn register_reporting(
             &self,
             claim: &Attestation,
             tree: &TreeContext,
-            gate: Option<&SendGate>,
             progress: Option<Arc<dyn dekopon_agent::ProgressSink>>,
         ) -> Parent {
             let identifiers = IdSequence::for_session();
@@ -936,7 +927,6 @@ pub(crate) mod tests {
                 tree,
                 claim: Some(claim),
                 principal: Some(&"alice".parse().unwrap()),
-                gate,
                 work: Some(&work),
             });
             Parent {
@@ -970,7 +960,6 @@ pub(crate) mod tests {
                 tree: &call.tree,
                 claim: call.claim.as_ref(),
                 principal: call.principal.as_ref(),
-                gate: None,
                 work: None,
             });
             Parent {
@@ -989,7 +978,6 @@ pub(crate) mod tests {
             let parent = self.register(
                 &claim("writer", ChatTransportKind::Local, direct("second"), None),
                 &tree,
-                None,
             );
             self.children
                 .run(self.call(&parent), "local-qwen", task)
@@ -1150,7 +1138,6 @@ pub(crate) mod tests {
             let parent = fixture.register(
                 &claim("writer", ChatTransportKind::Local, conversation, None),
                 &tree,
-                None,
             );
             let answer = fixture
                 .children
@@ -1206,7 +1193,6 @@ pub(crate) mod tests {
                 let parent = fixture.register(
                     &claim("writer", ChatTransportKind::Local, direct("second"), None),
                     &tree,
-                    None,
                 );
                 let mut run = Box::pin(fixture.children.run(
                     fixture.call(&parent),
@@ -1261,7 +1247,6 @@ pub(crate) mod tests {
         let parent = fixture.register(
             &claim("writer", ChatTransportKind::Local, direct("second"), None),
             &tree,
-            None,
         );
         let mut run = Box::pin(fixture.children.run(
             fixture.call(&parent),
@@ -1364,7 +1349,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_childs_broker_calls_carry_the_parent_legs_claim_gate_work_sink_and_trace() {
+    async fn the_childs_broker_calls_carry_the_parent_legs_claim_work_sink_and_trace() {
         let fixture = Fixture::new(false, Vec::new(), 1).await;
         let thread = Conversation {
             kind: ConversationKind::Channel,
@@ -1381,22 +1366,8 @@ pub(crate) mod tests {
         if let Some(scope) = parent_claim.scope.as_mut() {
             scope.participant = Some("bob".to_owned());
         }
-        let admitted = Arc::new(AtomicUsize::new(0));
-        let gate = {
-            let admitted = Arc::clone(&admitted);
-            SendGate::new(
-                Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
-                    "room.writes",
-                    (),
-                )),
-                move || {
-                    admitted.fetch_add(1, Ordering::SeqCst);
-                    SendDecision::Admit
-                },
-            )
-        };
         let tree = fixture.tree(Duration::from_secs(60));
-        let parent = fixture.register(&parent_claim, &tree, Some(&gate));
+        let parent = fixture.register(&parent_claim, &tree);
 
         let answer = fixture
             .children
@@ -1420,7 +1391,6 @@ pub(crate) mod tests {
             format!("{}-2", parent.identifiers.trace())
         );
         assert_eq!(trace_parent.trace(), parent.identifiers.trace());
-        assert_eq!(admitted.load(Ordering::SeqCst), 1);
         assert!(*fixture.declared.lock() == [parent_claim.bound_to(invocation.clone())]);
     }
 

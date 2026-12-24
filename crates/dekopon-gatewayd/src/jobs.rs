@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{BuildHasher as _, RandomState},
     ops::Range,
     sync::{Arc, Weak},
@@ -139,7 +139,7 @@ pub(crate) struct StoppedJob {
     pub(crate) was_ending: bool,
     text: Arc<str>,
     anchor: Anchor,
-    history: Option<History>,
+    told: Option<(TellTo, AssetAccess)>,
 }
 
 impl StoppedJob {
@@ -148,7 +148,15 @@ impl StoppedJob {
     }
 }
 
+#[derive(Clone)]
+enum TellTo {
+    Conversation(ConversationKey),
+    // Anyone may stop a followed chat, so whoever speaks there next hears of it.
+    Chat(String),
+}
+
 struct Untold {
+    to: TellTo,
     text: Arc<str>,
     started_in: AssetAccess,
 }
@@ -197,6 +205,21 @@ impl Row {
         self.owner.transport == request.transport
             && self.owner.subject == request.subject
             && request.place.is(self.anchor.conversation())
+    }
+
+    fn stopped(&self, was_ending: bool, chat: Option<&str>) -> StoppedJob {
+        StoppedJob {
+            id: self.id,
+            was_ending,
+            text: Arc::clone(&self.text),
+            anchor: self.anchor.clone(),
+            told: self.history.clone().map(|History { key, access }| {
+                let to = chat.map_or(TellTo::Conversation(key), |chat| {
+                    TellTo::Chat(chat.to_owned())
+                });
+                (to, access)
+            }),
+        }
     }
 
     fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
@@ -379,7 +402,7 @@ pub(crate) struct Jobs {
     durable: Option<Arc<crate::store::DurableStore>>,
     ended_jobs: Option<Arc<crate::wake::WakeStore>>,
     pub(crate) left_work: Arc<LeftWork>,
-    untold_stops: Mutex<HashMap<ConversationKey, UntoldStops>>,
+    untold_stops: Mutex<BTreeMap<JobId, Untold>>,
 }
 
 enum Execution {
@@ -438,7 +461,7 @@ impl Jobs {
             durable: None,
             ended_jobs: None,
             left_work: Arc::default(),
-            untold_stops: Mutex::new("jobs.untold_stops", HashMap::new()),
+            untold_stops: Mutex::new("jobs.untold_stops", BTreeMap::new()),
         }
     }
 
@@ -858,8 +881,14 @@ impl Jobs {
             .collect()
     }
 
-    pub(crate) fn cancel_invitation(&self, key: &str, invitation: u64, stop: &CancelRequest) {
+    pub(crate) fn cancel_invitation(
+        &self,
+        key: &str,
+        invitation: u64,
+        stop: &CancelRequest,
+    ) -> Vec<StoppedJob> {
         let mut table = self.table.lock();
+        let mut stopped = Vec::new();
         for row in &mut table.rows {
             if !row
                 .invitation
@@ -869,6 +898,7 @@ impl Jobs {
                 continue;
             }
             let by_owner = row.is_stopped_by(stop);
+            let was_ending = row.stop.is_some();
             if let Some(scope) = row.unstopped_work.take()
                 && by_owner
             {
@@ -878,21 +908,20 @@ impl Jobs {
                 || std::mem::take(&mut row.ended_by_invitation)
             {
                 tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+                stopped.push(row.stopped(was_ending, Some(key)));
             }
         }
         drop(table);
         if let Some(store) = &self.ended_jobs {
             store.withdraw_jobs(|report| match report {
-                JobReport::Finished(job) => {
-                    report.is_stopped_by(stop)
-                        && job
-                            .invitation
-                            .as_ref()
-                            .is_some_and(|under| under.key == key && under.id == invitation)
-                }
+                JobReport::Finished(job) => job
+                    .invitation
+                    .as_ref()
+                    .is_some_and(|under| under.key == key && under.id == invitation),
                 JobReport::Restored(_) => false,
             });
         }
+        stopped
     }
 
     pub(crate) fn cancel_owner_work(
@@ -908,13 +937,7 @@ impl Jobs {
                 && row.is_stopped_by(request)
                 && row.stop_running(Stop::Cancelled, true)
             {
-                stopped.push(StoppedJob {
-                    id: row.id,
-                    was_ending,
-                    text: Arc::clone(&row.text),
-                    anchor: row.anchor.clone(),
-                    history: row.history.clone(),
-                });
+                stopped.push(row.stopped(was_ending, None));
             }
         }
         drop(table);
@@ -935,7 +958,7 @@ impl Jobs {
                     was_ending: false,
                     text: Arc::from(""),
                     anchor: report.anchor()?.clone(),
-                    history: None,
+                    told: None,
                 })
             }));
         }
@@ -945,10 +968,11 @@ impl Jobs {
     pub(crate) fn tell_agent(&self, stopped: &[StoppedJob]) {
         let mut untold = self.untold_stops.lock();
         for job in stopped {
-            if let Some(History { key, access }) = &job.history {
-                untold.entry(key.clone()).or_default().0.insert(
+            if let Some((to, access)) = &job.told {
+                untold.insert(
                     job.id,
                     Untold {
+                        to: to.clone(),
                         text: Arc::clone(&job.text),
                         started_in: access.clone(),
                     },
@@ -957,13 +981,24 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn take_untold_stops(&self, key: &ConversationKey) -> Option<UntoldStops> {
-        self.untold_stops.lock().remove(key)
+    pub(crate) fn take_untold_stops(
+        &self,
+        key: &ConversationKey,
+        chat: &str,
+    ) -> Option<UntoldStops> {
+        let stops: BTreeMap<_, _> = self
+            .untold_stops
+            .lock()
+            .extract_if(.., |_, job| match &job.to {
+                TellTo::Conversation(told) => told == key,
+                TellTo::Chat(told) => told == chat,
+            })
+            .collect();
+        (!stops.is_empty()).then_some(UntoldStops(stops))
     }
 
-    pub(crate) fn keep_untold_stops(&self, key: &ConversationKey, stops: UntoldStops) {
-        let mut untold = self.untold_stops.lock();
-        untold.entry(key.clone()).or_default().0.extend(stops.0);
+    pub(crate) fn keep_untold_stops(&self, stops: UntoldStops) {
+        self.untold_stops.lock().extend(stops.0);
     }
 
     pub(crate) fn seal(&self) {
@@ -1628,7 +1663,7 @@ impl JobContext {
         Self {
             jobs,
             owner: JobOwner::of(message),
-            turn_received_at: message.received_at.into_std(),
+            turn_received_at: message.asked_at().into_std(),
             job: None,
             history: None,
             anchor,
@@ -1773,10 +1808,6 @@ impl JobContext {
                 );
             })
             .ok()?;
-        let leg = match &self.invitation {
-            Some(invitation) => leg.with_send_gate(invitation.gate.clone()),
-            None => leg,
-        };
         let leg = match &self.calls {
             Some((calls, route)) => leg.with_call_watch(calls.bound(&identifiers, route, None)),
             None => leg,
@@ -2079,11 +2110,9 @@ impl JobControl for JobContext {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use dekopon_broker_protocol::{
-        Attestation, ChatTransportKind, FrameLimits, SendDecision, SendGate,
-    };
+    use dekopon_broker_protocol::{Attestation, ChatTransportKind, FrameLimits};
     use dekopon_core::InvocationId;
     use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandProposal, Streams};
     use opentelemetry::trace::TracerProvider as _;
@@ -2230,13 +2259,6 @@ pub(crate) mod tests {
                 key: "follow".to_owned(),
                 id: 1,
                 signal,
-                gate: SendGate::new(
-                    Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
-                        "room.writes",
-                        (),
-                    )),
-                    || SendDecision::Admit,
-                ),
             };
             let job = Self::start(quiet(), |context| context.with_invitation(Some(invitation)));
             let job = job.await;
@@ -2358,33 +2380,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_jobs_call_registers_the_jobs_claim_and_its_invitation_gate() {
-        let admitted = Arc::new(AtomicUsize::new(0));
-        let gate = {
-            let admitted = Arc::clone(&admitted);
-            SendGate::new(
-                Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
-                    "room.writes",
-                    (),
-                )),
-                move || {
-                    admitted.fetch_add(1, Ordering::SeqCst);
-                    SendDecision::Admit
-                },
-            )
-        };
-        let invitation = crate::follow::RunningInvitation {
-            key: "follow".to_owned(),
-            id: 1,
-            signal: CancelSignal::never(),
-            gate,
-        };
-        let job = Job::start(quiet(), |context| {
-            context
-                .with_invitation(Some(invitation))
-                .with_participant(Some("p2"))
-        })
-        .await;
+    async fn a_jobs_call_registers_the_jobs_claim() {
+        let job = Job::start(quiet(), |context| context.with_participant(Some("p2"))).await;
         let (attestation, invocation) = job.run();
         let parent = job.parent(&attestation, &invocation);
 
@@ -2401,14 +2398,12 @@ pub(crate) mod tests {
                 timestamp: "1700000000.000200".to_owned(),
             })
         );
-        assert_eq!(admitted.load(Ordering::SeqCst), 1);
         let answer = job
             .fixture
             .children
             .run(Arc::clone(&parent), "local-qwen", task("[probe]"))
             .await;
         assert_eq!(answer.unwrap(), "child answer");
-        assert_eq!(admitted.load(Ordering::SeqCst), 2);
         job.stop().await;
     }
 

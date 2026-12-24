@@ -330,7 +330,8 @@ async fn probe_openrouter(
             | InferenceError::RateLimited(_)
             | InferenceError::DeadlineExceeded
             | InferenceError::Cancelled
-            | InferenceError::OverBudget(_)) => ProbeError::Vendor(other),
+            | InferenceError::OverBudget(_)
+            | InferenceError::Unsaved(_)) => ProbeError::Vendor(other),
         })?;
     let [call] = turn.tool_calls.as_slice() else {
         return Err(ProbeError::InvalidToolCall);

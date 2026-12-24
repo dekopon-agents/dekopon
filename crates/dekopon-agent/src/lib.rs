@@ -344,7 +344,6 @@ pub struct CallStart<'a> {
     pub tree: &'a TreeContext,
     pub claim: Option<&'a Attestation>,
     pub principal: Option<&'a PrincipalId>,
-    pub gate: Option<&'a dekopon_broker_protocol::SendGate>,
     pub work: Option<&'a dekopon_broker_protocol::WorkSink>,
 }
 
@@ -488,11 +487,6 @@ impl BrokerLeg {
 
     pub fn with_cancel_signal(mut self, signal: CancelSignal) -> Self {
         self.cancel = signal;
-        self
-    }
-
-    pub fn with_send_gate(mut self, gate: dekopon_broker_protocol::SendGate) -> Self {
-        self.client.set_send_gate(gate);
         self
     }
 
@@ -1023,10 +1017,6 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
     use dekopon_shell::RunResult;
     if let Some(failed) = storage_never_opened(&error) {
         RunResult::Returned(failed)
-    } else if matches!(error, ClientError::AdmissionEnded) {
-        RunResult::Returned(CapabilityCallResult::Denied {
-            reason: "session-cancelled".to_owned(),
-        })
     // A broker over its connection limit refuses before it reads the request.
     } else if error.may_have_executed()
         || matches!(&error, ClientError::Remote { code, .. }
@@ -1084,7 +1074,6 @@ impl BrokerLeg {
                 tree,
                 claim: self.attestation.as_ref(),
                 principal: self.participant().map(|speaker| &speaker.principal),
-                gate: self.client.send_gate(),
                 work: self.client.work_sink(),
             })
         })
@@ -1640,9 +1629,6 @@ impl BrokerLeg {
                 };
                 self.receive_outcome(outcome, capability, &invocation, tree, receipt)
             }
-            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Unanswered {
-                reason: "session-cancelled".to_owned(),
-            },
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
             {

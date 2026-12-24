@@ -75,6 +75,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
         panic!("active session admitted")
     };
     other.text = "stop".into();
+    other.received_at = tokio::time::Instant::now();
     dispatcher.dispatch(&["stop".into()], other);
     assert!(matches!(
         table.ticket(&key, SystemTime::now()),
@@ -135,6 +136,7 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     table
         .stay_and_write(&key, stop_home.clone(), SystemTime::now())
         .unwrap();
+    stop.received_at = tokio::time::Instant::now();
 
     let (locked, ready) = tokio::sync::oneshot::channel();
     let (release, unblock) = std::sync::mpsc::sync_channel::<()>(1);
@@ -415,7 +417,7 @@ async fn a_mention_after_the_agent_left_carries_no_waiting_lines() {
         );
         assert!(dispatcher.pending.deadline().is_some());
         match left {
-            Left::OwnCommand => assert!(fixture.table.suspend(&fixture.key)),
+            Left::OwnCommand => fixture.table.leave(&fixture.key).unwrap(),
             Left::StopWord => {
                 dispatcher.dispatch(&["stop".into()], discord_post(ALICE, "2", "stop", false));
                 assert!(dispatcher.pending.deadline().is_none());
@@ -642,7 +644,7 @@ async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
         );
         dispatcher.dispatch(NO_STOP_WORDS, discord_post(BOB, "2", "hi there", true));
         match left {
-            Left::OwnCommand => assert!(fixture.table.suspend(&fixture.key)),
+            Left::OwnCommand => fixture.table.leave(&fixture.key).unwrap(),
             Left::StopWord => {
                 dispatcher.dispatch(&["stop".into()], discord_post(ALICE, "3", "stop", false));
             }

@@ -17,7 +17,7 @@ use std::time::SystemTime;
 
 use dekopon_agent::{
     IdSequence,
-    wake::{WakeId, WakeRefusal},
+    wake::{CancelledWake, ListedWake, WakeId, WakeRefusal},
 };
 use dekopon_broker_protocol::Trigger;
 use dekopon_process::ExitCode;
@@ -565,7 +565,10 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
         );
         assert!(matches!(&inbound.message_id, MessageId::Wake { notice, .. }
             if notice == &format!("check the PR\n\n{output}")));
-        assert!(store.list(anchor().subject(), now).is_empty());
+        assert!(matches!(
+            &store.list(anchor().subject(), now)[..],
+            [ListedWake::WaitingItsTurn { note, .. }] if note == "check the PR"
+        ));
     }
 }
 
@@ -694,7 +697,7 @@ fn a_due_watch_is_leased_once_and_a_cancel_mid_tick_never_fires() {
         "a leased watch is not leased again while its tick runs"
     );
 
-    store.cancel(anchor().subject(), id).expect("cancelled");
+    store.cancel_for(&anchor(), None, id).expect("cancelled");
     let tick = first.ticks.pop().expect("tick");
     let resolved = tick
         .resolve(
@@ -720,13 +723,13 @@ fn a_one_shot_fires_once_and_only_after_its_row_is_gone() {
     let mut fired = store.take_due(due).expect("readable").fired;
     assert_eq!(fired.len(), 1);
     assert!(store.take_due(due).expect("readable").fired.is_empty());
-    assert!(store.list(anchor().subject(), due).is_empty());
     let delivery = fired.pop().expect("one delivery");
     delivery
         .ticket
         .settle(crate::wake::DeliveryDisposition::Handled)
         .expect("settled");
     drop(delivery.fired);
+    assert!(store.list(anchor().subject(), due).is_empty());
     let bounds = store.bounds();
     drop(store);
     assert!(
@@ -751,6 +754,24 @@ fn a_failed_write_fires_nothing_and_leaves_the_wake_pending() {
 }
 
 #[test]
+fn a_cancel_that_cannot_be_saved_leaves_the_turn_in_line() {
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    let id = once(&store, "call mom", now - Duration::from_secs(2));
+    let delivery = store.take_due(now).unwrap().fired.pop().expect("due");
+    let durable = store.durable_for_test().expect("durable");
+    durable.deny_writes_for_test(true);
+
+    assert_eq!(
+        store.cancel_for(&anchor(), None, id),
+        Err(WakeRefusal::Store)
+    );
+    assert_eq!(store.list(anchor().subject(), now).len(), 1);
+    assert!(delivery.fired.into_inbound().message_id.starts_its_turn());
+}
+
+#[test]
 fn pending_wakes_survive_a_restart() {
     let directory = temporary();
     let now = SystemTime::now();
@@ -764,7 +785,10 @@ fn pending_wakes_survive_a_restart() {
     assert_eq!(
         pending
             .iter()
-            .map(|wake| wake.note.as_str())
+            .map(|wake| match wake {
+                ListedWake::Ahead(summary) => summary.note.as_str(),
+                ListedWake::WaitingItsTurn { id, .. } => panic!("wake {id} isn't due"),
+            })
             .collect::<Vec<_>>(),
         ["first", "second"]
     );
@@ -1013,6 +1037,10 @@ echo "after $PREV""#;
     let text = delivery.fired.into_inbound().text;
     assert!(text.contains("tell them it is green"), "{text}");
     assert!(text.contains("after two"), "{text}");
+    delivery
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Handled)
+        .unwrap();
     assert!(store.list(anchor().subject(), SystemTime::now()).is_empty());
     assert_eq!(
         triggers(&mut observed),
@@ -1286,6 +1314,253 @@ async fn a_wake_queues_until_the_running_conversation_finishes() {
     assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Wake]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_cancelled_while_its_turn_waits_never_starts() {
+    let every_seconds = 60.try_into().unwrap();
+    for (schedule, listed) in [
+        (
+            Schedule::Once {
+                after: Duration::from_secs(1),
+            },
+            "wake 1: due now, waiting its turn\nnote: call the bank\nCancelled wake 1.",
+        ),
+        (
+            Schedule::Watch {
+                probe: Probe::scripted_for_test("echo ready"),
+                every: Duration::from_secs(1),
+                until: Duration::from_secs(60),
+            },
+            "wake 1: due now, waiting its turn\nnote: call the bank\nCancelled wake 1.",
+        ),
+        (
+            Schedule::Repeat {
+                every_seconds,
+                probe: None,
+            },
+            "repeats every 60 seconds until cancelled\nCancelled wake 1.",
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, mut observed) = host_stub_broker(
+            directory.path(),
+            vec![probe_listing(), probe_listing(), probe_listing()],
+        )
+        .await;
+        let store = wake_store(directory.path());
+        let now = SystemTime::now();
+        let past = now - Duration::from_secs(61);
+        store
+            .register(anchor(), "call the bank".to_owned(), past, schedule)
+            .unwrap();
+        let mut due = store.take_due(now).unwrap();
+        let delivery = match due.ticks.pop() {
+            Some(tick) => {
+                let output = "ready".to_owned();
+                match tick.resolve(&store, Verdict::Fire { output }, now).unwrap() {
+                    Resolved::Fired(delivery) => *delivery,
+                    Resolved::Rearmed | Resolved::Gone => panic!("the watch finished"),
+                }
+            }
+            None => due.fired.pop().expect("due"),
+        };
+        let models = InterruptibleModel::new([
+            script_call("wake list; wake cancel 1"),
+            answer("called off"),
+            answer("the reminder came anyway"),
+        ]);
+        let mut runner =
+            Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 4)).unwrap();
+        runner.wakes = Some(Arc::clone(&store));
+        let runner = Arc::new(runner);
+        let driver = Arc::new(RecordingDriver::default());
+        let held = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            journal_route(),
+            slack_message("forget the bank"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        models.wait_until_entered().await;
+        crate::session::run_session_resolving(
+            runner,
+            journal_route(),
+            delivery.fired.into_inbound(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, Some(delivery.ticket)),
+            |_, queued| Some((queued.clone(), String::new())),
+        )
+        .await;
+        models.release();
+        held.await.unwrap();
+
+        assert_eq!(driver.replies(), ["called off"]);
+        let (_, told) = models.prompt(1).pop().unwrap();
+        assert!(told.contains(listed), "{told}");
+        assert_eq!(models.requests(), 2);
+        assert_eq!(triggers(&mut observed), [Trigger::Message]);
+        assert!(store.next_at().is_none());
+        assert!(stored_wakes(&store).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_cancelled_before_it_joins_the_line_asks_nobody() {
+    let directory = temporary();
+    let (broker, mut observed) = host_stub_broker(directory.path(), vec![]).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    let id = every_minute(&store, anchor(), now);
+    let delivery = store.take_due(now).unwrap().fired.pop().expect("due");
+    assert_eq!(
+        store.cancel_for(&anchor(), None, id),
+        Ok(CancelledWake::BeforeItsTurn)
+    );
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        runner_with_wakes(broker, ModelScript::forbidden(), &store),
+        journal_route(),
+        delivery.fired.into_inbound(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert!(driver.replies().is_empty());
+    assert!(triggers(&mut observed).is_empty());
+}
+
+const STARTED: &str =
+    "Wake 1 won't come again, but its turn has already started and this doesn't stop it.";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_cancelled_from_its_own_turn_finishes_it_and_never_comes_again() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(directory.path(), vec![probe_listing()]).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    let id = every_minute(&store, anchor(), now);
+    let delivery = store.take_due(now).unwrap().fired.pop().expect("due");
+    let models = ModelScript::new([script_call(&format!("wake cancel {id}")), answer("stretch")]);
+    let driver = Arc::new(RecordingDriver::default());
+    crate::session::run_session_resolving(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        delivery.fired.into_inbound(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+    assert_eq!(
+        tool_message(&models, 1),
+        format!(
+            "{STARTED} They can stop it by saying stop in the chat it runs in.\n[exit code: 0]"
+        )
+    );
+    assert_eq!(driver.replies(), ["stretch"]);
+    assert!(store.next_at().is_none());
+    assert!(stored_wakes(&store).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_channels_running_reminder_tells_nobody_to_say_stop() {
+    let directory = temporary();
+    let listing = |name: &str| {
+        ResponseEnvelope::chat_capabilities(
+            vec![capability("cli-probe.upper")],
+            vec![],
+            BTreeMap::new(),
+            Some(name.parse().unwrap()),
+        )
+    };
+    let person = listing("alice").with_space(Some(vec!["cli-probe.upper".parse().unwrap()]));
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), vec![listing("channel-space"), person]).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    let id = every_minute(&store, subscriptions::subscription_anchor(), now);
+    let delivery = store.take_due(now).unwrap().fired.pop().expect("due");
+    let models = InterruptibleModel::new([
+        script_call(&format!("wake cancel {id}")),
+        answer("it won't come again"),
+        answer("stretch"),
+    ]);
+    let mut runner =
+        Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 4)).unwrap();
+    runner.wakes = Some(Arc::clone(&store));
+    let runner = Arc::new(runner);
+    let driver = Arc::new(RecordingDriver::default());
+    let running = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        journal_route(),
+        delivery.fired.into_inbound(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    models.wait_until_entered().await;
+    let mut other_thread = owned_slack_message("no more stretching", false);
+    other_thread.conversation.thread = Some("1700000000.000009".to_owned());
+    run_session(
+        runner,
+        journal_route(),
+        other_thread,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    models.release();
+    running.await.unwrap();
+    let (_, told) = models.prompt(2).pop().unwrap();
+    assert_eq!(told, format!("{STARTED}\n[exit code: 0]"));
+    assert_eq!(driver.replies(), ["it won't come again", "stretch"]);
+    drop(delivery.ticket);
+    assert!(store.next_at().is_none());
+}
+
+#[test]
+fn a_reminder_offered_again_waits_its_turn_again_and_a_cancel_ends_it() {
+    use crate::wake::DeliveryDisposition;
+    for restart in [false, true] {
+        let directory = temporary();
+        let mut store = wake_store(directory.path());
+        let now = SystemTime::now();
+        let id = once(&store, "call mom", now - Duration::from_secs(2));
+        let delivery = store.take_due(now).unwrap().fired.pop().expect("due");
+        let first = delivery.fired.into_inbound().message_id;
+        assert!(first.starts_its_turn());
+        assert!(store.list(anchor().subject(), now).is_empty());
+        if restart {
+            drop(delivery.ticket);
+            drop(store);
+            store = wake_store(directory.path());
+        } else {
+            delivery
+                .ticket
+                .settle(DeliveryDisposition::Rejected)
+                .unwrap();
+        }
+        assert!(matches!(
+            store.list(anchor().subject(), now)[..],
+            [ListedWake::WaitingItsTurn { id: waiting, .. }] if waiting == id
+        ));
+        let later = now + Duration::from_secs(3600);
+        let again = store.take_due(later).unwrap().fired.pop().expect("again");
+        let second = again.fired.into_inbound().message_id;
+        assert_eq!(
+            store.cancel_for(&anchor(), None, id),
+            Ok(CancelledWake::BeforeItsTurn)
+        );
+        assert!(second.withdrawn() && !second.starts_its_turn());
+        drop(again.ticket);
+        assert!(store.next_at().is_none());
+    }
+}
+
+fn every_minute(store: &WakeStore, anchor: Anchor, due: SystemTime) -> WakeId {
+    let repeat = Schedule::Repeat {
+        every_seconds: 60.try_into().unwrap(),
+        probe: None,
+    };
+    let set = due - Duration::from_secs(60);
+    let summary = store.register(anchor, "stretch".to_owned(), set, repeat);
+    summary.unwrap().id
+}
+
 fn github_message() -> InboundMessage {
     InboundMessage {
         transport: "github".to_owned(),
@@ -1405,7 +1680,8 @@ async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_qu
     )
     .await;
     assert!(tool_message(&models, 1).contains("repeats every 60 seconds until cancelled"));
-    let id = store.list(anchor().subject(), SystemTime::now())[0].id;
+    let id = WakeId(1);
+    assert!(tool_message(&models, 1).contains("wake 1:"));
     drop(store);
     let mut now = SystemTime::now() + Duration::from_secs(7200);
     let shell = dekopon_shell::Interpreter::new(
@@ -1966,7 +2242,10 @@ async fn only_a_direct_message_lists_the_reminders_set_in_other_chats() {
         .unwrap()["id"]
         .clone();
     let cancelled = run(first(), &format!("wake cancel {direct_id}")).await;
-    assert!(cancelled.contains("Cancelled wake"), "{cancelled}");
+    assert_eq!(
+        cancelled,
+        format!("Cancelled wake {direct_id}.\n[exit code: 0]")
+    );
     assert_eq!(stored_wakes(&store).len(), 3);
 }
 

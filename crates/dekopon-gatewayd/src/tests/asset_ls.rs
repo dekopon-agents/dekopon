@@ -276,7 +276,6 @@ async fn a_subagent_has_no_files_to_list() {
     let parent = fixture.register(
         &claim("writer", ChatTransportKind::Local, direct("second"), None),
         &tree,
-        None,
     );
     let children = Children::new(Arc::clone(&fixture.live), &runner);
     children
