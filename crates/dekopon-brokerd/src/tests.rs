@@ -3067,6 +3067,7 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
     } = fixture;
     drop(active);
     let broker = ManagedBroker {
+        provider: "cli-probe",
         directory: root,
         component_digest: String::new(),
         component_bytes: 0,
@@ -4401,12 +4402,17 @@ async fn check_binds_no_socket_and_reports_the_digests_boot_serves() {
 
 pub(super) struct ManagedBroker {
     pub(super) directory: tempfile::TempDir,
+    provider: &'static str,
     component_digest: String,
     component_bytes: usize,
 }
 
 impl ManagedBroker {
     pub(super) fn new() -> Self {
+        Self::of("cli-probe")
+    }
+
+    pub(super) fn of(provider: &'static str) -> Self {
         let uid = current_uid();
         let directory = tempfile::tempdir().expect("create managed broker fixture");
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
@@ -4415,8 +4421,10 @@ impl ManagedBroker {
             &directory.path().join("policies.cedar"),
             POLICIES.as_bytes(),
         );
-        let component = fs::read(example_path("examples/providers/cli-probe-provider.wasm"))
-            .expect("checked cli-probe component");
+        let component = fs::read(example_path(&format!(
+            "examples/providers/{provider}-provider.wasm"
+        )))
+        .expect("checked provider component");
         let component_digest =
             Sha256::digest(&component)
                 .iter()
@@ -4450,6 +4458,7 @@ impl ManagedBroker {
         write_config(&directory.path().join("broker.yaml"), &document);
         Self {
             directory,
+            provider,
             component_digest,
             component_bytes: component.len(),
         }
@@ -4486,16 +4495,17 @@ impl ManagedBroker {
         self.directory.path().join("providers.lock.yaml")
     }
 
-    fn socket(&self) -> std::path::PathBuf {
+    pub(super) fn socket(&self) -> std::path::PathBuf {
         self.directory.path().join("broker.sock")
     }
 
     pub(super) fn publish_lock(&self, revision: char) {
+        let provider = self.provider;
         let staged = self.directory.path().join("providers.lock.yaml.staged");
         write_owner_only(
             &staged,
             format!(
-                "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: ghcr.io/example/cli-probe:1.0.0\n    resolvedVersion: 1.0.0\n    manifestDigest: sha256:{}\n    componentDigest: sha256:{}\n    componentBytes: {}\n    providerId: cli-probe\n",
+                "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: ghcr.io/example/{provider}:1.0.0\n    resolvedVersion: 1.0.0\n    manifestDigest: sha256:{}\n    componentDigest: sha256:{}\n    componentBytes: {}\n    providerId: {provider}\n",
                 revision.to_string().repeat(64),
                 self.component_digest,
                 self.component_bytes
@@ -4718,13 +4728,13 @@ pub(super) async fn stopped_within(
         .expect("broker task")
 }
 
-async fn connect(broker: &ManagedBroker) -> tokio::net::UnixStream {
+pub(super) async fn connect(broker: &ManagedBroker) -> tokio::net::UnixStream {
     tokio::net::UnixStream::connect(broker.socket())
         .await
         .expect("the broker accepts connections")
 }
 
-async fn answered(mut call: tokio::net::UnixStream) {
+pub(super) async fn answered(mut call: tokio::net::UnixStream) {
     use dekopon_broker_protocol::{
         BrokerResponse, FrameLimits, RequestEnvelope, ResponseEnvelope, read_frame, write_frame,
     };
@@ -4750,7 +4760,7 @@ async fn answered(mut call: tokio::net::UnixStream) {
     ));
 }
 
-async fn logged(
+pub(super) async fn logged(
     capture: &dekopon_test_support::CaptureLayer,
     event: &str,
 ) -> dekopon_test_support::Record {
@@ -4931,7 +4941,7 @@ async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_
     ));
 }
 
-const WORKFLOW_POLICIES: &str = r#"
+pub(super) const WORKFLOW_POLICIES: &str = r#"
 @id("fetch-for-chat-agent")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"http-probe.fetch",

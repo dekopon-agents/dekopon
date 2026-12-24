@@ -1284,10 +1284,10 @@ async fn a_waiting_job_notice_goes_once_a_wait_collects_the_job_or_its_person_st
         let inbound = room.ends("make build");
         assert_eq!(room.owed_jobs(), 1);
         if stopped {
-            assert!(room.runner.jobs.cancel_owner_work(
+            room.runner.jobs.cancel_owner_work(
                 &crate::transport::CancelRequest::of(&inbound),
                 crate::transport::OwnerStop::All,
-            ));
+            );
         } else {
             let owner = crate::jobs::JobOwner::of(&inbound);
             let id = room.runner.jobs.list(&owner)[0].id;

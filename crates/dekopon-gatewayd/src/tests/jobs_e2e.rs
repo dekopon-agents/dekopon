@@ -1618,13 +1618,8 @@ async fn stopping_a_persons_jobs_does_not_stop_someone_elses() {
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
-    let request = crate::transport::CancelRequest {
-        transport: message("start").transport,
-        place: crate::transport::StopPlace::Conversation(message("start").conversation.clone()),
-        subject: message("start").subject.name().canonical(),
-        via: dekopon_agent::CancelVia::NativeStop,
-    };
-    crate::cancel_session(&runner, &request);
+    let routes = job_routes(directory.path(), None).await;
+    Dispatcher::new(&runner, &routes).press_stop(&cancel(SUBJECT, CancelVia::NativeStop));
     let rows = settled(
         &runner.jobs,
         &JobOwner::of(&message("start")),
@@ -2625,7 +2620,9 @@ async fn the_persons_stop_ends_a_job_a_scheduled_check_is_waiting_for() {
         })
     });
     until(Duration::from_secs(5), || jobs.free_permits() == 1).await;
-    assert!(jobs.cancel_owner(&crate::transport::CancelRequest::of(&inbound)));
+    let stop = crate::transport::CancelRequest::of(&inbound);
+    let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
+    assert_eq!(stopped.len(), 1);
     tokio::time::timeout(Duration::from_secs(5), check)
         .await
         .expect("the check's wait ends")
@@ -3164,6 +3161,466 @@ async fn the_stop_word_ends_a_job_and_its_child_while_killing_the_child_leaves_i
             }
         );
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum StopBy {
+    Button,
+    Word,
+}
+
+impl StopBy {
+    fn stop(self, dispatcher: &mut Dispatcher<'_>) {
+        match self {
+            Self::Button => dispatcher.press_stop(&cancel(SUBJECT, CancelVia::Button)),
+            Self::Word => dispatcher.dispatch(&["stop".to_owned()], message("stop")),
+        }
+    }
+}
+
+struct AboutToStart {
+    context: JobContext,
+    reached: std::sync::mpsc::Sender<()>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl CapabilityInvoker for AboutToStart {
+    fn granted(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    // The interpreter asks for this right before it starts the job, after its own last check.
+    fn job_control(&self) -> Option<&dyn dekopon_shell::JobControl> {
+        self.reached.send(()).unwrap();
+        self.go.lock().recv().unwrap();
+        Some(&self.context)
+    }
+
+    fn invoke(
+        &self,
+        _: dekopon_shell::CommandProposal,
+        _: dekopon_shell::Streams,
+        _: &dekopon_process::TreeContext,
+    ) -> CapabilityCallResult {
+        CapabilityCallResult::Succeeded
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_about_to_start_when_its_turn_is_stopped_never_runs() {
+    for by in [StopBy::Button, StopBy::Word] {
+        let directory = temporary();
+        let (runner, routes) = halting_routing_loop(directory.path()).await;
+        let inbound = message("start");
+        let limits = dekopon_process::Limits::default();
+        let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+        let context = JobContext::for_turn(
+            Arc::clone(&runner.jobs),
+            &inbound,
+            anchor,
+            runner.broker.clone(),
+            limits,
+        );
+        let owner = JobOwner::of(&inbound);
+        let slots = runner.jobs.free_permits();
+        let receipts = crate::collection::Dispositions::new(Vec::new());
+        let crate::session::Admit::Admitted(turn, ..) =
+            runner.gate.admit(&route(model_config()), inbound, receipts)
+        else {
+            panic!("the turn is admitted");
+        };
+        let threads = dekopon_test_support::shell_threads();
+        let tree = dekopon_process::TreeContext::new(
+            limits,
+            dekopon_process::CallBudget::new(1),
+            threads.clone(),
+        )
+        .with_cancel(vec![turn.cancellation().signal()]);
+        let (reached, held) = std::sync::mpsc::channel();
+        let (release, go) = std::sync::mpsc::channel();
+        let script = tokio::task::spawn_blocking(move || {
+            let go = Mutex::new(go);
+            let invoker = AboutToStart {
+                context,
+                reached,
+                go,
+            };
+            dekopon_shell::Interpreter::new(limits, threads).run_with_tree(
+                "sleep 3600 &",
+                &invoker,
+                &tree,
+            )
+        });
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        by.stop(&mut Dispatcher::new(&runner, &routes));
+        assert!(turn.cancellation().signal().is_cancelled(), "{by:?}");
+        release.send(()).unwrap();
+        script.await.unwrap();
+        assert!(runner.jobs.list(&owner).is_empty(), "{by:?}");
+        assert_eq!(runner.jobs.free_permits(), slots, "{by:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killing_a_job_ends_every_job_below_it() {
+    use JobOutcome::{Killed, Succeeded};
+    for (script, outcomes) in [
+        (
+            "{ { sleep 3600 & sleep 3600; } & sleep 3600; } &",
+            [Killed, Killed, Killed],
+        ),
+        (
+            "{ { sleep 3600 & } & sleep 3600; } &",
+            [Killed, Succeeded, Killed],
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) =
+            host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([script_call(script), answer("started")]);
+        let runner = runner_with_jobs(broker, models, 1, 3);
+        let owner = JobOwner::of(&message("start"));
+        run_session(
+            Arc::clone(&runner),
+            job_route(Duration::from_secs(30), Duration::from_secs(3600)),
+            message("start"),
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let left_running = outcomes.iter().filter(|end| **end == Killed).count();
+        until(Duration::from_secs(10), || {
+            runner.jobs.list(&owner).len() == 3 && runner.jobs.free_permits() == 3 - left_running
+        })
+        .await;
+        runner.jobs.kill(&owner, JobId::new(1)).unwrap();
+        until(Duration::from_secs(5), || runner.jobs.free_permits() == 3).await;
+        let ended = runner.jobs.list(&owner);
+        let ended: Vec<_> = ended.iter().map(|row| finished(row).0).collect();
+        assert_eq!(ended, outcomes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_ended_by_itself_leaves_the_ones_it_started_running() {
+    let directory = temporary();
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([script_call("{ sleep 3600 & } &"), answer("started")]);
+    let runner = runner_with_jobs(broker, models, 1, 2);
+    let owner = JobOwner::of(&message("start"));
+    run_session(
+        Arc::clone(&runner),
+        job_route(Duration::from_secs(30), Duration::from_secs(3600)),
+        message("start"),
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let first = JobId::new(1);
+    until(Duration::from_secs(10), || {
+        matches!(
+            runner.jobs.list(&owner)[..],
+            [
+                JobSummary {
+                    state: JobState::Finished { .. },
+                    ..
+                },
+                _
+            ]
+        )
+    })
+    .await;
+    assert_eq!(
+        runner.jobs.kill(&owner, first),
+        Err(dekopon_shell::JobRefusal::Finished(first))
+    );
+    assert!(running(&runner.jobs.list(&owner)));
+    assert_eq!(runner.jobs.free_permits(), 1);
+    runner.jobs.seal();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_goes_on_after_the_job_it_waits_for_is_killed() {
+    let directory = temporary();
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        script_call("{ sleep 3600 & wait; echo went on; } &"),
+        answer("started"),
+    ]);
+    let runner = runner_with_jobs(broker, models, 1, 2);
+    let owner = JobOwner::of(&message("start"));
+    run_session(
+        Arc::clone(&runner),
+        job_route(Duration::from_secs(30), Duration::from_secs(3600)),
+        message("start"),
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    until(Duration::from_secs(10), || {
+        runner.jobs.list(&owner).len() == 2
+    })
+    .await;
+    runner.jobs.kill(&owner, JobId::new(2)).unwrap();
+    let rows = settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
+    assert_eq!(finished(&rows[0]).0, JobOutcome::Succeeded);
+    assert_eq!(finished(&rows[1]).0, JobOutcome::Killed);
+    let Ok(JobRead::Finished(result)) = runner.jobs.result(&owner, JobId::new(1), None) else {
+        panic!("job 1 has a result");
+    };
+    assert!(result.output.fit(|_| true).unwrap().0.ends_with("went on"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_turn_hears_once_which_jobs_a_stop_ended() {
+    let remembers = || persistent_route(model_config(), window());
+    let named = r#"job 1 ("sleep 3600")"#;
+    for (by, script, turn_runs, route, named) in [
+        (StopBy::Word, "sleep 3600 &", false, remembers(), named),
+        (StopBy::Button, "sleep 3600 &", false, remembers(), named),
+        (
+            StopBy::Button,
+            "sleep 3600 & sleep 3600",
+            true,
+            remembers(),
+            named,
+        ),
+        (
+            StopBy::Word,
+            "sleep 3600 &",
+            false,
+            route(model_config()),
+            "job 1",
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) =
+            host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
+        let mut turns = vec![script_call(script)];
+        if !turn_runs {
+            turns.push(answer("I'll tell you when it's done."));
+        }
+        turns.extend([answer("on it"), answer("still on it")]);
+        let next = turns.len() - 2;
+        let models = ModelScript::new(turns);
+        let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
+        let routes = job_routes(directory.path(), None).await;
+        let driver = Arc::new(RecordingDriver::default());
+        let as_driver = || Arc::clone(&driver) as Arc<dyn ChatDriver>;
+        let route = crate::routes::BoundRoute {
+            script_timeout: Duration::from_secs(3600),
+            background_job_max_runtime: Duration::from_secs(3600),
+            ..route
+        };
+        let say = |text| {
+            tokio::spawn(run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message(text),
+                as_driver(),
+            ))
+        };
+        let owner = JobOwner::of(&message("start"));
+        let first = say("start");
+        until(Duration::from_secs(10), || {
+            running(&runner.jobs.list(&owner))
+        })
+        .await;
+        let first = if turn_runs {
+            Some(first)
+        } else {
+            first.await.unwrap();
+            None
+        };
+        let drivers = BTreeMap::from([("dev".to_owned(), as_driver())]);
+        let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+        by.stop(&mut dispatcher);
+        while dispatcher.sessions.join_next().await.is_some() {}
+        if let Some(first) = first {
+            first.await.unwrap();
+        }
+        let stopped = format!("reply:{}", crate::session::STOPPED_REPLY);
+        let said = driver.rendered();
+        assert_eq!(
+            said.iter().filter(|event| **event == stopped).count(),
+            1,
+            "{by:?}: {said:?}"
+        );
+        settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
+        let note = format!(
+            "[gateway: the person stopped {named}. A stopped job doesn't report back, and what it already did was not undone.]"
+        );
+        say("go on").await.unwrap();
+        let heard = &models.prompt(next).pop().unwrap().1;
+        assert_eq!(heard.matches(&note).count(), 1, "{by:?}: {heard}");
+        say("and then").await.unwrap();
+        let heard = &models.prompt(next + 1).pop().unwrap().1;
+        assert!(!heard.contains("the person stopped"), "{by:?}: {heard}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_while_it_opens_leaves_the_stopped_job_for_the_next_turn_to_hear() {
+    let directory = temporary();
+    let socket_path = directory.path().join("broker.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let broker = ResolvedBroker {
+        socket_path,
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+    };
+    let (reached, mut opening) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(async move {
+        let mut second_turn = Some((reached, released));
+        let mut connection = 0;
+        loop {
+            connection += 1;
+            let mut stream = DescriptorStream::new(listener.accept().await.unwrap().0);
+            let _: (RequestEnvelope, _) = stream.read_frame(FrameLimits::default()).await.unwrap();
+            if connection == 3
+                && let Some((reached, released)) = second_turn.take()
+            {
+                reached.send(()).unwrap();
+                released.await.unwrap();
+            }
+            stream
+                .write_frame(&probe_listing(), &[], FrameLimits::default())
+                .await
+                .unwrap();
+        }
+    });
+    let models = ModelScript::new([
+        script_call("sleep 3600 &"),
+        answer("started"),
+        answer("on it"),
+    ]);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
+    let routes = job_routes(directory.path(), None).await;
+    let owner = JobOwner::of(&message("start"));
+    let say = |text| {
+        tokio::spawn(run_session(
+            Arc::clone(&runner),
+            crate::routes::BoundRoute {
+                background_job_max_runtime: Duration::from_secs(3600),
+                ..persistent_route(model_config(), window())
+            },
+            message(text),
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        ))
+    };
+    say("start").await.unwrap();
+    until(Duration::from_secs(10), || {
+        running(&runner.jobs.list(&owner))
+    })
+    .await;
+    let second = say("and another thing");
+    tokio::time::timeout(Duration::from_secs(10), &mut opening)
+        .await
+        .expect("the second turn asks the broker what it may do")
+        .unwrap();
+    Dispatcher::new(&runner, &routes).press_stop(&cancel(SUBJECT, CancelVia::Button));
+    release.send(()).unwrap();
+    second.await.unwrap();
+    say("go on").await.unwrap();
+    let heard = models.prompt(models.requests() - 1).pop().unwrap().1;
+    assert!(
+        heard.contains(r#"the person stopped job 1 ("sleep 3600")"#),
+        "{heard}"
+    );
+    serving.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
+    for read_only in [false, true] {
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
+        let inbound = message("start");
+        let key = crate::conversation::ConversationKey::private(
+            &"reviewer".parse().unwrap(),
+            "dev",
+            &inbound.conversation.id,
+            inbound.subject.name(),
+        );
+        let access = crate::asset::AssetAccess::one_shot(key.clone(), String::new());
+        let run = read_only.then(|| ReadOnlyRun::begin(Arc::clone(&jobs)));
+        let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+        let limits = dekopon_process::Limits::default();
+        let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits)
+            .with_history(crate::jobs::History {
+                key: key.clone(),
+                access,
+            })
+            .within(run.as_ref());
+        dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads())
+            .run("sleep 3600 &", &ProbeInvoker(context));
+        let stop = cancel(SUBJECT, CancelVia::Button);
+        let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
+        assert_eq!(stopped.len(), 1);
+        jobs.tell_agent(&stopped);
+        assert_eq!(jobs.take_untold_stops(&key).is_none(), read_only);
+    }
+}
+
+#[derive(Default)]
+struct AddressedDriver(Mutex<Vec<(ReplyTarget, String)>>);
+
+#[async_trait::async_trait]
+impl ChatDriver for AddressedDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::NONE
+    }
+
+    async fn reply(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+    ) -> Result<(), TransportError> {
+        self.0.lock().push((target.clone(), reply.text));
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_the_running_turn() {
+    let directory = temporary();
+    let routes = job_routes(directory.path(), None).await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let model = BlockedModel::new("the first person's answer");
+    let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
+    let driver = Arc::new(AddressedDriver::default());
+    let drivers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
+    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+    dispatcher.dispatch(NO_STOP_WORDS, message("first"));
+    model.wait_until_entered().await;
+    let second = "drn:tel:number::999";
+    let theirs = ReplyTarget::Local { connection: 2 };
+    let waiting = InboundMessage {
+        reply: theirs.clone(),
+        ..message_from(second, "second")
+    };
+    dispatcher.dispatch(NO_STOP_WORDS, waiting.clone());
+    until(Duration::from_secs(5), || runner.gate.has_waiting(&waiting)).await;
+    dispatcher.press_stop(&cancel(second, CancelVia::Button));
+    until(Duration::from_secs(5), || !driver.0.lock().is_empty()).await;
+    model.release();
+    while let Some(result) = dispatcher.sessions.join_next().await {
+        result.unwrap();
+    }
+    assert_eq!(
+        *driver.0.lock(),
+        [
+            (theirs, crate::session::STOPPED_REPLY.to_owned()),
+            (
+                ReplyTarget::Local { connection: 1 },
+                "the first person's answer".to_owned()
+            ),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

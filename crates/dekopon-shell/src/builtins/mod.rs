@@ -208,7 +208,7 @@ In a watch's script or a digest, jobs can only read, and any still running when 
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
 The exit status is the last one's. Files a job wrote with `> NAME` can be read after its wait.
 If the script's time runs out first, a background job keeps going and reports back later.";
-    Kill => "kill", "stop jobs by number. What a job already did stays done.";
+    Kill => "kill", "stop jobs by number, and any it started. What a job already did stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";
