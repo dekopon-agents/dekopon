@@ -24,7 +24,7 @@ does the root `[patch]` of `tracing-core`. Never edit a checked `.wasm`: rebuild
 gateway provider, since it can't merge them. WIT mirrors stay byte-identical (the `wit_mirror` and
 `host` tests list them), and a changed contract takes a new package version.
 
-The `gh`, JSONPlaceholder and memory-chat providers live in their own repositories;
+The `gh`, JSONPlaceholder and follow providers live in their own repositories;
 `ci/fetch-external-provider-components.sh examples/providers` installs the pinned releases core
 tests read. After a fixture bump a fresh worktree holds stale copies: refetch before bisecting.
 

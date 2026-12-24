@@ -6482,6 +6482,184 @@ mod driver_tests {
         }
     }
 
+    #[tokio::test]
+    async fn one_reply_permit_tells_the_count_every_thread_and_the_closed_question() {
+        let directory = crate::tests::temporary();
+        let mut doc = crate::tests::document(directory.path());
+        doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+            "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+        doc["routes"][0] = json!({"transport": "scientist-slack", "conversation": {"kind": "any"},
+            "agent": "reviewer", "memory": {"mode": "oneShot"}});
+        let (runner, routes) = crate::tests::idle_routing_loop_from(directory.path(), doc).await;
+        let mut busy: Vec<_> = std::iter::from_fn(|| runner.gate.refusal()).collect();
+        drop(busy.pop());
+        let mock = spawn_slack_mock(accepting);
+        let mut transport = transport(&mock.base, SlackExperience::Agent);
+        let mut question = which_format();
+        question.conversation.kind = ConversationKind::DirectMessage;
+        question.conversation.id = DIRECT_CHANNEL.to_ascii_lowercase();
+        let direct = LivenessTarget::Slack {
+            channel_id: DIRECT_CHANNEL.to_owned(),
+            thread_ts: INBOUND_TS.to_owned(),
+            message_ts: INBOUND_TS.to_owned(),
+            initiator_user_id: USER.to_owned(),
+            conversation_id: question.conversation.key(),
+        };
+        transport.replier.ask(&direct, question).await.unwrap();
+        let build = json!({"type": "message", "channel": DIRECT_CHANNEL, "channel_type": "im",
+            "user": USER, "ts": "1700000000.000800", "text": "build"});
+        let build = transport
+            .routable(TEAM, &build, &Span::none())
+            .await
+            .unwrap()
+            .expect("a direct message is routable");
+        let job = runner
+            .jobs
+            .admit(
+                (
+                    crate::jobs::JobOwner::of(&build),
+                    build.received_at.into_std(),
+                ),
+                crate::wake::Anchor::for_job(&build, &crate::tests::journal_route()).unwrap(),
+                None,
+                Arc::from("sleep 3600"),
+                &runner.shell_threads,
+            )
+            .expect("a free slot");
+        let stop = json!({"type": "message", "channel": DIRECT_CHANNEL, "channel_type": "im",
+            "user": USER, "ts": "1700000000.000900", "text": "stop"});
+        let stop = transport
+            .routable(TEAM, &stop, &Span::none())
+            .await
+            .unwrap()
+            .expect("a direct message is routable");
+        let mut dispatcher = crate::tests::Dispatcher::new(&runner, &routes).with_drivers(
+            std::collections::BTreeMap::from([(
+                "scientist-slack".to_owned(),
+                Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
+            )]),
+        );
+        dispatcher.dispatch(&["stop".to_owned()], stop);
+        while let Some(ended) = dispatcher.sessions.join_next().await {
+            ended.unwrap();
+        }
+        assert!(job.signal.is_cancelled());
+        let edit = mock.body("/api/chat.update");
+        assert_eq!(
+            [&edit["channel"], &edit["ts"], &edit["text"]],
+            [DIRECT_CHANNEL, POSTED_TS, "Question cancelled."]
+        );
+        let replies: Vec<_> = answer_posts(&mock)
+            .into_iter()
+            .skip(1)
+            .map(|post| (post["thread_ts"].clone(), post["text"].clone()))
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                (
+                    json!("1700000000.000900"),
+                    json!(
+                        "Stopped 1 job. Closed 1 question. Anything I already did was not undone."
+                    )
+                ),
+                (
+                    json!("1700000000.000800"),
+                    json!(crate::session::STOPPED_REPLY)
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_top_level_direct_message_or_mention_opens_a_slack_thread() {
+        const TS: &str = "1700000000.000900";
+        for (experience, channel, kind, thread, text, opens) in [
+            (
+                SlackExperience::Agent,
+                DIRECT_CHANNEL,
+                "im",
+                None,
+                "stop",
+                true,
+            ),
+            (
+                SlackExperience::Agent,
+                DIRECT_CHANNEL,
+                "im",
+                Some(TS),
+                "stop",
+                true,
+            ),
+            (
+                SlackExperience::Agent,
+                DIRECT_CHANNEL,
+                "im",
+                Some(INBOUND_TS),
+                "stop",
+                false,
+            ),
+            (
+                SlackExperience::Classic,
+                DIRECT_CHANNEL,
+                "im",
+                None,
+                "stop",
+                false,
+            ),
+            (
+                SlackExperience::Agent,
+                CHANNEL,
+                "channel",
+                None,
+                "<@B0123ABC> stop",
+                true,
+            ),
+            (
+                SlackExperience::Classic,
+                CHANNEL,
+                "channel",
+                None,
+                "<@B0123ABC> stop",
+                true,
+            ),
+            (
+                SlackExperience::Agent,
+                CHANNEL,
+                "channel",
+                Some(INBOUND_TS),
+                "<@B0123ABC> stop",
+                false,
+            ),
+            (
+                SlackExperience::Agent,
+                "G0123ABC",
+                "mpim",
+                None,
+                "<@B0123ABC> stop",
+                false,
+            ),
+        ] {
+            let mock = spawn_slack_mock(accepting);
+            let mut transport = transport(&mock.base, experience);
+            let mut event = json!({"type": if kind == "im" { "message" } else { "app_mention" },
+                "channel": channel, "channel_type": kind, "user": USER, "ts": TS, "text": text});
+            if let Some(thread) = thread {
+                event["thread_ts"] = json!(thread);
+            }
+            let message = transport
+                .routable(TEAM, &event, &Span::none())
+                .await
+                .unwrap()
+                .expect("the message is routable");
+            assert_eq!(
+                message.opens_slack_thread(),
+                opens,
+                "{experience:?} {event}"
+            );
+        }
+    }
+
     async fn question_stopped_while_waiting_out_a_429(
         stopped_by: &str,
     ) -> (crate::progress::Delivery, SlackTransport, SlackMock) {
@@ -6619,7 +6797,10 @@ mod driver_tests {
             panic!("a press on the Stop button is routed as a cancel request");
         };
         assert_eq!(request.transport, "scientist-slack");
-        assert_eq!(request.place.key(), CONVERSATION);
+        assert_eq!(
+            request.place,
+            crate::transport::StopPlace::Key(CONVERSATION.to_owned())
+        );
         assert_eq!(request.subject, SUBJECT);
         assert_eq!(request.via, CancelVia::Button);
         assert!(
@@ -6716,11 +6897,14 @@ mod driver_tests {
             panic!("a press on the Stop button is routed as a cancel request");
         };
         assert_eq!(
-            request.place.key(),
-            message.conversation.key(),
+            request.place,
+            crate::transport::StopPlace::Key(message.conversation.key()),
             "the value on the button and the key the session is registered under are one value"
         );
-        assert_eq!(request.place.key(), CONVERSATION);
+        assert_eq!(
+            request.place,
+            crate::transport::StopPlace::Key(CONVERSATION.to_owned())
+        );
         assert_eq!(request.subject, SUBJECT);
         assert_eq!(request.via, CancelVia::Button);
     }
@@ -6755,7 +6939,10 @@ mod driver_tests {
             .expect("the envelope is readable")
             .expect("a native stop is a cancel request");
 
-        assert_eq!(stopped.place.key(), message.conversation.key());
+        assert_eq!(
+            stopped.place,
+            crate::transport::StopPlace::Key(message.conversation.key())
+        );
         assert_eq!(stopped.via, CancelVia::NativeStop);
         assert_eq!(stopped.subject, SUBJECT);
     }

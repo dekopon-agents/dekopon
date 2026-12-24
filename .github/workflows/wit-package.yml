@@ -666,46 +666,28 @@ jobs:
             (.types[.worlds[0].exports.invoke.function.result].kind.result == {"ok":null,"err":"u8"})
           ' "$description"
 
-      - name: Verify storage-importing provider fixtures
+      - name: Verify the storage-importing provider fixture
         shell: bash
         run: |
           set -euo pipefail
-          for name in memory-chat storage-probe; do
-            component="examples/providers/$name-provider.wasm"
-            description="target/wit-package/$name.json"
-            wasm-tools validate "$component"
-            wasm-tools component wit --json "$component" > "$description"
-            expected=jsonl
-            package=dekopon:storage@0.1.0
-            if [ "$name" = storage-probe ]; then
-              expected=durable-files
-              package="$STORAGE_WIT_PACKAGE"
-              jq --exit-status --arg interface "$expected" --arg package "$package" '
-                (.packages | map(.name) == ["dekopon:stdio@0.1.0", $package, "root:component"]) and
-                (.worlds | length == 1) and
-                (.worlds[0].name == "root") and
-                (.worlds[0].imports == {"interface-0":{"interface":{"id":0}}, "interface-1":{"interface":{"id":1}}}) and
-                ([.interfaces[].name] == ["streams", $interface]) and
-                ((.worlds[0].exports | keys) == ["describe", "invoke", "run-command"]) and
-                (.worlds[0].exports."run-command".function.params[1].type == "bool") and
-                (.types[.worlds[0].exports.invoke.function.result].kind.result == {"ok":null,"err":"u8"})
-              ' "$description"
-            else
-              jq --exit-status --arg interface "$expected" --arg package "$package" '
-                (.packages | map(.name) == [$package, "root:component"]) and
-                (.worlds | length == 1) and
-                (.worlds[0].name == "root") and
-                (.worlds[0].imports == {"interface-0": {"interface": {"id": 0}}}) and
-                ((.worlds[0].exports | keys) == ["describe", "invoke", "run-command"]) and
-                (.interfaces | length == 1) and
-                (.interfaces[0].name == $interface)
-              ' "$description"
-            fi
-            if grep -Eqi 'wasi:|wasm-bindgen|js-sys' "$description"; then
-              echo "forbidden ambient import in $component" >&2
-              exit 1
-            fi
-          done
+          component=examples/providers/storage-probe-provider.wasm
+          description=target/wit-package/storage-probe.json
+          wasm-tools validate "$component"
+          wasm-tools component wit --json "$component" > "$description"
+          jq --exit-status --arg package "$STORAGE_WIT_PACKAGE" '
+            (.packages | map(.name) == ["dekopon:stdio@0.1.0", $package, "root:component"]) and
+            (.worlds | length == 1) and
+            (.worlds[0].name == "root") and
+            (.worlds[0].imports == {"interface-0":{"interface":{"id":0}}, "interface-1":{"interface":{"id":1}}}) and
+            ([.interfaces[].name] == ["streams", "durable-files"]) and
+            ((.worlds[0].exports | keys) == ["describe", "invoke", "run-command"]) and
+            (.worlds[0].exports."run-command".function.params[1].type == "bool") and
+            (.types[.worlds[0].exports.invoke.function.result].kind.result == {"ok":null,"err":"u8"})
+          ' "$description"
+          if grep -Eqi 'wasi:|wasm-bindgen|js-sys' "$description"; then
+            echo "forbidden ambient import in $component" >&2
+            exit 1
+          fi
 
       - name: Verify HTTP-importing provider fixtures
         shell: bash

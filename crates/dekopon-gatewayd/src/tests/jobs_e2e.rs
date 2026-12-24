@@ -757,17 +757,8 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
     ] {
         let directory = temporary();
         let journal = temporary();
-        let delivered = [
-            memory_surface_response(),
-            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-        ];
-        let (broker, mut observed) = host_stub_broker(
-            directory.path(),
-            std::iter::once(memory_surface_response())
-                .chain(delivered.into_iter().cycle().take(4))
-                .collect(),
-        )
-        .await;
+        let (broker, mut observed) =
+            host_stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
         let models = InterruptibleModel::at_request(
             [
                 script_call("echo finished &"),
@@ -806,17 +797,9 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
             0
         );
         assert_eq!(driver.replies(), ["finished"]);
-        for _ in 0..2 {
-            assert!(matches!(
-                observed.recv().await.expect("surface request").request,
-                BrokerRequest::Capabilities { .. }
-            ));
-        }
-        let record = observed.recv().await.expect("the delivered turn's record");
-        let BrokerRequest::RecordDeliveredTurn { turn, .. } = record.request else {
-            panic!("expected a delivered turn: {record:?}");
-        };
-        assert_eq!(turn.user(), "person said this");
+        assert_eq!(capability_listings(&mut observed), 2);
+        let saved = only_saved_turn(journal.path(), &route);
+        assert!(saved.contains("person said this"), "{saved}");
 
         let live = models.prompt(2);
         let (role, previous) = &live[live.len() - 2];
@@ -2289,7 +2272,6 @@ pub(super) fn attested(
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }

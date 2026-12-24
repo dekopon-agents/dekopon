@@ -1378,6 +1378,7 @@ const fn via_label(via: dekopon_agent::CancelVia) -> &'static str {
         dekopon_agent::CancelVia::NativeStop => "native-stop",
         dekopon_agent::CancelVia::Button => "button",
         dekopon_agent::CancelVia::StopReply => "stop-reply",
+        dekopon_agent::CancelVia::MainBox => "main-box",
     }
 }
 
