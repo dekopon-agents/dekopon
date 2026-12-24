@@ -327,6 +327,11 @@ async fn telegram_call_failures_never_render_bot_tokens() {
     );
     let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{";
     let script: Vec<(String, Option<String>)> = vec![
+        (format!("GET /bot{TOKEN}/getMe "), None),
+        (
+            format!("GET /bot{TOKEN}/getMe "),
+            Some(truncated.to_owned()),
+        ),
         (format!("GET /bot{TOKEN}/getUpdates?"), None),
         (format!("GET /bot{TOKEN}/getFile?"), None),
         (format!("GET /bot{TOKEN}/getFile?"), Some(answered.clone())),
@@ -403,6 +408,14 @@ async fn telegram_call_failures_never_render_bot_tokens() {
 
     let failures = tokio::time::timeout(Duration::from_secs(10), async {
         vec![
+            (
+                "connect",
+                transport.connect().await.expect_err("broken peer"),
+            ),
+            (
+                "connect: response body",
+                transport.connect().await.expect_err("broken peer"),
+            ),
             (
                 "poll",
                 transport.poll_once().await.expect_err("broken peer"),

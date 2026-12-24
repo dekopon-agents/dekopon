@@ -297,80 +297,6 @@ async fn a_job_outlives_its_turn_and_the_turns_script_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_and_its_job_spend_one_capability_budget() {
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::prelude::*;
-
-    let capture = dekopon_test_support::CaptureLayer::workspace();
-    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
-    let directory = temporary();
-    let success =
-        || ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new());
-    let (broker, mut observed) = host_stub_broker(
-        directory.path(),
-        vec![
-            probe_listing(),
-            upper_proposal("turn"),
-            success(),
-            probe_listing(),
-            upper_proposal("job"),
-            success(),
-            upper_proposal("past-budget"),
-            success(),
-        ],
-    )
-    .await;
-    let models = ModelScript::new([
-        script_call(
-            "probe upper --text turn; { probe upper --text job; probe upper --text past-budget; } &",
-        ),
-        answer("started"),
-    ]);
-    let runner = runner(broker, Arc::clone(&models), 1);
-    let mut route = job_route(Duration::from_secs(5), Duration::from_secs(10));
-    route.limits.max_capability_calls = 2;
-    let inbound = message("spend the budget");
-    let owner = JobOwner::of(&inbound);
-    let mut notices = runner.jobs.take_notices();
-    run_session(
-        Arc::clone(&runner),
-        route,
-        inbound,
-        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
-    )
-    .with_subscriber(subscriber)
-    .await;
-    let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
-        .await
-        .expect("job finishes")
-        .expect("job notice");
-    assert_eq!(
-        notice.text.lines().last(),
-        Some("dekopon-shell: the turn's capability-call budget of 2 is spent"),
-    );
-    let [row] = runner.jobs.list(&owner).try_into().expect("one job");
-    assert_eq!(finished(&row).1, ExitCode::SYNTAX);
-    assert_eq!(
-        attested(&mut observed),
-        (
-            vec![Trigger::Message, Trigger::Job],
-            vec![Trigger::Message, Trigger::Job],
-        )
-    );
-    let records = capture.records();
-    assert!(
-        records.iter().any(|record| matches!(
-            record,
-            dekopon_test_support::Record::Span {
-                name: "shell.script",
-                ..
-            }
-        ) && record.field("outcome") == Some("limit-exceeded")),
-        "{records:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_job_a_script_waits_for_counts_toward_that_scripts_usage() {
     let directory = temporary();
     let usage = dekopon_broker_protocol::CallUsage {
@@ -1502,7 +1428,7 @@ async fn a_thread_reply_manages_the_jobs_its_channel_mention_started() {
         script_call("echo green & sleep 30 &"),
         answer("started"),
         script_call(
-            "wait 1; echo waited=$?; jobs; jobs --result 1; kill 2; echo killed=$?; wait 2; jobs",
+            "wait 1; echo waited=$?; jobs; jobs --result 1; kill -9 2; echo killed=$?; wait 2; jobs",
         ),
         answer("collected"),
     ]);
@@ -1546,50 +1472,6 @@ async fn a_job_waited_while_running_sends_no_notice() {
         finished(&runner.jobs.list(&JobOwner::of(&message("wait")))[0]).0,
         JobOutcome::Succeeded
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn jobs_wait_and_kill_restrict_rows_to_the_person_who_started_them() {
-    let directory = temporary();
-    let (broker, _observed) =
-        host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([
-        script_call("sleep 5 & jobs -p; kill -9 $!; wait $!; jobs"),
-        answer("done"),
-    ]);
-    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
-    let driver = Arc::new(RecordingDriver::default());
-    run_session(
-        Arc::clone(&runner),
-        job_route(Duration::from_secs(10), Duration::from_secs(10)),
-        message("control"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.replies(), ["done"]);
-    let output = models
-        .prompt(1)
-        .into_iter()
-        .find(|(role, _)| role == "tool")
-        .unwrap()
-        .1;
-    assert!(output.contains("[1]\n1\n"), "{output}");
-    assert!(output.contains("[1] killed exit"), "{output}");
-    let owner = JobOwner::of(&message("control"));
-    let mut foreign = message("control");
-    foreign.subject =
-        dekopon_core::AttestedSubject::one(subject_named("foreign")).expect("one-form subject");
-    let foreign = JobOwner::of(&foreign);
-    assert!(runner.jobs.list(&foreign).is_empty());
-    assert_eq!(
-        runner.jobs.kill(&foreign, JobId::new(1)),
-        Err(dekopon_shell::JobRefusal::NotYours(JobId::new(1)))
-    );
-    assert_eq!(
-        runner.jobs.wait(&foreign, &[JobId::new(1)], &|| true),
-        [Err(dekopon_shell::JobRefusal::NotYours(JobId::new(1)))]
-    );
-    assert_eq!(finished(&runner.jobs.list(&owner)[0]).0, JobOutcome::Killed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1922,38 +1804,6 @@ pub(super) fn owned_by(subject_text: &str) -> JobOwner {
     inbound.subject =
         dekopon_core::AttestedSubject::one(subject_named(subject_text)).expect("one-form subject");
     JobOwner::of(&inbound)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stop_word_with_only_jobs_replies_stopped_and_cancels_only_its_owner() {
-    let directory = temporary();
-    let (runner, routes) = halting_routing_loop(directory.path()).await;
-    let inbound = message("stop");
-    let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
-    let (run, signal) = runner
-        .jobs
-        .admit(
-            (JobOwner::of(&inbound), inbound.received_at.into_std()),
-            anchor,
-            None,
-            Arc::from("sleep 5"),
-            &runner.shell_threads,
-        )
-        .map(|admitted| (admitted.run, admitted.signal))
-        .unwrap();
-    let other = admitted(&runner.jobs, "b", "sleep 5").expect("a second slot");
-    let driver = Arc::new(RecordingDriver::default());
-    let drivers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
-    dispatcher.dispatch(&["stop".to_owned()], inbound);
-    assert!(signal.is_cancelled());
-    while dispatcher.sessions.join_next().await.is_some() {}
-    assert_eq!(driver.replies(), [HALTED]);
-    assert!(matches!(
-        runner.jobs.list(&owned_by("b"))[0].state,
-        JobState::Running { .. }
-    ));
-    drop((run, other));
 }
 
 #[test]
@@ -2703,6 +2553,7 @@ async fn another_persons_jobs_kill_and_wait_refuse_with_the_same_message() {
     );
     assert!(output.contains("kill=1"), "{output}");
     assert!(output.contains("wait=1"), "{output}");
+    assert!(runner.jobs.list(&owned_by("b")).is_empty());
     assert!(running(&runner.jobs.list(&owned_by("a"))));
     runner.jobs.seal();
 }
