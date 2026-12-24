@@ -402,13 +402,17 @@ impl RoutingTable {
     }
 
     pub(crate) fn route_for_anchor(&self, anchor: &Anchor) -> Option<&BoundRoute> {
+        self.answering(anchor)
+            .filter(|route| &route.agent == anchor.agent())
+    }
+
+    pub(crate) fn answering(&self, anchor: &Anchor) -> Option<&BoundRoute> {
         self.find(
-            &anchor.transport().to_string(),
+            anchor.transport().as_str(),
             anchor.conversation(),
             anchor.subject(),
         )
         .map(|(_, route)| route)
-        .filter(|route| &route.agent == anchor.agent())
     }
 
     pub(crate) fn find(

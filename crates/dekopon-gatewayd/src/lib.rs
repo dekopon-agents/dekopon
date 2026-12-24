@@ -651,26 +651,39 @@ async fn acquire_store(
     let rows = offload(move || reading.restore(SystemTime::now()))
         .await
         .map_err(task)??;
-    let durable_route = |anchor: &store::AnchorRow| {
+    let answering = |anchor: &store::AnchorRow| {
         routes
             .find(
                 anchor.transport.as_str(),
                 &anchor.conversation,
                 &anchor.subject,
             )
-            .is_some_and(|(_, route)| route.agent == anchor.agent && route.stores_memory())
+            .map(|(_, route)| route)
     };
     let mut skipped = 0usize;
     for (_, row) in rows.wakes {
         restored.reserved = restored.reserved.max(Some(row.id));
-        if durable_route(&row.anchor) {
-            restored.wakes.push(row);
-        } else {
-            skipped += 1;
+        let kept = match answering(&row.anchor) {
+            Some(route) if route.agent == row.anchor.agent => route.stores_memory().then_some(row),
+            Some(_) => row.under_another_agent(),
+            None => {
+                dekopon_core::warn_event!(
+                    event: "gateway_wake_restore_skipped",
+                    class: "no-route",
+                    wake.id = %row.id
+                );
+                None
+            }
+        };
+        match kept {
+            Some(row) => restored.wakes.push(row),
+            None => skipped += 1,
         }
     }
     for (key, row) in rows.interrupted_jobs {
-        if durable_route(&row.anchor) {
+        if answering(&row.anchor)
+            .is_some_and(|route| route.agent == row.anchor.agent && route.stores_memory())
+        {
             restored.jobs.push((key, row));
         } else {
             skipped += 1;

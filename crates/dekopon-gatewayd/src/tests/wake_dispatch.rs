@@ -4,6 +4,9 @@ use dekopon_broker_protocol::Trigger;
 use futures_util::FutureExt as _;
 use tokio::{sync::oneshot, task::JoinHandle};
 
+#[path = "wake_agent_change.rs"]
+mod agent_change;
+
 const GRACE: Duration = Duration::from_secs(5);
 
 struct Serving {
@@ -64,7 +67,7 @@ impl Serving {
         (replay, asked): (Replay, impl Future<Output = ()> + Send + 'static),
     ) -> Self {
         let config = resolved(directory, input).await;
-        let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+        let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
         let gate = runner.gate.clone();
         let gateway = Gateway::new(
             runner,
@@ -861,7 +864,8 @@ impl ChatDriver for Chat {
 
 struct Room {
     directory: tempfile::TempDir,
-    acquired: Acquired,
+    document: Value,
+    durable: Arc<DurableStore>,
     store: Arc<WakeStore>,
     offers: Arc<AtomicUsize>,
     replay: Option<Replay>,
@@ -877,21 +881,40 @@ impl Room {
         (places, threads): (usize, u32),
     ) -> Self {
         let acquired = acquire(&directory.path().join("state.sqlite"));
-        let (store, replay) = restored(&acquired, SystemTime::now());
+        let wakes = restored(&acquired, SystemTime::now());
+        let document = room_document(directory.path());
+        let runner = runner_with(broker, models, places);
+        Self::holding(
+            (directory, document),
+            acquired.store,
+            wakes,
+            runner,
+            threads,
+        )
+    }
+
+    fn holding(
+        (directory, document): (tempfile::TempDir, Value),
+        durable: Arc<DurableStore>,
+        (store, replay): (Arc<WakeStore>, Replay),
+        runner: Arc<SessionRunner>,
+        threads: u32,
+    ) -> Self {
         store.reoffer_after.set(SOON).unwrap();
-        let mut runner = Arc::into_inner(runner_with(broker, models, places)).unwrap();
+        let mut runner = Arc::into_inner(runner).unwrap();
         runner.shell_threads =
             dekopon_process::ShellThreads::new(threads, tokio::runtime::Handle::current());
         runner.thread_owner = crate::threads::Owner::new(threads);
         runner.wakes = Some(Arc::clone(&store));
         runner.jobs = Arc::new(
             crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
-                .with_durable(Some(Arc::clone(&acquired.store)), store.reserved_job_ids())
+                .with_durable(Some(Arc::clone(&durable)), store.reserved_job_ids())
                 .with_ended_jobs(Arc::clone(&store)),
         );
         Self {
             directory,
-            acquired,
+            document,
+            durable,
             offers: count_queries(&store),
             store,
             replay: Some(replay),
@@ -908,7 +931,7 @@ impl Room {
     async fn serve_with(&mut self, driver: Arc<dyn ChatDriver>) -> Serving {
         Serving::serve(
             self.directory.path(),
-            &room_document(self.directory.path()),
+            &self.document,
             Arc::clone(&self.runner),
             driver,
             (self.replay.take().unwrap(), std::future::pending()),
@@ -1008,8 +1031,7 @@ impl Room {
     }
 
     fn owed_jobs(&self) -> usize {
-        self.acquired
-            .store
+        self.durable
             .restore(SystemTime::now())
             .unwrap()
             .interrupted_jobs
