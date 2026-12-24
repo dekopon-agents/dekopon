@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use dekopon_broker::{
     AgentCredentials, AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext,
     Broker, BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, InvocationRequest, Leniency, PolicyEngine, PolicyWorld,
-    SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
-    StartupWarning,
+    ConstraintSet, IdentityDirectory, InvocationRequest, Leniency, LoginFailure, PolicyEngine,
+    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding, StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
@@ -270,13 +270,14 @@ impl SecretResolver for StaticSecretResolver {
 }
 
 #[derive(Debug)]
-struct MissingSecretResolver;
+struct FailingSecretResolver(LoginFailure);
 
 #[async_trait]
-impl SecretResolver for MissingSecretResolver {
+impl SecretResolver for FailingSecretResolver {
     async fn resolve(&self, _secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
         Err(SecretResolutionError {
-            category: "missing",
+            category: "fixture",
+            failure: self.0,
         })
     }
 }
@@ -1807,6 +1808,7 @@ pub(super) fn secret_binding(
         capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![authority.to_owned()],
         allowed_methods: vec!["GET".to_owned()],
         allowed_paths: vec![HttpPathRule::Exact {
@@ -2150,6 +2152,7 @@ async fn a_default_or_a_proposal_equal_to_it_needs_no_grant_but_still_needs_the_
                         capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                         sink: SecretSinkKind::HttpBearer,
                         basic_username: None,
+                        header: None,
                         allowed_hosts: vec![authority.clone()],
                         allowed_methods: vec!["GET".to_owned()],
                         allowed_paths: vec![HttpPathRule::Exact {
@@ -2267,6 +2270,7 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
                 capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
+                header: None,
                 allowed_hosts: vec![authority.clone()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {
@@ -2325,21 +2329,38 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
     dekopon_broker_host::enable_test_component_memoization();
     use dekopon_capability::InvocationOutcome::{Denied, Failed};
 
-    for (policy, resolver, outcome, error) in [
+    let permitted = r#"@id("caller-secret-use")
+        permit(principal == Dekopon::Principal::"caller",
+               action == Dekopon::Action::"secret.use",
+               resource == Dekopon::Secret::"drn:secret:http-probe/token");"#;
+    let failing = |failure, sentence| {
+        (
+            permitted,
+            Arc::new(FailingSecretResolver(failure)) as Arc<dyn SecretResolver>,
+            Failed,
+            "secret-resolution",
+            Some(sentence),
+        )
+    };
+    for (policy, resolver, outcome, error, sentence) in [
         (
             "",
             Arc::new(StaticSecretResolver(b"never-resolved")) as Arc<dyn SecretResolver>,
             Denied,
             "secret-denied",
+            None,
         ),
-        (
-            r#"@id("caller-secret-use")
-            permit(principal == Dekopon::Principal::"caller",
-                   action == Dekopon::Action::"secret.use",
-                   resource == Dekopon::Secret::"drn:secret:http-probe/token");"#,
-            Arc::new(MissingSecretResolver),
-            Failed,
-            "secret-resolution",
+        failing(
+            LoginFailure::Unanswered,
+            "The login service didn't answer. Try again in a few minutes.",
+        ),
+        failing(
+            LoginFailure::Refused,
+            "The login service refused. Try once more; if it refuses again, the operator has to look.",
+        ),
+        failing(
+            LoginFailure::Permanent,
+            "This login needs the operator. Trying again won't help.",
         ),
     ] {
         let registry = BrokerProviderRegistry::load(
@@ -2379,6 +2400,7 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
                     capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                     sink: SecretSinkKind::HttpBearer,
                     basic_username: None,
+                    header: None,
                     allowed_hosts: vec!["127.0.0.1:9".to_owned()],
                     allowed_methods: vec!["GET".to_owned()],
                     allowed_paths: vec![HttpPathRule::Exact {
@@ -2407,6 +2429,10 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
             .expect("refusal audited");
         assert_eq!(result.result.outcome, outcome);
         assert_eq!(result.result.error.as_deref(), Some(error));
+        if sentence.is_some() {
+            let detail = result.result.detail.as_ref();
+            assert_eq!(detail.map(|detail| detail.message.as_str()), sentence);
+        }
         let records = audit_records(&audit, ("invocation.id", "invoke-secret-refused"));
         if outcome == Denied {
             assert!(
@@ -2421,6 +2447,14 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
             assert_eq!(records.len(), 2, "decision plus terminal failed execution");
             assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
             assert_eq!(records[1].field("error"), Some("secret-resolution"));
+            let failures = audit.events_where(
+                "dekopon_broker",
+                &[
+                    ("event", "broker_secret_resolution_failed"),
+                    ("secret", secret_drn().as_str()),
+                ],
+            );
+            assert_eq!(failures.len(), 1, "{}", audit.text());
             assert_eq!(records[1].field("http.calls"), None);
             // A secret store that can't answer is a fault.
             assert_eq!(
@@ -2476,6 +2510,7 @@ fn basic_secret_broker(
                 capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                 sink: SecretSinkKind::HttpBasic,
                 basic_username: Some(username.to_owned()),
+                header: None,
                 allowed_hosts: vec![authority.to_owned()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {

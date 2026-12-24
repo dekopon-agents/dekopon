@@ -73,8 +73,8 @@ pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams,
 pub use dekopon_http_host::{
     AssertionScope, Header as HttpHeader, HttpHostCeilings, HttpRequestFacts, PolicyViolation,
     ReachableDestinationSettings, Request as HttpRequest, RequestAuthorizer, RequestRefusal,
-    RequestRules, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
-    vm_login_message,
+    RequestRules, VmLogin, VmLoginRefusal, check_basic_secret, check_token_secret, is_vm_exec_path,
+    reachable_destination_settings, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
@@ -91,7 +91,6 @@ pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
 };
-pub use storage::CommitHold;
 pub use test_component_memo::{TestComponentMemoization, enable_test_component_memoization};
 
 pub(crate) mod bindings {
@@ -1440,12 +1439,10 @@ impl BrokerWasmProvider {
             ),
             SettingsState::invoke(settings),
         )?;
-        let mut end = CallEnd {
+        let end = CallEnd {
             peer_gone: assets.cancel.take(),
             allowance: std::mem::take(&mut assets.allowance),
-            ..CallEnd::default()
         };
-        let hold = assets.hold.take();
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
@@ -1483,7 +1480,7 @@ impl BrokerWasmProvider {
                 reused,
                 constraints,
                 operation_timeout,
-                &mut end,
+                end,
             )
             .await;
         executed = executed
@@ -1525,43 +1522,9 @@ impl BrokerWasmProvider {
             }),
             Err(error) => Err(error),
         };
-        let mut commit = executed.is_ok();
+        let commit = executed.is_ok();
         let usage = record_store_outcome(&mut store, initial_fuel);
         let mut data = store.into_data().finish_guest(derivable.filter(|_| commit));
-        if commit
-            && let Some(hold) = hold
-            && data.storage.holds_commits()
-        {
-            let settled = tokio::select! {
-                biased;
-                settled = dekopon_concurrency::wait(
-                    "broker.held_commit",
-                    hold.wait(usage, clock.remaining(operation_timeout, started)),
-                ) => settled,
-                error = end.reached() => storage::Settled::Ended(error),
-            };
-            match settled {
-                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
-                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {
-                    commit = false;
-                }
-                storage::Settled::Gone => {
-                    commit = false;
-                    executed = Err(BrokerHostError::PeerDisconnected);
-                }
-                storage::Settled::Ended(error) => {
-                    commit = false;
-                    executed = Err(error);
-                }
-                storage::Settled::Expired => {
-                    commit = false;
-                    executed = Err(BrokerHostError::Timeout {
-                        operation: format!("hold {capability}"),
-                        timeout_ms: constraints.timeout_ms,
-                    });
-                }
-            }
-        }
         if let Err(source) = data.storage.finish(commit).await {
             executed = Err(BrokerHostError::Storage { source });
         }
@@ -1610,7 +1573,7 @@ impl BrokerWasmProvider {
         reused: Option<&DerivedAsset>,
         constraints: &ExecutionConstraints,
         operation_timeout: Duration,
-        end: &mut CallEnd,
+        end: CallEnd,
     ) -> Result<u8, BrokerHostError> {
         let clock = store.data().stdio.clock.clone();
         let operation = async {
@@ -1709,12 +1672,11 @@ impl BrokerWasmProvider {
 struct CallEnd {
     peer_gone: Option<tokio::sync::watch::Receiver<bool>>,
     allowance: CallAllowance,
-    began: Option<tokio::time::Instant>,
 }
 
 impl CallEnd {
-    async fn reached(&mut self) -> BrokerHostError {
-        let began = *self.began.get_or_insert_with(tokio::time::Instant::now);
+    async fn reached(mut self) -> BrokerHostError {
+        let began = tokio::time::Instant::now();
         let peer_gone = async {
             if let Some(signal) = self.peer_gone.as_mut()
                 && signal.wait_for(|gone| *gone).await.is_ok()

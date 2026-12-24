@@ -5,6 +5,70 @@ use crate::{ShutdownDeadline, refresh_scheduler, secrets::ScheduledCatalog};
 
 mod integrate_tests;
 
+#[tokio::test]
+async fn a_check_passes_only_a_login_its_next_use_could_mint() {
+    let dir = tempfile::tempdir().unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    let private = |name: &str, contents: String| {
+        let path = dir.path().join(name);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    let spent = "spent-seed-private-sentinel";
+    let digest = super::super::hex_sha256(spent.as_bytes());
+    let sealed = private(
+        "sealed.json",
+        json!({"version":2,"state":"sealed","since":10,"cause":"reauthorization-required","adoptedSeedSha256":digest})
+            .to_string(),
+    );
+    let live = dir.path().join("live.json");
+    write_record(&live, 1);
+    let malformed = private("malformed.json", "{}".to_owned());
+    let absent = dir.path().join("absent.json");
+    let spent = private("spent.seed", spent.to_owned());
+    let fresh = private("fresh.seed", "fresh-seed-private-sentinel".to_owned());
+    for (record, seed, reason) in [
+        (&live, None, None),
+        (&sealed, Some(&fresh), None),
+        (&absent, Some(&fresh), None),
+        (
+            &sealed,
+            Some(&spent),
+            Some("source requires reauthorization"),
+        ),
+        (&sealed, None, Some("source requires reauthorization")),
+        (&malformed, None, Some("source response is malformed")),
+        (
+            &absent,
+            None,
+            Some("neither the record nor a seed file exists"),
+        ),
+        (
+            &absent,
+            Some(&absent),
+            Some("neither the record nor a seed file exists"),
+        ),
+    ] {
+        let mut value = source_value(record, "https://login.example.test/token");
+        if let Some(seed) = seed {
+            value["seedPath"] = json!(seed);
+        }
+        let source = serde_json::from_value(value).unwrap();
+        let checked = super::super::check_material(drn("one"), source, uid)
+            .await
+            .map_err(|error| error.to_string());
+        assert_eq!(
+            checked,
+            reason.map_or(Ok(()), |reason| Err(format!(
+                "{} recordPath {}: {reason}",
+                drn("one"),
+                record.display()
+            )))
+        );
+    }
+}
+
 #[test]
 fn boot_inspection_reports_each_sealed_drn_and_malformed_record_without_values() {
     let dir = tempfile::tempdir().unwrap();
@@ -23,6 +87,7 @@ fn boot_inspection_reports_each_sealed_drn_and_malformed_record_without_values()
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             super::super::oauth2::inspect_boot(
                 &path,
+                None,
                 rustix::process::geteuid().as_raw(),
                 &drn(name),
             );
@@ -32,6 +97,7 @@ fn boot_inspection_reports_each_sealed_drn_and_malformed_record_without_values()
         fs::set_permissions(&malformed, fs::Permissions::from_mode(0o600)).unwrap();
         super::super::oauth2::inspect_boot(
             &malformed,
+            None,
             rustix::process::geteuid().as_raw(),
             &drn("malformed"),
         );

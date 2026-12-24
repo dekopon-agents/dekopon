@@ -67,7 +67,6 @@ pub struct AssetInputs {
     pub upcalls: Option<
         dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
     >,
-    pub hold: Option<crate::CommitHold>,
 }
 
 #[derive(Debug, Default)]
@@ -2377,7 +2376,6 @@ mod tests {
         let constraints = dekopon_capability::ExecutionConstraints::default();
         let (capture, _guard) = trace_assets();
         {
-            let mut end = crate::CallEnd::default();
             let call = provider.execute_in_store(
                 &mut store,
                 &capability,
@@ -2385,7 +2383,7 @@ mod tests {
                 None,
                 &constraints,
                 Duration::from_secs(5),
-                &mut end,
+                crate::CallEnd::default(),
             );
             tokio::pin!(call);
             assert!(
@@ -2426,7 +2424,6 @@ mod tests {
         let capability = "http-probe.fetch".parse().unwrap();
         let constraints = dekopon_capability::ExecutionConstraints::default();
         {
-            let mut end = crate::CallEnd::default();
             let call = provider.execute_in_store(
                 &mut store,
                 &capability,
@@ -2434,7 +2431,7 @@ mod tests {
                 None,
                 &constraints,
                 Duration::from_secs(5),
-                &mut end,
+                crate::CallEnd::default(),
             );
             tokio::pin!(call);
             let pause = Duration::from_millis(50);

@@ -52,6 +52,21 @@ pub use egress::{
     EgressPush, EgressReturn, PushedToken, TokenTarget,
 };
 
+pub fn check_secret(
+    sink: SecretSinkKind,
+    secret: &[u8],
+) -> Result<(), dekopon_broker_host::HttpConfigurationError> {
+    match sink {
+        SecretSinkKind::HttpBearer | SecretSinkKind::HttpBot | SecretSinkKind::HttpHeader => {
+            dekopon_broker_host::check_token_secret(secret).map(drop)
+        }
+        SecretSinkKind::HttpBasic => dekopon_broker_host::check_basic_secret(secret),
+        SecretSinkKind::VmEgressProfile => egress::check_egress_token(secret).map(drop),
+        // Only a signed JWT source binds here, and it issues its own token.
+        SecretSinkKind::VmPrecondition => Ok(()),
+    }
+}
+
 use async_trait::async_trait;
 use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HttpCallEvidence,
@@ -840,6 +855,7 @@ pub struct SecretUseBinding {
     pub capabilities: BTreeSet<CapabilityId>,
     pub sink: SecretSinkKind,
     pub basic_username: Option<String>,
+    pub header: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub allowed_methods: Vec<String>,
     pub allowed_paths: Vec<dekopon_capability::HttpPathRule>,
@@ -857,6 +873,7 @@ impl SecretUseBinding {
             secret: self.secret.clone(),
             sink: self.sink,
             basic_username: self.basic_username.clone(),
+            header: self.header.clone(),
             allowed_hosts: self.allowed_hosts.clone(),
             allowed_methods: self.allowed_methods.clone(),
             allowed_paths: self.allowed_paths.clone(),
@@ -876,6 +893,7 @@ impl SecretUseBinding {
                 username: self.basic_username.clone()?,
             }),
             SecretSinkKind::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
+            SecretSinkKind::HttpHeader => Some(SecretUseProposal::HttpHeader { secret }),
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => None,
         }
     }
@@ -949,9 +967,7 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
         &self,
         _profile: &SecretDrn,
     ) -> Result<EgressProfileMaterial, SecretResolutionError> {
-        Err(SecretResolutionError {
-            category: "missing",
-        })
+        Err(SecretResolutionError::permanent("missing"))
     }
 }
 
@@ -959,6 +975,35 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
 #[error("secret source resolution failed ({category})")]
 pub struct SecretResolutionError {
     pub category: &'static str,
+    pub failure: LoginFailure,
+}
+
+impl SecretResolutionError {
+    #[must_use]
+    pub const fn permanent(category: &'static str) -> Self {
+        Self {
+            category,
+            failure: LoginFailure::Permanent,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum LoginFailure {
+    #[error("The login service didn't answer. Try again in a few minutes.")]
+    Unanswered,
+    #[error(
+        "The login service refused. Try once more; if it refuses again, the operator has to look."
+    )]
+    Refused,
+    #[error("This login needs the operator. Trying again won't help.")]
+    Permanent,
+}
+
+impl LoginFailure {
+    fn detail(self) -> ProviderFailureDetail {
+        ProviderFailureDetail::new("login", &self.to_string())
+    }
 }
 
 #[derive(Debug)]
@@ -967,9 +1012,7 @@ struct EmptySecretResolver;
 #[async_trait]
 impl SecretResolver for EmptySecretResolver {
     async fn resolve(&self, _secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
-        Err(SecretResolutionError {
-            category: "missing",
-        })
+        Err(SecretResolutionError::permanent("missing"))
     }
 }
 
@@ -1119,6 +1162,7 @@ impl SecretCatalog {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
+                    | SecretSinkKind::HttpHeader
                     | SecretSinkKind::VmPrecondition => true,
                     // The runner sends these requests; the capability itself never reaches the host.
                     SecretSinkKind::VmEgressProfile => false,
@@ -3534,6 +3578,7 @@ impl Broker {
                             SecretSinkKind::HttpBearer
                             | SecretSinkKind::HttpBasic
                             | SecretSinkKind::HttpBot
+                            | SecretSinkKind::HttpHeader
                             | SecretSinkKind::VmPrecondition => self
                                 .select_binding(context.actor(), capability, binding)
                                 .is_some_and(|selected| {
@@ -3633,6 +3678,7 @@ impl Broker {
             encoded.text("secretCapability", capability.as_str());
             encoded.text("secretSink", &binding.sink.to_string());
             encoded.optional_text("secretBasicUsername", binding.basic_username.as_deref());
+            encode_secret_header(&mut encoded, binding);
             let mut hosts = binding.allowed_hosts.clone();
             hosts.sort();
             hosts.dedup();
@@ -4126,15 +4172,22 @@ impl Broker {
         let grant = grant.ok_or(CredentialFailure::Binding)?;
         if let SecretUseProposal::VmPreconditions { preconditions, .. } = proposal {
             return self
-                .resolve_preconditions(capability, grant, preconditions)
+                .resolve_preconditions(invocation, capability, grant, preconditions)
                 .await
                 .map(Some);
         }
+        let secret = proposal.secret();
         let SecretMaterial {
             bytes,
             chatgpt_account,
             control,
-        } = self.secrets.resolver.resolve(proposal.secret()).await?;
+        } = self
+            .secrets
+            .resolver
+            .resolve(secret)
+            .await
+            .map_err(|source| CredentialFailure::resolution(secret, source))?;
+        let unusable = |source| CredentialFailure::material(secret, source);
         if let Some(ControlSigning { key, operations }) = control {
             let (operation, scope) = self
                 .control_scope(context, invocation, capability, grant, &operations)
@@ -4152,21 +4205,27 @@ impl Broker {
                     }
                 }
             });
-            return Ok(Some(BoundCredential::attested_bearer(grant, issue)?));
+            return BoundCredential::attested_bearer(grant, issue)
+                .map(Some)
+                .map_err(unusable);
         }
         let credential = match proposal.sink() {
-            SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant)?,
-            SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant)?,
-            SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant)?,
+            SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant),
+            SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant),
+            SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant),
+            SecretSinkKind::HttpHeader => BoundCredential::secret_header(bytes, grant),
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => {
                 return Err(CredentialFailure::Binding);
             }
         };
-        let credential = match chatgpt_account {
-            Some(account) => credential.with_chatgpt_account(account.expose())?,
+        match chatgpt_account {
+            Some(account) => {
+                credential.and_then(|credential| credential.with_chatgpt_account(account.expose()))
+            }
             None => credential,
-        };
-        Ok(Some(credential))
+        }
+        .map(Some)
+        .map_err(unusable)
     }
 
     #[allow(
@@ -4553,27 +4612,23 @@ impl Broker {
             Err(error) => {
                 let refused = matches!(error, CredentialFailure::Binding);
                 let (code, detail) = match error {
-                    CredentialFailure::Resolution(source) => {
+                    CredentialFailure::Resolution { secret, source } => {
                         dekopon_core::warn_event!(
                             event: "broker_secret_resolution_failed",
                             class: source.category,
                             error: &source,
+                            secret = %secret,
                             invocation = %invocation_id
                         );
-                        ("secret-resolution", None)
+                        ("secret-resolution", Some(source.failure.detail()))
                     }
                     CredentialFailure::Binding => ("secret-authorization", None),
                     CredentialFailure::Preconditions(detail) => {
                         ("vm-precondition-failed", Some(detail))
                     }
-                    CredentialFailure::Material(source) => {
-                        dekopon_core::warn_event!(
-                            event: "broker_secret_credential_failed",
-                            class: "invalid-material",
-                            error: &source,
-                            invocation = %invocation_id
-                        );
-                        ("secret-credential", None)
+                    CredentialFailure::Material { secret, source } => {
+                        warn_unusable_secret(&secret, &source, &invocation_id);
+                        ("secret-credential", Some(LoginFailure::Permanent.detail()))
                     }
                     CredentialFailure::Egress(source) => {
                         dekopon_core::warn_event!(
@@ -4583,13 +4638,12 @@ impl Broker {
                             invocation = %invocation_id,
                             profile = source.profile().map(SecretDrn::as_str)
                         );
-                        (
-                            source.category(),
-                            Some(ProviderFailureDetail::new(
-                                source.category(),
-                                &source.to_string(),
-                            )),
-                        )
+                        let detail = if source.profile().is_some() {
+                            LoginFailure::Permanent.detail()
+                        } else {
+                            ProviderFailureDetail::new(source.category(), &source.to_string())
+                        };
+                        (source.category(), Some(detail))
                     }
                 };
                 if !refused {
@@ -4855,6 +4909,13 @@ fn risk_tag(value: RiskLevel) -> u8 {
         RiskLevel::Medium => 1,
         RiskLevel::High => 2,
         RiskLevel::Critical => 3,
+    }
+}
+
+// Absence encodes nothing, so a binding without a header keeps the digest its stored history carries.
+fn encode_secret_header(encoded: &mut AuthorityEncoder, binding: &SecretUseBinding) {
+    if let Some(header) = &binding.header {
+        encoded.text("secretHeader", header);
     }
 }
 
@@ -5443,13 +5504,51 @@ enum CredentialFailure {
     #[error("VM preconditions failed")]
     Preconditions(ProviderFailureDetail),
     #[error("secret material resolution failed")]
-    Resolution(#[from] SecretResolutionError),
+    Resolution {
+        secret: SecretDrn,
+        #[source]
+        source: SecretResolutionError,
+    },
     #[error("secret material is missing its authorization binding")]
     Binding,
     #[error("secret material could not be bound")]
-    Material(#[from] dekopon_broker_host::HttpConfigurationError),
+    Material {
+        secret: SecretDrn,
+        #[source]
+        source: dekopon_broker_host::HttpConfigurationError,
+    },
     #[error("the egress profile could not be pushed")]
     Egress(#[from] EgressError),
+}
+
+impl CredentialFailure {
+    fn resolution(secret: &SecretDrn, source: SecretResolutionError) -> Self {
+        Self::Resolution {
+            secret: secret.clone(),
+            source,
+        }
+    }
+
+    fn material(secret: &SecretDrn, source: dekopon_broker_host::HttpConfigurationError) -> Self {
+        Self::Material {
+            secret: secret.clone(),
+            source,
+        }
+    }
+}
+
+fn warn_unusable_secret(
+    secret: &SecretDrn,
+    source: &dekopon_broker_host::HttpConfigurationError,
+    invocation: &InvocationId,
+) {
+    dekopon_core::warn_event!(
+        event: "broker_secret_credential_failed",
+        class: "invalid-material",
+        error: source,
+        secret = %secret,
+        invocation = %invocation
+    );
 }
 
 pub struct CapabilityDecision {

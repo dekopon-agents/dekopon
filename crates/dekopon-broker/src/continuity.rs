@@ -17,8 +17,8 @@ use thiserror::Error;
 use super::{
     AuthenticatedContext, AuthorityEncoder, Broker, BrokerError, ChatMemoryConfig,
     ChatTransportKind, encode_asset_constraints, encode_host_limits, encode_memory_config,
-    encode_request_templates, encode_storage_constraints, encode_storage_limits, policy_context,
-    policy_contexts,
+    encode_request_templates, encode_secret_header, encode_storage_constraints,
+    encode_storage_limits, policy_context, policy_contexts,
 };
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -486,13 +486,14 @@ impl Broker {
             .collect::<Vec<_>>();
         bindings.sort_by(|left, right| left.0.cmp(&right.0));
         encoded.number("secretBindingCount", bindings.len() as u128);
-        for ((secret, capability, sink, username, hosts, methods, paths, allow_query), _) in
+        for ((secret, capability, sink, username, hosts, methods, paths, allow_query), binding) in
             bindings
         {
             encoded.text("secretDrn", &secret);
             encoded.text("secretCapability", capability.as_str());
             encoded.text("secretSink", &sink);
             encoded.optional_text("secretBasicUsername", username.as_deref());
+            encode_secret_header(&mut encoded, binding);
             encoded.number("secretHostCount", hosts.len() as u128);
             for host in &hosts {
                 encoded.text("secretHost", host);

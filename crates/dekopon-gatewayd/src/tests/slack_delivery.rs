@@ -248,7 +248,11 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
         match case {
             "refused" => {
                 assert_eq!(shown, [line], "{case}");
-                assert_eq!(posts.len(), 3, "{case}: formatted, plain, then the line");
+                assert_eq!(
+                    posts.len(),
+                    4,
+                    "{case}: table block, markdown, plain, then the line"
+                );
             }
             "lost" | "internal" | "no-ts" => {
                 assert_eq!(shown, [line], "{case}");
