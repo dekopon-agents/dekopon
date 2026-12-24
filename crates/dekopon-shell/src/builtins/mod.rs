@@ -140,6 +140,8 @@ pub(crate) enum FatalError {
     // Flow::Exit stops at a pipeline stage or command substitution, but ask must end the script.
     Asked,
     Limit(LimitExceeded),
+    OutOfMemory,
+    Process(crate::script_process::ProcessError),
     Unsupported(String),
     Assertion(String),
     IncompleteCapture { omitted: u64 },
@@ -272,6 +274,12 @@ impl Builtin {
             Self::Jq => Some(operands!("jq -s length a.json b.json")),
             Self::Sed => Some(concat!(
                 one_operand!(),
+                "\nThe commands are `p`, `d`, `q` and `s/PATTERN/TEXT/FLAGS`, separated by `;`, a \
+                 newline or another `-e`. An address before a command picks its lines: `2`, `$`, \
+                 `/PATTERN/` or a range such as `2,/PATTERN/`; `!` after it picks the others. In TEXT \
+                 `&` is the match and `\\1` a group. FLAGS are `g`, `i`, `p` and a number. \
+                 `sed '/BEGIN/,/END/!d;/^#/d' notes.txt` prints the lines from BEGIN to END without \
+                 the comments.",
                 patterns!("echo ab | sed -E 's/a|ab/X/'` prints `Xb")
             )),
             Self::Awk | Self::Cut | Self::Uniq | Self::Sort => Some(one_operand!()),
@@ -515,7 +523,6 @@ pub(crate) mod test_support {
         );
         let outcome = crate::interp::run_with_tree(
             "cat",
-            None,
             Some(reader),
             context.invoker,
             context.budget.fork().internal(),
@@ -648,7 +655,7 @@ mod tests {
         );
         assert_eq!(
             run("sed --help").output,
-            "sed: -n -e -E\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`.\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and `\\{` are operators, and the bare characters are text. Where alternatives overlap, the first one written wins: `echo ab | sed -E 's/a|ab/X/'` prints `Xb`."
+            "sed: -n -e -E\nAn input operand names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read`.\nThe commands are `p`, `d`, `q` and `s/PATTERN/TEXT/FLAGS`, separated by `;`, a newline or another `-e`. An address before a command picks its lines: `2`, `$`, `/PATTERN/` or a range such as `2,/PATTERN/`; `!` after it picks the others. In TEXT `&` is the match and `\\1` a group. FLAGS are `g`, `i`, `p` and a number. `sed '/BEGIN/,/END/!d;/^#/d' notes.txt` prints the lines from BEGIN to END without the comments.\nWithout `-E` a pattern is a basic one and works as in GNU: `\\|`, `\\+`, `\\?`, `\\(` and `\\{` are operators, and the bare characters are text. Where alternatives overlap, the first one written wins: `echo ab | sed -E 's/a|ab/X/'` prints `Xb`."
         );
         assert_eq!(run("true --help").output, "true: no flags");
         assert_eq!(
@@ -914,7 +921,7 @@ impl Builtin {
     ) -> Result<text::stream::Operation, CommandFailure> {
         match self {
             Self::Grep => text::stream::grep(arguments, None).map(|(grep, _)| grep),
-            Self::Sed => text::stream::sed(arguments).map(|(sed, _)| sed),
+            Self::Sed => text::stream::sed(arguments, None).map(|(sed, _)| sed),
             Self::Awk
             | Self::Echo
             | Self::Printf

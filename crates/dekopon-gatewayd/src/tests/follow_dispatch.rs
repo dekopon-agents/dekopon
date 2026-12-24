@@ -497,8 +497,10 @@ fn watched(
     let held = dekopon_concurrency::Semaphore::refusing("test.watch", 1)
         .try_acquire()
         .expect("a fresh semaphore has a permit");
-    post.tracking =
-        crate::message_status::Tracking::watched(crate::message_status::TurnWatch { answer, held });
+    post.tracking = crate::message_status::Tracking::watched(
+        crate::message_status::TurnWatch { answer, held },
+        None,
+    );
     (post, end)
 }
 

@@ -421,6 +421,8 @@ pub enum SecretSinkKind {
     HttpHeader,
     VmPrecondition,
     VmEgressProfile,
+    #[serde(rename = "none")]
+    Nothing,
 }
 
 impl fmt::Display for SecretSinkKind {
@@ -432,13 +434,41 @@ impl fmt::Display for SecretSinkKind {
             Self::HttpHeader => "httpHeader",
             Self::VmPrecondition => "vmPrecondition",
             Self::VmEgressProfile => "vmEgressProfile",
+            Self::Nothing => "none",
         })
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(from = "SentSecretUse", tag = "kind", rename_all = "camelCase")]
 pub enum SecretUseProposal {
+    HttpBearer {
+        secret: SecretDrn,
+    },
+    HttpBasic {
+        secret: SecretDrn,
+        username: String,
+    },
+    HttpBot {
+        secret: SecretDrn,
+    },
+    HttpHeader {
+        secret: SecretDrn,
+    },
+    VmPreconditions {
+        secret: SecretDrn,
+        preconditions: Vec<VmPrecondition>,
+    },
+    #[serde(rename = "vmPreconditions")]
+    VmPreconditionsWithDefault {
+        preconditions: Vec<VmPrecondition>,
+    },
+}
+
+// Serde picks a variant by `kind` alone, and both VM variants are sent as `vmPreconditions`.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum SentSecretUse {
     HttpBearer {
         secret: SecretDrn,
     },
@@ -454,9 +484,31 @@ pub enum SecretUseProposal {
         secret: SecretDrn,
     },
     VmPreconditions {
-        secret: SecretDrn,
+        secret: Option<SecretDrn>,
         preconditions: Vec<VmPrecondition>,
     },
+}
+
+impl From<SentSecretUse> for SecretUseProposal {
+    fn from(sent: SentSecretUse) -> Self {
+        match sent {
+            SentSecretUse::HttpBearer { secret } => Self::HttpBearer { secret },
+            SentSecretUse::HttpBasic { secret, username } => Self::HttpBasic { secret, username },
+            SentSecretUse::HttpBot { secret } => Self::HttpBot { secret },
+            SentSecretUse::HttpHeader { secret } => Self::HttpHeader { secret },
+            SentSecretUse::VmPreconditions {
+                secret: Some(secret),
+                preconditions,
+            } => Self::VmPreconditions {
+                secret,
+                preconditions,
+            },
+            SentSecretUse::VmPreconditions {
+                secret: None,
+                preconditions,
+            } => Self::VmPreconditionsWithDefault { preconditions },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -464,38 +516,77 @@ pub enum SecretUseProposal {
 pub struct VmPrecondition {
     pub name: String,
     pub secret: SecretDrn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 impl SecretUseProposal {
     #[must_use]
-    pub const fn secret(&self) -> &SecretDrn {
+    pub const fn secret(&self) -> Option<&SecretDrn> {
         match self {
             Self::HttpBearer { secret }
             | Self::HttpBasic { secret, .. }
             | Self::HttpBot { secret }
             | Self::HttpHeader { secret }
-            | Self::VmPreconditions { secret, .. } => secret,
+            | Self::VmPreconditions { secret, .. } => Some(secret),
+            Self::VmPreconditionsWithDefault { .. } => None,
         }
     }
 
+    pub fn named(self) -> Result<SecretUse, Vec<VmPrecondition>> {
+        let (secret, form) = match self {
+            Self::HttpBearer { secret } => (secret, SecretUseForm::HttpBearer),
+            Self::HttpBasic { secret, username } => (secret, SecretUseForm::HttpBasic { username }),
+            Self::HttpBot { secret } => (secret, SecretUseForm::HttpBot),
+            Self::HttpHeader { secret } => (secret, SecretUseForm::HttpHeader),
+            Self::VmPreconditions {
+                secret,
+                preconditions,
+            } => (secret, SecretUseForm::VmPreconditions { preconditions }),
+            Self::VmPreconditionsWithDefault { preconditions } => return Err(preconditions),
+        };
+        Ok(SecretUse { secret, form })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SecretUse {
+    pub secret: SecretDrn,
+    #[serde(flatten)]
+    pub form: SecretUseForm,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SecretUseForm {
+    HttpBearer,
+    HttpBasic { username: String },
+    HttpBot,
+    HttpHeader,
+    VmPreconditions { preconditions: Vec<VmPrecondition> },
+}
+
+impl SecretUse {
     #[must_use]
     pub const fn sink(&self) -> SecretSinkKind {
-        match self {
-            Self::HttpBearer { .. } | Self::VmPreconditions { .. } => SecretSinkKind::HttpBearer,
-            Self::HttpBasic { .. } => SecretSinkKind::HttpBasic,
-            Self::HttpBot { .. } => SecretSinkKind::HttpBot,
-            Self::HttpHeader { .. } => SecretSinkKind::HttpHeader,
+        match self.form {
+            SecretUseForm::HttpBearer | SecretUseForm::VmPreconditions { .. } => {
+                SecretSinkKind::HttpBearer
+            }
+            SecretUseForm::HttpBasic { .. } => SecretSinkKind::HttpBasic,
+            SecretUseForm::HttpBot => SecretSinkKind::HttpBot,
+            SecretUseForm::HttpHeader => SecretSinkKind::HttpHeader,
         }
     }
 
     #[must_use]
     pub fn username(&self) -> Option<&str> {
-        match self {
-            Self::HttpBasic { username, .. } => Some(username),
-            Self::HttpBearer { .. }
-            | Self::HttpBot { .. }
-            | Self::HttpHeader { .. }
-            | Self::VmPreconditions { .. } => None,
+        match &self.form {
+            SecretUseForm::HttpBasic { username } => Some(username),
+            SecretUseForm::HttpBearer
+            | SecretUseForm::HttpBot
+            | SecretUseForm::HttpHeader
+            | SecretUseForm::VmPreconditions { .. } => None,
         }
     }
 }
@@ -635,11 +726,27 @@ mod tests {
     }
 
     #[test]
+    fn a_vm_login_carries_a_site_only_when_one_is_named() {
+        for proposal in [
+            r#"{"kind":"vmPreconditions","secret":"drn:secret:vm/runner","preconditions":[{"name":"site","secret":"drn:secret:site/buyer"}]}"#,
+            r#"{"kind":"vmPreconditions","secret":"drn:secret:vm/runner","preconditions":[{"name":"site","secret":"drn:secret:site/buyer","site":"https://pr-1.site.example"}]}"#,
+        ] {
+            let decoded = serde_json::from_str::<SecretUseProposal>(proposal).expect("proposal");
+            assert_eq!(
+                serde_json::to_string(&decoded).expect("proposal JSON"),
+                proposal
+            );
+        }
+    }
+
+    #[test]
     fn typed_secret_use_rejects_basic_username_confusion() {
         let valid = serde_json::from_str::<SecretUseProposal>(
             r#"{"kind":"httpBasic","secret":"drn:secret:api/basic","username":"user-a"}"#,
         )
-        .expect("valid Basic proposal");
+        .expect("valid Basic proposal")
+        .named()
+        .expect("a named secret");
         assert_eq!(valid.sink(), SecretSinkKind::HttpBasic);
         assert_eq!(valid.username(), Some("user-a"));
 
@@ -651,6 +758,44 @@ mod tests {
             assert!(
                 serde_json::from_str::<SecretUseProposal>(&document).is_err(),
                 "accepted {username:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_vm_preconditions_may_leave_the_secret_out() {
+        let preconditions =
+            serde_json::json!([{ "name": "site", "secret": "drn:secret:farm/site" }]);
+        for (sent, secret) in [
+            (
+                serde_json::json!({ "kind": "vmPreconditions", "preconditions": preconditions }),
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "kind": "vmPreconditions",
+                    "secret": "drn:secret:farm/runner",
+                    "preconditions": preconditions,
+                }),
+                Some("drn:secret:farm/runner"),
+            ),
+        ] {
+            let proposal = serde_json::from_value::<SecretUseProposal>(sent.clone())
+                .expect("preconditions with or without the runner's secret");
+            assert_eq!(proposal.secret().map(SecretDrn::as_str), secret);
+            assert_eq!(serde_json::to_value(&proposal).expect("JSON"), sent);
+        }
+
+        for malformed in [
+            serde_json::json!({ "kind": "httpBearer" }),
+            serde_json::json!({ "kind": "httpBasic", "username": "user-a" }),
+            serde_json::json!({ "kind": "httpBot" }),
+            serde_json::json!({ "kind": "httpHeader" }),
+            serde_json::json!({ "kind": "vmPreconditions" }),
+        ] {
+            assert!(
+                serde_json::from_value::<SecretUseProposal>(malformed.clone()).is_err(),
+                "accepted {malformed}"
             );
         }
     }

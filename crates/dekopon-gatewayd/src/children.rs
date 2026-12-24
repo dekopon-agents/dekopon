@@ -40,6 +40,7 @@ pub(crate) fn named(segment: &str) -> bool {
 }
 
 const CUTOFF_MARGIN: Duration = Duration::from_secs(5);
+const LAST_CALL: Duration = Duration::from_secs(45);
 const ANSWER_LIMIT: usize = 65_536;
 const ANSWER_CUT: &str = "\n[gateway: the answer was cut at the size limit]";
 
@@ -157,7 +158,7 @@ impl Children {
             .owner
             .reserve(&self.threads)
             .map_err(|_full| ChildRefusal::Busy)?;
-        let running = Subagent::start(model, cutoff.into_std());
+        let running = Subagent::start(model, cutoff.into_std(), budget);
         tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
@@ -182,6 +183,7 @@ impl Children {
         ticket: Ticket,
         running: &subagent::Running,
     ) -> Result<String, ChildRefusal> {
+        let helper = parent.origin.tally.helper();
         let mut client = self.client().map_err(failed)?;
         if let Some(work) = &parent.work {
             client.set_work_sink(work.clone());
@@ -201,6 +203,7 @@ impl Children {
                 Arc::clone(&self.calls),
                 Arc::new(Origin {
                     caller,
+                    tally: Arc::clone(&helper.tally),
                     ..(*parent.origin).clone()
                 }),
                 Arc::clone(&config),
@@ -232,7 +235,9 @@ impl Children {
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
         // The child's model call names the parent's conversation, so the thread's cost includes it.
-        let mut options = CompletionOptions::default().with_effort(task.effort);
+        let mut options = CompletionOptions::default()
+            .with_effort(task.effort)
+            .with_prompt_cache_key(crate::cache_key::for_subagent().map_err(failed)?);
         if let Some(chat) = parent.claim.as_ref().and_then(|claim| claim.scope.as_ref()) {
             options = options.with_session(agent.clone(), session_conversation(&chat.conversation));
         }
@@ -243,17 +248,27 @@ impl Children {
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
         }
-        let reports = parent.origin.progress.clone().map(Reports::Helping);
+        let reports = Reports::Helping {
+            progress: parent.origin.progress.clone(),
+            tally: Arc::clone(&helper.tally),
+        };
         let jobs = Arc::clone(&self.jobs);
         let child = Arc::clone(&running.child);
         let (answer, upstream) = ticket
             .spawn(Work::Turn, move || {
+                // A stopped helper's last call reports after its caller has given up, so its thread holds this.
+                let _helper = helper;
                 span.in_scope(|| {
                     let model = models
                         .client_bound(&config, model_runtime, child.model_watch())
                         .map_err(failed)?;
-                    let model =
-                        ChatProviderGovernor::wrap(model, &metering, &agent, &config, reports);
+                    let model = ChatProviderGovernor::wrap(
+                        model,
+                        &metering,
+                        &agent,
+                        &config,
+                        Some(reports),
+                    );
                     let upstream = model.model_key().upstream().to_owned();
                     let answers = jobs.attach(caller, &child, &may_ask);
                     let prompt = prompt(task, answers);
@@ -295,6 +310,8 @@ fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
     | PromptError::OutOfTokens(refusal) = error
     {
         ChildRefusal::OverBudget(refusal)
+    } else if let PromptError::OutOfTime { allowed } = error {
+        ChildRefusal::Deadline(allowed)
     } else if matches!(
         error,
         PromptError::Cancelled | PromptError::Model(InferenceError::Cancelled)
@@ -330,7 +347,9 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     };
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
-         an answer over {ANSWER_LIMIT} bytes is cut{asking}]"
+         an answer over {ANSWER_LIMIT} bytes is cut. You can't see this chat's files, and a \
+         picture or file a command makes for the chat is lost, so leave those to the agent that \
+         started you{asking}]"
     )
 }
 
@@ -990,7 +1009,7 @@ pub(crate) mod tests {
         parent: Caller,
     ) -> (Caller, impl Send + use<>) {
         let caller = parent.child(|job| jobs.number_subagent(job)).unwrap();
-        let running = Subagent::start("local-qwen", std::time::Instant::now() + WAIT);
+        let running = Subagent::start("local-qwen", std::time::Instant::now() + WAIT, WAIT);
         jobs.attach(caller, &running.child, &MayAsk::Ungranted);
         (caller, running)
     }
@@ -1106,6 +1125,97 @@ pub(crate) mod tests {
         assert_eq!(model.requests(), 2);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_with_little_time_left_hands_its_parent_the_findings() {
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = crate::tests::ModelScript::new([
+            crate::tests::script_call("echo the first file"),
+            crate::tests::answer("one file read"),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&parent);
+        let config = Arc::clone(&parent.origin.routes.models["local-qwen"]);
+        let ticket = fixture.owner.reserve(&fixture.threads).ok().unwrap();
+        let running = Subagent::start(
+            "local-qwen",
+            std::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(265),
+        );
+
+        let answer = fixture
+            .children
+            .child(&parent, config, task("read the files"), ticket, &running)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            answer,
+            "one file read\n\nStopped at its limit of 265 seconds before finishing."
+        );
+        assert_eq!(model.requests(), 2);
+        let prompts = model.prompts.lock();
+        let text = |index: usize| serde_json::to_string(&prompts[index]).unwrap();
+        assert!(!text(0).contains("time limit"));
+        assert!(text(1).contains("the first file\\n[exit code: 0]"));
+        assert!(text(1).contains("You have reached your time limit of 265 seconds"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_whose_parent_has_20_seconds_left_still_runs_a_command_and_finishes() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+        let answer = fixture
+            .writer(Duration::from_secs(20), task("[probe]"))
+            .await;
+        assert_eq!(answer.unwrap(), "child answer");
+    }
+
+    #[test]
+    fn a_child_whose_last_call_failed_ends_at_its_deadline() {
+        let allowed = Duration::from_secs(265);
+        assert!(matches!(
+            refusal(PromptError::OutOfTime { allowed }, Some(Effort::Max)),
+            ChildRefusal::Deadline(after) if after == allowed
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_child_of_one_parent_keeps_its_own_cache_key_on_every_call() {
+        let fixture = Fixture::new(false, Vec::new(), 2).await;
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        for _ in 0..2 {
+            fixture
+                .children
+                .run(fixture.call(&parent), "local-qwen", task("[probe]"))
+                .await
+                .unwrap();
+            fixture.drain().await;
+        }
+
+        let seen = fixture.script.options.lock();
+        let keys: Vec<_> = seen
+            .iter()
+            .map(|options| options.prompt_cache_key().unwrap())
+            .collect();
+        let [first, first_again, second, second_again] = keys[..] else {
+            panic!("each child makes two calls: {keys:?}")
+        };
+        assert_eq!((first, second), (first_again, second_again));
+        assert_ne!(first, second);
+        assert!(keys.iter().all(|key| key.starts_with("gatewayd-subagent-")));
+        let prompts = fixture.script.prompts.lock();
+        assert!(prompts.iter().all(|prompt| !prompt.contains("last reply")));
+    }
+
     #[test]
     fn an_oversized_answer_is_cut_above_its_limit_line() {
         let answer = reported(PromptOutcome {
@@ -1148,8 +1258,9 @@ pub(crate) mod tests {
         }
 
         let seen = fixture.script.options.lock().clone();
-        for thread in threads {
+        for (options, thread) in seen.iter().zip(threads) {
             let expected = CompletionOptions::default()
+                .with_prompt_cache_key(options.prompt_cache_key().unwrap())
                 .with_session(
                     "writer".parse().unwrap(),
                     SessionConversation {
@@ -1162,11 +1273,7 @@ pub(crate) mod tests {
                 .with_stable_system(1)
                 .with_instruction_prefix(1)
                 .with_stable_prefix(1);
-            assert_eq!(
-                seen.iter().filter(|options| **options == expected).count(),
-                1,
-                "thread {thread}'s child call, among {seen:?}"
-            );
+            assert_eq!(*options, expected);
         }
         assert_eq!(seen.len(), threads.len());
     }

@@ -17,7 +17,7 @@ word budget, or `docs/` holds more than seven Markdown files. A Markdown-only ch
 
 ## Provider contract or host
 
-Each probe under `examples/providers/` is its own Cargo workspace. Root commands don't reach it, nor
+The providers under `examples/providers/` share one Cargo workspace. Root commands don't reach it, nor
 does the root `[patch]` of `tracing-core`. Never edit a checked `.wasm`: rebuild it with its
 `build.sh`, pinned by `rust-toolchain.toml` and `ci/toolchain.env`;
 [`wit-package.yml`](../.github/workflows/wit-package.yml) fails on a changed byte. Git holds neither

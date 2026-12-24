@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker::{
     BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding,
+    SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrantError};
 use dekopon_concurrency::{OffloadTrace, offload};
@@ -57,7 +57,7 @@ use crate::github_app::{
 };
 
 use crate::secret_lints::Finding;
-use crate::token_issuer::{Issuer, JwtSource, SignedJwtConfigError};
+use crate::token_issuer::{Issuer, JwtSource, SelfSignedIssuer, SignedJwtConfigError};
 
 pub(crate) mod chatgpt;
 pub(crate) mod oauth2;
@@ -137,7 +137,7 @@ struct SecretEntry<S = SecretSource> {
     drn: SecretDrn,
     #[serde(default)]
     destinations: Vec<String>,
-    source: S,
+    source: Option<S>,
     #[serde(default)]
     projection: Projection,
     bindings: Vec<Binding>,
@@ -149,6 +149,13 @@ enum SourceShape {
 }
 
 impl SourceShape {
+    fn is_persona(&self) -> bool {
+        match self {
+            Self::Resolved(source) => source.is_persona(),
+            Self::Template { persona, .. } => *persona,
+        }
+    }
+
     fn is_subscription(&self) -> bool {
         match self {
             Self::Resolved(source) => source.is_subscription(),
@@ -162,7 +169,7 @@ impl SecretEntry {
         SecretEntry {
             drn: self.drn,
             destinations: self.destinations,
-            source: SourceShape::Resolved(self.source),
+            source: self.source.map(SourceShape::Resolved),
             projection: self.projection,
             bindings: self.bindings,
         }
@@ -390,6 +397,13 @@ struct Projection {
 }
 
 impl Projection {
+    const fn is_raw(&self) -> bool {
+        match self.format {
+            DocumentFormat::Raw => self.pointer.is_none() && !self.decode_base64,
+            DocumentFormat::Utf8 | DocumentFormat::Json | DocumentFormat::Yaml => false,
+        }
+    }
+
     fn pointer_problems(&self) -> impl Iterator<Item = &'static str> {
         let non_document = matches!(self.format, DocumentFormat::Raw | DocumentFormat::Utf8);
         [
@@ -467,7 +481,7 @@ impl Minted {
                 .resolve()
                 .await
                 .map(|token| SecretMaterial::new(token.into_inner().into_bytes())),
-            Self::SignedJwt(Issuer::Control(source)) => {
+            Self::SignedJwt(Issuer::Http(source)) => {
                 let key = source
                     .confirmed()
                     .await
@@ -475,7 +489,7 @@ impl Minted {
                         category: error.category(),
                         failure: LoginFailure::Permanent,
                     })?;
-                Ok(SecretMaterial::control(key, Arc::clone(&source.operations)))
+                Ok(SecretMaterial::signed(key, source.login.clone()))
             }
             Self::SignedJwt(Issuer::Persona(_)) => Err(RefreshError::Unavailable {
                 category: "vm-precondition-required",
@@ -721,43 +735,61 @@ impl fmt::Debug for MapResolver {
     }
 }
 
+impl MapResolver {
+    fn vm_issuer(
+        &self,
+        secret: &SecretDrn,
+    ) -> Result<&SelfSignedIssuer, dekopon_broker::VmLoginError> {
+        match self
+            .entries
+            .get(secret)
+            .and_then(|entry| entry.minted.as_deref())
+        {
+            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => Ok(issuer),
+            Some(
+                Minted::SignedJwt(Issuer::Http(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
+            )
+            | None => Err(dekopon_broker::VmLoginError::Unavailable),
+        }
+    }
+}
+
 #[async_trait]
 impl SecretResolver for MapResolver {
-    fn control_operations(&self, secret: &SecretDrn) -> Option<&BTreeMap<String, Arc<str>>> {
+    fn signed_login(&self, secret: &SecretDrn) -> Option<&SignedLogin> {
         match self.entries.get(secret)?.minted.as_deref()? {
-            Minted::SignedJwt(Issuer::Control(issuer)) => Some(&issuer.operations),
+            Minted::SignedJwt(Issuer::Http(issuer)) => Some(&issuer.login),
             Minted::SignedJwt(Issuer::Persona(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_) => {
                 None
             }
         }
     }
 
+    fn check_vm_site(
+        &self,
+        secret: &SecretDrn,
+        site: Option<&str>,
+    ) -> Result<(), dekopon_broker::VmLoginError> {
+        self.vm_issuer(secret)?.site(secret, site).map(drop)
+    }
+
     async fn vm_login(
         &self,
         secret: &SecretDrn,
+        site: Option<&str>,
     ) -> Result<dekopon_broker::IssuedToken, dekopon_broker::VmLoginError> {
-        match self
-            .entries
-            .get(secret)
-            .and_then(|entry| entry.minted.as_deref())
-        {
-            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => {
-                issuer.issue().await.map_err(|error| {
-                    dekopon_core::warn_event!(
-                        event: "secret_source_resolution_failed",
-                        class: error.category(),
-                        error: &error,
-                        secret = %secret,
-                        source_kind = "signed-jwt"
-                    );
-                    error.vm_failure()
-                })
-            }
-            Some(
-                Minted::SignedJwt(Issuer::Control(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
-            )
-            | None => Err(dekopon_broker::VmLoginError::Unavailable),
-        }
+        let issuer = self.vm_issuer(secret)?;
+        let site = issuer.site(secret, site)?;
+        issuer.issue(site).await.map_err(|error| {
+            dekopon_core::warn_event!(
+                event: "secret_source_resolution_failed",
+                class: error.category(),
+                error: &error,
+                secret = %secret,
+                source_kind = "signed-jwt"
+            );
+            error.vm_failure()
+        })
     }
 
     async fn egress_profile(
@@ -1947,7 +1979,10 @@ struct LocalFindings {
 async fn local_findings(entries: &[SecretEntry], uid: u32) -> LocalFindings {
     let mut findings = LocalFindings::default();
     for entry in entries {
-        let (field, path, bytes) = match &entry.source {
+        let Some(source) = &entry.source else {
+            continue;
+        };
+        let (field, path, bytes) = match source {
             SecretSource::SecureFile { path } => {
                 let bytes = match validate_absolute(path) {
                     Ok(()) => read_private_file(path, uid, HARD_MAX_SOURCE_RESPONSE_BYTES)
@@ -2043,29 +2078,33 @@ pub(crate) async fn load_shapes(
     let mut seen = BTreeSet::new();
     let mut personas = BTreeSet::new();
     let mut subscriptions = BTreeSet::new();
+    let mut audience_problems = Vec::new();
     let mut ledger = BindingLedger::default();
     for mut entry in secrets {
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
         }
         problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
-        if match &entry.source {
-            SourceShape::Resolved(source) => source.is_persona(),
-            SourceShape::Template { persona, .. } => *persona,
-        } {
+        problems.extend(source_problem(&entry));
+        if entry.source.as_ref().is_some_and(SourceShape::is_persona) {
             personas.insert(entry.drn.clone());
         }
-        if entry.source.is_subscription() {
+        if entry
+            .source
+            .as_ref()
+            .is_some_and(SourceShape::is_subscription)
+        {
             subscriptions.insert(entry.drn.clone());
         }
         let source = match &mut entry.source {
-            SourceShape::Resolved(source) => Some(source),
-            SourceShape::Template { .. } => {
+            None => BoundSource::Absent,
+            Some(SourceShape::Resolved(source)) => BoundSource::Resolved(source),
+            Some(SourceShape::Template { .. }) => {
                 lints.push(format!(
                     "{} has a templated source here; only its destinations and bindings were checked",
                     entry.drn
                 ));
-                None
+                BoundSource::Templated
             }
         };
         ledger.admit(
@@ -2078,15 +2117,23 @@ pub(crate) async fn load_shapes(
             ),
             &mut problems,
         );
-        if let (Some(problems), SourceShape::Resolved(source)) =
-            (material_problems.as_deref_mut(), entry.source)
-            && let Err(error) = check_material(entry.drn, source, expected_uid).await
-        {
-            problems.push(error);
+        let Some(SourceShape::Resolved(source)) = entry.source else {
+            continue;
+        };
+        if let Some(problems) = material_problems.as_deref_mut() {
+            if let Err(error) = check_material(entry.drn, source, expected_uid).await {
+                problems.push(error);
+            }
+        } else if let SecretSource::SignedJwt(config) = source {
+            audience_problems.extend(config.audience_problem().map(|source| SignedJwtProblem {
+                secret: entry.drn,
+                source,
+            }));
         }
     }
     let bindings = ledger.finish(&mut problems);
-    let jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    let mut jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    jwt_problems.extend(audience_problems);
     if !jwt_problems.is_empty() {
         return Err(SecretMapError::SignedJwtValidation {
             problems,
@@ -2219,6 +2266,28 @@ async fn check_github_app_key(path: &Path, uid: u32) -> Result<(), MaterialError
     .map_err(dekopon_core::TaskOutcome::from)?
 }
 
+fn source_problem<S>(entry: &SecretEntry<S>) -> Option<String> {
+    let drn = &entry.drn;
+    let nothing = entry
+        .bindings
+        .iter()
+        .filter(|binding| binding.sink == SecretSinkKind::Nothing)
+        .count();
+    if nothing == 0 {
+        return entry
+            .source
+            .is_none()
+            .then(|| format!("{drn} needs a source"));
+    }
+    if nothing < entry.bindings.len() {
+        return Some(format!(
+            "{drn} has a `sink: none` binding, so it takes no other sink"
+        ));
+    }
+    (entry.source.is_some() || !entry.projection.is_raw())
+        .then(|| format!("{drn} sends nothing, so it takes no source and no projection"))
+}
+
 fn binding_count_problem(drn: &SecretDrn, count: usize) -> Option<String> {
     (count == 0 || count > MAX_BINDINGS_PER_SECRET)
         .then(|| format!("{drn} has an invalid binding count"))
@@ -2276,11 +2345,22 @@ impl BindingLedger {
     }
 }
 
+enum BoundSource<'a> {
+    Absent,
+    Templated,
+    Resolved(&'a mut SecretSource),
+}
+
+enum SignedBinding<'a> {
+    Control(&'a mut BTreeMap<String, Arc<str>>),
+    Mail,
+}
+
 fn entry_bindings(
     drn: &SecretDrn,
     destinations: &[String],
     entry: Vec<Binding>,
-    source: Option<&mut SecretSource>,
+    source: BoundSource<'_>,
     problems: &mut Vec<String>,
 ) -> Vec<SecretUseBinding> {
     if destinations.is_empty()
@@ -2292,10 +2372,15 @@ fn entry_bindings(
             "{drn} destinations must be a nonempty list of host or host:port authorities"
         ));
     }
-    let resolved_source = source.is_some();
-    let mut control = source.and_then(|source| match source {
+    let (checks_operation, source) = match source {
+        BoundSource::Absent => (true, None),
+        BoundSource::Templated => (false, None),
+        BoundSource::Resolved(source) => (true, Some(source)),
+    };
+    let mut signed = source.and_then(|source| match source {
         SecretSource::SignedJwt(config) => match config.as_mut() {
-            JwtSource::Control(config) => Some(config),
+            JwtSource::Control(config) => Some(SignedBinding::Control(&mut config.operations)),
+            JwtSource::Mail(_) => Some(SignedBinding::Mail),
             JwtSource::Persona(_) => None,
         },
         SecretSource::SecureFile { .. }
@@ -2325,48 +2410,6 @@ fn entry_bindings(
     }
     let mut bindings = Vec::with_capacity(entry.len());
     for (position, binding) in entry.into_iter().enumerate() {
-        if let Some(config) = &mut control {
-            let operation = binding.operation.filter(|operation| {
-                !operation.is_empty()
-                    && operation
-                        .bytes()
-                        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
-            });
-            if binding.sink != SecretSinkKind::HttpBearer
-                || dekopon_http_host::attested_scope(
-                    &binding.allowed_methods,
-                    &binding.allowed_paths,
-                )
-                .is_none()
-                || operation.is_none()
-                || binding.allow_query
-            {
-                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with an httpBearer sink and no query", drn, position + 1));
-            }
-            if let Some(operation) = operation {
-                config
-                    .operations
-                    .insert(binding.id.clone(), operation.into());
-            }
-        } else if resolved_source && binding.operation.is_some() {
-            problems.push(format!(
-                "{} binding #{} operation requires a control signedJwt",
-                drn,
-                position + 1
-            ));
-        }
-
-        if let Some(host) = binding
-            .allowed_hosts
-            .iter()
-            .find(|host| !dekopon_http_host::destinations_cover(destinations, host.as_str()))
-        {
-            problems.push(format!(
-                "{} binding #{} allows host {host:?} outside the entry's destinations",
-                drn,
-                position + 1
-            ));
-        }
         let resolved = SecretUseBinding {
             binding_id: binding.id,
             secret: drn.clone(),
@@ -2380,6 +2423,49 @@ fn entry_bindings(
             allow_query: binding.allow_query,
             max_injections: binding.max_injections,
         };
+        if let Some(SignedBinding::Control(operations)) = &mut signed {
+            let operation = binding.operation.filter(|operation| {
+                !operation.is_empty()
+                    && operation
+                        .bytes()
+                        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            });
+            if operation.is_none()
+                || dekopon_http_host::AssertionScope::try_from(&resolved.grant()).is_err()
+            {
+                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with an httpBearer sink and no query", drn, position + 1));
+            }
+            if let Some(operation) = operation {
+                operations.insert(resolved.binding_id.clone(), operation.into());
+            }
+        } else if checks_operation && binding.operation.is_some() {
+            problems.push(format!(
+                "{} binding #{} operation requires a control signedJwt",
+                drn,
+                position + 1
+            ));
+        }
+        if let Some(SignedBinding::Mail) = signed
+            && let Err(error) = dekopon_http_host::check_mail_grant(&resolved.grant())
+        {
+            problems.push(format!(
+                "{} binding #{} is invalid: {error}",
+                drn,
+                position + 1
+            ));
+        }
+
+        if let Some(host) = resolved
+            .allowed_hosts
+            .iter()
+            .find(|host| !dekopon_http_host::destinations_cover(destinations, host.as_str()))
+        {
+            problems.push(format!(
+                "{} binding #{} allows host {host:?} outside the entry's destinations",
+                drn,
+                position + 1
+            ));
+        }
         if let Some(name) = resolved
             .header
             .as_deref()
@@ -2549,28 +2635,31 @@ async fn validate_map(
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
         }
-        if let Err(reason) = entry.source.validate() {
-            problems.push(format!("{} source is invalid: {reason}", entry.drn));
-        }
-        if let SecretSource::OAuth2Refresh { record_path, .. } = &entry.source {
-            self_rotated_paths.insert(record_path.clone());
-        }
-        if let SecretSource::ChatgptSubscription { auth_file } = &entry.source {
-            self_rotated_paths.insert(auth_file.clone());
-        }
-        if let Some(path) = entry.source.bootstrap_path() {
-            bootstrap_paths.insert(path.clone());
-            file_owners
-                .entry(path)
-                .or_default()
-                .insert(entry.drn.clone());
-        }
-        if let Some(path) = entry.source.material_file() {
-            material_paths.insert(path.clone());
-            file_owners
-                .entry(path)
-                .or_default()
-                .insert(entry.drn.clone());
+        problems.extend(source_problem(&entry));
+        if let Some(source) = &entry.source {
+            if let Err(reason) = source.validate() {
+                problems.push(format!("{} source is invalid: {reason}", entry.drn));
+            }
+            if let SecretSource::OAuth2Refresh { record_path, .. } = source {
+                self_rotated_paths.insert(record_path.clone());
+            }
+            if let SecretSource::ChatgptSubscription { auth_file } = source {
+                self_rotated_paths.insert(auth_file.clone());
+            }
+            if let Some(path) = source.bootstrap_path() {
+                bootstrap_paths.insert(path.clone());
+                file_owners
+                    .entry(path)
+                    .or_default()
+                    .insert(entry.drn.clone());
+            }
+            if let Some(path) = source.material_file() {
+                material_paths.insert(path.clone());
+                file_owners
+                    .entry(path)
+                    .or_default()
+                    .insert(entry.drn.clone());
+            }
         }
         problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
         problems.extend(
@@ -2581,12 +2670,12 @@ async fn validate_map(
         );
         if matches!(
             entry.source,
-            SecretSource::ChatgptSubscription { .. }
-                | SecretSource::GithubApp { .. }
-                | SecretSource::SignedJwt(_)
-        ) && (!matches!(entry.projection.format, DocumentFormat::Raw)
-            || entry.projection.pointer.is_some()
-            || entry.projection.decode_base64)
+            Some(
+                SecretSource::ChatgptSubscription { .. }
+                    | SecretSource::GithubApp { .. }
+                    | SecretSource::SignedJwt(_)
+            )
+        ) && !entry.projection.is_raw()
         {
             problems.push(format!(
                 "{} mints its own token and takes no projection",
@@ -2601,10 +2690,20 @@ async fn validate_map(
             bindings: entry,
         } = entry;
         ledger.admit(
-            entry_bindings(&drn, &destinations, entry, Some(&mut source), &mut problems),
+            entry_bindings(
+                &drn,
+                &destinations,
+                entry,
+                source
+                    .as_mut()
+                    .map_or(BoundSource::Absent, BoundSource::Resolved),
+                &mut problems,
+            ),
             &mut problems,
         );
-        entries.push((drn, (source, projection)));
+        if let Some(source) = source {
+            entries.push((drn, (source, projection)));
+        }
     }
     if bootstrap_paths.contains(map_path) {
         problems
@@ -3744,6 +3843,8 @@ fn secret_map_conflict_text(problems: &[String], jwt_problems: &[SignedJwtProble
 }
 
 #[cfg(test)]
+mod mail_login_tests;
+#[cfg(test)]
 mod oauth2_tests;
 #[cfg(test)]
 mod push_token_tests;
@@ -3950,10 +4051,10 @@ secrets:
             super::validate_map(map.clone(), path, uid()).await,
             Err(SecretMapError::Validation { .. })
         ));
-        let SecretSource::KubernetesProjection {
+        let Some(SecretSource::KubernetesProjection {
             acknowledge_non_secret_source,
             ..
-        } = &mut map.secrets[0].source
+        }) = &mut map.secrets[0].source
         else {
             panic!("projection fixture");
         };
@@ -4293,6 +4394,82 @@ secrets:
             Err(SecretMapError::Validation { problems })
                 if problems == ["drn:secret:example/spare has an invalid binding count"]
         ));
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_sends_nothing_takes_no_source_and_every_other_entry_needs_one() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let map = directory.path().join("map.yaml");
+        let binding = |id: &str, sink: &str| {
+            serde_json::json!({
+                "id": id, "capabilities": ["http-probe.fetch"], "sink": sink,
+                "allowedHosts": ["api.example.test"], "allowedMethods": ["GET"],
+                "allowedPaths": [{"match": "segmentPrefix", "path": "/"}]
+            })
+        };
+        let source = serde_json::json!({"kind": "secureFile", "path": "/run/token"});
+        for (source, projection, bindings, problem) in [
+            (None, None, vec![binding("a", "none")], None),
+            (
+                Some(&source),
+                None,
+                vec![binding("a", "none")],
+                Some("sends nothing, so it takes no source and no projection"),
+            ),
+            (
+                None,
+                Some(serde_json::json!({"format": "json", "pointer": "/token"})),
+                vec![binding("a", "none")],
+                Some("sends nothing, so it takes no source and no projection"),
+            ),
+            (
+                None,
+                None,
+                vec![binding("a", "httpBearer")],
+                Some("needs a source"),
+            ),
+            (
+                Some(&source),
+                None,
+                vec![binding("a", "none"), binding("b", "httpBearer")],
+                Some("has a `sink: none` binding, so it takes no other sink"),
+            ),
+        ] {
+            let mut entry = serde_json::json!({
+                "drn": "drn:secret:example/entry",
+                "destinations": ["api.example.test"],
+                "bindings": bindings
+            });
+            if let Some(source) = source {
+                entry["source"] = source.clone();
+            }
+            if let Some(projection) = projection {
+                entry["projection"] = projection;
+            }
+            write(
+                &map,
+                &serde_json::to_vec(&serde_json::json!({
+                    "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+                    "mapRevision": "test",
+                    "secrets": [entry]
+                }))
+                .expect("map serializes"),
+            )
+            .await;
+            let checked = super::load_shapes(&map, uid(), None, &mut Vec::new())
+                .await
+                .map(drop);
+            let served = super::load_with_bytes(&map, uid()).await.map(drop);
+            for loaded in [checked, served] {
+                match (loaded, problem) {
+                    (Ok(()), None) => {}
+                    (Err(SecretMapError::Validation { problems }), Some(problem)) => {
+                        assert_eq!(problems, [format!("drn:secret:example/entry {problem}")]);
+                    }
+                    (loaded, problem) => panic!("expected {problem:?}: {loaded:?}"),
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -459,6 +459,53 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
 }
 
 #[test]
+fn a_job_notice_joins_only_a_turn_in_its_own_kind_of_conversation() {
+    use ConversationKind::{Channel, DirectMessage};
+    let route = route(model_config());
+    for (turn, notice, joins) in [
+        (DirectMessage, Channel, false),
+        (Channel, DirectMessage, false),
+        (DirectMessage, DirectMessage, true),
+        (Channel, Channel, true),
+    ] {
+        let gate = SessionGate::new(1);
+        let ops = |kind, text: &str| {
+            let mut ops = message(text);
+            ops.conversation.kind = kind;
+            ops.conversation.id = "ops".into();
+            ops
+        };
+        let first = ops(turn, "first");
+        let key = (first.transport.clone(), first.conversation.key());
+        let Admit::Admitted(holder, _, _) = admit(&gate, &route, first) else {
+            panic!("first message admitted")
+        };
+        let mut job = ops(notice, "finished");
+        job.message_id = MessageId::Job {
+            withdrawn: dekopon_process::CancelSignal::never(),
+            origin: crate::session::JobOrigin::live(&route, &job),
+            receipt: None,
+            id: dekopon_process::JobId::new(1),
+            agent: route.agent.clone(),
+            ended: SystemTime::now(),
+        };
+        let admitted = admit(&gate, &route, job);
+        let joined = gate.take_steers(&key);
+        if joins {
+            assert!(matches!(admitted, Admit::Steered), "{notice:?} in {turn:?}");
+            assert_eq!(joined[0].message().text, "finished");
+            assert!(holder.next_or_release().is_none());
+        } else {
+            assert!(matches!(admitted, Admit::Queued), "{notice:?} in {turn:?}");
+            assert!(joined.is_empty(), "{notice:?} in {turn:?}");
+            let (next, queued) = holder.next_or_release().unwrap();
+            assert_eq!(queued.message.conversation.kind, notice);
+            assert!(next.next_or_release().is_none());
+        }
+    }
+}
+
+#[test]
 fn queue_keeps_each_request_separate_even_when_participants_are_mapped() {
     let gate = SessionGate::new(1);
     let mut route = route(model_config());
@@ -758,7 +805,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     check.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
-        origin: crate::wake::WakeOrigin::Repeat,
+        origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
     };
@@ -785,7 +832,7 @@ fn a_withdrawn_question_starts_no_turn_and_the_message_behind_it_does() {
     check.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
-        origin: crate::wake::WakeOrigin::Repeat,
+        origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
         owed: crate::wake::Owed::Turn,
         turn: crate::wake::WakeTurn::default(),
     };
@@ -884,7 +931,7 @@ fn a_check_shares_its_turn_with_nothing() {
         check.message_id = MessageId::Wake {
             id: dekopon_agent::wake::WakeId(id),
             notice: String::new(),
-            origin: crate::wake::WakeOrigin::Repeat,
+            origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
             owed: crate::wake::Owed::Turn,
             turn: crate::wake::WakeTurn::default(),
         };

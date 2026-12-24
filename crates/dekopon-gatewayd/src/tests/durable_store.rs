@@ -1,6 +1,6 @@
 use std::{
-    io::{BufRead, BufReader, Write as _},
-    os::unix::fs::symlink,
+    io::{self, BufRead, BufReader, Write as _},
+    os::unix::{ffi::OsStrExt as _, fs::symlink},
     process::{Command, Stdio},
     time::SystemTime,
 };
@@ -14,9 +14,9 @@ use crate::{
     follow::{FollowHome, FollowTable, FollowTicket},
     journal::FollowMarker,
     store::{
-        Acquired, Change, ConversationKey, DurableSettings, DurableStore, FollowConversion,
-        FollowRow, JobRow, LegacyInputs, Persistence, StoreError, StoreFailed, SyncMode,
-        testing::{MigrationStep, STEPS, SchemaVersion, acquire_with},
+        Acquired, Change, ConversationKey, DurableSettings, DurableStore, FollowRow, JobRow,
+        Persistence, StoreError, StoreFailed, SyncMode,
+        testing::{MigrationStep, STEPS, SchemaVersion, acquire_with, backup},
     },
     transport::ThreadClaim,
     wake::{
@@ -38,12 +38,22 @@ fn settings(path: &Path) -> DurableSettings {
 }
 
 fn acquire(path: &Path) -> Acquired {
-    DurableStore::acquire(&settings(path), &LegacyInputs::default()).expect("the store opens")
+    DurableStore::acquire(&settings(path)).expect("the store opens")
+}
+
+fn reviewer_and_planner() -> LocalCatalog {
+    let reviewer = catalog_text(true, Some("reasoning"));
+    let planner = reviewer.replace("name: reviewer", "name: planner");
+    LocalCatalog::from_str(
+        Path::new("dekopon.yaml"),
+        &format!("{reviewer}---\n{planner}"),
+    )
+    .unwrap()
 }
 
 fn bounds() -> WakeBounds {
+    worker_executable();
     WakeBounds {
-        max_per_subject: 8,
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
         min_interval: Duration::from_secs(1),
@@ -172,22 +182,6 @@ fn follow_row(key: &str, now: SystemTime) -> FollowRow {
     }
 }
 
-fn legacy_line(id: u32, note: &str, next_at: SystemTime) -> String {
-    let mut line = serde_json::to_value(anchor().row()).expect("anchor encodes");
-    let object = line.as_object_mut().expect("anchor object");
-    object.insert("id".to_owned(), json!(id));
-    object.insert("note".to_owned(), json!(note));
-    object.insert("nextAtMs".to_owned(), json!(crate::store::millis(next_at)));
-    format!("{line}\n")
-}
-
-fn legacy(directory: &Path) -> LegacyInputs {
-    LegacyInputs {
-        wakes: Some(directory.join("wakes.jsonl")),
-        journal: Some(directory.join("journal")),
-    }
-}
-
 fn raw(path: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(path).expect("a raw connection opens")
 }
@@ -306,7 +300,7 @@ fn a_contender_fails_at_once_and_activates_no_agent() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let _owner = acquire(&path);
-    let contender = Persistence::at_boot(Some(&settings(&path)), &LegacyInputs::default());
+    let contender = Persistence::at_boot(Some(&settings(&path)));
     assert!(matches!(contender, Err(StoreError::Owned { path: owned }) if owned == path));
 }
 
@@ -319,7 +313,7 @@ fn after_the_owner_exits_a_new_instance_acquires_the_store_and_restores() {
     let (store, _replay) = restored(&owner, now);
     once(&store, anchor(), "kept", now);
     assert!(matches!(
-        DurableStore::acquire(&settings(&path), &LegacyInputs::default()),
+        DurableStore::acquire(&settings(&path)),
         Err(StoreError::Owned { .. })
     ));
     drop((store, owner));
@@ -358,130 +352,9 @@ fn ownership_is_observed_before_activation_on_a_store_that_needs_no_migration() 
     assert!(owner.report.migration.is_none());
     assert_eq!(owner.report.schema, SchemaVersion::CURRENT);
     assert!(matches!(
-        DurableStore::acquire(&settings(&path), &LegacyInputs::default()),
+        DurableStore::acquire(&settings(&path)),
         Err(StoreError::Owned { .. })
     ));
-}
-
-#[test]
-fn an_interrupted_conversion_retries_and_converts_each_wake_once() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
-    let lines = format!(
-        "{}{}",
-        legacy_line(1, "first", now),
-        legacy_line(2, "second", now)
-    );
-    fs::write(
-        directory.path().join("wakes.jsonl"),
-        format!("{lines}{{\"id\":\n"),
-    )
-    .unwrap();
-    assert!(matches!(
-        DurableStore::acquire(&settings(&path), &legacy(directory.path())),
-        Err(StoreError::LegacyWakes { line: 3, .. })
-    ));
-    fs::write(directory.path().join("wakes.jsonl"), &lines).unwrap();
-    {
-        let acquired = DurableStore::acquire(&settings(&path), &legacy(directory.path())).unwrap();
-        let conversion = acquired.report.conversion.expect("converted");
-        assert_eq!(conversion.wakes, 2);
-        assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 2);
-    }
-    let acquired = DurableStore::acquire(&settings(&path), &legacy(directory.path())).unwrap();
-    assert!(acquired.report.conversion.is_none());
-    assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 2);
-}
-
-#[test]
-fn a_converted_store_keeps_wakes_jsonl_as_converted_and_never_reads_it_again() {
-    let directory = temporary();
-    let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
-    let lines = legacy_line(1, "converted", now);
-    fs::write(directory.path().join("wakes.jsonl"), &lines).unwrap();
-    drop(DurableStore::acquire(&settings(&path), &legacy(directory.path())).unwrap());
-    assert_eq!(
-        fs::read_to_string(directory.path().join("wakes.jsonl.converted")).unwrap(),
-        lines
-    );
-    assert!(!directory.path().join("wakes.jsonl").exists());
-    fs::write(directory.path().join("wakes.jsonl"), "not json\n").unwrap();
-    let acquired = DurableStore::acquire(&settings(&path), &legacy(directory.path())).unwrap();
-    assert!(acquired.report.conversion.is_none());
-    assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 1);
-    assert_eq!(
-        fs::read_to_string(directory.path().join("wakes.jsonl")).unwrap(),
-        "not json\n"
-    );
-}
-
-#[test]
-fn conversion_streams_the_legacy_wake_file_line_by_line() {
-    let directory = temporary();
-    let fifo = directory.path().join("wakes.jsonl");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let writer = std::thread::spawn(move || {
-        let mut pipe = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-        pipe.write_all(b"{\"id\":\n").unwrap();
-        pipe.flush().unwrap();
-        released.recv().unwrap();
-    });
-    let result = DurableStore::acquire(
-        &settings(&directory.path().join("state.sqlite")),
-        &legacy(directory.path()),
-    );
-    release.send(()).unwrap();
-    writer.join().unwrap();
-    assert!(matches!(
-        result,
-        Err(StoreError::LegacyWakes { line: 1, .. })
-    ));
-}
-
-#[test]
-fn thread_ownership_without_persisted_evidence_is_marked_lost_at_cutover() {
-    let directory = temporary();
-    let now = SystemTime::now();
-    fs::write(
-        directory.path().join("wakes.jsonl"),
-        legacy_line(1, "kept", now),
-    )
-    .unwrap();
-    let acquired = DurableStore::acquire(
-        &settings(&directory.path().join("state.sqlite")),
-        &legacy(directory.path()),
-    )
-    .unwrap();
-    assert!(acquired.report.conversion.is_some());
-    let rows = acquired.store.restore(now).unwrap();
-    assert_eq!(rows.wakes.len(), 1);
-    assert!(rows.ownership.is_empty());
-}
-
-#[test]
-fn a_corrupt_legacy_wake_line_fails_boot_naming_the_line() {
-    let directory = temporary();
-    let now = SystemTime::now();
-    let wakes = directory.path().join("wakes.jsonl");
-    fs::write(&wakes, format!("{}not json\n", legacy_line(1, "kept", now))).unwrap();
-    let result = DurableStore::acquire(
-        &settings(&directory.path().join("state.sqlite")),
-        &legacy(directory.path()),
-    );
-    assert!(matches!(
-        result,
-        Err(StoreError::LegacyWakes { path, line: 2 }) if path == wakes
-    ));
-    assert!(wakes.exists());
 }
 
 fn later_step(to: u32, sql: &'static str) -> MigrationStep {
@@ -498,7 +371,7 @@ fn upgrading_a_v1_store_for_settings_preserves_pending_wakes_and_jobs() {
     let now = SystemTime::now();
     let deadline_ms = crate::store::millis(now) + 60_000;
     {
-        let prior = acquire_with(&settings(&path), &LegacyInputs::default(), &STEPS[..1]).unwrap();
+        let prior = acquire_with(&settings(&path), &STEPS[..1]).unwrap();
         assert_eq!(prior.report.schema, SchemaVersion::new(1));
         let (store, _replay) = restored(&prior, now);
         once(&store, anchor(), "pending", now);
@@ -526,7 +399,7 @@ fn a_gateway_from_before_private_prompts_refuses_the_store_that_can_hold_one() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let before = &STEPS[..2];
-    let prior = acquire_with(&settings(&path), &LegacyInputs::default(), before).unwrap();
+    let prior = acquire_with(&settings(&path), before).unwrap();
     assert_eq!(prior.report.schema, SchemaVersion::new(2));
     drop(prior);
     let (owner, agent) = ("alice".parse().unwrap(), "reviewer".parse().unwrap());
@@ -546,7 +419,7 @@ fn a_gateway_from_before_private_prompts_refuses_the_store_that_can_hold_one() {
             .unwrap();
     }
     assert!(matches!(
-        acquire_with(&settings(&path), &LegacyInputs::default(), before),
+        acquire_with(&settings(&path), before),
         Err(StoreError::SchemaTooNew { found, known })
             if found == SchemaVersion::CURRENT && known == SchemaVersion::new(2)
     ));
@@ -576,7 +449,7 @@ fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
         SchemaVersion::CURRENT.number() + 1,
         "CREATE TABLE conversations (key TEXT);",
     ));
-    let result = acquire_with(&settings(&path), &LegacyInputs::default(), &steps);
+    let result = acquire_with(&settings(&path), &steps);
     let Err(StoreError::MigrationFailed {
         from,
         backup,
@@ -621,7 +494,7 @@ fn migrated_backup_restores_one_wake(stale: impl FnOnce(&Path, &Path)) {
         SchemaVersion::CURRENT.number() + 1,
         "CREATE TABLE later (id INTEGER) STRICT;",
     ));
-    let migrated = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
+    let migrated = acquire_with(&settings(&path), &steps).unwrap();
     let backup = migrated
         .report
         .migration
@@ -654,10 +527,10 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    raw(&path).pragma_update(None, "user_version", 7).unwrap();
+    raw(&path).pragma_update(None, "user_version", 8).unwrap();
     assert!(matches!(
-        DurableStore::acquire(&settings(&path), &LegacyInputs::default()),
-        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(7) && known == SchemaVersion::CURRENT
+        DurableStore::acquire(&settings(&path)),
+        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(8) && known == SchemaVersion::CURRENT
     ));
     raw(&path)
         .pragma_update(None, "user_version", SchemaVersion::CURRENT.number())
@@ -672,8 +545,7 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
             .unwrap();
     }
     drop(connection);
-    let Err(StoreError::Unupgradable { records, backup }) =
-        DurableStore::acquire(&settings(&path), &LegacyInputs::default())
+    let Err(StoreError::Unupgradable { records, backup }) = DurableStore::acquire(&settings(&path))
     else {
         panic!("unupgradable records refuse boot");
     };
@@ -768,13 +640,96 @@ fn a_saved_row_whose_known_field_is_missing_or_mistyped_refuses_boot() {
         once(&restored(&acquired, now).0, anchor(), "call mom", now);
         drop(acquired);
         edit_only_snapshot(&path, edit);
-        let Err(StoreError::Unupgradable { records, .. }) =
-            DurableStore::acquire(&settings(&path), &LegacyInputs::default())
+        let Err(StoreError::Unupgradable { records, .. }) = DurableStore::acquire(&settings(&path))
         else {
             panic!("the damaged row refuses boot");
         };
         assert_eq!(records, [anchor().key()]);
     }
+}
+
+#[test]
+fn an_upgrade_that_meets_an_unreadable_record_leaves_the_store_at_its_old_schema_at_every_start() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    let before = &STEPS[..STEPS.len() - 1];
+    let old = {
+        let prior = acquire_with(&settings(&path), before).unwrap();
+        let (store, _replay) = restored(&prior, now);
+        once(&store, anchor(), "unreadable", now);
+        once(&store, anchor_in("d0456def"), "readable", now);
+        prior.report.schema
+    };
+    let changed = raw(&path)
+        .execute(
+            "UPDATE conversations SET snapshot = '{\"wakes\": 7}' WHERE key = ?1",
+            [anchor().key().to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let copy = |schema| {
+        directory
+            .path()
+            .join(format!("state.sqlite.schema-{schema}.bak"))
+    };
+    for _start in 0..2 {
+        let Err(StoreError::UpgradeUndone {
+            from,
+            records,
+            backup,
+        }) = DurableStore::acquire(&settings(&path))
+        else {
+            panic!("an unreadable record undoes the upgrade");
+        };
+        assert_eq!(from, old);
+        assert_eq!(records, [anchor().key()]);
+        assert_eq!(backup, copy(old));
+        for file in [&path, &backup] {
+            assert_eq!(SchemaVersion::read(&raw(file)).unwrap(), old);
+        }
+        assert!(!copy(SchemaVersion::CURRENT).exists());
+    }
+}
+
+#[test]
+fn a_backup_is_as_private_as_the_store_whatever_an_interrupted_one_left() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let before = &STEPS[..STEPS.len() - 1];
+    let prior = acquire_with(&settings(&path), before).unwrap();
+    let old = prior.report.schema;
+    drop(prior);
+    let partial = directory
+        .path()
+        .join(format!("state.sqlite.schema-{old}.bak.partial"));
+    fs::write(&partial, b"torn").unwrap();
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o644)).unwrap();
+    let backup = acquire(&path).report.migration.unwrap().backup;
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(SchemaVersion::read(&raw(&backup)).unwrap(), old);
+    assert!(!partial.exists());
+}
+
+#[test]
+fn a_backup_whose_path_sqlite_cannot_take_as_text_is_refused_before_any_file_is_made() {
+    let directory = temporary();
+    let path = directory
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff.sqlite"));
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let Err(StoreError::Io {
+        path: Some(refused),
+        kind: io::ErrorKind::InvalidFilename,
+    }) = backup(&connection, &path, SchemaVersion::CURRENT)
+    else {
+        panic!("a path that is not UTF-8 is refused");
+    };
+    assert_eq!(refused.parent(), Some(directory.path()));
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -788,7 +743,7 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
         first + 1,
         "CREATE TABLE second (id INTEGER) STRICT;",
     ));
-    let migrated = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
+    let migrated = acquire_with(&settings(&path), &steps).unwrap();
     assert_eq!(
         migrated
             .report
@@ -802,8 +757,8 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
         first + 2,
         "CREATE TABLE third (id INTEGER) STRICT;",
     ));
-    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap());
-    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap());
+    drop(acquire_with(&settings(&path), &steps).unwrap());
+    drop(acquire_with(&settings(&path), &steps).unwrap());
     let mut backups: Vec<String> = fs::read_dir(directory.path())
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
@@ -836,7 +791,7 @@ fn every_record_is_migrated_forward_at_boot() {
         next,
         "ALTER TABLE conversations ADD COLUMN note TEXT;",
     ));
-    let acquired = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
+    let acquired = acquire_with(&settings(&path), &steps).unwrap();
     assert_eq!(acquired.report.schema, SchemaVersion::new(next));
     assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 2);
 }
@@ -1112,7 +1067,7 @@ fn a_damaged_store_refuses_to_open_and_says_which_file_and_what_to_do() {
         (&garbage, "file is not a database"),
         (&half, "database disk image is malformed"),
     ] {
-        let error = DurableStore::acquire(&settings(path), &LegacyInputs::default())
+        let error = DurableStore::acquire(&settings(path))
             .err()
             .expect("a damaged store refuses to open");
         assert_eq!(
@@ -1165,26 +1120,6 @@ async fn a_write_that_finds_no_room_says_the_disk_is_full_and_names_the_store() 
 fn a_store_failure_names_the_file_that_failed_and_the_reason() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
-    let refused = |legacy: &LegacyInputs| {
-        DurableStore::acquire(&settings(&path), legacy)
-            .err()
-            .expect("the store refuses to open")
-            .to_string()
-    };
-
-    let wakes = directory.path().join("wakes.jsonl");
-    fs::create_dir(&wakes).unwrap();
-    assert_eq!(
-        refused(&LegacyInputs {
-            wakes: Some(wakes.clone()),
-            journal: None,
-        }),
-        format!(
-            "could not read or write {}: is a directory",
-            wakes.display()
-        )
-    );
-
     let acquired = acquire(&path);
     acquired
         .store
@@ -1198,7 +1133,10 @@ fn a_store_failure_names_the_file_that_failed_and_the_reason() {
     let error = acquired.store.restore(SystemTime::now()).err().unwrap();
     assert!(error.to_string().starts_with(&missing), "{error}");
     drop(acquired);
-    let error = refused(&LegacyInputs::default());
+    let error = DurableStore::acquire(&settings(&path))
+        .err()
+        .expect("the store refuses to open")
+        .to_string();
     assert!(error.starts_with(&missing), "{error}");
 
     let lock = directory.path().join("state.sqlite.lock");
@@ -1398,8 +1336,7 @@ fn durable_store_holder_child() {
     let Some(path) = std::env::var_os(HOLDER) else {
         return;
     };
-    let _owner = match DurableStore::acquire(&settings(Path::new(&path)), &LegacyInputs::default())
-    {
+    let _owner = match DurableStore::acquire(&settings(Path::new(&path))) {
         Ok(owner) => owner,
         Err(StoreError::Owned { .. }) => {
             println!("store-owned");
@@ -1440,7 +1377,7 @@ fn a_second_gateway_process_on_the_same_store_fails_at_once() {
         "the first process holds the store"
     );
     assert!(matches!(
-        DurableStore::acquire(&settings(&path), &LegacyInputs::default()),
+        DurableStore::acquire(&settings(&path)),
         Err(StoreError::Owned { .. })
     ));
     drop(child.stdin.take());
@@ -1449,59 +1386,107 @@ fn a_second_gateway_process_on_the_same_store_fails_at_once() {
 }
 
 #[test]
-fn conversion_reads_legacy_inputs_through_a_projected_symlink() {
+fn a_store_a_converting_release_wrote_keeps_its_wakes_watches_and_follows() {
     let directory = temporary();
+    let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
-    let data = directory.path().join("v1");
-    fs::create_dir_all(&data).unwrap();
-    fs::write(data.join("wakes.jsonl"), legacy_line(1, "projected", now)).unwrap();
-    symlink("v1", directory.path().join("..data")).unwrap();
-    symlink("..data/wakes.jsonl", directory.path().join("wakes.jsonl")).unwrap();
-    let acquired = DurableStore::acquire(
-        &settings(&directory.path().join("state.sqlite")),
-        &LegacyInputs {
-            wakes: Some(directory.path().join("wakes.jsonl")),
-            journal: None,
-        },
-    )
-    .unwrap();
-    let rows = acquired.store.restore(now).unwrap();
-    assert_eq!(rows.wakes.len(), 1);
-    assert_eq!(rows.wakes[0].1.note, "projected");
+    let follows = ["a".repeat(64), "b".repeat(64)];
+    let written = {
+        let prior = acquire_with(&settings(&path), &STEPS[..5]).unwrap();
+        prior
+            .store
+            .hold_for_test()
+            .execute("INSERT INTO meta VALUES ('converted', '1')", [])
+            .unwrap();
+        let (store, _replay) = restored(&prior, now);
+        once(&store, anchor(), "call mom", now);
+        store
+            .register(
+                anchor(),
+                "watch the build".to_owned(),
+                now,
+                Schedule::Watch {
+                    probe: Probe::scripted_for_test("echo waiting"),
+                    every: Duration::from_secs(60),
+                    until: Duration::from_secs(3600),
+                },
+            )
+            .unwrap();
+        digest(&store, now);
+        let followed = Change::Follow(follow_row(&follows[0], now));
+        prior
+            .store
+            .commit(vec![(anchor().key(), followed)])
+            .unwrap();
+        prior
+            .store
+            .retain_follow(&follows[1], follow_row(&follows[1], now).marker)
+            .unwrap();
+        json!(prior.store.restore(now).unwrap().wakes)
+    };
+
+    let rows = acquire(&path).store.restore(now).unwrap();
+    assert_eq!(rows.wakes.len(), 3);
+    assert_eq!(json!(rows.wakes), written);
+    let kept: Vec<_> = rows
+        .follows
+        .into_iter()
+        .map(|(home, row)| (home, row.key))
+        .collect();
+    let [followed, retained] = follows;
+    assert_eq!(kept, [(Some(anchor().key()), followed), (None, retained)]);
 }
 
-#[test]
-fn legacy_follow_markers_are_retained_and_counted_never_keyed_by_guess() {
+async fn boot_warnings_beside(store: &Path, directory: &Path) -> Vec<[String; 2]> {
+    let mut input = document(directory);
+    input["sessions"] = json!({"wakes": {}, "durable": {"path": store}});
+    let config = resolved(directory, &input).await;
+    let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    let (capture, _guard) = capture_spans();
+    let (durable, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
+    assert!(durable.is_some() && restored.wakes.is_empty());
+    capture
+        .events_where("dekopon_gatewayd", &[("event", "gateway_old_wakes_unread")])
+        .iter()
+        .map(|event| ["path", "remedy"].map(|name| event.field(name).unwrap().to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_gateway_that_starts_beside_an_old_wake_file_warns_once_and_leaves_it_alone() {
     let directory = temporary();
-    let now = SystemTime::now();
-    let journal = directory.path().join("journal");
-    fs::create_dir_all(&journal).unwrap();
-    for key in ["c".repeat(64), "d".repeat(64)] {
-        fs::write(
-            journal.join(format!("{key}.followed")),
-            serde_json::to_vec(&follow_row(&key, now).marker).unwrap(),
-        )
-        .unwrap();
-    }
-    let acquired = DurableStore::acquire(
-        &settings(&directory.path().join("state.sqlite")),
-        &legacy(directory.path()),
-    )
-    .unwrap();
-    let conversion = acquired.report.conversion.as_ref().expect("converted");
-    assert!(matches!(
-        conversion.follows,
-        FollowConversion::Retained { markers: 2 }
-    ));
-    let rows = acquired.store.restore(now).unwrap();
-    assert_eq!(rows.follows.len(), 2);
-    assert!(rows.follows.iter().all(|(key, _)| key.is_none()));
-    assert!(acquired.store.records_for_test().is_empty());
+    let state = directory.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let old = state.join("wakes.jsonl");
+    fs::write(&old, "{\"id\":1}\nnot json\n").unwrap();
+    let warned = boot_warnings_beside(&state.join("state.sqlite"), directory.path()).await;
+    let [[path, remedy]] = warned.try_into().unwrap();
+    assert_eq!(path, old.display().to_string());
     assert!(
-        !journal
-            .join(format!("{}.followed", "c".repeat(64)))
-            .exists()
+        remedy.contains("sessions.durable") && !remedy.contains("delete"),
+        "a release that ran without a store never imported the file: {remedy}"
     );
+    assert_eq!(fs::read(&old).unwrap(), b"{\"id\":1}\nnot json\n");
+}
+
+#[tokio::test]
+async fn an_old_wake_file_whose_target_cannot_be_reached_is_still_warned_about() {
+    let directory = temporary();
+    let state = directory.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let old = state.join("wakes.jsonl");
+    std::os::unix::fs::symlink(&old, &old).unwrap();
+    assert!(old.metadata().is_err());
+    let warned = boot_warnings_beside(&state.join("state.sqlite"), directory.path()).await;
+    assert_eq!(warned.len(), 1);
+}
+
+#[tokio::test]
+async fn a_store_named_like_the_old_wake_file_is_not_called_one() {
+    let directory = temporary();
+    let store = directory.path().join("state").join("wakes.jsonl");
+    let warned = boot_warnings_beside(&store, directory.path()).await;
+    assert!(warned.is_empty(), "{warned:?}");
 }
 
 #[tokio::test]
@@ -1549,7 +1534,7 @@ fn first_served_is_recorded_once_after_a_migration() {
         SchemaVersion::CURRENT.number() + 1,
         "CREATE TABLE second (id INTEGER) STRICT;",
     ));
-    let acquired = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
+    let acquired = acquire_with(&settings(&path), &steps).unwrap();
     let first = SystemTime::now();
     acquired.store.first_served(first).unwrap();
     acquired
@@ -1561,7 +1546,7 @@ fn first_served_is_recorded_once_after_a_migration() {
         [crate::store::millis(first).to_string()]
     );
     drop(acquired);
-    let unmigrated = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
+    let unmigrated = acquire_with(&settings(&path), &steps).unwrap();
     unmigrated.store.first_served(SystemTime::now()).unwrap();
     assert_eq!(unmigrated.store.meta_for_test("first-served").len(), 1);
 }
@@ -1719,30 +1704,6 @@ async fn a_restored_delivery_without_a_route_is_settled_silently() {
         driver.replies().is_empty(),
         "replayed wakes without a route are settled silently"
     );
-}
-
-#[test]
-fn a_subscription_synchronize_while_pending_keeps_the_pending_delivery() {
-    let directory = temporary();
-    let now = SystemTime::now();
-    let acquired = acquire(&directory.path().join("state.sqlite"));
-    let (store, _replay) = restored(&acquired, now);
-    let anchor = subscriptions::subscription_anchor();
-    let target = subscriptions::subscription_target("acme/widget", 17);
-    store.subscribe(anchor.clone(), target, now).unwrap();
-    let event = subscriptions::synchronize_event("acme/widget", 17);
-    let first = store
-        .deliver_subscriptions(anchor.agent(), &event, now)
-        .unwrap();
-    assert_eq!(first.fired.len(), 1);
-    let second = store
-        .deliver_subscriptions(anchor.agent(), &event, now)
-        .unwrap();
-    assert!(second.matched);
-    assert!(second.fired.is_empty());
-    let snapshot = acquired.store.snapshot_for_test(&anchor.key()).unwrap();
-    assert!(snapshot.wakes[0].pending.is_some());
-    drop(first);
 }
 
 #[test]
@@ -2113,7 +2074,10 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
     let mut local = job(&anchor(), 31, crate::store::millis(now));
-    local.anchor.reply = ReplyTarget::Local { connection: 0 };
+    local.anchor.reply = ReplyTarget::Local {
+        connection: 0,
+        place: Default::default(),
+    };
     let key = anchor().key();
     {
         let acquired = acquire(&path);
@@ -2233,12 +2197,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
         "memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
     });
-    let text = format!(
-        "{}---\n{}",
-        catalog_text(true, Some("reasoning")),
-        catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: planner")
-    );
-    let catalog = LocalCatalog::from_str(directory.path().join("dekopon.yaml"), &text).unwrap();
+    let catalog = reviewer_and_planner();
     let conversation = dekopon_broker_protocol::Conversation {
         kind: ConversationKind::Channel,
         container: Some("77".to_owned()),

@@ -5,7 +5,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{CapabilityId, ProviderId};
 use dekopon_provider_sdk::provider::{NativeWorkspace, workspace as sdk};
-use dekopon_storage_host::{StorageGrantRequest, StorageHost, StorageLimits};
+use dekopon_storage_host::{StorageBounds, StorageGrantRequest, StorageHost, StorageLimits};
 use tokio::runtime::Handle;
 use wasmtime::component::Resource;
 
@@ -25,20 +25,21 @@ pub struct TestWorkspace {
 
 impl TestWorkspace {
     pub fn open(root: &Path) -> Result<Self, BrokerHostError> {
-        Self::with_call_limit(root, StorageLimits::default().max_write_bytes_per_call)
+        Self::with_call_limit(root, StorageBounds::default().write_bytes_per_call)
     }
 
     pub fn with_call_limit(
         root: &Path,
-        max_write_bytes_per_call: u64,
+        write_bytes_per_call: u64,
     ) -> Result<Self, BrokerHostError> {
         Ok(Self {
             runtime: Runtime::new(BrokerHostLimits::default(), &BrokerHostOptions::default())?,
-            host: StorageHost::open(
+            host: StorageHost::open_with_bounds(
                 root,
-                StorageLimits {
-                    max_write_bytes_per_call,
-                    ..StorageLimits::default()
+                StorageLimits::default(),
+                StorageBounds {
+                    write_bytes_per_call,
+                    ..StorageBounds::default()
                 },
             )
             .map_err(|source| BrokerHostError::Storage { source })?,

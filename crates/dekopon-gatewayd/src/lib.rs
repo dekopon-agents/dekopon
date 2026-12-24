@@ -63,11 +63,11 @@ use tokio::task::JoinSet;
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, LivenessConfig, LivenessMode,
-    LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy, MemoryWindow,
-    ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal, ResolvedRoute,
-    ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig, TemplateOverrides,
-    TransportConfig, WorkingReaction,
+    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, Listener, ListenerOwner,
+    LivenessConfig, LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel,
+    MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal,
+    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
+    TemplateOverrides, TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -611,14 +611,7 @@ async fn acquire_store(
 > {
     let task = |source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source));
     let settings = config.durable.clone();
-    let legacy = store::LegacyInputs {
-        wakes: settings
-            .as_ref()
-            .and_then(|settings| settings.path.parent())
-            .map(|directory| directory.join(LEGACY_WAKES)),
-        journal: config.journal.as_ref().map(|journal| journal.dir.clone()),
-    };
-    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref(), &legacy))
+    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref()))
         .await
         .map_err(task)??;
     let mut restored = RestoredState {
@@ -651,33 +644,56 @@ async fn acquire_store(
         store.schema = %report.schema,
         store.migrated.from = report.migration.as_ref().map(|migrated| migrated.from.to_string()),
         store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()),
-        store.converted = report.conversion.is_some(),
         "gateway.store.acquired"
     );
+    if let Some(old) = &report.old_wakes {
+        dekopon_core::warn_event!(
+            event: "gateway_old_wakes_unread",
+            class: "unsupported",
+            path = %old.display(),
+            remedy = "this release doesn't read this file. If a release from 0.100 to 0.131 has \
+                already run with sessions.durable set to this store, it imported the wakes and \
+                there is nothing to do. If not, stop the gateway, move the store aside, start \
+                0.131 once with the same sessions.durable, then start this release again"
+        );
+    }
     let reading = Arc::clone(&store);
     let rows = offload(move || reading.restore(SystemTime::now()))
         .await
         .map_err(task)??;
-    let durable_route = |anchor: &store::AnchorRow| {
+    let answering = |anchor: &store::AnchorRow| {
         routes
             .find(
                 anchor.transport.as_str(),
                 &anchor.conversation,
                 &anchor.subject,
             )
-            .is_some_and(|(_, route)| route.agent == anchor.agent && route.stores_memory())
+            .map(|(_, route)| route)
     };
     let mut skipped = 0usize;
     for (_, row) in rows.wakes {
         restored.reserved = restored.reserved.max(Some(row.id));
-        if durable_route(&row.anchor) {
-            restored.wakes.push(row);
-        } else {
-            skipped += 1;
+        let kept = match answering(&row.anchor) {
+            Some(route) if route.agent == row.anchor.agent => route.stores_memory().then_some(row),
+            Some(_) => row.under_another_agent(),
+            None => {
+                dekopon_core::warn_event!(
+                    event: "gateway_wake_restore_skipped",
+                    class: "no-route",
+                    wake.id = %row.id
+                );
+                None
+            }
+        };
+        match kept {
+            Some(row) => restored.wakes.push(row),
+            None => skipped += 1,
         }
     }
     for (key, row) in rows.interrupted_jobs {
-        if durable_route(&row.anchor) {
+        if answering(&row.anchor)
+            .is_some_and(|route| route.agent == row.anchor.agent && route.stores_memory())
+        {
             restored.jobs.push((key, row));
         } else {
             skipped += 1;
@@ -794,8 +810,6 @@ async fn open_journal(
     })?;
     Ok(Some((Arc::new(journal.0), journal.1)))
 }
-
-const LEGACY_WAKES: &str = "wakes.jsonl";
 
 fn follow_table(
     enabled: bool,

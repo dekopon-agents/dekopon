@@ -746,14 +746,11 @@ impl LeaveTarget {
 }
 
 pub(crate) struct FollowInvoker<I> {
-    wakes: Option<crate::wake::SessionWakes>,
-    questions: Option<dekopon_shell::Questions>,
     inner: I,
     ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
     admission: Option<u64>,
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
-    subscriptions: Option<crate::wake::ReviewSubscriptions>,
 }
 
 impl<I> FollowInvoker<I> {
@@ -767,28 +764,7 @@ impl<I> FollowInvoker<I> {
             admission: None,
             leave: Arc::new(Mutex::new("follow.leave", None)),
             pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
-            wakes: None,
-            questions: None,
-            subscriptions: None,
         }
-    }
-
-    pub(crate) fn with_chat_actions(
-        mut self,
-        wakes: Option<crate::wake::SessionWakes>,
-        questions: Option<dekopon_shell::Questions>,
-    ) -> Self {
-        self.wakes = wakes;
-        self.questions = questions;
-        self
-    }
-
-    pub(crate) fn with_subscriptions(
-        mut self,
-        subscriptions: Option<crate::wake::ReviewSubscriptions>,
-    ) -> Self {
-        self.subscriptions = subscriptions;
-        self
     }
 
     pub(crate) fn with_admission(mut self, invitation: Option<u64>) -> Self {
@@ -899,13 +875,11 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
     }
 
     fn questions(&self) -> Option<&dekopon_shell::Questions> {
-        self.questions.as_ref()
+        self.inner.questions()
     }
 
     fn wakes(&self) -> Option<&dyn dekopon_shell::wake::WakeRegistrar> {
-        self.wakes
-            .as_ref()
-            .map(|wakes| wakes as &dyn dekopon_shell::wake::WakeRegistrar)
+        self.inner.wakes()
     }
 
     fn job_control(&self) -> Option<&dyn JobControl> {
@@ -942,10 +916,6 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
         secret_use: Option<&dekopon_core::SecretUseProposal>,
         result: CapabilityCallResult,
     ) -> CapabilityCallResult {
-        let result = match &self.subscriptions {
-            Some(subscriptions) => subscriptions.reviewed(capability, input, result),
-            None => result,
-        };
         let stay = capability == "dekopon-provider-follow.stay"
             && secret_use.is_none()
             && input.as_object().is_some_and(serde_json::Map::is_empty);
@@ -1302,13 +1272,10 @@ mod tests {
     }
 
     fn acquire(dir: &std::path::Path) -> Arc<DurableStore> {
-        DurableStore::acquire(
-            &crate::store::DurableSettings {
-                path: dir.join("state.sqlite"),
-                sync: crate::store::SyncMode::Normal,
-            },
-            &crate::store::LegacyInputs::default(),
-        )
+        DurableStore::acquire(&crate::store::DurableSettings {
+            path: dir.join("state.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
         .expect("the store opens")
         .store
     }

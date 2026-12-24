@@ -1,22 +1,58 @@
 name: Dependabot auto-merge
 
-# pull_request_target grants the write token Dependabot PRs otherwise lack; never check out PR code here.
 on:
-  pull_request_target:
-    types: [opened, reopened]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
-  auto-merge:
-    name: queue auto-merge
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+  enqueue:
+    name: queue a Docker base update
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
     runs-on: ubuntu-24.04
     steps:
-      - name: Enable rebase auto-merge
-        run: gh pr merge --auto --rebase "$PR_URL"
+      # The built-in GITHUB_TOKEN cannot add a pull request to a merge queue.
+      - name: Mint a release App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+          private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Only Docker updates are queued. Every GitHub Actions update changes a file under
+      # .github/workflows/, which GitHub is expected to refuse from an App without the `workflows`
+      # permission, and this App does not get it. A Rust update changes Cargo.lock but not
+      # .cargo/wasmtime-optimization.lock, which release.yml builds the binaries from.
+      # This job holds a write token, so it never checks out the pull request's code.
+      - name: Add the pull request to the merge queue
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pull_request=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls" --jq '
+            .[] | select(
+              .state == "open" and .base.ref == "main" and .head.sha == env.HEAD_SHA
+              and .user.login == "dependabot[bot]"
+              and (.head.ref | startswith("dependabot/docker/"))
+            ) | .node_id')
+          if [[ -z "$pull_request" ]]; then
+            echo "No open Dependabot pull request for Docker has $HEAD_SHA as its head."
+            exit 0
+          fi
+          # shellcheck disable=SC2016 # GraphQL reads these variables, not the shell.
+          gh api graphql -f id="$pull_request" -f head="$HEAD_SHA" -f query='
+            mutation($id: ID!, $head: GitObjectID!) {
+              enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
+                mergeQueueEntry { position state pullRequest { url } }
+              }
+            }'

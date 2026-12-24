@@ -6,13 +6,14 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dekopon_broker::{IssuedToken, VmLoginError};
+use dekopon_broker::{IssuedToken, SignedLogin, VmLoginError, is_exact_https_origin};
 pub(crate) use dekopon_broker_protocol::gateway_control::thumbprint;
 use dekopon_broker_protocol::gateway_control::{
     ConfirmedKey, ControlKey, KeySet, Refusal,
     jwks::{FetchError, Location, PublishedKeys, valid_issuer},
+    mail::InvalidMailDomain,
 };
-use dekopon_core::{FileHygieneError, FileTier, SecretBytes, read_trusted_file};
+use dekopon_core::{FileHygieneError, FileTier, SecretBytes, SecretDrn, read_trusted_file};
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use reqwest::Url;
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -31,6 +32,7 @@ const MAX_TTL_SECONDS: u32 = 300;
 pub(crate) enum JwtSource {
     Persona(SignedJwtConfig),
     Control(ControlConfig),
+    Mail(MailConfig),
 }
 
 impl<'de> Deserialize<'de> for JwtSource {
@@ -38,6 +40,8 @@ impl<'de> Deserialize<'de> for JwtSource {
         let fields = serde_yaml::Value::deserialize(deserializer)?;
         if Self::is_persona(&fields) {
             SignedJwtConfig::deserialize(fields).map(Self::Persona)
+        } else if fields.get("mailDomain").is_some() {
+            MailConfig::deserialize(fields).map(Self::Mail)
         } else {
             ControlConfig::deserialize(fields).map(Self::Control)
         }
@@ -55,6 +59,15 @@ pub(crate) struct ControlConfig {
     pub(crate) operations: BTreeMap<String, Arc<str>>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct MailConfig {
+    private_key: PathBuf,
+    jwks_uri: String,
+    iss: String,
+    mail_domain: String,
+}
+
 impl JwtSource {
     pub(crate) fn is_persona(fields: &serde_yaml::Value) -> bool {
         ["aud", "ttl", "claims"]
@@ -65,6 +78,7 @@ impl JwtSource {
     pub(crate) fn private_key(&self) -> &Path {
         match self {
             Self::Control(config) => &config.private_key,
+            Self::Mail(config) => &config.private_key,
             Self::Persona(config) => &config.private_key,
         }
     }
@@ -78,43 +92,75 @@ impl JwtSource {
             Self::Persona(config) => SelfSignedIssuer::open(config, uid, digest)
                 .map(Box::new)
                 .map(Issuer::Persona),
-            Self::Control(config) => {
-                let mut errors = Vec::new();
-                if !valid_issuer(&config.iss) {
-                    errors.push(SignedJwtConfigError::Issuer);
-                }
-                let signing = Signing::open(
-                    &config.private_key,
-                    Location::parse(&config.jwks_uri).ok_or(SignedJwtConfigError::JwksUri),
-                    uid,
-                    digest,
-                    errors,
-                )?;
-                Ok(Issuer::Control(Box::new(ControlIssuer {
-                    key: Arc::new(ControlKey::new(signing.key.into_key_pair(), config.iss)),
-                    publication: PublishedKeys::new(
-                        signing.publication.location,
-                        signing.publication.client,
-                    ),
-                    operations: Arc::new(config.operations),
-                })))
-            }
+            Self::Control(config) => HttpIssuer::open(
+                &config.private_key,
+                &config.jwks_uri,
+                config.iss,
+                Ok(SignedLogin::Control(Arc::new(config.operations))),
+                uid,
+                digest,
+            ),
+            Self::Mail(config) => HttpIssuer::open(
+                &config.private_key,
+                &config.jwks_uri,
+                config.iss,
+                config.mail_domain.parse().map(SignedLogin::Mail),
+                uid,
+                digest,
+            ),
         }
     }
 }
 
 pub(crate) enum Issuer {
     Persona(Box<SelfSignedIssuer>),
-    Control(Box<ControlIssuer>),
+    Http(Box<HttpIssuer>),
 }
 
-pub(crate) struct ControlIssuer {
+pub(crate) struct HttpIssuer {
     key: Arc<ControlKey>,
     publication: PublishedKeys,
-    pub(crate) operations: Arc<BTreeMap<String, Arc<str>>>,
+    pub(crate) login: SignedLogin,
 }
 
-impl ControlIssuer {
+impl HttpIssuer {
+    fn open(
+        private_key: &Path,
+        jwks_uri: &str,
+        iss: String,
+        login: Result<SignedLogin, InvalidMailDomain>,
+        uid: u32,
+        digest: &mut Sha256,
+    ) -> Result<Issuer, Vec<SignedJwtConfigError>> {
+        let mut errors = Vec::new();
+        if !valid_issuer(&iss) {
+            errors.push(SignedJwtConfigError::Issuer);
+        }
+        let opened = Signing::open(
+            private_key,
+            Location::parse(jwks_uri).ok_or(SignedJwtConfigError::JwksUri),
+            uid,
+            digest,
+            errors,
+        );
+        match (opened, login) {
+            (Ok(signing), Ok(login)) => Ok(Issuer::Http(Box::new(Self {
+                key: Arc::new(ControlKey::new(signing.key.into_key_pair(), iss)),
+                publication: PublishedKeys::new(
+                    signing.publication.location,
+                    signing.publication.client,
+                ),
+                login,
+            }))),
+            (opened, login) => Err(opened
+                .err()
+                .into_iter()
+                .flatten()
+                .chain(login.err().map(SignedJwtConfigError::MailDomain))
+                .collect()),
+        }
+    }
+
     pub(crate) async fn confirmed(&self) -> Result<ConfirmedKey, IssueError> {
         self.key
             .confirmed(&self.publication)
@@ -133,6 +179,47 @@ pub(crate) struct SignedJwtConfig {
     ttl: u32,
     claims: PersonaClaims,
 }
+
+enum Audience {
+    Exact(String),
+    Family { domain: String },
+}
+
+impl Audience {
+    fn parse(aud: &str) -> Result<Self, SignedJwtConfigError> {
+        if let Some(domain) = aud.strip_prefix("https://*.") {
+            if is_whole_labels(domain) && is_exact_https_origin(&format!("https://site.{domain}")) {
+                return Ok(Self::Family {
+                    domain: domain.to_owned(),
+                });
+            }
+        // `*` is an ordinary host character to the URL parser.
+        } else if is_exact_https_origin(aud) && !aud.contains('*') {
+            return Ok(Self::Exact(aud.to_owned()));
+        }
+        Err(SignedJwtConfigError::Audience)
+    }
+}
+
+fn is_whole_labels(text: &str) -> bool {
+    text.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
+fn is_site_of(site: &str, domain: &str) -> bool {
+    is_exact_https_origin(site)
+        && site
+            .strip_prefix("https://")
+            .and_then(|host| host.strip_suffix(domain))
+            .and_then(|host| host.strip_suffix('.'))
+            .is_some_and(is_whole_labels)
+}
+
+pub(crate) struct SignedSite<'a>(&'a str);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,7 +240,11 @@ pub enum SignedJwtConfigError {
     Ttl,
     #[error("signedJwt iss must be an absolute HTTPS URL")]
     Issuer,
-    #[error("signedJwt aud must be one exact HTTPS origin")]
+    #[error("signedJwt mailDomain is not a DNS name such as agents.example")]
+    MailDomain(#[source] InvalidMailDomain),
+    #[error(
+        "signedJwt aud must be one exact HTTPS origin, or a family of them such as https://*.site.example"
+    )]
     Audience,
     #[error("signedJwt kid is derived from privateKey; remove the kid field")]
     KidRemoved,
@@ -236,6 +327,7 @@ pub(crate) struct SelfSignedIssuer {
     key: GithubAppKey,
     kid: String,
     publication: Publication,
+    audience: Audience,
     config: SignedJwtConfig,
 }
 
@@ -272,6 +364,17 @@ impl Publication {
     }
 }
 
+impl JwtSource {
+    pub(crate) fn audience_problem(&self) -> Option<SignedJwtConfigError> {
+        match self {
+            Self::Persona(config) if !config.aud.contains("{{") => {
+                Audience::parse(&config.aud).err()
+            }
+            Self::Persona(_) | Self::Control(_) | Self::Mail(_) => None,
+        }
+    }
+}
+
 impl SelfSignedIssuer {
     pub(crate) fn open(
         config: SignedJwtConfig,
@@ -285,11 +388,9 @@ impl SelfSignedIssuer {
         if !Url::parse(&config.iss).is_ok_and(|url| url.scheme() == "https" && url.has_host()) {
             errors.push(SignedJwtConfigError::Issuer);
         }
-        if !Url::parse(&config.aud).is_ok_and(|url| {
-            url.scheme() == "https" && url.origin().ascii_serialization() == config.aud
-        }) {
-            errors.push(SignedJwtConfigError::Audience);
-        }
+        let audience = Audience::parse(&config.aud)
+            .map_err(|error| errors.push(error))
+            .ok();
         if [
             &config.claims.sub,
             &config.claims.org,
@@ -310,6 +411,9 @@ impl SelfSignedIssuer {
             digest,
             errors,
         )?;
+        let Some(audience) = audience else {
+            return Err(vec![SignedJwtConfigError::Audience]);
+        };
         let components = key.components();
         let n = URL_SAFE_NO_PAD.encode(&components.n);
         let e = URL_SAFE_NO_PAD.encode(&components.e);
@@ -317,15 +421,45 @@ impl SelfSignedIssuer {
             key,
             kid: thumbprint(&n, &e),
             publication,
+            audience,
             config,
         })
+    }
+
+    pub(crate) fn site<'a>(
+        &'a self,
+        secret: &SecretDrn,
+        site: Option<&'a str>,
+    ) -> Result<SignedSite<'a>, VmLoginError> {
+        match (&self.audience, site) {
+            (Audience::Exact(aud), None) => Ok(SignedSite(aud)),
+            (Audience::Exact(aud), Some(site)) if site == aud => Ok(SignedSite(aud)),
+            (Audience::Exact(aud), Some(_)) => Err(VmLoginError::OtherSite {
+                secret: secret.clone(),
+                aud: aud.clone(),
+            }),
+            (Audience::Family { domain }, None) => Err(VmLoginError::NoSite {
+                secret: secret.clone(),
+                domain: domain.clone(),
+            }),
+            (Audience::Family { domain }, Some(site)) if is_site_of(site, domain) => {
+                Ok(SignedSite(site))
+            }
+            (Audience::Family { domain }, Some(_)) => Err(VmLoginError::OutsideFamily {
+                secret: secret.clone(),
+                domain: domain.clone(),
+            }),
+        }
     }
 
     #[expect(
         clippy::map_err_ignore,
         reason = "ring errors have no diagnostic detail"
     )]
-    pub(crate) async fn issue(&self) -> Result<IssuedToken, IssueError> {
+    pub(crate) async fn issue(
+        &self,
+        SignedSite(aud): SignedSite<'_>,
+    ) -> Result<IssuedToken, IssueError> {
         if !self.publication.fetch().await?.serves(&self.kid) {
             return Err(IssueError::JwksKidNotServed);
         }
@@ -346,7 +480,7 @@ impl SelfSignedIssuer {
                 "iat": iat,
                 "exp": exp,
                 "jti": jti,
-                "aud": self.config.aud,
+                "aud": aud,
                 "sub": self.config.claims.sub,
                 "org": self.config.claims.org,
                 "role": self.config.claims.role,

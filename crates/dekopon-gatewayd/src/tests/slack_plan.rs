@@ -199,6 +199,7 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
         received: std::time::Instant::now(),
         conversation: message.conversation.clone(),
         subject: message.subject.name().clone(),
+        user_id: None,
         room: false,
         private_follow: false,
     }));
@@ -458,39 +459,101 @@ async fn abandoning_a_slack_plan_stops_it_without_posting_an_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn short_slack_answers_skip_the_plan_and_only_granted_agents_learn_the_commands() {
-    for (grant, offered) in [("probe.upper", false), ("gateway-actions.progress", true)] {
-        let directory = temporary();
-        let listing = ResponseEnvelope::capabilities(
-            vec![capability(grant)],
-            vec!["chat-progress".into()],
-            BTreeMap::new(),
-        );
-        let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
-        let model = ModelScript::new([answer("Yes.")]);
-        let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
-        let transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        );
-        run_session(
-            runner(broker, Arc::clone(&model), 4),
-            route(model_config()),
-            inbound(),
-            transport.driver(),
-        )
-        .await;
-        assert_eq!(
-            model
-                .prompt(0)
-                .iter()
-                .any(|(_, text)| text.contains("chat-progress 'plan: done'")),
-            offered
-        );
-        let calls = chat_calls(&http);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].1["blocks"][0]["type"], "markdown");
-        assert_eq!(calls[0].1["text"], "Yes.");
+async fn a_short_slack_answer_skips_the_plan_and_the_system_prompt_is_the_operators_text() {
+    let directory = temporary();
+    let listing = ResponseEnvelope::capabilities(
+        vec![
+            capability("gateway-actions.progress"),
+            capability("chat.slack.message.post"),
+        ],
+        vec!["chat".into(), "chat-progress".into()],
+        BTreeMap::new(),
+    );
+    let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
+    let model = ModelScript::new([answer("Yes.")]);
+    let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Agent,
+        LivenessConfig::default(),
+    );
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route(model_config()),
+        inbound(),
+        transport.driver(),
+    )
+    .await;
+    let prompt = model.prompt(0);
+    assert_eq!(
+        prompt[0],
+        ("system".to_owned(), "Answer briefly.".to_owned())
+    );
+    for command in ["chat-progress", "chat slack message post"] {
+        assert!(!prompt.iter().any(|(_, text)| text.contains(command)));
+    }
+    let calls = chat_calls(&http);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["blocks"][0]["type"], "markdown");
+    assert_eq!(calls[0].1["text"], "Yes.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checklist_is_explained_once_on_its_commands_own_page() {
+    let directory = temporary();
+    let root = directory.path().canonicalize().unwrap();
+    let config = json!({
+        "providers": [dekopon_test_support::provider_fixture("gateway-actions-provider.wasm")],
+        "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
+        "capabilities": {"gateway-actions": {"constraints": {"timeoutMs": 30000},
+            "capabilities": {"gateway-actions.progress": {}}}}
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) = start_chat_broker(
+        &root,
+        r#"@id("all") permit(principal, action, resource);"#,
+        config,
+        stopped,
+    )
+    .await;
+    let model = ModelScript::new([script_call("chat-progress --help"), answer(ANSWER)]);
+    let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Agent,
+        LivenessConfig::default(),
+    );
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route(model_config()),
+        inbound(),
+        transport.driver(),
+    )
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap();
+
+    let printed = tool_message(&model, 1);
+    let (page, _) = printed
+        .split_once("\n[exit code: 0]")
+        .expect("help exits 0");
+    assert!(page.len() < 2_048, "{} bytes", page.len());
+    let tools = model.tools.lock();
+    let shell = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
+    assert!(
+        shell
+            .description
+            .contains(&format!("--help for `chat-progress`:\n{page}")),
+        "{}",
+        shell.description
+    );
+    for said in [
+        "chat-progress 'plan: Read | Compare | Write'",
+        "chat-progress 'plan: done'",
+        "Where the chat has no checklist, the plan shows as a plain note.",
+    ] {
+        assert_eq!(shell.description.matches(said).count(), 1, "{said}");
+        let prompt = model.prompt(0);
+        assert!(!prompt.iter().any(|(_, text)| text.contains(said)));
     }
 }

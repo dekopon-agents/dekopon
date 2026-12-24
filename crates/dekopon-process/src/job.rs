@@ -22,7 +22,7 @@ impl fmt::Display for JobId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SubagentId {
     job: JobId,
     number: u64,

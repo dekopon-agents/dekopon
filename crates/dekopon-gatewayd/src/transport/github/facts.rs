@@ -2,6 +2,8 @@ use super::GithubEvent as E;
 use dekopon_core::github::{self, *};
 use serde_json::Value;
 
+use crate::pr_subscription::{FinishedRun, News, PullRequestReport, RunAttempt};
+
 fn text<T>(
     root: &Value,
     path: &str,
@@ -63,6 +65,52 @@ fn pull_requests(root: &Value, repository: GithubId) -> Option<BoundedVec<Github
         }
     }
     BoundedVec::new(numbers).ok()
+}
+pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRequestReport> {
+    let (numbers, news) = match (event.event, event.action.as_ref()?.as_str(), &event.target) {
+        (E::PullRequest, "closed", Target::PullRequest { pull_request }) => (
+            vec![event.number?],
+            News::Closed {
+                merged: pull_request.merged,
+            },
+        ),
+        (E::WorkflowRun, "completed", Target::Run { run }) => {
+            let body = root.get("workflow_run")?;
+            let commit = event.author_set.head_sha.clone()?;
+            let numbers = body
+                .get("pull_requests")?
+                .as_array()?
+                .iter()
+                .filter(|pr| {
+                    id(pr, "/base/repo/id") == Some(event.repository.id)
+                        && sha(pr, "/head/sha").as_ref() == Some(&commit)
+                })
+                .filter_map(|pr| number(pr, "/number"))
+                .collect();
+            let path = reference(body, "/path");
+            let finished = FinishedRun {
+                run: RunAttempt {
+                    id: run.id?,
+                    attempt: run.attempt?,
+                },
+                workflow: path
+                    .as_ref()
+                    .and_then(|path| path.as_str().rsplit('/').next())
+                    .unwrap_or("run")
+                    .to_owned(),
+                number: run.run_number?,
+                conclusion: event.author_set.conclusion.clone()?,
+                commit,
+            };
+            (numbers, News::RunFinished(finished))
+        }
+        _ => return None,
+    };
+    (!numbers.is_empty()).then(|| PullRequestReport {
+        repository: event.repository.full_name.clone(),
+        numbers,
+        news,
+    })
 }
 fn timestamp(value: &Value) -> Option<UnixSeconds> {
     if let Some(epoch) = value.as_i64() {

@@ -42,6 +42,20 @@ impl Arrival for FromParent {
     }
 }
 
+pub(crate) struct Unanswered {
+    pub(crate) who: RunsAs,
+}
+
+impl Arrival for Unanswered {
+    fn lands(&self) -> Lands {
+        Lands::NextStep(self.who.clone())
+    }
+
+    fn words(self) -> Words {
+        Words::Fact(Fact::Unanswered)
+    }
+}
+
 struct FromSubagent {
     who: RunsAs,
     asker: dekopon_process::SubagentId,
@@ -117,7 +131,7 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         .as_secs();
     let text = bound_inbound(&format!(
         "[gateway: Slack added a link preview to {target}, +{seconds}s]\n{}",
-        Speaker::PreviewOf(by).render(&late.text)
+        Speaker::PreviewOf(by.clone()).render(&late.text)
     ));
     let registered =
         steers
@@ -137,6 +151,7 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         0,
     );
     steers.raw_texts.lock().push(TakenSteer::Person {
+        by,
         room_text: None,
         text: late.text,
         arrived: registered.arrived,
@@ -487,7 +502,7 @@ impl SessionGate {
             entry.plan.post()
                 && entry.message.message_id.native_id() == Some(id)
                 && entry.message.subject == late.subject
-                && same_native_conversation(&entry.message.conversation, &late.conversation)
+                && same_conversation(&entry.message.conversation, &late.conversation)
         });
         let (after, route, who) = if let Some((index, post)) = waiting
             && let Some(who) = post.plan.starts()

@@ -20,7 +20,8 @@ use common::{save, size};
 use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 use dekopon_core::error_chain;
 use dekopon_storage_host::{
-    Durability, OpenOptions, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
+    Durability, OpenOptions, StorageBounds, StorageCopyError, StorageGrantRequest, StorageHost,
+    StorageHostError, StorageLimits, copy_agent_database,
 };
 use dekopon_test_support::{CaptureLayer, snapshot_tree};
 use tempfile::TempDir;
@@ -524,8 +525,6 @@ fn root_initialization_quota_denial_creates_no_layout_entry() {
         max_root_bytes: 3 * 4_096,
         max_namespace_bytes: 8 * 1024,
         max_file_bytes: 1,
-        max_files_per_namespace: 1,
-        startup_max_entries: 9,
         ..StorageLimits::default()
     };
     assert!(matches!(
@@ -546,21 +545,11 @@ fn namespace_housekeeping_quota_denial_precedes_every_mutation() {
     };
     let host = StorageHost::open(&root, limits).expect("host");
     let before = tree_snapshot(&root);
-    let (result, events) = captured(|| {
-        host.grant(request(
-            "namespace-housekeeping-denied",
-            StorageAccess::ReadOnly,
-        ))
-    });
+    let result = host.grant(request(
+        "namespace-housekeeping-denied",
+        StorageAccess::ReadOnly,
+    ));
     assert!(matches!(result, Err(StorageHostError::QuotaExceeded)));
-    assert!(
-        events
-            .events_where(
-                "dekopon_storage_host",
-                &[("event", "storage_namespace_slot_refused")]
-            )
-            .is_empty()
-    );
     assert_eq!(before, tree_snapshot(&root));
     assert_eq!(
         fs::read_dir(root.join("namespaces"))
@@ -666,18 +655,27 @@ fn logical_names_reject_traversal_and_separators_without_creating_data_entries()
 fn startup_reports_physical_namespace_count_without_names() {
     let (_temporary, root) = fixture();
     let (host, startup) = captured(|| StorageHost::open(&root, StorageLimits::default()));
-    let _host = host.expect("host opens");
-    let events = startup.events_where(
-        "dekopon_storage_host",
-        &[("event", "storage_namespace_capacity")],
-    );
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].field("storage.namespace.count"), Some("0"));
-    let limit = StorageLimits::default().max_namespaces.to_string();
-    assert_eq!(
-        events[0].field("storage.namespace.limit"),
-        Some(limit.as_str())
-    );
+    let host = host.expect("host opens");
+    for conversation in ["c0123abc:1712345678.000100", "c0123abc:1712345678.000200"] {
+        host.grant(scoped_request(
+            "seed",
+            StorageAccess::ReadWrite,
+            conversation,
+        ))
+        .expect("seed grant");
+    }
+    drop(host);
+    let (reopened, restart) = captured(|| StorageHost::open(&root, StorageLimits::default()));
+    reopened.expect("host reopens");
+    for (events, count) in [(startup, "0"), (restart, "2")] {
+        let events = events.events_where(
+            "dekopon_storage_host",
+            &[("event", "storage_namespace_capacity")],
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].field("storage.namespace.count"), Some(count));
+        assert_eq!(events[0].field("storage.namespace.limit"), None);
+    }
 }
 
 #[test]
@@ -740,13 +738,11 @@ fn a_hard_linked_logical_file_fails_its_own_grant_and_not_the_broker() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "one long test scenario")]
 fn a_database_larger_than_the_read_budget_is_extended_and_read_back_in_short_reads() {
     const PAGE: u64 = 4_096;
     const PAGES: u64 = 64;
     const SEEDED: u64 = 32;
     const FILE_BYTES: u64 = PAGE * PAGES;
-    const READ_BUDGET: u64 = 8 * 1_024;
 
     fn page_contents(page: u64) -> Vec<u8> {
         let byte = u8::try_from(page % 200 + 1).expect("page byte");
@@ -754,12 +750,12 @@ fn a_database_larger_than_the_read_budget_is_extended_and_read_back_in_short_rea
     }
 
     let (_temporary, root) = fixture();
-    let limits = StorageLimits {
-        max_read_bytes_per_call: PAGE,
-        max_read_bytes_per_invocation: READ_BUDGET,
-        ..StorageLimits::default()
+    let bounds = StorageBounds {
+        read_bytes_per_call: PAGE,
+        ..StorageBounds::default()
     };
-    let host = StorageHost::open(&root, limits).expect("host");
+    let host =
+        StorageHost::open_with_bounds(&root, StorageLimits::default(), bounds).expect("host");
 
     let mut creating = host
         .begin(
@@ -847,10 +843,6 @@ fn a_database_larger_than_the_read_budget_is_extended_and_read_back_in_short_rea
             .expect("last page"),
         page_contents(PAGES - 1)
     );
-    assert!(matches!(
-        extending.vfs_read_at(database, PAGE, 1),
-        Err(StorageHostError::QuotaExceeded)
-    ));
     extending.vfs_close(database).expect("close database");
     extending
         .vfs_rename_atomic("main.db", "main.db.bak", false, Durability::Full)
@@ -898,56 +890,6 @@ fn a_database_larger_than_the_read_budget_is_extended_and_read_back_in_short_rea
     );
     shrinking.vfs_close(database).expect("close database");
     shrinking.commit().expect("commit");
-}
-
-#[test]
-fn counted_resource_drop_cannot_mask_an_exhausted_host_call_budget() {
-    let (_temporary, root) = fixture();
-    let limits = StorageLimits {
-        max_host_calls_per_invocation: 1,
-        ..StorageLimits::default()
-    };
-    let host = StorageHost::open(&root, limits).expect("host");
-    let mut transaction = host
-        .begin(
-            host.grant(request("drop-budget", StorageAccess::ReadWrite))
-                .expect("grant"),
-        )
-        .expect("transaction");
-    let handle = transaction
-        .vfs_open(
-            "main.db",
-            OpenOptions {
-                write: true,
-                create_new: true,
-                ..OpenOptions::default()
-            },
-        )
-        .expect("first and only admitted call");
-    assert!(matches!(
-        transaction.vfs_close(handle),
-        Err(StorageHostError::QuotaExceeded)
-    ));
-    assert_eq!(transaction.open_handle_count(), 0);
-    transaction.abort();
-
-    let mut invalid = host
-        .begin(
-            host.grant(request("invalid-drop-budget", StorageAccess::ReadOnly))
-                .expect("grant"),
-        )
-        .expect("transaction");
-    assert!(
-        invalid
-            .vfs_stat("missing.db")
-            .expect("first call")
-            .is_none()
-    );
-    assert!(matches!(
-        invalid.vfs_close(999),
-        Err(StorageHostError::QuotaExceeded)
-    ));
-    invalid.abort();
 }
 
 #[test]
@@ -1054,53 +996,11 @@ fn same_namespace_serializes_while_a_distinct_namespace_can_overlap() {
 }
 
 #[test]
-fn slot_refusal_reports_present_plus_pending_and_byte_refusals_do_not() {
-    let (_temporary, root) = fixture();
-    let limits = StorageLimits {
-        max_namespaces: 1,
-        ..StorageLimits::default()
-    };
-    let seed = StorageHost::open(&root, limits.clone()).expect("seed host");
-    seed.grant(scoped_request(
-        "seed",
-        StorageAccess::ReadOnly,
-        "c0123abc:1712345678.000100",
-    ))
-    .expect("one namespace fits");
-    drop(seed);
-    let (host, startup) = captured(|| StorageHost::open(&root, limits));
-    let host = host.expect("reopen");
-    let events = startup.events_where(
-        "dekopon_storage_host",
-        &[("event", "storage_namespace_capacity")],
-    );
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].field("storage.namespace.count"), Some("1"));
-    let (result, refusal) = captured(|| {
-        host.grant(scoped_request(
-            "second",
-            StorageAccess::ReadOnly,
-            "c0123abc:1712345678.000200",
-        ))
-    });
-    assert!(matches!(result, Err(StorageHostError::QuotaExceeded)));
-    let events = refusal.events_where(
-        "dekopon_storage_host",
-        &[("event", "storage_namespace_slot_refused")],
-    );
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].field("storage.namespace.count"), Some("1"));
-    let logged = refusal.events_text();
-    assert!(!logged.contains("c0123abc"), "{logged}");
-}
-
-#[test]
 fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical() {
     let (_seed_temporary, seed_root) = fixture();
     let seed_limits = StorageLimits {
         max_namespace_bytes: 32 * 1024,
         max_file_bytes: 1,
-        max_files_per_namespace: 1,
         ..StorageLimits::default()
     };
     let seed = StorageHost::open(&seed_root, seed_limits.clone()).expect("seed host");
@@ -1115,83 +1015,374 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
     drop(seed);
     let exact = logical_tree_usage(&seed_root);
 
-    for limits in [
-        StorageLimits {
-            max_namespaces: 1,
-            ..StorageLimits::default()
-        },
-        StorageLimits {
-            max_root_bytes: exact.0,
-            startup_max_entries: exact.1,
-            ..seed_limits
-        },
-    ] {
-        let (_temporary, root) = fixture();
-        let host = Arc::new(StorageHost::open(&root, limits).expect("exact-cap host"));
-        let barrier = Arc::new(Barrier::new(3));
-        let mut workers = Vec::new();
-        for (index, conversation) in ["c0123abc:1712345678.000100", "c0123abc:1712345678.000200"]
-            .into_iter()
-            .enumerate()
-        {
-            let host = Arc::clone(&host);
-            let barrier = Arc::clone(&barrier);
-            workers.push(thread::spawn(move || {
-                barrier.wait();
+    let limits = StorageLimits {
+        max_root_bytes: exact.0,
+        ..seed_limits
+    };
+    let (_temporary, root) = fixture();
+    let host = Arc::new(StorageHost::open(&root, limits).expect("exact-cap host"));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut workers = Vec::new();
+    for (index, conversation) in ["c0123abc:1712345678.000100", "c0123abc:1712345678.000200"]
+        .into_iter()
+        .enumerate()
+    {
+        let host = Arc::clone(&host);
+        let barrier = Arc::clone(&barrier);
+        workers.push(thread::spawn(move || {
+            barrier.wait();
+            host.grant(scoped_request(
+                &format!("root-cap-race-{index}"),
+                StorageAccess::ReadOnly,
+                conversation,
+            ))
+            .and_then(|grant| host.begin(grant))
+            .and_then(|transaction| transaction.finish_read())
+        }));
+    }
+    barrier.wait();
+    let results = workers
+        .into_iter()
+        .map(|worker| worker.join().expect("worker"))
+        .collect::<Vec<_>>();
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(StorageHostError::QuotaExceeded)))
+            .count(),
+        1
+    );
+    drop(results);
+    assert_eq!(
+        fs::read_dir(root.join("namespaces"))
+            .expect("namespaces")
+            .count(),
+        1
+    );
+    assert_eq!(logical_tree_usage(&root), exact);
+
+    let before = tree_snapshot(&root);
+    assert!(matches!(
+        host.grant(scoped_request(
+            "root-cap-plus-one",
+            StorageAccess::ReadOnly,
+            "c0123abc:1712345678.000300",
+        )),
+        Err(StorageHostError::QuotaExceeded)
+    ));
+    assert_eq!(tree_snapshot(&root), before);
+    assert_eq!(logical_tree_usage(&root), exact);
+}
+
+#[test]
+fn two_folders_growing_at_once_never_pass_the_root_cap() {
+    const ROUNDS: usize = 500;
+    const GROWTH: usize = 512;
+    let conversations = ["c0123abc:1712345678.000100", "c0123abc:1712345678.000200"];
+    let (_temporary, root) = fixture();
+    let seed = StorageHost::open(&root, StorageLimits::default()).expect("seed host");
+    for conversation in conversations {
+        let grant = seed
+            .grant(scoped_request(
+                "seed",
+                StorageAccess::ReadWrite,
+                conversation,
+            ))
+            .expect("seed grant");
+        let mut writer = seed.begin(grant).expect("seed writer");
+        save(&mut writer, "shared.db", 0, b"").expect("empty file");
+        writer.commit().expect("seed");
+    }
+    drop(seed);
+    let limits = StorageLimits {
+        max_root_bytes: logical_tree_usage(&root).0 + 2 * GROWTH as u64 - 1,
+        max_namespace_bytes: 32 * 1024,
+        max_file_bytes: 4_096,
+        ..StorageLimits::default()
+    };
+    let host = StorageHost::open(&root, limits.clone()).expect("host");
+    let barrier = Barrier::new(2);
+    let [first, second] = thread::scope(|scope| {
+        conversations
+            .map(|conversation| {
+                let (host, barrier) = (&host, &barrier);
+                scope.spawn(move || {
+                    let grant = host
+                        .grant(scoped_request(
+                            "grow",
+                            StorageAccess::ReadWrite,
+                            conversation,
+                        ))
+                        .expect("grant");
+                    let mut writer = host.begin(grant).expect("writer");
+                    let write = OpenOptions {
+                        write: true,
+                        ..OpenOptions::default()
+                    };
+                    let file = writer.vfs_open("shared.db", write).expect("open");
+                    (0..ROUNDS)
+                        .map(|_| {
+                            // Every round starts with both files empty.
+                            let emptied = writer.vfs_truncate(file, 0);
+                            barrier.wait();
+                            let grown = writer.vfs_write_at(file, 0, &[b'a'; GROWTH]);
+                            barrier.wait();
+                            emptied.and(grown)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .map(|worker| worker.join().expect("worker"))
+    });
+    for (round, pair) in first.iter().zip(&second).enumerate() {
+        assert!(
+            matches!(
+                pair,
+                (Ok(()), Err(StorageHostError::QuotaExceeded))
+                    | (Err(StorageHostError::QuotaExceeded), Ok(()))
+            ),
+            "round {round}: {pair:?}"
+        );
+    }
+    drop(host);
+    let reopened = StorageHost::open(&root, limits).expect("the store still opens");
+    let mut sizes = conversations.map(|conversation| {
+        let grant = reopened
+            .grant(scoped_request(
+                "read",
+                StorageAccess::ReadOnly,
+                conversation,
+            ))
+            .expect("read grant");
+        size(&mut reopened.begin(grant).expect("reader"), "shared.db")
+    });
+    sizes.sort_unstable();
+    assert_eq!(sizes, [Some(0), Some(GROWTH as u64)]);
+}
+
+#[test]
+fn a_rename_fits_a_full_store_and_a_removal_makes_room() {
+    let (_temporary, root) = fixture();
+    let seed = StorageHost::open(&root, StorageLimits::default()).expect("seed host");
+    let writer = |host: &StorageHost, invocation: &str| {
+        host.begin(
+            host.grant(request(invocation, StorageAccess::ReadWrite))
+                .expect("grant"),
+        )
+        .expect("writer")
+    };
+    let mut filling = writer(&seed, "fill");
+    save(&mut filling, "old.db", 0, &[b'a'; 4_096]).expect("fill");
+    filling.commit().expect("commit");
+    drop(seed);
+    let full = logical_tree_usage(&root).0;
+    let limits = StorageLimits {
+        max_root_bytes: full,
+        max_namespace_bytes: full,
+        max_file_bytes: 8_192,
+        ..StorageLimits::default()
+    };
+    let host = StorageHost::open(&root, limits).expect("a full store opens");
+    let mut moving = writer(&host, "move");
+    moving
+        .vfs_rename_atomic("old.db", "new.db", false, Durability::Full)
+        .expect("a rename grows nothing");
+    assert!(matches!(
+        save(&mut moving, "extra.db", 0, b""),
+        Err(StorageHostError::QuotaExceeded)
+    ));
+    moving
+        .vfs_remove("new.db", Durability::Full)
+        .expect("a removal needs no room");
+    save(&mut moving, "extra.db", 0, &[b'b'; 4_096]).expect("the removal's bytes are free");
+    assert_eq!(moving.commit().expect("commit").quota_denials, 1);
+    assert_eq!(logical_tree_usage(&root).0, full);
+}
+
+#[test]
+fn one_run_passes_every_former_run_limit_and_keeps_its_counts() {
+    const CALLS: u64 = 4_200;
+    const PAGE: usize = 4_096;
+    let (_temporary, root) = fixture();
+    let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
+    let mut run = host
+        .begin(
+            host.grant(request("long-run", StorageAccess::ReadWrite))
+                .expect("grant"),
+        )
+        .expect("run");
+    let create = OpenOptions {
+        read: true,
+        write: true,
+        create: true,
+        ..OpenOptions::default()
+    };
+    let files = (0..70)
+        .map(|index| run.vfs_open(&format!("{index}.db"), create).expect("open"))
+        .collect::<Vec<_>>();
+    for _ in 0..CALLS {
+        run.vfs_write_at(files[0], 0, &[b'a'; PAGE]).expect("write");
+        let page = run.vfs_read_at(files[0], 0, 4_096).expect("read");
+        assert_eq!(page.len(), PAGE);
+    }
+    for _ in 0..17 {
+        assert_eq!(run.vfs_random_bytes(256).expect("random").len(), 256);
+    }
+    assert!(matches!(
+        run.vfs_random_bytes(257),
+        Err(StorageHostError::QuotaExceeded)
+    ));
+    for file in files {
+        run.vfs_close(file).expect("close");
+    }
+    let evidence = run.commit().expect("finish");
+    assert_eq!(evidence.operations, 70 + 2 * CALLS + 18 + 70);
+    assert_eq!(evidence.read_bytes, CALLS * PAGE as u64);
+    assert_eq!(evidence.write_bytes, CALLS * PAGE as u64);
+}
+
+#[test]
+fn open_files_share_one_ceiling_across_runs() {
+    let (_temporary, root) = fixture();
+    let limits = StorageLimits {
+        max_open_handles: 2,
+        ..StorageLimits::default()
+    };
+    let host = StorageHost::open(&root, limits).expect("host");
+    let create = OpenOptions {
+        write: true,
+        create: true,
+        ..OpenOptions::default()
+    };
+    let [mut first, mut second] =
+        ["c0123abc:1712345678.000100", "c0123abc:1712345678.000200"].map(|conversation| {
+            host.begin(
                 host.grant(scoped_request(
-                    &format!("root-cap-race-{index}"),
-                    StorageAccess::ReadOnly,
+                    "open-files",
+                    StorageAccess::ReadWrite,
                     conversation,
                 ))
-                .and_then(|grant| host.begin(grant))
-                .and_then(|transaction| transaction.finish_read())
-            }));
-        }
-        barrier.wait();
-        let results = workers
-            .into_iter()
-            .map(|worker| worker.join().expect("worker"))
-            .collect::<Vec<_>>();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        assert_eq!(
-            results
-                .iter()
-                .filter(|result| matches!(result, Err(StorageHostError::QuotaExceeded)))
-                .count(),
-            1
-        );
-        drop(results);
-        assert_eq!(
-            fs::read_dir(root.join("namespaces"))
-                .expect("namespaces")
-                .count(),
-            1
-        );
-        assert_eq!(logical_tree_usage(&root), exact);
+                .expect("grant"),
+            )
+            .expect("run")
+        });
+    first.vfs_open("a.db", create).expect("first file");
+    let file = first.vfs_open("b.db", create).expect("second file");
+    let before = tree_snapshot(&root);
+    assert!(matches!(
+        second.vfs_open("a.db", create),
+        Err(StorageHostError::QuotaExceeded)
+    ));
+    assert_eq!(tree_snapshot(&root), before);
+    first.vfs_close(file).expect("close");
+    second.vfs_open("a.db", create).expect("the freed handle");
+    first.abort();
+    second
+        .vfs_open("b.db", create)
+        .expect("the ended run's handle");
+}
 
-        let before = tree_snapshot(&root);
-        assert!(matches!(
-            host.grant(scoped_request(
-                "root-cap-plus-one",
-                StorageAccess::ReadOnly,
-                "c0123abc:1712345678.000300",
-            )),
-            Err(StorageHostError::QuotaExceeded)
-        ));
-        assert_eq!(tree_snapshot(&root), before);
-        assert_eq!(logical_tree_usage(&root), exact);
+#[test]
+fn a_copy_that_does_not_fit_is_refused_before_it_makes_a_folder() {
+    let (_temporary, root) = fixture();
+    let copy = |limits: &StorageLimits| {
+        copy_agent_database(
+            &root,
+            limits,
+            &"turso".parse().expect("provider"),
+            &"reviewer".parse().expect("agent"),
+            &"alice".parse().expect("principal"),
+        )
+    };
+    let refused = |result| {
+        matches!(
+            result,
+            Err(StorageCopyError::Storage(StorageHostError::QuotaExceeded))
+        )
+    };
+
+    let no_layout = StorageLimits {
+        max_root_bytes: 3 * 4_096,
+        max_namespace_bytes: 4_096,
+        max_file_bytes: 1,
+        ..StorageLimits::default()
+    };
+    assert!(refused(copy(&no_layout)));
+    assert!(!root.exists());
+
+    let host = StorageHost::open(&root, StorageLimits::default()).expect("seed host");
+    let mut writer = host
+        .begin(
+            host.grant(agent_request(
+                "copy-source",
+                "turso",
+                "reviewer",
+                StorageAccess::ReadWrite,
+                None,
+            ))
+            .expect("grant"),
+        )
+        .expect("writer");
+    save(&mut writer, "main.db", 0, b"current").expect("source");
+    writer.commit().expect("commit");
+    drop(host);
+    let seeded = logical_tree_usage(&root).0;
+
+    let identity = r#"{"apiVersion":"dekopon.dev/storage-resource/v1alpha1","scope":"instance","values":["instance-v1","turso","reviewer","alice"]}"#;
+    let exact = StorageLimits {
+        max_root_bytes: seeded + 8 * 4_096 + (identity.len() + b"current".len()) as u64,
+        max_namespace_bytes: 4 * 4_096 + b"current".len() as u64,
+        max_file_bytes: b"current".len() as u64,
+        ..StorageLimits::default()
+    };
+    let namespaces = fs::File::open(root.join("namespaces")).expect("folders");
+    let untouched = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    for limits in [
+        StorageLimits {
+            max_root_bytes: seeded + 4_095,
+            ..exact.clone()
+        },
+        StorageLimits {
+            max_root_bytes: exact.max_root_bytes - 1,
+            ..exact.clone()
+        },
+        StorageLimits {
+            max_namespace_bytes: exact.max_namespace_bytes - 1,
+            ..exact.clone()
+        },
+        StorageLimits {
+            max_file_bytes: exact.max_file_bytes - 1,
+            ..exact.clone()
+        },
+    ] {
+        namespaces.set_modified(untouched).expect("set time");
+        assert!(refused(copy(&limits)), "{limits:?}");
+        // A folder that was made and removed again would still have changed this time.
+        assert_eq!(
+            namespaces
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .expect("time"),
+            untouched,
+            "{limits:?}"
+        );
     }
+
+    copy(&exact).expect("a copy that fits exactly");
+    assert_eq!(logical_tree_usage(&root).0, exact.max_root_bytes);
+    StorageHost::open(&root, exact).expect("the full store opens");
 }
 
 #[test]
 fn write_budgets_refuse_before_any_byte_changes() {
     let (_temporary, root) = fixture();
-    let limits = StorageLimits {
-        max_write_bytes_per_call: 4,
-        max_write_bytes_per_invocation: 6,
-        ..StorageLimits::default()
+    let bounds = StorageBounds {
+        write_bytes_per_call: 4,
+        ..StorageBounds::default()
     };
-    let host = StorageHost::open(&root, limits).expect("host");
+    let host =
+        StorageHost::open_with_bounds(&root, StorageLimits::default(), bounds).expect("host");
     let mut writer = host
         .begin(
             host.grant(request("write-budget", StorageAccess::ReadWrite))
@@ -1200,18 +1391,16 @@ fn write_budgets_refuse_before_any_byte_changes() {
         .expect("writer");
     save(&mut writer, "shared.db", 0, b"0123").expect("write at the call limit");
     let before = tree_snapshot(&root);
-    for refused in [b"45678".as_slice(), b"456"] {
-        assert!(matches!(
-            save(&mut writer, "shared.db", 4, refused),
-            Err(StorageHostError::QuotaExceeded)
-        ));
-        assert_eq!(tree_snapshot(&root), before);
-    }
-    save(&mut writer, "shared.db", 4, b"45").expect("write at the invocation limit");
+    assert!(matches!(
+        save(&mut writer, "shared.db", 4, b"45678"),
+        Err(StorageHostError::QuotaExceeded)
+    ));
+    assert_eq!(tree_snapshot(&root), before);
+    save(&mut writer, "shared.db", 4, b"4567").expect("a second write at the call limit");
     writer.commit().expect("commit");
     assert_eq!(
         read_shared(&host, request("budget-read", StorageAccess::ReadOnly)).as_deref(),
-        Some(b"012345".as_slice())
+        Some(b"01234567".as_slice())
     );
 }
 
@@ -1556,8 +1745,6 @@ fn a_fresh_ext4_root_with_lost_and_found_initializes() {
         max_root_bytes: 4 * 4_096 - 1,
         max_namespace_bytes: 8 * 1024,
         max_file_bytes: 1,
-        max_files_per_namespace: 1,
-        startup_max_entries: 9,
         ..StorageLimits::default()
     };
 
@@ -1747,12 +1934,12 @@ fn a_generation_lease_timeout_releases_the_base_for_retry() {
     use std::time::{Duration, Instant};
 
     let (_temporary, root) = fixture();
-    let limits = StorageLimits {
-        lock_timeout_ms: 30,
-        ..StorageLimits::default()
+    let timeout = Duration::from_millis(30);
+    let bounds = StorageBounds {
+        lock_timeout: timeout,
+        ..StorageBounds::default()
     };
-    let timeout = Duration::from_millis(limits.lock_timeout_ms);
-    let host = StorageHost::open(&root, limits).unwrap();
+    let host = StorageHost::open_with_bounds(&root, StorageLimits::default(), bounds).unwrap();
     let grant = || {
         host.grant(request("lease", StorageAccess::ReadOnly))
             .unwrap()
@@ -1782,11 +1969,12 @@ fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
     const TIMEOUT_MS: u64 = 200;
     let (_temporary, root) = fixture();
     let host = Arc::new(
-        StorageHost::open(
+        StorageHost::open_with_bounds(
             &root,
-            StorageLimits {
-                lock_timeout_ms: TIMEOUT_MS,
-                ..StorageLimits::default()
+            StorageLimits::default(),
+            StorageBounds {
+                lock_timeout: std::time::Duration::from_millis(TIMEOUT_MS),
+                ..StorageBounds::default()
             },
         )
         .expect("host"),

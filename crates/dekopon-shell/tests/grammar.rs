@@ -47,6 +47,9 @@ mod failures;
 #[path = "grammar/pipe_files.rs"]
 mod pipe_files;
 
+#[path = "grammar/subagents.rs"]
+mod subagents;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
@@ -305,9 +308,8 @@ fn object_from_flags(flags: &[&str]) -> Option<Value> {
 }
 
 fn worker() {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
 }
 
 fn run(script: &str) -> ScriptOutcome {
@@ -3055,7 +3057,15 @@ fn a_malformed_double_bracket_condition_names_what_is_wrong() {
             .contains("at most three operands")
     );
     assert!(run("[[ ( -n x ]]").output.contains("expected `)`"));
-    assert!(run("[[ -f x ]]").output.contains("no filesystem"));
+}
+
+#[test]
+fn an_unknown_nl_names_cat_n_and_a_function_of_that_name_runs() {
+    assert_eq!(
+        output("nl notes.txt; echo $?"),
+        "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines\n127"
+    );
+    assert_eq!(output("nl() { echo mine; }; nl notes.txt"), "mine");
 }
 
 #[test]
@@ -4742,18 +4752,18 @@ impl StubJobs {
     }
 
     fn run(&self, seed: JobSeed) {
-        let tree = seed.tree().clone();
-        let outcome = Interpreter::new(Limits::default(), shell_threads()).run_seed(
-            seed,
-            &Fixture::default(),
-            &tree,
-        );
-        self.outputs
-            .lock()
-            .push(outcome.output.settle_job(|_| dekopon_shell::Kept::Spooled {
-                id: "sample".into(),
-            }));
+        self.outputs.lock().push(run_job(seed, &Fixture::default()));
     }
+}
+
+fn run_job(seed: JobSeed, invoker: &dyn CapabilityInvoker) -> dekopon_shell::JobOutput {
+    let tree = seed.tree().clone();
+    Interpreter::new(Limits::default(), shell_threads())
+        .run_seed(seed, invoker, &tree)
+        .output
+        .settle_job(|_| dekopon_shell::Kept::Spooled {
+            id: "sample".into(),
+        })
 }
 
 impl JobControl for StubJobs {

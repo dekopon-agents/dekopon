@@ -16,6 +16,7 @@ use std::{
 };
 use tracing::{Instrument, instrument::WithSubscriber};
 
+use dekopon_agent::arrival::UndeliveredFiles;
 pub(crate) use dekopon_agent::attachment::TextReader;
 use dekopon_agent::attachment::{AssetLines, GeneratedImage};
 use dekopon_agent::{
@@ -30,6 +31,7 @@ use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_core::asset::AssetKind;
 use dekopon_model::asset::{BlobError, BlobReference, BlobSource, DiskBlob};
 use dekopon_model::model::AudioFormat;
+use dekopon_process::CancelSignal;
 use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::Handle,
@@ -356,7 +358,7 @@ struct ConversationAssets {
     derivation_locks: HashMap<String, Weak<AsyncMutex<(), Deadline>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
-    undelivered: Vec<String>,
+    undelivered: UndeliveredFiles,
 }
 
 impl ConversationAssets {
@@ -366,7 +368,7 @@ impl ConversationAssets {
             derivation_locks: HashMap::new(),
             touched: now,
             fence,
-            undelivered: Vec::new(),
+            undelivered: UndeliveredFiles::default(),
         }
     }
 }
@@ -390,11 +392,17 @@ struct Downloading {
     attempt: u64,
     task: AbortHandle,
     interests: usize,
-    outcome: watch::Receiver<Option<Completion>>,
+    progress: watch::Receiver<Progress>,
 }
 
 type Fetched = Result<DiskBlob, AssetFailure>;
 type Completion = Result<(), AssetFailure>;
+
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    started: Option<tokio::time::Instant>,
+    completion: Option<Completion>,
+}
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 
@@ -1317,6 +1325,13 @@ pub(crate) fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
 }
 
 const ASSET_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const ASSET_PLACE_TIMEOUT: Duration = Duration::from_secs(60);
+
+// One model request's budgets, shared by the files it refetches.
+struct Allowance {
+    place: Duration,
+    download: Duration,
+}
 
 pub(crate) struct SessionAssets {
     store: Arc<AssetStore>,
@@ -1325,6 +1340,7 @@ pub(crate) struct SessionAssets {
     runtime: Handle,
     native_inputs: NativeInputs,
     requester: Option<dekopon_core::PrincipalId>,
+    stop: CancelSignal,
     pub(crate) inventory: Arc<Mutex<InventoryUsage>>,
 }
 
@@ -1385,12 +1401,18 @@ impl SessionAssets {
             runtime,
             native_inputs,
             requester: None,
+            stop: CancelSignal::never(),
             inventory: Arc::new(Mutex::new("asset.inventory", InventoryUsage::default())),
         }
     }
 
     pub(crate) fn requested_by(mut self, requester: Option<dekopon_core::PrincipalId>) -> Self {
         self.requester = requester;
+        self
+    }
+
+    pub(crate) fn stopped_by(mut self, stop: CancelSignal) -> Self {
+        self.stop = stop;
         self
     }
 }
@@ -1560,7 +1582,10 @@ impl AssetSource for SessionAssets {
                 entry.insert(pin);
             }
         }
-        let deadline = tokio::time::Instant::now() + ASSET_FETCH_TIMEOUT;
+        let mut allowance = Allowance {
+            place: ASSET_PLACE_TIMEOUT,
+            download: ASSET_FETCH_TIMEOUT,
+        };
         let mut seen = HashMap::new();
         for message in messages {
             let parts = match message {
@@ -1607,14 +1632,9 @@ impl AssetSource for SessionAssets {
                             self.inventory.lock().used.insert(id);
                             pin
                         }
-                        None => self.runtime.block_on(async {
-                            tokio::time::timeout_at(
-                                deadline,
-                                self.resolve(&mut asset, Recency::Touch),
-                            )
-                            .await
-                            .map_err(|_elapsed| AssetFailure::TimedOut)?
-                        })?,
+                        None => {
+                            self.block_on_resolve(&mut asset, Recency::Touch, Some(&mut allowance))?
+                        }
                     };
                     let decoded = GeneratedImage::new(pin.clone(), asset.mime, asset.encoding)
                         .decoded_len()
@@ -1635,9 +1655,26 @@ impl AssetSource for SessionAssets {
                     }
                     Err(failure) => {
                         let reason = failure.for_model(id);
-                        if let AssetFailure::Refused(_) = failure {
-                            *part =
-                                ContentPart::Text(format!("{}\n{reason}", data.release_notice()));
+                        match failure {
+                            // The release notice asks for a resend, which a queued file doesn't need.
+                            AssetFailure::Refused(ChatAssetRefusal::Queued) => {
+                                *part = ContentPart::Text(reason.clone());
+                            }
+                            AssetFailure::Refused(_) => {
+                                *part = ContentPart::Text(format!(
+                                    "{}\n{reason}",
+                                    data.release_notice()
+                                ));
+                            }
+                            AssetFailure::Storage(_)
+                            | AssetFailure::Unknown
+                            | AssetFailure::Unreadable { .. }
+                            | AssetFailure::TooLarge { .. }
+                            | AssetFailure::Media(_)
+                            | AssetFailure::Unavailable
+                            | AssetFailure::TimedOut
+                            | AssetFailure::Stopped
+                            | AssetFailure::Transport { .. } => (),
                         }
                         tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.asset.refused", asset.id = id, reason = reason.as_str() }, "agent.asset.refused");
                     }
@@ -1785,7 +1822,7 @@ impl ChatAssetSource for SessionAssets {
                 .asset(id)
                 .map_err(|failure| failure.for_capability(id))?;
             let blob = self
-                .resolve(&mut asset, Recency::Touch)
+                .resolve(&mut asset, Recency::Touch, None)
                 .await
                 .map_err(|failure| failure.for_capability(id))?;
             Ok(ResolvedInput {
@@ -1822,14 +1859,13 @@ impl SessionAssets {
     fn typed(&self, id: u64) -> Result<AssetRef, AssetFailure> {
         let mut asset = self.asset(id)?;
         if asset.is_untyped() {
-            self.runtime
-                .block_on(self.resolve(&mut asset, Recency::Keep))?;
+            self.block_on_resolve(&mut asset, Recency::Keep, None)?;
         }
         Ok(asset)
     }
 
     fn open(&self, asset: &mut AssetRef) -> Result<BlobReference, AssetFailure> {
-        let data = self.runtime.block_on(self.resolve(asset, Recency::Keep))?;
+        let data = self.block_on_resolve(asset, Recency::Keep, None)?;
         let decoded = GeneratedImage::new(data, asset.mime.clone(), asset.encoding)
             .decoded_len()
             .map_err(AssetFailure::Storage)?;
@@ -1900,7 +1936,27 @@ impl SessionAssets {
         })
     }
 
-    async fn resolve(&self, asset: &mut AssetRef, recency: Recency) -> Fetched {
+    fn block_on_resolve(
+        &self,
+        asset: &mut AssetRef,
+        recency: Recency,
+        allowance: Option<&mut Allowance>,
+    ) -> Fetched {
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => Err(AssetFailure::Stopped),
+                fetched = self.resolve(asset, recency, allowance) => fetched,
+            }
+        })
+    }
+
+    async fn resolve(
+        &self,
+        asset: &mut AssetRef,
+        recency: Recency,
+        allowance: Option<&mut Allowance>,
+    ) -> Fetched {
         let data = match self.locate(asset, recency)? {
             Located::Resident(data) => Ok(data),
             Located::Remote { source, fetcher } => match AssetStore::join(
@@ -1912,7 +1968,7 @@ impl SessionAssets {
                 &self.runtime,
             )? {
                 Download::Ready(data) => Ok(data),
-                Download::Pending(waiter) => waiter.wait().await,
+                Download::Pending(waiter) => waiter.wait(allowance).await,
             },
         }?;
         if asset.is_untyped() {
@@ -1969,14 +2025,16 @@ impl Attempt {
         fetcher: Arc<dyn AssetFetcher>,
         permits: Arc<Semaphore<Backpressure>>,
         limit: u64,
+        progress: &watch::Sender<Progress>,
     ) -> Completion {
-        let permit = permits
-            .acquire()
+        let permit = within(ASSET_PLACE_TIMEOUT, permits.acquire())
             .await
+            .map_err(|_elapsed| AssetFailure::Refused(ChatAssetRefusal::Queued))?
             .map_err(|_closed| AssetFailure::Unavailable)?;
         if !self.ticket.access.is_active() {
             return Err(AssetFailure::Refused(ChatAssetRefusal::Revoked));
         }
+        progress.send_modify(|progress| progress.started = Some(tokio::time::Instant::now()));
         let data = within(ASSET_FETCH_TIMEOUT, fetcher.fetch(&source, limit))
             .await
             .map_err(|_elapsed| AssetFailure::TimedOut)?
@@ -2049,6 +2107,7 @@ impl Attempt {
                 ChatAssetRefusal::Revoked => RefetchOutcome::Revoked,
                 ChatAssetRefusal::Storage(_)
                 | ChatAssetRefusal::Evicted
+                | ChatAssetRefusal::Queued
                 | ChatAssetRefusal::StoreFailed
                 | ChatAssetRefusal::UnknownAsset
                 | ChatAssetRefusal::UnsupportedMedia
@@ -2081,14 +2140,54 @@ impl Drop for Attempt {
 
 struct Waiter {
     ticket: Ticket,
-    outcome: watch::Receiver<Option<Completion>>,
+    joined: tokio::time::Instant,
+    progress: watch::Receiver<Progress>,
 }
 
 impl Waiter {
-    async fn wait(mut self) -> Fetched {
-        let completion = match self.outcome.wait_for(Option::is_some).await {
-            Ok(completion) => completion.unwrap_or(Err(AssetFailure::Unavailable)),
+    async fn completion(&mut self) -> Completion {
+        match self
+            .progress
+            .wait_for(|progress| progress.completion.is_some())
+            .await
+        {
+            Ok(progress) => progress
+                .completion
+                .unwrap_or(Err(AssetFailure::Unavailable)),
             Err(_closed) => Err(AssetFailure::Unavailable),
+        }
+    }
+
+    async fn completion_within(&mut self, allowance: &mut Allowance) -> Completion {
+        if allowance.download.is_zero() {
+            return Err(AssetFailure::TimedOut);
+        }
+        let queued = self
+            .progress
+            .wait_for(|progress| progress.started.is_some() || progress.completion.is_some());
+        let started = match tokio::time::timeout_at(self.joined + allowance.place, queued).await {
+            Ok(Ok(progress)) => progress.started,
+            Ok(Err(_closed)) => return Err(AssetFailure::Unavailable),
+            Err(_elapsed) => {
+                allowance.place = Duration::ZERO;
+                return Err(AssetFailure::Refused(ChatAssetRefusal::Queued));
+            }
+        };
+        // Another waiter's download can have started before this one joined it.
+        let started = started.map_or_else(tokio::time::Instant::now, |started| {
+            started.max(self.joined)
+        });
+        allowance.place = allowance.place.saturating_sub(started - self.joined);
+        let completion =
+            tokio::time::timeout_at(started + allowance.download, self.completion()).await;
+        allowance.download = allowance.download.saturating_sub(started.elapsed());
+        completion.map_err(|_elapsed| AssetFailure::TimedOut)?
+    }
+
+    async fn wait(mut self, allowance: Option<&mut Allowance>) -> Fetched {
+        let completion = match allowance {
+            Some(allowance) => self.completion_within(allowance).await,
+            None => self.completion().await,
         };
         completion?;
         let store = self.ticket.store.upgrade().ok_or(AssetFailure::Unknown)?;
@@ -2165,13 +2264,14 @@ impl AssetStore {
                         downloading.interests += 1;
                         return Ok(Download::Pending(Box::new(Waiter {
                             ticket: ticket(downloading.attempt),
-                            outcome: downloading.outcome.clone(),
+                            joined: tokio::time::Instant::now(),
+                            progress: downloading.progress.clone(),
                         })));
                     }
                     Attachment::Downloading(_) | Attachment::Registered => (),
                 }
                 let attempt = self.downloads.attempts.fetch_add(1, Ordering::Relaxed);
-                let (sender, outcome) = watch::channel(None);
+                let (sender, progress) = watch::channel(Progress::default());
                 let attempt_ticket = ticket(attempt);
                 let permits = Arc::clone(&self.downloads.permits);
                 let limit = byte_limit(&row.asset.mime, row.asset.source.as_ref());
@@ -2183,11 +2283,13 @@ impl AssetStore {
                             ticket: attempt_ticket,
                             outcome: RefetchOutcome::Unavailable,
                         };
-                        let completion = task.download(source, fetcher, permits, limit).await;
+                        let completion = task
+                            .download(source, fetcher, permits, limit, &sender)
+                            .await;
                         // The entry leaves Downloading before waiters wake, so a retry never joins
                         // a finished attempt.
                         task.finish(completion);
-                        sender.send_replace(Some(completion));
+                        sender.send_modify(|progress| progress.completion = Some(completion));
                     },
                     runtime,
                 );
@@ -2196,11 +2298,12 @@ impl AssetStore {
                     attempt,
                     task,
                     interests: 1,
-                    outcome: outcome.clone(),
+                    progress: progress.clone(),
                 });
                 Ok(Download::Pending(Box::new(Waiter {
                     ticket: ticket(attempt),
-                    outcome,
+                    joined: tokio::time::Instant::now(),
+                    progress,
                 })))
             })
             .unwrap_or_else(|| Err(AssetFailure::Refused(ChatAssetRefusal::Revoked)))
@@ -2293,6 +2396,7 @@ enum AssetFailure {
     Media(crate::transport::MediaRefusal),
     Unavailable,
     TimedOut,
+    Stopped,
     Transport { category: &'static str },
 }
 
@@ -2336,6 +2440,7 @@ impl AssetFailure {
             }
             Self::Unavailable => format!("chat-asset:{id} cannot be opened."),
             Self::TimedOut => format!("chat-asset:{id} could not be read (fetch-timeout)."),
+            Self::Stopped => format!("chat-asset:{id} was not downloaded: the turn was stopped."),
             Self::Transport { category } => {
                 format!("chat-asset:{id} could not be read ({category}).")
             }
@@ -2361,6 +2466,7 @@ impl AssetFailure {
             | Self::Media(MediaRefusal::Download { .. })
             | Self::Transport { .. }
             | Self::TimedOut
+            | Self::Stopped
             | Self::Unavailable => ChatAssetRefusal::Unavailable,
         }
     }
@@ -2884,30 +2990,30 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             })
             .transpose()
     }
-    fn delivery_failed(&self, files: Vec<String>) {
+    fn delivery_failed(&self, files: UndeliveredFiles) {
         self.access.with_active(|key| {
             if let Some(entry) = self.store.entries.lock().get_mut(key) {
-                for file in files {
-                    if !entry.undelivered.contains(&file) {
-                        entry.undelivered.push(file);
-                    }
-                }
+                entry.undelivered.merge(files);
             }
         });
     }
 }
 impl AssetStore {
-    pub fn take_delivery_notice(&self, access: &AssetAccess) -> Option<String> {
+    pub(crate) fn undelivered_files(&self, access: &AssetAccess) -> Option<UndeliveredFiles> {
+        access
+            .with_active(|key| Some(self.entries.lock().get(key)?.undelivered.clone()))
+            .flatten()
+            .filter(|files| !files.is_empty())
+    }
+
+    pub(crate) fn take_undelivered_files(&self, access: &AssetAccess) -> Option<UndeliveredFiles> {
         access
             .with_active(|key| {
                 let mut entries = self.entries.lock();
-                let entry = entries.get_mut(key)?;
-                let files = std::mem::take(&mut entry.undelivered);
-                (!files.is_empty())
-                    .then_some(dekopon_agent::arrival::Opening::AssetSendFailed(files))
+                Some(std::mem::take(&mut entries.get_mut(key)?.undelivered))
             })
             .flatten()
-            .and_then(dekopon_agent::arrival::companion)
+            .filter(|files| !files.is_empty())
     }
 }
 
@@ -6328,11 +6434,11 @@ pub(crate) mod retention_tests {
         };
         let first = join();
         let second = join();
-        assert_eq!(first.wait().await.unwrap().read().unwrap(), b"aaa");
+        assert_eq!(first.wait(None).await.unwrap().read().unwrap(), b"aaa");
         let b = register(&store, &access);
         drop(store.admit(&access, b, b"bbb").unwrap());
         assert!(matches!(
-            second.wait().await,
+            second.wait(None).await,
             Err(AssetFailure::Unavailable)
         ));
     }
@@ -6931,6 +7037,7 @@ pub(crate) mod retention_tests {
         for disposition in [
             AssetDeliveryDisposition::Abandoned,
             AssetDeliveryDisposition::Failed,
+            AssetDeliveryDisposition::Unconfirmed,
             AssetDeliveryDisposition::Delivered,
         ] {
             let capture = dekopon_test_support::CaptureLayer::workspace();
@@ -6974,16 +7081,30 @@ pub(crate) mod retention_tests {
                 AssetDeliveryDisposition::Failed => {
                     assert!(capture.text().contains("delivery failed"))
                 }
+                AssetDeliveryDisposition::Unconfirmed => {
+                    assert!(capture.text().contains("delivery unconfirmed"))
+                }
                 AssetDeliveryDisposition::Delivered => assert!(!capture.text().contains("error=")),
                 AssetDeliveryDisposition::Partial { .. } => unreachable!(),
             }
-            assert_eq!(
-                store.take_delivery_notice(&access),
-                (disposition != AssetDeliveryDisposition::Delivered).then(|| format!(
-                    "[gateway: a previous asset send did not complete: asset-{id}.txt (chat-asset:{id}). Sent flags remain set; no automatic retry was made.]"
-                ))
-            );
-            assert!(store.take_delivery_notice(&access).is_none());
+            let file = vec![format!("asset-{id}.txt (chat-asset:{id})")];
+            let expected = match disposition {
+                AssetDeliveryDisposition::Abandoned | AssetDeliveryDisposition::Failed => {
+                    Some(UndeliveredFiles {
+                        failed: file,
+                        unconfirmed: Vec::new(),
+                    })
+                }
+                AssetDeliveryDisposition::Unconfirmed => Some(UndeliveredFiles {
+                    failed: Vec::new(),
+                    unconfirmed: file,
+                }),
+                AssetDeliveryDisposition::Delivered => None,
+                AssetDeliveryDisposition::Partial { .. } => unreachable!(),
+            };
+            assert_eq!(store.undelivered_files(&access), expected);
+            assert_eq!(store.take_undelivered_files(&access), expected);
+            assert!(store.take_undelivered_files(&access).is_none());
         }
     }
 

@@ -86,7 +86,7 @@ fn shell_threads() -> dekopon_process::ShellThreads {
 
 struct Workspace {
     word: bool,
-    granted: bool,
+    grants: &'static [&'static str],
     rg: bool,
     proposals: Mutex<Vec<Value>>,
 }
@@ -95,7 +95,7 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             word: true,
-            granted: true,
+            grants: &["fs.read"],
             rg: false,
             proposals: Mutex::default(),
         }
@@ -131,6 +131,7 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
         "big.txt" => big_text(),
         "unended.txt" => "a\nb".to_owned(),
         "empty.txt" => String::new(),
+        "gaps.txt" => "a\n\n\nb\n\n".to_owned(),
         "one.rs" => "x\nhit 1\ny\nz\nhit 2\n".to_owned(),
         "two.rs" => "hit b\nq\n".to_owned(),
         "none.rs" => "none\n".to_owned(),
@@ -187,10 +188,7 @@ fn serve(bytes: &[u8], stdout: UnixStream) -> Result<(), CapabilityCallResult> {
 
 impl CapabilityInvoker for Workspace {
     fn granted(&self) -> Vec<String> {
-        self.granted
-            .then(|| "fs.read".to_owned())
-            .into_iter()
-            .collect()
+        self.grants.iter().map(ToString::to_string).collect()
     }
 
     fn command_words(&self) -> Vec<String> {
@@ -250,9 +248,8 @@ impl CapabilityInvoker for Workspace {
 }
 
 fn run_in(workspace: &Workspace, script: &str) -> ScriptOutcome {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     Interpreter::new(Limits::default(), shell_threads()).run(script, workspace)
 }
 
@@ -271,6 +268,7 @@ fn a_file_operand_prints_what_the_command_prints_over_fs_cat() {
         ("tail -n +4999", None),
         ("sed -n '2500,2502p'", None),
         ("sed 3q", None),
+        ("sed '/NEEDLE/,$!d;s/x//g;2502q'", None),
         ("grep -n NEEDLE", None),
         ("grep -q NEEDLE", Some("")),
         ("wc -l", Some("5000")),
@@ -371,11 +369,11 @@ fn unread_status(command: &str) -> u8 {
 
 #[test]
 fn without_the_fs_word_or_its_read_grant_the_error_says_so_and_nothing_is_called() {
-    for (word, granted) in [(false, true), (true, false), (false, false)] {
+    for (word, grants) in [(false, &["fs.read"][..]), (true, &[]), (false, &[])] {
         for command in COMMANDS {
             let workspace = Workspace {
                 word,
-                granted,
+                grants,
                 ..Workspace::default()
             };
             let outcome = run_in(&workspace, &format!("{command} big.txt"));
@@ -551,7 +549,7 @@ fn jq_reads_a_workspace_file_with_one_call_and_fails_like_the_others_without_the
     assert_eq!(proposals, [json!({"path": "big.json"})]);
 
     let workspace = Workspace {
-        granted: false,
+        grants: &[],
         ..Workspace::default()
     };
     let outcome = run_in(&workspace, "jq '.a' big.json");
@@ -818,16 +816,16 @@ fn a_star_that_is_no_file_points_to_rg_only_where_rg_is_offered() {
     for command in COMMANDS {
         let name = command.split(' ').next().unwrap();
         for (rg, pointer) in [(true, POINTER), (false, "file names aren't expanded here")] {
-            for (granted, cause) in [
-                (true, "fs: src/*.rs: not found"),
+            for (grants, cause) in [
+                (&["fs.read"][..], "fs: src/*.rs: not found"),
                 (
-                    false,
+                    &[],
                     "src/*.rs: no such buffer, nor a readable workspace file: this agent has no `fs.read`",
                 ),
             ] {
                 let workspace = Workspace {
                     rg,
-                    granted,
+                    grants,
                     ..Workspace::default()
                 };
                 let outcome = run_in(&workspace, &format!("{command} src/*.rs"));
@@ -875,4 +873,86 @@ fn a_recursive_grep_points_to_rg_only_where_rg_is_offered() {
         );
         assert!(!outcome.output.contains("rg"), "{outcome:?}");
     }
+}
+
+#[test]
+fn sed_in_place_names_fs_edit_only_for_an_agent_that_can_write_files() {
+    for (flags, refused) in [
+        ("-i", "-i"),
+        ("-i.bak", "-i"),
+        ("-ni", "-i"),
+        ("-E -i", "-i"),
+        ("--in-place", "--in-place"),
+        ("--in-place=.bak", "--in-place"),
+    ] {
+        for (word, grants, hint) in [
+            (
+                true,
+                &["fs.write"][..],
+                "; use fs edit FILE --old TEXT --new TEXT",
+            ),
+            (true, &["fs.read"], ""),
+            (false, &["fs.read", "fs.write"], ""),
+        ] {
+            let workspace = Workspace {
+                word,
+                grants,
+                ..Workspace::default()
+            };
+            let outcome = run_in(&workspace, &format!("sed {flags} 's/a/b/' big.txt"));
+            assert_eq!(
+                outcome.output,
+                format!("sed: {refused} is not supported{hint}")
+            );
+            assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+            assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_test_names_fs_stat_only_for_an_agent_that_can_read_files() {
+    for flag in ["-d", "-e", "-f", "-r", "-w", "-x", "-s"] {
+        for (command, script) in [
+            ("test", format!("test {flag} big.txt")),
+            ("[", format!("[ ! {flag} big.txt ]")),
+            ("[[", format!("[[ {flag} big.txt ]]")),
+        ] {
+            for (word, grants, way_on) in [
+                (true, &["fs.read"][..], "; use `fs stat PATH`"),
+                (true, &["fs.write"], ": this agent can't read a workspace"),
+                (false, &["fs.read"], ": this agent can't read a workspace"),
+            ] {
+                let workspace = Workspace {
+                    word,
+                    grants,
+                    ..Workspace::default()
+                };
+                let outcome = run_in(&workspace, &script);
+                assert_eq!(
+                    outcome.output,
+                    format!("{command}: file test {flag} is not supported{way_on}")
+                );
+                assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+                assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cat_n_numbers_a_file_with_empty_lines_as_native_nl_ba_does() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("gaps.txt");
+    std::fs::write(&path, "a\n\n\nb\n\n").unwrap();
+    let native = std::process::Command::new("nl")
+        .arg("-ba")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    let (outcome, _) = run("cat -n gaps.txt; printf end");
+    assert_eq!(
+        outcome.output,
+        format!("{}end", String::from_utf8(native.stdout).unwrap())
+    );
 }

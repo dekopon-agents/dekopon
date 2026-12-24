@@ -46,7 +46,7 @@ use std::{collections::BTreeSet, fmt, num::NonZeroU8};
 
 use dekopon_core::{
     Actor, CallUsage, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
-    SecretSinkKind, SecretUseProposal, TraceId,
+    SecretSinkKind, SecretUse, TraceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,7 +84,7 @@ pub struct ProposedInvocation {
     pub actor: Actor,
     pub trace: TraceId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_use: Option<SecretUseProposal>,
+    pub secret_use: Option<SecretUse>,
     pub input: Value,
 }
 
@@ -108,7 +108,7 @@ impl ProposedInvocation {
     }
 
     #[must_use]
-    pub fn with_secret_use(mut self, secret_use: Option<SecretUseProposal>) -> Self {
+    pub fn with_secret_use(mut self, secret_use: Option<SecretUse>) -> Self {
         self.secret_use = secret_use;
         self
     }
@@ -447,7 +447,8 @@ impl SecretUseGrant {
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
                     | SecretSinkKind::HttpHeader
-                    | SecretSinkKind::VmPrecondition,
+                    | SecretSinkKind::VmPrecondition
+                    | SecretSinkKind::Nothing,
                     HttpPathRule::Exact { .. } | HttpPathRule::SegmentPrefix { .. },
                 ) => {}
             }
@@ -463,7 +464,8 @@ impl SecretUseGrant {
                 | SecretSinkKind::HttpBot
                 | SecretSinkKind::HttpHeader
                 | SecretSinkKind::VmPrecondition
-                | SecretSinkKind::VmEgressProfile,
+                | SecretSinkKind::VmEgressProfile
+                | SecretSinkKind::Nothing,
                 None,
             ) => {}
             _ => return Err(SecretUseGrantError::InvalidUsername),
@@ -477,7 +479,8 @@ impl SecretUseGrant {
                 | SecretSinkKind::HttpBasic
                 | SecretSinkKind::HttpBot
                 | SecretSinkKind::VmPrecondition
-                | SecretSinkKind::VmEgressProfile,
+                | SecretSinkKind::VmEgressProfile
+                | SecretSinkKind::Nothing,
                 None,
             ) => Ok(()),
             (
@@ -485,7 +488,8 @@ impl SecretUseGrant {
                 | SecretSinkKind::HttpBasic
                 | SecretSinkKind::HttpBot
                 | SecretSinkKind::VmPrecondition
-                | SecretSinkKind::VmEgressProfile,
+                | SecretSinkKind::VmEgressProfile
+                | SecretSinkKind::Nothing,
                 Some(_),
             ) => Err(SecretUseGrantError::UnexpectedHeader),
         }
@@ -861,7 +865,7 @@ pub mod broker {
             let secret_matches = match (&proposal.secret_use, &constraints.secret_use) {
                 (None, None) => true,
                 (Some(proposal), Some(grant)) => {
-                    proposal.secret() == &grant.secret
+                    proposal.secret == grant.secret
                         && proposal.sink() == grant.sink
                         && proposal.username() == grant.basic_username.as_deref()
                         && constraints.http.is_some()
@@ -884,7 +888,8 @@ pub mod broker {
 #[cfg(test)]
 mod tests {
     use dekopon_core::{
-        Actor, AgentId, CapabilityId, InvocationId, SecretSinkKind, SecretUseProposal, TraceId,
+        Actor, AgentId, CapabilityId, InvocationId, SecretSinkKind, SecretUse, SecretUseForm,
+        TraceId,
     };
     use serde_json::json;
 
@@ -974,8 +979,9 @@ mod tests {
         let authorize = |secret: &str, grant: SecretUseGrant| {
             broker::AuthorizationGate::new()
                 .authorize(
-                    proposal().with_secret_use(Some(SecretUseProposal::HttpBearer {
+                    proposal().with_secret_use(Some(SecretUse {
                         secret: secret.parse().expect("valid fixture"),
+                        form: SecretUseForm::HttpBearer,
                     })),
                     "github".parse().expect("valid provider fixture"),
                     ExecutionConstraints {

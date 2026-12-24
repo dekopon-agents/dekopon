@@ -144,7 +144,7 @@ fn carry_forward(
 mod tests {
     use std::{io, sync::mpsc, thread, time::Duration};
 
-    use super::super::{DurableSettings, DurableStore, LegacyInputs, StoreFailed, SyncMode};
+    use super::super::{DurableSettings, DurableStore, StoreFailed, SyncMode};
 
     #[test]
     fn a_write_waiting_behind_a_failed_one_is_refused() {
@@ -153,7 +153,7 @@ mod tests {
             path: directory.path().join("state.sqlite"),
             sync: SyncMode::Off,
         };
-        let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
+        let acquired = DurableStore::acquire(&settings).unwrap();
         let store = &acquired.store;
         let failing = store.connection.lock();
         let (sender, started) = mpsc::channel();

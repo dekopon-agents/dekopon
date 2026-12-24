@@ -10,6 +10,7 @@ mod case_pattern;
 mod ifs;
 use case_pattern::PatternChar;
 mod file_operand;
+pub(crate) use file_operand::reads_workspace;
 mod nesting;
 mod several_files;
 pub(crate) mod stage_out;
@@ -358,7 +359,7 @@ impl Builtin {
                 .map(|(selection, files)| Several::Lines(selection).over(files)),
             Self::Grep => builtins::text::stream::grep(arguments, evaluator.directory_search())
                 .map(|(operation, files)| Several::Grep(operation).over(files)),
-            Self::Sed => builtins::text::stream::sed(arguments)
+            Self::Sed => builtins::text::stream::sed(arguments, evaluator.file_edit())
                 .map(|(operation, operand)| Reading::One(ParsedStream::Text(operation), operand)),
             Self::Cut => builtins::text::extra::cut(arguments)
                 .map(|(operation, operand)| Reading::One(ParsedStream::Extra(operation), operand)),
@@ -735,12 +736,11 @@ struct Frame {
 
 pub(crate) fn run_with_tree(
     script: &str,
-    prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
 ) -> ScriptOutcome {
-    match execute(script, prev, stdin, invoker, budget) {
+    match execute(script, None, stdin, invoker, budget) {
         Ok(mut run) => ScriptOutcome {
             output: run.output.render(),
             truncated: run.output.is_truncated(),
@@ -776,18 +776,18 @@ pub(crate) fn run_child(
     }
 }
 
-fn syntax_error(error: ParseError) -> String {
+pub(crate) fn syntax_error(error: ParseError) -> String {
     format!("dekopon-shell: syntax error: {error}")
 }
 
-struct ScriptRun {
+pub(crate) struct ScriptRun {
     output: OutputBuffer,
-    exit_code: ExitCode,
+    pub(crate) exit_code: ExitCode,
     capability_calls: u32,
-    steps: u64,
+    pub(crate) steps: u64,
 }
 
-fn execute(
+pub(crate) fn execute(
     script: &str,
     prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
@@ -1146,6 +1146,11 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
         FatalError::IncompleteCapture { omitted } => {
             format!("dekopon-shell: incomplete input: capture cut short by {omitted} bytes")
         }
+        FatalError::OutOfMemory => format!(
+            "dekopon-shell: the script needed more than {} MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.",
+            crate::jq_worker::MEMORY_HEADROOM >> 20
+        ),
+        FatalError::Process(error) => format!("dekopon-shell: {error}"),
         FatalError::Unsupported(reason) | FatalError::Assertion(reason) => {
             format!("dekopon-shell: {reason}")
         }
@@ -3434,7 +3439,7 @@ impl<'a> Evaluator<'a> {
             if let Some(executed) = self.run_control_word(command, arguments, input)? {
                 return Ok(executed);
             }
-            self.write_line(&format!("dekopon-shell: {command}: command not found"));
+            self.write_line(&crate::command_not_found(command));
             return Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)));
         };
 
@@ -3480,7 +3485,7 @@ impl<'a> Evaluator<'a> {
                         error @ LimitExceeded::ShellThreads { .. },
                     ))) => {
                         tracing::debug!(?error, "shell.command.unresolved.thread_limit");
-                        self.write_line(&format!("dekopon-shell: {command}: command not found"));
+                        self.write_line(&crate::command_not_found(command));
                         Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)))
                     }
                     outcome => self.completed(outcome),
@@ -3785,7 +3790,7 @@ impl<'a> Evaluator<'a> {
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
         let Some(body) = self.functions.get(name).cloned() else {
-            self.write_line(&format!("dekopon-shell: {name}: command not found"));
+            self.write_line(&crate::command_not_found(name));
             return Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)));
         };
 
@@ -5411,7 +5416,7 @@ impl<'a> Evaluator<'a> {
         {
             return Err(CommandFailure::usage(expanded_pattern(character)));
         }
-        Ok(builtins::misc::evaluate_test("[[", &operands)?.status)
+        Ok(builtins::misc::evaluate_test("[[", &operands, self.invoker)?.status)
     }
 
     fn run_substitution(&mut self, program: &Program) -> Result<RetainedText, CommandFailure> {
@@ -5959,7 +5964,7 @@ fn denied(capability: &str, reason: &str) -> String {
     format!("{capability}: denied: {reason}")
 }
 
-fn stopped_call(word: &str, result: &crate::RunResult) -> String {
+pub(crate) fn stopped_call(word: &str, result: &crate::RunResult) -> String {
     use crate::RunResult;
     match result {
         RunResult::Returned(

@@ -170,6 +170,7 @@ fn pending(chat: Chat, question: Question) -> Box<Pending> {
         room: message.slack_room_text.is_some(),
         private_follow: message.slack_private_follow,
         subject: message.subject.name().clone(),
+        user_id: None,
         conversation: message.conversation,
     })
 }

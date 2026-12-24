@@ -17,6 +17,7 @@ use dekopon_core::{
 };
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
 use dekopon_model_token_governor::Metering;
+use serde::Deserialize as _;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::{task::JoinSet, time::timeout_at};
@@ -194,6 +195,7 @@ impl ServingGeneration {
         session::Serving {
             digest: self._digest.clone(),
             calls: calls.map(|live| TurnCalls::new(Arc::clone(live), Arc::clone(&self.routes))),
+            routes: Arc::clone(&self.routes),
         }
     }
 
@@ -267,12 +269,12 @@ impl CurrentGeneration {
         conversation: &Conversation,
         subject: &Subject,
         event: GithubEvent,
-    ) -> bool {
+    ) -> Option<config::GithubRunsWithoutPullRequest> {
         self.0
             .load()
             .routes
             .github_route(transport, conversation, subject, event)
-            .is_some()
+            .map(|route| route.github_runs_without_pull_request)
     }
 }
 
@@ -384,6 +386,14 @@ fn canonical_yaml(value: &serde_yaml::Value) -> Result<Vec<u8>, serde_json::Erro
     serde_json::to_vec(&canonical_value(value)?)
 }
 
+fn canonical_catalog(bytes: &[u8]) -> Result<Vec<u8>, serde_yaml::Error> {
+    let mut documents = serde_yaml::Deserializer::from_slice(bytes)
+        .map(serde_yaml::Value::deserialize)
+        .collect::<Result<Vec<_>, _>>()?;
+    documents.retain(|document| !document.is_null());
+    canonical_yaml(&serde_yaml::Value::Sequence(documents)).map_err(serde::ser::Error::custom)
+}
+
 fn serving_digest(
     candidate: &Candidate,
     broker_digest: &str,
@@ -402,9 +412,10 @@ fn serving_digest(
             path.extension().and_then(|extension| extension.to_str()),
         ) {
             (true, Some("yaml" | "yml" | "json")) => {
-                let value: serde_yaml::Value = serde_yaml::from_slice(bytes)
-                    .map_err(|_error| config::ConfigError::UnclassifiedSource)?;
-                canonical_yaml(&value).map_err(|_error| config::ConfigError::UnclassifiedSource)?
+                canonical_catalog(bytes).map_err(|source| config::ConfigError::DecodeCatalog {
+                    path: path.clone(),
+                    source,
+                })?
             }
             _ => bytes.clone(),
         };
@@ -1357,147 +1368,92 @@ impl Gateway {
         &self,
         sessions: &mut JoinSet<()>,
         message: InboundMessage,
-        ticket: crate::transport::github::AdmissionTicket,
+        mut ticket: crate::transport::github::AdmissionTicket,
     ) {
         let generation = self.active.load();
-        let listed = match &message.message_id {
-            MessageId::Github(batch) => generation
-                .routes
-                .github_route(
-                    &message.transport,
-                    &message.conversation,
-                    message.subject.name(),
-                    batch.lead().event,
-                )
-                .is_some(),
-            MessageId::Native(_)
+        let report = ticket.report.take();
+        let refused = match &message.message_id {
+            MessageId::Github(batch) if !transport::github::starts_a_turn(batch.lead()) => {
+                Some(transport::github::without_a_turn(batch.lead()))
+            }
+            MessageId::Github(batch)
+                if message.addressed != Some(false)
+                    && self.drivers.contains_key(&message.transport)
+                    && generation
+                        .routes
+                        .github_route(
+                            &message.transport,
+                            &message.conversation,
+                            message.subject.name(),
+                            batch.lead().event,
+                        )
+                        .is_some() =>
+            {
+                None
+            }
+            MessageId::Github(_)
+            | MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
             | MessageId::Wake { .. }
             | MessageId::Subagent { .. }
-            | MessageId::Job { .. } => false,
+            | MessageId::Job { .. } => Some("not-listed"),
         };
-        if !listed
-            || !self.drivers.contains_key(&message.transport)
-            || message.addressed == Some(false)
+        if let (Some(store), Some(report)) = (&self.runner.wakes, report)
+            && store.follows(&report, SystemTime::now())
         {
-            session::record_admission(&message, "ignored", 0, None);
-            ticket.answer(crate::transport::github::Acked::Ignored);
-            return;
-        }
-        if let (Some(store), MessageId::Github(batch)) = (&self.runner.wakes, &message.message_id)
-            && let Some(route) = generation.routes.route(&message)
-            && matches!(
-                batch.lead().action.as_ref().map(|action| action.as_str()),
-                Some("synchronize" | "closed")
-            )
-            && store.matches_subscription(&route.agent, batch.lead())
-        {
-            let Ok(mut waiting) = self.runner.gate.wait_for_subscription_check() else {
-                session::record_admission(&message, "busy", 0, Some("subscription-admission"));
-                ticket.answer(transport::github::Acked::Busy);
-                return;
-            };
-            let ticket = if waiting.has_place() {
-                ticket
-            } else {
-                ticket.queued()
-            };
-            let runner = Arc::clone(&self.runner);
-            let active = Arc::clone(&self.active);
-            let drivers = Arc::clone(&self.drivers);
-            let calls = self.calls.clone();
             let store = Arc::clone(store);
-            let route = route.clone();
-            let event = batch.lead().clone();
-            let receipt = message.receive_span.clone();
-            let span = receipt.clone();
-            sessions.spawn(async move {
-                if waiting.subscription_check().await.is_err() {
-                    session::record_admission(&message, "busy", 0, Some("subscription-admission"));
-                    return;
-                }
-                match session::connect(&runner, &route, &message).await {
-                    Ok(leg) => drop(leg),
-                    Err(error) => {
-                        tracing::info!(audit.event = "gateway.admission", admission.trigger = "pr-subscription", subscription.operation = "ignored", reason = "repository-admission", error = %error, "gateway.admission");
-                        ticket.answer(transport::github::Acked::Ignored);
-                        return;
-                    }
-                }
-                let generation = active.load_full();
-                if !generation.routes.github_route(&message.transport, &message.conversation, message.subject.name(), event.event).is_some_and(|current| current.agent == route.agent) {
-                    session::record_admission(&message, "ignored", 0, Some("subscription-route-lost"));
-                    ticket.answer(transport::github::Acked::Ignored);
-                    return;
-                }
-                let agent = route.agent.clone();
-                let closed = event.action.as_ref().is_some_and(|action| action.as_str() == "closed");
-                let store_span = tracing::Span::current();
-                let delivery = offload(move || store_span.in_scope(|| store.deliver_subscriptions(&agent, &event, SystemTime::now()))).await;
-                let delivery = match delivery {
-                    Ok(Ok(delivery)) => delivery,
-                    Ok(Err(crate::store::StoreFailed)) => {
-                        dekopon_core::error_event!(
-                            event: "gateway_wake_store_failed",
-                            class: "store-failed"
-                        );
-                        ticket.answer(transport::github::Acked::Busy);
-                        return;
-                    }
-                    Err(error) => {
-                        dekopon_core::error_event!(
-                            event: "gateway_wake_store_failed",
-                            class: dekopon_core::TaskOutcome::from(error).category()
-                        );
-                        ticket.answer(transport::github::Acked::Busy);
-                        return;
-                    }
-                };
-                drop(waiting);
-                if !delivery.matched && closed
-                {
-                    session::record_admission(&message, "ignored", 0, None);
-                    ticket.answer(transport::github::Acked::Ignored);
-                    return;
-                }
-                if !delivery.matched {
-                    run_routed_delivery(runner, active, drivers, calls, message, (Some(ticket), None)).await;
-                    return;
-                }
-                let (tickets, answer) = ticket.split(delivery.fired.len());
-                let wakes = delivery.fired.into_iter().zip(tickets).map(|(wake::Delivery { fired, ticket: delivered }, ticket)| {
-                    let runner = Arc::clone(&runner);
-                    let active = Arc::clone(&active);
-                    let drivers = Arc::clone(&drivers);
-                    let calls = calls.clone();
-                    let receipt = &receipt;
+            let span = message.receive_span.clone();
+            // The turn has its own task, since the serve loop looks for the saved wake when the save's task ends.
+            let turn = refused.is_none().then(|| {
+                let (go, ready) = tokio::sync::oneshot::channel();
+                let runner = Arc::clone(&self.runner);
+                let active = Arc::clone(&self.active);
+                let drivers = Arc::clone(&self.drivers);
+                let calls = self.calls.clone();
+                sessions.spawn(
                     async move {
-                        let agent = fired.agent().clone();
-                        let wake = fired.into_inbound();
-                        dekopon_telemetry::link_span(&wake.receive_span, receipt);
-                        let generation = active.load_full();
-                        if !generation.routes.route(&wake).is_some_and(|route| route.agent == agent) {
-                            session::record_admission(&wake, "ignored", 0, Some("subscription-route-lost"));
-                            ticket.answer(transport::github::Acked::Ignored);
-                            return;
+                        if let Ok((message, ticket)) = ready.await {
+                            run_routed_delivery(runner, active, drivers, calls, message, ticket)
+                                .await;
                         }
-                        run_routed_delivery(runner, active, drivers, calls, wake, (Some(ticket), Some(delivered))).await;
                     }
-                });
-                tokio::join!(answer, futures_util::future::join_all(wakes));
-            }.instrument(span));
+                    .instrument(span.clone()),
+                );
+                go
+            });
+            sessions.spawn(
+                async move {
+                    let store_span = tracing::Span::current();
+                    // GitHub sends an event once, so it is saved before anything that can be busy.
+                    let heard = offload(move || {
+                        store_span.in_scope(|| store.hear(&report, SystemTime::now()))
+                    })
+                    .await;
+                    let failed = match heard {
+                        Ok(Ok(())) => None,
+                        Ok(Err(crate::store::StoreFailed)) => Some("store-failed"),
+                        Err(error) => Some(dekopon_core::TaskOutcome::from(error).category()),
+                    };
+                    match (failed, turn) {
+                        (Some(class), _) => {
+                            dekopon_core::error_event!(event: "gateway_wake_store_failed", class: class);
+                            ticket.answer(transport::github::Acked::Busy);
+                        }
+                        // A turn dropped with its task drops the ticket, which answers GitHub.
+                        (None, Some(turn)) => drop(turn.send((message, ticket))),
+                        (None, None) => {
+                            session::record_admission(&message, "followed", 0, None);
+                            ticket.answer(transport::github::Acked::Admitted);
+                        }
+                    }
+                }
+                .instrument(span),
+            );
             return;
         }
-        if let MessageId::Github(batch) = &message.message_id
-            && batch.lead().event == GithubEvent::PullRequest
-            && batch
-                .lead()
-                .action
-                .as_ref()
-                .is_some_and(|action| action.as_str() == "closed")
-        {
-            session::record_admission(&message, "ignored", 0, None);
+        if let Some(reason) = refused {
+            session::record_admission(&message, "ignored", 0, Some(reason));
             ticket.answer(transport::github::Acked::Ignored);
             return;
         }
@@ -1628,15 +1584,15 @@ impl Gateway {
     }
 
     fn start_wake(&self, sessions: &mut JoinSet<()>, delivery: wake::Delivery) {
-        let wake::Delivery { fired, ticket } = delivery;
-        let agent = fired.agent().clone();
+        let wake::Delivery { mut fired, ticket } = delivery;
         let id = fired.id();
-        let message = fired.into_inbound();
         let generation = self.active.load();
-        let answering = generation
-            .routes
-            .route(&message)
-            .is_some_and(|route| route.agent == agent);
+        let answering = match generation.routes.answering(fired.anchor()) {
+            Some(route) if &route.agent == fired.anchor().agent() => true,
+            Some(_) => fired.owe_post(),
+            None => false,
+        };
+        let message = fired.into_inbound();
         let receipt = message.receive_span.clone();
         receipt.in_scope(
             || tracing::info!(event = "gateway_wake_fired", wake.id = %id, "gateway.wake.fired"),
@@ -1652,9 +1608,14 @@ impl Gateway {
                 wake.id = %id
             )
         });
+        let driver = self.drivers.get(&message.transport).cloned();
         sessions.spawn(
             async move {
-                drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
+                let settled =
+                    offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await;
+                if let (Ok(Ok(Some(removal))), Some(driver)) = (settled, driver) {
+                    session::answer_outside_session(&driver, &message, &removal).await;
+                }
             }
             .instrument(receipt),
         );
@@ -1808,24 +1769,17 @@ async fn run_routed_delivery(
     drivers: Arc<BTreeMap<String, Arc<dyn ChatDriver>>>,
     calls: Option<Arc<LiveCalls>>,
     mut message: InboundMessage,
-    (ticket, delivery): (
-        Option<transport::github::AdmissionTicket>,
-        Option<wake::DeliveryTicket>,
-    ),
+    ticket: transport::github::AdmissionTicket,
 ) {
     let generation = active.load_full();
     let Some(route) = current_route(&generation, &mut message).cloned() else {
         session::record_admission(&message, "ignored", 0, Some("route-lost"));
-        if let Some(ticket) = ticket {
-            ticket.answer(transport::github::Acked::Ignored);
-        }
+        ticket.answer(transport::github::Acked::Ignored);
         return;
     };
     let Some(driver) = drivers.get(&message.transport).cloned() else {
         session::record_admission(&message, "ignored", 0, Some("no-driver"));
-        if let Some(ticket) = ticket {
-            ticket.answer(transport::github::Acked::Ignored);
-        }
+        ticket.answer(transport::github::Acked::Ignored);
         return;
     };
     let agent = route.agent.clone();
@@ -1835,7 +1789,7 @@ async fn run_routed_delivery(
         route,
         message,
         driver,
-        (serving, ticket.map(session::Asker::Github), delivery),
+        (serving, Some(session::Asker::Github(ticket)), None),
         move |message, _| {
             let generation = active.load();
             let route = current_route(&generation, message)?;

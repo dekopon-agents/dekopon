@@ -77,6 +77,7 @@ use crate::interp::telemetry::StageObservation;
 use dekopon_process::{CallBudget, ExitCode, Limits, ShellThreads, TreeContext, pipe};
 use std::{collections::BTreeMap, os::unix::net::UnixStream, sync::Arc, time::Duration};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod ast;
@@ -90,16 +91,18 @@ pub use job::{
 };
 mod jq_worker;
 mod lexer;
-pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
+pub use jq_worker::{run_jq_worker_if_requested, set_worker_executable};
 pub mod limits;
+mod script_process;
 mod window;
 pub use limits::{JobProgress, Kept, WholeOutput};
+pub use script_process::worker::run_script_process_if_requested;
 pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
 pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
 mod question;
-pub use question::{Question, Questions};
+pub use question::{Asked, Question, Questions};
 pub mod value;
 pub mod wake;
 
@@ -150,7 +153,7 @@ impl Streams {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum CapabilityCallResult {
     Succeeded,
     SucceededWithStderr(String),
@@ -196,7 +199,7 @@ pub enum CommandRun {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Arg {
     Text(String),
     Asset(dekopon_core::AssetNumber),
@@ -211,6 +214,7 @@ impl std::fmt::Display for Arg {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub struct RunCall {
     pub word: String,
     pub argv: Vec<Arg>,
@@ -269,10 +273,19 @@ pub fn render_run(call: RunCall, parsed: Option<CommandRun>, streams: Streams) -
         None => render_command(
             streams,
             "",
-            format!("dekopon-shell: {}: command not found\n", call.word),
+            format!("{}\n", command_not_found(&call.word)),
             127,
         ),
     }
+}
+
+#[must_use]
+pub fn command_not_found(word: &str) -> String {
+    let hint = match word {
+        "nl" => "; `cat -n FILE` numbers lines",
+        _ => "",
+    };
+    format!("dekopon-shell: {word}: command not found{hint}")
 }
 
 /// Invoke an explicitly registered authorization capability before a host-owned action.
@@ -586,7 +599,6 @@ impl Interpreter {
         interp::run_with_tree(
             script,
             None,
-            None,
             invoker,
             limits::Budget::start_tree(self.limits, tree),
         )
@@ -642,13 +654,7 @@ impl Interpreter {
             tree = tree.with_parent_cancel(signal);
         }
         tree.tool_output = self.tool_output.clone();
-        interp::run_with_tree(
-            script,
-            prev,
-            None,
-            invoker,
-            limits::Budget::start_tree(limits, tree).internal(),
-        )
+        script_process::run(script, prev, invoker, limits, tree)
     }
 }
 

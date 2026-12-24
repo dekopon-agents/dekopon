@@ -51,6 +51,7 @@ crossterm = { version = "0.29.0", features = ["event-stream"] }
 async-trait = "0.1.89"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23.1"
+cap = "0.1.2"
 bytes = "1.12.1"
 http = "1.4.2"
 http-body = "1.1.0"
@@ -116,10 +117,10 @@ x509-parser = { version = "0.18.1", default-features = false }
 # Component toolchain pin. Do not touch this unless you are moving all of these in lockstep:
 #   rust-toolchain.toml            one Rust for the workspace, the fixtures and every CI job
 #   Cargo.toml rust-version        the same number, kept for crates.io metadata
-#   Cargo.toml wasmtime, wit-bindgen, and the seven examples/providers/*/Cargo.toml wit-bindgen pins
+#   Cargo.toml wasmtime, wit-bindgen, and the examples/providers/Cargo.toml wit-bindgen pin
 #   dekopon-provider-sdk-testkit and dekopon-broker-host: their exact wasmparser pins,
 #                                the version wit-bindgen's wit-component uses
-#   ci/toolchain.env               wasm-tools and wkg, with their sha256
+#   ci/toolchain.env               wasm-tools, with its sha256
 #   deny.toml [[skip]]             wasm-encoder / wasmparser / wit-parser versions
 # then rebuild every examples/providers/*.wasm on the pinned CI image.
 # wit-bindgen's generated code must agree with the wasm-tools CLI and with Wasmtime's component

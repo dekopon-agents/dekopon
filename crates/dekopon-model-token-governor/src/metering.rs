@@ -505,6 +505,7 @@ impl Charge {
                 output_tokens: None,
                 reasoning_output_tokens: None,
                 total_tokens: None,
+                cost: None,
             },
             source: "estimated",
             outcome: "refused",

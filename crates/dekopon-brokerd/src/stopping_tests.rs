@@ -380,18 +380,15 @@ async fn a_hang_up_ends_a_never_answered_call_and_leaves_nothing_to_wait_for() {
 async fn a_grace_must_exceed_the_time_set_aside_and_not_the_longest_call() {
     let broker = ManagedBroker::new();
     broker.publish_lock('1');
-    for (storage, set_aside) in [(false, 1_000), (true, 1_700)] {
+    for (storage, set_aside) in [(false, 1_000), (true, 11_000)] {
         for grace in [set_aside, set_aside + 1] {
             edit(&broker, |document| {
                 document["hostLimits"] = json!({"maxTimeoutMs": 1_800_000});
                 document["serverLimits"] = json!({"shutdownGraceMs": grace, "ioTimeoutMs": 500});
                 if storage {
-                    let mut limits = serde_json::to_value(dekopon_storage_host::StorageLimits {
-                        lock_timeout_ms: 300,
-                        finalization_budget_ms: 400,
-                        ..Default::default()
-                    })
-                    .unwrap();
+                    let mut limits =
+                        serde_json::to_value(dekopon_storage_host::StorageLimits::default())
+                            .unwrap();
                     limits["rootPath"] = json!("storage");
                     document["storage"] = limits;
                 }
@@ -405,10 +402,10 @@ async fn a_grace_must_exceed_the_time_set_aside_and_not_the_longest_call() {
                     assert!(grace > set_aside);
                 }
                 Err(error) => {
-                    assert!(
-                        matches!(error, config::ConfigError::ShortShutdownGrace),
-                        "{error}"
-                    );
+                    let config::ConfigError::ShortShutdownGrace { set_aside: named } = error else {
+                        panic!("{error}");
+                    };
+                    assert_eq!(named, Duration::from_millis(set_aside));
                     assert_eq!(grace, set_aside);
                 }
             }

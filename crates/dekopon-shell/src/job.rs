@@ -298,10 +298,12 @@ impl JobControl for LocalJobs {
             ),
         );
         drop(rows);
-        tracing::info!(name: "job.finished", target: "job", {
-            job.id = %id, job.foreground = true, job.outcome = result.outcome.as_str(),
-            job.exit_code = result.exit.get(), duration_ms = after.as_millis() as u64,
-        }, "job.finished");
+        crate::interp::telemetry::record_job_finished(
+            &id.to_string(),
+            result.outcome.as_str(),
+            result.exit.get().into(),
+            after.as_millis() as u64,
+        );
         Ok(id)
     }
 

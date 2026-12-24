@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use dekopon_broker::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
     ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
-    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -350,12 +350,12 @@ impl std::fmt::Debug for FixtureResolver {
 impl SecretResolver for FixtureResolver {
     async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
         assert_eq!(secret.as_str(), SECRET);
-        Ok(SecretMaterial::control(
+        Ok(SecretMaterial::signed(
             self.0.clone(),
-            Arc::new(BTreeMap::from([(
+            SignedLogin::Control(Arc::new(BTreeMap::from([(
                 "control".into(),
                 INSPECT_OPERATION.into(),
-            )])),
+            )]))),
         ))
     }
 }

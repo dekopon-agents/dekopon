@@ -225,6 +225,37 @@ string_fact!(GithubWord, |v: &str| !v.is_empty()
     && v.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)));
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PullRequestRef {
+    pub repository: RepoFullName,
+    pub number: GithubNumber,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("name the pull request as OWNER/REPO#42")]
+pub struct PullRequestRefError;
+
+impl fmt::Display for PullRequestRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}#{}", self.repository, self.number)
+    }
+}
+
+impl FromStr for PullRequestRef {
+    type Err = PullRequestRefError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (repository, number) = value.split_once('#').ok_or(PullRequestRefError)?;
+        let number = number
+            .parse::<u64>()
+            .map_err(|_invalid_decimal| PullRequestRefError)?;
+        Ok(Self {
+            repository: RepoFullName::new(&repository.to_ascii_lowercase())
+                .map_err(|GithubFactError| PullRequestRefError)?,
+            number: GithubNumber::new(number).map_err(|GithubNumberError| PullRequestRefError)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct GitRefName(String);
@@ -861,6 +892,24 @@ mod tests {
             "12345678901234567890",
         ] {
             assert!(invalid.parse::<GithubThread>().is_err());
+        }
+    }
+    #[test]
+    fn a_typed_pull_request_is_lowercased_and_anything_else_is_refused() {
+        let named: PullRequestRef = "Acme/Widget#42".parse().unwrap();
+        assert_eq!(named.to_string(), "acme/widget#42");
+        for refused in [
+            "42",
+            "acme/widget",
+            "widget#42",
+            "acme/widget#0",
+            "acme/widget#x",
+        ] {
+            assert_eq!(
+                refused.parse::<PullRequestRef>(),
+                Err(PullRequestRefError),
+                "{refused}"
+            );
         }
     }
     #[test]
