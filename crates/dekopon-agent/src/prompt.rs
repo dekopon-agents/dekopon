@@ -188,6 +188,10 @@ pub trait CancellationProbe: Send + Sync {
     fn cancel_source(&self) -> Option<CancelSource> {
         None
     }
+
+    fn out_of_time(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub use crate::arrival::Shown;
@@ -920,7 +924,10 @@ fn report_end(
     let Some(sink) = progress else {
         return;
     };
-    if let PromptError::Model(InferenceError::OverBudget(_)) | PromptError::OutOfTokens(_) = error {
+    if let PromptError::Model(InferenceError::OverBudget(_))
+    | PromptError::OutOfTokens(_)
+    | PromptError::OutOfTime { .. } = error
+    {
         return;
     }
     sink.emit(match FailureClass::of(error) {
@@ -1076,10 +1083,16 @@ where
         if let Some(progress) = progress {
             progress.tools_done();
         }
-        if closing.is_none() && reached.is_none() && completed_turns == limits.max_steps {
-            reached = Some(Closing::at(Limit::Steps {
-                maximum: limits.max_steps,
-            }));
+        if closing.is_none() && reached.is_none() {
+            if completed_turns == limits.max_steps {
+                reached = Some(Closing::at(Limit::Steps {
+                    maximum: limits.max_steps,
+                }));
+            } else if completed_turns > 0
+                && let Some(allowed) = cancellation.and_then(CancellationProbe::out_of_time)
+            {
+                reached = Some(Closing::at(Limit::Time { allowed }));
+            }
         }
         if let Some(now) = reached.take() {
             match at_limit {
@@ -2699,6 +2712,8 @@ pub enum PromptError {
     OutOfTokens(dekopon_model_token_governor::Refusal),
     #[error("model did not produce a final answer within {maximum} turns")]
     MaxSteps { maximum: u32 },
+    #[error("model did not produce a final answer within {} seconds", allowed.as_secs())]
+    OutOfTime { allowed: Duration },
 }
 
 impl PromptError {
@@ -2728,6 +2743,7 @@ impl PromptError {
             Self::EmptyAnswer => "empty-answer",
             Self::OutOfTokens(_) => "over-budget",
             Self::MaxSteps { .. } => "max-steps",
+            Self::OutOfTime { .. } => "out-of-time",
         }
     }
 }

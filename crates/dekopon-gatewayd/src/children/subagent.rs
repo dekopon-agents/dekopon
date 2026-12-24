@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dekopon_agent::{
     arrival::{Lands, Shown},
@@ -8,6 +11,7 @@ use dekopon_concurrency::Mutex;
 use dekopon_process::{CancelHandle, CancelSignal, SubagentSummary};
 use tokio::sync::watch;
 
+use super::LAST_CALL;
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
 enum State {
@@ -25,6 +29,7 @@ pub(crate) enum Refused {
 pub(crate) struct Subagent {
     model: String,
     cutoff: Instant,
+    budget: Duration,
     state: Mutex<State>,
     interrupt: watch::Sender<bool>,
     stop: CancelHandle,
@@ -44,13 +49,14 @@ impl Drop for Running {
 }
 
 impl Subagent {
-    pub(super) fn start(model: &str, cutoff: Instant) -> Running {
+    pub(super) fn start(model: &str, cutoff: Instant, budget: Duration) -> Running {
         let (stop, signal) = CancelSignal::pair();
         let (end, ended) = CancelSignal::pair();
         Running {
             child: Arc::new(Self {
                 model: model.to_owned(),
                 cutoff,
+                budget,
                 state: Mutex::new(
                     "subagent.state",
                     State::Open {
@@ -83,6 +89,11 @@ impl Subagent {
             }),
             State::Sealed | State::Stopped => None,
         }
+    }
+
+    fn past_limit(&self, now: Instant) -> Option<Duration> {
+        let last_call = LAST_CALL.min(self.budget / 4);
+        (self.cutoff.saturating_duration_since(now) < last_call).then_some(self.budget)
     }
 
     pub(crate) fn arrive(&self, lands: &Lands, text: &Shown) -> Result<(), Refused> {
@@ -189,6 +200,10 @@ impl CancellationProbe for Subagent {
             State::Open { .. } | State::LastCall { .. } | State::Sealed => false,
         }
     }
+
+    fn out_of_time(&self) -> Option<Duration> {
+        self.past_limit(Instant::now())
+    }
 }
 
 #[cfg(test)]
@@ -198,7 +213,7 @@ mod tests {
 
     #[test]
     fn steering_spares_scripts_and_becomes_a_queue_after_eight_interrupts() {
-        let running = Subagent::start("reviewer", Instant::now());
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
         let child = &running.child;
         let model = child.model_watch();
         let steer = Lands::Interrupt(RunsAs {
@@ -225,7 +240,7 @@ mod tests {
 
     #[test]
     fn a_subagent_on_its_last_call_refuses_messages_and_still_allows_a_stop() {
-        let running = Subagent::start("reviewer", Instant::now());
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
         let child = &running.child;
         let model = child.model_watch();
         let steer = Lands::Interrupt(RunsAs {
@@ -249,15 +264,30 @@ mod tests {
         assert!(child.is_cancelled() && *model.borrow());
         assert!(matches!(child.seal(), Seal::Stopped));
 
-        let running = Subagent::start("reviewer", Instant::now());
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
         assert!(running.child.arrive(&steer, &note).is_ok());
         running.child.begin_last_call();
         assert_eq!(running.child.seal(), Seal::Sealed { leftover: 1 });
     }
 
     #[test]
+    fn the_last_call_is_due_with_45_seconds_or_a_quarter_of_a_shorter_budget_left() {
+        for (budget, last_call) in [
+            (Duration::from_secs(265), Duration::from_secs(45)),
+            (Duration::from_secs(15), Duration::from_millis(3_750)),
+        ] {
+            let cutoff = Instant::now() + budget;
+            let running = Subagent::start("reviewer", cutoff, budget);
+            let due = cutoff.checked_sub(last_call).unwrap();
+            assert_eq!(running.child.past_limit(due), None);
+            let late = due + Duration::from_millis(1);
+            assert_eq!(running.child.past_limit(late), Some(budget));
+        }
+    }
+
+    #[test]
     fn a_step_limit_closes_the_queue_with_the_unread_count() {
-        let running = Subagent::start("reviewer", Instant::now());
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
         let child = &running.child;
         let next = Lands::NextStep(RunsAs {
             person: crate::children::tests::SUBJECT.parse().unwrap(),

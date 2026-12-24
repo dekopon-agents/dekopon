@@ -5294,6 +5294,7 @@ async fn session_turn(
             let limit = outcome.limit.as_ref().map(|limit| match limit {
                 Limit::Tokens(refusal) => refusal.to_string(),
                 Limit::Steps { .. } => MAX_STEPS_REPLY.to_owned(),
+                Limit::Time { .. } => WALL_CLOCK_REPLY.to_owned(),
             });
             if let Some(limit) = &outcome.limit
                 && outcome.answer.is_empty()
@@ -5480,6 +5481,7 @@ async fn session_turn(
                     | PromptError::UnexpectedSkillArguments { .. }
                     | PromptError::InvalidSuggestion { .. }
                     | PromptError::OutOfTokens(_)
+                    | PromptError::OutOfTime { .. }
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };
@@ -5874,6 +5876,7 @@ fn limit_notice(limit: &Limit) -> PreviousTurn {
             reason: "it reached its token budget".to_owned(),
         },
         Limit::Steps { .. } => StopCause::MaxSteps.notice(),
+        Limit::Time { .. } => PreviousTurn::TimedOut,
     }
 }
 
