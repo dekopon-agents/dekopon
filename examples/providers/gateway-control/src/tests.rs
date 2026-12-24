@@ -132,7 +132,7 @@ impl Port for Gateway {
             .strip_prefix("https://gateway.example/control/v1/arrivals/message/")
         {
             assert_eq!(request.method, "POST");
-            assert!(matches!(job, "0" | "3" | "3.1"), "{job}");
+            assert!(matches!(job, "0" | "3" | "3.482913"), "{job}");
             assert_eq!(
                 request.headers,
                 [Header::text("content-type", "application/json").unwrap()]
@@ -391,7 +391,7 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         ),
         (
             &["agent", "message", "--help"],
-            "3.1 is only the one whose question shows 3.1",
+            "3.482913 is only the one whose question shows 3.482913",
         ),
         (
             &["agent", "message", "--help"],
@@ -436,11 +436,20 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         CommandRunOutcome::Proposed { input, .. }
             if input == json!({"job":"0","text":"which release?","steer":false})
     ));
-    for job in ["-1", "3/a", "3?", "3.", "3./a", "3.1.1"] {
-        assert!(matches!(
-            propose(&["agent", "message", job, "hi"], false),
-            CommandRunOutcome::Rendered { status: 2, .. }
-        ));
+    for job in [
+        "-1", "+1", "00", "01", "3/a", "3?", "3.", "3./a", ".1", "0.1", "1.0", "1.01", "1.+1",
+        "3.1.1",
+    ] {
+        let CommandRunOutcome::Rendered {
+            stderr, status: 2, ..
+        } = propose(&["agent", "message", job, "hi"], false)
+        else {
+            panic!("{job} is not an address")
+        };
+        assert!(
+            job == "-1" || stderr.contains("copy the number as shown, such as 3, 3.482913 or 0"),
+            "{stderr}"
+        );
     }
 }
 
@@ -449,7 +458,7 @@ fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
     let reason = "job 3 has finished; read it with jobs --result 3";
     for (job, status, expected) in [
         ("3", 409, reason),
-        ("3.1", 409, reason),
+        ("3.482913", 409, reason),
         (
             "3",
             0,

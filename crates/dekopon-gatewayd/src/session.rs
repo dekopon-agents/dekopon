@@ -1542,23 +1542,31 @@ impl SessionAdmission {
                 index += 1;
                 continue;
             }
-            let resolved = resolve(&queued.message, &queued.route)
-                .filter(|(route, _)| arrivals::resolves(queued, route));
-            let Some((route, evidence)) = resolved else {
-                if let Some(lost) = mailbox.line.remove(index) {
-                    lost.message.tracking.finished(MessageOutcome::RouteLost);
-                    lost.receipts.finish(MessageOutcome::RouteLost);
-                    while mailbox
-                        .line
-                        .get(index)
-                        .is_some_and(|part| part.scope == JoinScope::WithPost)
-                    {
-                        if let Some(rider) = mailbox.line.remove(index) {
-                            rider.message.unheld();
+            let resolved = if queued.message.message_id.withdrawn() {
+                Err(MessageOutcome::Cancelled)
+            } else {
+                resolve(&queued.message, &queued.route)
+                    .filter(|(route, _)| arrivals::resolves(queued, route))
+                    .ok_or(MessageOutcome::RouteLost)
+            };
+            let (route, evidence) = match resolved {
+                Ok(resolved) => resolved,
+                Err(outcome) => {
+                    if let Some(lost) = mailbox.line.remove(index) {
+                        lost.message.tracking.finished(outcome);
+                        lost.receipts.finish(outcome);
+                        while mailbox
+                            .line
+                            .get(index)
+                            .is_some_and(|part| part.scope == JoinScope::WithPost)
+                        {
+                            if let Some(rider) = mailbox.line.remove(index) {
+                                rider.message.unheld();
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
             };
             if !mailbox.active.is_empty() && !independent(&route, &queued.message) {
                 break;

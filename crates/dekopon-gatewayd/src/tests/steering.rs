@@ -772,6 +772,32 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     assert!(active.next_or_release().is_none());
 }
 
+#[test]
+fn a_withdrawn_question_starts_no_turn_and_the_message_behind_it_does() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let mut check = message("scheduled");
+    check.message_id = MessageId::Wake {
+        id: dekopon_agent::wake::WakeId(1),
+        notice: String::new(),
+        origin: crate::wake::WakeOrigin::Repeat,
+    };
+    let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
+        panic!("check admitted")
+    };
+    let (end, ended) = CancelSignal::pair();
+    for entry in [
+        question_until(&message(""), 3, ended),
+        message_from("drn:tel:number::999", "mine"),
+    ] {
+        assert!(matches!(admit(&gate, &route, entry), Admit::Queued));
+    }
+    end.cancel();
+    let (active, next) = active.next_or_release().unwrap();
+    assert_eq!(next.message.text, "mine");
+    assert!(active.next_or_release().is_none());
+}
+
 #[tokio::test]
 async fn a_stopped_jobs_question_reaches_no_turn() {
     let gate = SessionGate::new(1);

@@ -457,7 +457,7 @@ pub(super) fn message_openapi() -> serde_json::Value {
             "security": [{"brokerAssertion": []}],
             "parameters": [{
                 "name": "job", "in": "path", "required": true,
-                "description": "3 is every running subagent of job 3, 3.1 is one of them",
+                "description": "3 is every running subagent of job 3, 3.482913 is one of them",
                 "schema": {"type": "string", "pattern": r"^(0|[1-9][0-9]*(\.[1-9][0-9]*)?)$"}
             }],
             "requestBody": {

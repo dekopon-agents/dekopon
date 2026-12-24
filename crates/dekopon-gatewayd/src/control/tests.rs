@@ -1918,6 +1918,8 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ended_subagent_takes_its_question_with_it_and_its_answer_reaches_no_other() {
+    use crate::transport::MessageId;
+
     let (job, parent) = crate::jobs::tests::Job::with_call().await;
     let mut questions = job.fixture.children.jobs.take_notices();
     let listener = Subagents::serve(&job.fixture).await;
@@ -1937,6 +1939,13 @@ async fn an_ended_subagent_takes_its_question_with_it_and_its_answer_reaches_no_
         assert_eq!(reply.0, 200);
         asked.push(question);
     }
+    let [first_id, second_id] = [0, 1].map(|index| {
+        let MessageId::Subagent { asker, .. } = &asked[index] else {
+            panic!("{} is not a question", asked[index])
+        };
+        *asker
+    });
+    let unknown = dekopon_process::SubagentId::new(second_id.job(), second_id.number() + 1);
     let withdrawn = || asked.iter().map(|id| id.withdrawn()).collect::<Vec<_>>();
     assert_eq!(withdrawn(), [false, false]);
     drop(first);
@@ -1945,32 +1954,41 @@ async fn an_ended_subagent_takes_its_question_with_it_and_its_answer_reaches_no_
     let answer = json!({"text":"r-7313"});
     for (to, status, report) in [
         (
-            "1.1",
+            first_id,
             409,
-            "subagent 1.1 has finished; job 1 is still running",
+            format!("subagent {first_id} has finished; job 1 is still running"),
         ),
         (
-            "1.3",
+            unknown,
             404,
-            "job 1 has no subagent 1.3; use the number its question showed, or 1 for all of the job's subagents",
+            format!(
+                "job 1 has no subagent {unknown}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now"
+            ),
         ),
     ] {
         assert_eq!(
-            listener.message(&sender, to, answer.clone()).await,
-            (status, report.to_owned())
+            listener
+                .message(&sender, &to.to_string(), answer.clone())
+                .await,
+            (status, report)
         );
     }
+    let second_address = second_id.to_string();
     for _ in 0..crate::session::MAILBOX_CAPACITY {
         assert_eq!(
-            listener.message(&sender, "1.2", answer.clone()).await,
-            (200, "subagent 1.2 accepted the message".to_owned())
+            listener
+                .message(&sender, &second_address, answer.clone())
+                .await,
+            (200, format!("subagent {second_id} accepted the message"))
         );
     }
     assert_eq!(
-        listener.message(&sender, "1.2", answer).await,
+        listener.message(&sender, &second_address, answer).await,
         (
             429,
-            "subagent 1.2 has too many messages waiting; send this again in a moment".to_owned()
+            format!(
+                "subagent {second_id} has too many messages waiting; send this again in a moment"
+            )
         )
     );
     drop(second);

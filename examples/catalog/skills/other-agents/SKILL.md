@@ -21,7 +21,7 @@ Start it as a job and end your script. If you know what it may lack, say so in t
 dekopon agent spawn --model reviewer 'Review the notes for the next release. Ask me if you need to know which.' &
 ```
 
-Its question reaches you at your next step, or starts a turn for you, and shows the command that answers it, such as `dekopon agent message 3.1 "r-7313"`. Only the subagent that asked reads that answer. If your script waits for the subagent, you have its answer in the same script, but it can't ask you anything. Then it can only say what it was missing in its final answer.
+Its question reaches you at your next step, or starts a turn for you, and shows the command that answers it, such as `dekopon agent message 3.482913 "r-7313"`. Only the subagent that asked reads that answer. If your script waits for the subagent, you have its answer in the same script, but it can't ask you anything. Then it can only say what it was missing in its final answer.
 
 A question sent while your script is still running, or waiting for another subagent, reaches you when the script ends.
 

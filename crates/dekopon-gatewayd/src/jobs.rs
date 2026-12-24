@@ -1,5 +1,7 @@
 use std::{
     collections::VecDeque,
+    hash::{BuildHasher as _, RandomState},
+    ops::Range,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -107,7 +109,7 @@ struct Row {
     ended_by_invitation: bool,
     unstopped_work: Option<Arc<WorkScope>>,
     cancel: Option<CancelHandle>,
-    numbered: u64,
+    numbered: Range<u64>,
     stop: Option<Stop>,
     stopped_by_owner: bool,
     waiters: usize,
@@ -203,6 +205,7 @@ impl Row {
 struct Table {
     rows: VecDeque<Row>,
     next: u64,
+    first_subagent: u64,
     sealed: bool,
 }
 
@@ -229,7 +232,7 @@ impl Table {
             ended_by_invitation: false,
             unstopped_work: None,
             cancel: None,
-            numbered: 0,
+            numbered: self.first_subagent..self.first_subagent,
             stop: None,
             stopped_by_owner: false,
             waiters: 0,
@@ -325,6 +328,8 @@ impl Jobs {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
                 next: 1,
+                // Job numbers can start over at a restart, so a random start keeps an old answer from a new subagent.
+                first_subagent: 100_000 + RandomState::new().hash_one(()) % 900_000,
                 sealed: false,
             }),
             ended: parking_lot::Condvar::new(),
@@ -732,8 +737,9 @@ impl Jobs {
     pub(crate) fn number_subagent(&self, job: JobId) -> Option<SubagentId> {
         let mut table = self.table.lock();
         let row = table.rows.iter_mut().find(|row| row.id == job)?;
-        row.numbered += 1;
-        Some(SubagentId::new(job, row.numbered))
+        let number = row.numbered.end;
+        row.numbered.end += 1;
+        Some(SubagentId::new(job, number))
     }
 
     pub(crate) fn attach(
@@ -853,25 +859,24 @@ impl Jobs {
                 };
                 return Err(MessageRefusal::NotYours(id, hint));
             };
+            if let To::One(one) = to
+                && !row.numbered.contains(&one.number())
+            {
+                return Err(MessageRefusal::NoSubagent(one));
+            }
             match &row.state {
                 RowState::Finished { .. } => return Err(MessageRefusal::JobEnded(id)),
                 RowState::Running { subagents, .. } if subagents.is_empty() => {
                     return Err(MessageRefusal::NotStarted(id));
                 }
-                RowState::Running { .. } => {
-                    if let To::One(one) = to
-                        && one.number() > row.numbered
-                    {
-                        return Err(MessageRefusal::NoSubagent(one));
-                    }
-                    row.attached()
-                        .filter(|(_, entry)| match to {
-                            To::All(_) => true,
-                            To::One(one) => entry.id == Some(one),
-                        })
-                        .map(|(child, entry)| (child, row.answers(&entry.may_ask)))
-                        .collect()
-                }
+                RowState::Running { .. } => row
+                    .attached()
+                    .filter(|(_, entry)| match to {
+                        To::All(_) => true,
+                        To::One(one) => entry.id == Some(one),
+                    })
+                    .map(|(child, entry)| (child, row.answers(&entry.may_ask)))
+                    .collect(),
             }
         };
         let who = RunsAs {
@@ -944,7 +949,7 @@ pub(crate) enum MessageRefusal {
     JobEnded(JobId),
     #[error("job {0} has not started a subagent yet; send this again in a moment")]
     NotStarted(JobId),
-    #[error("job {job} has no subagent {0}; use the number its question showed, or {job} for all of the job's subagents", job = .0.job())]
+    #[error("job {job} has no subagent {0}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now", job = .0.job())]
     NoSubagent(SubagentId),
     #[error("{0} has finished; job {job} is still running", job = .0.job())]
     SubagentEnded(To),
