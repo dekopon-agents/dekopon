@@ -84,7 +84,7 @@ use dekopon_capability::{
     InvocationResult, ProposedInvocation, SecretUseGrant, StorageAccess, StorageConstraints,
     StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
 };
-use dekopon_concurrency::offload;
+use dekopon_concurrency::{Mutex, offload};
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
     ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
@@ -1411,6 +1411,7 @@ pub struct Broker {
     gate: AuthorizationGate,
     chat_memory: ChatMemory,
     console_smoke_nonce: [u8; 16],
+    warned_unmapped: Mutex<BTreeSet<Subject>>,
 }
 
 fn ungranted_word(word: &str) -> String {
@@ -1538,6 +1539,7 @@ impl Broker {
                 gate: AuthorizationGate::new(),
                 chat_memory: ChatMemory::default(),
                 console_smoke_nonce,
+                warned_unmapped: Mutex::new("broker.warned_unmapped", BTreeSet::new()),
             },
             warnings,
         ))
@@ -2007,7 +2009,12 @@ impl Broker {
             Some(claim) => {
                 let (context, refusal) = self.resolve_context(peer, grant, claim);
                 if let Some(refusal) = refusal {
-                    report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
+                    self.report_inspection_refusal(
+                        &refusal,
+                        peer,
+                        claim.subjects.name(),
+                        &claim.agent,
+                    );
                     if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
                         return Ok(CommandRunOutcome::Rendered {
                             stdout: String::new(),
@@ -2213,7 +2220,7 @@ impl Broker {
         };
         let (context, refusal) = self.resolve_context(peer, grant, claim);
         if let Some(refusal) = refusal {
-            report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
+            self.report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
             return Err(refusal);
         }
         Ok(self.capability_view(&context))
@@ -2232,7 +2239,7 @@ impl Broker {
         let context = if let Some(claim) = attestation {
             let (context, refusal) = self.resolve_context(peer, grant, claim);
             if let Some(refusal) = refusal {
-                report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
+                self.report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
                 return Some(ungranted_word(word));
             }
             attested = context;
@@ -2392,7 +2399,7 @@ impl Broker {
     ) -> Result<Carried, CarryError> {
         let (context, refusal) = self.resolve_context(peer, grant, attestation);
         if let Some(refusal) = refusal {
-            report_inspection_refusal(
+            self.report_inspection_refusal(
                 &refusal,
                 peer,
                 attestation.subjects.name(),
@@ -2492,7 +2499,7 @@ impl Broker {
     ) -> Result<String, SpoolError> {
         let (context, refusal) = self.resolve_context(peer, grant, attestation);
         if let Some(refusal) = refusal {
-            report_inspection_refusal(
+            self.report_inspection_refusal(
                 &refusal,
                 peer,
                 attestation.subjects.name(),
@@ -2582,7 +2589,7 @@ impl Broker {
             }
         };
         let Some(principal) = resolved else {
-            let mut refusal = unevaluated_refusal("unmapped-subject");
+            let mut refusal = unevaluated_refusal(UNMAPPED_SUBJECT_REASON);
             if grant.permits(&claim.subjects) {
                 refusal.session = dekopon_broker_protocol::SessionRefusal::UnmappedSubject;
             }
@@ -2730,6 +2737,44 @@ impl Broker {
             }
             Some(refusal)
         }
+    }
+
+    fn report_inspection_refusal(
+        &self,
+        refusal: &Refusal,
+        peer: &AuthenticatedContext,
+        subject: &Subject,
+        agent: &AgentId,
+    ) {
+        macro_rules! report {
+            ($event:ident) => {
+                dekopon_core::$event!(
+                    event: "broker_capabilities_refused",
+                    class: refusal.reason,
+                    policy_ids = ?refusal.policy_ids,
+                    subject = %subject,
+                    agent = %agent,
+                    via = %peer.principal()
+                )
+            };
+        }
+        if refusal.reason == UNMAPPED_SUBJECT_REASON && !self.first_unmapped(subject) {
+            report!(info_event);
+        } else {
+            report!(warn_event);
+        }
+    }
+
+    fn first_unmapped(&self, subject: &Subject) -> bool {
+        let mut warned = self.warned_unmapped.lock();
+        if warned.contains(subject) {
+            return false;
+        }
+        // Strangers choose these names, so the set is emptied when full instead of growing.
+        if warned.len() >= MAX_WARNED_UNMAPPED {
+            warned.clear();
+        }
+        warned.insert(subject.clone())
     }
 
     #[must_use]
@@ -3635,6 +3680,8 @@ const CONSOLE_SMOKE_TRANSPORT: &str = "console-smoke";
 const CONSOLE_SMOKE_REFUSAL: &str = "console-smoke-claim-denied";
 const CONSOLE_REAL_SCOPE_REASON: &str = "console-real-scope-denied";
 pub const CONSOLE_REAL_SCOPE_REFUSAL: &str = "dekopon sandbox: console sessions cannot attest a real conversation; use --smoke-conversation or the authenticated gateway";
+const UNMAPPED_SUBJECT_REASON: &str = "unmapped-subject";
+const MAX_WARNED_UNMAPPED: usize = 1024;
 const CONSOLE_SMOKE_DOMAIN: &[u8] = b"dekopon-console-smoke-v1\0";
 
 fn render_chat_slots(
@@ -4031,22 +4078,6 @@ fn denial_reason(decision: &EvaluatedDecision, denied: &'static str) -> &'static
     } else {
         denied
     }
-}
-
-fn report_inspection_refusal(
-    refusal: &Refusal,
-    peer: &AuthenticatedContext,
-    subject: &Subject,
-    agent: &AgentId,
-) {
-    dekopon_core::warn_event!(
-        event: "broker_capabilities_refused",
-        class: refusal.reason,
-        policy_ids = ?refusal.policy_ids,
-        subject = %subject,
-        agent = %agent,
-        via = %peer.principal()
-    );
 }
 
 fn emit_audit_event(event: &AuditEvent) {
@@ -4821,7 +4852,8 @@ fn quota_text(refusal: &QuotaRefusal) -> String {
         QuotaLimit::PoolBytes
         | QuotaLimit::PoolFiles
         | QuotaLimit::FileBytes
-        | QuotaLimit::TotalBytes => format!(
+        | QuotaLimit::TotalBytes
+        | QuotaLimit::ReclaimBudgetBytes => format!(
             "the workspace is full: storage.fs.{label} used {used} of {cap}, needed {requested} more"
         ),
     }

@@ -167,8 +167,7 @@ async fn a_narrowed_storage_quota_refuses_the_write_the_defaults_accept() {
         .provider("storage-probe")
         .storage(StorageInterface::DurableFiles, StorageAccess::ReadWrite)
         .storage_limits(StorageLimits {
-            max_write_bytes_per_call: 1,
-            max_write_bytes_per_invocation: 1,
+            max_file_bytes: 1,
             ..StorageLimits::default()
         })
         .build()

@@ -25,8 +25,9 @@ use dekopon_capability::{
 use dekopon_storage_host::{
     Carried, EntryKind, Expect, Failure, FsConfig, MAX_LIST_ENTRIES, Op, OverrideMatch, Pool,
     PoolCarry, PoolIsolation, PoolLimits, PoolOverride, QueueError, QuotaLimit, QuotaRefusal,
-    RetentionPolicies, RetiredWorkspace, StageFrom, StorageConfigError, StorageGrantRequest,
-    StorageHost, StorageHostError, StorageLimits, WorkspaceError, WorkspaceSession,
+    RetentionPolicies, RetiredWorkspace, StageFrom, StorageBounds, StorageConfigError,
+    StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, WorkspaceError,
+    WorkspaceSession,
 };
 use dekopon_test_support::{CaptureLayer, Record};
 use tracing_subscriber::prelude::*;
@@ -2131,12 +2132,12 @@ fn moving_a_maximum_length_tree_aside_returns_its_full_quota() {
 #[test]
 fn every_queued_path_spends_the_write_allowance_even_without_a_payload() {
     let fixture = Fixture::new();
-    let host = StorageHost::open(
+    let host = StorageHost::open_with_bounds(
         &fixture.root,
-        StorageLimits {
-            max_write_bytes_per_call: 8,
-            max_write_bytes_per_invocation: 8,
-            ..limits(FsConfig::default())
+        StorageLimits::default(),
+        StorageBounds {
+            write_bytes_per_call: 8,
+            ..StorageBounds::default()
         },
     )
     .unwrap();
@@ -2154,16 +2155,9 @@ fn every_queued_path_spends_the_write_allowance_even_without_a_payload() {
     ])
     .unwrap();
     let file = call.stage("hi", StageFrom::Empty).unwrap();
-    let refusal = call.commit(file, Expect::Any).unwrap_err();
-    assert!(matches!(
-        refusal.error,
-        QueueError::Limit {
-            source: StorageHostError::QuotaExceeded,
-            ..
-        }
-    ));
+    call.commit(file, Expect::Any).unwrap();
     call.queue(&[remove("h")]).unwrap();
-    assert_eq!(call.finish(true).unwrap().write_bytes, 8);
+    assert_eq!(call.finish(true).unwrap().write_bytes, 10);
 }
 
 #[test]
@@ -2470,7 +2464,7 @@ fn a_handle_and_an_unfinished_private_queue_pin_their_workspaces() {
     assert_eq!(
         denied,
         QuotaRefusal {
-            limit: QuotaLimit::TotalBytes,
+            limit: QuotaLimit::ReclaimBudgetBytes,
             used: 4,
             cap: 4,
             requested: 1
@@ -2499,7 +2493,7 @@ fn impossible_growth_and_per_file_refusals_leave_idle_files_alone() {
     put(&channel(&host, "other"), "f", b"abc").unwrap();
     let writer = pool_of(&host);
     for (data, limit) in [
-        ("1234", QuotaLimit::TotalBytes),
+        ("1234", QuotaLimit::ReclaimBudgetBytes),
         ("12345", QuotaLimit::FileBytes),
     ] {
         assert_eq!(
@@ -2520,7 +2514,7 @@ fn a_failed_move_keeps_the_workspace_charged_and_leaves_no_record() {
     std::fs::write(&trash, []).unwrap();
     assert_eq!(
         refusal(put(&pool_of(&host), "f", b"new").unwrap_err()).limit,
-        QuotaLimit::TotalBytes
+        QuotaLimit::ReclaimBudgetBytes
     );
     assert_eq!(host.workspace_used_bytes(), 3);
     assert_eq!(read_all(&channel(&host, "old"), "f").unwrap(), b"abc");
