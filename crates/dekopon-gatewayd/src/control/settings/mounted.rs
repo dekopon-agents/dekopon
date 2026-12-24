@@ -1,16 +1,14 @@
 use std::{
     collections::BTreeMap,
     future::pending,
-    path::Path,
     sync::atomic::{AtomicU16, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -442,7 +440,6 @@ async fn broker(
             ConstraintSet {
                 provider: provider.clone(),
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 effect,
                 risk: RiskLevel::Low,
                 constraints: ExecutionConstraints {
@@ -473,8 +470,7 @@ async fn broker(
         loopback_https_pin: Some(pin),
         ..BrokerHostOptions::default()
     };
-    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/gateway-control-provider.wasm");
+    let artifact = dekopon_test_support::provider_fixture("gateway-control-provider.wasm");
     let registry = BrokerProviderRegistry::load_with_options(
         [artifact],
         BrokerHostLimits::default(),

@@ -136,6 +136,7 @@ pub(crate) struct Starter<'a> {
 
 pub(crate) struct StoppedJob {
     id: JobId,
+    pub(crate) was_ending: bool,
     text: Arc<str>,
     anchor: Anchor,
     history: Option<History>,
@@ -818,12 +819,14 @@ impl Jobs {
         let mut table = self.table.lock();
         let mut stopped = Vec::new();
         for row in &mut table.rows {
+            let was_ending = row.stop.is_some();
             if scope.includes(row.turn_received_at, row.invitation.is_some())
                 && row.is_stopped_by(request)
                 && row.stop_running(Stop::Cancelled, true)
             {
                 stopped.push(StoppedJob {
                     id: row.id,
+                    was_ending,
                     text: Arc::clone(&row.text),
                     anchor: row.anchor.clone(),
                     history: row.history.clone(),

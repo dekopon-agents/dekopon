@@ -1,41 +1,19 @@
 use super::*;
 
-fn memory_broker_config(root: &Path) -> Value {
-    let mut storage = json!(dekopon_storage_host::StorageLimits::default());
-    storage["rootPath"] = json!(root);
-    let route = |name: &str, access: &str| {
-        json!({
-            "route": name,
-            "constraints": {"storage": {
-                "interface": "jsonl", "access": access, "scope": "private-conversation"
-            }}
-        })
-    };
-    json!({
-        "providers": [
-            dekopon_test_support::provider_fixture("cli-probe-provider.wasm"),
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../dekopon-broker/tests/fixture/memory-smoke-probe-provider.wasm")
-        ],
+fn broker_config(relaxed: bool) -> Value {
+    let mut config = json!({
+        "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
         "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
         "capabilities": {
             "cli-probe": {"constraints": {"timeoutMs": 30000}, "capabilities": {
                 "cli-probe.count": {}, "cli-probe.upper": {}
-            }},
-            "memory": {"constraints": {"timeoutMs": 30000}, "capabilities": {
-                "memory.chat.record": route("chatMemoryRecord", "read-write"),
-                "memory.chat.recent": route("chatMemoryRecent", "read-only"),
-                "memory.chat.search": route("chatMemorySearch", "read-only")
             }}
-        },
-        "storage": storage,
-        "chatMemory": {
-            "enabledAgents": ["reviewer"], "maxLookbackTurns": 200,
-            "maxRecentTurns": 20, "maxSearchResults": 20, "maxQueryBytes": 256,
-            "maxResultBytes": 65536, "maxTurnBytes": 32768,
-            "compactionTargetBytes": 8388608, "compactionThresholdBytes": 12582912
         }
-    })
+    });
+    if relaxed {
+        config["chatMemory"] = json!({"continuityPolicy": "relaxed"});
+    }
+    config
 }
 
 fn inbound(kind: ConversationKind, turn: u64, text: &str) -> InboundMessage {
@@ -55,36 +33,11 @@ fn inbound(kind: ConversationKind, turn: u64, text: &str) -> InboundMessage {
     msg
 }
 
-async fn recent(
-    broker: &ResolvedBroker,
-    journal: &Path,
-    kind: ConversationKind,
-    timestamp: u64,
-) -> String {
-    let models = ModelScript::new([script_call("smokerecent"), answer("Checked")]);
-    run_settled(
-        journaled_runner(broker.clone(), Arc::new(Arc::clone(&models)), journal),
-        persistent_route(model_config(), window()),
-        inbound(kind, timestamp, "Check durable memory"),
-        Arc::new(RecordingDriver::default()),
-    )
-    .await;
-    let (role, text) = models.prompt(1).pop().unwrap();
-    assert_eq!(role, "tool");
-    assert!(text.contains("[exit code: 0]"), "{text}");
-    text
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_across_tool_changes() {
+async fn one_policy_controls_journal_replay_and_record_reads_across_tool_changes() {
     for relaxed in [false, true] {
-        let storage = temporary();
         let journal = temporary();
-        let mut config =
-            memory_broker_config(&storage.path().canonicalize().unwrap().join("storage"));
-        if relaxed {
-            config["chatMemory"]["continuityPolicy"] = json!("relaxed");
-        }
+        let config = broker_config(relaxed);
         for (turn, request, reply) in [
             (1, "Remember this request", "Request saved"),
             (2, "Try the tool", "Tool finished"),
@@ -100,10 +53,10 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
             };
             let (broker, task) =
                 start_chat_broker(directory.path(), policy, config.clone(), stopped).await;
-            for (agent, kind, has_durable_memory) in [
-                ("reviewer", ConversationKind::DirectMessage, true),
-                ("assistant", ConversationKind::DirectMessage, false),
-                ("reviewer", ConversationKind::Channel, true),
+            for (agent, kind) in [
+                ("reviewer", ConversationKind::DirectMessage),
+                ("assistant", ConversationKind::DirectMessage),
+                ("reviewer", ConversationKind::Channel),
             ] {
                 let mut route = persistent_route(model_config(), window());
                 route.agent = agent.parse().unwrap();
@@ -130,13 +83,6 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
                 )
                 .await;
                 assert_eq!(driver.replies(), [reply]);
-                assert_eq!(
-                    models.tools.lock()[0]
-                        .iter()
-                        .any(|tool| tool.description.contains("smokerecent")),
-                    has_durable_memory,
-                    "{agent}"
-                );
                 if turn == 1 {
                     continue;
                 }
@@ -171,18 +117,6 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
                 } else {
                     assert!(call.contains("cli-probe.upper isn't granted in this chat. Granted here: cli-probe.count."), "{call}");
                 }
-
-                if !has_durable_memory {
-                    continue;
-                }
-                let durable = recent(&broker, journal.path(), kind, turn * 2 + 1).await;
-                assert!(durable.contains(reply), "{durable}");
-                let saved = if turn == 2 {
-                    "Request saved"
-                } else {
-                    "Tool finished"
-                };
-                assert_eq!(durable.contains(saved), relaxed, "{durable}");
             }
             stop.send(()).unwrap();
             task.await.unwrap();

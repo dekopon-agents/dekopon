@@ -219,7 +219,6 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
@@ -337,7 +336,6 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
                     vec![capability(LEAVE)],
                     vec!["follow".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ),
                 ResponseEnvelope::command_run(
@@ -434,7 +432,6 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
@@ -445,7 +442,6 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
                     vec![capability("cli-probe.upper")],
                     vec!["probe".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ))
                 .await;
@@ -848,7 +844,6 @@ fn listing(who: &str, capabilities: Vec<AvailableCapability>) -> ResponseEnvelop
         capabilities,
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(who.parse().unwrap()),
     )
 }
@@ -1407,7 +1402,6 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
                 vec![capability(stay)],
                 vec!["follow".to_owned()],
                 BTreeMap::new(),
-                None,
                 Some("alice".parse().unwrap()),
             ),
             ResponseEnvelope::command_run(
@@ -1453,7 +1447,6 @@ async fn answer_stay(listener: &UnixListener) {
         vec![capability(stay)],
         vec!["follow".into()],
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     ))
     .await;

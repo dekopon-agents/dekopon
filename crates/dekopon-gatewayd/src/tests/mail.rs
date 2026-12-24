@@ -40,7 +40,6 @@ fn broker(directory: &Path) -> (BrokerFixture, ResolvedBroker) {
             vec![capability(grant)],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some(principal.parse().unwrap()),
         );
         Some((reply, Vec::new()))
@@ -294,7 +293,6 @@ async fn mail_for_a_person_who_joined_a_channel_turn_is_not_announced_in_it() {
             vec![capability("mail.read")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some(principal.parse().unwrap()),
         )
         .with_space(Some(vec!["mail.read".parse().unwrap()]))

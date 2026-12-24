@@ -93,12 +93,11 @@ async fn github_report_claim_requires_a_fresh_prompt_grant_and_never_posts() {
     let mut broker = BrokerFixture::answering(
         directory.path(),
         [
-            ResponseEnvelope::chat_capabilities(vec![], vec![], BTreeMap::new(), None, None),
+            ResponseEnvelope::chat_capabilities(vec![], vec![], BTreeMap::new(), None),
             ResponseEnvelope::chat_capabilities(
                 vec![capability("repo.read")],
                 vec![],
                 BTreeMap::new(),
-                None,
                 Some("repo-principal".parse().unwrap()),
             ),
         ],
@@ -225,7 +224,6 @@ async fn github_model_failure_does_not_post_or_invoke_a_fix() {
             vec![capability("repo.read")],
             vec![],
             BTreeMap::new(),
-            None,
             Some("repo-principal".parse().unwrap()),
         )],
     );

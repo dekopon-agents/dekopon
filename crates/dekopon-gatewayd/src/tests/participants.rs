@@ -11,7 +11,6 @@ fn listing(principal: &str, mapped: bool) -> ResponseEnvelope {
         vec![capability("cli-probe.upper")],
         vec!["probe".to_owned()],
         BTreeMap::new(),
-        None,
         Some(principal.parse().expect("principal")),
     )
     .with_space(mapped.then(|| vec!["cli-probe.upper".parse().expect("capability")]))
@@ -329,7 +328,6 @@ async fn refused_and_empty_participant_legs_never_expose_their_messages_or_asset
             Vec::new(),
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("ana".parse().unwrap()),
         ),
     ] {
@@ -1152,9 +1150,8 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
                 ],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
-            )
+)
             .with_space(Some(vec![
                 "cli-probe.upper".parse().unwrap(),
                 "cli-probe.reverse".parse().unwrap(),

@@ -3369,7 +3369,10 @@ mod unit_tests {
             .expect("a well-formed envelope")
             .expect("this gateway's own button");
         assert_eq!(request.transport, "elote");
-        assert_eq!(request.place.key(), "100");
+        assert_eq!(
+            request.place,
+            crate::transport::StopPlace::Key("100".to_owned())
+        );
         assert_eq!(request.subject, "drn:discord:user::42");
         assert_eq!(request.via, CancelVia::Button);
         assert_eq!(pressed.subject, request.subject);
@@ -3478,7 +3481,7 @@ mod unit_tests {
             request.place,
             crate::transport::StopPlace::Key(routed.conversation.key())
         );
-        assert_eq!(request.place.key(), "50:100");
+        assert_eq!(routed.conversation.key(), "50:100");
         assert_eq!(request.via, CancelVia::Button);
     }
 
