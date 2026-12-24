@@ -1093,6 +1093,19 @@ impl SessionGate {
         self.refusals.resize(max_concurrent);
     }
 
+    pub(crate) fn is_free(&self, message: &InboundMessage) -> bool {
+        !self.in_flight.lock().contains_key(&admission_key(message))
+            && self.permits.available_permits() > 0
+    }
+
+    pub(crate) fn has_room(&self, message: &InboundMessage) -> bool {
+        match self.in_flight.lock().get(&admission_key(message)) {
+            Some(Holder::Session(mailbox)) => !mailbox.full(mailbox.line.len()),
+            Some(Holder::Probe) => false,
+            None => self.permits.available_permits() > 0,
+        }
+    }
+
     pub(crate) fn has_session(&self, message: &InboundMessage) -> bool {
         match self.in_flight.lock().get(&admission_key(message)) {
             Some(Holder::Session(_)) => true,

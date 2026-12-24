@@ -165,6 +165,7 @@ mod reload_state;
 mod reload_watch;
 #[path = "tests/reply_attachments.rs"]
 mod reply_attachments;
+mod restart;
 mod route_binding;
 #[path = "tests/sealed_handoff.rs"]
 mod sealed_handoff;

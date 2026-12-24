@@ -74,6 +74,8 @@ impl RecordVersion {
     }
 }
 
+const ANSWERED_WITHIN_MS: u64 = 60 * 60 * 1000;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Snapshot {
@@ -85,6 +87,8 @@ pub(crate) struct Snapshot {
     pub(crate) ownership: Vec<ThreadClaim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) jobs: Vec<JobRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) messages: Vec<MessageRow>,
 }
 
 impl Snapshot {
@@ -93,6 +97,7 @@ impl Snapshot {
             && self.follows.is_empty()
             && self.ownership.is_empty()
             && self.jobs.is_empty()
+            && self.messages.is_empty()
     }
 
     pub(super) fn apply(&mut self, change: Change) {
@@ -126,6 +131,8 @@ impl Snapshot {
                 self.jobs.push(row);
             }
             Change::JobEnded(id) => self.jobs.retain(|job| job.id != id),
+            Change::PutMessage(row) => self.messages.push(row),
+            Change::RemoveMessage(id) => self.messages.retain(|message| message.id != id),
         }
     }
 
@@ -143,6 +150,13 @@ impl Snapshot {
         self.follows
             .retain(|follow| follow.marker.until_ms > now_ms);
         before != (self.wakes.len(), self.jobs.len(), self.follows.len())
+    }
+
+    pub(super) fn expire_messages(&mut self, now_ms: u64) -> usize {
+        let before = self.messages.len();
+        self.messages
+            .retain(|message| message.saved_at_ms.saturating_add(ANSWERED_WITHIN_MS) > now_ms);
+        before - self.messages.len()
     }
 }
 
@@ -260,6 +274,26 @@ pub(crate) struct JobRow {
     pub(crate) deadline_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub(crate) struct SavedId(u64);
+
+impl SavedId {
+    pub(crate) const fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct MessageRow {
+    pub(crate) id: SavedId,
+    pub(crate) saved_at_ms: u64,
+    pub(crate) frame: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) received_in: Option<TraceParent>,
+}
+
 pub(crate) enum Change {
     PutWake(WakeRow),
     RemoveWake(WakeId),
@@ -271,6 +305,8 @@ pub(crate) enum Change {
     Release(ThreadClaim),
     JobStarted(JobRow),
     JobEnded(JobId),
+    PutMessage(MessageRow),
+    RemoveMessage(SavedId),
 }
 
 mod wake_id {

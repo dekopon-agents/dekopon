@@ -67,6 +67,8 @@ fn carry(from: &mut InboundMessage, to: &mut InboundMessage) -> bool {
     };
     to.earlier = std::mem::take(&mut from.earlier);
     to.earlier.push(line);
+    to.originals
+        .splice(..0, std::mem::take(&mut from.originals));
     true
 }
 
@@ -150,6 +152,13 @@ impl Debounce {
             .values()
             .map(|pending| (pending.latest + QUIET).min(pending.first + MAX_WAIT))
             .min()
+    }
+
+    pub(crate) fn take_all(&mut self) -> Vec<InboundMessage> {
+        std::mem::take(&mut self.pending)
+            .into_values()
+            .map(Pending::into_message)
+            .collect()
     }
 
     pub(crate) fn due(&mut self, now: tokio::time::Instant) -> Vec<InboundMessage> {

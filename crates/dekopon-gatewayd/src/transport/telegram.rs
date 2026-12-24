@@ -12,6 +12,7 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{LivenessMode, LivenessSettings},
     progress::ProgressText,
+    restart::{Inbox, Kept, OnStop, Original, Phase, Resume, Saved, unreadable},
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
@@ -45,6 +46,7 @@ pub(crate) struct TelegramTransport {
     driver: Arc<TelegramDriver>,
     offset: i64,
     pending: VecDeque<TransportEvent>,
+    inbox: Inbox,
     native: bool,
 }
 
@@ -104,6 +106,7 @@ impl TelegramTransport {
                 ),
             }),
             offset: 0,
+            inbox: Inbox::default(),
             pending: VecDeque::new(),
             native: liveness.mode == LivenessMode::Native,
         })
@@ -128,48 +131,74 @@ impl TelegramTransport {
                 .map_err(super::request_failed)?,
         )
         .await?;
+        let _phase = self.inbox.begin();
         let updates = body["result"]
             .as_array()
             .ok_or(TransportError::Response)?
             .clone();
         for update in updates {
-            let Some(update_id) = update["update_id"].as_i64() else {
-                continue;
-            };
             let received = receive_span(ChatTransportKind::Telegram);
-            let routed = received.in_scope(|| {
-                self.offset = self.offset.max(update_id + 1);
-                if update["callback_query"].is_object() {
-                    return Ok(self.pressed(&update["callback_query"], &received));
-                }
-                self.routable(&update["message"], &received)
-                    .map(|message| message.map(|message| Routed::Message(Box::new(message))))
-            })?;
-            match routed {
-                Some(Routed::Message(message)) => {
-                    received.record("message.id", message.message_id.to_string().as_str());
-                    self.pending.push_back(TransportEvent::Message(message));
-                }
-                Some(Routed::Cancel(pressed)) => {
-                    let StopPress { press, request } = *pressed;
-                    // Acknowledge inside the reader before the cancel request reaches the channel,
-                    // or the button spins until the run notices it stopped.
-                    let driver = Arc::clone(&self.driver);
-                    if let Err(error) = driver.ack(&press).instrument(received.clone()).await {
-                        dekopon_core::warn_event!(
-                            event: "gateway_transport_ack_failed",
-                            class: error.category(),
-                            error: &error,
-                            transport = %self.name
-                        );
-                    }
-                    self.pending
-                        .push_back(TransportEvent::CancelRequested(request));
-                }
-                None => {}
-            }
+            let original = Original::of(&update, &received);
+            self.take_update(&update, original, received).await?;
         }
         Ok(())
+    }
+
+    async fn take_update(
+        &mut self,
+        update: &Value,
+        original: Option<Original>,
+        received: Span,
+    ) -> Result<(), TransportError> {
+        let Some(update_id) = update["update_id"].as_i64() else {
+            return Ok(());
+        };
+        let routed = received.in_scope(|| {
+            self.offset = self.offset.max(update_id + 1);
+            if update["callback_query"].is_object() {
+                return Ok(self.pressed(&update["callback_query"], &received));
+            }
+            self.routable(&update["message"], &received)
+                .map(|message| message.map(|message| Routed::Message(Box::new(message))))
+        })?;
+        match routed {
+            Some(Routed::Message(mut message)) => {
+                message.originals.extend(original);
+                received.record("message.id", message.message_id.to_string().as_str());
+                self.pending.push_back(TransportEvent::Message(message));
+            }
+            Some(Routed::Cancel(pressed)) => {
+                let StopPress { press, request } = *pressed;
+                // Acknowledge inside the reader before the cancel request reaches the channel,
+                // or the button spins until the run notices it stopped.
+                let driver = Arc::clone(&self.driver);
+                if let Err(error) = driver.ack(&press).instrument(received.clone()).await {
+                    dekopon_core::warn_event!(
+                        event: "gateway_transport_ack_failed",
+                        class: error.category(),
+                        error: &error,
+                        transport = %self.name
+                    );
+                }
+                self.pending
+                    .push_back(TransportEvent::CancelRequested(request));
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    async fn read_again(&mut self, saved: Saved) {
+        let (original, received) = saved.open(ChatTransportKind::Telegram);
+        let read = async {
+            let update = original.parse::<Value>()?;
+            self.take_update(&update, Some(original.clone()), received.clone())
+                .await
+        }
+        .await;
+        if let Err(error) = read {
+            unreadable(&self.name, &received, &error);
+        }
     }
 
     #[expect(
@@ -269,6 +298,7 @@ impl TelegramTransport {
             constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
+            originals: Vec::new(),
             tracking: Default::default(),
             asset_overflow: false,
             input_refusal: None,
@@ -426,11 +456,33 @@ impl ChatTransport for TelegramTransport {
         Box::pin(async move {
             loop {
                 if let Some(event) = self.pending.pop_front() {
-                    return Ok(event);
+                    return Ok(match self.inbox.intake().phase() {
+                        Phase::Serving => event,
+                        Phase::Stopping => self.inbox.hold(event),
+                    });
                 }
-                self.poll().await?;
+                let kept = self.inbox.settled().await;
+                self.inbox.finish();
+                match kept {
+                    Kept::Done => {}
+                    // The next request would acknowledge the message that wasn't saved.
+                    Kept::NotSaved => std::future::pending().await,
+                }
+                if let Some(saved) = self.inbox.next_saved() {
+                    self.read_again(saved).await;
+                    continue;
+                }
+                if let Err(error) = self.poll().await {
+                    self.inbox.finish();
+                    return Err(error);
+                }
             }
         })
+    }
+
+    fn resume(&mut self, resume: &mut Resume) -> OnStop {
+        self.inbox = resume.inbox(&self.name);
+        OnStop::KeepListening
     }
 
     fn driver(&self) -> Arc<dyn ChatDriver> {

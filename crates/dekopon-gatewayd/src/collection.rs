@@ -237,12 +237,11 @@ impl Collector {
         cancelled
     }
 
-    pub(crate) fn shutdown(&mut self) {
-        for batch in self.pending.drain(..) {
-            for member in batch.members {
-                disposition(&member.receive_span, "shutdown");
-            }
-        }
+    pub(crate) fn take_all(&mut self) -> Vec<InboundMessage> {
+        self.pending
+            .drain(..)
+            .flat_map(|batch| batch.members)
+            .collect()
     }
 }
 
@@ -304,6 +303,7 @@ impl Batch {
         let mut lead = self.members.remove(0);
         for member in self.members {
             lead.assets.extend(member.assets);
+            lead.originals.extend(member.originals);
         }
         if let Some(text) = text {
             lead.text = text;
@@ -427,6 +427,7 @@ pub(crate) mod tests {
             constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
+            originals: Vec::new(),
             tracking: Default::default(),
         }
     }
@@ -873,7 +874,7 @@ pub(crate) mod tests {
             collector.offer(route("a"), first),
             Offered::Pending
         ));
-        collector.shutdown();
+        assert_eq!(collector.take_all().len(), 1);
         assert!(
             collector
                 .take_due(Instant::now() + Duration::from_secs(60))

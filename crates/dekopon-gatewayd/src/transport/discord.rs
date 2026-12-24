@@ -18,6 +18,7 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{DISCORD_ENDPOINT, LivenessMode, LivenessSettings},
     progress::{ProgressDetail, ProgressText},
+    restart::{Inbox, OnStop, Original, Phase, Resume, Saved, unreadable},
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
@@ -86,6 +87,7 @@ pub(crate) struct DiscordTransport {
     waiting: HashMap<String, Vec<(String, DiscordMessage)>>,
     bot_roles: Lookups<BotRole>,
     pending: VecDeque<TransportEvent>,
+    inbox: Inbox,
     native: bool,
 }
 
@@ -126,6 +128,7 @@ struct DiscordMessage {
     asset_overflow: bool,
     addressed: bool,
     received: Span,
+    original: Option<Original>,
 }
 
 impl DiscordTransport {
@@ -167,6 +170,7 @@ impl DiscordTransport {
             waiting: HashMap::new(),
             bot_roles: Lookups::new(GUILD_ROLE_CAPACITY),
             pending: VecDeque::new(),
+            inbox: Inbox::default(),
             native: liveness.mode == LivenessMode::Native,
         })
     }
@@ -449,9 +453,12 @@ impl DiscordTransport {
                     }
                     "RESUMED" => Ok(PumpResult::Ready),
                     "MESSAGE_CREATE" => {
+                        // Discord takes no acknowledgment, so a message read while stopping needs
+                        // only to reach the gateway before this closes.
+                        let _: Phase = self.inbox.begin();
                         let received = receive_span(ChatTransportKind::Discord);
                         let routed = self
-                            .routable(&frame["d"], &received)
+                            .routable(Original::of(&frame["d"], &received), &frame["d"], &received)
                             .instrument(received.clone())
                             .await?;
                         Ok(match routed {
@@ -581,6 +588,7 @@ impl DiscordTransport {
 
     async fn routable(
         &mut self,
+        original: Option<Original>,
         message: &Value,
         received: &Span,
     ) -> Result<Option<InboundMessage>, TransportError> {
@@ -662,6 +670,7 @@ impl DiscordTransport {
                 .is_some_and(|files| files.len() > MAX_ATTACHMENTS),
             addressed,
             received: received.clone(),
+            original,
         };
         let conversation = match (direct, guild) {
             (true, _) => Conversation {
@@ -683,6 +692,23 @@ impl DiscordTransport {
             }
         };
         self.place(incoming, conversation).map(Some)
+    }
+
+    async fn read_again(&mut self, saved: Saved) {
+        let (original, received) = saved.open(ChatTransportKind::Discord);
+        let read = async {
+            let message = original.parse::<Value>()?;
+            self.routable(Some(original.clone()), &message, &received)
+                .instrument(received.clone())
+                .await
+        }
+        .await;
+        match read {
+            Ok(message) => self
+                .pending
+                .extend(message.map(|message| TransportEvent::Message(Box::new(message)))),
+            Err(error) => unreadable(&self.name, &received, &error),
+        }
     }
 
     fn defer(&mut self, guild: &str, message: DiscordMessage) {
@@ -769,6 +795,7 @@ impl DiscordTransport {
             asset_overflow,
             addressed,
             received,
+            original,
         } = message;
         record_conversation(&received, &conversation);
         received.record("message.id", message_id.as_str());
@@ -807,6 +834,7 @@ impl DiscordTransport {
             constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
+            originals: Vec::from_iter(original),
             tracking: Default::default(),
             asset_overflow,
             input_refusal: None,
@@ -973,6 +1001,13 @@ impl ChatTransport for DiscordTransport {
                 if let Some(event) = self.pending.pop_front() {
                     return Ok(event);
                 }
+                if self.waiting.is_empty() {
+                    self.inbox.finish();
+                }
+                if let Some(saved) = self.inbox.next_saved() {
+                    self.read_again(saved).await;
+                    continue;
+                }
                 match self.pump().await {
                     Ok(PumpResult::Event(event)) => return Ok(event),
                     Ok(PumpResult::Ready | PumpResult::Idle) => {}
@@ -983,6 +1018,11 @@ impl ChatTransport for DiscordTransport {
                 }
             }
         })
+    }
+
+    fn resume(&mut self, resume: &mut Resume) -> OnStop {
+        self.inbox = resume.inbox(&self.name);
+        OnStop::KeepListening
     }
 
     fn driver(&self) -> Arc<dyn ChatDriver> {
@@ -3005,6 +3045,7 @@ mod unit_tests {
         for id in 1..=super::MAX_WAITING_MESSAGES + 1 {
             transport
                 .routable(
+                    None,
                     &message(json!({"id": id.to_string(), "guild_id":"400"})),
                     &tracing::Span::none(),
                 )
@@ -3211,6 +3252,7 @@ mod unit_tests {
         let mut transport = transport("dev");
         let incoming = transport
             .routable(
+                None,
                 &message(json!({})),
                 &receive_span(ChatTransportKind::Discord),
             )
@@ -3415,6 +3457,7 @@ mod unit_tests {
         let span = receive_span(ChatTransportKind::Discord);
         let routed = transport
             .routable(
+                None,
                 &message(json!({ "guild_id": "300", "mentions": [{ "id": "999" }] })),
                 &span,
             )
@@ -3516,7 +3559,7 @@ mod unit_tests {
             capture.clear();
             let span = receive_span(ChatTransportKind::Discord);
             let routed = transport
-                .routable(&dropped, &span)
+                .routable(None, &dropped, &span)
                 .instrument(span.clone())
                 .await
                 .expect("a drop is not a transport failure");
@@ -3538,6 +3581,7 @@ mod unit_tests {
         let span = receive_span(ChatTransportKind::Discord);
         let routed = transport
             .routable(
+                None,
                 &message(json!({ "content": "", "mention_roles": ["300"] })),
                 &span,
             )
@@ -3569,7 +3613,7 @@ mod unit_tests {
         let span = receive_span(ChatTransportKind::Discord);
         assert!(
             transport
-                .routable(&message(json!({})), &span)
+                .routable(None, &message(json!({})), &span)
                 .instrument(span.clone())
                 .await
                 .expect("a routable message")
@@ -3594,6 +3638,7 @@ mod unit_tests {
         let span = receive_span(ChatTransportKind::Discord);
         let routed = transport
             .routable(
+                None,
                 &message(json!({ "guild_id": "300", "mentions": [{ "id": "999" }] })),
                 &span,
             )
@@ -3621,6 +3666,7 @@ mod unit_tests {
         let span = receive_span(ChatTransportKind::Discord);
         let routed = transport
             .routable(
+                None,
                 &message(json!({
                     "id": "201",
                     "guild_id": "300",
@@ -3689,7 +3735,7 @@ mod unit_tests {
 
         let span = receive_span(ChatTransportKind::Discord);
         let routed = publishing
-            .routable(&message(json!({})), &span)
+            .routable(None, &message(json!({})), &span)
             .instrument(span.clone())
             .await
             .expect("a routable message")
@@ -3705,7 +3751,7 @@ mod unit_tests {
 
         let span = receive_span(ChatTransportKind::Discord);
         let routed = quiet
-            .routable(&message(json!({})), &span)
+            .routable(None, &message(json!({})), &span)
             .instrument(span.clone())
             .await
             .expect("a routable message")

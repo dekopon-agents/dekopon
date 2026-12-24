@@ -37,6 +37,7 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{SLACK_ENDPOINT, SlackExperience},
     progress::ProgressText,
+    restart::{Inbox, Kept, OnStop, Original, Phase, Resume, Saved, unreadable},
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatHistory,
         ChatTransport, InboundMessage, InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES,
@@ -155,6 +156,8 @@ pub(crate) struct SlackTransport {
     channel_kinds: Tracked<SlackChannelKind>,
     pending: VecDeque<TransportEvent>,
     late_forwards: Tracked<LateForward>,
+    inbox: Inbox,
+    unacknowledged: Option<String>,
     experience: SlackExperience,
     deadline: Duration,
     thread_ownership: Arc<SlackThreadOwnership>,
@@ -210,6 +213,8 @@ impl SlackTransport {
             channel_kinds: Tracked::new(MAX_TRACKED_CHANNEL_KINDS),
             pending: VecDeque::new(),
             late_forwards: Tracked::new(LATE_FORWARD_CAPACITY),
+            inbox: Inbox::default(),
+            unacknowledged: None,
             experience,
             deadline: LIVENESS_DEADLINE,
             thread_ownership,
@@ -303,11 +308,12 @@ impl SlackTransport {
             }
         };
         let read_at = UnixMillis::now();
-        let frame =
+        let phase = self.inbox.begin();
+        let mut frame =
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
 
-        let envelope = frame["envelope_id"].as_str();
-        let received = envelope.map_or_else(Span::none, |_| {
+        let envelope = frame["envelope_id"].as_str().map(str::to_owned);
+        let received = envelope.as_ref().map_or_else(Span::none, |_| {
             let first = socket.first_envelope.get_or_insert(read_at);
             let span = receive_span(ChatTransportKind::Slack);
             span.record("slack.connection.first_envelope_unix_ms", first.0);
@@ -324,23 +330,31 @@ impl SlackTransport {
             span
         });
         let observed = self.observe_receipt(&frame, &received);
-        if let Some(envelope) = envelope {
-            let ack = json!({ "envelope_id": envelope }).to_string();
-            self.socket
-                .as_mut()
-                .ok_or(TransportError::Closed)?
-                .stream
-                .send(Message::text(ack))
-                .instrument(received.clone())
-                .await
-                .map_err(|source| TransportError::Request(Box::new(source)))?;
-        }
+        let held = match phase {
+            Phase::Serving => {
+                if let Some(envelope) = envelope {
+                    self.acknowledge(&envelope)
+                        .instrument(received.clone())
+                        .await?;
+                }
+                None
+            }
+            Phase::Stopping => envelope,
+        };
         if frame["type"].as_str() == Some("interactive") {
             if let Some(press) = self.question_press(&frame, &received)? {
-                self.pending
-                    .push_back(TransportEvent::Question(Box::new(press)));
+                match phase {
+                    Phase::Serving => self
+                        .pending
+                        .push_back(TransportEvent::Question(Box::new(press))),
+                    // An open question lives in memory, so its answer can't be read again.
+                    Phase::Stopping => {
+                        received.record("drop.reason", "stopping");
+                    }
+                }
                 return Ok(());
             }
+            self.unacknowledged = held;
             return self
                 .cancel_pressed(&frame)
                 .instrument(received.clone())
@@ -348,7 +362,61 @@ impl SlackTransport {
         }
         self.accept_observed(&frame, &received, observed)
             .instrument(received.clone())
+            .await?;
+        if !self.pending.is_empty() {
+            // Slack repeats its verification token in every payload.
+            if let Some(payload) = frame["payload"].as_object_mut() {
+                payload.remove("token");
+            }
+            self.keep_original(Original::of(&frame, &received).as_ref());
+        }
+        if held.is_some() {
+            self.pending = std::mem::take(&mut self.pending)
+                .into_iter()
+                .map(|event| self.inbox.hold(event))
+                .collect();
+            self.unacknowledged = held;
+        }
+        Ok(())
+    }
+
+    async fn acknowledge(&mut self, envelope: &str) -> Result<(), TransportError> {
+        self.socket
+            .as_mut()
+            .ok_or(TransportError::Closed)?
+            .stream
+            .send(Message::text(
+                json!({ "envelope_id": envelope }).to_string(),
+            ))
             .await
+            .map_err(|source| TransportError::Request(Box::new(source)))
+    }
+
+    fn keep_original(&mut self, original: Option<&Original>) {
+        for event in &mut self.pending {
+            if let TransportEvent::Message(message) | TransportEvent::LateForward(message) = event
+                // A thumbs-up names an answer this process remembers, so the next can't read it.
+                && message.reaction_agent().is_none()
+            {
+                message.originals.extend(original.cloned());
+            }
+        }
+    }
+
+    async fn read_again(&mut self, saved: Saved) {
+        let (original, received) = saved.open(ChatTransportKind::Slack);
+        let read = async {
+            let frame = original.parse::<Value>()?;
+            let observed = self.observe_receipt(&frame, &received);
+            self.accept_observed(&frame, &received, observed)
+                .instrument(received.clone())
+                .await
+        }
+        .await;
+        match read {
+            Ok(()) => self.keep_original(Some(&original)),
+            Err(error) => unreadable(&self.name, &received, &error),
+        }
     }
 
     async fn cancel_pressed(&mut self, frame: &Value) -> Result<(), TransportError> {
@@ -973,6 +1041,7 @@ impl SlackTransport {
             constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
+            originals: Vec::new(),
             tracking,
             asset_overflow: projection.asset_overflow,
             input_refusal: None,
@@ -1064,6 +1133,7 @@ impl SlackTransport {
             constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
+            originals: Vec::new(),
             tracking: Default::default(),
             asset_overflow: file_count > MAX_ATTACHMENTS,
             input_refusal: None,
@@ -1395,12 +1465,35 @@ impl ChatTransport for SlackTransport {
                 if let Some(event) = self.pending.pop_front() {
                     return Ok(event);
                 }
-                if let Err(error) = self.pump().await {
+                let kept = self.inbox.settled().await;
+                let read = match (self.unacknowledged.take(), kept) {
+                    (Some(envelope), Kept::Done) => self.acknowledge(&envelope).await,
+                    (Some(_), Kept::NotSaved) | (None, _) => Ok(()),
+                };
+                self.inbox.finish();
+                let read = match read {
+                    Ok(()) => {
+                        if let Some(saved) = self.inbox.next_saved() {
+                            self.read_again(saved).await;
+                            continue;
+                        }
+                        self.pump().await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = read {
                     self.socket = None;
+                    self.unacknowledged = None;
+                    self.inbox.finish();
                     return Err(error);
                 }
             }
         })
+    }
+
+    fn resume(&mut self, resume: &mut Resume) -> OnStop {
+        self.inbox = resume.inbox(&self.name);
+        OnStop::KeepListening
     }
 
     fn driver(&self) -> Arc<dyn ChatDriver> {

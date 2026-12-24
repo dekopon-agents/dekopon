@@ -69,6 +69,7 @@ pub(crate) struct InboundMessage {
     pub constituents: Vec<tracing::Span>,
     pub earlier: Vec<String>,
     pub waiting: Option<Box<InboundMessage>>,
+    pub originals: Vec<crate::restart::Original>,
     pub tracking: crate::message_status::Tracking,
 }
 
@@ -120,6 +121,20 @@ impl InboundMessage {
             self.slack_room_text = Some(SlackRoomText::WithPreview(std::mem::take(text)));
         }
         self.assets.extend(late.assets);
+        self.originals.extend(late.originals);
+    }
+
+    pub(crate) fn is_restored(&self) -> bool {
+        self.originals
+            .iter()
+            .any(crate::restart::Original::is_restored)
+    }
+
+    pub(crate) fn taken_up(&mut self) {
+        self.originals.clear();
+        if let Some(waiting) = &mut self.waiting {
+            waiting.taken_up();
+        }
     }
 
     pub(crate) fn unheld(&self) {
@@ -320,6 +335,10 @@ pub(crate) enum TransportEvent {
         identity: TransportIdentity,
     },
     Message(Box<InboundMessage>),
+    Unacknowledged(
+        Box<InboundMessage>,
+        tokio::sync::oneshot::Sender<crate::restart::Kept>,
+    ),
     LateForward(Box<InboundMessage>),
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),
@@ -705,6 +724,10 @@ fn remove_ascii_insensitive(text: &str, needle: &str) -> String {
 
 pub(crate) trait ChatTransport: Send {
     fn name(&self) -> &str;
+
+    fn resume(&mut self, _resume: &mut crate::restart::Resume) -> crate::restart::OnStop {
+        crate::restart::OnStop::Close
+    }
 
     fn sibling_driver(&self) -> Option<(String, Arc<dyn ChatDriver>)> {
         None

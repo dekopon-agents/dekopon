@@ -32,6 +32,7 @@ pub use message_status::{LookupError, lookup as message_status};
 mod probe;
 mod progress;
 mod proxy;
+mod restart;
 pub use control::openapi as control_openapi;
 mod pr_subscription;
 mod routes;
@@ -292,15 +293,19 @@ where
     let (sender, receiver) =
         dekopon_concurrency::Queue::backpressure("gateway.inbound", INBOUND_BUFFER);
     let mut readers = JoinSet::new();
+    let (mut resume, mut restart) =
+        restart::Resume::new(restart::Intake::default(), restored.messages);
     let refusal = StartRefusal::for_services(built_transports.len());
     for transport in built_transports {
-        let transport = register_transport(
+        let mut transport = register_transport(
             transport,
             &mut drivers,
             &mut asset_fetchers,
             &mut thread_ownership,
         );
-        readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
+        let on_stop = transport.resume(&mut resume);
+        let reader = readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
+        restart.listeners.add(on_stop, reader);
     }
     for (key, claim) in restored.ownership {
         if let Some(ownership) = key
@@ -446,7 +451,9 @@ where
     let mut terminal = Ok(());
     let stopped = async {
         terminal = supervise_transports(&mut readers, shutdown).await;
-        readers.abort_all();
+        if terminal.is_err() {
+            readers.abort_all();
+        }
     };
     let shutdown_grace = config.shutdown_grace;
     let collector = collection::Collector::new(&config.transports, config.sessions.max_concurrent);
@@ -466,6 +473,7 @@ where
         Arc::new(drivers),
     )
     .with_durable(durable, store_fatal, replay)
+    .with_restart(restart)
     .with_live_calls(Arc::clone(&live_calls))
     .with_reload_owners(
         config_path.to_path_buf(),
@@ -592,6 +600,7 @@ struct RestoredState {
     jobs: Vec<(store::ConversationKey, store::JobRow)>,
     follows: Vec<(follow::FollowHome, store::FollowRow)>,
     ownership: Vec<(store::ConversationKey, transport::ThreadClaim)>,
+    messages: Vec<(store::ConversationKey, store::MessageRow)>,
 }
 
 async fn acquire_store(
@@ -623,6 +632,7 @@ async fn acquire_store(
         jobs: Vec::new(),
         follows: Vec::new(),
         ownership: Vec::new(),
+        messages: Vec::new(),
     };
     let acquired = match persistence {
         store::Persistence::Memory => {
@@ -663,6 +673,7 @@ async fn acquire_store(
             )
             .is_some_and(|(_, route)| route.agent == anchor.agent && route.stores_memory())
     };
+    restored.messages = rows.messages;
     let mut skipped = 0usize;
     for (_, row) in rows.wakes {
         restored.reserved = restored.reserved.max(Some(row.id));

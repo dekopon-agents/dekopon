@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use async_trait::async_trait;
 use axum::{
@@ -22,7 +22,11 @@ use super::{
     webhook::{self, VerifyFailure},
     whatsapp::WhatsappTransport,
 };
-use crate::{config::GithubEvent, gateway::CurrentGeneration};
+use crate::{
+    config::GithubEvent,
+    gateway::CurrentGeneration,
+    restart::{Intake, OnStop, Original, Resume, unreadable},
+};
 
 const CALLBACK: &str = "/webhooks/github";
 const RECENT_DELIVERIES: usize = 1024;
@@ -170,6 +174,7 @@ struct StateData {
     accepted: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
     concurrent: Arc<Semaphore<Refuse>>,
+    intake: Intake,
 }
 
 fn refuse(state: &StateData, reason: Refusal, status: StatusCode) -> Response {
@@ -239,6 +244,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             return refuse(state, Refusal::Signature, StatusCode::UNAUTHORIZED);
         }
     };
+    let _reading = state.intake.begin();
     let Ok(root) = serde_json::from_slice::<Value>(&body) else {
         return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
     };
@@ -253,56 +259,14 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     let Some(entry) = parse(&root, event_kind, &delivery) else {
         return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
     };
-    let Some((owner, repo)) = entry.repository.full_name.as_str().split_once('/') else {
-        return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
-    };
-    let id = u64::from(entry.repository.id);
-    let Ok(subject) = AttestedSubject::github_repository(owner, repo, id) else {
-        return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
-    };
-    let conversation = Conversation {
-        kind: ConversationKind::Thread,
-        container: Some(owner.to_owned()),
-        id: format!("{owner}.{repo}"),
-        thread: Some(entry.thread().to_string()),
-    };
-    if !state
-        .generation
-        .admits_github(&state.name, &conversation, subject.name(), event_kind)
-    {
-        ignored(state, &delivery, "not-listed");
-        return webhook::content_free(StatusCode::OK);
-    }
-    if !eligible(&entry) {
-        ignored(state, &delivery, "action-filtered");
-        return webhook::content_free(StatusCode::OK);
-    }
     let receipt = received.in_scope(|| receive_span(ChatTransportKind::Github));
-    let message = InboundMessage {
-        control_text: None,
-        slack_private_follow: false,
-        slack_room_text: None,
-        trigger_instructions: None,
-        transport: state.name.clone(),
-        transport_kind: ChatTransportKind::Github,
-        subject,
-        conversation,
-        message_id: MessageId::Github(Box::new(GithubBatch::new(entry))),
-        text: String::new(),
-        assets: Vec::new(),
-        asset_overflow: false,
-        input_refusal: None,
-        addressed: Some(true),
-        thread_continuation: None,
-        reply: ReplyTarget::GithubTrace,
-        liveness: None,
-        receive_span: receipt.clone(),
-        received_at: tokio::time::Instant::now(),
-        native_group: None,
-        constituents: Vec::new(),
-        earlier: Vec::new(),
-        waiting: None,
-        tracking: Default::default(),
+    let original = Original::of(&entry, &receipt);
+    let message = match screen(state, entry, original, &receipt) {
+        Screened::Listed(message) => message,
+        Screened::Ignored => return webhook::content_free(StatusCode::OK),
+        Screened::Malformed => {
+            return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
+        }
     };
     let (permit, ticket, receiver) = {
         let mut accepted = state.accepted.lock();
@@ -328,7 +292,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     receipt.record("message.id", &delivery);
     record_conversation(&receipt, &message.conversation);
     // A closed receiver can drop the ticket synchronously, and its Drop reacquires accepted.
-    permit.send(TransportEvent::Delivery(Box::new(message), ticket));
+    permit.send(TransportEvent::Delivery(message, ticket));
     match dekopon_concurrency::wait("github.admission", receiver).await {
         Ok(Acked::Admitted | Acked::Queued | Acked::Ignored) => {
             webhook::content_free(StatusCode::OK)
@@ -337,6 +301,71 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE)
         }
     }
+}
+
+enum Screened {
+    Listed(Box<InboundMessage>),
+    Ignored,
+    Malformed,
+}
+
+fn screen(
+    state: &StateData,
+    entry: TypedGithubEvent,
+    original: Option<Original>,
+    receipt: &tracing::Span,
+) -> Screened {
+    let Some((owner, repo)) = entry.repository.full_name.as_str().split_once('/') else {
+        return Screened::Malformed;
+    };
+    let id = u64::from(entry.repository.id);
+    let Ok(subject) = AttestedSubject::github_repository(owner, repo, id) else {
+        return Screened::Malformed;
+    };
+    let conversation = Conversation {
+        kind: ConversationKind::Thread,
+        container: Some(owner.to_owned()),
+        id: format!("{owner}.{repo}"),
+        thread: Some(entry.thread().to_string()),
+    };
+    if !state
+        .generation
+        .admits_github(&state.name, &conversation, subject.name(), entry.event)
+    {
+        ignored(state, entry.delivery.as_str(), "not-listed");
+        return Screened::Ignored;
+    }
+    if !eligible(&entry) {
+        ignored(state, entry.delivery.as_str(), "action-filtered");
+        return Screened::Ignored;
+    }
+    Screened::Listed(Box::new(InboundMessage {
+        control_text: None,
+        slack_private_follow: false,
+        slack_room_text: None,
+        trigger_instructions: None,
+        transport: state.name.clone(),
+        transport_kind: ChatTransportKind::Github,
+        subject,
+        conversation,
+        message_id: MessageId::Github(Box::new(GithubBatch::new(entry))),
+        text: String::new(),
+        assets: Vec::new(),
+        asset_overflow: false,
+        input_refusal: None,
+        addressed: Some(true),
+        thread_continuation: None,
+        reply: ReplyTarget::GithubTrace,
+        liveness: None,
+        receive_span: receipt.clone(),
+        received_at: tokio::time::Instant::now(),
+        native_group: None,
+        constituents: Vec::new(),
+        earlier: Vec::new(),
+        waiting: None,
+        originals: Vec::from_iter(original),
+        tracking: Default::default(),
+    }))
 }
 
 fn repository_ignore_reason(root: &Value) -> Option<&'static str> {
@@ -497,6 +526,7 @@ pub(crate) struct GithubTransport {
     receiver: dekopon_concurrency::Receiver<TransportEvent>,
     whatsapp: Option<WhatsappTransport>,
     pending_sibling_connect: bool,
+    restored: VecDeque<TransportEvent>,
     server: tokio::task::JoinSet<()>,
 }
 
@@ -553,10 +583,12 @@ impl GithubTransport {
                     "github.concurrency",
                     webhook::MAX_WEBHOOK_CONCURRENCY,
                 )),
+                intake: Intake::default(),
             },
             receiver,
             whatsapp,
             pending_sibling_connect,
+            restored: VecDeque::new(),
             server: tokio::task::JoinSet::new(),
         }
     }
@@ -622,6 +654,9 @@ impl ChatTransport for GithubTransport {
                     });
                 }
             }
+            if let Some(restored) = self.restored.pop_front() {
+                return Ok(restored);
+            }
             if let Some(whatsapp) = &mut self.whatsapp {
                 tokio::select! {
                     event = whatsapp.shared_next() => event,
@@ -635,6 +670,46 @@ impl ChatTransport for GithubTransport {
                 }
             }
         })
+    }
+    // The ids are seen before the listener opens, so a second delivery is never first.
+    fn resume(&mut self, resume: &mut Resume) -> OnStop {
+        self.state.intake = resume.intake().clone();
+        for saved in resume.saved(&self.name) {
+            let (original, received) = saved.open(ChatTransportKind::Github);
+            let entry = match original.parse::<TypedGithubEvent>() {
+                Ok(entry) => entry,
+                Err(error) => {
+                    unreadable(&self.name, &received, &error);
+                    continue;
+                }
+            };
+            let delivery = entry.delivery.as_str().to_owned();
+            if !self.state.accepted.lock().insert(delivery.clone()) {
+                continue;
+            }
+            match screen(&self.state, entry, Some(original), &received) {
+                Screened::Listed(message) => {
+                    received.record("message.id", &delivery);
+                    record_conversation(&received, &message.conversation);
+                    self.restored.push_back(TransportEvent::Delivery(
+                        message,
+                        AdmissionTicket {
+                            delivery,
+                            accepted: None,
+                            reply: None,
+                        },
+                    ));
+                }
+                Screened::Ignored => {}
+                Screened::Malformed => {
+                    unreadable(&self.name, &received, &TransportError::Response);
+                }
+            }
+        }
+        if let Some(whatsapp) = &mut self.whatsapp {
+            whatsapp.read_saved(resume);
+        }
+        OnStop::KeepListening
     }
     fn driver(&self) -> Arc<dyn ChatDriver> {
         Arc::new(GithubDriver)
@@ -684,6 +759,7 @@ pub(crate) mod tests {
                     RefusalLog::default(),
                 )),
                 concurrent: Arc::new(Semaphore::refusing("github.concurrency", 1)),
+                intake: Intake::default(),
             },
             receiver,
         )

@@ -286,6 +286,7 @@ impl SlackTransport {
                 constituents: Vec::new(),
                 earlier: Vec::new(),
                 waiting: None,
+                originals: Vec::new(),
                 tracking: Default::default(),
             })));
         Ok(())

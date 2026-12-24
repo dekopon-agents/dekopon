@@ -10,9 +10,14 @@ use std::{
 
 const WAIT: Duration = Duration::from_secs(30);
 
+enum Stored {
+    Reset(Vec<Value>),
+    Kept,
+}
+
 pub(super) struct Settings {
     address: SocketAddr,
-    rows: Vec<Value>,
+    stored: Stored,
     api: Option<String>,
 }
 
@@ -21,7 +26,7 @@ impl Settings {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         Self {
             address: listener.local_addr().unwrap(),
-            rows,
+            stored: Stored::Reset(rows),
             api,
         }
     }
@@ -59,7 +64,10 @@ permit(principal == Dekopon::Principal::"team", action == Dekopon::Action::"gh.p
     }
 
     pub(super) fn configure_gateway(&self, directory: &Path, config: &mut Value) {
-        configure_wakes(directory, &self.rows, config);
+        match &self.stored {
+            Stored::Reset(rows) => configure_wakes(directory, rows, config),
+            Stored::Kept => drop(configure_store(directory, config)),
+        }
         config["transports"].as_array_mut().unwrap().push(
             json!({"name":"github","kind":"githubWebhook","bind":self.address,"secretEnv":"PATH"}),
         );
@@ -86,9 +94,19 @@ async fn boot_subscriptions_with(
     settings: Settings,
     timing: Timing,
 ) -> Fixture {
+    boot_subscriptions_in(temporary(), chat, responses, settings, timing).await
+}
+
+async fn boot_subscriptions_in(
+    directory: tempfile::TempDir,
+    chat: &Fauxlack,
+    responses: Vec<Value>,
+    settings: Settings,
+    timing: Timing,
+) -> Fixture {
     let address = settings.address;
     let fixture = boot_with(
-        temporary(),
+        directory,
         responses,
         "plain",
         true,
@@ -458,4 +476,83 @@ async fn a_quiet_review_that_also_ran_another_effect_cannot_decline() {
     assert_review_requests(&api);
     fixture.shutdown().await;
     api.join();
+}
+
+async fn wait_gateway(audit: &Audit, event: &str) {
+    tokio::time::timeout(WAIT, async {
+        while audit
+            .capture
+            .events_where("dekopon_gatewayd", &[("event", event)])
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the gateway logs {event}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_delivered_while_the_gateway_stops_wakes_its_agent_after_the_restart() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let hold = ModelHold::new();
+    let settings = Settings::new(Vec::new(), None);
+    let address = settings.address;
+    let fixture = boot_subscriptions_with(
+        &chat,
+        vec![final_answer("The first event.")],
+        settings,
+        Timing {
+            model_hold: Some(hold.clone()),
+            ..Timing::default()
+        },
+    )
+    .await;
+    deliver(address, "widget", "opened", "before-the-stop").await;
+    hold.wait_until_entered().await;
+    let requests = Arc::clone(&fixture.model_requests);
+    let stopped = tokio::spawn(fixture.shutdown());
+    wait_gateway(&audit, "gateway_stopping").await;
+    deliver(address, "widget", "synchronize", "during-the-stop").await;
+    hold.release();
+    let directory = stopped.await.expect("the first gateway stops");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let counted = |event: &str| {
+        let logged = audit
+            .capture
+            .events_where("dekopon_gatewayd", &[("event", event)]);
+        assert_eq!(logged.len(), 1);
+        logged[0].field("message.count").map(str::to_owned)
+    };
+    assert_eq!(counted("gateway_messages_saved").as_deref(), Some("1"));
+
+    let settings = Settings {
+        address,
+        stored: Stored::Kept,
+        api: None,
+    };
+    let fixture = boot_subscriptions_in(
+        directory,
+        &chat,
+        vec![final_answer("The saved event.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while fixture.model_requests.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the saved event starts a turn");
+    assert_eq!(counted("gateway_messages_resumed").as_deref(), Some("1"));
+    assert!(
+        fixture
+            .prompt(0)
+            .iter()
+            .any(|(_, text)| text.contains("during-the-stop"))
+    );
+    fixture.shutdown().await;
 }

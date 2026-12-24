@@ -2185,6 +2185,26 @@ pub(crate) fn session_status_renewal(
     }
 }
 
+pub(crate) async fn show_status(
+    driver: &dyn ChatDriver,
+    settings: &LivenessSettings,
+    target: &LivenessTarget,
+    status: Status,
+) {
+    if settings.mode == LivenessMode::Native
+        && let Some(native) = native_status(driver, settings)
+        && let Err(failure) = bounded(native.set(target, status)).await
+    {
+        tracing::debug!(
+            event = "gateway_progress_rendered",
+            primitive = "status",
+            outcome = "error",
+            category = failure.category(),
+            "gateway.progress.rendered"
+        );
+    }
+}
+
 fn native_status<'a>(
     driver: &'a dyn ChatDriver,
     settings: &LivenessSettings,

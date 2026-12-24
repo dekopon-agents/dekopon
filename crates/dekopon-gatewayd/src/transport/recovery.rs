@@ -183,6 +183,10 @@ impl ChatTransport for RecoveringTransport {
         self.inner.name()
     }
 
+    fn resume(&mut self, resume: &mut crate::restart::Resume) -> crate::restart::OnStop {
+        self.inner.resume(resume)
+    }
+
     fn sibling_driver(&self) -> Option<(String, Arc<dyn ChatDriver>)> {
         self.inner.sibling_driver()
     }

@@ -30,8 +30,8 @@ pub use record::ConversationKey;
 use record::RecordVersion;
 pub(crate) use record::Snapshot;
 pub(crate) use record::{
-    AnchorRow, Change, CheckOutput, CheckState, FollowRow, JobRow, PendingDelivery, RepeatCheck,
-    RepeatRow, WakeRow, WakeRowKind, WatchRow,
+    AnchorRow, Change, CheckOutput, CheckState, FollowRow, JobRow, MessageRow, PendingDelivery,
+    RepeatCheck, RepeatRow, SavedId, WakeRow, WakeRowKind, WatchRow,
 };
 pub use schema::SchemaVersion;
 use schema::{STEPS, Step};
@@ -217,6 +217,7 @@ pub(crate) struct Restored {
     pub(crate) follows: Vec<(Option<ConversationKey>, FollowRow)>,
     pub(crate) ownership: Vec<(ConversationKey, ThreadClaim)>,
     pub(crate) interrupted_jobs: Vec<(ConversationKey, JobRow)>,
+    pub(crate) messages: Vec<(ConversationKey, MessageRow)>,
 }
 
 pub(crate) struct BootReport {
@@ -357,13 +358,17 @@ impl DurableStore {
             follows: Vec::new(),
             ownership: Vec::new(),
             interrupted_jobs: Vec::new(),
+            messages: Vec::new(),
         };
         let records = read_records(&transaction)?;
+        let mut expired_messages = 0;
         for (key, stored) in records {
             let mut snapshot = stored.map_err(|()| StoreError::Corrupt {
                 conversation: key.clone(),
             })?;
-            if snapshot.expire(now_ms, retention_ms) {
+            let expired = snapshot.expire_messages(now_ms);
+            expired_messages += expired;
+            if snapshot.expire(now_ms, retention_ms) || expired > 0 {
                 write_record(&transaction, &key, &snapshot, now_ms)?;
             }
             for wake in snapshot.wakes {
@@ -377,6 +382,9 @@ impl DurableStore {
             }
             for job in snapshot.jobs {
                 restored.interrupted_jobs.push((key.clone(), job));
+            }
+            for message in snapshot.messages {
+                restored.messages.push((key.clone(), message));
             }
         }
         transaction.execute(
@@ -396,6 +404,13 @@ impl DurableStore {
             }
         }
         transaction.commit()?;
+        if expired_messages > 0 {
+            dekopon_core::warn_event!(
+                event: "gateway_messages_dropped",
+                class: "expired",
+                message.count = expired_messages
+            );
+        }
         Ok(restored)
     }
 

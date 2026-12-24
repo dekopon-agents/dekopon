@@ -27,11 +27,13 @@ use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind}
 use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::{StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tracing::{Instrument as _, Span};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{LivenessMode, LivenessSettings},
+    restart::{Intake, Kept, OnStop, Original, Phase, Reading, Resume, settled, unreadable},
     transport::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
         LivenessTarget, MediaRefusal, MessageId, OutboundReply, RateLimitRetry, ReplyTarget,
@@ -81,6 +83,7 @@ struct WebhookState {
     refusals: Arc<Mutex<RefusalLog>>,
     queue_capacity: Arc<Semaphore<Refuse>>,
     concurrency: Arc<Semaphore<Refuse>>,
+    intake: Intake,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,7 +167,9 @@ fn refuse(state: &WebhookState, refusal: Refusal, status: StatusCode) -> Respons
 
 struct QueuedDelivery {
     messages: VecDeque<InboundMessage>,
-    _capacity: Permit,
+    unacknowledged: VecDeque<oneshot::Sender<Kept>>,
+    _capacity: Option<Permit>,
+    _reading: Option<Reading>,
 }
 
 impl WhatsappTransport {
@@ -221,12 +226,45 @@ impl WhatsappTransport {
                     "whatsapp.concurrency",
                     MAX_WEBHOOK_CONCURRENCY,
                 )),
+                intake: Intake::default(),
             },
             receiver,
             pending: VecDeque::new(),
             driver,
             server: tokio::task::JoinSet::new(),
         })
+    }
+
+    // The ids are seen before the listener opens, so a second delivery is never first.
+    pub(super) fn read_saved(&mut self, resume: &mut Resume) {
+        self.state.intake = resume.intake().clone();
+        for saved in resume.saved(&self.name) {
+            let (original, received) = saved.open(ChatTransportKind::Whatsapp);
+            let read = original.parse::<Value>().and_then(|root| {
+                parse_delivery(&self.state, &root, &received).map_err(|()| TransportError::Response)
+            });
+            let messages = match read {
+                Ok(messages) => messages,
+                Err(error) => {
+                    unreadable(&self.name, &received, &error);
+                    continue;
+                }
+            };
+            let mut seen = self.state.seen.lock();
+            self.pending.push_back(QueuedDelivery {
+                messages: messages
+                    .into_iter()
+                    .filter(|message| seen.insert(message.message_id.to_string()))
+                    .map(|mut message| {
+                        message.originals = vec![original.clone()];
+                        message
+                    })
+                    .collect(),
+                unacknowledged: VecDeque::new(),
+                _capacity: None,
+                _reading: None,
+            });
+        }
     }
 
     pub(super) fn router(&self) -> Router {
@@ -256,7 +294,11 @@ async fn next_delivery(
     loop {
         if let Some(delivery) = pending.front_mut() {
             if let Some(message) = delivery.messages.pop_front() {
-                return Ok(TransportEvent::Message(Box::new(message)));
+                let message = Box::new(message);
+                return Ok(match delivery.unacknowledged.pop_front() {
+                    Some(kept) => TransportEvent::Unacknowledged(message, kept),
+                    None => TransportEvent::Message(message),
+                });
             }
             pending.pop_front();
             continue;
@@ -303,6 +345,11 @@ impl ChatTransport for WhatsappTransport {
                 }
             }
         })
+    }
+
+    fn resume(&mut self, resume: &mut Resume) -> OnStop {
+        self.read_saved(resume);
+        OnStop::KeepListening
     }
 
     fn asset_fetcher(&self) -> Option<Arc<dyn AssetFetcher>> {
@@ -380,38 +427,72 @@ async fn process_webhook(
         Ok(value) => value,
         Err(_) => return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST),
     };
+    let reading = state.intake.begin();
     let mut messages = match parse_delivery(state, &value, received) {
         Ok(messages) => messages,
         Err(()) => return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST),
     };
-    let mut seen = state.seen.lock();
-    let mut batch_ids = HashSet::new();
-    messages.retain(|message| {
-        let id = message.message_id.to_string();
-        let fresh = !seen.contains(&id) && batch_ids.insert(id);
-        if !fresh {
-            message.receive_span.record("drop.reason", "duplicate");
+    let (ids, unsettled) = {
+        let mut seen = state.seen.lock();
+        let mut batch_ids = HashSet::new();
+        messages.retain(|message| {
+            let id = message.message_id.to_string();
+            let fresh = !seen.contains(&id) && batch_ids.insert(id);
+            if !fresh {
+                message.receive_span.record("drop.reason", "duplicate");
+            }
+            fresh
+        });
+        if messages.is_empty() {
+            return content_free(StatusCode::OK);
         }
-        fresh
-    });
-    if messages.is_empty() {
-        return content_free(StatusCode::OK);
-    }
-    let permit_count = u32::try_from(messages.len()).expect("delivery bound fits u32");
-    let Ok(capacity) = state.queue_capacity.try_acquire_many(permit_count) else {
-        return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
+        let permit_count = u32::try_from(messages.len()).expect("delivery bound fits u32");
+        let Ok(capacity) = state.queue_capacity.try_acquire_many(permit_count) else {
+            return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let Ok(sender_permit) = state.sender.try_reserve() else {
+            return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let ids: Vec<_> = messages
+            .iter()
+            .map(|message| message.message_id.to_string())
+            .collect();
+        match reading.phase() {
+            Phase::Serving => {
+                for id in ids {
+                    seen.insert(id);
+                }
+                sender_permit.send(QueuedDelivery {
+                    messages: messages.into(),
+                    unacknowledged: VecDeque::new(),
+                    _capacity: Some(capacity),
+                    _reading: Some(reading),
+                });
+                return content_free(StatusCode::OK);
+            }
+            Phase::Stopping => {
+                let (unacknowledged, unsettled) =
+                    messages.iter().map(|_| oneshot::channel()).unzip();
+                sender_permit.send(QueuedDelivery {
+                    messages: messages.into(),
+                    unacknowledged,
+                    _capacity: Some(capacity),
+                    _reading: None,
+                });
+                (ids, unsettled)
+            }
+        }
     };
-    let Ok(sender_permit) = state.sender.try_reserve() else {
-        return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
-    };
-    for message in &messages {
-        seen.insert(message.message_id.to_string());
+    match settled(unsettled).await {
+        Kept::Done => {
+            let mut seen = state.seen.lock();
+            for id in ids {
+                seen.insert(id);
+            }
+            content_free(StatusCode::OK)
+        }
+        Kept::NotSaved => refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE),
     }
-    sender_permit.send(QueuedDelivery {
-        messages: messages.into(),
-        _capacity: capacity,
-    });
-    content_free(StatusCode::OK)
 }
 
 const UNKNOWN: &str = "unknown";
@@ -696,6 +777,7 @@ fn parse_delivery(
                         reason.trace_reason(),
                     ),
                 };
+                let original = Original::of(&delivery_of(state, value, sender, message), &receipt);
                 receipt.record("whatsapp.message.type", message_type);
                 receipt.record("whatsapp.message.declared_mime", declared_mime);
                 receipt.record("whatsapp.message.disposition_reason", reason);
@@ -726,6 +808,7 @@ fn parse_delivery(
                     constituents: Vec::new(),
                     earlier: Vec::new(),
                     waiting: None,
+                    originals: Vec::from_iter(original),
                     tracking: Default::default(),
                     asset_overflow: false,
                     input_refusal: refusal,
@@ -734,6 +817,21 @@ fn parse_delivery(
         }
     }
     Ok(accepted)
+}
+
+fn delivery_of(state: &WebhookState, value: &Value, sender: &str, message: &Value) -> Value {
+    json!({
+        "object": "whatsapp_business_account",
+        "entry": [{ "id": state.waba_id, "changes": [{
+            "field": "messages",
+            "value": {
+                "messaging_product": "whatsapp",
+                "metadata": value["metadata"],
+                "contacts": [{ "wa_id": sender }],
+                "messages": [message],
+            },
+        }] }],
+    })
 }
 
 fn digits_only(value: &str) -> String {
@@ -1109,6 +1207,7 @@ mod tests {
                     MAX_QUEUED_MESSAGES,
                 )),
                 concurrency: Arc::new(Semaphore::refusing("whatsapp.concurrency", 1)),
+                intake: Intake::default(),
             },
             receiver,
         )

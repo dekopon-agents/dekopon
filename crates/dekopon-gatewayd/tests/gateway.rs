@@ -2523,7 +2523,7 @@ mod fauxlack;
 mod subscriptions;
 
 #[cfg(feature = "fauxlack")]
-fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
+fn configure_store(directory: &Path, config: &mut Value) -> PathBuf {
     let state = directory.join("state");
     config["sessions"]["wakes"] = json!({});
     config["sessions"]["durable"] = json!({"path": state.join("state.sqlite")});
@@ -2532,6 +2532,11 @@ fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
     for route in config["routes"].as_array_mut().unwrap() {
         route["memory"] = json!({"mode": "persistent", "summaries": "off"});
     }
+    state
+}
+
+fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
+    let state = configure_store(directory, config);
     fs::create_dir_all(&state).unwrap();
     for name in [
         "state.sqlite",
