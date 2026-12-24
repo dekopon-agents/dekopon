@@ -2842,6 +2842,11 @@ async fn run_admitted(
     if !outcome.is_answer() {
         questions.tell_unanswered();
     }
+    for removal in receipts.settle(delivery).await {
+        if answer(driver, &message, &removal).await {
+            reply_delivered(outcome);
+        }
+    }
     let span = tracing::Span::current();
     let given_back = match message.waiting.take() {
         Some(waiting) if outcome == MessageOutcome::Unauthorized => Some(waiting),
@@ -2871,7 +2876,6 @@ async fn run_admitted(
         span.record("otel.status_code", "error");
         span.record("error.type", span_failure.or(failure));
     }
-    receipts.settle(delivery).await;
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
     if let Some(waiting) = given_back {
@@ -3351,9 +3355,10 @@ async fn session_turn(
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
     let is_space_wake = crate::wake::space_wake(message);
     let repeating_check = match message.message_id.wake_origin() {
-        Some(crate::wake::WakeOrigin::Repeat) => true,
+        Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
         Some(
             crate::wake::WakeOrigin::Scheduled
+            | crate::wake::WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed))
             | crate::wake::WakeOrigin::Subscription
             | crate::wake::WakeOrigin::Digest(_),
         )
@@ -3368,7 +3373,7 @@ async fn session_turn(
         Some(
             crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
             | crate::wake::WakeOrigin::Scheduled
-            | crate::wake::WakeOrigin::Repeat
+            | crate::wake::WakeOrigin::Repeat(_)
             | crate::wake::WakeOrigin::Subscription,
         )
         | None => false,
@@ -3437,11 +3442,23 @@ async fn session_turn(
             refusal,
         )))) => {
             revoke_thread_ownership(runner, message).await;
-            let quiet = message.trigger_instructions.is_some()
-                && match &refusal {
-                    SessionRefusal::UnmappedSubject | SessionRefusal::AgentDenied { .. } => true,
-                    SessionRefusal::Other => false,
-                };
+            let lost_access = match &refusal {
+                SessionRefusal::UnmappedSubject | SessionRefusal::AgentDenied { .. } => true,
+                SessionRefusal::Other => false,
+            };
+            let refused = || Ended {
+                delivery: if lost_access {
+                    DeliveryDisposition::Refused
+                } else {
+                    DeliveryDisposition::Handled
+                },
+                ..MessageOutcome::Unauthorized.into()
+            };
+            let repeats = message
+                .message_id
+                .wake_origin()
+                .is_some_and(crate::wake::WakeOrigin::repeats);
+            let quiet = lost_access && (repeats || message.trigger_instructions.is_some());
             let reply = match refusal {
                 SessionRefusal::UnmappedSubject => {
                     tracing::info!(
@@ -3468,14 +3485,14 @@ async fn session_turn(
                     );
                     if shared_room {
                         slack_history::record_refusal(runner, route, &key, message, None).await;
-                        return MessageOutcome::Unauthorized.into();
+                        return refused();
                     }
                     if !quiet && !runner.gate.stranger_reply() {
-                        return MessageOutcome::Unauthorized.into();
+                        return refused();
                     }
                     match route.indicators.get(&message.conversation.kind) {
                         Some(resolved) => match &resolved.strangers {
-                            StrangerReply::Silent => return MessageOutcome::Unauthorized.into(),
+                            StrangerReply::Silent => return refused(),
                             StrangerReply::Reply(text) => text.clone(),
                         },
                         None => DEFAULT_STRANGER_REPLY.to_owned(),
@@ -3530,7 +3547,7 @@ async fn session_turn(
             if !is_follow && !is_space_wake && !quiet && answer(driver, message, &reply).await {
                 reply_delivered(MessageOutcome::Unauthorized);
             }
-            return MessageOutcome::Unauthorized.into();
+            return refused();
         }
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::Remote {
             code, ..
@@ -3578,6 +3595,11 @@ async fn session_turn(
         .with_work_sink(left_work.sink());
     let leg = if matches!(message.message_id, MessageId::Wake { .. }) {
         let threads = runner.shell_threads.clone();
+        let delivery = if leg.granted().is_empty() {
+            DeliveryDisposition::Refused
+        } else {
+            DeliveryDisposition::Handled
+        };
         let leg = leg.with_cancel_signal(cancellation.signal());
         let authorize = move || {
             let tree = dekopon_process::TreeContext::new(
@@ -3614,7 +3636,10 @@ async fn session_turn(
                     reason = "wake-delivery-not-authorized",
                     "gateway.session.rejected"
                 );
-                return MessageOutcome::Unauthorized.into();
+                return Ended {
+                    delivery,
+                    ..MessageOutcome::Unauthorized.into()
+                };
             }
             Err(error) => {
                 dekopon_core::error_event!(
@@ -4450,7 +4475,7 @@ async fn session_turn(
             .is_some_and(|origin| match origin {
                 crate::wake::WakeOrigin::Subscription => true,
                 crate::wake::WakeOrigin::Scheduled
-                | crate::wake::WakeOrigin::Repeat
+                | crate::wake::WakeOrigin::Repeat(_)
                 | crate::wake::WakeOrigin::Digest(_) => false,
             });
     let wakes = runner
@@ -5494,10 +5519,15 @@ async fn session_turn(
             )
         }
         Err(error) => {
+            let upstream = error.upstream();
             dekopon_core::error_event!(
                 event: "gateway_session_failed",
                 class: error.category(),
-                error: error
+                error: error,
+                model.upstream = upstream.provider,
+                model.upstream_code = upstream.code,
+                provider.code = upstream.router_code,
+                provider.error_type = upstream.error_type
             );
             let terminal = match error {
                 SessionError::Model(InferenceError::OverBudget(_)) => {
@@ -6598,6 +6628,17 @@ impl SessionError {
             Self::Model(error) | Self::Prompt(PromptError::Model(error)) => error.kind().as_str(),
             Self::ModelCredential(_) => "model-credential",
             Self::Prompt(error) => error.telemetry_kind(),
+        }
+    }
+
+    fn upstream(&self) -> dekopon_model::error::UpstreamFields<'_> {
+        match self {
+            Self::Model(error) | Self::Prompt(PromptError::Model(error)) => error.upstream(),
+            Self::BrokerClient(_)
+            | Self::BrokerLeg(_)
+            | Self::TransportId(_)
+            | Self::ModelCredential(_)
+            | Self::Prompt(_) => Default::default(),
         }
     }
 }

@@ -235,7 +235,7 @@ async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) 
     );
     assert_eq!(
         fixture.tool_result("follow"),
-        "Following dekopon-agents/dekopon#780 for 1209600 seconds, or until it closes. `wake subscriptions cancel 1` stops it.\n\
+        "Following dekopon-agents/dekopon#780 for 14days, or until it closes. `wake subscriptions cancel 1` stops it.\n\
          You'll wake here when GitHub reports a finished run on its current commit. A run that had already finished doesn't wake you, so look once now: gh pr checks 780 -R dekopon-agents/dekopon\n\
          [exit code: 0]"
     );

@@ -1608,9 +1608,14 @@ impl Gateway {
                 wake.id = %id
             )
         });
+        let driver = self.drivers.get(&message.transport).cloned();
         sessions.spawn(
             async move {
-                drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
+                let settled =
+                    offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await;
+                if let (Ok(Ok(Some(removal))), Some(driver)) = (settled, driver) {
+                    session::answer_outside_session(&driver, &message, &removal).await;
+                }
             }
             .instrument(receipt),
         );

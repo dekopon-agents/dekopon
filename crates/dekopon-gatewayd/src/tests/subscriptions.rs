@@ -60,7 +60,7 @@ fn report(news: News) -> PullRequestReport {
     }
 }
 
-fn finished(id: u64, attempt: i64) -> PullRequestReport {
+pub(super) fn finished(id: u64, attempt: i64) -> PullRequestReport {
     report(News::RunFinished(FinishedRun {
         run: RunAttempt {
             id: id.try_into().unwrap(),

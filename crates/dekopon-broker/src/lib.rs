@@ -28,7 +28,7 @@ use std::{
 };
 
 mod access;
-pub use access::{SessionAccess, ToolAccess};
+pub use access::{ClosedLogins, LoginProblem, SessionAccess, ToolAccess};
 pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod credentials;
 mod egress;
