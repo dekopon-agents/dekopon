@@ -1880,7 +1880,7 @@ impl<'a> TurnStream<'a> {
         self.text.push(&delta);
         if self.text.len() > STREAMED_TEXT_BOUND_BYTES {
             if let Some(progress) = self.progress {
-                progress.text_overflow(self.turn, &self.text);
+                progress.text_overflow(self.turn, &delta, &self.text);
             }
             return;
         }
@@ -3232,12 +3232,19 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         events: Mutex<Vec<ProgressEvent>>,
-        overflow: Mutex<Vec<(u32, usize)>>,
+        overflow: Mutex<Vec<(u32, usize, usize)>>,
     }
 
     impl ProgressSink for RecordingSink {
-        fn text_overflow(&self, turn: u32, cumulative: &dekopon_model::ModelText) {
-            self.overflow.lock().push((turn, cumulative.len()));
+        fn text_overflow(
+            &self,
+            turn: u32,
+            delta: &dekopon_model::ModelText,
+            cumulative: &dekopon_model::ModelText,
+        ) {
+            self.overflow
+                .lock()
+                .push((turn, delta.len(), cumulative.len()));
         }
 
         fn emit(&self, event: ProgressEvent) {
@@ -4043,7 +4050,10 @@ mod tests {
             vec![half, half * 2],
             "the fragment that would carry the text past the bound is not forwarded"
         );
-        assert_eq!(*sink.overflow.lock(), [(1, half * 3), (1, half * 3 + 3)]);
+        assert_eq!(
+            *sink.overflow.lock(),
+            [(1, half, half * 3), (1, 3, half * 3 + 3)]
+        );
         assert_eq!(
             outcome.answer, "delivered whole",
             "the answer is the turn's, not what the surface was shown"

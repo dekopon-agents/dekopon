@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tokio::time::Instant;
+use thiserror::Error;
+use tokio::{
+    sync::{mpsc::error::TrySendError, oneshot},
+    time::Instant,
+};
 
 use super::{
     DEFAULT_PROGRESS_COOLDOWN, PROGRESS_MAX_CHARS, SlackReplier, Tables, TextPosts, answer_blocks,
@@ -22,6 +26,31 @@ pub(crate) enum StreamFailure {
     Closed,
     MayHaveLanded(TransportError),
     Refused(TransportError),
+}
+
+pub(super) struct ReaderStop {
+    pub(super) user_id: String,
+    pub(super) conversation_id: String,
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum StopNotPassedOn {
+    #[error("the target is not a Slack thread")]
+    OtherChat,
+    #[error("too many Stops are waiting")]
+    Full,
+    #[error("the connection is gone")]
+    Closed,
+}
+
+impl StopNotPassedOn {
+    pub(crate) const fn category(&self) -> &'static str {
+        match self {
+            Self::OtherChat => "other-chat",
+            Self::Full => "full",
+            Self::Closed => "closed",
+        }
+    }
 }
 
 impl StreamFailure {
@@ -108,7 +137,9 @@ impl SlackReplier {
         if self.shows_working(message) {
             body["session_status"] = json!("processing");
         }
-        self.stream_call("chat.stopStream", &body).await.map(|_| ())
+        self.patient_call("chat.stopStream", &body)
+            .await
+            .map(|_| ())
     }
 
     pub(crate) fn fits_one_message(&self, reply: &OutboundReply) -> bool {
@@ -135,7 +166,7 @@ impl SlackReplier {
             footer_uuid,
         )
         .map_err(StreamFailure::Refused)?;
-        self.stream_call("chat.update", &body).await.map(|_| ())
+        self.patient_call("chat.update", &body).await.map(|_| ())
     }
 
     pub(crate) fn remember_streamed(&self, message: &MessageRef, reply: &OutboundReply) {
@@ -155,9 +186,11 @@ impl SlackReplier {
         }
     }
 
-    // Returns once the message is gone, or as soon as Slack asks for a wait that the removal then
-    // sits out on its own.
-    pub(crate) async fn withdraw_stream(&self, message: &MessageRef) -> Result<(), TransportError> {
+    // The removal goes on by itself, and the receiver says when it is over.
+    pub(crate) fn withdraw_stream(
+        &self,
+        message: &MessageRef,
+    ) -> Result<oneshot::Receiver<Result<(), TransportError>>, TransportError> {
         let body = message_body(message)?;
         let mut still_working = body.clone();
         still_working["session_status"] = json!("processing");
@@ -170,13 +203,47 @@ impl SlackReplier {
                 key: working_key(&message.target)?,
             },
         };
-        self.removals.withdraw(&self.pauses, removal).await;
-        Ok(())
+        Ok(self.removals.withdraw(&self.pauses, removal))
+    }
+
+    // Slack takes the Stop inside a stream itself, and only its next answer to a call says so.
+    pub(crate) fn reader_stopped(&self, target: &LivenessTarget) -> Result<(), StopNotPassedOn> {
+        let LivenessTarget::Slack {
+            initiator_user_id,
+            conversation_id,
+            ..
+        } = target
+        else {
+            return Err(StopNotPassedOn::OtherChat);
+        };
+        self.reader_stops
+            .try_send(ReaderStop {
+                user_id: initiator_user_id.clone(),
+                conversation_id: conversation_id.clone(),
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => StopNotPassedOn::Full,
+                TrySendError::Closed(_) => StopNotPassedOn::Closed,
+            })
     }
 
     fn shows_working(&self, message: &MessageRef) -> bool {
         working_key(&message.target)
             .is_ok_and(|key| self.working_threads.lock().get(&key).is_some())
+    }
+
+    // The end of an answer waits out a 429, since a second message would show the text twice.
+    async fn patient_call(&self, method: &str, body: &Value) -> Result<Value, StreamFailure> {
+        let mut again = true;
+        loop {
+            while let Some(until) = self.paused_until(method) {
+                tokio::time::sleep_until(until).await;
+            }
+            match self.stream_call(method, body).await {
+                Err(StreamFailure::Held(_)) if again => again = false,
+                called => return called,
+            }
+        }
     }
 
     async fn stream_call(&self, method: &str, body: &Value) -> Result<Value, StreamFailure> {

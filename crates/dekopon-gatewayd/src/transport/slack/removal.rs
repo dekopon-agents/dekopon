@@ -167,8 +167,7 @@ pub(super) struct StreamRemoval {
 }
 
 impl StreamRemoval {
-    async fn run(self, pauses: Arc<Pauses>, waiting: oneshot::Sender<()>) {
-        let mut waiting = Some(waiting);
+    async fn run(self, pauses: Arc<Pauses>) -> Result<(), TransportError> {
         let stop = || {
             if self.working.shown.lock().get(&self.working.key).is_some() {
                 &self.stop_working
@@ -176,22 +175,24 @@ impl StreamRemoval {
                 &self.stop
             }
         };
-        if let Err(error) = twice(&pauses, "chat.stopStream", stop, &mut waiting).await {
+        if let Err(error) = twice(&pauses, "chat.stopStream", stop).await {
             tracing::debug!(
                 event = "gateway_slack_stream_stop_failed",
                 category = error.category(),
                 "gateway.slack.stream.stop.failed"
             );
         }
-        if let Err(error) = twice(&pauses, "chat.delete", || &self.delete, &mut waiting).await
-            && !already_gone(&error)
-        {
-            dekopon_core::warn_event!(
-                event: "gateway_slack_mark_left",
-                class: error.category(),
-                error: &error,
-                slack.method = "chat.delete"
-            );
+        match twice(&pauses, "chat.delete", || &self.delete).await {
+            Err(error) if !already_gone(&error) => {
+                dekopon_core::warn_event!(
+                    event: "gateway_slack_mark_left",
+                    class: error.category(),
+                    error: &error,
+                    slack.method = "chat.delete"
+                );
+                Err(error)
+            }
+            Ok(()) | Err(_) => Ok(()),
         }
     }
 }
@@ -200,13 +201,10 @@ async fn twice<'a>(
     pauses: &Pauses,
     method: &'static str,
     request: impl Fn() -> &'a RequestBuilder,
-    waiting: &mut Option<oneshot::Sender<()>>,
 ) -> Result<(), TransportError> {
     let mut again = true;
     loop {
         while let Some(until) = pauses.until(method) {
-            // Dropping it lets the turn go on while this waits.
-            waiting.take();
             tokio::time::sleep_until(until).await;
         }
         let request = request().try_clone().ok_or(TransportError::Response)?;
@@ -267,14 +265,25 @@ impl Removals {
         called.map(|_| ())
     }
 
-    pub(super) async fn withdraw(&self, pauses: &Arc<Pauses>, removal: StreamRemoval) {
-        let (waiting, done) = oneshot::channel();
+    pub(super) fn withdraw(
+        &self,
+        pauses: &Arc<Pauses>,
+        removal: StreamRemoval,
+    ) -> oneshot::Receiver<Result<(), TransportError>> {
+        let (removed, done) = oneshot::channel();
         let span = tracing::info_span!(parent: None, "slack.stream_removal");
         join_trace(&span, dekopon_telemetry::current_trace_context());
-        let run = removal.run(Arc::clone(pauses), waiting).instrument(span);
-        self.spawn("chat.delete", run, &Handle::current());
-        // It ends by dropping its sender, whether it is over or has to wait.
-        done.await.unwrap_or_default();
+        let run = removal.run(Arc::clone(pauses));
+        let run = async move {
+            if removed.send(run.await).is_err() {
+                tracing::debug!(
+                    event = "gateway_slack_stream_removal_unobserved",
+                    "gateway.slack.stream.removal.unobserved"
+                );
+            }
+        };
+        self.spawn("chat.delete", run.instrument(span), &Handle::current());
+        done
     }
 
     fn spawn(

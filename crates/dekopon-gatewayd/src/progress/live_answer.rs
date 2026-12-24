@@ -1,11 +1,13 @@
 use std::time::Duration;
 
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
 
-use super::policy::{CALL_DEADLINE, Finalizing};
+use super::policy::Finalizing;
 use crate::transport::{
-    LivenessTarget, MessageRef, OutboundReply, ProgressMessage, StreamedText, TransportError,
-    deadline::within,
+    LivenessTarget, MessageRef, OutboundReply, StreamedText, TransportError,
     slack::{STREAM_MAX_CHARS, SlackReplier, StreamFailure},
 };
 
@@ -49,9 +51,12 @@ pub(super) enum Finished {
     Whole,
 }
 
+type Leaving = oneshot::Receiver<Result<(), TransportError>>;
+
 pub(super) struct LiveAnswer {
     text: watch::Receiver<StreamedText>,
     open: Option<Open>,
+    leaving: Option<Leaving>,
     starting: Starting,
     not_before: Instant,
     next: Option<Instant>,
@@ -62,6 +67,7 @@ impl LiveAnswer {
         Self {
             text,
             open: None,
+            leaving: None,
             starting: Starting::Allowed,
             not_before: Instant::now(),
             next: None,
@@ -78,11 +84,17 @@ impl LiveAnswer {
             .is_some_and(|open| open.generation == self.text.borrow().generation)
     }
 
+    // Short text may only lead up to a command, so it never shows, not even when the turn ends on it.
+    pub(super) fn is_worth_showing(&self) -> bool {
+        opens(self.text.borrow().text.as_str())
+    }
+
     pub(super) async fn due(&mut self) {
         loop {
             let next = self.next;
             tokio::select! {
                 biased;
+                () = gone(&mut self.leaving), if self.leaving.is_some() => self.schedule(),
                 changed = self.text.changed() => match changed {
                     Ok(()) => self.schedule(),
                     Err(_closed) => return std::future::pending().await,
@@ -106,18 +118,18 @@ impl LiveAnswer {
                 Writing::Appending => (whole.len() > open.sent).then_some(self.not_before),
                 Writing::Frozen | Writing::StoppedByReader => None,
             },
-            (None, Starting::Allowed) => whole
-                .chars()
-                .nth(OPENS_AT_CHARS - 1)
-                .map(|_| self.not_before),
-            (None, Starting::Over) => None,
+            // A message on its way out would show beside the new one.
+            (None, Starting::Allowed) if self.leaving.is_none() => {
+                opens(whole).then_some(self.not_before)
+            }
+            (None, Starting::Allowed | Starting::Over) => None,
         };
     }
 
     pub(super) async fn draw(&mut self, slack: &SlackReplier, target: &LivenessTarget) -> Drawn {
         self.next = None;
         if self.is_open() && !self.holds_current_text() {
-            self.withdraw(slack).await;
+            self.withdraw(slack);
             self.schedule();
             return Drawn::Shown;
         }
@@ -187,28 +199,48 @@ impl LiveAnswer {
         drawn
     }
 
-    pub(super) async fn withdraw(&mut self, slack: &SlackReplier) {
+    fn withdraw(&mut self, slack: &SlackReplier) {
         if let Some(open) = self.open.take() {
-            // Past the deadline the removal goes on by itself.
-            let removed = within(CALL_DEADLINE, slack.withdraw_stream(&open.message)).await;
-            rendered("withdrawn", failure_of(removed.unwrap_or(Ok(()))));
+            match slack.withdraw_stream(&open.message) {
+                Ok(leaving) => self.leaving = Some(leaving),
+                Err(error) => rendered("error", Some(error.category())),
+            }
         }
+    }
+
+    // Returns once nothing of it shows, so that what replaces it is never a second copy.
+    pub(super) async fn remove(mut self, slack: &SlackReplier) {
+        self.withdraw(slack);
+        gone(&mut self.leaving).await;
     }
 
     // The text of a turn that broke off stays above the reason, even in a message Slack closed.
     pub(super) async fn finish(
-        mut self,
+        self,
         slack: &SlackReplier,
         reply: &OutboundReply,
         finalizing: Finalizing,
     ) -> Finished {
-        if !self.holds_current_text() || !slack.fits_one_message(reply) {
-            self.withdraw(slack).await;
-            return Finished::Whole;
+        let finished = self.finish_in_place(slack, reply, finalizing).await;
+        match finished {
+            Finished::InPlace(_) | Finished::MayHaveLanded(_) => {}
+            Finished::Whole => self.remove(slack).await,
         }
+        finished
+    }
+
+    async fn finish_in_place(
+        &self,
+        slack: &SlackReplier,
+        reply: &OutboundReply,
+        finalizing: Finalizing,
+    ) -> Finished {
         let Some(open) = &self.open else {
             return Finished::Whole;
         };
+        if !self.holds_current_text() || !slack.fits_one_message(reply) {
+            return Finished::Whole;
+        }
         let rest = match open.writing {
             Writing::Appending => self.unsent(open, &reply.text),
             Writing::Frozen | Writing::StoppedByReader => None,
@@ -230,15 +262,11 @@ impl LiveAnswer {
                         | StreamFailure::Held(_)
                         | StreamFailure::MayHaveLanded(_)
                         | StreamFailure::Refused(_),
-                    ) => {
-                        self.withdraw(slack).await;
-                        return Finished::Whole;
-                    }
+                    ) => return Finished::Whole,
                 }
             }
         };
-        let message = open.message.clone();
-        match traced(slack.finish_stream(&message, reply)).await {
+        match traced(slack.finish_stream(&open.message, reply)).await {
             Ok(()) => {}
             Err(StreamFailure::MayHaveLanded(_)) if shows_all => {}
             Err(StreamFailure::MayHaveLanded(source)) if finalizing == Finalizing::Answer => {
@@ -250,13 +278,10 @@ impl LiveAnswer {
                 | StreamFailure::Held(_)
                 | StreamFailure::MayHaveLanded(_)
                 | StreamFailure::Refused(_),
-            ) => {
-                rendered("withdrawn", failure_of(slack.delete(&message).await));
-                return Finished::Whole;
-            }
+            ) => return Finished::Whole,
         }
-        slack.remember_streamed(&message, reply);
-        Finished::InPlace(message)
+        slack.remember_streamed(&open.message, reply);
+        Finished::InPlace(open.message.clone())
     }
 
     fn unsent<'a>(&self, open: &Open, whole: &'a str) -> Option<&'a str> {
@@ -295,8 +320,18 @@ async fn traced<T>(
     result
 }
 
-fn failure_of(removed: Result<(), TransportError>) -> Option<&'static str> {
-    removed.err().map(|error| error.category())
+async fn gone(leaving: &mut Option<Leaving>) {
+    let Some(removed) = leaving else { return };
+    match removed.await {
+        Ok(Ok(())) => rendered("withdrawn", None),
+        Ok(Err(error)) => rendered("error", Some(error.category())),
+        Err(_dropped) => rendered("error", Some("removal-dropped")),
+    }
+    *leaving = None;
+}
+
+fn opens(text: &str) -> bool {
+    text.chars().nth(OPENS_AT_CHARS - 1).is_some()
 }
 
 fn rendered(outcome: &'static str, category: Option<&'static str>) {

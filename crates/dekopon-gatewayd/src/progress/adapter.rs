@@ -144,16 +144,21 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
-    fn text_overflow(&self, turn: u32, text: &ModelText) {
+    fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
         self.text.send_if_modified(|stream| {
-            let Some(card) = &mut stream.card else {
+            let live_answer = self.counters.live_answer;
+            if stream.card.is_none() && !live_answer {
                 return false;
-            };
-            if self.turn.swap(turn, Ordering::Relaxed) != turn {
-                stream.generation += 1;
-                stream.text = ModelText::default();
             }
-            card.overflow(text);
+            if self.turn.swap(turn, Ordering::Relaxed) != turn {
+                stream.restart();
+            }
+            if live_answer {
+                stream.text.push(delta);
+            }
+            if let Some(card) = &mut stream.card {
+                card.overflow(text);
+            }
             true
         });
     }

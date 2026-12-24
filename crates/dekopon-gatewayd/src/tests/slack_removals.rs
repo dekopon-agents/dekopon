@@ -16,6 +16,7 @@ pub(super) enum Reply {
     Throttled,
     ThrottledOnRelease(Arc<tokio::sync::Notify>, Duration),
     Refused(&'static str),
+    Says(Value),
     Never,
 }
 
@@ -89,6 +90,7 @@ impl ScriptedSlack {
                             "200 OK\r\n".to_owned(),
                             json!({ "ok": false, "error": code }),
                         ),
+                        Reply::Says(body) => ("200 OK\r\n".to_owned(), body),
                         Reply::Never => std::future::pending().await,
                     };
                     let answer = answer.to_string();

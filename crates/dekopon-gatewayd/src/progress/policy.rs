@@ -1779,10 +1779,10 @@ impl Live {
             }
         }
         self.coordination.seal();
-        // Slack may hold the card back for a while, and a Stop then still ends the answer.
-        if self.cards.is_some()
+        // Slack may hold back the card or a partial's removal, and a Stop then still ends the answer.
+        if (self.cards.is_some() || self.live_answer.is_some())
             && self.message.is_none()
-            && !self.has_live_answer()
+            && !self.ends_in_stream(&terminal)
             && let Terminal::Answered(reply) = &terminal
             && self.driver.text_posts(reply).is_some()
         {
@@ -1868,19 +1868,12 @@ impl Live {
             reply.steps = card.final_summary();
         }
         let generation = self.text.borrow().generation;
-        let in_place = self.has_live_answer()
-            && match &terminal {
-                Terminal::Answered(reply) => self
-                    .driver
-                    .slack()
-                    .is_some_and(|slack| slack.fits_one_message(reply)),
-                Terminal::Failed(_) | Terminal::Stopped(_) => true,
-                Terminal::Question(_) | Terminal::Silent => false,
-            };
+        let in_place = self.ends_in_stream(&terminal);
+        let streamed = self.streamed_text(&terminal);
         if !in_place {
-            self.withdraw_live_answer().await;
+            self.deliver_with_status(async |live| live.withdraw_live_answer().await)
+                .await;
         }
-        let streamed = self.streamed_text();
         self.stream.clear();
         if self.coordination.has_posts() {
             self.discard().await;
@@ -2128,15 +2121,30 @@ impl Live {
         }
     }
 
-    fn streamed_text(&self) -> Option<ModelText> {
-        (self.streaming || self.has_live_answer())
-            .then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
+    fn streamed_text(&self, terminal: &Terminal) -> Option<ModelText> {
+        // Slack may have held back the message, or refused it, while the model wrote.
+        let written = match terminal {
+            Terminal::Failed(_) | Terminal::Stopped(_) => self
+                .live_answer
+                .as_ref()
+                .is_some_and(LiveAnswer::is_worth_showing),
+            Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent => false,
+        };
+        (self.streaming || written).then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
     }
 
-    fn has_live_answer(&self) -> bool {
+    fn ends_in_stream(&self, terminal: &Terminal) -> bool {
         self.live_answer
             .as_ref()
             .is_some_and(LiveAnswer::holds_current_text)
+            && match terminal {
+                Terminal::Answered(reply) => self
+                    .driver
+                    .slack()
+                    .is_some_and(|slack| slack.fits_one_message(reply)),
+                Terminal::Failed(_) | Terminal::Stopped(_) => true,
+                Terminal::Question(_) | Terminal::Silent => false,
+            }
     }
 
     // A stream that opened before the first card would show the answer above it.
@@ -2155,20 +2163,26 @@ impl Live {
         };
         match answer.draw(slack, target).await {
             Drawn::Shown => {}
+            // Slack's own event about the same Stop may have come first.
+            Drawn::StoppedByReader if self.cancellation.source().is_some() => {}
             Drawn::StoppedByReader => {
-                let source = CancelSource::User {
-                    via: CancelVia::NativeStop,
-                };
-                if self.cancellation.cancel(source) {
-                    tracing::info!(event = "gateway_session_stop_requested", transport = %self.transport, via = "native-stop", "gateway.session.stop.requested");
+                if let Err(error) = slack.reader_stopped(target) {
+                    let stopped = self.cancellation.cancel_for_owner(CancelVia::NativeStop);
+                    dekopon_core::warn_event!(
+                        event: "gateway_slack_stop_not_passed_on",
+                        class: error.category(),
+                        error: &error,
+                        transport = %self.transport,
+                        stopped
+                    );
                 }
             }
         }
     }
 
     async fn withdraw_live_answer(&mut self) {
-        if let (Some(mut answer), Some(slack)) = (self.live_answer.take(), self.driver.slack()) {
-            answer.withdraw(slack).await;
+        if let (Some(answer), Some(slack)) = (self.live_answer.take(), self.driver.slack()) {
+            answer.remove(slack).await;
         }
     }
 
