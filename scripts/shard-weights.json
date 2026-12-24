@@ -81,7 +81,6 @@
   "dekopon-telemetry:test:memory_store_filter:crates/dekopon-telemetry/tests/memory_store_filter.rs": 0.0,
   "dekopon-telemetry:test:trace_ids_log_level:crates/dekopon-telemetry/tests/trace_ids_log_level.rs": 0.0,
   "dekopon-test-support:lib:dekopon_test_support:crates/dekopon-test-support/src/lib.rs": 0.0,
-  "dekopon-test-support:test:chat_fixtures:crates/dekopon-test-support/tests/chat_fixtures.rs": 0.6,
   "dekopon-test-support:test:pooled_fixture:crates/dekopon-test-support/tests/pooled_fixture.rs": 0.09,
   "dekopon-tui:lib:dekopon_tui:crates/dekopon-tui/src/lib.rs": 1.77,
   "dekopon-tui:test:broker:crates/dekopon-tui/tests/broker.rs": 15.9,

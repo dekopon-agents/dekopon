@@ -256,7 +256,7 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         .await;
         let expected = connection
             .filter(|_| seen && !master_off)
-            .map(|connection| dekopon_test_support::DriverCall::Seen {
+            .map(|connection| DriverCall::Seen {
                 target: format!("local:{connection}"),
             })
             .into_iter()

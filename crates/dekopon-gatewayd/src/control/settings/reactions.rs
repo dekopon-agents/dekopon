@@ -2,7 +2,6 @@ use std::time::SystemTime;
 
 use dekopon_broker_protocol::{Conversation, gateway_control::ConfirmedKey};
 use dekopon_capability::InvocationOutcome;
-use dekopon_test_support::RecordingDriver;
 use serde_json::{Value, json};
 
 use crate::{
@@ -15,8 +14,9 @@ use crate::{
     routes::RoutingTable,
     session::run_session,
     tests::{
-        ModelScript, answer, catalog, document, inspect_agent_config, inspection_responses,
-        owned_slack_message, resolved, runner, stub_broker, temporary, tool_message,
+        ModelScript, RecordingDriver, answer, catalog, document, inspect_agent_config,
+        inspection_responses, owned_slack_message, resolved, runner, stub_broker, temporary,
+        tool_message,
     },
 };
 

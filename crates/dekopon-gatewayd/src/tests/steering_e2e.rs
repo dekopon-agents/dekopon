@@ -3,7 +3,7 @@ use crate::{
     config::Steering,
     session::{MAILBOX_CAPACITY, STOPPED_REPLY},
 };
-use dekopon_test_support::{DriverCall, Record};
+use dekopon_test_support::Record;
 use tracing::instrument::WithSubscriber as _;
 
 pub(super) const WITHHELD: &str = "[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]";
