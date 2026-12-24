@@ -57,7 +57,7 @@ impl CapabilityInvoker for StopDuringCall {
         word == "gh"
     }
 
-    fn run(&self, call: RunCall, _streams: Streams, _tree: &TreeContext) -> RunResult {
+    fn run(&self, call: RunCall, _streams: Streams, tree: &TreeContext) -> RunResult {
         let verb = call.argv[0].to_string();
         self.calls.lock().push(verb.clone());
         let denied = |reason: &str| CapabilityCallResult::Denied {
@@ -69,6 +69,10 @@ impl CapabilityInvoker for StopDuringCall {
                     self.meet();
                 }
                 self.stop.cancel();
+                return RunResult::Uncertain(denied("it may have completed"));
+            }
+            "slow" => {
+                std::thread::sleep(tree.remaining());
                 return RunResult::Uncertain(denied("it may have completed"));
             }
             "unsent" => {
@@ -157,13 +161,23 @@ fn nothing_after_the_stopped_call_runs_and_no_redirect_hides_it() {
 fn a_cut_output_keeps_the_stopped_call_once_under_every_strategy() {
     let long = r#"awk 'BEGIN { for (i = 0; i < 3000; i++) printf "%033d\n", i }'; gh"#;
     for (name, strategy) in dekopon_core::tool_output::builtins() {
-        for (verb, said) in [
-            ("cut", "\ngh: it may have completed"),
-            ("exited", "\ngh.issues.comment: exited 1: HTTP 422: locked"),
+        for (verb, said, exit) in [
+            ("cut", "\ngh: it may have completed", ExitCode::CANCELLED),
+            (
+                "exited",
+                "\ngh.issues.comment: exited 1: HTTP 422: locked",
+                ExitCode::CANCELLED,
+            ),
+            ("slow", "\ngh: it may have completed", ExitCode::TIMEOUT),
         ] {
-            let outcome = Interpreter::new(Limits::default(), shell_threads())
+            let limits = Limits {
+                timeout: Duration::from_secs(3),
+                ..Limits::default()
+            };
+            let outcome = Interpreter::new(limits, shell_threads())
                 .with_tool_output(std::sync::Arc::new(strategy.clone()))
                 .run(&format!("{long} {verb}"), &StopDuringCall::new());
+            assert_eq!(outcome.exit_code, exit, "{name}: {verb}");
             let (preview, _) = outcome
                 .whole
                 .expect("the output is cut")
