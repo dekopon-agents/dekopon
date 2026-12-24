@@ -47,7 +47,8 @@ sysroot=$(rustup run "$rust_toolchain" rustc --print sysroot)
 sysroot=$(cd "$sysroot" && pwd -P)
 rustc_path=$(rustup which --toolchain "$rust_toolchain" rustc)
 target_root=$(dirname "$(dirname "$(dirname "$core")")")
-rustc_proxy="$target_root/deterministic-rustc"
+# One per provider: the target directory is shared, and a second build must not rewrite a running proxy.
+rustc_proxy="$target_root/deterministic-rustc-$(basename "$core" .wasm)"
 mkdir -p "$target_root"
 cat >"$rustc_proxy" <<'EOF'
 #!/usr/bin/env bash

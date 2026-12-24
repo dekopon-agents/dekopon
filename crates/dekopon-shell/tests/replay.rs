@@ -50,7 +50,6 @@ impl Replay {
             capability: "replay.command".to_owned(),
             input: json!({"result": output}),
             secret_use: None,
-            report: None,
         }))
     }
 }

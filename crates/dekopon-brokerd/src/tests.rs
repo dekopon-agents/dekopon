@@ -51,40 +51,6 @@ async fn polled_past(client: &dekopon_broker_protocol::BrokerClient, old: &str) 
     }
 }
 
-#[test]
-fn fd_budget_reports_provider_count_and_connection_bound_separately() {
-    let budget = super::FdBudget::new(
-        32,
-        8,
-        64,
-        rustix::process::Rlimit {
-            current: Some(8192),
-            maximum: Some(8192),
-        },
-    );
-    assert_eq!(budget.spools_per_invocation, 32);
-    assert_eq!(budget.wasm_providers, 8);
-    assert_eq!(budget.nominal_in_flight, 256);
-    assert_eq!(budget.max_concurrent_invocations, 64);
-    assert_eq!(budget.worst_case_in_flight, 2048);
-    assert_eq!(budget.fd_soft_limit, 8192);
-    assert_eq!(budget.fd_hard_limit, 8192);
-    assert!(!budget.in_flight_saturated);
-    let unbounded_config = super::FdBudget::new(
-        usize::MAX,
-        8,
-        64,
-        rustix::process::Rlimit {
-            current: None,
-            maximum: None,
-        },
-    );
-    assert!(unbounded_config.in_flight_saturated);
-    assert_eq!(unbounded_config.worst_case_in_flight, usize::MAX);
-    assert!(unbounded_config.fd_soft_unlimited);
-    assert!(unbounded_config.fd_hard_unlimited);
-}
-
 pub(super) const POLICIES: &str = r#"
 @id("chat-agent-session")
 permit(principal == Dekopon::Principal::"cpetersen",
@@ -2730,6 +2696,67 @@ async fn rotating_only_a_github_app_key_applies_once_and_reads_it_once_per_poll(
     assert_eq!(reads.count(), 3, "one key read per poll");
     let applied = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_applied")]);
     assert_eq!(applied.len(), 1);
+}
+
+#[tokio::test]
+async fn a_lock_and_settings_changed_between_two_ticks_end_the_broker_with_the_lock_change() {
+    use super::self_reload::{BrokerStop, poll};
+
+    let (broker, key, owner) = generation_with_github_app_map().await;
+    let owner = std::sync::Arc::new(owner);
+    let booted = owner.active().digest.clone();
+    let settings_reads = super::private_read_witness::TrackedRead::new(&key);
+    broker.publish_lock('2');
+    write_owner_only(
+        &broker.directory.path().join("policies.cedar"),
+        format!("{POLICIES}\n@id(\"new\") permit(principal, action, resource);\n").as_bytes(),
+    );
+
+    let stop = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        poll(std::sync::Arc::clone(&owner), LOCK_POLL),
+    )
+    .await
+    .expect("the changed lock ends the task");
+
+    assert!(matches!(stop, BrokerStop::LockChanged), "{stop:?}");
+    assert_ne!(owner.active().digest, booted);
+    assert_eq!(
+        settings_reads.count(),
+        1,
+        "the tick that confirms the lock change ends before the settings"
+    );
+}
+
+#[tokio::test]
+async fn a_broker_without_a_provider_lock_still_reloads_its_settings() {
+    let fixture = ResidentFixture::boot().await;
+    assert!(fixture.active.provider_lock.is_none());
+    let booted = fixture.active.digest.clone();
+    let owner = std::sync::Arc::new(super::Coordination::new(
+        fixture.path.clone(),
+        fixture.active,
+    ));
+    write_owner_only(
+        &fixture.cedar,
+        format!("{POLICIES}\n@id(\"new\") permit(principal, action, resource);\n").as_bytes(),
+    );
+
+    let applied = async {
+        while owner.active().digest == booted {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            stop = super::self_reload::poll(std::sync::Arc::clone(&owner), LOCK_POLL) => {
+                panic!("the task ended: {stop:?}")
+            }
+            () = applied => {}
+        }
+    })
+    .await
+    .expect("the edit is applied");
 }
 
 #[tokio::test]

@@ -1571,13 +1571,7 @@ async fn running_results_keep_the_window_the_notice_and_the_full_wait() {
             directory.path(),
             vec![
                 plain_response(probe_listing()),
-                plain_response(ResponseEnvelope::command_run(
-                    dekopon_broker_protocol::CommandRunOutcome::Rendered {
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        status: 0,
-                    },
-                )),
+                plain_response(rendered("", "", 0)),
             ],
             &[],
             Some(Arc::clone(&gate)),
@@ -1766,9 +1760,12 @@ async fn a_question_no_turn_can_take_is_let_go() {
         let id = runner.jobs.list(&owner)[0].id;
         let (asker, _subagent) =
             crate::children::tests::attached(&runner.jobs, crate::calls::Caller::Job(id));
-        let answer = runner
-            .jobs
-            .ask(asker.subagent().unwrap(), "which release?".to_owned(), None);
+        let answer = runner.jobs.ask(
+            asker.subagent().unwrap(),
+            "which release?".to_owned(),
+            None,
+            None,
+        );
         match why {
             Unanswerable::JobKilled => runner.jobs.kill(&owner, id).unwrap(),
             Unanswerable::NoRoute | Unanswerable::InvitationLapsed => {}
@@ -3773,6 +3770,7 @@ async fn a_job_cannot_use_the_foreground_slack_question_slot() {
             thread_ts: "1712345678.000100".into(),
             message_ts: "1712345678.000100".into(),
             initiator_user_id: "u9xyz".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: inbound.conversation.key(),
         });
         let http = spawn_http_mock(

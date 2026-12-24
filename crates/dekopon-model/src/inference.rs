@@ -174,7 +174,9 @@ impl InferenceError {
     }
 
     pub fn long_retry_after(&self) -> Option<Duration> {
-        retry_delay(self, StreamEnd::Read(None)).filter(|delay| *delay > MAX_RETRY_WAIT)
+        retry_delay(self, StreamEnd::Read(None))
+            .or_else(|| self.provider_failure()?.plan_reset())
+            .filter(|delay| *delay > MAX_RETRY_WAIT)
     }
 }
 

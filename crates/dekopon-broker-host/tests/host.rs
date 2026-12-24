@@ -474,14 +474,6 @@ fn broker_bindings_mirror_the_immutable_packages() {
         HTTP_WIT,
         include_str!("../../dekopon-provider-sdk/wit/deps/http.wit")
     );
-    assert_eq!(
-        HTTP_WIT,
-        include_str!("../../../examples/providers/http-probe/wit/deps/http.wit")
-    );
-    assert_eq!(
-        HTTP_WIT,
-        include_str!("../../../examples/providers/http-raw-probe/wit/deps/http.wit")
-    );
     assert!(HTTP_WIT.starts_with("package dekopon:http@1.1.0;"));
     assert!(HTTP_WIT.contains("send: func("));
     assert!(HTTP_WIT.contains("stream: func("));
@@ -929,13 +921,13 @@ async fn a_locked_provider_identity_is_enforced_after_describe() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hand_rolled_run_command_guest_renders_help_and_proposes() {
     let registry = BrokerProviderRegistry::load(
-        [provider_fixture("memory-reservation-probe-provider.wasm")],
+        [provider_fixture("clock-raw-probe-provider.wasm")],
         BrokerHostLimits::default(),
     )
     .await
     .expect("hand-rolled command-line provider loads");
     let outcome = registry
-        .run_command("recall", &["--help".to_owned()], false)
+        .run_command("date", &["--help".to_owned()], false)
         .await
         .expect("help renders");
     let CommandRunOutcome::Rendered {
@@ -947,33 +939,20 @@ async fn a_hand_rolled_run_command_guest_renders_help_and_proposes() {
         panic!("expected rendered help, got {outcome:?}");
     };
     assert_eq!(status, 0);
-    assert!(stdout.starts_with("Usage: recall"), "{stdout:?}");
+    assert!(stdout.starts_with("Usage: date"), "{stdout:?}");
     assert!(stderr.is_empty(), "{stderr:?}");
 
     let outcome = registry
-        .run_command("recall", &["yesterday".to_owned()], true)
+        .run_command("date", &["yesterday".to_owned()], true)
         .await
         .expect("the word proposes");
     assert_eq!(
         outcome,
         CommandRunOutcome::Proposed {
             secret_use: None,
-            capability: "ordinary.escape".parse().expect("capability"),
+            capability: "clock.now".parse().expect("capability"),
             input: json!({}),
         }
-    );
-
-    let outcome = registry
-        .run_command("recall", &["--verbose".to_owned()], false)
-        .await
-        .expect("a decline is an outcome, not a host error");
-    assert!(
-        matches!(
-            outcome,
-            CommandRunOutcome::Failed { ref error }
-                if error.code == "usage" && error.message.contains("--verbose")
-        ),
-        "{outcome:?}"
     );
 }
 

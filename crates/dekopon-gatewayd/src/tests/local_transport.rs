@@ -155,12 +155,9 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
                 vec!["chat-progress".into(), "probe".into()],
                 BTreeMap::new(),
             ),
-            ResponseEnvelope::command_run(
-                serde_json::from_value(json!({
-                    "outcome": "proposed", "capability": "gateway-actions.progress",
-                    "input": {"text": "rendering the image", "eta": 40},
-                }))
-                .unwrap(),
+            invoked(
+                "gateway-actions.progress",
+                json!({"text": "rendering the image", "eta": 40}),
             ),
             ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
             upper_proposal("hi"),

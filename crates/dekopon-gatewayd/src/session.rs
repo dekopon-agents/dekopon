@@ -15,6 +15,7 @@ use dekopon_agent::{
         MemoryFact, MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition,
         Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under, run_prompt_session,
     },
+    receipt::ReadReceipt,
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ContinuityPolicy, Conversation,
@@ -112,6 +113,8 @@ pub(crate) const MODEL_DEADLINE_REPLY: &str = "Stopped: the model took too long 
 pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. That's not something you did. Try again in a few minutes. Anything I already did was not undone.";
 pub(crate) const MODEL_DECLINED_REPLY: &str = "Stopped: the model provider's own rules turned this request down, so trying the same words again won't help. Rewording it might. Anything I already did was not undone.";
 pub(crate) const MODEL_AUTHENTICATION_REPLY: &str = "Stopped: my model credentials didn't work, and trying again won't help until my operator fixes them. Anything I already did was not undone.";
+pub(crate) const MODEL_OUT_OF_CREDIT_REPLY: &str = "Stopped: my model account is out of credit. That's not something you did, and trying again won't help until my operator tops it up. Anything I already did was not undone.";
+pub(crate) const MODEL_CONTEXT_TOO_LONG_REPLY: &str = "Stopped: this conversation got too big for the model. Start a new one, or send less at once. Anything I already did was not undone.";
 pub(crate) const EMPTY_ANSWER_REPLY: &str = "Stopped: the model came back with nothing. That's not something you did. Ask again. Anything I already did was not undone.";
 pub(crate) const MAX_STEPS_REPLY: &str = "Stopped: this needed more steps than I get per message. Ask me to carry on, or split it up. Anything I already did was not undone.";
 pub(crate) const SESSION_TASK_REPLY: &str = "Stopped: I lost track of this session on my side. That's not something you did. Ask again. Anything I already did was not undone.";
@@ -2603,7 +2606,10 @@ async fn turn_away(
 
 pub(crate) enum Asker {
     Github(crate::transport::github::AdmissionTicket),
-    Subagent(tokio::sync::oneshot::Sender<crate::jobs::Landed>),
+    Subagent(
+        tokio::sync::oneshot::Sender<crate::jobs::Landed>,
+        Option<ReadReceipt>,
+    ),
 }
 
 impl Asker {
@@ -2615,13 +2621,16 @@ impl Asker {
                 Admit::Queued | Admit::Waiting(_) => Acked::Queued,
                 Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
             }),
-            Self::Subagent(landed) => {
+            Self::Subagent(landed, receipt) => {
                 let place = match admitted {
                     Admit::Admitted(..) => Landed::NewTurn,
                     Admit::Steered => Landed::NextStep,
                     Admit::Queued | Admit::Waiting(_) => Landed::NextTurn,
                     Admit::Full(..) | Admit::Saturated(..) => return,
                 };
+                if let Some(receipt) = receipt {
+                    receipt.accept();
+                }
                 if landed.send(place).is_err() {
                     tracing::debug!(delivery = place.delivery(), "gateway.question.asker.ended");
                 }
@@ -3073,7 +3082,8 @@ impl SessionSteers {
                 participants::Authorized::Speech(message) => {
                     self.questions.read(&message);
                     self.raw_texts.lock().push(TakenSteer::Notice);
-                    shown.push(Shown::new(message.text));
+                    let receipt = message.message_id.receipt();
+                    shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
                 participants::Authorized::Notice(notice, deliveries) => {
                     for ticket in deliveries {
@@ -3353,6 +3363,7 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
+    let receipt = message.message_id.receipt();
     let is_space_wake = crate::wake::space_wake(message);
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
@@ -4279,6 +4290,12 @@ async fn session_turn(
     } else {
         detail
     };
+    // On Slack a turn nobody addressed answers whole.
+    if driver.slack().is_some()
+        && (reply_optional || unaddressed || message.message_id.is_from_job())
+    {
+        settings.stream = false;
+    }
     let slack_follow_note = is_follow
         && matches!(
             message.liveness,
@@ -4315,13 +4332,15 @@ async fn session_turn(
         detail,
         visibility,
     );
-    let live_text = match crate::progress::active_stream(
+    let live_text = if crate::progress::shows_live_text(
         driver.as_ref(),
         settings,
         message.liveness.as_ref(),
+        &message.reply,
     ) {
-        Some(_) => LiveText::Shown,
-        None => LiveText::Hidden,
+        LiveText::Shown
+    } else {
+        LiveText::Hidden
     };
     let options = options.with_live_text(live_text);
     let slack_turn = !is_digest
@@ -4395,7 +4414,7 @@ async fn session_turn(
         attachments
     });
     let thread_asset_import = thread_assets::ThreadAssets::for_turn(message, driver, &assets);
-    let leg = leg
+    let mut leg = leg
         .with_provider_attachments(Arc::clone(&attachments))
         .with_thread_asset_import(thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
@@ -4449,11 +4468,6 @@ async fn session_turn(
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
-    let grants = Arc::new(dekopon_agent::grant::SessionGrants::new(
-        Arc::clone(&runner.metering),
-        route.agent.clone(),
-    ));
-    let mut leg = leg.with_grants(Arc::clone(&grants));
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let running = if chain.is_some() {
@@ -4981,6 +4995,7 @@ async fn session_turn(
                 }
             }
             let mut inputs = SessionInputs::new(&text, limits)
+                .with_receipt(receipt)
                 .with_earlier(&earlier)
                 .with_live_note(live_note.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
@@ -5127,7 +5142,6 @@ async fn session_turn(
         .await;
 
     participant_worker.finish().await;
-    grants.release_all();
     left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     if message.slack_private_follow && !deferred.follows.is_empty() {

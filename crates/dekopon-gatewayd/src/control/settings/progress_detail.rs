@@ -9,7 +9,7 @@ use crate::{
         tests::{AUDIENCE, routes, scope, signing_fixture, stores},
     },
     session::run_session,
-    store::{DurableSettings, LegacyInputs, SyncMode},
+    store::{DurableSettings, SyncMode},
     tests::{
         ModelScript, answer, journal_route, model_config, owned_slack_message, principal_listings,
         route, runner, script_call, slack, slack_handler, spawn_http_mock, stub_broker, temporary,
@@ -33,13 +33,10 @@ struct Gateway {
 
 impl Gateway {
     async fn start(root: &std::path::Path) -> Self {
-        let store = DurableStore::acquire(
-            &DurableSettings {
-                path: root.join("settings.sqlite"),
-                sync: SyncMode::Normal,
-            },
-            &LegacyInputs::default(),
-        )
+        let store = DurableStore::acquire(&DurableSettings {
+            path: root.join("settings.sqlite"),
+            sync: SyncMode::Normal,
+        })
         .unwrap()
         .store;
         let (signer, verifier) = signing_fixture(root, AUDIENCE).await;
@@ -156,6 +153,7 @@ fn question(place: &Conversation) -> InboundMessage {
         thread_ts: "1700000000.000001".to_owned(),
         message_ts: "1700000000.000002".to_owned(),
         initiator_user_id: "U9XYZ".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: place.key(),
     });
     message

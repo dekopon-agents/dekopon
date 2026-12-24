@@ -1,15 +1,16 @@
 use std::time::Duration;
 
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
-use dekopon_model::error::{InferenceError, InferenceErrorKind, TransportFailure};
+use dekopon_model::error::{FailureClass, InferenceError, InferenceErrorKind, TransportFailure};
 use dekopon_model_auth::chatgpt::ChatGptError;
 
 use crate::transport::PostFate;
 
 use crate::session::{
     EMPTY_ANSWER_REPLY, FAILURE_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY,
-    MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY, MODEL_PROVIDER_REPLY, MODEL_RATE_LIMITED_REPLY,
-    SESSION_TASK_REPLY, WALL_CLOCK_REPLY,
+    MODEL_CONTEXT_TOO_LONG_REPLY, MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY,
+    MODEL_OUT_OF_CREDIT_REPLY, MODEL_PROVIDER_REPLY, MODEL_RATE_LIMITED_REPLY, SESSION_TASK_REPLY,
+    WALL_CLOCK_REPLY,
 };
 
 mod adapter;
@@ -17,6 +18,7 @@ mod card;
 mod cost;
 mod footer;
 mod line;
+mod live_answer;
 mod policy;
 mod template;
 mod text;
@@ -33,8 +35,8 @@ pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
     AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ProgressShown,
-    Shown as ShownSign, SignInputs, Terminal, Visibility, WaitingSign, active_stream, bounded,
-    session_status_renewal, shows_card,
+    Shown as ShownSign, SignInputs, Terminal, Visibility, WaitingSign, bounded,
+    session_status_renewal, shows_card, shows_live_text,
 };
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
@@ -172,6 +174,13 @@ impl StopCause {
         }
         if kind == InferenceErrorKind::Declined {
             return Self::Model(kind, ModelReply::Fixed(MODEL_DECLINED_REPLY));
+        }
+        if let Some(class) = error.class() {
+            let reply = match class {
+                FailureClass::OutOfCredit => MODEL_OUT_OF_CREDIT_REPLY,
+                FailureClass::ContextTooLong => MODEL_CONTEXT_TOO_LONG_REPLY,
+            };
+            return Self::Model(kind, ModelReply::Fixed(reply));
         }
         let reply = match error {
             InferenceError::DeadlineExceeded => ModelReply::Fixed(MODEL_DEADLINE_REPLY),

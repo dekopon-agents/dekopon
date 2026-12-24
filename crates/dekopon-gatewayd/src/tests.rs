@@ -113,11 +113,7 @@ mod footer;
 mod github_burst;
 #[path = "tests/github_http_invocation.rs"]
 mod github_http_invocation;
-#[path = "tests/github_invocation.rs"]
-mod github_invocation;
 mod github_webhook;
-#[path = "tests/grant_holds.rs"]
-mod grant_holds;
 mod group_turns;
 mod help;
 mod history_replay;
@@ -192,6 +188,7 @@ mod slack_room_journal;
 mod slack_room_stop;
 mod slack_sender;
 mod slack_socket;
+mod slack_stream;
 mod slack_threads;
 mod slack_uploads;
 pub(crate) mod spooled_output;

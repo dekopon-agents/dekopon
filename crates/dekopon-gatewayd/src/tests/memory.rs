@@ -2346,12 +2346,7 @@ fn stay_responses() -> Vec<ResponseEnvelope> {
             vec!["follow".into()],
             BTreeMap::new(),
         ),
-        ResponseEnvelope::command_run(
-            serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "dekopon-provider-follow.stay", "input": {}
-            }))
-            .unwrap(),
-        ),
+        invoked("dekopon-provider-follow.stay", json!({})),
         ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
     ]
 }
@@ -3674,13 +3669,7 @@ async fn go_on_after_a_stop_mid_script(script: &str) -> (String, Vec<RequestEnve
             BTreeMap::new(),
         )
     };
-    let printed = |stdout: &str| {
-        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-            stdout: stdout.to_owned(),
-            stderr: String::new(),
-            status: 0,
-        })
-    };
+    let printed = |stdout: &str| rendered(stdout, "", 0);
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![listing(), printed("saved note-1\n"), printed(""), listing()],
@@ -3789,13 +3778,7 @@ async fn unanswered_write(directory: &Path) -> (ResolvedBroker, Arc<HeldRun>) {
             BTreeMap::new(),
         ))
     };
-    let late = plain_response(ResponseEnvelope::command_run(
-        dekopon_broker_protocol::CommandRunOutcome::Rendered {
-            stdout: String::new(),
-            stderr: String::new(),
-            status: 0,
-        },
-    ));
+    let late = plain_response(rendered("", "", 0));
     let write = Arc::new(HeldRun::default());
     let (broker, _) = scripted_broker(
         directory,

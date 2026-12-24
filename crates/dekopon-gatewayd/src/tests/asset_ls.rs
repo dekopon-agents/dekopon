@@ -1,5 +1,5 @@
 use super::*;
-use dekopon_broker_protocol::{ChatTransportKind, CommandRunOutcome};
+use dekopon_broker_protocol::ChatTransportKind;
 
 fn listing(grants: &[&str]) -> ResponseEnvelope {
     ResponseEnvelope::capabilities(
@@ -10,11 +10,7 @@ fn listing(grants: &[&str]) -> ResponseEnvelope {
 }
 
 fn proposal(id: &str) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(CommandRunOutcome::Proposed {
-        capability: id.parse().unwrap(),
-        input: json!({}),
-        secret_use: None,
-    })
+    invoked(id, json!({}))
 }
 
 fn success() -> ResponseEnvelope {

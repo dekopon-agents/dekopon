@@ -1509,24 +1509,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typing_is_a_chat_action_renewed_inside_its_five_second_lease() {
-        let api = bot_api(posting);
-        let driver = driver(&api.base);
-        assert_eq!(driver.renew_every(), Duration::from_secs(4));
-        driver
-            .renew(&topic_target())
-            .await
-            .expect("the typing lease renews");
-        let body = api.body("sendChatAction");
-        assert_eq!(body["chat_id"], 42);
-        assert_eq!(body["action"], "typing");
-        assert_eq!(
-            body["message_thread_id"], 11,
-            "a forum topic's action belongs to the topic, not the chat"
-        );
-    }
-
-    #[tokio::test]
     async fn steering_ack_sets_eyes_on_the_inbound_message() {
         let api = bot_api(posting);
         driver(&api.base)

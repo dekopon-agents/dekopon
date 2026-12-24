@@ -396,6 +396,23 @@ mod tests {
     }
 
     #[test]
+    fn grouped_flags_apply_and_two_hyphens_end_the_options() {
+        let input = json!("apple\n--=X\n-in");
+        for (arguments, expected) in [
+            (&["-in", "APPLE"][..], "1:apple"),
+            (&["-in", "--", "--=x"], "2:--=X"),
+            (&["--", "-in"], "-in"),
+        ] {
+            assert_eq!(
+                grep(arguments, input.clone()).value,
+                json!(expected),
+                "{arguments:?}"
+            );
+        }
+        assert!(run_test(Builtin::Grep, &["-in", "--=x"], input).is_err());
+    }
+
+    #[test]
     fn unsupported_flags_are_rejected_by_name() {
         let failure = run_test(Builtin::Grep, &["-w", "a"], json!("a"))
             .expect_err("word matching is not implemented");

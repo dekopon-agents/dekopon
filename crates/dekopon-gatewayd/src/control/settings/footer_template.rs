@@ -671,13 +671,10 @@ async fn a_refused_template_says_why_and_leaves_the_old_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn on_discord_only_the_template_is_read_or_set() {
     let directory = temporary();
-    let store = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;

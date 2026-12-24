@@ -760,6 +760,7 @@ fn asked_until(from: &InboundMessage, ended: CancelSignal) -> InboundMessage {
             dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
             "which release?".to_owned(),
             None,
+            None,
             ended,
         )
 }
@@ -795,7 +796,7 @@ async fn wait_with_a_question(
                     calls: None,
                     routes: Arc::default(),
                 },
-                Some(crate::session::Asker::Subagent(landed)),
+                Some(crate::session::Asker::Subagent(landed, None)),
                 None,
             ),
             |_, _| None,

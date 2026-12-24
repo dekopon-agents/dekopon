@@ -321,7 +321,6 @@ fn the_interpreter_forwards_a_jq_result_while_the_producer_is_still_open() {
                     capability: "test.hold".to_owned(),
                     input: Value::Null,
                     secret_use: None,
-                    report: None,
                 })
             })
         }

@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::Ordering},
@@ -307,8 +305,6 @@ pub(crate) struct FollowTable {
     leaving: Mutex<HashMap<String, Leaving>>,
     disk: Mutex<()>,
     next_seq: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
-    sweeping: AtomicBool,
 }
 
 #[must_use]
@@ -328,12 +324,7 @@ impl PendingFollow {
             if table.resident.lock().contains_key(old) {
                 continue;
             }
-            #[cfg(test)]
-            table.sweeping.store(true, Ordering::Release);
-            let removed = table.persist(old, home, Persist::Unfollow);
-            #[cfg(test)]
-            table.sweeping.store(false, Ordering::Release);
-            if removed.is_ok() {
+            if table.persist(old, home, Persist::Unfollow).is_ok() {
                 table.written.lock().remove(old);
             }
         }
@@ -433,8 +424,6 @@ impl FollowTable {
             written: Mutex::new("follow.written", written),
             leaving: Mutex::new("follow.leaving", HashMap::new()),
             disk: Mutex::new("follow.disk", ()),
-            #[cfg(test)]
-            sweeping: AtomicBool::new(false),
             store,
         }
     }
@@ -975,10 +964,6 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
 
 #[cfg(test)]
 impl FollowTable {
-    pub(crate) fn sweeping_for_test(&self) -> bool {
-        self.sweeping.load(Ordering::Acquire)
-    }
-
     pub(crate) fn stay_and_write(
         self: &Arc<Self>,
         key: &str,
@@ -1010,104 +995,6 @@ mod tests {
     use dekopon_broker_protocol::ConversationKind;
     use serde_json::json;
     use std::os::fd::OwnedFd;
-
-    mod provider_fixture {
-        use dekopon_provider_sdk::{
-            EffectKind, RiskLevel,
-            clap::{self, Parser, Subcommand},
-            provider::{self, Capability, Code, Failure, Proposal, Provider, Stdout, Usage},
-        };
-        use schemars::JsonSchema;
-        use serde::{Deserialize, Serialize};
-
-        pub(super) struct Follow;
-        #[derive(Parser)]
-        #[command(name = "follow")]
-        pub(super) struct Args {
-            #[command(subcommand)]
-            verb: Verb,
-        }
-        #[derive(Subcommand)]
-        enum Verb {
-            Stay,
-            Leave,
-        }
-        #[derive(Deserialize, Serialize, JsonSchema)]
-        #[serde(deny_unknown_fields)]
-        pub(super) struct Empty {}
-        #[derive(Debug)]
-        pub(super) struct Never;
-        impl std::fmt::Display for Never {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("unreachable")
-            }
-        }
-        impl Failure for Never {
-            fn code(&self) -> Code {
-                Code::USAGE
-            }
-        }
-        pub(super) struct Stay;
-        pub(super) struct Leave;
-        macro_rules! capability {
-            ($name:ident, $verb:literal) => {
-                impl Capability for $name {
-                    type Provider = Follow;
-                    const NAME: &'static str = $verb;
-                    const DESCRIPTION: &'static str = "Request a follow lifecycle transition";
-                    const EFFECT: EffectKind = EffectKind::LocalWrite;
-                    const RISK: RiskLevel = RiskLevel::Low;
-                    type Input = Empty;
-                    type Needs = ();
-                    type Error = Never;
-                    fn run(_: Empty, (): (), _: &mut Stdout) -> Result<(), Self::Error> {
-                        Ok(())
-                    }
-                }
-            };
-        }
-        capability!(Stay, "stay");
-        capability!(Leave, "leave");
-        impl Provider for Follow {
-            const ID: &'static str = "dekopon-provider-follow";
-            const COMMAND_WORDS: &'static [&'static str] = &["follow"];
-            const DESCRIPTION: &'static str = "Test-only follow provider";
-            type Args = Args;
-            type Capabilities = (Stay, Leave);
-            fn propose(args: Args, _: bool) -> Result<Proposal<Self>, Usage> {
-                Ok(match args.verb {
-                    Verb::Stay => Proposal::to::<Stay>(Empty {}),
-                    Verb::Leave => Proposal::to::<Leave>(Empty {}),
-                })
-            }
-        }
-        #[test]
-        fn sdk_declares_closed_no_argument_stay_and_leave() {
-            let manifest = provider::manifest::<Follow>().unwrap();
-            let capabilities = manifest.capabilities;
-            assert_eq!(
-                capabilities
-                    .iter()
-                    .map(|cap| cap.id.to_string())
-                    .collect::<Vec<_>>(),
-                [
-                    "dekopon-provider-follow.stay",
-                    "dekopon-provider-follow.leave"
-                ]
-            );
-            for capability in capabilities {
-                assert_eq!(capability.input_schema["type"], "object");
-                assert_eq!(capability.input_schema["additionalProperties"], false);
-                assert_eq!(
-                    capability.input_schema["properties"]
-                        .as_object()
-                        .map(serde_json::Map::len)
-                        .unwrap_or(0),
-                    0
-                );
-            }
-        }
-    }
 
     struct RunLeg {
         calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -1272,13 +1159,10 @@ mod tests {
     }
 
     fn acquire(dir: &std::path::Path) -> Arc<DurableStore> {
-        DurableStore::acquire(
-            &crate::store::DurableSettings {
-                path: dir.join("state.sqlite"),
-                sync: crate::store::SyncMode::Normal,
-            },
-            &crate::store::LegacyInputs::default(),
-        )
+        DurableStore::acquire(&crate::store::DurableSettings {
+            path: dir.join("state.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
         .expect("the store opens")
         .store
     }
@@ -1451,7 +1335,6 @@ mod tests {
                 capability: capability.into(),
                 input,
                 secret_use: None,
-                report: None,
             },
             Streams {
                 stdin: None,
@@ -1660,47 +1543,12 @@ mod tests {
                 .ticket(&key, now)
                 .admits(&MessageId::Follow("old".into(), invitation))
         );
-    }
-
-    #[test]
-    fn leaving_a_reinvited_overflow_key_erases_both_durable_markers() {
-        let (_dir, store, seed) = follow_table();
-        let now = SystemTime::now();
-        let key = "f".repeat(64);
-        let marker = FollowMarker {
-            at_ms: millis(now),
-            until_ms: millis(now) + 60_000,
-        };
-        for home in [home(), FollowHome::Retained] {
-            seed.persist(&key, &home, Persist::Follow(marker)).unwrap();
-        }
-        let mut rows: Vec<_> = (0..MAX_TICKETS)
-            .map(|i| {
-                (
-                    FollowHome::Memory,
-                    FollowRow {
-                        key: format!("{i:064x}"),
-                        marker: FollowMarker {
-                            until_ms: marker.until_ms + 1,
-                            ..marker
-                        },
-                    },
-                )
-            })
-            .collect();
-        for home in [home(), FollowHome::Retained] {
-            rows.push((
-                home,
-                FollowRow {
-                    key: key.clone(),
-                    marker,
-                },
-            ));
-        }
-        let table = Arc::new(FollowTable::restored(Some(Arc::clone(&store)), rows, now));
-        assert_eq!(table.ticket(&key, now), FollowTicket::Absent);
-        table.leave(&format!("{:064x}", 0)).unwrap();
-        table.stay_and_write(&key, home(), now).unwrap();
+        seed.persist(
+            &key,
+            &FollowHome::Retained,
+            Persist::Follow(row(20_000).marker),
+        )
+        .unwrap();
         table.leave(&key).unwrap();
         assert!(store.restore(now).unwrap().follows.is_empty());
     }
@@ -1936,7 +1784,13 @@ mod tests {
             lapse(&table, key, now);
         }
         let fresh = "f".repeat(64);
+        let (capture, _guard) = crate::tests::capture_spans();
         let pending = table.stay(&fresh, home(), now, 0, None).unwrap();
+        let swept = capture.events_where(
+            "dekopon_gatewayd",
+            &[("audit.event", "gateway.follow"), ("cause", "lapse")],
+        );
+        assert_eq!(swept.len(), MAX_TICKETS);
         assert!(matches!(
             table.ticket(&fresh, now),
             FollowTicket::Active { .. }

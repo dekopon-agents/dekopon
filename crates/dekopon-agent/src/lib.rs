@@ -52,13 +52,13 @@ use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
 pub mod arrival;
 pub mod attachment;
-pub mod grant;
 pub mod improvement;
 pub mod memory;
 pub mod memory_tools;
 pub mod meta;
 pub mod progress;
 pub mod prompt;
+pub mod receipt;
 pub mod skills;
 pub use dekopon_shell::wake;
 
@@ -147,150 +147,6 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
 
     fn command_word_help(&self) -> BTreeMap<String, String> {
         self.invoker.command_word_help()
-    }
-}
-
-pub struct SessionInvoker<D> {
-    pub direct: D,
-    pub broker: Option<Box<dyn CapabilityInvoker + Send + Sync>>,
-}
-
-impl<D: CapabilityInvoker> CapabilityInvoker for SessionInvoker<D> {
-    fn script_started(&self, tree: &mut TreeContext) {
-        self.direct.script_started(tree);
-        if let Some(broker) = &self.broker {
-            broker.script_started(tree);
-        }
-    }
-
-    fn cancel_signals(&self) -> Vec<CancelSignal> {
-        let mut signals = self.direct.cancel_signals();
-        if let Some(broker) = &self.broker {
-            signals.extend(broker.cancel_signals());
-        }
-        signals
-    }
-
-    fn granted(&self) -> Vec<String> {
-        let mut granted = self.direct.granted();
-        if let Some(broker) = &self.broker {
-            granted.extend(broker.granted());
-        }
-        granted.sort_unstable();
-        granted.dedup();
-        granted
-    }
-
-    fn is_granted(&self, capability: &str) -> bool {
-        self.direct.is_granted(capability)
-            || self
-                .broker
-                .as_ref()
-                .is_some_and(|broker| broker.is_granted(capability))
-    }
-
-    fn has_command_word(&self, word: &str) -> bool {
-        self.direct.has_command_word(word)
-            || self
-                .broker
-                .as_ref()
-                .is_some_and(|broker| broker.has_command_word(word))
-    }
-
-    fn describe(&self, capability: &str) -> Option<dekopon_shell::CapabilityDescription> {
-        self.direct.describe(capability).or_else(|| {
-            self.broker
-                .as_ref()
-                .and_then(|broker| broker.describe(capability))
-        })
-    }
-
-    fn invoke(
-        &self,
-        mut proposal: dekopon_shell::CommandProposal,
-        streams: dekopon_shell::Streams,
-        tree: &dekopon_process::TreeContext,
-    ) -> CapabilityCallResult {
-        let capability = &proposal.capability;
-        // A secret-use proposal must reach only the broker leg; the direct leg has no authorizer to
-        // check it.
-        if proposal.secret_use.is_some() {
-            return match &self.broker {
-                Some(broker) if broker.is_granted(capability) => {
-                    broker.invoke(proposal, streams, tree)
-                }
-                _ => dekopon_shell::secret_use_unsupported(),
-            };
-        }
-        if self.direct.is_granted(capability) {
-            let report = proposal.report.take();
-            let result = self.direct.invoke(proposal, streams, tree);
-            if let Some(report) = report {
-                report.complete(report_outcome(call_outcome(&result)));
-            }
-            return result;
-        }
-        match &self.broker {
-            Some(broker) => broker.invoke(proposal, streams, tree),
-            None => CapabilityCallResult::NotFound,
-        }
-    }
-
-    fn command_words(&self) -> Vec<String> {
-        let mut words = self.direct.command_words();
-        if let Some(broker) = &self.broker {
-            words.extend(broker.command_words());
-        }
-        words.sort_unstable();
-        words.dedup();
-        words
-    }
-
-    fn command_word_help(&self) -> BTreeMap<String, String> {
-        let mut pages = self.direct.command_word_help();
-        if let Some(broker) = &self.broker {
-            pages.extend(broker.command_word_help());
-        }
-        pages
-    }
-
-    fn run(
-        &self,
-        call: dekopon_shell::RunCall,
-        streams: dekopon_shell::Streams,
-        tree: &TreeContext,
-    ) -> dekopon_shell::RunResult {
-        if self.direct.has_command_word(&call.word) {
-            return self.direct.run(call, streams, tree);
-        }
-        match &self.broker {
-            Some(broker) => broker.run(call, streams, tree),
-            None => dekopon_shell::render_command(
-                streams,
-                "",
-                format!("{}\n", dekopon_shell::command_not_found(&call.word)),
-                127,
-            ),
-        }
-    }
-
-    fn note(&self, text: &str, eta: Option<Duration>) {
-        if let Some(broker) = &self.broker {
-            broker.note(text, eta);
-        }
-    }
-
-    fn script_finished(&self) {
-        self.direct.script_finished();
-        if let Some(broker) = &self.broker {
-            broker.script_finished();
-        }
-    }
-
-    fn job_control(&self) -> Option<&dyn JobControl> {
-        self.direct
-            .job_control()
-            .or_else(|| self.broker.as_ref()?.job_control())
     }
 }
 
@@ -391,7 +247,6 @@ pub struct BrokerLeg {
     jobs: Option<Arc<dyn JobControl>>,
     wakes: Option<Arc<dyn wake::WakeRegistrar>>,
     questions: Option<Arc<dekopon_shell::Questions>>,
-    grants: Option<Arc<grant::SessionGrants>>,
     watch: Option<Arc<dyn CallWatch>>,
 }
 
@@ -447,7 +302,6 @@ impl BrokerLeg {
             jobs: None,
             wakes: None,
             questions: None,
-            grants: None,
             watch: None,
         })
     }
@@ -554,17 +408,6 @@ impl BrokerLeg {
         self
     }
 
-    #[must_use]
-    pub fn with_grants(mut self, grants: Arc<grant::SessionGrants>) -> Self {
-        self.grants = Some(grants);
-        self
-    }
-
-    #[must_use]
-    pub fn grants(&self) -> Option<&grant::SessionGrants> {
-        self.grants.as_deref()
-    }
-
     fn work_started(&self) {
         if let Some(sink) = &self.progress {
             sink.work_started();
@@ -652,15 +495,6 @@ impl BrokerLeg {
 #[cfg(unix)]
 fn bounded_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
-}
-
-fn report_outcome(outcome: ToolOutcome) -> dekopon_shell::CommandReportOutcome {
-    match outcome {
-        ToolOutcome::Succeeded => dekopon_shell::CommandReportOutcome::Succeeded,
-        ToolOutcome::Denied => dekopon_shell::CommandReportOutcome::Denied,
-        ToolOutcome::Failed => dekopon_shell::CommandReportOutcome::Failed,
-        ToolOutcome::Cancelled => dekopon_shell::CommandReportOutcome::Cancelled,
-    }
 }
 
 fn call_outcome(result: &CapabilityCallResult) -> ToolOutcome {
@@ -892,7 +726,6 @@ impl BrokerLeg {
             capability,
             input,
             secret_use,
-            report,
         } = proposal;
         let capability = capability.as_str();
         let cancelled = self.cancel.is_cancelled() || tree.is_cancelled();
@@ -900,26 +733,19 @@ impl BrokerLeg {
         // Checks the capability exists before reporting it on the progress surface, since reporting
         // an unvalidated identifier first would let a model put invented text on a person's chat
         // line.
-        let reported = report
-            .is_none()
-            .then(|| {
-                self.capabilities.contains_key(capability).then(|| {
-                    let id = self.next_call();
-                    let word = CommandWord::new(capability);
-                    self.emit(ProgressEvent::ToolStarted {
-                        id,
-                        word: word.clone(),
-                        line: CommandLine::new(capability, &[]),
-                        argument_count: bounded_count(
-                            input.as_object().map_or(0, serde_json::Map::len),
-                        ),
-                        calls_used,
-                        calls_max: self.calls.maximum(),
-                    });
-                    (id, word, Instant::now())
-                })
-            })
-            .flatten();
+        let reported = self.capabilities.contains_key(capability).then(|| {
+            let id = self.next_call();
+            let word = CommandWord::new(capability);
+            self.emit(ProgressEvent::ToolStarted {
+                id,
+                word: word.clone(),
+                line: CommandLine::new(capability, &[]),
+                argument_count: bounded_count(input.as_object().map_or(0, serde_json::Map::len)),
+                calls_used,
+                calls_max: self.calls.maximum(),
+            });
+            (id, word, Instant::now())
+        });
         let (result, outcome, exit) = if cancelled {
             (
                 CapabilityCallResult::Denied {
@@ -939,9 +765,6 @@ impl BrokerLeg {
             let exit = ExitCode::from(&result);
             (result, outcome, Some(exit))
         };
-        if let Some(report) = report {
-            report.complete(report_outcome(outcome));
-        }
         if let Some((id, word, started)) = reported {
             self.emit(ProgressEvent::ToolFinished {
                 id,
@@ -1950,13 +1773,9 @@ pub(crate) fn milliseconds(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use dekopon_shell::{
-        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal,
-    };
-    use serde_json::json;
     use std::{io::Read, os::fd::OwnedFd, os::unix::net::UnixStream};
 
-    use super::{SessionInvoker, current_trace_parent};
+    use super::current_trace_parent;
 
     fn streams() -> (dekopon_shell::Streams, UnixStream) {
         let (writer, reader) = UnixStream::pair().expect("stdout socketpair");
@@ -1985,358 +1804,6 @@ mod tests {
         assert!(current_trace_parent().is_none());
     }
 
-    struct FakeLeg {
-        capability: &'static str,
-        marker: &'static str,
-        invoked: parking_lot::Mutex<Vec<String>>,
-        secret_uses: parking_lot::Mutex<Vec<Option<dekopon_core::SecretUseProposal>>>,
-    }
-
-    impl FakeLeg {
-        fn new(capability: &'static str, marker: &'static str) -> Self {
-            Self {
-                capability,
-                marker,
-                invoked: parking_lot::Mutex::new(Vec::new()),
-                secret_uses: parking_lot::Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl CapabilityInvoker for FakeLeg {
-        fn granted(&self) -> Vec<String> {
-            vec![self.capability.to_owned()]
-        }
-
-        fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
-            (capability == self.capability).then(|| CapabilityDescription {
-                capability: capability.to_owned(),
-                description: self.marker.to_owned(),
-            })
-        }
-
-        fn invoke(
-            &self,
-            proposal: dekopon_shell::CommandProposal,
-            streams: dekopon_shell::Streams,
-            _tree: &dekopon_process::TreeContext,
-        ) -> CapabilityCallResult {
-            let capability = proposal.capability;
-            let secret_use = proposal.secret_use;
-            if capability != self.capability {
-                return CapabilityCallResult::NotFound;
-            }
-            self.invoked.lock().push(capability.to_owned());
-            self.secret_uses.lock().push(secret_use);
-            streams.reply(&json!({ "leg": self.marker }))
-        }
-    }
-
-    #[test]
-    fn direct_capabilities_are_preferred_over_the_broker() {
-        let shared = Box::new(FakeLeg::new("shared.capability", "broker"));
-        let invoker = SessionInvoker {
-            direct: FakeLeg::new("shared.capability", "direct"),
-            broker: Some(shared),
-        };
-
-        let (streams, reader) = streams();
-        assert_eq!(
-            invoker.invoke(
-                CommandProposal::new("shared.capability", json!({}), None),
-                streams,
-                &dekopon_process::TreeContext::new(
-                    dekopon_process::Limits::default(),
-                    dekopon_process::CallBudget::new(64),
-                    dekopon_test_support::shell_threads()
-                )
-            ),
-            CapabilityCallResult::Succeeded
-        );
-        assert_eq!(output(reader), "{\"leg\":\"direct\"}\n");
-    }
-
-    #[test]
-    fn capabilities_absent_from_direct_mode_fall_through_to_the_broker() {
-        let invoker = SessionInvoker {
-            direct: FakeLeg::new("cli-probe.upper", "direct"),
-            broker: Some(Box::new(FakeLeg::new("http-probe.fetch", "broker"))),
-        };
-
-        let (streams, reader) = streams();
-        assert_eq!(
-            invoker.invoke(
-                CommandProposal::new("http-probe.fetch", json!({}), None),
-                streams,
-                &dekopon_process::TreeContext::new(
-                    dekopon_process::Limits::default(),
-                    dekopon_process::CallBudget::new(64),
-                    dekopon_test_support::shell_threads()
-                )
-            ),
-            CapabilityCallResult::Succeeded
-        );
-        assert_eq!(output(reader), "{\"leg\":\"broker\"}\n");
-        assert!(invoker.is_granted("http-probe.fetch"));
-        assert_eq!(
-            invoker.granted(),
-            vec!["cli-probe.upper".to_owned(), "http-probe.fetch".to_owned()]
-        );
-        assert_eq!(
-            invoker
-                .describe("http-probe.fetch")
-                .map(|it| it.description),
-            Some("broker".to_owned())
-        );
-    }
-
-    #[test]
-    fn a_word_without_a_broker_stays_behind_admission_when_the_budget_is_spent() {
-        use crate::prompt::ScriptRuntime as _;
-
-        let runtime = crate::ShellRuntime {
-            invoker: SessionInvoker {
-                direct: FakeLeg::new("cli-probe.upper", "direct"),
-                broker: None,
-            },
-            limits: dekopon_process::Limits {
-                max_capability_calls: 0,
-                ..dekopon_process::Limits::default()
-            },
-            calls: dekopon_process::CallBudget::new(0),
-            threads: dekopon_test_support::shell_threads(),
-        };
-        let result = runtime.run_script(
-            "nosuchword || { echo status=$?; echo fallback; }; echo after",
-            None,
-        );
-        assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
-        assert_eq!(
-            result.output,
-            "dekopon-shell: the turn's capability-call budget of 0 is spent"
-        );
-        assert_eq!(runtime.calls.used(), 0);
-    }
-
-    #[test]
-    fn a_session_without_a_broker_is_exactly_as_capable_as_direct_mode() {
-        let invoker = SessionInvoker {
-            direct: FakeLeg::new("cli-probe.upper", "direct"),
-            broker: None,
-        };
-
-        assert_eq!(invoker.granted(), vec!["cli-probe.upper".to_owned()]);
-        assert!(!invoker.is_granted("http-probe.fetch"));
-        assert_eq!(
-            invoker.invoke(
-                CommandProposal::new("http-probe.fetch", json!({}), None),
-                streams().0,
-                &dekopon_process::TreeContext::new(
-                    dekopon_process::Limits::default(),
-                    dekopon_process::CallBudget::new(64),
-                    dekopon_test_support::shell_threads()
-                )
-            ),
-            CapabilityCallResult::NotFound
-        );
-    }
-
-    #[test]
-    fn a_secret_use_proposal_reaches_only_a_broker_backed_capability() {
-        let proposal = dekopon_core::SecretUseProposal::HttpBearer {
-            secret: "drn:secret:api/token"
-                .parse::<dekopon_core::SecretDrn>()
-                .expect("canonical DRN"),
-        };
-        let broker = Box::new(FakeLeg::new("http-probe.fetch", "broker"));
-        let invoker = SessionInvoker {
-            direct: FakeLeg::new("cli-probe.upper", "direct"),
-            broker: Some(broker),
-        };
-
-        assert_eq!(
-            invoker.invoke(
-                CommandProposal::new("http-probe.fetch", json!({}), Some(proposal.clone())),
-                streams().0,
-                &dekopon_process::TreeContext::new(
-                    dekopon_process::Limits::default(),
-                    dekopon_process::CallBudget::new(64),
-                    dekopon_test_support::shell_threads()
-                )
-            ),
-            CapabilityCallResult::Succeeded
-        );
-
-        assert_eq!(
-            invoker.invoke(
-                CommandProposal::new("cli-probe.upper", json!({}), Some(proposal)),
-                streams().0,
-                &dekopon_process::TreeContext::new(
-                    dekopon_process::Limits::default(),
-                    dekopon_process::CallBudget::new(64),
-                    dekopon_test_support::shell_threads()
-                )
-            ),
-            dekopon_shell::secret_use_unsupported()
-        );
-        assert!(
-            invoker.direct.secret_uses.lock().is_empty(),
-            "the direct leg was handed a proposal it cannot authorize"
-        );
-    }
-
-    #[derive(Default)]
-    struct JobsLeg {
-        calls: parking_lot::Mutex<Vec<String>>,
-    }
-
-    impl dekopon_shell::JobControl for JobsLeg {
-        fn start(
-            &self,
-            seed: dekopon_shell::JobSeed,
-        ) -> Result<dekopon_process::JobId, dekopon_shell::JobRefusal> {
-            self.calls.lock().push(format!("start {}", seed.text()));
-            Ok(dekopon_process::JobId::new(7))
-        }
-
-        fn list(&self) -> Vec<dekopon_process::JobSummary> {
-            self.calls.lock().push("list".to_owned());
-            Vec::new()
-        }
-
-        fn wait(
-            &self,
-            ids: &[dekopon_process::JobId],
-            _keep_waiting: &dyn Fn() -> bool,
-        ) -> Vec<Result<dekopon_shell::JobWait, dekopon_shell::JobRefusal>> {
-            ids.iter()
-                .map(|id| {
-                    self.calls.lock().push(format!("wait {id}"));
-                    Ok(dekopon_shell::JobWait::Interrupted)
-                })
-                .collect()
-        }
-
-        fn kill(&self, id: dekopon_process::JobId) -> Result<(), dekopon_shell::JobRefusal> {
-            self.calls.lock().push(format!("kill {id}"));
-            Ok(())
-        }
-    }
-
-    impl CapabilityInvoker for JobsLeg {
-        fn granted(&self) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn job_control(&self) -> Option<&dyn dekopon_shell::JobControl> {
-            Some(self)
-        }
-
-        fn invoke(
-            &self,
-            _: CommandProposal,
-            _streams: dekopon_shell::Streams,
-            _tree: &dekopon_process::TreeContext,
-        ) -> CapabilityCallResult {
-            CapabilityCallResult::NotFound
-        }
-    }
-
-    #[test]
-    fn a_session_invoker_reaches_the_job_control_of_its_broker_leg() {
-        let leg = std::sync::Arc::new(JobsLeg::default());
-        let invoker = SessionInvoker {
-            direct: FakeLeg::new("cli-probe.upper", "direct"),
-            broker: Some(Box::new(std::sync::Arc::clone(&leg))),
-        };
-        let outcome = dekopon_shell::Interpreter::new(
-            dekopon_process::Limits::default(),
-            dekopon_test_support::shell_threads(),
-        )
-        .run("echo a &", &invoker);
-        assert_eq!(outcome.output, "[7]");
-        let jobs = invoker.job_control().expect("the broker leg's job control");
-        let id = dekopon_process::JobId::new(7);
-        assert!(jobs.list().is_empty());
-        assert_eq!(
-            jobs.wait(&[id], &|| false),
-            [Ok(dekopon_shell::JobWait::Interrupted)]
-        );
-        assert_eq!(jobs.kill(id), Ok(()));
-        assert_eq!(
-            *leg.calls.lock(),
-            ["start echo a", "list", "wait 7", "kill 7"]
-        );
-        let without = SessionInvoker {
-            direct: FakeLeg::new("cli-probe.upper", "direct"),
-            broker: None,
-        };
-        assert!(without.job_control().is_none());
-    }
-
-    struct CommandLeg {
-        word: &'static str,
-        capability: &'static str,
-    }
-
-    impl CapabilityInvoker for CommandLeg {
-        fn granted(&self) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn is_granted(&self, capability: &str) -> bool {
-            capability == self.capability
-        }
-
-        fn command_words(&self) -> Vec<String> {
-            vec![self.word.to_owned()]
-        }
-
-        fn has_command_word(&self, word: &str) -> bool {
-            word == self.word
-        }
-
-        fn invoke(
-            &self,
-            _: dekopon_shell::CommandProposal,
-            _streams: dekopon_shell::Streams,
-            _tree: &dekopon_process::TreeContext,
-        ) -> CapabilityCallResult {
-            CapabilityCallResult::NotFound
-        }
-    }
-
-    #[test]
-    fn command_words_and_grants_survive_both_legs_rather_than_falling_back_to_the_defaults() {
-        let invoker = SessionInvoker {
-            direct: CommandLeg {
-                word: "probe",
-                capability: "cli-probe.upper",
-            },
-            broker: Some(Box::new(CommandLeg {
-                word: "gh",
-                capability: "gh.pr-view",
-            })),
-        };
-
-        assert_eq!(
-            invoker.command_words(),
-            vec!["gh".to_owned(), "probe".to_owned()],
-            "a word a provider contributed became `command not found`"
-        );
-        assert!(invoker.has_command_word("probe"));
-        assert!(invoker.has_command_word("gh"));
-        assert!(!invoker.has_command_word("git"));
-
-        assert!(invoker.granted().is_empty());
-        assert!(
-            invoker.is_granted("cli-probe.upper"),
-            "the direct leg holds it"
-        );
-        assert!(invoker.is_granted("gh.pr-view"), "the broker leg holds it");
-        assert!(!invoker.is_granted("gh.pr-merge"));
-    }
-
     #[cfg(unix)]
     mod broker_leg {
         use super::{output, streams};
@@ -2351,7 +1818,7 @@ mod tests {
 
         use dekopon_broker_protocol::{
             BrokerClient, BrokerRequest, DescriptorStream, ERROR_UNAUTHENTICATED, FrameLimits,
-            InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
+            InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope, RunOutcome,
         };
         use dekopon_core::{AgentId, ProviderFailureDetail, SecretDrn, SecretUseProposal, Subject};
         use dekopon_process::CancelSignal;
@@ -2948,7 +2415,6 @@ mod tests {
                 jobs: None,
                 wakes: None,
                 questions: None,
-                grants: None,
                 watch: None,
             }
         }
@@ -4683,10 +4149,7 @@ mod tests {
                 .with_progress_notes();
             let calls = leg.calls.clone();
             let runtime = ShellRuntime {
-                invoker: crate::SessionInvoker {
-                    direct: super::FakeLeg::new("cli-probe.upper", "direct"),
-                    broker: Some(Box::new(leg)),
-                },
+                invoker: leg,
                 limits: Limits::default(),
                 calls,
                 threads: dekopon_test_support::shell_threads(),
@@ -4864,11 +4327,22 @@ mod tests {
             )
         }
 
+        fn ran(outcome: RunOutcome) -> ResponseEnvelope {
+            ResponseEnvelope {
+                api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
+                response: dekopon_broker_protocol::BrokerResponse::Ran { outcome },
+            }
+        }
+
         fn proposal_of(capability: &str) -> ResponseEnvelope {
-            ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Proposed {
+            ran(RunOutcome::Invoked {
                 capability: capability.parse().expect("valid capability fixture"),
                 input: json!({"number": 7}),
                 secret_use: None,
+                result: result(InvocationOutcome::Succeeded, None),
+                attached: Vec::new(),
+                removed: Vec::new(),
+                sent: Vec::new(),
             })
         }
 
@@ -4932,7 +4406,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_proposal_the_script_never_invokes_finishes_failed_before_the_script_returns() {
             let directory = private_broker_directory();
-            let refusal = ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
+            let refusal = ran(RunOutcome::Rendered {
                 stdout: String::new(),
                 stderr: "dekopon-shell: probe: http-probe.purge isn't granted in this chat. Granted here: http-probe.fetch. `probe --help` shows command syntax.\n".to_owned(),
                 status: 127,
@@ -4940,10 +4414,7 @@ mod tests {
             let (leg, sink) = reporting_probe_leg(directory.path(), vec![refusal]).await;
             let calls = leg.calls.clone();
             let runtime = ShellRuntime {
-                invoker: crate::SessionInvoker {
-                    direct: super::FakeLeg::new("cli-probe.upper", "direct"),
-                    broker: Some(Box::new(leg)),
-                },
+                invoker: leg,
                 limits: Limits::default(),
                 calls,
                 threads: dekopon_test_support::shell_threads(),

@@ -2986,7 +2986,7 @@ mod unit_tests {
             start_stream(Arc::new(driver(&endpoint)), SessionCancellation::new());
         let answer = format!("{}end", "語".repeat(3997));
         sink.emit(delta("old turn", 8));
-        sink.text_overflow(3, &model_text(&answer));
+        sink.text_overflow(3, &model_text(&answer), &model_text(&answer));
         tokio::time::timeout(Duration::from_secs(5), changed.notified())
             .await
             .unwrap();

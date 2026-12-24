@@ -263,8 +263,8 @@ mod tests {
 
     use dekopon_agent::BrokerLeg;
     use dekopon_broker_protocol::{
-        BrokerClient, BrokerRequest, ChatTransportKind, CommandRunOutcome, ConversationLevel,
-        FrameLimits, ResponseEnvelope,
+        BrokerClient, BrokerRequest, ChatTransportKind, ConversationLevel, FrameLimits,
+        ResponseEnvelope,
     };
     use dekopon_process::{CallBudget, CancelSignal, Limits, ShellThreads};
     use dekopon_test_support::{BrokerFixture, next_broker_reply};
@@ -310,14 +310,7 @@ mod tests {
                 ),
                 Vec::new(),
             ),
-            (
-                ResponseEnvelope::command_run(CommandRunOutcome::Rendered {
-                    stdout: "probed\n".to_owned(),
-                    stderr: String::new(),
-                    status: 0,
-                }),
-                Vec::new(),
-            ),
+            (crate::tests::rendered("probed\n", "", 0), Vec::new()),
         ]);
         let broker = BrokerFixture::scripted(directory.path(), {
             let live = Arc::clone(&live);

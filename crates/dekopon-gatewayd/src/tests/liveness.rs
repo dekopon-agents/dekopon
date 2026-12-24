@@ -422,6 +422,7 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
                 thread_ts: "1700000000.000001".to_owned(),
                 message_ts: id.to_owned(),
                 initiator_user_id: "U123".to_owned(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: "dev".to_owned(),
             },
             "discord" => LivenessTarget::Discord {
@@ -442,7 +443,7 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
         let asker = dekopon_process::SubagentId::new(job, 1);
         let from_jobs = [
             anchor.job_inbound(job, "finished".into(), None),
-            anchor.question_inbound(asker, "which?".into(), None, CancelSignal::never()),
+            anchor.question_inbound(asker, "which?".into(), None, None, CancelSignal::never()),
         ];
         let running = tokio::spawn(run_session(
             Arc::clone(&runner),

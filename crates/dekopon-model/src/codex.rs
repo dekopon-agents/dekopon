@@ -2,8 +2,8 @@ use crate::{
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
     error::{
-        AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RequestError,
-        TransportFailure,
+        AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderCode, ProviderFailure,
+        RequestError, TransportFailure, WireError,
     },
     http::{InferenceHttp, Progress, record_phase},
     inference::{Attempt, GenerateRequest, Provider, StreamEvent},
@@ -455,7 +455,7 @@ struct WireEvent {
     item_id: Option<String>,
     arguments: Option<String>,
     response: Option<WireResponse>,
-    error: Option<WireFailure>,
+    error: Option<WireError>,
     message: Option<String>,
     code: Option<String>,
 }
@@ -464,14 +464,9 @@ struct WireResponse {
     status: Option<ResponseStatus>,
     model: Option<String>,
     usage: Option<crate::wire::ResponsesUsage>,
-    error: Option<WireFailure>,
+    error: Option<WireError>,
     #[serde(default)]
     output: Vec<Value>,
-}
-#[derive(Deserialize)]
-struct WireFailure {
-    code: Option<String>,
-    message: Option<String>,
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -632,20 +627,18 @@ impl CodexReducer<'_> {
             }
         }
         if failed {
-            let detail = event
+            let mut error = event
                 .error
-                .or_else(|| event.response.and_then(|response| response.error));
-            let message = detail
-                .as_ref()
-                .and_then(|error| error.message.as_deref())
+                .or_else(|| event.response.and_then(|response| response.error))
+                .unwrap_or_default();
+            error.code = error.code.or(event.code.map(ProviderCode::Text));
+            let message = error
+                .message
+                .as_deref()
                 .or(event.message.as_deref())
                 .unwrap_or("Codex response failed or was incomplete");
             let mut failure = ProviderFailure::new(200, &self.secrets.sanitize(message));
-            failure.code = detail
-                .and_then(|error| error.code)
-                .or(event.code)
-                .as_deref()
-                .map(|value| self.secrets.sanitize(value));
+            error.describe(&mut failure, self.secrets);
             return Err(failure.into());
         }
         let Some(kind) = kind else {
@@ -2208,6 +2201,115 @@ mod tests {
         assert_eq!(error.0.request_id.as_deref(), Some("req-1"));
         assert_eq!(error.0.code.as_deref(), Some("quota"));
         assert_eq!(server.requests.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_plan_or_a_full_context_is_classed_by_code_or_type_and_a_plan_reset_is_a_wait()
+    {
+        use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
+        use tracing::instrument::WithSubscriber as _;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let later = now + 7_200;
+        for (status, error, class, waits) in [
+            (
+                429,
+                serde_json::json!({"type":"usage_not_included"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"insufficient_quota"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"code":"insufficient_quota"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                400,
+                serde_json::json!({"code":"context_length_exceeded"}),
+                Some(ContextTooLong),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":later}),
+                None,
+                true,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","code":"workspace_spend_limit_exceeded","resets_at":later}),
+                None,
+                true,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":now - 60}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":"soon"}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached"}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":["odd"],"code":"rate_limit_exceeded","resets_at":later}),
+                None,
+                false,
+            ),
+        ] {
+            let failed = serde_json::json!({"type":"response.failed","response":{"error":error}});
+            for response in [
+                MockResponse::failure(status, serde_json::json!({"error":error})),
+                MockResponse::sse(&format!("data: {failed}\n\n")),
+            ] {
+                let (_directory, _server, client) = fixture(vec![response]);
+                let trace = crate::trace_capture::TraceCapture::default();
+                let failure = generate(&client, &control())
+                    .with_subscriber(trace.subscriber())
+                    .await
+                    .unwrap_err();
+                assert_eq!(failure.class(), class, "{error}");
+                assert_eq!(
+                    trace.field("error.class"),
+                    class.map(|class| format!("{:?}", class.as_str())),
+                    "{error}"
+                );
+                let wait = failure.long_retry_after().map(|delay| delay.as_secs());
+                assert_eq!(wait.is_some(), waits, "{error}");
+                assert!(
+                    wait.is_none_or(|wait| (7_100..=7_200).contains(&wait)),
+                    "{wait:?}"
+                );
+                assert_eq!(
+                    failure.provider_failure().unwrap().code.as_deref(),
+                    error["code"].as_str()
+                );
+            }
+        }
+        let top = r#"{"type":"error","code":"insufficient_quota","message":"empty"}"#;
+        let failure = CodexReducer::default()
+            .apply(top, &mut |_| ControlFlow::Continue(()))
+            .unwrap_err();
+        assert_eq!(failure.class(), Some(OutOfCredit));
+        assert!(!failure.allows_failover());
     }
 
     #[tokio::test]
