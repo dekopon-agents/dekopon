@@ -1,3 +1,4 @@
+use dekopon_core::github::PullRequestRef;
 use dekopon_process::{CallBudget, Limits, TreeContext};
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandProposal, Questions, Streams};
 use serde_json::json;
@@ -10,8 +11,8 @@ use super::{
 use crate::{
     ShellRuntime,
     wake::{
-        CancelledWake, ListedWake, WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest,
-        WakeSummary,
+        CancelledWake, ListedWake, Subscribed, SubscriptionSummary, WakeId, WakeList, WakeRefusal,
+        WakeRegistrar, WakeRequest, WakeSummary,
     },
 };
 
@@ -55,11 +56,15 @@ impl CapabilityInvoker for Chat {
 }
 
 impl WakeRegistrar for Chat {
-    fn list_subscriptions(&self) -> Result<Vec<WakeSummary>, WakeRefusal> {
+    fn subscribe(&self, _: PullRequestRef, _: String) -> Result<Subscribed, WakeRefusal> {
+        panic!("only a one-shot wake should reach the registrar")
+    }
+
+    fn list_subscriptions(&self) -> Result<Vec<SubscriptionSummary>, WakeRefusal> {
         Ok(Vec::new())
     }
 
-    fn cancel_subscription(&self, _id: WakeId) -> Result<(), WakeRefusal> {
+    fn cancel_subscription(&self, _id: WakeId) -> Result<CancelledWake, WakeRefusal> {
         Err(WakeRefusal::NotFound)
     }
 

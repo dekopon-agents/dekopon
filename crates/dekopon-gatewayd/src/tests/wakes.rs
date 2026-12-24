@@ -631,12 +631,15 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
         (anchor(), std::time::Instant::now()),
         IdSequence::for_session(),
         Arc::clone(&store),
-        ResolvedBroker {
-            socket_path: directory.path().join("absent.sock"),
-            server_uid: crate::current_uid(),
-            frame: FrameLimits::default(),
-            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-        },
+        (
+            ResolvedBroker {
+                socket_path: directory.path().join("absent.sock"),
+                server_uid: crate::current_uid(),
+                frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+            },
+            Arc::default(),
+        ),
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
             dekopon_test_support::shell_threads(),
@@ -2261,6 +2264,7 @@ async fn each_ungranted_wake_names_its_own_capability() {
         ("digest true --every 1d --for 2d report", "schedule-digest"),
         ("list", "list-wakes"),
         ("cancel 1", "cancel-wake"),
+        ("pr acme/widget#1 note", "subscribe"),
         ("subscriptions", "list-subscriptions"),
         ("subscriptions cancel 1", "cancel-subscription"),
     ];

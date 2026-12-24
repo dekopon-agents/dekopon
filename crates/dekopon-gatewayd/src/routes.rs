@@ -7,7 +7,10 @@ use std::{
 use dekopon_agent::prompt::PromptLimits;
 use dekopon_broker_protocol::{Conversation, ConversationKind, ConversationMatch};
 use dekopon_config::{LocalCatalog, Skill};
-use dekopon_core::{AgentId, Subject};
+use dekopon_core::{
+    AgentId, Subject,
+    github::{GithubThread, RepoFullName},
+};
 use thiserror::Error;
 
 use crate::{
@@ -16,7 +19,7 @@ use crate::{
         ResolvedRoute, Steering, render_problems,
     },
     progress::ProgressDetail,
-    transport::InboundMessage,
+    transport::{InboundMessage, github::repository_conversation},
     wake::Anchor,
 };
 
@@ -382,6 +385,27 @@ impl RoutingTable {
         self.find(transport, conversation, subject)
             .map(|(_, route)| route)
             .filter(|route| route.lists(event))
+    }
+
+    // A person can't name the repository's numeric id, so a route pinned to a subject still counts.
+    pub(crate) fn hears_runs(&self, repository: &RepoFullName) -> bool {
+        let Some(conversation) = repository_conversation(repository, GithubThread::Repository)
+        else {
+            return false;
+        };
+        let mut answered = BTreeSet::new();
+        self.routes
+            .iter()
+            .filter(|route| {
+                route.github_events.is_some() && route.conversation.matches(&conversation)
+            })
+            .any(|route| {
+                let shadowed = answered.contains(route.transport.as_str());
+                if route.subjects.is_none() {
+                    answered.insert(route.transport.as_str());
+                }
+                !shadowed && route.lists(GithubEvent::WorkflowRun)
+            })
     }
 
     pub fn route(&self, message: &InboundMessage) -> Option<&BoundRoute> {

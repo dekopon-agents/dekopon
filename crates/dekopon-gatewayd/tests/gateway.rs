@@ -881,6 +881,7 @@ fn configure_gateway_actions(
             "schedule-digest",
             "list-wakes",
             "cancel-wake",
+            "subscribe",
             "list-subscriptions",
             "cancel-subscription",
             "check-watch",
@@ -938,10 +939,6 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
         if let Some(grant) = &timing.asset_grant {
             broker_document["capabilities"]["http-probe"]["constraints"]["asset"] = json!(grant);
         }
-    }
-    #[cfg(feature = "fauxlack")]
-    if let Some(settings) = &timing.subscriptions {
-        settings.configure_broker(&mut broker_document, &mut policies);
     }
     #[cfg(feature = "fauxlack")]
     if timing.wakes.is_some() && timing.fauxlack.is_some() {
@@ -1018,10 +1015,13 @@ async fn boot_with(
     ));
     wait_for_socket(&directory.path().join("broker.sock"), &mut broker).await;
 
-    write_owner_only(
-        &directory.path().join("dekopon.yaml"),
-        catalog_text().as_bytes(),
-    );
+    let catalog = catalog_text();
+    #[cfg(feature = "fauxlack")]
+    let catalog = match &timing.subscriptions {
+        Some(_) => subscriptions::with_route_agent(catalog),
+        None => catalog,
+    };
+    write_owner_only(&directory.path().join("dekopon.yaml"), catalog.as_bytes());
     let SpawnedModel {
         endpoint,
         requests: model_requests,
@@ -2543,7 +2543,7 @@ mod fauxlack;
 mod subscriptions;
 
 #[cfg(feature = "fauxlack")]
-fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
+fn configure_store(directory: &Path, config: &mut Value) {
     let state = directory.join("state");
     config["sessions"]["wakes"] = json!({});
     config["sessions"]["durable"] = json!({"path": state.join("state.sqlite")});
@@ -2553,6 +2553,12 @@ fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
         route["memory"] = json!({"mode": "persistent", "summaries": "off"});
     }
     fs::create_dir_all(&state).unwrap();
+}
+
+#[cfg(feature = "fauxlack")]
+fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
+    configure_store(directory, config);
+    let state = directory.join("state");
     for name in [
         "state.sqlite",
         "state.sqlite-wal",
