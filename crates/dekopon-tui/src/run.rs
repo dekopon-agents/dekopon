@@ -819,7 +819,7 @@ fn session_refusal(app: &App, operation: &str, error: &SessionError) -> ErrorRep
     }
     let note = format!(
         "brokerd keeps the refusal reason off the wire so a refused caller cannot probe the subject \
-         directory or agent grants. It logs it: a WARN with event=broker_capabilities_refused, \
+         directory or agent grants. It logs it with event=broker_capabilities_refused, \
          subject={}, agent={}, a reason (attestation-denied, unmapped-subject, agent-denied or \
          policy-error) and the determining policy_ids",
         report.fact("subject").unwrap_or_default(),
