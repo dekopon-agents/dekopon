@@ -2164,7 +2164,10 @@ fn thread_attachment(
     let messages = page["messages"].as_array()?;
     let message = messages.iter().find(|entry| {
         entry["ts"].as_str() == Some(message_ts)
-            && (message_ts == root || entry["thread_ts"].as_str() == Some(root))
+            && match entry["thread_ts"].as_str() {
+                Some(thread) => thread == root,
+                None => message_ts == root,
+            }
     })?;
     let file = message["files"]
         .as_array()?
@@ -4625,7 +4628,7 @@ fn slack_instant(ts: &str) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
-fn canonical_timestamp(value: &str) -> bool {
+pub(crate) fn canonical_timestamp(value: &str) -> bool {
     value.split_once('.').is_some_and(|(seconds, fraction)| {
         seconds.len() == 10
             && fraction.len() == 6

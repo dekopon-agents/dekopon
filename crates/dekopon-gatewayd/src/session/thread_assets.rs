@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dekopon_agent::attachment::ThreadAssetImport;
+use dekopon_agent::attachment::{ImportReach, OtherThreads, ThreadAssetImport};
 use dekopon_broker_protocol::{ChatTransportKind, Conversation};
 use dekopon_process::{CancelSignal, TreeContext};
 use dekopon_shell::{CapabilityCallResult, Streams};
@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
 use crate::asset::SessionAssets;
-use crate::transport::{ChatDriver, InboundMessage, deadline::within};
+use crate::transport::{
+    ChatDriver, InboundMessage, TransportError, deadline::within, slack::canonical_timestamp,
+};
 
 pub(super) struct ThreadAssets {
     driver: Arc<dyn ChatDriver>,
@@ -22,8 +24,37 @@ pub(super) struct ThreadAssets {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Import {
+    thread_ts: Option<String>,
     message_ts: String,
     file_id: String,
+}
+
+enum Place {
+    CurrentThread(OtherThreads),
+    Thread(String),
+}
+
+impl Place {
+    fn missing(&self) -> CapabilityCallResult {
+        match self {
+            Self::CurrentThread(other) => not_in_this_thread(
+                "the file is unavailable in this Slack thread. Check that the timestamp is the message that carries it, or ask for the file again.",
+                *other,
+            ),
+            Self::Thread(root) => failure(&format!(
+                "the file is unavailable in thread {root} of this conversation. Check that {root} is the first message of its thread and that the other timestamp is the message that carries the file, or ask for the file again."
+            )),
+        }
+    }
+}
+
+fn not_in_this_thread(refusal: &str, other: OtherThreads) -> CapabilityCallResult {
+    match other {
+        OtherThreads::Granted => failure(&format!(
+            "{refusal} If it is in another thread of this conversation, add --thread ROOT"
+        )),
+        OtherThreads::NotGranted => failure(refusal),
+    }
 }
 
 impl ThreadAssets {
@@ -32,9 +63,7 @@ impl ThreadAssets {
         driver: &Arc<dyn ChatDriver>,
         assets: &Arc<SessionAssets>,
     ) -> Option<Arc<dyn ThreadAssetImport>> {
-        (message.transport_kind == ChatTransportKind::Slack
-            && message.conversation.thread.is_some())
-        .then(|| {
+        (message.transport_kind == ChatTransportKind::Slack).then(|| {
             Arc::new(Self {
                 driver: Arc::clone(driver),
                 conversation: message.conversation.clone(),
@@ -48,17 +77,33 @@ impl ThreadAssets {
 impl ThreadAssetImport for ThreadAssets {
     fn import(
         &self,
+        reach: ImportReach,
         input: &Value,
         stdout: Streams,
         tree: &TreeContext,
         cancel: &CancelSignal,
     ) -> CapabilityCallResult {
-        let Ok(Import {
+        let Import {
+            thread_ts,
             message_ts,
             file_id,
-        }) = serde_json::from_value(input.clone())
-        else {
-            return failure("invalid Slack attachment coordinates");
+        } = match Import::deserialize(input) {
+            Ok(import) => import,
+            Err(error) => {
+                return failure(&format!("invalid Slack attachment coordinates: {error}"));
+            }
+        };
+        let place = match (reach, thread_ts) {
+            (ImportReach::CurrentThread(other), None) => Place::CurrentThread(other),
+            (ImportReach::NamedThread, Some(root)) => Place::Thread(root),
+            (ImportReach::CurrentThread(_), Some(_)) => {
+                return failure(
+                    "invalid Slack attachment coordinates: this import takes no thread_ts",
+                );
+            }
+            (ImportReach::NamedThread, None) => {
+                return failure("invalid Slack attachment coordinates: missing field `thread_ts`");
+            }
         };
         if !(2..=32).contains(&file_id.len())
             || !file_id.starts_with('F')
@@ -68,6 +113,25 @@ impl ThreadAssetImport for ThreadAssets {
             || message_ts.len() > 24
         {
             return failure("invalid Slack attachment coordinates");
+        }
+        let mut conversation = self.conversation.clone();
+        match &place {
+            Place::CurrentThread(other) => {
+                if conversation.thread.is_none() {
+                    return not_in_this_thread(
+                        "the current message is not in a Slack thread.",
+                        *other,
+                    );
+                }
+            }
+            Place::Thread(root) => {
+                if !canonical_timestamp(root) {
+                    return failure(&format!(
+                        "{root:?} is not a thread's timestamp. ROOT is the timestamp of the thread's first message, such as 1700000000.000001."
+                    ));
+                }
+                conversation.thread = Some(root.clone());
+            }
         }
         if cancel.is_cancelled() || tree.is_cancelled() || tree.remaining().is_zero() {
             return failure("Slack attachment import was cancelled");
@@ -81,7 +145,7 @@ impl ThreadAssetImport for ThreadAssets {
                 () = cancel.cancelled() => None,
                 asset = within(
                     tree.remaining().min(Duration::from_secs(5)),
-                    history.attachment(&self.conversation, &message_ts, &file_id),
+                    history.attachment(&conversation, &message_ts, &file_id),
                 ) => Some(asset),
             }
         });
@@ -90,12 +154,15 @@ impl ThreadAssetImport for ThreadAssets {
         }
         let asset = match asset {
             Some(Ok(Ok(Some(asset)))) => asset,
-            Some(Ok(Ok(None))) => {
-                return failure(
-                    "the file is unavailable in this Slack thread. Check that the timestamp is the message that carries it, or ask for the file again.",
-                );
-            }
+            Some(Ok(Ok(None))) => return place.missing(),
             Some(Ok(Err(error))) => {
+                if let (Place::Thread(root), TransportError::Service { code }) = (&place, &error)
+                    && *code == "thread_not_found"
+                {
+                    return failure(&format!(
+                        "{root} is not a thread in this conversation. ROOT is the timestamp of the thread's first message."
+                    ));
+                }
                 dekopon_core::warn_event!(
                     event: "gateway_slack_attachment_lookup_failed",
                     class: error.category(),
@@ -178,6 +245,7 @@ mod tests {
         let result = tokio::task::spawn_blocking(move || {
             let (output, _reader) = Streams::socket_pair().unwrap();
             importer.import(
+                ImportReach::CurrentThread(OtherThreads::NotGranted),
                 &json!({"message_ts": POSTED, "file_id": FILE}),
                 Streams {
                     stdin: None,

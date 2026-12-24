@@ -48,7 +48,10 @@ use std::sync::Arc;
 use thiserror::Error;
 
 #[cfg(unix)]
-use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments, ThreadAssetImport};
+use crate::attachment::{
+    ChatAssetInputs, ChatAssetRefusal, ImportReach, OtherThreads, ReplyAttachments,
+    ThreadAssetImport,
+};
 use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
 pub mod arrival;
@@ -1027,6 +1030,7 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
 enum GatewayAction {
     ListAssets,
     ImportAsset,
+    ImportOtherThreadAsset,
     Post,
     Edit,
     Delete,
@@ -1039,6 +1043,7 @@ impl GatewayAction {
         match capability {
             BrokerLeg::ASSET_LS => Some(Self::ListAssets),
             BrokerLeg::THREAD_ASSET_IMPORT => Some(Self::ImportAsset),
+            BrokerLeg::OTHER_THREAD_ASSET_IMPORT => Some(Self::ImportOtherThreadAsset),
             BrokerLeg::MESSAGE_POST => Some(Self::Post),
             "chat.slack.message.edit" => Some(Self::Edit),
             "chat.slack.message.delete" => Some(Self::Delete),
@@ -1052,6 +1057,7 @@ impl GatewayAction {
 impl BrokerLeg {
     const ASSET_LS: &str = "asset.ls";
     const THREAD_ASSET_IMPORT: &str = "chat.slack.asset.import";
+    const OTHER_THREAD_ASSET_IMPORT: &str = "chat.slack.threads.import";
     pub const MESSAGE_POST: &'static str = "chat.slack.message.post";
 
     fn watch_call(&self, invocation: &InvocationId, tree: &TreeContext) -> Option<Box<dyn Send>> {
@@ -1118,8 +1124,17 @@ impl BrokerLeg {
         }
     }
 
+    fn other_threads(&self) -> OtherThreads {
+        if self.is_granted(Self::OTHER_THREAD_ASSET_IMPORT) {
+            OtherThreads::Granted
+        } else {
+            OtherThreads::NotGranted
+        }
+    }
+
     fn import_thread_asset(
         &self,
+        reach: ImportReach,
         input: &Value,
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
@@ -1130,10 +1145,10 @@ impl BrokerLeg {
         }
         self.thread_asset_import.as_ref().map_or_else(
             || CapabilityCallResult::Failed {
-                error: "attachment import requires the current Slack thread".to_owned(),
+                error: "attachment import requires a Slack conversation".to_owned(),
                 detail: None,
             },
-            |import| import.import(input, streams, tree, &self.cancel),
+            |import| import.import(reach, input, streams, tree, &self.cancel),
         )
     }
 
@@ -1482,8 +1497,15 @@ impl BrokerLeg {
             return result;
         };
         match (&result, action) {
-            (_, GatewayAction::ImportAsset) => {
-                self.import_thread_asset(input, streams, tree, result)
+            (_, GatewayAction::ImportAsset) => self.import_thread_asset(
+                ImportReach::CurrentThread(self.other_threads()),
+                input,
+                streams,
+                tree,
+                result,
+            ),
+            (_, GatewayAction::ImportOtherThreadAsset) => {
+                self.import_thread_asset(ImportReach::NamedThread, input, streams, tree, result)
             }
             (
                 CapabilityCallResult::Denied { .. }
@@ -3449,7 +3471,7 @@ mod tests {
 
             #[tokio::test(flavor = "multi_thread")]
             async fn nested_thread_asset_import_writes_a_handle_only_after_broker_success() {
-                use crate::attachment::ThreadAssetImport;
+                use crate::attachment::{ImportReach, OtherThreads, ThreadAssetImport};
                 use std::sync::{
                     Arc,
                     atomic::{AtomicUsize, Ordering},
@@ -3459,11 +3481,13 @@ mod tests {
                 impl ThreadAssetImport for Import {
                     fn import(
                         &self,
+                        reach: ImportReach,
                         input: &serde_json::Value,
                         streams: dekopon_shell::Streams,
                         _: &TreeContext,
                         _: &CancelSignal,
                     ) -> CapabilityCallResult {
+                        assert_eq!(reach, ImportReach::CurrentThread(OtherThreads::NotGranted));
                         assert_eq!(input["file_id"], "F0199");
                         self.0.fetch_add(1, Ordering::Relaxed);
                         streams.reply(&json!({"asset":"chat-asset:1"}))
