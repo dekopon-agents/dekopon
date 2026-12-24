@@ -1076,6 +1076,8 @@ struct Live {
     status_text: StatusTextState,
     reaction: Reaction,
     sent: Option<String>,
+    // What a reader had of an answer whose partial message was removed to post it whole.
+    withdrawn: Option<String>,
     sign: Option<WaitingSign>,
 }
 
@@ -1141,6 +1143,7 @@ impl Live {
             status_text: StatusTextState::Waiting,
             reaction: Reaction::Idle,
             sent: None,
+            withdrawn: None,
             sign: inputs.sign,
         }
     }
@@ -1871,8 +1874,16 @@ impl Live {
         let in_place = self.ends_in_stream(&terminal);
         let streamed = self.streamed_text(&terminal);
         if !in_place {
-            self.deliver_with_status(async |live| live.withdraw_live_answer().await)
+            let showed = self
+                .deliver_with_status(async |live| live.withdraw_live_answer().await)
                 .await;
+            self.withdrawn = match &terminal {
+                Terminal::Answered(_) => showed,
+                Terminal::Question(_)
+                | Terminal::Failed(_)
+                | Terminal::Stopped(_)
+                | Terminal::Silent => None,
+            };
         }
         self.stream.clear();
         if self.coordination.has_posts() {
@@ -1906,8 +1917,13 @@ impl Live {
                 .deliver_with_status(async |live| live.deliver_as(reply, Finalizing::Answer).await)
                 .await;
             self.coordination.accept(&delivery, self.sent.take());
-            self.report_parts(&terminal, &delivery, generation).await;
-            delivery
+            record_terminal(
+                self.notice(&delivery).as_ref().unwrap_or(&terminal),
+                &self.counters,
+                self.edits,
+                self.keep_alives,
+            );
+            self.report_undelivered(delivery, generation).await
         } else {
             match &terminal {
                 Terminal::Answered(_) | Terminal::Question(_) => self.prepare_answer().await,
@@ -1930,28 +1946,37 @@ impl Live {
                     delivery,
                     Delivery::Undelivered { .. } | Delivery::Stopped { .. }
                 )
-                && let Some(line) = self.notice_line(self.notice(&delivery))
             {
-                self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
-                    .await;
+                return self.report_undelivered(delivery, generation).await;
             }
             delivery
         }
     }
 
-    async fn report_parts(&mut self, terminal: &Terminal, delivery: &Delivery, generation: u64) {
-        let notice = self.notice(delivery);
-        record_terminal(
-            notice.as_ref().unwrap_or(terminal),
-            &self.counters,
-            self.edits,
-            self.keep_alives,
-        );
-        let Some(line) = self.notice_line(notice) else {
-            return;
-        };
-        self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
-            .await;
+    async fn report_undelivered(&mut self, delivery: Delivery, generation: u64) -> Delivery {
+        let notice = self.notice(&delivery);
+        if let (Delivery::Stopped { confirmed: 0 }, Some(Terminal::Stopped(cause))) =
+            (&delivery, &notice)
+            && let Some(partial) = self.withdrawn.take()
+        {
+            let line = ended(&partial, &cause.line(&self.liveness.templates));
+            let told = self
+                .finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
+                .await;
+            if !told.accepted() {
+                return delivery;
+            }
+            let kept = Delivery::Stopped {
+                confirmed: partial.len(),
+            };
+            self.coordination.accept(&kept, Some(partial));
+            return kept;
+        }
+        if let Some(line) = self.notice_line(notice) {
+            self.finalize_in_place(OutboundReply::text(line), generation, Finalizing::Line)
+                .await;
+        }
+        delivery
     }
 
     fn notice(&self, delivery: &Delivery) -> Option<Terminal> {
@@ -2180,10 +2205,13 @@ impl Live {
         }
     }
 
-    async fn withdraw_live_answer(&mut self) {
-        if let (Some(answer), Some(slack)) = (self.live_answer.take(), self.driver.slack()) {
-            answer.remove(slack).await;
-        }
+    async fn withdraw_live_answer(&mut self) -> Option<String> {
+        let (Some(answer), Some(slack)) = (self.live_answer.take(), self.driver.slack()) else {
+            return None;
+        };
+        let showed = answer.showing();
+        answer.remove(slack).await;
+        showed
     }
 
     // Gives the reply back when it still has to be posted whole.
@@ -2204,7 +2232,10 @@ impl Live {
                     UndeliveredAnswer::said(&source),
                 ));
             }
-            Finished::Whole => return Err(reply),
+            Finished::Whole { showed } => {
+                self.withdrawn = showed;
+                return Err(reply);
+            }
         };
         self.discard().await;
         let below = Self::images_thread(&message, &reply);

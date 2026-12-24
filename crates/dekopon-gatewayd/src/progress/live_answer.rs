@@ -48,7 +48,7 @@ pub(super) enum Finished {
     InPlace(MessageRef),
     MayHaveLanded(TransportError),
     // Nothing of it is left in the chat, so the caller posts the whole text.
-    Whole,
+    Whole { showed: Option<String> },
 }
 
 type Leaving = oneshot::Receiver<Result<(), TransportError>>;
@@ -82,6 +82,12 @@ impl LiveAnswer {
         self.open
             .as_ref()
             .is_some_and(|open| open.generation == self.text.borrow().generation)
+    }
+
+    pub(super) fn showing(&self) -> Option<String> {
+        let open = self.open.as_ref().filter(|_| self.holds_current_text())?;
+        let text = self.text.borrow();
+        Some(text.text.as_str().get(..open.sent)?.trim_end().to_owned())
     }
 
     // Short text may only lead up to a command, so it never shows, not even when the turn ends on it.
@@ -224,7 +230,7 @@ impl LiveAnswer {
         let finished = self.finish_in_place(slack, reply, finalizing).await;
         match finished {
             Finished::InPlace(_) | Finished::MayHaveLanded(_) => {}
-            Finished::Whole => self.remove(slack).await,
+            Finished::Whole { .. } => self.remove(slack).await,
         }
         finished
     }
@@ -236,10 +242,13 @@ impl LiveAnswer {
         finalizing: Finalizing,
     ) -> Finished {
         let Some(open) = &self.open else {
-            return Finished::Whole;
+            return Finished::Whole { showed: None };
+        };
+        let unfinished = || Finished::Whole {
+            showed: self.showing(),
         };
         if !self.holds_current_text() || !slack.fits_one_message(reply) {
-            return Finished::Whole;
+            return unfinished();
         }
         let rest = match open.writing {
             Writing::Appending => self.unsent(open, &reply.text),
@@ -262,7 +271,7 @@ impl LiveAnswer {
                         | StreamFailure::Held(_)
                         | StreamFailure::MayHaveLanded(_)
                         | StreamFailure::Refused(_),
-                    ) => return Finished::Whole,
+                    ) => return unfinished(),
                 }
             }
         };
@@ -278,7 +287,14 @@ impl LiveAnswer {
                 | StreamFailure::Held(_)
                 | StreamFailure::MayHaveLanded(_)
                 | StreamFailure::Refused(_),
-            ) => return Finished::Whole,
+            ) => {
+                let showed = if shows_all {
+                    Some(reply.text.clone())
+                } else {
+                    self.showing()
+                };
+                return Finished::Whole { showed };
+            }
         }
         slack.remember_streamed(&open.message, reply);
         Finished::InPlace(open.message.clone())
