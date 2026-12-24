@@ -94,7 +94,6 @@ pub(crate) struct ServingGeneration {
     proxy: Option<Arc<ModelProxy>>,
     pub(crate) config: ServingConfig,
     _digest: String,
-    _broker_digest: String,
 }
 
 impl ServingGeneration {
@@ -139,7 +138,6 @@ impl CurrentGeneration {
                 proxy: None,
                 config: ServingConfig::default(),
                 _digest: String::new(),
-                _broker_digest: String::new(),
             })),
             Arc::default(),
             Arc::default(),
@@ -159,7 +157,6 @@ impl CurrentGeneration {
             proxy: current.proxy.clone(),
             config: ServingConfig::default(),
             _digest: String::new(),
-            _broker_digest: String::new(),
         }));
     }
 
@@ -202,30 +199,20 @@ struct ReloadState {
     path: PathBuf,
     config: config::ResolvedConfig,
     sources: config::GatewaySources,
-    broker_digest: String,
     gateway_digest: String,
     credentials: Arc<session::ConfiguredModels>,
     metering: Arc<Metering>,
     gate: session::SessionGate,
-    pending: Option<(String, String)>,
     unsettled: Option<config::RawCandidate>,
     rejected: Option<config::RawCandidate>,
 }
 
 enum Unsettled {
     Monitor(BrokerFailure),
-    Refused {
-        reason: &'static str,
-        cause: BrokerFailure,
-        observation: Option<BrokerFailure>,
-    },
     Proxy(crate::proxy::ProxyStartError),
 }
 
-enum BrokerFailure {
-    Client(ClientError),
-    Outcome(GenerationOutcome),
-}
+struct BrokerFailure(ClientError);
 
 impl std::fmt::Display for BrokerFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -233,18 +220,7 @@ impl std::fmt::Display for BrokerFailure {
             ERROR_BROKER_UNAVAILABLE, ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST,
             ERROR_UNAUTHENTICATED, ProtocolError,
         };
-        let error = match self {
-            Self::Outcome(outcome) => {
-                return f.write_str(match outcome {
-                    GenerationOutcome::Active => "active",
-                    GenerationOutcome::Applied => "applied",
-                    GenerationOutcome::Prepared => "prepared",
-                    GenerationOutcome::Aborted => "aborted",
-                    GenerationOutcome::Refused => "refused",
-                });
-            }
-            Self::Client(error) => error,
-        };
+        let Self(error) = self;
         match error {
             ClientError::Remote { code, .. } => f.write_str(match code.as_str() {
                 ERROR_BROKER_UNAVAILABLE
@@ -275,7 +251,7 @@ impl std::fmt::Display for BrokerFailure {
 
 impl From<ClientError> for Unsettled {
     fn from(error: ClientError) -> Self {
-        Self::Monitor(BrokerFailure::Client(error))
+        Self::Monitor(BrokerFailure(error))
     }
 }
 
@@ -455,8 +431,7 @@ impl Gateway {
         broker: Generation,
         owners: ResidentModels,
     ) -> Result<Self, config::ConfigError> {
-        let broker_digest = broker.digest;
-        let gateway_digest = serving_digest(&candidate, &broker_digest)?;
+        let gateway_digest = serving_digest(&candidate, &broker.digest)?;
         owners
             .credentials
             .set_active_models(&candidate.config.models);
@@ -470,7 +445,6 @@ impl Gateway {
                 broker: broker.files,
             },
             _digest: gateway_digest.clone(),
-            _broker_digest: broker_digest.clone(),
         }));
         candidate.config.emit_effective_indicators();
         self.reload = Some(ReloadState {
@@ -478,12 +452,10 @@ impl Gateway {
             path,
             config: candidate.config,
             sources,
-            broker_digest,
             gateway_digest,
             credentials: owners.credentials,
             metering: Arc::clone(&self.runner.metering),
             gate: self.runner.gate.clone(),
-            pending: None,
             unsettled: None,
             rejected: None,
         });
@@ -521,11 +493,6 @@ impl Gateway {
     #[cfg(test)]
     pub(crate) fn digest_for_test(&self) -> String {
         self.active.load()._digest.clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn broker_digest_for_test(&self) -> String {
-        self.active.load()._broker_digest.clone()
     }
 
     #[cfg(test)]
@@ -1944,7 +1911,6 @@ impl ReloadState {
         if let Err(unsettled) = self.activate(candidate).await {
             let identity = match &unsettled {
                 Unsettled::Monitor(cause) => raw.refusing("monitor").refusing(&cause.to_string()),
-                Unsettled::Refused { reason, .. } => raw.refusing(reason),
                 Unsettled::Proxy(_) => raw.refusing("proxy-model"),
             };
             if !self.unreported(identity) {
@@ -1956,22 +1922,6 @@ impl ReloadState {
                     class: "broker-monitor",
                     cause = %cause
                 ),
-                Unsettled::Refused {
-                    reason,
-                    cause,
-                    observation,
-                } => {
-                    self.rejected = Some(raw);
-                    dekopon_core::warn_event!(
-                        event: "gateway_reload_refused",
-                        class: reason,
-                        applied = false,
-                        active_generation.digest = %self.gateway_digest,
-                        rejected_generation.digest = %raw.digest(),
-                        cause = %cause,
-                        observation = observation.as_ref().map(tracing::field::display)
-                    );
-                }
                 Unsettled::Proxy(error) => {
                     self.rejected = Some(raw);
                     dekopon_core::warn_event!(
@@ -2015,81 +1965,16 @@ impl ReloadState {
         };
         let broker = &candidate.config.broker;
         let client = BrokerClient::new(&broker.socket_path, broker.server_uid, broker.frame)?;
-        if let Some((pending_broker, pending_gateway)) = self.pending.clone() {
-            let observed = client.observe_generation().await?;
-            if observed.outcome != GenerationOutcome::Active {
-                return Err(Unsettled::Monitor(BrokerFailure::Outcome(observed.outcome)));
-            }
-            let Ok(digest) = serving_digest(&candidate, &pending_broker) else {
-                return Ok(());
-            };
-            if observed.digest == pending_broker && digest == pending_gateway {
-                self.settle(candidate, observed, digest, refreshed_proxy);
-                return Ok(());
-            }
-            self.broker_digest = observed.digest;
-            self.pending = None;
+        let observed = client.observe_generation().await?;
+        match observed.outcome {
+            GenerationOutcome::Active => {}
+            GenerationOutcome::Refused => return Err(ClientError::UnexpectedResponse.into()),
         }
-        let prepared = client
-            .prepare_generation(self.broker_digest.clone())
-            .await?;
-        let Ok(digest) = serving_digest(&candidate, &prepared.digest) else {
+        let Ok(digest) = serving_digest(&candidate, &observed.digest) else {
             return Ok(());
         };
-        match prepared.outcome {
-            GenerationOutcome::Active if prepared.digest == self.broker_digest => {
-                self.settle(candidate, prepared, digest, refreshed_proxy);
-                return Ok(());
-            }
-            GenerationOutcome::Prepared => {}
-            GenerationOutcome::Refused
-            | GenerationOutcome::Active
-            | GenerationOutcome::Applied
-            | GenerationOutcome::Aborted => {
-                if prepared.outcome == GenerationOutcome::Refused {
-                    self.broker_digest = prepared.digest;
-                }
-                return Err(Unsettled::Refused {
-                    reason: "broker-prepare",
-                    cause: BrokerFailure::Outcome(prepared.outcome),
-                    observation: None,
-                });
-            }
-        }
-        let confirmation = match client.commit_generation(prepared.digest.clone()).await {
-            Ok(reply) if reply.outcome == GenerationOutcome::Applied => Ok(reply),
-            Ok(reply) => Err((BrokerFailure::Outcome(reply.outcome), None)),
-            Err(error) => match client.observe_generation().await {
-                Ok(observed)
-                    if observed.outcome == GenerationOutcome::Active
-                        && observed.digest == prepared.digest =>
-                {
-                    Ok(observed)
-                }
-                Ok(reply) => Err((
-                    BrokerFailure::Client(error),
-                    Some(BrokerFailure::Outcome(reply.outcome)),
-                )),
-                Err(observe) => Err((
-                    BrokerFailure::Client(error),
-                    Some(BrokerFailure::Client(observe)),
-                )),
-            },
-        };
-        match confirmation {
-            Ok(broker) => {
-                self.settle(candidate, broker, digest, refreshed_proxy);
-                Ok(())
-            }
-            Err((cause, observation)) => {
-                self.pending = Some((prepared.digest, digest));
-                Err(Unsettled::Refused {
-                    reason: "broker-confirmation",
-                    cause,
-                    observation,
-                })
-            }
-        }
+        self.settle(candidate, observed, digest, refreshed_proxy);
+        Ok(())
     }
 
     fn settle(
@@ -2099,12 +1984,10 @@ impl ReloadState {
         digest: String,
         refreshed_proxy: Option<Arc<ModelProxy>>,
     ) {
-        let broker_digest = broker.digest;
         let config = ServingConfig {
             gateway: candidate.files,
             broker: broker.files,
         };
-        self.pending = None;
         let repaired = self.unsettled.take().is_some();
         if digest == self.gateway_digest {
             let serving = self.active.load();
@@ -2115,7 +1998,6 @@ impl ReloadState {
                     ..(**serving).clone()
                 }));
             }
-            self.broker_digest = broker_digest;
             if repaired {
                 tracing::info!(
                     event = "gateway_reload_applied",
@@ -2141,7 +2023,6 @@ impl ReloadState {
             proxy,
             config,
             _digest: digest.clone(),
-            _broker_digest: broker_digest.clone(),
         }));
         candidate.config.emit_effective_indicators();
         self.credentials.set_active_models(&candidate.config.models);
@@ -2151,7 +2032,6 @@ impl ReloadState {
         }
         self.config = candidate.config;
         self.sources = sources;
-        self.broker_digest = broker_digest;
         tracing::info!(
             event = "gateway_reload_applied",
             generation.digest = %digest,
@@ -2305,7 +2185,6 @@ mod snapshot_tests {
             proxy: Some(Arc::clone(&old_proxy)),
             config: ServingConfig::default(),
             _digest: "old".into(),
-            _broker_digest: "old".into(),
         }));
         let previous = active.load_full();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2340,7 +2219,6 @@ mod snapshot_tests {
             proxy: Some(Arc::clone(&next)),
             config: ServingConfig::default(),
             _digest: "new".into(),
-            _broker_digest: "new".into(),
         }));
         assert_eq!(active.load()._digest, "new");
         assert!(Arc::ptr_eq(previous.proxy.as_ref().unwrap(), &old_proxy));
