@@ -15,9 +15,9 @@ use std::{
 };
 
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretResolver as _,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
+    SecretResolver as _,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{
@@ -772,7 +772,6 @@ async fn two_invocations_of_one_record_share_one_refresh() {
         "http-probe.fetch".parse().unwrap(),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider: "http-probe".parse().unwrap(),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,

@@ -250,7 +250,7 @@ pub(super) enum Authorized {
     },
     Preview(InboundMessage, Subject),
     Speech(InboundMessage),
-    Notice(InboundMessage),
+    Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Mail,
 }
 
@@ -505,8 +505,8 @@ async fn authorize(
     for queued in taken {
         let message = match queued {
             Queued::Request(message) => message,
-            Queued::Notice(notice) => {
-                messages.push(Authorized::Notice(notice));
+            Queued::Notice(notice, deliveries) => {
+                messages.push(Authorized::Notice(notice, deliveries));
                 continue;
             }
             Queued::Mail => {

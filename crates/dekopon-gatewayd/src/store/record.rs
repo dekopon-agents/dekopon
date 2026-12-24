@@ -263,6 +263,25 @@ pub(crate) struct PendingDelivery {
     pub(crate) notice: String,
     #[serde(default, skip_serializing_if = "CheckState::is_ready")]
     pub(crate) digest_check: CheckState,
+    #[serde(default, skip_serializing_if = "Owed::is_turn")]
+    pub(crate) owed: Owed,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Owed {
+    #[default]
+    Turn,
+    Post(String),
+}
+
+impl Owed {
+    const fn is_turn(&self) -> bool {
+        match self {
+            Self::Turn => true,
+            Self::Post(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -280,6 +299,25 @@ pub(crate) struct JobRow {
     pub(crate) anchor: AnchorRow,
     pub(crate) script_head: String,
     pub(crate) deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "JobPhase::is_running")]
+    pub(crate) phase: JobPhase,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum JobPhase {
+    #[default]
+    Running,
+    Ended,
+}
+
+impl JobPhase {
+    const fn is_running(&self) -> bool {
+        match self {
+            Self::Running => true,
+            Self::Ended => false,
+        }
+    }
 }
 
 pub(crate) enum Change {

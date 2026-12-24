@@ -128,7 +128,9 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "examples/thread-reader/broker.yaml",
             "examples/vm-login/broker.yaml",
             "examples/native-readonly/catalog.yaml",
+            "ci/toolchain.env",
             "examples/providers/build-component.sh",
+            "examples/providers/gateway-control/build.sh",
             "examples/whatsapp/gatewayd.yaml",
         ):
             with self.subTest(path=path):

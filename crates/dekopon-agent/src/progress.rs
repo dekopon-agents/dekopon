@@ -283,6 +283,7 @@ pub enum CancelVia {
     NativeStop,
     Button,
     StopReply,
+    MainBox,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

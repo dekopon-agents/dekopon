@@ -16,6 +16,7 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
     };
     let mut job = group_turn("u1", "a");
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
@@ -43,6 +44,7 @@ fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
     };
     let mut job = group_turn("u1", "same");
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&owner, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
@@ -75,6 +77,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
         };
         let mut job = group_turn("u2", "later");
         job.message_id = MessageId::Job {
+            withdrawn: dekopon_process::CancelSignal::never(),
             origin: crate::session::JobOrigin::live(&original, &job),
             receipt: None,
             id: dekopon_process::JobId::new(1),
@@ -86,6 +89,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
             id: dekopon_agent::wake::WakeId(1),
             notice: String::new(),
             origin: crate::wake::WakeOrigin::Scheduled,
+            owed: crate::wake::Owed::Turn,
         };
         assert!(matches!(admit(wake), crate::session::Admit::Queued));
         assert!(
