@@ -366,10 +366,7 @@ impl SlackTransport {
                 .instrument(received.clone())
                 .await?;
             if !self.pending.is_empty() {
-                // Slack repeats its verification token in every payload.
-                if let Some(payload) = frame["payload"].as_object_mut() {
-                    payload.remove("token");
-                }
+                self.keep_only_what_answers(&mut frame);
                 self.keep_original(Original::of(&frame, &received).as_ref());
             }
         }
@@ -393,6 +390,36 @@ impl SlackTransport {
             ))
             .await
             .map_err(|source| TransportError::Request(Box::new(source)))
+    }
+
+    fn keep_only_what_answers(&self, frame: &mut Value) {
+        let Some(payload) = frame["payload"].as_object_mut() else {
+            return;
+        };
+        payload.remove("token");
+        let team = payload
+            .get("team_id")
+            .and_then(Value::as_str)
+            .or(self.team_id.as_deref())
+            .map(str::to_owned);
+        let Some(event) = payload.get_mut("event").and_then(Value::as_object_mut) else {
+            return;
+        };
+        event.remove("action_token");
+        if let Some(thread) = event
+            .get_mut("assistant_thread")
+            .and_then(Value::as_object_mut)
+        {
+            thread.remove("action_token");
+        }
+        // A mention names no channel type, and the lookup that found it can fail at the next start.
+        let kind = team
+            .zip(event.get("channel").and_then(Value::as_str))
+            .and_then(|(team, channel)| self.channel_kinds.get(&format!("{team}:{channel}")))
+            .copied();
+        if let Some(kind) = kind {
+            event.insert("channel_type".to_owned(), kind.channel_type().into());
+        }
     }
 
     fn keep_original(&mut self, original: Option<&Original>) {
@@ -1381,6 +1408,15 @@ impl SlackChannelKind {
             "channel" => Some(Self::Channel),
             "group" => Some(Self::PrivateChannel),
             _ => None,
+        }
+    }
+
+    const fn channel_type(self) -> &'static str {
+        match self {
+            Self::Im => "im",
+            Self::Mpim => "mpim",
+            Self::Channel => "channel",
+            Self::PrivateChannel => "group",
         }
     }
 

@@ -477,6 +477,147 @@ async fn a_saved_message_older_than_an_hour_is_dropped_and_logged() {
 }
 
 #[tokio::test]
+async fn a_saved_slack_message_holds_no_token() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let (mut socket, mut life) = held_slack(&store).await;
+    life.stopping().await;
+    let mention = app_mention(ALICE, "1700000000.000003", None, "<@u0botbot> a mention");
+    for (envelope, mut event) in [("direct", second_question()), ("mention", mention)] {
+        event["action_token"] = json!("held-by-the-event");
+        event["assistant_thread"] = json!({"action_token": "held-by-the-thread", "title": "kept"});
+        let mut frame = events_envelope(envelope, event);
+        frame["payload"]["token"] = json!("held-by-the-payload");
+        socket.send(frame);
+        socket.acknowledged(envelope).await;
+    }
+    let rows = store.restore(SystemTime::now()).expect("restores").messages;
+    assert_eq!(rows.len(), 2);
+    for (_, row) in rows {
+        let frame: Value = serde_json::from_str(&row.frame).expect("a saved frame is JSON");
+        let payload = &frame["payload"];
+        assert_eq!(payload.get("token"), None);
+        assert_eq!(payload["event"].get("action_token"), None);
+        assert_eq!(
+            payload["event"]["assistant_thread"],
+            json!({"title": "kept"})
+        );
+    }
+    life.model.release();
+    life.ended().await;
+}
+
+fn several() -> [(&'static str, &'static str); 2] {
+    [
+        ("1700000000.000002", "the second question"),
+        ("1700000000.000003", "the third question"),
+    ]
+}
+
+async fn mentions_saved_by_a_stopping_gateway(
+    store: &Arc<DurableStore>,
+    mentions: &[(&str, &str)],
+) {
+    let (mut socket, mut life) = held_slack(store).await;
+    life.stopping().await;
+    for (ts, text) in mentions {
+        let text = format!("<@u0botbot> {text}");
+        socket.send(events_envelope(ts, app_mention(ALICE, ts, None, &text)));
+        socket.acknowledged(ts).await;
+    }
+    life.model.release();
+    life.ended().await;
+    assert_eq!(saved(store), mentions.len());
+}
+
+#[tokio::test]
+async fn a_saved_mention_is_answered_while_slack_refuses_the_channel_lookup() {
+    const LOOKUP: &str = "/api/conversations.info";
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    mentions_saved_by_a_stopping_gateway(&store, &several()[..1]).await;
+
+    let socket = LiveSocket::slack();
+    let handler = slack_handler(vec![socket.url.clone()]);
+    let http = spawn_raw_http_mock(move |path| {
+        let (status, body) = if path.starts_with(LOOKUP) {
+            (429, json!({"ok": false, "error": "ratelimited"}))
+        } else {
+            (200, handler(path, ""))
+        };
+        (status, "application/json", body.to_string().into_bytes())
+    });
+    let base = http.base.clone();
+    let next = Boot::slack(&store)
+        .start(move |generation| Box::new(slack(&base).with_generation(generation)))
+        .await;
+    assert_eq!(next.replied(1).await, ["answered"]);
+    assert_eq!(asked_about(&next.model, "the second question"), 1);
+}
+
+#[tokio::test]
+async fn a_saved_message_waiting_for_a_place_outlasts_a_second_stop() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    mentions_saved_by_a_stopping_gateway(&store, &several()).await;
+
+    let socket = LiveSocket::slack();
+    let mut boot = Boot::slack(&store).holding_the_first_turn();
+    boot.max_concurrent = 1;
+    let mut next = boot.start(slack_life(&socket)).await;
+    next.model.wait_until_entered().await;
+    until("the row of the message in a turn is deleted", || {
+        saved(&store) == 1
+    })
+    .await;
+    next.stopping().await;
+    next.model.release();
+    next.replied(1).await;
+    let (model, driver) = (Arc::clone(&next.model), Arc::clone(&next.driver));
+    next.ended().await;
+    assert_eq!(model.requests(), 1, "a freed place starts nothing");
+    assert_eq!(
+        driver.replies(),
+        ["answered"],
+        "nobody is told to send a saved message again"
+    );
+    assert_eq!(saved(&store), 1);
+
+    let socket = LiveSocket::slack();
+    let last = Boot::slack(&store).start(slack_life(&socket)).await;
+    assert_eq!(last.replied(1).await, ["answered"]);
+    assert_eq!(asked_about(&last.model, "the third question"), 1);
+}
+
+#[tokio::test]
+async fn a_github_event_waiting_for_a_place_at_the_stop_is_saved() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let client = reqwest::Client::new();
+    let address = free_address();
+    let mut boot = github_boot(&store, address).holding_the_first_turn();
+    boot.max_concurrent = 1;
+    let mut life = boot.start(github_life(address)).await;
+    listening(address).await;
+    for repository in ["repo", "other"] {
+        assert_eq!(
+            signed_reload_delivery(&client, address, repository, "pull_request", repository).await,
+            reqwest::StatusCode::OK
+        );
+        if repository == "repo" {
+            life.model.wait_until_entered().await;
+        }
+    }
+    life.stopping().await;
+    until("the waiting event is saved", || saved(&store) == 1).await;
+    life.model.release();
+    let model = Arc::clone(&life.model);
+    life.ended().await;
+    assert_eq!(model.requests(), 1);
+    assert_eq!(saved(&store), 1);
+}
+
+#[tokio::test]
 async fn more_saved_messages_than_places_are_all_answered() {
     let directory = temporary();
     let store = durable_store(directory.path());
