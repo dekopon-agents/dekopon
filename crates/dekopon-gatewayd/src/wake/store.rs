@@ -377,6 +377,7 @@ impl Anchor {
             durability: Durability::Durable,
             level: row.level,
             room: super::SlackRoom::Outside,
+            liveness: None,
         })
     }
 

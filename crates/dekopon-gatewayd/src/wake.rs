@@ -23,7 +23,7 @@ use crate::{
     routes::BoundRoute,
     session::TurnParticipation,
     store::{CheckOutput, CheckState, Durability},
-    transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
+    transport::{InboundMessage, LivenessTarget, MessageId, ReplyTarget, receive_span},
 };
 
 mod delivery;
@@ -168,6 +168,7 @@ pub(crate) struct Anchor {
     durability: Durability,
     level: Option<dekopon_broker_protocol::ConversationLevel>,
     room: SlackRoom,
+    liveness: Option<LivenessTarget>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -249,7 +250,10 @@ impl Anchor {
         ) {
             return None;
         }
-        Self::for_job(message, route)
+        Some(Self {
+            liveness: None,
+            ..Self::for_job(message, route)?
+        })
     }
 
     pub(crate) fn for_job(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
@@ -269,6 +273,7 @@ impl Anchor {
             },
             level: route.claim_level(),
             room: SlackRoom::of(message),
+            liveness: message.liveness.clone(),
         })
     }
 
@@ -326,17 +331,20 @@ impl Anchor {
         text: String,
         job: Option<TraceParent>,
     ) -> InboundMessage {
-        self.inbound_message(
+        let shown = text.clone();
+        let message = self.inbound_message(
             MessageId::Job {
                 origin: self.origin.clone(),
                 receipt: None,
                 id,
                 agent: self.agent.clone(),
+                ended: std::time::SystemTime::now(),
                 withdrawn: dekopon_process::CancelSignal::never(),
             },
             text,
             job,
-        )
+        );
+        self.in_its_chat(message, shown)
     }
 
     pub(crate) fn question_inbound(
@@ -346,7 +354,8 @@ impl Anchor {
         asked_in: Option<TraceParent>,
         ended: dekopon_process::CancelSignal,
     ) -> InboundMessage {
-        let mut message = self.inbound_message(
+        let shown = dekopon_agent::arrival::Speaker::Subagent(asker).render(&text);
+        let message = self.inbound_message(
             MessageId::Subagent {
                 origin: self.origin.clone(),
                 asker,
@@ -357,14 +366,16 @@ impl Anchor {
             text,
             asked_in,
         );
-        let recorded = || {
-            let shown = dekopon_agent::arrival::Speaker::Subagent(asker).render(&message.text);
-            Some(crate::transport::SlackRoomText::Authored(shown))
-        };
+        self.in_its_chat(message, shown)
+    }
+
+    fn in_its_chat(&self, mut message: InboundMessage, shown: String) -> InboundMessage {
+        message.liveness.clone_from(&self.liveness);
+        let recorded = Some(crate::transport::SlackRoomText::Authored(shown));
         (message.slack_private_follow, message.slack_room_text) = match self.room {
             SlackRoom::Outside => (false, None),
-            SlackRoom::Recorded => (false, recorded()),
-            SlackRoom::Followed => (true, recorded()),
+            SlackRoom::Recorded => (false, recorded),
+            SlackRoom::Followed => (true, recorded),
         };
         message
     }

@@ -23,15 +23,8 @@ const DEFAULT_NOTE_ETA: &str = "{note} (~{eta_s} s)…";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ProgressText {
     Line(String),
-    Plan {
-        plan: Plan,
-        fallback: String,
-    },
-    Card {
-        card: Card,
-        title: String,
-        draw: u32,
-    },
+    Plan { plan: Plan, fallback: String },
+    Card { card: Card, title: String },
 }
 
 impl From<Plan> for ProgressText {
