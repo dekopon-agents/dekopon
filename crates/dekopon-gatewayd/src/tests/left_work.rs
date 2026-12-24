@@ -644,24 +644,22 @@ async fn work_names_the_login_it_started_with_even_when_nobody_named_it_and_neve
     let by_host = Room::with_default(Defaults::ByHost).await;
     let ids = dekopon_agent::IdSequence::for_session();
     let claim = Attestation::for_subject(from("a", "start").subject, "reviewer".parse().unwrap());
-    let started_with_a = json!({"named":{"kind":"httpBearer","secret":login("a")}});
+    let started_with = |id| json!({"named":{"kind":"httpBearer","secret":login(id)}});
     for (broker, secret_use, declared) in [
-        (&room.broker, None, None),
-        (&default.broker, None, Some(started_with_a.clone())),
-        (&by_host.broker, None, Some(started_with_a.clone())),
+        (&room.broker, None, started_with(NEEDS_NONE)),
+        (&default.broker, None, started_with("a")),
+        (&by_host.broker, None, started_with("a")),
         (
             &default.broker,
             Some(SecretUseProposal::HttpBearer { secret: login("a") }),
-            Some(started_with_a),
+            started_with("a"),
         ),
     ] {
-        let mut expected = json!({
+        let expected = json!({
             "type": "leftWork",
-            "work": {"phase": "started", "capability": "farm.cancel", "input": {"job": "j1"}}
+            "work": {"phase": "started", "capability": "farm.cancel", "input": {"job": "j1"}},
+            "login": declared
         });
-        if let Some(login) = declared {
-            expected["login"] = login;
-        }
         let invocation = InvocationRequest {
             id: ids.next_invocation(),
             trace_parent: ids.trace_parent(),
@@ -815,6 +813,46 @@ async fn stop_never_ends_another_accounts_job_when_the_starting_login_is_closed_
             panic!("one refusal: {failures:?}")
         };
         assert_eq!(failure.field("reason"), Some("secret-denied"));
+        room.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_never_gives_a_login_to_the_cancel_of_a_job_started_without_one() {
+    for default in [
+        vec![login(NEEDS_NONE)],
+        vec![login(NEEDS_NONE), login(ELSEWHERE)],
+    ] {
+        let room = Room::with_policy(
+            ALL,
+            &["ann"],
+            &[("ann", "b")],
+            json!({"default": default, "pick": [login("b")]}),
+            r#"@id("only-b-cancels") forbid(principal, action == Dekopon::Action::"secret.use",
+                resource) when { context.capability == "farm.cancel" &&
+                resource != Dekopon::Secret::"drn:secret:farm/b" };"#,
+        )
+        .await;
+        let runner = room.runner([
+            script_call("farm start j1 b"),
+            answer("running"),
+            script_call("farm start j1; farm wait xx"),
+            script_call("farm wait j1"),
+        ]);
+        Room::finish_turn(&runner, from("a", "start")).await;
+        for (attempt, waited) in [(1, "xx"), (2, "j1")] {
+            room.stop_turn(&runner, from("a", "work"), |farm| {
+                farm.waits.lock().last().is_some_and(|wait| wait == waited)
+            })
+            .await;
+            room.settle(&runner).await;
+
+            assert_eq!(room.farm.cancels(), [""; 0]);
+            assert!(room.farm.runs("b/j1"));
+            assert!(room.farm.runs("j1"));
+            let failures = room.events("gateway_left_work_cancel_failed");
+            assert_eq!(failures.len(), attempt, "a later Stop still knows the job");
+        }
         room.close().await;
     }
 }

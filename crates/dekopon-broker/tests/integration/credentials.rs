@@ -1707,6 +1707,65 @@ async fn a_request_outside_a_sink_none_default_is_told_of_the_open_login_that_co
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sink_none_default_sends_no_login_by_name_and_is_refused_like_an_unknown_one_when_closed()
+{
+    let upstream = private_upstream(1, r#"{"ok":true}"#);
+    let authority = upstream.authority().to_owned();
+    let nothing = "drn:secret:example/no-login";
+    let mut setup = Setup::new(
+        &authority,
+        json!({ "reader": { "http-probe": { "default": [nothing], "pick": [APP_A] } } }),
+    )
+    .with_policy(
+        &(permit_login("alice", APP_A)
+            + &permit_login("bob", APP_A)
+            + &forbid_login("bob", nothing)),
+    )
+    .with_bindings([SecretUseBinding {
+        sink: SecretSinkKind::Nothing,
+        ..secret_binding("no-login", nothing, &authority, PATH)
+    }]);
+    setup.people = vec!["alice", "bob"];
+    let broker = setup.build(&authority).await.expect("broker");
+    let to = (authority.as_str(), PATH);
+
+    let named = Some(bearer(nothing));
+    let (_, sent) = call_as(&broker, "alice", "reader", FETCH, to, named).await;
+    assert_eq!(status(&sent), 401, "alice's open pick is not sent");
+
+    for (person, proposal, told) in [
+        (
+            "bob",
+            bearer(nothing),
+            format!(
+                "{nothing} can't be used here. Leave out --secret: this chat has a login for httpprobe."
+            ),
+        ),
+        (
+            "bob",
+            bearer(NOWHERE),
+            format!(
+                "{NOWHERE} can't be used here. Leave out --secret: this chat has a login for httpprobe."
+            ),
+        ),
+        (
+            "alice",
+            vm_proposal(nothing),
+            format!("runner bearer: {nothing} can't be used here (retryable=false)"),
+        ),
+    ] {
+        let (refused, _) = call_as(&broker, person, "reader", FETCH, to, Some(proposal)).await;
+        assert_eq!(refused.result.outcome, Denied);
+        assert!(
+            message(refused).is_some_and(|said| said.starts_with(&told)),
+            "{told}"
+        );
+    }
+    assert!(!upstream.request_text().contains("authorization:"));
+    upstream.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn leaving_the_name_out_is_advised_only_for_the_hosts_a_login_is_open_on() {
     let (authority, other) = ("127.0.0.1:9", "127.0.0.1:10");
     let mut setup = Setup::new(

@@ -162,7 +162,7 @@ impl LoginDesk<'_> {
                     picked.insert(binding.binding_id.clone(), login.clone());
                 })?
         };
-        let work_login = (!binding.sends_nothing()).then(|| binding.secret.clone());
+        let work_login = binding.secret.clone();
         // A job starts only once the gateway can match a Stop to it.
         self.work.settle(work_login).await.map_err(|error| {
             tracing::debug!(
@@ -388,7 +388,12 @@ impl Broker {
         proposal: Option<SecretUseProposal>,
     ) -> (CommandLogin<'_>, Option<SecretUse>) {
         let preconditions = match proposal.map(SecretUseProposal::named) {
-            Some(Ok(named)) => return (CommandLogin::Named, Some(named)),
+            Some(Ok(named)) => {
+                return match self.named_anonymous(context, capability, &named) {
+                    Some(login) => (login, None),
+                    None => (CommandLogin::Named, Some(named)),
+                };
+            }
             Some(Err(preconditions)) => Some(preconditions),
             None => None,
         };
@@ -428,6 +433,31 @@ impl Broker {
             | CommandLogin::NeedsRunner { .. } => (None, Vec::new()),
         };
         (CommandLogin::NeedsRunner { listed, open }, None)
+    }
+
+    // Stop names the `sink: none` entry a job started under, and that name never takes a login.
+    fn named_anonymous(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        named: &SecretUse,
+    ) -> Option<CommandLogin<'_>> {
+        match CommandKind::of(Some(named)) {
+            CommandKind::Http => {}
+            CommandKind::Vm => return None,
+        }
+        let set = self.constraints.get(capability)?;
+        let list = self.constraints.listed(context.actor(), &set.provider)?;
+        let binding = self
+            .secrets
+            .default_bindings(list, capability)
+            .into_iter()
+            .find(|binding| binding.secret == named.secret && binding.sends_nothing())?;
+        self.login_open(context, capability, set, binding, SecretSelection::Default)
+            .then(|| CommandLogin::ByHost {
+                bindings: vec![binding],
+                listed: &list.default,
+            })
     }
 
     // Stop always names the login the work started with: an unnamed cancel could take whichever
