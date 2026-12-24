@@ -580,7 +580,17 @@ fn assert_inspect_outcome(
             (InvocationOutcome::Failed, Some("provider-failure"))
         }
         Expected::Echo => {
-            assert!(result.evidence.iter().any(|item| item.kind == "http-calls"));
+            let records = capture.events_where(
+                "dekopon_broker::audit",
+                &[
+                    ("audit.event", "broker.execution"),
+                    ("invocation.id", result.invocation.as_str()),
+                ],
+            );
+            assert_eq!(records.len(), 1, "{records:?}");
+            let calls: Vec<serde_json::Value> =
+                serde_json::from_str(records[0].field("http.calls").unwrap()).unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
             (InvocationOutcome::Denied, Some("denied"))
         }
     };
@@ -1850,8 +1860,8 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
             assert_eq!(question.message.subject.name(), &child.scope.subject);
             assert!(matches!(
                 &question.message.message_id,
-                MessageId::Subagent { job, agent, .. }
-                    if job.get() == 1 && *agent == child.scope.agent
+                MessageId::Subagent { asker, agent, .. }
+                    if asker.job().get() == 1 && *agent == child.scope.agent
             ));
             question.landed.send(landed).unwrap();
         });
@@ -1913,6 +1923,87 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
         listener.message(&child.scope, "0", ask).await,
         (429, busy.to_owned())
     );
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_subagent_takes_its_question_with_it_and_its_answer_reaches_no_other() {
+    use crate::transport::MessageId;
+
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let mut questions = job.fixture.children.jobs.take_notices();
+    let listener = Subagents::serve(&job.fixture).await;
+    let sender = scope("writer", "second");
+    let (first, second) = (
+        job.fixture.subagent_of(&parent),
+        job.fixture.subagent_of(&parent),
+    );
+    let mut asked = Vec::new();
+    for child in [&first, &second] {
+        let ask = json!({"text":"which release?"});
+        let (reply, question) = tokio::join!(listener.message(&child.scope, "0", ask), async {
+            let question = questions.question().await;
+            question.landed.send(crate::jobs::Landed::NextTurn).unwrap();
+            question.message.message_id
+        });
+        assert_eq!(reply.0, 200);
+        asked.push(question);
+    }
+    let [first_id, second_id] = [0, 1].map(|index| {
+        let MessageId::Subagent { asker, .. } = &asked[index] else {
+            panic!("{} is not a question", asked[index])
+        };
+        *asker
+    });
+    let unknown = dekopon_process::SubagentId::new(second_id.job(), second_id.number() + 1);
+    let withdrawn = || asked.iter().map(|id| id.withdrawn()).collect::<Vec<_>>();
+    assert_eq!(withdrawn(), [false, false]);
+    drop(first);
+    assert_eq!(withdrawn(), [true, false]);
+
+    let answer = json!({"text":"r-7313"});
+    for (to, status, report) in [
+        (
+            first_id,
+            409,
+            format!(
+                "subagent {first_id} has finished or is writing its last reply; job 1 is still running"
+            ),
+        ),
+        (
+            unknown,
+            404,
+            format!(
+                "job 1 has no subagent {unknown}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now"
+            ),
+        ),
+    ] {
+        assert_eq!(
+            listener
+                .message(&sender, &to.to_string(), answer.clone())
+                .await,
+            (status, report)
+        );
+    }
+    let second_address = second_id.to_string();
+    for _ in 0..crate::session::MAILBOX_CAPACITY {
+        assert_eq!(
+            listener
+                .message(&sender, &second_address, answer.clone())
+                .await,
+            (200, format!("subagent {second_id} accepted the message"))
+        );
+    }
+    assert_eq!(
+        listener.message(&sender, &second_address, answer).await,
+        (
+            429,
+            format!(
+                "subagent {second_id} has too many messages waiting; send this again in a moment"
+            )
+        )
+    );
+    drop(second);
     job.stop().await;
 }
 
@@ -2059,7 +2150,9 @@ async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
             .unwrap();
         assert_eq!(result.status().as_u16(), status);
     }
-    for id in ["00", "01", "%30", "%31", "+1", "invalid"] {
+    for id in [
+        "00", "01", "%30", "%31", "+1", "invalid", "0.1", "1.", ".1", "1.0", "1.01", "1.1.1",
+    ] {
         assert_eq!(
             listener
                 .message(&sender, id, json!({"text":"test"}))

@@ -722,8 +722,6 @@ fn parse_delivery(
                     }),
                     receive_span: receipt,
                     received_at: tokio::time::Instant::now(),
-                    native_group: None,
-                    constituents: Vec::new(),
                     earlier: Vec::new(),
                     waiting: None,
                     tracking: Default::default(),

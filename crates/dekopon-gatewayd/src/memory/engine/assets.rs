@@ -18,7 +18,7 @@ impl Sender {
                 let Some(part) = lowest_queued(&asset.join(lines).summaries) else {
                     continue;
                 };
-                if !self.assets.is_resident(access, asset.number) {
+                if !self.assets.is_readable(access, asset.number, asset.kind) {
                     continue;
                 }
                 let key = (stem.to_owned(), header.id, asset.number);

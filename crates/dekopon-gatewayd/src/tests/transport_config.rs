@@ -46,60 +46,6 @@ async fn slack_liveness_and_experience_are_explicit_and_strict() {
 }
 
 #[tokio::test]
-async fn whatsapp_collection_durations_validate_together_and_zero_bypasses() {
-    let directory = temporary();
-    let mut doc = document(directory.path());
-    doc["transports"][0] = json!({
-        "name":"dev", "kind":"whatsappCloudApi", "appSecretEnv":"APP",
-        "verifyTokenEnv":"VERIFY", "accessTokenEnv":"ACCESS", "bind":"127.0.0.1:9080",
-        "callbackPath":"/wa", "wabaId":"123", "phoneNumberId":"456", "graphApiVersion":"v25.0"
-    });
-    for (quiet, maximum, valid) in [
-        (5000, 15000, true),
-        (900, 2400, true),
-        (900, 900, true),
-        (900, 899, false),
-        (900, 0, false),
-        (0, 0, true),
-        (0, 1, true),
-        (u32::MAX, u32::MAX, true),
-    ] {
-        doc["transports"][0]["debounceMs"] = json!(quiet);
-        doc["transports"][0]["debounceMaxWaitMs"] = json!(maximum);
-        let result = load(directory.path(), &doc).await;
-        if valid {
-            let config = result.unwrap();
-            assert!(
-                matches!(&config.transports[0], config::TransportConfig::WhatsappCloudApi {
-                debounce_ms, debounce_max_wait_ms, ..
-            } if *debounce_ms == quiet && *debounce_max_wait_ms == maximum)
-            );
-        } else {
-            assert!(reports(&result.unwrap_err(), |problem| matches!(
-                problem,
-                ConfigProblem::InvalidWhatsappDebounce { .. }
-            )));
-        }
-    }
-    for field in ["debounceMs", "debounceMaxWaitMs"] {
-        for invalid in [
-            json!(-1),
-            json!(1.5),
-            json!("5000"),
-            json!(null),
-            json!(u64::from(u32::MAX) + 1),
-        ] {
-            doc["transports"][0][field] = invalid;
-            assert!(matches!(
-                load(directory.path(), &doc).await,
-                Err(ConfigError::Decode { .. })
-            ));
-        }
-        doc["transports"][0][field] = json!(0);
-    }
-}
-
-#[tokio::test]
 async fn whatsapp_configuration_is_explicit_strict_and_pinned() {
     let directory = temporary();
     let mut document = document(directory.path());
@@ -124,8 +70,6 @@ async fn whatsapp_configuration_is_explicit_strict_and_pinned() {
         resolved.transports.first(),
         Some(config::TransportConfig::WhatsappCloudApi {
             callback_path,
-            debounce_ms: 5000,
-            debounce_max_wait_ms: 15000,
             graph_endpoint: Some(endpoint),
             ..
         }) if callback_path == "/webhooks/whatsapp"
@@ -173,6 +117,21 @@ async fn whatsapp_configuration_is_explicit_strict_and_pinned() {
                 "invalid {field}={value} failed closed for the wrong reason: {error:?}"
             );
         }
+    }
+
+    for removed in ["debounceMs", "debounceMaxWaitMs"] {
+        let mut stale = document.clone();
+        stale["transports"][0][removed] = json!(0);
+        let error = load(directory.path(), &stale)
+            .await
+            .expect_err("a removed setting is refused as unknown");
+        assert!(matches!(error, ConfigError::Decode { .. }), "{error:?}");
+        assert!(
+            dekopon_core::error_chain(&error)
+                .to_string()
+                .contains(removed),
+            "{error:?}"
+        );
     }
 
     load(directory.path(), &document)

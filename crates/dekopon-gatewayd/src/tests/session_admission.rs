@@ -50,7 +50,7 @@ async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
     let mut followed = message("ambient");
     followed.message_id = MessageId::Follow("native-id".into(), 0);
     let anchor = crate::wake::Anchor::for_job(&message(""), &journal_route()).unwrap();
-    let id = dekopon_process::JobId::new(1);
+    let id = dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1);
     let question =
         anchor.question_inbound(id, "which release?".to_owned(), None, CancelSignal::never());
     let (landed, answer) = tokio::sync::oneshot::channel();

@@ -216,7 +216,7 @@ pub(crate) fn kill(
     } else {
         Some(first)
     };
-    let ids = first_id
+    let mut ids = first_id
         .into_iter()
         .chain(words)
         .map(|word| id(word))
@@ -224,6 +224,8 @@ pub(crate) fn kill(
     if ids.is_empty() {
         return Err(CommandFailure::usage("usage: kill [-s SIG | -SIG] job ..."));
     }
+    // A job's number is above its starter's, so `kill 1 2` never finds 2 already ended by 1.
+    ids.sort_unstable_by(|left, right| right.cmp(left));
     let mut refusal = None;
     for id in ids {
         if let Err(error) = control.kill(id) {

@@ -331,24 +331,24 @@ impl Anchor {
 
     pub(crate) fn question_inbound(
         &self,
-        job: dekopon_process::JobId,
+        asker: dekopon_process::SubagentId,
         text: String,
         asked_in: Option<TraceParent>,
-        stopped: dekopon_process::CancelSignal,
+        ended: dekopon_process::CancelSignal,
     ) -> InboundMessage {
         let mut message = self.inbound_message(
             MessageId::Subagent {
                 origin: self.origin.clone(),
-                job,
+                asker,
                 agent: self.agent.clone(),
                 asked: std::time::SystemTime::now(),
-                stopped,
+                ended,
             },
             text,
             asked_in,
         );
         let recorded = || {
-            let shown = dekopon_agent::arrival::Speaker::Subagent(job).render(&message.text);
+            let shown = dekopon_agent::arrival::Speaker::Subagent(asker).render(&message.text);
             Some(crate::transport::SlackRoomText::Authored(shown))
         };
         (message.slack_private_follow, message.slack_room_text) = match self.room {
@@ -410,8 +410,6 @@ impl Anchor {
             liveness: None,
             receive_span: span,
             received_at: tokio::time::Instant::now(),
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),
