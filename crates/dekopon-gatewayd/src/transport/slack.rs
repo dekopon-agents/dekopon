@@ -519,11 +519,7 @@ impl SlackTransport {
         if matches!(event["channel_type"].as_str(), Some("im" | "channel")) {
             return None;
         }
-        let channel = match event["type"].as_str()? {
-            "reaction_added" => event["item"]["channel"].as_str()?,
-            "message" | "app_mention" => event["channel"].as_str()?,
-            _ => return None,
-        };
+        let channel = event["channel"].as_str()?;
         // This candidate only identifies an existing invitation. Slack must still verify the room kind.
         let private_thread = event["channel_type"].as_str() == Some("group")
             || self.channel_kinds.get(&format!("{}:{channel}", team?))
@@ -715,15 +711,10 @@ impl SlackTransport {
         else {
             return Ok(());
         };
-        if posted_in == SlackChannelKind::Mpim
-            && Some(invitation) != observed.as_ref().and_then(|o| o.invitation)
-        {
-            return Ok(());
-        }
-        if posted_in == SlackChannelKind::PrivateChannel
-            && !observed
-                .as_ref()
-                .is_some_and(|o| o.invitations.contains(&invitation))
+        // The first receipt decides, so a redelivered thumbs down cannot end a newer invitation.
+        if !observed
+            .as_ref()
+            .is_some_and(|first| first.invitations.contains(&invitation))
         {
             return Ok(());
         }
@@ -867,7 +858,10 @@ impl SlackTransport {
                 .is_some_and(|receipt| receipt.thread_invitation.is_some());
         let projection = project_message(event, top_text);
         let mut message_id = MessageId::Native(ts.to_owned());
-        let mut room_received_at = None;
+        // Use the original receipt so a redelivered stop cannot cancel newer work.
+        let received_at = follow_route
+            .and(observed.as_ref())
+            .map_or_else(tokio::time::Instant::now, |first| first.received_at);
         let mut addressed = explicitly_addressed;
         // The thread becomes its asker's only once their turn starts, and until then a plain stop
         // must still reach the request that waits for a place.
@@ -883,8 +877,6 @@ impl SlackTransport {
                     || (private_thread && (followed || previous_private_invitation)))
                     && follow_route.is_some() =>
             {
-                // Use the original receipt so a redelivered stop cannot cancel newer explicit work.
-                room_received_at = observed.as_ref().map(|first| first.received_at);
                 let stop = generation.as_ref().is_some_and(|active| {
                     active
                         .stop_cause(Some(&self.identity), &projection.control, true)
@@ -986,7 +978,7 @@ impl SlackTransport {
                 conversation_id,
             }),
             receive_span: received.clone(),
-            received_at: room_received_at.unwrap_or_else(tokio::time::Instant::now),
+            received_at,
             arrival: observed.and_then(|first| arrival(ts, first.received_at)),
             earlier: Vec::new(),
             waiting: None,

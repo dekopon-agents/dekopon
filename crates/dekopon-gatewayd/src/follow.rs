@@ -227,8 +227,18 @@ struct Marked {
     marker: FollowMarker,
     seq: MarkerSeq,
     home: FollowHome,
+    since: tokio::time::Instant,
     cancel: CancelHandle,
     signal: CancelSignal,
+}
+
+impl Marked {
+    fn continues(&mut self, earlier: &Self) {
+        self.invitation = earlier.invitation;
+        self.since = earlier.since;
+        self.cancel.clone_from(&earlier.cancel);
+        self.signal.clone_from(&earlier.signal);
+    }
 }
 
 struct Leaving {
@@ -388,6 +398,7 @@ impl FollowTable {
     ) -> Self {
         let mut resident = HashMap::new();
         let mut written = HashMap::new();
+        let since = tokio::time::Instant::now();
         let mut live: Vec<_> = follows
             .into_iter()
             .filter(|(_, row)| row.marker.until_ms > millis(now))
@@ -409,6 +420,7 @@ impl FollowTable {
                     marker: row.marker,
                     seq,
                     home,
+                    since,
                     cancel,
                     signal,
                 },
@@ -466,6 +478,7 @@ impl FollowTable {
             marker: FollowMarker { at_ms, until_ms },
             seq,
             home,
+            since: tokio::time::Instant::now(),
             cancel,
             signal,
         })
@@ -482,11 +495,11 @@ impl FollowTable {
         }
     }
 
-    pub(crate) fn invited(&self, key: &str) -> Option<u64> {
+    pub(crate) fn invited(&self, key: &str) -> Option<(u64, tokio::time::Instant)> {
         self.resident
             .lock()
             .get(key)
-            .map(|marked| marked.invitation.0)
+            .map(|marked| (marked.invitation.0, marked.since))
     }
 
     pub(crate) fn running_invitation(&self, key: String, id: u64) -> Option<RunningInvitation> {
@@ -548,9 +561,7 @@ impl FollowTable {
             return Err(FollowError::Full);
         }
         if let Some(active) = resident.get(key) {
-            marked.invitation = active.invitation;
-            marked.cancel.clone_from(&active.cancel);
-            marked.signal.clone_from(&active.signal);
+            marked.continues(active);
         }
         resident.insert(key.to_owned(), marked.clone());
         Ok(PendingFollow {
@@ -577,10 +588,8 @@ impl FollowTable {
         }) else {
             return Err(FollowError::Absent);
         };
-        let mut marked = self.mark(now, current.home)?;
-        marked.invitation = current.invitation;
-        marked.cancel.clone_from(&current.cancel);
-        marked.signal.clone_from(&current.signal);
+        let mut marked = self.mark(now, current.home.clone())?;
+        marked.continues(&current);
         match self.persist(key, &marked.home, Persist::Follow(marked.marker)) {
             Ok(()) => {
                 if self.leaving.lock().contains_key(key) {
@@ -1365,6 +1374,7 @@ mod tests {
                 invitation: seq,
                 seq,
                 home: home(),
+                since: tokio::time::Instant::now(),
                 cancel,
                 signal,
             },
@@ -1610,7 +1620,7 @@ mod tests {
         let now = SystemTime::now();
         let key = "c".repeat(64);
         table.stay_and_write(&key, home(), now).unwrap();
-        let id = table.invited(&key).unwrap();
+        let (id, _) = table.invited(&key).unwrap();
         assert!(table.suspend_invitation(&key, id));
         let waiting = table.wait_for_group_stop(&key);
         tokio::pin!(waiting);

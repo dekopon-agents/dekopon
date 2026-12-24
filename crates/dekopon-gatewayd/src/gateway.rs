@@ -925,23 +925,25 @@ impl Gateway {
             };
             let mut stopped = self.stop(&request, scope);
             let edits = std::mem::take(&mut stopped.edits);
-            let mut banished = false;
+            let mut for_chat = false;
             if !message.is_slack_room()
                 && let Some((_, route)) = route
                 && route.supports_follow(&message.conversation)
                 && let Some(table) = self.runner.follow.as_ref()
             {
                 let key = route.follow_key(&message.conversation);
-                if let Some(invitation) = table.invited(&key) {
-                    banished = true;
-                    follow_pending.remove(&key);
-                    self.stop_group_follow(
-                        sessions,
-                        route,
-                        &message.conversation,
-                        &message.subject,
-                        (invitation, cause),
-                    );
+                if let Some((invitation, since)) = table.invited(&key) {
+                    for_chat = true;
+                    if since <= message.received_at {
+                        follow_pending.remove(&key);
+                        self.stop_group_follow(
+                            sessions,
+                            route,
+                            &message.conversation,
+                            &message.subject,
+                            (invitation, cause),
+                        );
+                    }
                 }
             }
             if main_box {
@@ -970,7 +972,7 @@ impl Gateway {
                     CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
                 }
             }
-            if banished
+            if for_chat
                 || (room_stop
                     && (message.addressed == Some(false)
                         || matches!(message.message_id, MessageId::Follow(..))))
@@ -1513,7 +1515,7 @@ impl Gateway {
     fn invitation_lapsed(&self, message: &InboundMessage) -> bool {
         message
             .message_id
-            .asked_under()
+            .job_invitation()
             .is_some_and(|(key, invitation)| {
                 self.runner.follow.as_ref().is_none_or(|table| {
                     table

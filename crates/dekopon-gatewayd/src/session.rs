@@ -3301,15 +3301,13 @@ async fn session_turn(
     };
     let reminder = message.message_id.reminder();
     let follow = runner.follow.as_ref().filter(|_| route.follow);
-    if message.is_slack_room()
-        && matches!(
-            message.message_id,
-            MessageId::Native(_)
-                | MessageId::QuestionAnswer(_)
-                | MessageId::Follow(..)
-                | MessageId::Subagent { .. }
-        )
-        && let Some(table) = follow
+    if matches!(
+        message.message_id,
+        MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Follow(..)
+            | MessageId::Subagent { .. }
+    ) && let Some(table) = follow
     {
         table
             .wait_for_group_stop(&route.follow_key(&message.conversation))
@@ -3320,15 +3318,15 @@ async fn session_turn(
     }
     let invited = match &message.message_id {
         MessageId::Follow(_, id) => Some((route.follow_key(&message.conversation), *id)),
-        MessageId::Subagent { .. } => message
-            .message_id
-            .asked_under()
-            .map(|(key, id)| (key.to_owned(), id)),
-        MessageId::Native(_)
+        MessageId::Job { .. }
+        | MessageId::Subagent { .. }
+        | MessageId::Native(_)
         | MessageId::QuestionAnswer(_)
         | MessageId::Github(_)
-        | MessageId::Wake { .. }
-        | MessageId::Job { .. } => None,
+        | MessageId::Wake { .. } => message
+            .message_id
+            .job_invitation()
+            .map(|(key, id)| (key.to_owned(), id)),
     };
     let invitation = if let Some((key, id)) = invited {
         let Some(invitation) = follow.and_then(|table| table.running_invitation(key, id)) else {
@@ -3930,7 +3928,10 @@ async fn session_turn(
         .map(Opening::Previous);
     // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
     let stopped_jobs = (!cancellation.signal().is_cancelled())
-        .then(|| runner.jobs.take_untold_stops(&key))
+        .then(|| {
+            let chat = route.follow_key(&message.conversation);
+            runner.jobs.take_untold_stops(&key, &chat)
+        })
         .flatten();
     let stop_notice = stop_notice
         .into_iter()
@@ -5376,7 +5377,7 @@ async fn session_turn(
                         .or_insert(notice);
                 }
                 if let Some(stopped_jobs) = stopped_jobs {
-                    runner.jobs.keep_untold_stops(&key, stopped_jobs);
+                    runner.jobs.keep_untold_stops(stopped_jobs);
                 }
             }
             (
@@ -5613,7 +5614,7 @@ async fn session_turn(
         if let Some((table, key, target)) = leave {
             let index = route.route_index;
             let (invited, by_route) = match target {
-                crate::follow::LeaveTarget::Route => (table.invited(&key), true),
+                crate::follow::LeaveTarget::Route => (table.invited(&key).map(|(id, _)| id), true),
                 crate::follow::LeaveTarget::Invitation(id) => (id, false),
             };
             let left = invited.filter(|&id| {

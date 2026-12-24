@@ -3544,7 +3544,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
         jobs.tell_agent(&stopped);
-        assert_eq!(jobs.take_untold_stops(&key).is_none(), read_only);
+        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), read_only);
     }
 }
 

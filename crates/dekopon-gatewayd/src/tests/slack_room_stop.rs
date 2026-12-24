@@ -13,6 +13,7 @@ const STOP: &str = "1700000000.000003";
 const NEXT: &str = "1700000000.000004";
 const ALICE: &str = "u0alice";
 const BOB: &str = "u0bob";
+const CAROL: &str = "u0carol";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn room_config(
@@ -314,14 +315,6 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
                     .then(|| crate::transport::SlackRoomText::Authored(text.to_owned()));
                 msg
             };
-            let probes = || {
-                ResponseEnvelope::chat_capabilities(
-                    vec![capability("cli-probe.upper")],
-                    vec!["probe".into()],
-                    BTreeMap::new(),
-                    Some("bob".parse().unwrap()),
-                )
-            };
             let directory = temporary();
             let route_kind = if kind == ConversationKind::Thread {
                 "channel"
@@ -362,7 +355,7 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
             while unanswered.len() < 2 {
                 let asked = Exchange::accept(&listener).await;
                 if matches!(asked.request.request, BrokerRequest::Capabilities { .. }) {
-                    asked.answer(probes()).await;
+                    asked.answer(probes("bob")).await;
                 } else {
                     unanswered.push(asked);
                 }
@@ -407,24 +400,205 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
             .unwrap_or_else(|_| panic!("{case}: the stop ended the job"));
             assert_eq!(jobs.list(&owner).len(), 1, "{case}");
 
-            send(&sender, in_chat(BOB, NEXT, "What happened?"));
+            let mut question = in_chat(ALICE, NEXT, "What happened?");
+            question.slack_private_follow = false;
+            send(&sender, question);
             let next = Exchange::accept(&listener).await;
             assert!(
                 matches!(next.request.request, BrokerRequest::Capabilities { .. }),
                 "{case}: the stopped turn made another call"
             );
-            next.answer(probes()).await;
+            next.answer(probes("alice")).await;
             finish_gateway(sender, task).await;
             drop(unanswered);
             assert_eq!(driver.replies(), ["Back."], "{case}");
             assert_eq!(models.requests(), 2, "{case}");
             let heard = models.prompt(1).pop().unwrap().1;
             assert!(
-                heard.contains(r#"the person stopped job 1 ("probe upper --text job")"#),
+                heard.contains("the person stopped job 1"),
+                "{case}: {heard}"
+            );
+            let shares_history = kind == ConversationKind::Thread && !private;
+            assert_eq!(
+                heard.contains(r#"stopped job 1 ("probe upper --text job")"#),
+                shares_history,
                 "{case}: {heard}"
             );
         }
     }
+}
+
+struct Chat {
+    _directory: tempfile::TempDir,
+    table: Arc<FollowTable>,
+    key: String,
+    jobs: Arc<crate::jobs::Jobs>,
+    gate: crate::session::SessionGate,
+    driver: Arc<RecordingDriver>,
+    sender: dekopon_concurrency::Sender<TransportEvent, dekopon_concurrency::Refuse>,
+    serving: tokio::task::JoinHandle<crate::ServeOutcome>,
+    runs: mpsc::UnboundedReceiver<Exchange>,
+    broker: tokio::task::JoinHandle<()>,
+}
+
+impl Chat {
+    async fn followed(models: &Arc<ModelScript>) -> Self {
+        let directory = temporary();
+        let (_, routes) = room_config(directory.path(), true).await;
+        let path = directory.path().join("broker.sock");
+        let listener = listen(&path);
+        let (forward, runs) = mpsc::unbounded_channel();
+        let broker = tokio::spawn(async move {
+            loop {
+                let mut peer = DescriptorStream::new(listener.accept().await.unwrap().0);
+                let (request, _descriptors) =
+                    peer.read_frame(FrameLimits::default()).await.unwrap();
+                let asked = Exchange { request, peer };
+                if matches!(asked.request.request, BrokerRequest::Capabilities { .. }) {
+                    asked.answer(probes("bob")).await;
+                } else if forward.send(asked).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut running = Arc::into_inner(runner(served_by(path), Arc::clone(models), 4)).unwrap();
+        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+        let key =
+            routes.routes()[0].follow_key(&native_message(BOB, FIRST, FIRST, "").conversation);
+        table
+            .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        running.follow = Some(Arc::clone(&table));
+        let jobs = Arc::clone(&running.jobs);
+        let gate = running.gate.clone();
+        let driver = Arc::new(RecordingDriver::default());
+        let (sender, serving) = start_gateway(
+            Arc::new(running),
+            CurrentGeneration::boot(routes, Arc::new(vec!["stop".into()])),
+            None,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        );
+        Self {
+            _directory: directory,
+            table,
+            key,
+            jobs,
+            gate,
+            driver,
+            sender,
+            serving,
+            runs,
+            broker,
+        }
+    }
+
+    fn say_followed(&self, user: &str, ts: &str, text: &str) {
+        let id = invitation(&self.table, &self.key);
+        send(
+            &self.sender,
+            followed(native_message(user, ts, FIRST, text), id),
+        );
+    }
+
+    async fn next_run(&mut self) -> Exchange {
+        tokio::time::timeout(TIMEOUT, self.runs.recv())
+            .await
+            .expect("a script called the broker")
+            .unwrap()
+    }
+
+    async fn finish(self) -> Vec<String> {
+        finish_gateway(self.sender, self.serving).await;
+        self.broker.abort();
+        self.driver.replies()
+    }
+}
+
+async fn until(what: &str, mut reached: impl FnMut() -> bool) {
+    tokio::time::timeout(TIMEOUT, async {
+        while !reached() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_the_job_a_finished_jobs_own_turn_started() {
+    let models = ModelScript::new([
+        script_call("probe upper --text first &"),
+        answer("Started."),
+        script_call("sleep 3600 &"),
+        answer("Went on."),
+    ]);
+    let mut chat = Chat::followed(&models).await;
+    let owner = crate::jobs::JobOwner::of(&native_message(BOB, FIRST, FIRST, ""));
+    chat.say_followed(BOB, FIRST, "Work in the background.");
+    let first = chat.next_run().await;
+    until("the first turn answered", || {
+        chat.driver.replies() == ["Started."]
+    })
+    .await;
+    first.answer_upper("first").await;
+    until("the finished job's turn answered", || {
+        chat.driver.replies() == ["Started.", "Went on."]
+    })
+    .await;
+    let second = |jobs: &crate::jobs::Jobs| {
+        jobs.list(&owner)
+            .into_iter()
+            .find(|job| job.id == dekopon_process::JobId::new(2))
+            .expect("the finished job's turn started a job")
+            .state
+    };
+    assert!(matches!(
+        second(&chat.jobs),
+        dekopon_process::JobState::Running { .. }
+    ));
+    chat.say_followed(ALICE, STOP, "stop");
+    until("the stop ended the second job", || {
+        matches!(
+            second(&chat.jobs),
+            dekopon_process::JobState::Finished {
+                outcome: dekopon_process::JobOutcome::Cancelled,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(chat.finish().await, ["Started.", "Went on."]);
+    assert_eq!(models.requests(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_job_that_waited_behind_another_turn_starts_nothing_after_the_stop() {
+    let models = ModelScript::new([
+        script_call("probe upper --text job &"),
+        answer("Started."),
+        script_call("probe upper --text mine"),
+        answer("Your answer."),
+    ]);
+    let mut chat = Chat::followed(&models).await;
+    chat.say_followed(BOB, FIRST, "Work in the background.");
+    let job = chat.next_run().await;
+    until("the first turn answered", || {
+        chat.driver.replies() == ["Started."]
+    })
+    .await;
+    let asked = native_message(ALICE, SECOND, FIRST, "A question of my own.");
+    send(&chat.sender, asked.clone());
+    let mine = chat.next_run().await;
+    job.answer_upper("job").await;
+    until("the finished job waits behind the question", || {
+        chat.gate.has_waiting(&asked)
+    })
+    .await;
+    chat.say_followed(CAROL, STOP, "stop");
+    until_left(&chat.table, &chat.key).await;
+    mine.answer_upper("mine").await;
+    assert_eq!(chat.finish().await, ["Started.", "Your answer."]);
+    assert_eq!(models.requests(), 4);
 }
 
 #[tokio::test]
@@ -607,6 +781,31 @@ impl Exchange {
             .await
             .unwrap();
     }
+
+    async fn answer_upper(mut self, text: &str) {
+        let mut replies = VecDeque::from([
+            (upper_proposal(text), Vec::new()),
+            (
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+                Vec::new(),
+            ),
+        ]);
+        let (reply, _) =
+            dekopon_test_support::next_broker_reply(&self.request, &mut replies).unwrap();
+        self.peer
+            .write_frame(&reply, &[], FrameLimits::default())
+            .await
+            .unwrap();
+    }
+}
+
+fn probes(who: &str) -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability("cli-probe.upper")],
+        vec!["probe".into()],
+        BTreeMap::new(),
+        Some(who.parse().unwrap()),
+    )
 }
 
 fn listing(who: &str, capabilities: Vec<AvailableCapability>) -> ResponseEnvelope {
@@ -665,6 +864,131 @@ fn group_event(user: &str, ts: &str, root: Option<&str>, text: &str) -> Value {
     event["channel"] = json!(ROOM);
     event["channel_type"] = json!("mpim");
     event
+}
+
+#[tokio::test]
+async fn a_public_threads_redelivered_stop_cannot_end_a_newer_invitation() {
+    const PUBLIC: &str = "c0123abc";
+    let directory = temporary();
+    let (_, routes) = followed_config(directory.path(), false, "channel", "persistent").await;
+    let mut thread = native_message(ALICE, FIRST, FIRST, "");
+    thread.conversation.kind = ConversationKind::Thread;
+    thread.conversation.id = PUBLIC.to_owned();
+    let key = routes.routes()[0].follow_key(&thread.conversation);
+    for said in [Said::Word("stop"), Said::Word("mute"), Said::ThumbsDown] {
+        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+        let invite = || {
+            table
+                .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+                .unwrap();
+            invitation(&table, &key)
+        };
+        let old = invite();
+        let generation =
+            CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()]));
+        generation.set_follow(Some(Arc::clone(&table)));
+        let event = |ts: &str| match said {
+            Said::Word(word) => {
+                let mut event = channel_message(BOB, ts, Some(FIRST), word);
+                event.as_object_mut().unwrap().remove("channel_type");
+                event
+            }
+            Said::ThumbsDown => json!({
+                "type": "reaction_added", "user": BOB, "item_user": BOT_USER, "reaction": "-1",
+                "event_ts": ts, "item": {"type": "message", "channel": PUBLIC, "ts": SECOND}
+            }),
+        };
+        let mut other_thread = channel_message(BOB, NEXT, Some(NEXT), "<@u0botbot> hello");
+        other_thread["thread_ts"] = json!(SECOND);
+        let frames = vec![
+            events_envelope("lost", event(STOP)),
+            events_envelope("received", other_thread),
+            events_envelope("redelivered", event(STOP)),
+            events_envelope("new", event("1700000000.000005")),
+        ];
+        let socket = spawn_socket_mock(frames);
+        let standard = slack_handler(vec![socket.url]);
+        let lookups = AtomicUsize::new(0);
+        let http = spawn_http_mock(move |path, body| {
+            let lost = || lookups.fetch_add(1, Ordering::SeqCst) == 0;
+            match path {
+                "/api/conversations.info?channel=c0123abc"
+                | "/api/reactions.get?channel=c0123abc&timestamp=1700000000.000002"
+                    if lost() =>
+                {
+                    json!({"ok": false, "error": "internal_error"})
+                }
+                "/api/reactions.get?channel=c0123abc&timestamp=1700000000.000002" => {
+                    json!({"ok": true, "type": "message", "channel": PUBLIC,
+                    "message": {"user": BOT_USER, "ts": SECOND, "thread_ts": FIRST}})
+                }
+                _ => standard(path, body),
+            }
+        });
+        let mut slack = crate::transport::slack::SlackTransport::new(
+            TRANSPORT.to_owned(),
+            http.base,
+            "xapp-fixture".to_owned(),
+            "xoxb-fixture".to_owned(),
+            SlackExperience::Classic,
+        )
+        .unwrap()
+        .with_generation(generation.clone());
+        slack.connect().await.unwrap();
+        let other = next_message(&mut slack).await;
+        assert_eq!(other.message_id, MessageId::Native(NEXT.to_owned()));
+
+        assert!(table.suspend_invitation(&key, old));
+        table.finish_group_stop(&key, old).unwrap();
+        let new = invite();
+        assert_ne!(new, old);
+        match said {
+            Said::Word(_) => {
+                let (broker, _requests) = stub_broker(temporary().path(), Vec::new()).await;
+                let mut running =
+                    Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+                running.follow = Some(Arc::clone(&table));
+                let gateway = Gateway::serving(
+                    Arc::new(running),
+                    generation,
+                    Arc::default(),
+                    Arc::default(),
+                );
+                let mut pending = crate::follow::Debounce::default();
+                let mut sessions = tokio::task::JoinSet::new();
+                let redelivered = next_message(&mut slack).await;
+                assert_eq!(redelivered.message_id, MessageId::Native(STOP.to_owned()));
+                gateway.dispatch(&mut sessions, &mut pending, redelivered);
+                assert_eq!(invitation(&table, &key), new, "{said:?}");
+                assert!(
+                    pending.deadline().is_none(),
+                    "{said:?}: the old stop is not chatter for the new invitation"
+                );
+                let fresh = next_message(&mut slack).await;
+                gateway.dispatch(&mut sessions, &mut pending, fresh);
+                assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
+                while let Some(saved) = sessions.join_next().await {
+                    saved.unwrap();
+                }
+            }
+            Said::ThumbsDown => {
+                let left = tokio::time::timeout(TIMEOUT, slack.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let TransportEvent::FollowLeave { invitation, .. } = left else {
+                    panic!("only the new thumbs down asks to leave");
+                };
+                assert_eq!(invitation, new);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), slack.next())
+                        .await
+                        .is_err(),
+                    "the redelivered thumbs down asked to leave too"
+                );
+            }
+        }
+    }
 }
 
 async fn slack_events(
@@ -1064,66 +1388,83 @@ async fn answer_stay(listener: &UnixListener) {
 
 #[tokio::test]
 async fn an_immediate_same_sender_same_root_reinvite_waits_for_the_stop_to_be_saved() {
-    let dir = temporary();
-    let (config, routes) = room_config(dir.path(), false).await;
-    let (store, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
-    let store = store.unwrap();
-    let table = Arc::new(FollowTable::restored(
-        Some(Arc::clone(&store)),
-        restored.follows,
-        SystemTime::now(),
-    ));
-    let stop = native_message(ALICE, STOP, FIRST, "stop");
-    let key = routes.routes()[0].follow_key(&stop.conversation);
-    table
-        .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
-        .unwrap();
-    let old = invitation(&table, &key);
-    let path = dir.path().join("broker.sock");
-    let listener = listen(&path);
-    let driver = Arc::new(RecordingDriver::default());
-    let models = ModelScript::new([script_call("follow stay"), answer("Invited.")]);
-    let mut running = Arc::into_inner(runner(served_by(path), Arc::clone(&models), 2)).unwrap();
-    running.follow = Some(Arc::clone(&table));
-    let (sender, task) = start_gateway(
-        Arc::new(running),
-        CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()])),
-        None,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    );
-    let (locked, ready) = tokio::sync::oneshot::channel();
-    let (release, held) = std::sync::mpsc::sync_channel(1);
-    let db = Arc::clone(&store);
-    let blocker = tokio::task::spawn_blocking(move || {
-        let _guard = db.hold_for_test();
-        locked.send(()).unwrap();
-        held.recv_timeout(TIMEOUT).unwrap();
-    });
-    ready.await.unwrap();
-    send(&sender, followed(stop, old));
-    send(
-        &sender,
-        native_message(ALICE, NEXT, FIRST, "Please follow again."),
-    );
-    tokio::time::timeout(TIMEOUT, async {
-        while !table.waiting_for_group_stop_for_test(&key) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the invitation waits while the stop is being saved");
-    assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
-    assert_eq!(models.requests(), 0);
-    release.send(()).unwrap();
-    blocker.await.unwrap();
-    answer_stay(&listener).await;
-    finish_gateway(sender, task).await;
-    assert_eq!(driver.replies(), ["Invited."]);
-    assert_ne!(invitation(&table, &key), old);
-    drop(table);
-    drop(store);
-    let (_, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
-    assert!(matches!(restored.follows.as_slice(), [(FollowHome::Retained, row)] if row.key == key));
+    for (kind, route_kind, memory) in [
+        (
+            ConversationKind::GroupDirectMessage,
+            "groupDirectMessage",
+            "oneShot",
+        ),
+        (ConversationKind::Thread, "channel", "persistent"),
+    ] {
+        let room = kind == ConversationKind::GroupDirectMessage;
+        let dir = temporary();
+        let (config, routes) = followed_config(dir.path(), false, route_kind, memory).await;
+        let (store, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
+        let store = store.unwrap();
+        let table = Arc::new(FollowTable::restored(
+            Some(Arc::clone(&store)),
+            restored.follows,
+            SystemTime::now(),
+        ));
+        let in_chat = |ts, text| {
+            let mut msg = native_message(ALICE, ts, FIRST, text);
+            msg.conversation.kind = kind;
+            msg
+        };
+        let mut stop = in_chat(STOP, "stop");
+        let key = routes.routes()[0].follow_key(&stop.conversation);
+        table
+            .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+            .unwrap();
+        let old = invitation(&table, &key);
+        let path = dir.path().join("broker.sock");
+        let listener = listen(&path);
+        let driver = Arc::new(RecordingDriver::default());
+        let models = ModelScript::new([script_call("follow stay"), answer("Invited.")]);
+        let mut running = Arc::into_inner(runner(served_by(path), Arc::clone(&models), 2)).unwrap();
+        running.follow = Some(Arc::clone(&table));
+        let (sender, task) = start_gateway(
+            Arc::new(running),
+            CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()])),
+            None,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        );
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let db = Arc::clone(&store);
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _guard = db.hold_for_test();
+            locked.send(()).unwrap();
+            held.recv_timeout(TIMEOUT).unwrap();
+        });
+        ready.await.unwrap();
+        stop.received_at = tokio::time::Instant::now();
+        send(&sender, if room { followed(stop, old) } else { stop });
+        send(&sender, in_chat(NEXT, "Please follow again."));
+        tokio::time::timeout(TIMEOUT, async {
+            while !table.waiting_for_group_stop_for_test(&key) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the invitation waits while the stop is being saved");
+        assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
+        assert_eq!(models.requests(), 0);
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        answer_stay(&listener).await;
+        finish_gateway(sender, task).await;
+        assert_eq!(driver.replies(), ["Invited."]);
+        assert_ne!(invitation(&table, &key), old);
+        drop(table);
+        drop(store);
+        let (_, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
+        let [(home, row)] = restored.follows.as_slice() else {
+            panic!("{kind:?}: the new invitation was saved");
+        };
+        assert_eq!(*home == FollowHome::Retained, room);
+        assert_eq!(row.key, key);
+    }
 }
 
 #[tokio::test]

@@ -240,14 +240,22 @@ impl MessageId {
         }
     }
 
-    pub(crate) fn asked_under(&self) -> Option<(&str, u64)> {
+    pub(crate) fn job_invitation(&self) -> Option<(&str, u64)> {
         use crate::session::JobOrigin;
         match self {
-            Self::Subagent {
+            Self::Job {
+                origin: JobOrigin::Live { cause, .. },
+                ..
+            }
+            | Self::Subagent {
                 origin: JobOrigin::Live { cause, .. },
                 ..
             } => cause.invitation(),
-            Self::Subagent {
+            Self::Job {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | Self::Subagent {
                 origin: JobOrigin::Restored,
                 ..
             }
@@ -255,8 +263,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
-            | Self::Wake { .. }
-            | Self::Job { .. } => None,
+            | Self::Wake { .. } => None,
         }
     }
 
