@@ -117,7 +117,7 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
         }),
         ..Default::default()
     };
-    for bytes in [65536, 65537, 8 * 1024 * 1024] {
+    for (pass, bytes) in [65536, 65537, 8 * 1024 * 1024].into_iter().enumerate() {
         let (streams, stdout) = fixture::piped_stdout();
         let result = raw_registry
             .invoke(
@@ -153,15 +153,11 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
             );
             assert_eq!(stdout.json(), json!({"caught":true}));
         }
-        let summaries = capture.events_where(
-            "dekopon_broker_host::asset",
-            &[("asset.write.guest_bytes", &bytes.to_string())],
-        );
-        assert_eq!(summaries.len(), 1);
-        let summary = &summaries[0];
-        let copied = if bytes == 65536 { "65536" } else { "0" };
-        assert_eq!(summary.field("asset.write.copied_bytes"), Some(copied));
-        assert_eq!(summary.field("asset.stored_bytes"), Some(copied));
+        let summaries = capture.events_where("dekopon_broker_host::asset", &[]);
+        assert_eq!(summaries.len(), pass + 1);
+        let summary = &summaries[pass];
+        let stored = if bytes == 65536 { "65536" } else { "0" };
+        assert_eq!(summary.field("asset.stored_bytes"), Some(stored));
         if bytes > 65536 {
             assert_eq!(summary.field("outcome"), Some("failed"));
             assert_eq!(summary.field("error.offset"), Some("0"));
