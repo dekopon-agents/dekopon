@@ -10,6 +10,7 @@ use axum::{
     http::{Method, Request, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
+use dekopon_agent::meta::ReactionsView;
 use dekopon_broker_protocol::{
     ChatTransportKind, ConversationKind,
     gateway_control::{
@@ -31,6 +32,7 @@ use super::{Control, Refused, clock, refuse, text, verify};
 
 struct Target {
     conversation: String,
+    reactions: Option<ReactionsView>,
     saved: Saved,
 }
 
@@ -65,17 +67,24 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
         .filter(|(_, route)| route.agent == scope.agent)
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     let conversation = route.session_key(&scope.conversation);
+    let reactions = route.reactions(
+        scope.transport_kind,
+        &scope.conversation,
+        state.generation.follow_table(),
+    );
     if scope.transport_kind != ChatTransportKind::Slack
         || scope.conversation.kind != ConversationKind::DirectMessage
     {
         return Ok(Target {
             conversation,
+            reactions,
             saved: Saved::OutsideDirectMessage,
         });
     }
     let Some(store) = state.stores.durable.clone() else {
         return Ok(Target {
             conversation,
+            reactions,
             saved: Saved::NoStore,
         });
     };
@@ -86,6 +95,7 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
     };
     Ok(Target {
         conversation,
+        reactions,
         saved: Saved::Owned(Owned {
             store,
             principal: scope.principal,
@@ -146,6 +156,7 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
     Json(Reply {
         saved,
         footer_template: Some(template),
+        reactions_on_my_answers_here: target.reactions,
     })
     .into_response()
 }
@@ -268,6 +279,7 @@ pub(super) async fn patch(
     Json(Reply {
         saved,
         footer_template,
+        reactions_on_my_answers_here: None,
     })
     .into_response()
 }
@@ -327,3 +339,6 @@ mod tests;
 
 #[cfg(test)]
 mod mounted;
+
+#[cfg(test)]
+mod reactions;

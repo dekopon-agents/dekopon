@@ -47,6 +47,17 @@ pub struct SkillView {
     pub resources: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ReactionsView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbs_up: Option<&'static str>,
+    #[serde(rename = "heart, fire")]
+    pub heart_or_fire: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbs_down: Option<&'static str>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigView {
@@ -54,6 +65,8 @@ pub struct AgentConfigView {
     prompt: PromptView,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skills: Vec<SkillView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reactions_on_my_answers_here: Option<ReactionsView>,
     session: SessionConfigView,
     effective_authorization: EffectiveAuthorizationView,
     security: SecurityView,
@@ -112,6 +125,7 @@ impl AgentConfigView {
                 note: "A drn: name here is a name, not a secret.",
             },
             skills: Vec::new(),
+            reactions_on_my_answers_here: None,
             session,
             effective_authorization: EffectiveAuthorizationView {
                 engine: "Cedar",
@@ -130,6 +144,12 @@ impl AgentConfigView {
     pub fn with_skills(mut self, mut skills: Vec<SkillView>) -> Self {
         skills.sort_by(|left, right| left.name.cmp(&right.name));
         self.skills = skills;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_reactions(mut self, reactions: Option<ReactionsView>) -> Self {
+        self.reactions_on_my_answers_here = reactions;
         self
     }
 

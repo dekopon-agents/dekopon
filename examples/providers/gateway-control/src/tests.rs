@@ -272,7 +272,10 @@ fn settings_help_shows_how_to_set_clear_and_preview_a_line_template() {
             &["settings", "--help"][..],
             &["the line under your answers in this conversation"][..],
         ),
-        (&["settings", "show", "--help"], &["variables", "sample"]),
+        (
+            &["settings", "show", "--help"],
+            &["variables", "sample", "a reaction on an answer"],
+        ),
         (
             &["settings", "patch", "--help"],
             &[
@@ -360,7 +363,10 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
         ),
         "{stdout}"
     );
-    assert!(stdout.contains("\n  dekopon settings show  #"), "{stdout}");
+    assert!(
+        stdout.contains("\n  dekopon settings show  # what this person can change, and what a reaction on an answer does here\n"),
+        "{stdout}"
+    );
     // The broker cuts a longer page, and the examples come last.
     assert!(stdout.len() < 2048, "{} bytes", stdout.len());
     let CommandRunOutcome::Rendered {

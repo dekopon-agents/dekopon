@@ -3627,7 +3627,12 @@ async fn session_turn(
         route.limits,
         route.memory,
         &leg,
-    );
+    )
+    .with_reactions(route.reactions(
+        message.transport_kind,
+        &message.conversation,
+        runner.follow.as_ref(),
+    ));
 
     let mut memory_facts = Vec::new();
     let room_message = slack_history::source(message)

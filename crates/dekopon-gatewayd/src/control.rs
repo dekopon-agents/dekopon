@@ -221,13 +221,13 @@ fn inline_schema<T: schemars::JsonSchema>() -> schemars::Schema {
 
 fn settings_openapi() -> serde_json::Value {
     let response = serde_json::json!({
-        "description": "The conversation's line template and, in a Slack direct message, the owned settings table and its schema",
+        "description": "The conversation's line template, on a read what a reaction on an answer does here and, in a Slack direct message, the owned settings table and its schema",
         "content": {"application/json": {"schema": inline_schema::<crate::settings::Reply>()}}
     });
     serde_json::json!({
         "get": {
             "operationId": "readPersonalSettings",
-            "summary": "Read the line template for the authenticated conversation and, in a Slack direct message, the described settings table",
+            "summary": "Read the line template and what a reaction on an answer does for the authenticated conversation and, in a Slack direct message, the described settings table",
             "security": [{"brokerAssertion": []}],
             "responses": {
                 "200": response,

@@ -388,7 +388,7 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     .await;
     assert_eq!(
         shown.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["footerTemplate"]
+        ["footerTemplate", "reactionsOnMyAnswersHere"]
     );
     let refused = send(
         &router,

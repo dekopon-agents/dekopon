@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
+use dekopon_agent::meta::ReactionsView;
 use schemars::JsonSchema;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -456,6 +457,12 @@ pub(crate) struct Reply {
         description = "The line template for this conversation, kept until the gateway restarts."
     )]
     pub(crate) footer_template: Option<TemplateView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "Option<BTreeMap<String, String>>",
+        description = "What a reaction on the agent's answers does in this conversation, by reaction. A change's reply leaves it out."
+    )]
+    pub(crate) reactions_on_my_answers_here: Option<ReactionsView>,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]
