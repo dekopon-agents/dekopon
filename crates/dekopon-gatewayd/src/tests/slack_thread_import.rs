@@ -86,12 +86,7 @@ async fn import(
                 BTreeMap::new(),
                 Some("alice".parse().unwrap()),
             ),
-            ResponseEnvelope::command_run(
-                serde_json::from_value(json!({
-                    "outcome": "proposed", "capability": proposed, "input": input
-                }))
-                .unwrap(),
-            ),
+            invoked(proposed, input),
             ResponseEnvelope::invocation(record_result(outcome, None), vec![], vec![], vec![]),
         ],
     )
