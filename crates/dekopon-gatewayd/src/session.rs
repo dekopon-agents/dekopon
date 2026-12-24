@@ -212,6 +212,16 @@ impl ConfiguredModels {
         self.chatgpt_credentials.lock().len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_credential_for_test(
+        &self,
+        credential: dekopon_model_auth::chatgpt::CredentialFile,
+    ) {
+        self.chatgpt_credentials
+            .lock()
+            .insert(credential.path().to_owned(), Arc::new(credential));
+    }
+
     pub(crate) async fn drain_credentials(&self) {
         let credentials: Vec<_> = self.chatgpt_credentials.lock().values().cloned().collect();
         for credential in credentials {

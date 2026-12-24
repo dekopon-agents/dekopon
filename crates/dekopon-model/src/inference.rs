@@ -9,6 +9,7 @@ use crate::{
     openai::OpenAiClient,
     stream::{ModelText, TurnEvent},
 };
+use dekopon_model_auth::chatgpt::{ChatGptError, RequestFailure};
 use dekopon_model_token_governor::{Admission, Call, Estimate, Metering, ModelUsage, Outcome};
 use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep_until};
@@ -149,7 +150,8 @@ const BEDROCK_SERVER_ERROR: &str = concat!(
 impl InferenceError {
     pub fn allows_failover(&self) -> bool {
         match self {
-            Self::DeadlineExceeded => true,
+            Self::DeadlineExceeded
+            | Self::Transport(TransportFailure::Credential(ChatGptError::Request(_))) => true,
             Self::Provider(context) | Self::Transport(TransportFailure::Http { context, .. })
                 if context.status == Some(402)
                     || context.billing == crate::error::Billing::OutOfCredit =>
@@ -206,6 +208,10 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
             }
             context.retry_after
         }
+        // A renewal token may work only once, so a request that may have arrived is not sent again.
+        InferenceError::Transport(TransportFailure::Credential(ChatGptError::Request(
+            RequestFailure::NeverConnected(_),
+        ))) => None,
         InferenceError::Protocol(ProtocolFailure::MissingTerminal) => stream_retry_after,
         InferenceError::Protocol(ProtocolFailure::Decode(source))
             if failed_at_eof && source.is_eof() =>
