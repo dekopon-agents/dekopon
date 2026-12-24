@@ -488,7 +488,10 @@ async fn executed_asset_effect_registers_descriptor_through_real_broker() {
     );
     assert!(note.contains("text/plain"), "missing media type: {note}");
     assert!(note.contains("11 stored bytes"), "wrong byte size: {note}");
-    assert!(!note.contains("no asset store"), "old refusal: {note}");
+    assert!(
+        !note.contains("nothing here can keep"),
+        "old refusal: {note}"
+    );
     assert_eq!(
         fs::read_dir(&assets_root).unwrap().count(),
         0,
@@ -611,7 +614,7 @@ async fn console_shell_registers_real_broker_asset_with_zero_exit() {
         assert!(output.output.contains(expected), "{}", output.output);
     }
     assert!(
-        !output.output.contains("no asset store"),
+        !output.output.contains("nothing here can keep"),
         "{}",
         output.output
     );

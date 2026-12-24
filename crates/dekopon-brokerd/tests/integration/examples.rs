@@ -1028,11 +1028,11 @@ async fn access_requires_the_managed_lock_and_store() {
     let root = tempfile::tempdir().expect("fixture root");
     let config = managed_broker_diff_config(root.path(), false);
     assert!(matches!(
-        dekopon_brokerd::check_access(&config).await,
+        dekopon_brokerd::check_access(&config, None).await,
         Err(dekopon_brokerd::BrokerdError::MissingProviderArtifacts)
     ));
     write_managed_diff_lock(root.path(), &["http-probe"]);
-    dekopon_brokerd::check_access(&config)
+    dekopon_brokerd::check_access(&config, None)
         .await
         .expect("synced providers");
 }

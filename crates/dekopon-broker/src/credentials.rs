@@ -456,7 +456,7 @@ impl SecretCatalog {
             .collect()
     }
 
-    fn http_binding(
+    pub(crate) fn http_binding(
         &self,
         capability: &CapabilityId,
         secret: &SecretDrn,
@@ -464,14 +464,7 @@ impl SecretCatalog {
         self.bindings.iter().find(|binding| {
             &binding.secret == secret
                 && binding.capabilities.contains(capability)
-                && match binding.sink {
-                    SecretSinkKind::HttpBearer
-                    | SecretSinkKind::HttpBasic
-                    | SecretSinkKind::HttpBot
-                    | SecretSinkKind::HttpHeader
-                    | SecretSinkKind::Nothing => true,
-                    SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
-                }
+                && binding.serves_http()
         })
     }
 
@@ -600,6 +593,19 @@ impl SecretCatalog {
             }
         }
         problems
+    }
+}
+
+impl SecretUseBinding {
+    pub(crate) const fn serves_http(&self) -> bool {
+        match self.sink {
+            SecretSinkKind::HttpBearer
+            | SecretSinkKind::HttpBasic
+            | SecretSinkKind::HttpBot
+            | SecretSinkKind::HttpHeader
+            | SecretSinkKind::Nothing => true,
+            SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
+        }
     }
 }
 

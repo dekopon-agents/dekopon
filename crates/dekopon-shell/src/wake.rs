@@ -1,8 +1,13 @@
 use clap::{Parser, Subcommand};
 use dekopon_process::{ExitCode, LimitExceeded, TreeContext};
 use serde_json::Value;
-use std::{fmt, num::NonZeroU32, time::Duration};
+use std::{
+    fmt,
+    num::NonZeroU32,
+    time::{Duration, SystemTime},
+};
 use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Iso8601};
 
 use crate::builtins::{BuiltinContext, CommandFailure, CommandResult};
 
@@ -11,14 +16,14 @@ pub(crate) const HELP: &str = "wake COMMAND
   when SCRIPT --every T --for T NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
-  every T NOTE [--script SCRIPT]      Repeat until cancelled. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
+  every T NOTE [--from WHEN] [--script SCRIPT]  Repeat until cancelled, first at WHEN if given. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
   digest SCRIPT --every T --for T NOTE  Post changed, nonempty snapshots in a mapped channel at most daily.
   subscriptions                       List this channel's PR subscriptions.
   subscriptions cancel ID             Cancel a PR subscription.
 
-WHEN is a delay like 'in 2h'. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
+WHEN is a delay like 'in 2h', or a time with its UTC offset like 2026-12-24T09:00-05:00. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
 
-The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.
+The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm. A repeat keeps its time in UTC, so it moves an hour when the person's clocks change. Times missed while the gateway was down come once, late, and then it's back on time.
 
 SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other exit wakes you with the error, so let a failed read through: hidden behind `exit 1`, it waits in silence until the time runs out. The script runs once now, and one that fails isn't set. A watch that's already ready prints its result and isn't set either. For a pull request's checks:
 
@@ -56,6 +61,23 @@ impl fmt::Display for WakeId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum When {
+    In(Duration),
+    At(SystemTime),
+}
+
+impl When {
+    pub fn delay(self, now: SystemTime) -> Result<Duration, WakeRefusal> {
+        match self {
+            Self::In(delay) => Ok(delay),
+            Self::At(at) => at.duration_since(now).map_err(|past| WakeRefusal::Past {
+                ago: past.duration(),
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum WakeRequest {
     #[command(name = "every")]
@@ -63,6 +85,8 @@ pub enum WakeRequest {
         #[arg(value_name = "T", value_parser = repeat_interval)]
         every_seconds: NonZeroU32,
         note: String,
+        #[arg(long, value_name = "WHEN", value_parser = when)]
+        from: Option<When>,
         #[arg(long)]
         script: Option<String>,
     },
@@ -76,8 +100,8 @@ pub enum WakeRequest {
     },
     #[command(name = "at")]
     Once {
-        #[arg(value_name = "WHEN", value_parser = delay)]
-        after: Duration,
+        #[arg(value_name = "WHEN", value_parser = when)]
+        when: When,
         note: String,
     },
     #[command(name = "when")]
@@ -95,6 +119,7 @@ pub enum WakeRequest {
 pub struct WakeSummary {
     pub id: WakeId,
     pub note: String,
+    pub due_at: SystemTime,
     pub due_in: Duration,
     pub watch: Option<WatchSummary>,
 }
@@ -145,6 +170,11 @@ pub enum WakeRefusal {
     MappedChannelRequired,
     #[error("the note is longer than {maximum} bytes")]
     NoteTooLong { maximum: usize },
+    #[error(
+        "that time was {} ago; give one still to come, or a delay like 'in 2h'",
+        length(*ago)
+    )]
+    Past { ago: Duration },
     #[error("that is further out than this chat allows ({} seconds at most)", maximum.as_secs())]
     Horizon { maximum: Duration },
     #[error(
@@ -178,6 +208,7 @@ impl WakeRefusal {
             Self::SubscriptionsFull { .. } => "subscriptions-full",
             Self::MappedChannelRequired => "mapped-channel-required",
             Self::NoteTooLong { .. } => "note-too-long",
+            Self::Past { .. } => "past",
             Self::Horizon { .. } => "horizon",
             Self::Interval { .. } => "interval",
             Self::Full { .. } => "full",
@@ -207,39 +238,71 @@ pub trait WakeRegistrar: Send + Sync {
 }
 
 #[derive(Debug, Error)]
-enum InvalidDelay {
+enum InvalidWhen {
     #[error("use a positive duration such as 30s, 5m, 2h or 1d: {0}")]
     Number(#[source] std::num::ParseIntError),
     #[error("use a positive duration such as 30s, 5m, 2h or 1d")]
     Duration,
+    #[error("end a duration in s, m, h or d, such as 30s, 5m, 2h or 1d")]
+    Letter,
+    #[error(
+        "end a delay in s, m, h or d, such as 'in 2h', or give a date, time and UTC offset, such as 2026-12-24T09:00-05:00"
+    )]
+    DelayLetter,
+    #[error("give a date, time and UTC offset, such as 2026-12-24T09:00-05:00")]
+    Clock(#[source] time::error::Parse),
     #[error("repeat interval exceeds the supported number of seconds")]
     Repeat(#[source] std::num::TryFromIntError),
 }
 
-fn duration(value: &str) -> Result<Duration, InvalidDelay> {
+fn duration(value: &str) -> Result<Duration, InvalidWhen> {
     let (number, scale) = match value.as_bytes().last() {
         Some(b's') => (&value[..value.len() - 1], 1),
         Some(b'm') => (&value[..value.len() - 1], 60),
         Some(b'h') => (&value[..value.len() - 1], 3600),
         Some(b'd') => (&value[..value.len() - 1], 86400),
-        _ => (value, 1),
+        _ => return Err(InvalidWhen::Letter),
     };
     let seconds = number
         .parse::<u64>()
-        .map_err(InvalidDelay::Number)?
+        .map_err(InvalidWhen::Number)?
         .checked_mul(scale)
         .filter(|seconds| *seconds > 0)
-        .ok_or(InvalidDelay::Duration)?;
+        .ok_or(InvalidWhen::Duration)?;
     Ok(Duration::from_secs(seconds))
 }
 
-fn delay(value: &str) -> Result<Duration, InvalidDelay> {
-    duration(value.strip_prefix("in ").unwrap_or(value))
+fn when(value: &str) -> Result<When, InvalidWhen> {
+    if value.contains([':', '-']) {
+        return OffsetDateTime::parse(value, &Iso8601::PARSING)
+            .map(|at| When::At(at.into()))
+            .map_err(InvalidWhen::Clock);
+    }
+    match duration(value.strip_prefix("in ").unwrap_or(value)) {
+        Ok(delay) => Ok(When::In(delay)),
+        Err(InvalidWhen::Letter) => Err(InvalidWhen::DelayLetter),
+        Err(error) => Err(error),
+    }
 }
 
-fn repeat_interval(value: &str) -> Result<NonZeroU32, InvalidDelay> {
-    let seconds = u32::try_from(duration(value)?.as_secs()).map_err(InvalidDelay::Repeat)?;
-    NonZeroU32::new(seconds).ok_or(InvalidDelay::Duration)
+fn utc(at: SystemTime) -> String {
+    let at = OffsetDateTime::from(at);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        at.date(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+fn length(duration: Duration) -> humantime::FormattedDuration {
+    humantime::format_duration(Duration::from_secs(duration.as_secs()))
+}
+
+fn repeat_interval(value: &str) -> Result<NonZeroU32, InvalidWhen> {
+    let seconds = u32::try_from(duration(value)?.as_secs()).map_err(InvalidWhen::Repeat)?;
+    NonZeroU32::new(seconds).ok_or(InvalidWhen::Duration)
 }
 
 #[derive(Parser)]
@@ -398,9 +461,10 @@ fn render_all(wakes: &[ListedWake]) -> String {
 
 fn render(summary: &WakeSummary) -> String {
     let mut text = format!(
-        "wake {}: next in {} seconds\nnote: {}",
+        "wake {}: due {}, in {}\nnote: {}",
         summary.id,
-        summary.due_in.as_secs(),
+        utc(summary.due_at),
+        length(summary.due_in),
         summary.note
     );
     match &summary.watch {

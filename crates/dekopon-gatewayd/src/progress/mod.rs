@@ -175,7 +175,9 @@ impl StopCause {
             InferenceError::DeadlineExceeded => ModelReply::Fixed(MODEL_DEADLINE_REPLY),
             InferenceError::RateLimited(_) => ModelReply::Fixed(MODEL_RATE_LIMITED_REPLY),
             InferenceError::Authentication(_) => ModelReply::Fixed(MODEL_AUTHENTICATION_REPLY),
-            InferenceError::Provider(context) if matches!(context.status, Some(400..=499)) => {
+            InferenceError::Provider(context)
+                if matches!(context.status, Some(400..=499)) && !context.blames_upstream() =>
+            {
                 ModelReply::Failed(FAILURE_REPLY)
             }
             InferenceError::Provider(_)

@@ -1,43 +1,42 @@
-#![cfg_attr(
-    test,
-    allow(
-        clippy::disallowed_methods,
-        reason = "each Tokio test owns its runtime"
-    )
-)]
-
 mod github;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::PathBuf,
-    process::ExitCode,
 };
 
-use clap::Parser;
 use dekopon_broker::{
-    Access, Attestation, ChatPartition, ChatScopeClaim, ChatTransportKind, Conversation,
-    ConversationKind, ConversationKindMatch, SessionAccess, Trigger, Unknown,
+    Access, Attestation, ChatPartition, ChatScopeClaim, ChatTransportKind, ClosedLogins,
+    Conversation, ConversationKind, ConversationKindMatch, LoginProblem, SessionAccess, Trigger,
+    Unknown,
 };
 use dekopon_brokerd::{AccessSnapshot, sample_conversation};
-use dekopon_core::{AttestedSubject, Namespace, PrincipalKind, Subject, error_chain};
+use dekopon_core::{
+    AgentId, AttestedSubject, CapabilityId, Namespace, PrincipalKind, SecretDrn, Subject,
+    github::GithubEventName,
+};
 use dekopon_gatewayd::{CheckedRoutes, ResolvedRoute, SlackExperience, TransportConfig};
 use thiserror::Error;
 
-#[derive(Parser)]
-#[command(about = "Show prompt and capability access for each gateway route and broker attestor")]
-struct Args {
+#[derive(Clone, Debug, clap::Args)]
+pub(super) struct Args {
+    /// Gateway configuration file or directory.
     gateway: PathBuf,
+    /// Broker configuration file or directory.
     broker: PathBuf,
-    #[arg(long)]
+    /// Agent catalog, in place of the one the gateway configuration names.
+    #[arg(long, value_name = "PATH")]
     catalog: Option<PathBuf>,
+    /// Directory `dekopon-brokerd check --store` filled. Without it, the providers come from the
+    /// lock and store the broker configuration names. Nothing is downloaded; a provider that folder has
+    /// no compiled copy of is compiled into it.
+    #[arg(long, value_name = "DIR")]
+    store: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
-enum Error {
-    #[error("could not start access check")]
-    Runtime(#[source] io::Error),
+pub(super) enum AccessError {
     #[error("invalid gateway")]
     Gateway(#[from] dekopon_gatewayd::GatewaydError),
     #[error("invalid broker")]
@@ -52,33 +51,23 @@ enum Error {
     Policy(#[from] dekopon_broker::RequestError),
     #[error("could not write access report")]
     Output(#[from] io::Error),
+    #[error(
+        "people may make calls that no login open to them is listed for; the end of the report names each one"
+    )]
+    ClosedLogins,
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "owner: main drops the runtime after both checks; bound: one worker and eight blocking threads"
-)]
-fn main() -> ExitCode {
-    let args = Args::parse();
-    let result = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(8)
-        .enable_all()
-        .build()
-        .map_err(Error::Runtime)
-        .and_then(|runtime| runtime.block_on(run(args)));
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{}", error_chain(&error));
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn run(args: Args) -> Result<(), Error> {
+pub(super) async fn run(args: &Args) -> Result<(), AccessError> {
     let routes = CheckedRoutes::load(&args.gateway, args.catalog.as_deref()).await?;
-    let snapshot = dekopon_brokerd::check_access(&args.broker).await?;
-    report(&routes, &snapshot, &mut io::stdout().lock())
+    let snapshot = dekopon_brokerd::check_access(&args.broker, args.store.as_deref()).await?;
+    let out = &mut io::stdout().lock();
+    let gaps = report(&routes, &snapshot, out)?;
+    gaps.write(out)?;
+    if gaps.closed.is_empty() {
+        Ok(())
+    } else {
+        Err(AccessError::ClosedLogins)
+    }
 }
 
 // Wildcard rows must not accidentally select an earlier explicit route or a mapped space.
@@ -151,38 +140,116 @@ fn report(
     routes: &CheckedRoutes,
     snapshot: &AccessSnapshot,
     out: &mut impl Write,
-) -> Result<(), Error> {
-    let broker = &snapshot.broker;
-    let chats = broker.chat_partition()?;
+) -> Result<Gaps, AccessError> {
+    let chats = snapshot.broker.chat_partition()?;
     let unused = unused_part(routes, snapshot, &chats);
     let listing = Listing {
         routes,
         snapshot,
+        chats: &chats,
         unused: &unused,
     };
+    let mut gaps = Gaps::default();
     for (index, (route, transport)) in routes.routes().enumerate() {
         write_route(out, index, route)?;
         if let Some(events) = &route.github_events {
             for &event in events {
-                writeln!(out, "  event={}", serde_json::to_string(&event)?)?;
-                listing.route(
-                    out,
-                    index,
-                    route,
-                    transport,
-                    &chats.for_github_event(event)?,
-                )?;
+                listing.route(out, &mut gaps, (index, route, transport), Some(event))?;
             }
         } else {
-            listing.route(out, index, route, transport, &chats)?;
+            listing.route(out, &mut gaps, (index, route, transport), None)?;
         }
     }
-    Ok(())
+    Ok(gaps)
+}
+
+type ClosedCalls = BTreeSet<(ClosedLogins, CapabilityId)>;
+
+#[derive(Default)]
+struct Gaps {
+    closed: BTreeMap<(AgentId, String), BTreeMap<String, ClosedCalls>>,
+    unlisted: BTreeSet<(AgentId, CapabilityId)>,
+}
+
+impl Gaps {
+    fn record(&mut self, agent: &AgentId, place: &str, person: &str, session: &SessionAccess) {
+        for (capability, tool) in &session.tools {
+            match &tool.login {
+                Some(LoginProblem::Unlisted) => {
+                    self.unlisted.insert((agent.clone(), capability.clone()));
+                }
+                Some(LoginProblem::Closed(logins)) => {
+                    self.closed
+                        .entry((agent.clone(), place.to_owned()))
+                        .or_default()
+                        .entry(person.to_owned())
+                        .or_default()
+                        .insert((logins.clone(), capability.clone()));
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        if !self.closed.is_empty() || !self.unlisted.is_empty() {
+            writeln!(out)?;
+        }
+        for ((agent, place), people) in &self.closed {
+            let mut alike = BTreeMap::<_, Vec<&str>>::new();
+            for (person, calls) in people {
+                alike.entry(calls).or_default().push(person);
+            }
+            for (calls, people) in alike {
+                writeln!(out, "{agent}  {}  {place}", people.join(", "))?;
+                for (logins, capability) in calls {
+                    writeln!(out, "  {capability}: allowed, but {}", cause(logins))?;
+                }
+            }
+        }
+        for (agent, capability) in &self.unlisted {
+            writeln!(
+                out,
+                "warning: {agent}  {capability}: allowed, but none of this agent's logins is listed for it"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn cause(logins: &ClosedLogins) -> String {
+    let names = |secrets: &BTreeSet<SecretDrn>| {
+        secrets
+            .iter()
+            .map(SecretDrn::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let ClosedLogins {
+        listed,
+        open_unlisted,
+    } = logins;
+    match (open_unlisted.len(), listed.len()) {
+        (0, 1) => format!("{}, the login listed for it, is closed here", names(listed)),
+        (0, _) => format!(
+            "{}, the logins listed for it, are closed here",
+            names(listed)
+        ),
+        (1, _) => format!(
+            "{}, the login open here, isn't listed for it",
+            names(open_unlisted)
+        ),
+        _ => format!(
+            "{}, the logins open here, aren't listed for it",
+            names(open_unlisted)
+        ),
+    }
 }
 
 struct Listing<'a> {
     routes: &'a CheckedRoutes,
     snapshot: &'a AccessSnapshot,
+    chats: &'a ChatPartition,
     unused: &'a str,
 }
 
@@ -190,11 +257,25 @@ impl Listing<'_> {
     fn route(
         &self,
         out: &mut impl Write,
-        index: usize,
-        route: &ResolvedRoute,
-        transport: &TransportConfig,
-        chats: &ChatPartition,
-    ) -> Result<(), Error> {
+        gaps: &mut Gaps,
+        (index, route, transport): (usize, &ResolvedRoute, &TransportConfig),
+        event: Option<GithubEventName>,
+    ) -> Result<(), AccessError> {
+        let event = event
+            .map(|event| {
+                Ok::<_, AccessError>((
+                    format!("event={}", serde_json::to_string(&event)?),
+                    self.chats.for_github_event(event)?,
+                ))
+            })
+            .transpose()?;
+        let (event, chats) = match &event {
+            Some((event, chats)) => {
+                writeln!(out, "  {event}")?;
+                (format!(" {event}"), chats)
+            }
+            None => (String::new(), self.chats),
+        };
         let broker = &self.snapshot.broker;
         let unused = self.unused;
         let mut any = false;
@@ -202,7 +283,9 @@ impl Listing<'_> {
             let Some(grant) = &peer.attestor else {
                 continue;
             };
-            let mut visit = |subjects: AttestedSubject, pairing: Pairing| -> Result<(), Error> {
+            let mut visit = |subjects: AttestedSubject,
+                             pairing: Pairing|
+             -> Result<(), AccessError> {
                 let subject = subjects.name();
                 if !grant.permits(&subjects) {
                     return Ok(());
@@ -242,10 +325,16 @@ impl Listing<'_> {
                             &claim,
                             &case.unknown,
                         )?;
-                        write_chat(out, &case, &subjects, unused)?;
+                        let (place, person) = (case.place(), case.person(&subjects, unused));
+                        gaps.record(
+                            &route.agent,
+                            &format!("{} {place}{event}", route.transport),
+                            &person,
+                            &session,
+                        );
                         write!(
                             out,
-                            " -> {} via {} (uid {uid})",
+                            "  {place}  {person} -> {} via {} (uid {uid})",
                             session
                                 .principal
                                 .as_ref()
@@ -282,45 +371,6 @@ impl Listing<'_> {
         }
         Ok(())
     }
-}
-
-fn write_chat(
-    out: &mut impl Write,
-    case: &Case,
-    subjects: &AttestedSubject,
-    unused: &str,
-) -> io::Result<()> {
-    let chat = &case.conversation;
-    let container = if case.unknown.contains(&Unknown::Container) {
-        "*"
-    } else {
-        chat.container.as_deref().unwrap_or("-")
-    };
-    let id = if case.unknown.contains(&Unknown::Id) {
-        "*"
-    } else {
-        &chat.id
-    };
-    write!(out, "  {} {container}/{id}  ", chat.kind)?;
-    if let Some(number) = subjects.id_form() {
-        let repo = if subjects.name().id() == unused {
-            "*"
-        } else {
-            subjects.name().id()
-        };
-        let number = if number.id() == unused {
-            "*"
-        } else {
-            number.id()
-        };
-        write!(
-            out,
-            "drn:github:repo:{container}:{repo} + drn:github:repo-id::{number}"
-        )?;
-    } else {
-        write!(out, "{subjects}")?;
-    }
-    Ok(())
 }
 
 fn condition(unknown: &BTreeSet<Unknown>) -> String {
@@ -395,6 +445,36 @@ struct Case {
 }
 
 impl Case {
+    fn container(&self) -> &str {
+        if self.unknown.contains(&Unknown::Container) {
+            "*"
+        } else {
+            self.conversation.container.as_deref().unwrap_or("-")
+        }
+    }
+
+    fn place(&self) -> String {
+        let id = if self.unknown.contains(&Unknown::Id) {
+            "*"
+        } else {
+            &self.conversation.id
+        };
+        format!("{} {}/{id}", self.conversation.kind, self.container())
+    }
+
+    fn person(&self, subjects: &AttestedSubject, unused: &str) -> String {
+        let Some(number) = subjects.id_form() else {
+            return subjects.to_string();
+        };
+        let known = |id| if id == unused { "*" } else { id };
+        format!(
+            "drn:github:repo:{}:{} + drn:github:repo-id::{}",
+            self.container(),
+            known(subjects.name().id()),
+            known(number.id())
+        )
+    }
+
     fn sample(
         transport: &TransportConfig,
         kind: ConversationKind,

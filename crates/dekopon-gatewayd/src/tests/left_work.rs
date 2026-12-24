@@ -1090,9 +1090,9 @@ async fn the_stopped_reply_does_not_wait_for_the_cancel() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_asks_nothing_about_a_job_the_turn_already_ended() {
     let room = Room::open(ALL).await;
-    let runner = room.runner([script_call("farm start a1; farm cancel a1; sleep 3600")]);
+    let runner = room.runner([script_call("farm start a1; farm cancel a1; farm wait a1")]);
     room.stop_turn(&runner, from("a", "start"), |farm| {
-        farm.cancels() == ["a1"] && !farm.runs("a1")
+        !farm.waits.lock().is_empty()
     })
     .await;
     room.settle(&runner).await;

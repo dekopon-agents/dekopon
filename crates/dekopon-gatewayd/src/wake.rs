@@ -59,7 +59,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WakeOrigin {
     Scheduled,
-    Repeat,
+    Repeat(Option<CheckState>),
     Subscription(crate::pr_subscription::PullRequestLinkTarget),
     Digest(CheckState),
 }
@@ -68,14 +68,21 @@ impl WakeOrigin {
     pub(crate) const fn is_digest(&self) -> bool {
         match self {
             Self::Digest(_) => true,
-            Self::Scheduled | Self::Repeat | Self::Subscription(_) => false,
+            Self::Scheduled | Self::Repeat(_) | Self::Subscription(_) => false,
+        }
+    }
+
+    pub(crate) const fn repeats(&self) -> bool {
+        match self {
+            Self::Repeat(_) => true,
+            Self::Scheduled | Self::Subscription(_) | Self::Digest(_) => false,
         }
     }
 
     pub(crate) const fn admission_trigger(&self) -> Option<&'static str> {
         match self {
-            Self::Scheduled => None,
-            Self::Repeat => Some("repeat"),
+            Self::Scheduled | Self::Repeat(None | Some(CheckState::Failed)) => None,
+            Self::Repeat(Some(CheckState::Ready)) => Some("repeat"),
             Self::Subscription(_) => Some("pr-subscription"),
             Self::Digest(_) => Some("digest"),
         }
@@ -812,9 +819,11 @@ impl WakeRegistrar for SessionWakes {
                 note,
                 script,
                 every_seconds,
+                from,
             } => {
                 self.store.check_repeat(&anchor, every_seconds)?;
-                self.check(&note, Duration::ZERO)?;
+                let first = from.map(|from| from.delay(now)).transpose()?;
+                self.check(&note, first.unwrap_or_default())?;
                 let probe = script
                     .map(|script| self.baseline(&anchor, script, Baseline::Recurring, tree))
                     .transpose()?;
@@ -825,10 +834,12 @@ impl WakeRegistrar for SessionWakes {
                     store::Schedule::Repeat {
                         probe,
                         every_seconds,
+                        first,
                     },
                 )?
             }
-            WakeRequest::Once { note, after } => {
+            WakeRequest::Once { note, when } => {
+                let after = when.delay(now)?;
                 self.check(&note, after)?;
                 self.store
                     .register(anchor, note, now, store::Schedule::Once { after })?

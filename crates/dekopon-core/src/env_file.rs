@@ -16,13 +16,15 @@ use crate::{
 };
 
 pub const JQ_WORKER_MARKER: &str = "DEKOPON_SHELL_JQ_WORKER";
+pub const SCRIPT_PROCESS_MARKER: &str = "DEKOPON_SHELL_SCRIPT_PROCESS";
 
 const OPTION: &str = "--env-file";
 const MAX_ENV_FILE_BYTES: usize = 65_536;
 const RESERVED_PREFIXES: [&str; 3] = ["LD_", "DYLD_", "XDG_"];
 // Location variables are refused because their readers echo paths derived from them.
-const RESERVED_KEYS: [&str; 8] = [
+const RESERVED_KEYS: [&str; 9] = [
     JQ_WORKER_MARKER,
+    SCRIPT_PROCESS_MARKER,
     "HOME",
     "TMPDIR",
     "PATH",
@@ -326,7 +328,10 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{EnvFile, EnvFileError, EnvFileProblem, JQ_WORKER_MARKER, parse, strip_option};
+    use super::{
+        EnvFile, EnvFileError, EnvFileProblem, JQ_WORKER_MARKER, SCRIPT_PROCESS_MARKER, parse,
+        strip_option,
+    };
     use crate::FileHygieneError;
 
     fn line(number: u32) -> NonZeroU32 {
@@ -443,6 +448,7 @@ mod tests {
     fn reserved_keys_are_refused() {
         for key in [
             JQ_WORKER_MARKER,
+            SCRIPT_PROCESS_MARKER,
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
             "HOME",

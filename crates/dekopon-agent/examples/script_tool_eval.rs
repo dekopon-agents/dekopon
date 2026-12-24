@@ -1057,7 +1057,7 @@ fn main() -> ProcessExit {
     let result = (|| {
         let arguments = Arguments::parse()?;
         let executable = std::env::current_exe().map_err(EvalError::Executable)?;
-        dekopon_shell::set_jq_worker_executable(executable)
+        dekopon_shell::set_worker_executable(executable)
             .map_err(|_already_set| EvalError::JqWorker)?;
         run(&arguments, build_client)
     })();
