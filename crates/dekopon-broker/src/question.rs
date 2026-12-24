@@ -8,7 +8,9 @@ use dekopon_capability::{ChatSlotValues, HttpConstraints, SecretUseGrant};
 use dekopon_core::{CapabilityId, InvocationId, SecretUse};
 use thiserror::Error;
 
-use crate::{AttestorGrant, AuthenticatedContext, Broker, policy_facts};
+use crate::{
+    AttestorGrant, AuthenticatedContext, Broker, logins::credential_failure, policy_facts,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("a provider may ask only about its own capabilities")]
@@ -145,13 +147,13 @@ impl Broker {
         let assertion = self
             .secrets
             .resolver
-            .control_operations(&secret_use.secret)
-            .map(|operations| {
-                self.control_scope(context, invocation, capability, &secret, operations)
-                    .ok_or("secret-authorization")?;
-                AssertionScope::try_from(&secret).map_err(|_invalid| "secret-authorization")
+            .signed_login(&secret_use.secret)
+            .map(|login| {
+                self.attested_caller(context, invocation, capability, &secret, login)?
+                    .requests(&secret)
             })
-            .transpose()?;
+            .transpose()
+            .map_err(|failure| credential_failure(failure, invocation).code)?;
         Ok(Sender {
             http,
             secret,

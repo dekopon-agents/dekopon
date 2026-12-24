@@ -57,14 +57,9 @@ impl HttpRequestFacts {
         if !mail::posts_to_jmap(&self.method, &self.path) {
             return None;
         }
-        let body = match &self.body {
-            RequestBody::Buffered(body) => json_object(body, self.content_type.as_deref())
-                .and_then(|_| serde_json::from_slice(body).map_err(|error| opaque_body(&error))),
-            RequestBody::Streamed => Err(OpaqueBody::Streamed),
-        };
-        match body {
-            Ok(body) => MailFact::sent_by(&body),
-            Err(kind) => Some(MailFact::Opaque(OpaqueMail::Body(kind))),
+        match &self.body {
+            RequestBody::Buffered(body) => MailFact::posted(self.content_type.as_deref(), body),
+            RequestBody::Streamed => Some(MailFact::Opaque(OpaqueMail::Body(OpaqueBody::Streamed))),
         }
     }
 

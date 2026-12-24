@@ -1318,6 +1318,11 @@ pub enum TransportError {
         #[source]
         code: dekopon_core::RemoteText,
     },
+    #[error(
+        "Discord's login limit is used up, so no login was sent; it resets in {}",
+        humantime::format_duration(Duration::from_secs(resets_in.as_secs()))
+    )]
+    SessionStartLimit { resets_in: Duration },
     #[error("Discord REST rate limit is still active")]
     RestCooldown,
     #[error("Slack asked for a pause that is still running, so the call was not sent")]
@@ -1399,7 +1404,9 @@ impl TransportError {
             Self::EmptyCredential { .. } => "empty-credential",
             Self::NonUtf8Credential { .. } => "non-utf8-credential",
             Self::Request(_) => "request",
-            Self::Service { .. } | Self::ReplyRefused { .. } => "service",
+            Self::Service { .. } | Self::ReplyRefused { .. } | Self::SessionStartLimit { .. } => {
+                "service"
+            }
             Self::RestCooldown => "rest-cooldown",
             Self::ProgressCooldown => "progress-cooldown",
             Self::AssetTooLarge { .. } => "asset-too-large",

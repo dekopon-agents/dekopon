@@ -3932,6 +3932,7 @@ impl PermanentReactionError {
             | TransportError::Response
             | TransportError::MalformedResponse(_)
             | TransportError::ReplyRefused { .. }
+            | TransportError::SessionStartLimit { .. }
             | TransportError::RestCooldown
             | TransportError::ProgressCooldown
             | TransportError::PartialDelivery { .. }

@@ -72,10 +72,10 @@ use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
     AssertionScope, Header as HttpHeader, HostLogin, HostLogins, HttpHostCeilings,
-    HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, PolicyViolation,
-    Request as HttpRequest, RequestAuthorizer, RequestRefusal, RequestRules, SECRET_DENIED,
-    SECRET_UNBOUND, UnusableLogin, VmLogin, VmLoginRefusal, check_basic_secret, check_token_secret,
-    is_vm_exec_path, vm_login_message,
+    HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, MailCheck,
+    MailRefusal, PolicyViolation, Request as HttpRequest, RequestAuthorizer, RequestRefusal,
+    RequestRules, SECRET_DENIED, SECRET_UNBOUND, UnusableLogin, VmLogin, VmLoginRefusal,
+    check_basic_secret, check_token_secret, is_vm_exec_path, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,

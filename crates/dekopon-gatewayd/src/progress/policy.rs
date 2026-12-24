@@ -994,6 +994,7 @@ impl Delivery {
                     | TransportError::Request(_)
                     | TransportError::Service { .. }
                     | TransportError::ReplyRefused { .. }
+                    | TransportError::SessionStartLimit { .. }
                     | TransportError::RestCooldown
                     | TransportError::ProgressCooldown
                     | TransportError::AssetTooLarge { .. }
