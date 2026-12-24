@@ -63,10 +63,10 @@ pub struct AssetInputs {
     pub sends_remaining: u8,
     pub streams: Option<dekopon_broker_protocol::Streams>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub call: crate::OpenCall,
     pub upcalls: Option<
         dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
     >,
-    pub hold: Option<crate::CommitHold>,
 }
 
 #[derive(Debug, Default)]
@@ -721,8 +721,8 @@ pub(crate) fn link_bounded_writer(
             "[method]writer.write",
             |mut store, (resource, bytes): (Resource<WriterResource>, WasmList<u8>)| {
                 Box::new(async move {
+                    let state = store.data_mut().host_call();
                     if bytes.len() > CHUNK_BYTES {
-                        let state = store.data_mut();
                         state.assets.require_active()?;
                         let writer = state.table.get_mut(&resource)?;
                         return Ok((writer.refuse_guest_list(&mut state.assets, bytes.len()),));
@@ -2257,7 +2257,6 @@ mod tests {
                 None,
                 Default::default(),
                 None,
-                None,
                 inputs,
                 Some(directory.clone()),
             ),
@@ -2309,19 +2308,27 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn a_capacity_one_channel_sink_suspends_and_resumes_the_real_guest_without_changing_wit()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let registry = crate::BrokerProviderRegistry::load(
+    async fn channel_provider() -> crate::BrokerWasmProvider {
+        crate::BrokerProviderRegistry::load(
             [dekopon_test_support::provider_fixture(
                 "http-probe-provider.wasm",
             )],
             BrokerHostLimits::default(),
         )
         .await
-        .unwrap();
-        let provider = &registry.providers[0];
+        .unwrap()
+        .providers
+        .remove(0)
+    }
+
+    async fn channel_store(
+        provider: &crate::BrokerWasmProvider,
+        root: &std::path::Path,
+        sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> (
+        wasmtime::Store<StoreState>,
+        std::thread::JoinHandle<Vec<u8>>,
+    ) {
         let http =
             HttpState::describe(provider.runtime.http_ceilings(), Duration::from_secs(5)).unwrap();
         let mut store = provider
@@ -2348,13 +2355,22 @@ mod tests {
         store.data_mut().assets = AssetState::invoke(
             AssetInputs::default(),
             AssetConstraints::default(),
-            Some(AssetDirectory::new(root.path().to_owned(), 100)),
+            Some(AssetDirectory::new(root.to_owned(), 100)),
             "provider:http-probe.fetch".to_owned(),
         )
         .await
         .unwrap();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         store.data_mut().assets.channel_sink = Some(sender);
+        (store, captured)
+    }
+
+    #[tokio::test]
+    async fn a_capacity_one_channel_sink_suspends_and_resumes_the_real_guest_without_changing_wit()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let provider = channel_provider().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (mut store, captured) = channel_store(&provider, root.path(), sender).await;
         let capability = "http-probe.fetch".parse().unwrap();
         let constraints = dekopon_capability::ExecutionConstraints::default();
         let (capture, _guard) = trace_assets();
@@ -2366,7 +2382,7 @@ mod tests {
                 None,
                 &constraints,
                 Duration::from_secs(5),
-                None,
+                crate::CallEnd::default(),
             );
             tokio::pin!(call);
             assert!(
@@ -2394,6 +2410,44 @@ mod tests {
             .unwrap();
         assert_eq!(captured.join().unwrap(), b"{\"ok\":true}\n");
     }
+
+    #[tokio::test]
+    async fn an_asset_write_gives_back_the_response_the_component_already_copied() {
+        const RESPONSE: usize = 200 * 1024 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        let provider = channel_provider().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(b"held".to_vec()).unwrap();
+        let (mut store, captured) = channel_store(&provider, root.path(), sender).await;
+        let reserve = store.data().limits.body_reserve().unwrap();
+        let capability = "http-probe.fetch".parse().unwrap();
+        let constraints = dekopon_capability::ExecutionConstraints::default();
+        {
+            let call = provider.execute_in_store(
+                &mut store,
+                &capability,
+                r#"{"assetMode":"channel"}"#,
+                None,
+                &constraints,
+                Duration::from_secs(5),
+                crate::CallEnd::default(),
+            );
+            tokio::pin!(call);
+            let pause = Duration::from_millis(50);
+            assert!(tokio::time::timeout(pause, &mut call).await.is_err());
+            reserve(RESPONSE).unwrap();
+            reserve(RESPONSE).unwrap_err();
+            assert_eq!(receiver.recv().await.unwrap(), b"held");
+            while reserve(RESPONSE).is_err() {
+                assert!(tokio::time::timeout(pause, &mut call).await.is_err());
+            }
+            assert_eq!(receiver.recv().await.unwrap(), b"asset ");
+            assert_eq!(call.await.unwrap(), 0);
+        }
+        drop(store);
+        assert_eq!(captured.join().unwrap(), b"{\"ok\":true}\n");
+    }
+
     #[tokio::test]
     async fn input_rows_over_the_invocation_bound_are_refused() {
         let count = MAX_ASSET_DESCRIPTORS + 1;

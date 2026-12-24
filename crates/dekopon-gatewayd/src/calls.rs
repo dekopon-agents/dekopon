@@ -1,10 +1,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
-use dekopon_broker_protocol::{Attestation, SendGate, WorkSink, gateway_control::Scope};
+use dekopon_broker_protocol::{Attestation, WorkSink, gateway_control::Scope};
 use dekopon_concurrency::Mutex;
 use dekopon_core::{InvocationId, PrincipalId};
-use dekopon_process::{JobId, TreeContext};
+use dekopon_process::{JobId, SubagentId, TreeContext};
 
 use crate::{
     config::ModelConfig,
@@ -38,7 +38,13 @@ impl LiveCalls {
 pub(crate) enum Caller {
     Turn,
     Job(JobId),
-    Subagent(Option<JobId>),
+    Subagent(Parent),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Parent {
+    Free(SubagentId),
+    Blocked(Option<JobId>),
 }
 
 impl Caller {
@@ -46,8 +52,24 @@ impl Caller {
         match self {
             Self::Turn => None,
             Self::Job(id) => Some(id),
-            Self::Subagent(job) => job,
+            Self::Subagent(Parent::Free(id)) => Some(id.job()),
+            Self::Subagent(Parent::Blocked(job)) => job,
         }
+    }
+
+    pub(crate) const fn subagent(self) -> Option<SubagentId> {
+        match self {
+            Self::Subagent(Parent::Free(id)) => Some(id),
+            Self::Turn | Self::Job(_) | Self::Subagent(Parent::Blocked(_)) => None,
+        }
+    }
+
+    // A subagent cannot start jobs, so its own spawn blocks it, as a turn's does.
+    pub(crate) fn child(self, number: impl FnOnce(JobId) -> Option<SubagentId>) -> Option<Self> {
+        Some(Self::Subagent(match self {
+            Self::Job(id) => Parent::Free(number(id)?),
+            Self::Turn | Self::Subagent(_) => Parent::Blocked(self.job()),
+        }))
     }
 }
 
@@ -63,7 +85,6 @@ pub(crate) struct Origin {
 pub(crate) struct ParentCall {
     pub(crate) claim: Option<Attestation>,
     pub(crate) principal: Option<PrincipalId>,
-    pub(crate) gate: Option<SendGate>,
     pub(crate) work: Option<WorkSink>,
     pub(crate) tree: TreeContext,
     pub(crate) origin: Arc<Origin>,
@@ -80,6 +101,7 @@ impl ParentCall {
             transport_kind: _,
             conversation,
             invocation: _,
+            provider: _,
         } = scope;
         self.principal.as_ref() == Some(principal)
             && self.claim.as_ref().is_some_and(|claim| {
@@ -131,7 +153,6 @@ impl CallWatch for Watch {
             model,
             claim: call.claim.cloned(),
             principal: call.principal.cloned(),
-            gate: call.gate.cloned(),
             work: call.work.cloned(),
             tree: call.tree.clone(),
             origin: Arc::clone(&self.origin),
@@ -234,7 +255,7 @@ mod tests {
     use dekopon_agent::BrokerLeg;
     use dekopon_broker_protocol::{
         BrokerClient, BrokerRequest, ChatTransportKind, CommandRunOutcome, ConversationLevel,
-        FrameLimits, ResponseEnvelope, SendDecision,
+        FrameLimits, ResponseEnvelope,
     };
     use dekopon_process::{CallBudget, CancelSignal, Limits, ShellThreads};
     use dekopon_test_support::{BrokerFixture, next_broker_reply};
@@ -276,7 +297,6 @@ mod tests {
                     Vec::new(),
                     vec!["probe".to_owned()],
                     std::collections::BTreeMap::new(),
-                    None,
                     Some("speaker".parse().unwrap()),
                 ),
                 Vec::new(),
@@ -322,13 +342,6 @@ mod tests {
         .unwrap()
         .with_identifiers(identifiers)
         .with_participant("bob")
-        .with_send_gate(SendGate::new(
-            Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
-                "room.writes",
-                (),
-            )),
-            || SendDecision::Admit,
-        ))
         .with_call_watch(watch);
         let threads = ShellThreads::new(4, tokio::runtime::Handle::current());
         let (nested, nested_signal) = CancelSignal::pair();
@@ -381,7 +394,6 @@ mod tests {
             parent.principal.as_ref().map(PrincipalId::as_str),
             Some("speaker")
         );
-        assert!(parent.gate.is_some());
         assert!(parent.origin.progress.is_some());
         assert!(live.calls.lock().is_empty());
     }
@@ -435,7 +447,6 @@ mod tests {
                 tree: &tree,
                 claim: Some(&claim),
                 principal: Some(&"alice".parse().unwrap()),
-                gate: None,
                 work: None,
             });
             (scope_of(&claim, "alice", &invocation), registered)

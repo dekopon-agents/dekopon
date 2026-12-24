@@ -3,7 +3,11 @@ use std::ops::Range;
 use regex_bites::{Regex, RegexBuilder};
 
 use crate::builtins::CommandFailure;
+use basic::{Basic, Plain, Refusal};
 
+pub(crate) mod basic;
+#[cfg(test)]
+mod basic_tests;
 pub(crate) mod cut;
 pub(crate) mod extra;
 #[cfg(test)]
@@ -12,60 +16,6 @@ pub(crate) mod grep;
 pub(crate) mod lines;
 pub(crate) mod sed;
 pub(crate) mod stream;
-
-const METACHARACTERS: &[(char, &str)] = &[
-    ('[', "a character class"),
-    (']', "a character class"),
-    ('*', "a repetition"),
-    ('+', "a repetition"),
-    ('?', "an optional match"),
-    ('(', "a group"),
-    (')', "a group"),
-    ('|', "an alternation"),
-    ('{', "a repetition count"),
-    ('}', "a repetition count"),
-];
-
-pub(crate) fn literal_pattern(command: &str, pattern: &str) -> Result<String, CommandFailure> {
-    let mut literal = String::with_capacity(pattern.len());
-    let mut characters = pattern.chars();
-    while let Some(character) = characters.next() {
-        if character == '\\' {
-            match characters.next() {
-                Some(escaped @ ('b' | 'B' | 's' | 'S' | 'w' | 'W' | '<' | '>')) => {
-                    return Err(CommandFailure::usage(format!(
-                        "{command}: {pattern:?} uses `\\{escaped}`, which is a word or space class in GNU regular expressions, not the character {escaped:?}; patterns here are literal text, so use `-E` for a regular expression"
-                    )));
-                }
-                Some(escaped) => literal.push(escaped),
-                None => literal.push('\\'),
-            }
-            continue;
-        }
-        if let Some((_, meaning)) = METACHARACTERS
-            .iter()
-            .find(|(candidate, _)| *candidate == character)
-        {
-            return Err(CommandFailure::usage(format!(
-                "{command}: {pattern:?} uses {character:?}, which would mean {meaning} in a regular expression; patterns here are literal text, so write `\\{character}` for the character itself, or use `-E` for a regular expression"
-            )));
-        }
-        literal.push(character);
-    }
-    Ok(literal)
-}
-
-pub(crate) fn ends_with_anchor(pattern: &str) -> bool {
-    if !pattern.ends_with('$') {
-        return false;
-    }
-    let escapes = pattern[..pattern.len() - 1]
-        .chars()
-        .rev()
-        .take_while(|character| *character == '\\')
-        .count();
-    escapes % 2 == 0
-}
 
 const EXTENDED_PATTERN_MAX_BYTES: usize = 1024;
 
@@ -92,22 +42,79 @@ pub(crate) fn check_extended_length(command: &str, pattern: &str) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn basic_pattern(
+    command: &str,
+    pattern: &str,
+    ignore_case: bool,
+    used_bytes: &mut usize,
+) -> Result<Basic, CommandFailure> {
+    let basic = basic::translate(pattern, ignore_case, *used_bytes)
+        .map_err(|refusal| refused(command, pattern, refusal))?;
+    if basic.plain.is_none() {
+        *used_bytes += pattern.len();
+    }
+    Ok(basic)
+}
+
+fn refused(command: &str, pattern: &str, refusal: Refusal) -> CommandFailure {
+    CommandFailure::usage(if pattern.len() > EXTENDED_PATTERN_MAX_BYTES {
+        format!("{command}: a pattern {refusal}")
+    } else {
+        format!("{command}: `{pattern}` {refusal}")
+    })
+}
+
+pub(crate) fn basic_regex(
+    command: &str,
+    pattern: &str,
+    extended: &str,
+    ignore_case: bool,
+) -> Result<Regex, CommandFailure> {
+    if pattern.len() > EXTENDED_PATTERN_MAX_BYTES {
+        return Err(refused(command, pattern, Refusal::TooLong));
+    }
+    build(extended, ignore_case).map_err(|error| {
+        CommandFailure::usage(format!("{command}: `{pattern}` did not compile: {error}"))
+    })
+}
+
+const MAX_LIST_ENTRIES: usize = 65_536;
+
+pub(crate) fn check_list_entries(
+    command: &str,
+    list: &str,
+    separator: char,
+    entries: &str,
+    instead: &str,
+) -> Result<(), CommandFailure> {
+    let count = list.split(separator).count();
+    if count > MAX_LIST_ENTRIES {
+        return Err(CommandFailure::usage(format!(
+            "{command}: {count} {entries}; the limit is {MAX_LIST_ENTRIES}, so {instead}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_extended(
     command: &str,
     compiled: &str,
     pattern: &str,
     ignore_case: bool,
 ) -> Result<Regex, CommandFailure> {
+    build(compiled, ignore_case).map_err(|error| {
+        CommandFailure::usage(format!(
+            "{command}: -E pattern {pattern:?} did not compile: {error}"
+        ))
+    })
+}
+
+fn build(compiled: &str, ignore_case: bool) -> Result<Regex, regex_bites::Error> {
     RegexBuilder::new(compiled)
         .case_insensitive(ignore_case)
         .size_limit(EXTENDED_PATTERN_SIZE_LIMIT)
         .nest_limit(EXTENDED_PATTERN_NEST_LIMIT)
         .build()
-        .map_err(|error| {
-            CommandFailure::usage(format!(
-                "{command}: -E pattern {pattern:?} did not compile: {error}"
-            ))
-        })
 }
 
 #[derive(Clone, Debug)]
@@ -118,61 +125,63 @@ pub(crate) enum Pattern {
         anchored_end: bool,
         ignore_case: bool,
     },
-    Extended(Regex),
+    Regex(Regex),
 }
 
 impl Pattern {
-    pub(crate) fn compile(
+    pub(crate) fn extended(
         command: &str,
         pattern: &str,
         ignore_case: bool,
-        extended: bool,
     ) -> Result<Self, CommandFailure> {
-        if extended {
-            return Ok(Self::Extended(extended_pattern(
-                command,
-                pattern,
-                ignore_case,
-            )?));
+        extended_pattern(command, pattern, ignore_case).map(Self::Regex)
+    }
+
+    pub(crate) fn basic(
+        command: &str,
+        pattern: &str,
+        ignore_case: bool,
+        used_bytes: &mut usize,
+    ) -> Result<Self, CommandFailure> {
+        let Basic { extended, plain } = basic_pattern(command, pattern, ignore_case, used_bytes)?;
+        match plain {
+            Some(plain) => Ok(Self::plain(plain, ignore_case)),
+            None => basic_regex(command, pattern, &extended, ignore_case).map(Self::Regex),
         }
-        let mut needle = pattern;
-        let anchored_start = needle.starts_with('^');
-        if anchored_start {
-            needle = &needle[1..];
-        }
-        let anchored_end = (anchored_start || needle.len() > 1) && ends_with_anchor(needle);
-        if anchored_end {
-            needle = &needle[..needle.len() - 1];
-        }
-        let needle = literal_pattern(command, needle)?;
-        Ok(Self::Literal {
-            needle: if ignore_case {
-                folded_chars(&needle).collect()
-            } else {
-                needle
-            },
-            anchored_start,
-            anchored_end,
-            ignore_case,
-        })
     }
 
     pub(crate) fn fixed(needle: &str, ignore_case: bool) -> Self {
-        Self::Literal {
-            needle: if ignore_case {
-                folded_chars(needle).collect()
-            } else {
-                needle.to_owned()
-            },
+        let plain = Plain {
+            needle: needle.to_owned(),
             anchored_start: false,
             anchored_end: false,
+        };
+        Self::plain(plain, ignore_case)
+    }
+
+    fn plain(plain: Plain, ignore_case: bool) -> Self {
+        Self::Literal {
+            needle: if ignore_case {
+                folded_chars(&plain.needle).collect()
+            } else {
+                plain.needle
+            },
+            anchored_start: plain.anchored_start,
+            anchored_end: plain.anchored_end,
             ignore_case,
         }
     }
 
-    pub(crate) fn first_match(&self, line: &str, from: usize) -> Option<Range<usize>> {
+    pub(crate) fn first_match(
+        &self,
+        line: &str,
+        from: usize,
+        budget: &crate::limits::Budget,
+    ) -> Result<Option<Range<usize>>, dekopon_process::LimitExceeded> {
         let (needle, anchored_start, anchored_end, ignore_case) = match self {
-            Self::Extended(regex) => return regex.find_at(line, from).map(|found| found.range()),
+            Self::Regex(regex) => {
+                return Ok(regex.find_at(line, from).map(|found| found.range()));
+            }
             Self::Literal {
                 needle,
                 anchored_start,
@@ -196,23 +205,31 @@ impl Pattern {
         };
         let fits = |end: usize| !anchored_end || end == line.len();
         if anchored_start {
-            return (from == 0)
+            return Ok((from == 0)
                 .then(|| at(0))
                 .flatten()
                 .filter(|end| fits(*end))
-                .map(|end| 0..end);
+                .map(|end| 0..end));
         }
+        let Some(rest) = line.get(from..) else {
+            return Ok(None);
+        };
         if !ignore_case && !anchored_end {
-            return line
-                .get(from..)?
+            return Ok(rest
                 .find(needle)
-                .map(|offset| from + offset..from + offset + needle.len());
+                .map(|offset| from + offset..from + offset + needle.len()));
         }
-        line.get(from..)?
+        for start in rest
             .char_indices()
             .map(|(offset, _)| from + offset)
             .chain(std::iter::once(line.len()))
-            .find_map(|start| at(start).filter(|end| fits(*end)).map(|end| start..end))
+        {
+            budget.check_deadline()?;
+            if let Some(end) = at(start).filter(|end| fits(*end)) {
+                return Ok(Some(start..end));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn matches_charged(
@@ -221,7 +238,7 @@ impl Pattern {
         budget: &crate::limits::Budget,
     ) -> Result<bool, dekopon_process::LimitExceeded> {
         let (needle, anchored_start, anchored_end, ignore_case) = match self {
-            Self::Extended(regex) => return Ok(regex.is_match(line)),
+            Self::Regex(regex) => return Ok(regex.is_match(line)),
             Self::Literal {
                 needle,
                 anchored_start,
@@ -277,11 +294,11 @@ mod tests {
     use super::{EXTENDED_PATTERN_MAX_BYTES, Pattern};
 
     fn compile(pattern: &str, ignore_case: bool) -> Pattern {
-        Pattern::compile("grep", pattern, ignore_case, false).expect("a literal pattern")
+        Pattern::basic("grep", pattern, ignore_case, &mut 0).expect("a literal pattern")
     }
 
     fn compile_extended(pattern: &str, ignore_case: bool) -> Pattern {
-        Pattern::compile("grep", pattern, ignore_case, true).expect("an extended pattern")
+        Pattern::extended("grep", pattern, ignore_case).expect("an extended pattern")
     }
 
     #[test]
@@ -308,8 +325,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_dollar_stays_literal() {
-        assert!(compile("$", false).matches("cost: $5"));
+    fn a_lone_anchor_matches_every_line() {
+        for pattern in ["$", "^"] {
+            assert!(compile(pattern, false).matches("no dollar"), "{pattern}");
+            assert!(compile(pattern, false).matches(""), "{pattern}");
+        }
     }
 
     #[test]
@@ -333,30 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn regex_syntax_is_rejected_by_name_rather_than_matched_literally() {
-        for pattern in ["[0-9]", "a|b", "^ *", "colou?r", "(a)", "x{2}", "a.*b"] {
-            let failure = Pattern::compile("grep", pattern, false, false)
-                .expect_err("regex syntax is rejected");
-            let message = format!("{failure:?}");
-            assert!(message.contains("literal text"), "{pattern}: {message}");
-            assert!(message.contains("`-E`"), "{pattern}: {message}");
-        }
-    }
-
-    #[test]
-    fn gnu_escape_classes_are_refused_by_name() {
-        for pattern in [r"\bfoo\b", r"\<foo\>", r"o\s", r"foo\w"] {
-            let failure = Pattern::compile("grep", pattern, false, false)
-                .expect_err("an escape class is not its letter");
-            let message = format!("{failure:?}");
-            assert!(message.contains("`-E`"), "{pattern}: {message}");
-        }
-        assert!(compile(r"\[warn\]", false).matches("a [warn] line"));
-        assert!(compile(r"price\$", false).matches("total price$ here"));
-    }
-
-    #[test]
-    fn extended_patterns_are_the_regexes_the_literal_path_refuses() {
+    fn extended_patterns_match_with_the_regex_engine() {
         assert!(compile_extended("[0-9]", false).matches("port 8080"));
         assert!(!compile_extended("[0-9]", false).matches("no digits"));
         assert!(compile_extended("colou?r", false).matches("color"));
@@ -369,13 +366,13 @@ mod tests {
     #[test]
     fn an_uncompilable_extended_pattern_reports_the_engine_error_by_name() {
         let failure =
-            Pattern::compile("grep", "a(", false, true).expect_err("an unclosed group is refused");
+            Pattern::extended("grep", "a(", false).expect_err("an unclosed group is refused");
         let message = format!("{failure:?}");
         assert!(message.contains("closing ')'"), "{message}");
         assert!(message.contains("did not compile"), "{message}");
 
-        let backreference = Pattern::compile("grep", r"(a)\1", false, true)
-            .expect_err("backreferences are refused");
+        let backreference =
+            Pattern::extended("grep", r"(a)\1", false).expect_err("backreferences are refused");
         assert!(
             format!("{backreference:?}").contains("backreferences"),
             "{backreference:?}"
@@ -385,26 +382,18 @@ mod tests {
     #[test]
     fn extended_patterns_are_bounded_before_they_ever_see_input() {
         let long = "a".repeat(EXTENDED_PATTERN_MAX_BYTES + 1);
-        let failure = Pattern::compile("grep", &long, false, true).expect_err("too long");
+        let failure = Pattern::extended("grep", &long, false).expect_err("too long");
         assert!(
             format!("{failure:?}").contains("the limit is"),
             "{failure:?}"
         );
 
         let big = "[0-9]{1,1000000}";
-        let failure = Pattern::compile("grep", big, false, true).expect_err("too big");
+        let failure = Pattern::extended("grep", big, false).expect_err("too big");
         assert!(format!("{failure:?}").contains("size limit"), "{failure:?}");
 
         let deep = format!("{}a{}", "(".repeat(64), ")".repeat(64));
-        let failure = Pattern::compile("grep", &deep, false, true).expect_err("too deep");
+        let failure = Pattern::extended("grep", &deep, false).expect_err("too deep");
         assert!(format!("{failure:?}").contains("nesting"), "{failure:?}");
-    }
-
-    #[test]
-    fn escaping_recovers_a_metacharacter_as_ordinary_text() {
-        assert!(compile(r"\[warn\]", false).matches("a [warn] line"));
-        assert!(compile(r"2 \+ 2", false).matches("2 + 2"));
-        assert!(compile("example.com", false).matches("host example.com here"));
-        assert!(!compile("example.com", false).matches("exampleXcom"));
     }
 }

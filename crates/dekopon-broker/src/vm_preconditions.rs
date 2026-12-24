@@ -4,19 +4,22 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    BoundCredential, HttpConfigurationError, VmLogin, VmLoginRefusal, is_vm_exec_path,
-    vm_login_message,
+    BoundCredential, HttpConfigurationError, LOGIN_CLOSED, VmLogin, VmLoginRefusal,
+    is_vm_exec_path, vm_login_message,
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrant};
 use dekopon_core::{
-    CapabilityId, ProviderFailureDetail, SecretBytes, SecretSinkKind, VmPrecondition,
+    CapabilityId, InvocationId, ProviderFailureDetail, SecretBytes, SecretSinkKind, VmPrecondition,
     base64::{Engine as _, URL_SAFE_NO_PAD},
 };
 use serde::Serialize;
 use thiserror::Error;
 use tracing::Instrument as _;
 
-use crate::{Broker, CredentialFailure, SecretResolutionError, SecretUseBinding};
+use crate::{
+    Broker, CredentialFailure, LoginFailure, SecretResolutionError, SecretUseBinding,
+    credentials::same_destination, warn_unusable_secret,
+};
 
 const PREFIX: &str = "v1.";
 const MAX_HEADER_BYTES: usize = 16_384;
@@ -47,6 +50,8 @@ enum Problem {
     Duplicate,
     #[error("secret-denied (retryable=false)")]
     Denied,
+    #[error("{} (retryable=false)", LOGIN_CLOSED)]
+    Closed,
     #[error(transparent)]
     Signing(VmLoginError),
     #[error("no shared exec scope with runner bearer (retryable=false)")]
@@ -61,14 +66,23 @@ enum Problem {
 enum RunnerFailure {
     #[error("secret-denied (retryable=false)")]
     Denied,
-    #[error("{0}. Check the runner secret source before retrying")]
+    #[error("{} (retryable=false)", LOGIN_CLOSED)]
+    Closed,
+    #[error("{}", .0.failure)]
     Resolution(#[from] SecretResolutionError),
     #[error("use a runner bearer (retryable=false)")]
     WrongSource,
     #[error("could not check VM login expiry: {0} (retryable=true)")]
     Clock(std::time::SystemTimeError),
-    #[error("{0} (retryable=false)")]
+    #[error("{}", LoginFailure::Permanent)]
     Invalid(#[from] HttpConfigurationError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LoginAccess {
+    Open,
+    Closed,
+    Unlisted,
 }
 
 #[derive(Debug, Default)]
@@ -79,14 +93,18 @@ pub(super) struct Failures {
 
 impl Failures {
     pub(super) fn check(
-        runner_allowed: bool,
+        runner: LoginAccess,
         slots: &[VmPrecondition],
-        mut allowed: impl FnMut(&VmPrecondition) -> bool,
+        mut access: impl FnMut(&VmPrecondition) -> LoginAccess,
     ) -> Self {
-        let mut failures = Self::default();
-        if !runner_allowed {
-            failures.runner = Some(RunnerFailure::Denied);
-        }
+        let mut failures = Self {
+            runner: match runner {
+                LoginAccess::Open => None,
+                LoginAccess::Closed => Some(RunnerFailure::Closed),
+                LoginAccess::Unlisted => Some(RunnerFailure::Denied),
+            },
+            ..Self::default()
+        };
         if slots.is_empty() {
             failures.slots.insert(Problem::Empty, Vec::new());
         }
@@ -108,13 +126,12 @@ impl Failures {
                     .or_default()
                     .push(index);
             }
-            if !allowed(slot) {
-                failures
-                    .slots
-                    .entry(Problem::Denied)
-                    .or_default()
-                    .push(index);
-            }
+            let problem = match access(slot) {
+                LoginAccess::Open => continue,
+                LoginAccess::Closed => Problem::Closed,
+                LoginAccess::Unlisted => Problem::Denied,
+            };
+            failures.slots.entry(problem).or_default().push(index);
         }
         failures
     }
@@ -146,16 +163,13 @@ impl Failures {
 }
 
 fn shared_exec_scope(bearer: &SecretUseGrant, bindings: &[&SecretUseBinding]) -> bool {
-    fn host(authority: &str) -> &str {
-        authority.strip_suffix(":443").unwrap_or(authority)
-    }
     if !bearer.allowed_methods.iter().any(|method| method == "POST")
         || !bearer.allowed_hosts.iter().any(|runner| {
             bindings.iter().all(|binding| {
                 binding
                     .allowed_hosts
                     .iter()
-                    .any(|login| host(login).eq_ignore_ascii_case(host(runner)))
+                    .any(|login| same_destination(login, runner))
             })
         })
     {
@@ -196,17 +210,20 @@ struct Entry<'a> {
 impl Broker {
     async fn runner_bearer(
         &self,
+        invocation: &InvocationId,
         bearer: &SecretUseGrant,
     ) -> Result<BoundCredential, RunnerFailure> {
         let runner = self.secrets.resolver.resolve(&bearer.secret).await?;
         if runner.control.is_some() || runner.chatgpt_account.is_some() {
             return Err(RunnerFailure::WrongSource);
         }
-        Ok(BoundCredential::secret_bearer(runner.bytes, bearer)?)
+        Ok(BoundCredential::secret_bearer(runner.bytes, bearer)
+            .inspect_err(|error| warn_unusable_secret(&bearer.secret, error, invocation))?)
     }
 
     pub(super) async fn resolve_preconditions(
         &self,
+        invocation: &InvocationId,
         capability: &CapabilityId,
         bearer: &SecretUseGrant,
         slots: &[VmPrecondition],
@@ -297,7 +314,7 @@ impl Broker {
                 ),
             );
         }
-        let runner = match self.runner_bearer(bearer).await {
+        let runner = match self.runner_bearer(invocation, bearer).await {
             Ok(runner) => Some(runner),
             Err(error) => {
                 failures.runner = Some(error);
@@ -327,11 +344,12 @@ impl Broker {
         json.push(b']');
         let mut header = PREFIX.to_owned();
         URL_SAFE_NO_PAD.encode_string(&json, &mut header);
-        Ok(runner
+        runner
             .ok_or(CredentialFailure::Binding)?
             .with_vm_preconditions(
                 SecretBytes::new(header.into_bytes()),
                 logins.into_values().collect(),
-            )?)
+            )
+            .map_err(|source| CredentialFailure::material(&bearer.secret, source))
     }
 }

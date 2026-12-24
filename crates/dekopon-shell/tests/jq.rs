@@ -13,8 +13,8 @@ use std::{
 };
 
 use dekopon_core::env_file::JQ_WORKER_MARKER;
-use dekopon_process::Limits;
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter};
+use dekopon_process::{LimitExceeded, Limits};
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter, ScriptOutcome};
 use serde_json::{Value, json};
 
 const JQ_TEST: dekopon_process::ThreadName = dekopon_process::ThreadName::new("jq-test");
@@ -84,6 +84,62 @@ fn numbers_and_standard_filters_keep_their_json_values() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_written() {
+    worker();
+    for (input, arguments, expected) in [
+        ("10", "'./5'", "2"),
+        ("[2,4]", "add/length", "3"),
+        ("[4]", "'map(-./2)'", "[-2]"),
+        (r#"{"a":4}"#, "'{b:(.a/2)}'", r#"{"b":2}"#),
+        (r#"{"a":4}"#, r#"-r '"n=\(.a/2)"'"#, "n=2"),
+        (r#"{"a":4}"#, r#"-r '"\("\(.a/2)")é\(.a/8)"'"#, "2é0.5"),
+        (r#"{"a2":7}"#, r#"'."a\(4/2)"'"#, "7"),
+        (
+            "[4]",
+            "-r '.[0]/2 | tostring, tojson, @text, @json'",
+            "2\n2\n2\n2",
+        ),
+        (
+            "[4]",
+            r#"-r '@sh "\(.[0]/2)", @base64 "\(.[0]/2)"'"#,
+            "2\nMg==",
+        ),
+        (
+            "[4,3]",
+            "-r 'map(./2) | join(\"-\"), tojson'",
+            "2-1.5\n[2,1.5]",
+        ),
+        ("1e17", "'.+0, .*10'", "100000000000000000\n1e+18"),
+        (
+            "100000000000000018",
+            r#"-r './2, "\(./2)"'"#,
+            "50000000000000010\n50000000000000010",
+        ),
+        ("-0.0", "'., 1.5'", "-0.0\n1.5"),
+        ("100000000000000000000", ".", "1e+20"),
+        ("9007199254740993", ".", "9007199254740993"),
+        (r#"{"v":1.0}"#, "-c .", r#"{"v":1.0}"#),
+        ("1.0", r#"-r '., "\(.)", tojson, .+0'"#, "1.0\n1.0\n1.0\n1"),
+    ] {
+        let outcome = Interpreter::new(Limits::default(), shell_threads())
+            .run(&format!("echo '{input}' | jq {arguments}"), &Invoker);
+        assert_eq!(outcome.output, expected, "{input} | {arguments}");
+        assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_refused_filter_is_quoted_as_it_was_written() {
+    let outcome = filter(r#"1 "\(4/2)""#, json!(null));
+    assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+    assert!(
+        outcome.output.contains("expected nothing near"),
+        "{outcome:?}"
+    );
+    assert!(!outcome.output.contains("@text"), "{outcome:?}");
 }
 
 #[test]
@@ -170,6 +226,52 @@ fn null_input_ignores_stdin() {
         .run("printf 'not json' | jq -n '1'", &Invoker);
     assert_eq!(null.exit_code.get(), 0, "{null:?}");
     assert_eq!(null.output, "1");
+}
+
+#[test]
+fn null_input_with_slurp_is_one_null() {
+    worker();
+    let null = Interpreter::new(Limits::default(), shell_threads())
+        .run("printf '1\\n2\\n' | jq -n -s .", &Invoker);
+    assert_eq!(null.exit_code.get(), 0, "{null:?}");
+    assert_eq!(null.output, "null");
+}
+
+#[test]
+fn raw_output_decodes_strings_and_leaves_every_other_result_as_it_is() {
+    worker();
+    let object = json!({"b": "\"q\"", "a": 1.50});
+    let run = |flag: &str| {
+        Interpreter::new(Limits::default(), shell_threads()).run(
+            &format!(
+                "jq -n {flag} '\"a\\n\\\"é\", {object}, [\"x\"], null, 1.50, 1e20, -0.0, \"\"'"
+            ),
+            &Invoker,
+        )
+    };
+    let rest = format!("{object}\n[\"x\"]\nnull\n1.5\n1e+20\n-0.0");
+    assert_eq!(run("-r").output, format!("a\n\"é\n{rest}\n"));
+    assert_eq!(run("-c").output, format!("\"a\\n\\\"é\"\n{rest}\n\"\""));
+}
+
+#[test]
+fn a_raw_string_is_charged_as_json_until_decoded_and_then_as_text() {
+    worker();
+    let run = |max_value_bytes| {
+        let limits = Limits {
+            max_value_bytes,
+            ..Limits::default()
+        };
+        Interpreter::new(limits, shell_threads())
+            .run(r#"jq -n -r '"\n" * 1500' > saved; wc -c saved"#, &Invoker)
+    };
+    let fits = run(4096);
+    assert_eq!(fits.exit_code.get(), 0, "{fits:?}");
+    assert_eq!(fits.output.trim(), "1501");
+    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: 2048 });
+    let outcome = run(2048);
+    assert_eq!(outcome.exit_code, refused.exit_code, "{outcome:?}");
+    assert_eq!(outcome.output, refused.output);
 }
 
 #[test]
@@ -732,7 +834,7 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
             Saying("jq: \"x\""),
         ),
         (
-            "one FILE operand after the filter",
+            "the FILE operands after the filter",
             "echo '{\"a\": 3}' > doc; jq .a doc",
             0,
             Exactly("3"),

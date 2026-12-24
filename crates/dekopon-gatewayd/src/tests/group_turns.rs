@@ -16,10 +16,12 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
     };
     let mut job = group_turn("u1", "a");
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route.agent.clone(),
+        ended: SystemTime::now(),
     };
     let original = job.conversation.clone();
     assert!(matches!(admit(job), crate::session::Admit::Queued));
@@ -43,10 +45,12 @@ fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
     };
     let mut job = group_turn("u1", "same");
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&owner, &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: owner.agent.clone(),
+        ended: SystemTime::now(),
     };
     assert!(matches!(admit(&owner, job), crate::session::Admit::Queued));
     assert!(
@@ -75,10 +79,12 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
         };
         let mut job = group_turn("u2", "later");
         job.message_id = MessageId::Job {
+            withdrawn: dekopon_process::CancelSignal::never(),
             origin: crate::session::JobOrigin::live(&original, &job),
             receipt: None,
             id: dekopon_process::JobId::new(1),
             agent: original.agent.clone(),
+            ended: SystemTime::now(),
         };
         assert!(matches!(admit(job), crate::session::Admit::Queued));
         let mut wake = group_turn("u2", "another");
@@ -86,6 +92,8 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
             id: dekopon_agent::wake::WakeId(1),
             notice: String::new(),
             origin: crate::wake::WakeOrigin::Scheduled,
+            owed: crate::wake::Owed::Turn,
+            turn: crate::wake::WakeTurn::default(),
         };
         assert!(matches!(admit(wake), crate::session::Admit::Queued));
         assert!(
@@ -121,7 +129,7 @@ fn a_room_has_one_holder_across_agent_changes_and_stop_keeps_its_native_scope() 
     assert!(matches!(admit(&new, target), crate::session::Admit::Queued));
     let outcome = gate.cancel(&stop);
     assert_eq!(outcome.running, crate::session::CancelOutcome::Cancelled);
-    assert!(outcome.dropped);
+    assert!(!outcome.dropped.is_empty());
     let (second, queued) = first.next_or_release().unwrap();
     assert_eq!(queued.route.agent, new.agent);
     assert_eq!(
@@ -166,7 +174,7 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
         via: dekopon_agent::CancelVia::StopReply,
     };
     assert!(matches!(admit(stopped), crate::session::Admit::Queued));
-    assert!(gate.cancel(&request).dropped);
+    assert!(!gate.cancel(&request).dropped.is_empty());
     let mut late = group_turn("u2", "3");
     late.assets = vec![pending("late", "image/png", 16)];
     late.text = "late attachment".into();
@@ -262,7 +270,11 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
     assert_eq!(pending.due(first + Duration::from_secs(119)).len(), 0);
     assert_eq!(pending.due(first + Duration::from_secs(120)).len(), 1);
     assert!(pending.offer("key".into(), 0, later.clone(), first));
-    pending.cancel("key", later.subject.name());
+    let ticket = crate::follow::FollowTicket::Active {
+        until_ms: 0,
+        invitation: 0,
+    };
+    pending.hand_over("key", ticket, &mut later.clone());
     assert!(pending.deadline().is_none());
     for index in 0..1024 {
         assert!(pending.offer(index.to_string(), 0, later.clone(), first));
@@ -281,7 +293,11 @@ fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_po
         "🟣".repeat(5000),
     ];
     for text in &texts {
-        assert!(batch.offer("key".into(), 1, message(text), now));
+        let mut post = message(text);
+        if text.len() > crate::transport::MAX_INBOUND_TEXT_BYTES {
+            post.assets.push(pending("chart.png", "image/png", 3));
+        }
+        assert!(batch.offer("key".into(), 1, post, now));
     }
     for index in texts.len()..crate::session::MAILBOX_CAPACITY {
         assert!(batch.offer("key".into(), 1, message(&index.to_string()), now));
@@ -294,5 +310,30 @@ fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_po
         assert!(line.ends_with(text));
     }
     assert!(fired.earlier[3].len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(fired.earlier[3].contains("\n[posted a file: chart.png"));
     assert!(fired.earlier[3].ends_with("[message truncated by the gateway]"));
+}
+
+#[test]
+fn a_mention_after_a_full_batch_drops_only_the_oldest_line() {
+    let mut batch = crate::follow::Debounce::default();
+    let now = tokio::time::Instant::now();
+    for index in 0..crate::session::MAILBOX_CAPACITY {
+        assert!(batch.offer("key".into(), 1, message(&format!("line {index}")), now));
+    }
+    let mut mention = message("mention");
+    let ticket = crate::follow::FollowTicket::Active {
+        until_ms: 0,
+        invitation: 1,
+    };
+    batch.hand_over("key", ticket, &mut mention);
+    assert_eq!(mention.text, "mention");
+    assert_eq!(mention.earlier.len(), crate::session::MAILBOX_CAPACITY - 1);
+    for (index, line) in mention.earlier.iter().enumerate() {
+        assert!(line.ends_with(&format!("\nline {}", index + 1)));
+    }
+    let waiting = mention.waiting.unwrap();
+    assert_eq!(waiting.text, "line 99");
+    assert_eq!(waiting.earlier.len(), crate::session::MAILBOX_CAPACITY - 1);
+    assert!(waiting.earlier[0].ends_with("\nline 0"));
 }

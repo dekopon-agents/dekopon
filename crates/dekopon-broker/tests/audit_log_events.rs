@@ -1,15 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use async_trait::async_trait;
 use dekopon_broker::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerError,
-    BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet, IdentityDirectory,
-    InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding,
+    BrokerLimits, ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest,
+    PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError,
+    SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
+use dekopon_broker_protocol::{AskedRequest, SendQuestion};
 use dekopon_capability::{
     EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
 };
@@ -27,12 +31,15 @@ const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 
 const SECRET_DRN: &str = "drn:secret:fetch/token";
 
+static RESOLVED: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Debug)]
 struct StaticSecretResolver;
 
 #[async_trait]
 impl SecretResolver for StaticSecretResolver {
     async fn resolve(&self, _secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
+        RESOLVED.fetch_add(1, Ordering::Relaxed);
         Ok(SecretMaterial::new(SECRET.as_bytes().to_vec()))
     }
 }
@@ -54,23 +61,122 @@ fn principal(name: &str) -> PrincipalId {
     name.parse().expect("valid principal fixture")
 }
 
-async fn invoke_as_caller(
-    broker: &Broker,
-    request: InvocationRequest,
-) -> Result<AssetInvocationResult, BrokerError> {
-    let gateway = AuthenticatedContext::new(
+fn gateway() -> AuthenticatedContext {
+    AuthenticatedContext::new(
         principal("gateway"),
         Actor::Service {
             principal: principal("gateway"),
         },
     )
-    .expect("gateway context binds");
-    let attestation = Attestation::for_subject(
+    .expect("gateway context binds")
+}
+
+fn claim(invocation: &InvocationId) -> Attestation {
+    Attestation::for_subject(
         dekopon_core::AttestedSubject::one(SUBJECT.parse::<Subject>().expect("canonical subject"))
             .expect("one-form subject"),
         "provider-test".parse::<AgentId>().expect("valid agent"),
     )
-    .bound_to(request.id.clone());
+    .bound_to(invocation.clone())
+}
+
+fn assert_a_question_leaves_one_info_record(
+    broker: &Broker,
+    authority: &str,
+    captured: &CaptureLayer,
+) {
+    let invocation: InvocationId = "asking".parse().unwrap();
+    let get = |path: &str, headers: &[(&str, &str)]| AskedRequest {
+        method: "GET".to_owned(),
+        url: format!("http://{authority}{path}"),
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        body: String::new(),
+    };
+    let passes = broker.would_pass(
+        &gateway(),
+        Some(&AttestorGrant { namespaces: None }),
+        &claim(&invocation),
+        &invocation,
+        SendQuestion {
+            provider: "http-probe".parse().unwrap(),
+            capability: "http-probe.fetch".parse().unwrap(),
+            requests: vec![
+                get("/pulls/7", &[]),
+                get("/issues/7", &[]),
+                get("/pulls/7", &[("authorization", "Bearer guessed")]),
+                AskedRequest {
+                    method: "POST".to_owned(),
+                    ..get("/pulls/7", &[])
+                },
+            ],
+        },
+    );
+    assert_eq!(passes, Ok(vec![true, false, false, false]));
+    assert_eq!(RESOLVED.load(Ordering::Relaxed), 0);
+    assert!(
+        captured
+            .events_where("dekopon_broker::audit", &[])
+            .is_empty()
+    );
+    let asked = captured.events_where(
+        "dekopon_broker::question",
+        &[("event", "broker_requests_asked")],
+    );
+    let [asked] = asked.as_slice() else {
+        panic!("one question leaves one record: {asked:?}")
+    };
+    assert!(matches!(asked, Record::Event { level: "INFO", .. }));
+    for (name, value) in [
+        ("invocation", "asking"),
+        ("principal", "caller"),
+        ("agent", "provider-test"),
+        ("capability", "http-probe.fetch"),
+        ("asked", "4"),
+        ("passed", "1"),
+    ] {
+        assert_eq!(asked.field(name), Some(value), "{name}: {asked:?}");
+    }
+    let refused = captured.events_where(
+        "dekopon_broker::question",
+        &[("event", "broker_request_would_not_pass")],
+    );
+    let causes = refused
+        .iter()
+        .map(|record| {
+            (
+                record.field("index").unwrap(),
+                record.field("error").unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        causes,
+        [
+            (
+                "1",
+                "Denied: request is outside this secret's authorized HTTP scope"
+            ),
+            (
+                "2",
+                "InvalidHeader: request header is broker-owned or hop-by-hop"
+            ),
+            (
+                "3",
+                "Denied: HTTP method is not authorized for this invocation"
+            ),
+        ]
+    );
+}
+
+async fn invoke_as_caller(
+    broker: &Broker,
+    request: InvocationRequest,
+) -> Result<AssetInvocationResult, BrokerError> {
+    let gateway = gateway();
+    let attestation = claim(&request.id);
     let (host, mut stdout) = std::os::unix::net::UnixStream::pair().expect("test stdout pipe");
     let capture = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -140,6 +246,7 @@ fn fetch_token_catalog(authority: &str) -> SecretCatalog {
             capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
             sink: SecretSinkKind::HttpBearer,
             basic_username: None,
+            header: None,
             allowed_hosts: vec![authority.to_owned()],
             allowed_methods: vec!["GET".to_owned()],
             allowed_paths: vec![HttpPathRule::SegmentPrefix {
@@ -229,7 +336,6 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
                 .expect("capability"),
             ConstraintSet {
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 provider: "http-probe".parse::<ProviderId>().expect("provider"),
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,
@@ -253,6 +359,8 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
     .expect("the defaulted constraint set builds")
     .with_secret_catalog(fetch_token_catalog(&authority))
     .expect("the default has exactly one binding");
+
+    assert_a_question_leaves_one_info_record(&broker, &authority, &captured);
 
     let allowed = invoke_as_caller(
         &broker,

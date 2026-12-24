@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use dekopon_capability::DecisionReference;
 use dekopon_core::{CapabilityId, InvocationId, SecretUseProposal};
 use serde_json::json;
 use tokio::io::{AsyncWriteExt as _, duplex};
@@ -8,20 +7,17 @@ use tokio::io::{AsyncWriteExt as _, duplex};
 use super::{
     Attestation, BrokerRequest, ChatScopeClaim, ChatTransportKind, CommandRunOutcome,
     ComponentFailure, Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
-    ConversationMatchProblem, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, FrameLimits,
-    InvocationOutcome, InvocationRequest, InvocationResult, PROTOCOL_VERSION, ProtocolError,
-    ProtocolVersion, ProviderFailureDetail, RequestEnvelope, ResponseEnvelope, RetiredWorkspace,
-    RouteKind, TraceParent, TraceParentError, Trigger, read_frame, write_frame,
+    ConversationMatchProblem, DeliveryIdentity, FrameLimits, InvocationOutcome, InvocationRequest,
+    InvocationResult, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, ProviderFailureDetail,
+    RequestEnvelope, ResponseEnvelope, RetiredWorkspace, RouteKind, TraceParent, TraceParentError,
+    Trigger, read_frame, write_frame,
 };
 
 #[tokio::test]
 async fn generation_frames_are_versioned_bounded_and_carry_no_authority() {
-    let digest = "a".repeat(64);
     let frame = RequestEnvelope {
         api_version: ProtocolVersion::V1Alpha3,
-        request: BrokerRequest::PrepareGeneration {
-            digest: digest.clone(),
-        },
+        request: BrokerRequest::ObserveGeneration,
     };
     let bytes = serde_json::to_vec(&frame).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -29,26 +25,19 @@ async fn generation_frames_are_versioned_bounded_and_carry_no_authority() {
         value,
         json!({
             "apiVersion": "dekopon.dev/broker/v1alpha3",
-            "request": {"operation": "prepareGeneration", "digest": digest}
+            "request": {"operation": "observeGeneration"}
         })
     );
-    for invalid in [
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration"}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration", "digest": null}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "activateGeneration", "digest": digest}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration", "digest": digest, "grant": "sentinel-authority"}}),
-    ] {
-        assert!(serde_json::from_value::<RequestEnvelope>(invalid).is_err());
+    for retired in ["prepareGeneration", "commitGeneration", "abortGeneration"] {
+        assert!(
+            serde_json::from_value::<RequestEnvelope>(json!({
+                "apiVersion": "dekopon.dev/broker/v1alpha3",
+                "request": {"operation": retired, "digest": "a".repeat(64)}
+            }))
+            .is_err(),
+            "{retired}"
+        );
     }
-    let malformed: RequestEnvelope = serde_json::from_value(json!({
-        "apiVersion": "dekopon.dev/broker/v1alpha3",
-        "request": {"operation": "commitGeneration", "digest": "ABC"}
-    }))
-    .unwrap();
-    assert!(matches!(
-        malformed.request.validate(),
-        Err(ProtocolError::InvalidGenerationDigest)
-    ));
     let (mut writer, _reader) = duplex(256);
     let tiny = FrameLimits {
         max_frame_bytes: 16,
@@ -857,7 +846,7 @@ fn protocol_version_constant_wire_form_and_display_agree() {
 }
 
 #[test]
-fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
+fn chat_scope_and_attestation_debug_are_fully_redacted_and_bounded() {
     let scope = scope();
     let session = Attestation::for_chat(
         dekopon_core::AttestedSubject::one(
@@ -868,28 +857,15 @@ fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
         scope.clone(),
     );
     let attestation = session.bound_to("invoke-chat".parse().expect("invocation"));
-    let turn = DeliveredTurnRequest {
-        id: "invoke-chat".parse().expect("invocation"),
-        trace_parent: SAMPLE_TRACE_PARENT
-            .parse()
-            .expect("valid traceparent fixture"),
-        delivery: DeliveryIdentity::Slack {
-            channel: "c0123abc".to_owned(),
-            timestamp: "1712345678.000100".to_owned(),
-        },
-        user: "private user sentinel".to_owned(),
-        assistant: DeliveredAnswer("private assistant sentinel".to_owned()),
-    };
-    assert!(scope.is_bounded() && turn.is_bounded());
+    assert!(scope.is_bounded());
     for rendered in [
         format!("{scope:?}"),
         format!("{:?}", scope.conversation),
         format!("{session:?}"),
         format!("{attestation:?}"),
-        format!("{turn:?}"),
     ] {
         assert_eq!(rendered.matches("[REDACTED]").count(), 1);
-        for sentinel in ["c0123abc", "u9xyz", "reviewer", "private"] {
+        for sentinel in ["c0123abc", "u9xyz", "reviewer"] {
             assert!(!rendered.contains(sentinel));
         }
     }
@@ -907,12 +883,6 @@ fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
         ..scope
     };
     assert!(!oversized.is_bounded());
-    let oversized_turn = DeliveredTurnRequest {
-        user: "x".repeat(64 * 1024),
-        assistant: DeliveredAnswer("y".to_owned()),
-        ..turn
-    };
-    assert!(!oversized_turn.is_bounded());
 }
 
 #[test]
@@ -1856,17 +1826,7 @@ fn delivery_identities_are_typed_canonical_and_bound_to_scope() {
 }
 
 #[test]
-fn delivered_turn_strings_are_rejected_during_deserialization_at_their_field_bound() {
-    let document = serde_json::json!({
-        "id": "turn-bound",
-        "traceParent": "00-0000000000000000000000000000f1c7-00000000000000f1-00",
-        "delivery": {"kind": "fauxlack", "channel": "cteam", "message": "m1"},
-        "user": "question", "assistant": "answer"
-    });
-    assert!(serde_json::from_value::<DeliveredTurnRequest>(document.clone()).is_ok());
-    let mut oversized = document;
-    oversized["user"] = json!("x".repeat(64 * 1024 + 1));
-    assert!(serde_json::from_value::<DeliveredTurnRequest>(oversized).is_err());
+fn claim_strings_are_rejected_during_deserialization_at_their_field_bound() {
     let scope = serde_json::json!({
         "transport": "chat", "kind": "fauxlack", "trigger": "message",
         "conversation": {"kind": "channel", "container": "acme", "id": "cteam", "thread": "m1"}
@@ -1986,18 +1946,6 @@ mod broker_socket_discovery {
 
 #[test]
 fn every_verb_is_one_operation_whatever_attestation_accompanies_it() {
-    let turn = DeliveredTurnRequest {
-        id: "invoke-chat".parse().expect("valid invocation fixture"),
-        trace_parent: SAMPLE_TRACE_PARENT
-            .parse()
-            .expect("valid traceparent fixture"),
-        delivery: DeliveryIdentity::Slack {
-            channel: "c0123abc".to_owned(),
-            timestamp: "1712345678.000100".to_owned(),
-        },
-        user: "hello".to_owned(),
-        assistant: DeliveredAnswer("hi".to_owned()),
-    };
     let unattested = Attestation::for_subject(
         dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
         agent(),
@@ -2041,10 +1989,6 @@ fn every_verb_is_one_operation_whatever_attestation_accompanies_it() {
                 None,
             ),
         ),
-        (
-            "recordDeliveredTurn",
-            RequestEnvelope::record_delivered_turn(chat.bound_to(turn.id.clone()), turn),
-        ),
     ] {
         let encoded = serde_json::to_value(&envelope).expect("envelope serializes");
         assert_eq!(
@@ -2066,7 +2010,6 @@ fn a_capabilities_answer_names_a_principal_only_when_the_broker_sent_one() {
         Vec::new(),
         Vec::new(),
         std::collections::BTreeMap::new(),
-        None,
         Some("simon".parse().expect("principal")),
     );
     let encoded = serde_json::to_value(&named).expect("encodes");
@@ -2095,7 +2038,6 @@ fn github_login_is_optional_and_cannot_insert_a_prompt_line() {
         Vec::new(),
         Vec::new(),
         Default::default(),
-        None,
         Some("alice".parse().unwrap()),
     );
     let encoded = serde_json::to_value(&plain).unwrap();
@@ -2164,6 +2106,7 @@ fn the_previous_protocol_version_and_its_retired_operation_tags_both_fail_to_dec
         json!({"operation": "invokeFor", "invocation": {}, "attestation": {}}),
         json!({"operation": "invokeForChat", "invocation": {}, "attestation": {}}),
         json!({"operation": "recordDeliveredTurnForChat", "turn": {}, "attestation": {}}),
+        json!({"operation": "recordDeliveredTurn", "turn": {}, "attestation": {}}),
     ] {
         assert!(
             serde_json::from_value::<RequestEnvelope>(json!({
@@ -2494,11 +2437,6 @@ fn failed_with_detail() -> InvocationResult {
         invocation: "invoke-gpt-image-edit"
             .parse::<InvocationId>()
             .expect("valid invocation fixture"),
-        decision: DecisionReference {
-            decision_id: "decision-gpt-image".to_owned(),
-            authorized_by: "broker".parse().expect("valid principal fixture"),
-            policy_digest: "a".repeat(64),
-        },
         outcome: InvocationOutcome::Failed,
         exit_status: None,
         error: Some("provider-failure".to_owned()),
@@ -2506,7 +2444,6 @@ fn failed_with_detail() -> InvocationResult {
             "upstream-rejected",
             "the image route refused the request with HTTP 400 (moderation_blocked)",
         )),
-        evidence: Vec::new(),
         usage: None,
     }
 }
@@ -3222,21 +3159,6 @@ fn an_unmapped_subject_error_decodes_to_unmapped_subject() {
 }
 
 #[test]
-fn a_string_over_its_bound_is_refused_by_deserialize() {
-    let delivered = DeliveredTurnRequest::new(
-        "invoke-test".parse().expect("valid invocation fixture"),
-        sample_trace_parent(),
-        DeliveryIdentity::Github {
-            delivery: "delivery-1".to_owned(),
-        },
-        String::new(),
-        DeliveredAnswer::accepted_by_transport("a".repeat(64 * 1024 + 1)),
-    );
-    let bytes = serde_json::to_vec(&delivered).expect("request serializes");
-    assert!(serde_json::from_slice::<DeliveredTurnRequest>(&bytes).is_err());
-}
-
-#[test]
 fn a_delivery_identity_never_prints_its_contents() {
     let delivery = DeliveryIdentity::Github {
         delivery: "delivery-secret-1".to_owned(),
@@ -3261,28 +3183,6 @@ fn a_signed_service_decimal_field_keeps_its_canonical_text() {
 }
 
 #[test]
-fn a_delivered_answer_exposes_its_text() {
-    assert_eq!(
-        DeliveredAnswer::accepted_by_transport("the answer".to_owned()).as_str(),
-        "the answer"
-    );
-}
-
-#[test]
-fn a_delivered_turn_request_exposes_the_fitted_user_text() {
-    let delivered = DeliveredTurnRequest::new(
-        "invoke-test".parse().expect("valid invocation fixture"),
-        sample_trace_parent(),
-        DeliveryIdentity::Github {
-            delivery: "delivery-1".to_owned(),
-        },
-        "what the user said".to_owned(),
-        DeliveredAnswer::accepted_by_transport("the answer".to_owned()),
-    );
-    assert_eq!(delivered.user(), "what the user said");
-}
-
-#[test]
 fn an_asset_index_reports_its_value() {
     assert_eq!(super::AssetIndex::try_from(2).expect("in range").get(), 2);
 }
@@ -3301,40 +3201,6 @@ fn a_frame_limit_outside_the_hard_bounds_is_refused() {
             ),
             "{max_frame_bytes}"
         );
-    }
-}
-
-#[test]
-fn a_generation_digest_is_exactly_sixty_four_lowercase_hex_digits() {
-    let request = |digest: String| BrokerRequest::CommitGeneration { digest };
-    assert!(request("a1".repeat(32)).validate().is_ok());
-    for malformed in [
-        "a".repeat(63),
-        "a".repeat(65),
-        "A".repeat(64),
-        format!("{}g", "a".repeat(63)),
-        String::new(),
-    ] {
-        assert!(
-            matches!(
-                request(malformed.clone()).validate(),
-                Err(ProtocolError::InvalidGenerationDigest)
-            ),
-            "{malformed}"
-        );
-    }
-    for operation in [
-        BrokerRequest::PrepareGeneration {
-            digest: "A".repeat(64),
-        },
-        BrokerRequest::AbortGeneration {
-            digest: "A".repeat(64),
-        },
-    ] {
-        assert!(matches!(
-            operation.validate(),
-            Err(ProtocolError::InvalidGenerationDigest)
-        ));
     }
 }
 
@@ -3485,77 +3351,6 @@ async fn a_connect_failure_other_than_absent_broker_is_not_retried() {
 }
 
 #[cfg(unix)]
-async fn serve_one_generation_reply(
-    digest: &str,
-) -> (
-    tempfile::TempDir,
-    std::path::PathBuf,
-    tokio::task::JoinHandle<()>,
-) {
-    use tokio::net::UnixListener;
-
-    let directory = private_socket_directory();
-    let socket = directory.path().join("broker.sock");
-    let listener = UnixListener::bind(&socket).expect("bind broker fixture");
-    private_socket(&socket);
-    let reply = ResponseEnvelope {
-        api_version: ProtocolVersion::V1Alpha3,
-        response: super::BrokerResponse::Generation(super::Generation {
-            files: Vec::new(),
-            digest: digest.to_owned(),
-            outcome: super::GenerationOutcome::Applied,
-        }),
-    };
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept client fixture");
-        read_frame::<_, RequestEnvelope>(&mut stream, RETRY_LIMITS)
-            .await
-            .expect("server decodes the request");
-        write_frame(&mut stream, &reply, RETRY_LIMITS)
-            .await
-            .expect("answer");
-    });
-    (directory, socket, server)
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_generation_reply_for_the_expected_digest_returns_its_outcome() {
-    use super::{BrokerClient, GenerationOutcome};
-
-    let digest = "a".repeat(64);
-    let (directory, socket, server) = serve_one_generation_reply(&digest).await;
-    let client = BrokerClient::new(&socket, owner(directory.path()), RETRY_LIMITS).expect("client");
-    assert_eq!(
-        client
-            .commit_generation(digest)
-            .await
-            .expect("matching reply")
-            .outcome,
-        GenerationOutcome::Applied
-    );
-    server.await.expect("server fixture");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_generation_reply_for_another_digest_is_an_unexpected_response() {
-    use super::{BrokerClient, ClientError};
-
-    let (directory, socket, server) = serve_one_generation_reply(&"b".repeat(64)).await;
-    let client = BrokerClient::new(&socket, owner(directory.path()), RETRY_LIMITS).expect("client");
-    let error = client
-        .commit_generation("a".repeat(64))
-        .await
-        .expect_err("another digest's reply is refused");
-    assert!(
-        matches!(error, ClientError::UnexpectedResponse),
-        "{error:?}"
-    );
-    server.await.expect("server fixture");
-}
-
-#[cfg(unix)]
 fn too_many_descriptors() -> super::InvokeAssets {
     super::InvokeAssets {
         descriptors: (0..=super::MAX_ASSET_DESCRIPTORS)
@@ -3662,65 +3457,11 @@ fn a_run_with_more_asset_rows_than_the_limit_is_refused() {
         assets: vec![row; super::MAX_ASSET_DESCRIPTORS + 1],
         sends_remaining: 0,
         streams: super::StreamDescriptors { stdin: false },
-        hold_commit: false,
     };
     assert!(matches!(
         run.validate(),
         Err(ProtocolError::TooManyAssetRows)
     ));
-}
-
-#[test]
-fn a_held_commit_is_marked_on_the_wire_only_when_asked_for() {
-    let run = |hold_commit| {
-        serde_json::to_value(BrokerRequest::Run {
-            attestation: None,
-            trace_parent: sample_trace_parent(),
-            invocation: "run-test".parse().expect("valid invocation fixture"),
-            word: "put".to_owned(),
-            argv: Vec::new(),
-            assets: Vec::new(),
-            sends_remaining: 0,
-            streams: super::StreamDescriptors { stdin: true },
-            hold_commit,
-        })
-        .expect("request serializes")
-    };
-    let unmarked = run(false);
-    assert_eq!(unmarked.get("holdCommit"), None);
-    assert!(matches!(
-        serde_json::from_value(unmarked),
-        Ok(BrokerRequest::Run {
-            hold_commit: false,
-            ..
-        })
-    ));
-    assert_eq!(run(true).get("holdCommit"), Some(&json!(true)));
-    assert_eq!(
-        serde_json::from_value::<BrokerRequest>(json!({"operation": "settle", "write": "discard"}))
-            .expect("settle frame"),
-        BrokerRequest::Settle {
-            write: super::HeldWrite::Discard
-        }
-    );
-    assert_eq!(
-        serde_json::to_value(super::RunOutcome::Held {
-            capability: "fs.put".parse().expect("capability"),
-            input: json!({}),
-            secret_use: None,
-            usage: Some(super::CallUsage {
-                fuel: 9,
-                peak_memory_bytes: 65_536,
-            }),
-        })
-        .expect("outcome serializes"),
-        json!({
-            "type": "held",
-            "capability": "fs.put",
-            "input": {},
-            "usage": {"fuel": 9, "peakMemoryBytes": 65_536},
-        })
-    );
 }
 
 #[test]
@@ -3836,4 +3577,40 @@ fn spool_maintenance_frames_need_no_chat_claim_or_file_path() {
             request
         );
     }
+}
+
+#[test]
+fn a_question_about_more_requests_than_the_limit_is_refused() {
+    let invocation: InvocationId = "asking".parse().unwrap();
+    let claim = Attestation::for_subject(
+        dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u9xyz".parse().unwrap())
+            .unwrap(),
+        "planner".parse::<dekopon_core::AgentId>().unwrap(),
+    );
+    let ask = |count| {
+        BrokerRequest::WouldPass {
+            attestation: claim.bound_to(invocation.clone()),
+            trace_parent: sample_trace_parent(),
+            invocation: invocation.clone(),
+            question: super::SendQuestion {
+                provider: "mail".parse().unwrap(),
+                capability: "mail.send".parse().unwrap(),
+                requests: vec![
+                    super::AskedRequest {
+                        method: "POST".to_owned(),
+                        url: "https://mail.example/send".to_owned(),
+                        headers: std::collections::BTreeMap::new(),
+                        body: String::new(),
+                    };
+                    count
+                ],
+            },
+        }
+        .validate()
+    };
+    assert!(ask(super::SendQuestion::MAX_REQUESTS).is_ok());
+    assert!(matches!(
+        ask(super::SendQuestion::MAX_REQUESTS + 1),
+        Err(ProtocolError::TooManyAskedRequests)
+    ));
 }

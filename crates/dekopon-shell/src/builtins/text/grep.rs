@@ -1,14 +1,23 @@
 use clap::{Arg, ArgAction, Command};
 
-use crate::builtins::{CommandFailure, parse_flags, text::lines::parse_count};
+use crate::builtins::{
+    CommandFailure, files, named_files, parse_flags_or, text::lines::parse_count, unsupported_flag,
+};
 
-use super::{Pattern, check_extended_length};
+use super::{Pattern, check_extended_length, check_list_entries};
 
 #[derive(Clone, Copy)]
 pub(crate) enum GrepMode {
     Lines,
     Count,
+    Names,
     Quiet,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ContextFlag {
+    Absent,
+    Given,
 }
 
 #[derive(Clone, Copy)]
@@ -26,11 +35,15 @@ pub(crate) struct GrepConfig {
     pub(crate) mode: GrepMode,
     pub(crate) before: usize,
     pub(crate) after: usize,
+    pub(crate) context: ContextFlag,
     patterns: Vec<Pattern>,
 }
 
 impl GrepConfig {
-    pub(crate) fn parse(arguments: &[String]) -> Result<(Self, Option<String>), CommandFailure> {
+    pub(crate) fn parse(
+        arguments: &[String],
+        directory_search: Option<&str>,
+    ) -> Result<(Self, Vec<String>), CommandFailure> {
         let mut grammar = Command::new("grep");
         for (id, short, long) in [
             ("invert", 'v', "invert-match"),
@@ -41,6 +54,7 @@ impl GrepConfig {
             ("fixed", 'F', "fixed-strings"),
             ("only", 'o', "only-matching"),
             ("quiet", 'q', "quiet"),
+            ("names", 'l', "files-with-matches"),
         ] {
             grammar = grammar.arg(
                 Arg::new(id)
@@ -57,17 +71,42 @@ impl GrepConfig {
         ] {
             grammar = grammar.arg(Arg::new(id).short(short).long(long).num_args(1));
         }
-        let matches = parse_flags(
-            grammar
-                .arg(Arg::new("pattern").required(true))
-                .arg(Arg::new("input")),
-            arguments,
-            "grep",
-            crate::builtins::Builtin::Grep.help(),
-        )?;
-        let pattern = matches
-            .get_one::<String>("pattern")
-            .ok_or_else(|| CommandFailure::usage("grep: a pattern is required"))?;
+        let grammar = grammar
+            .arg(
+                Arg::new("expression")
+                    .short('e')
+                    .long("regexp")
+                    .num_args(1)
+                    .allow_hyphen_values(true)
+                    .action(ArgAction::Append),
+            )
+            .arg(Arg::new("pattern").required_unless_present("expression"))
+            .arg(files());
+        let matches = parse_flags_or(grammar, arguments, "grep", |flag| {
+            match (flag, directory_search) {
+                (
+                    "-r" | "-R" | "--recursive" | "--dereference-recursive",
+                    Some(directory_search),
+                ) => CommandFailure::usage(format!(
+                    "grep: option not yet supported: {flag}; {directory_search}"
+                )),
+                (_, Some(_) | None) => {
+                    unsupported_flag("grep", flag, crate::builtins::Builtin::Grep.help())
+                }
+            }
+        })?;
+        let first_word = matches.get_one::<String>("pattern").cloned();
+        let mut files = named_files(&matches);
+        let pattern = match matches.get_many::<String>("expression") {
+            Some(expressions) => {
+                files.splice(0..0, first_word);
+                let expressions: Vec<_> = expressions.map(String::as_str).collect();
+                expressions.join("\n")
+            }
+            None => {
+                first_word.ok_or_else(|| CommandFailure::usage("grep: a pattern is required"))?
+            }
+        };
         let count = |id: &'static str| {
             matches
                 .get_one::<String>(id)
@@ -93,20 +132,32 @@ impl GrepConfig {
         };
         Ok((
             Self {
-                mode: match (matches.get_flag("quiet"), matches.get_flag("count")) {
-                    (true, _) => GrepMode::Quiet,
-                    (false, true) => GrepMode::Count,
-                    (false, false) => GrepMode::Lines,
+                mode: if matches.get_flag("quiet") {
+                    GrepMode::Quiet
+                } else if matches.get_flag("names") {
+                    GrepMode::Names
+                } else if matches.get_flag("count") {
+                    GrepMode::Count
+                } else {
+                    GrepMode::Lines
                 },
                 before: side("before")?,
                 after: side("after")?,
+                context: if ["after", "before", "context"]
+                    .iter()
+                    .any(|id| matches.contains_id(id))
+                {
+                    ContextFlag::Given
+                } else {
+                    ContextFlag::Absent
+                },
                 invert: matches.get_flag("invert"),
                 number: matches.get_flag("number"),
                 only_matching: matches.get_flag("only"),
                 max_count: count("max")?.unwrap_or(usize::MAX),
-                patterns: compile_patterns(pattern, matches.get_flag("ignore"), matcher)?,
+                patterns: compile_patterns(&pattern, matches.get_flag("ignore"), matcher)?,
             },
-            matches.get_one::<String>("input").cloned(),
+            files,
         ))
     }
 
@@ -116,6 +167,7 @@ impl GrepConfig {
         budget: &crate::limits::Budget,
     ) -> Result<bool, CommandFailure> {
         for pattern in &self.patterns {
+            budget.check_deadline()?;
             if pattern.matches_charged(line, budget)? {
                 return Ok(!self.invert);
             }
@@ -127,11 +179,21 @@ impl GrepConfig {
         self.number
     }
 
-    pub(crate) fn next_match(&self, line: &str, from: usize) -> Option<std::ops::Range<usize>> {
-        self.patterns
-            .iter()
-            .filter_map(|pattern| pattern.first_match(line, from))
-            .min_by_key(|range| (range.start, std::cmp::Reverse(range.end)))
+    pub(crate) fn next_match(
+        &self,
+        line: &str,
+        from: usize,
+        budget: &crate::limits::Budget,
+    ) -> Result<Option<std::ops::Range<usize>>, dekopon_process::LimitExceeded> {
+        let mut next = None;
+        for pattern in &self.patterns {
+            budget.check_deadline()?;
+            next = next
+                .into_iter()
+                .chain(pattern.first_match(line, from, budget)?)
+                .min_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+        }
+        Ok(next)
     }
 }
 
@@ -142,13 +204,20 @@ fn compile_patterns(
 ) -> Result<Vec<Pattern>, CommandFailure> {
     match matcher {
         Matcher::Extended => check_extended_length("grep", pattern)?,
-        Matcher::Basic | Matcher::Fixed => {}
+        Matcher::Basic | Matcher::Fixed => check_list_entries(
+            "grep",
+            pattern,
+            '\n',
+            "patterns, one per line",
+            "split them between several greps",
+        )?,
     }
+    let mut used_bytes = 0;
     pattern
         .split('\n')
         .map(|line| match matcher {
-            Matcher::Basic => Pattern::compile("grep", line, ignore_case, false),
-            Matcher::Extended => Pattern::compile("grep", line, ignore_case, true),
+            Matcher::Basic => Pattern::basic("grep", line, ignore_case, &mut used_bytes),
+            Matcher::Extended => Pattern::extended("grep", line, ignore_case),
             Matcher::Fixed => Ok(Pattern::fixed(line, ignore_case)),
         })
         .collect()
@@ -159,7 +228,7 @@ mod tests {
     use dekopon_process::ExitCode;
     use serde_json::{Value, json};
 
-    use crate::builtins::{Builtin, CommandResult, text::stream::run_test};
+    use crate::builtins::{Builtin, CommandFailure, CommandResult, text::stream::run_test};
 
     fn grep(arguments: &[&str], input: Value) -> CommandResult {
         run_test(Builtin::Grep, arguments, input).expect("grep runs")
@@ -242,6 +311,91 @@ mod tests {
     }
 
     #[test]
+    fn patterns_past_the_limit_are_refused_by_count() {
+        for flags in [&[][..], &["-F"][..]] {
+            let with = |newlines: usize| {
+                let pattern = format!("{}b", "a\n".repeat(newlines));
+                let mut arguments = flags.to_vec();
+                arguments.push(&pattern);
+                run_test(Builtin::Grep, &arguments, json!("b\nc"))
+            };
+            assert_eq!(with(65_535).expect("at the limit").value, json!("b"));
+            assert_eq!(
+                with(65_536).expect_err("one over"),
+                CommandFailure::usage(
+                    "grep: 65537 patterns, one per line; the limit is 65536, so split them between several greps"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn operators_are_limited_over_all_patterns_together_and_plain_lines_are_not_counted() {
+        let plain = "plain text\n".repeat(1000);
+        let with = |operators: usize| {
+            let pattern = format!("{plain}{}", "[0-9]{9}.\n".repeat(operators));
+            run_test(Builtin::Grep, &["-e", &pattern, "-e", "a.c"], json!("x"))
+        };
+        assert!(with(100).is_ok());
+        assert_eq!(
+            with(200).expect_err("2000 bytes of operators"),
+            CommandFailure::usage(
+                "grep: `[0-9]{9}.` takes the patterns with an operator such as `.` or `*` past 1024 bytes together, which is the limit; use `grep -F` for plain text"
+            )
+        );
+        let half = ".".repeat(600);
+        assert!(run_test(Builtin::Grep, &["-e", &half], json!("x")).is_ok());
+        assert!(
+            run_test(Builtin::Grep, &["-e", &half, "-e", &half], json!("x")).is_err(),
+            "each expression fits and the two together do not"
+        );
+    }
+
+    #[test]
+    fn a_basic_pattern_folds_letters_outside_ascii() {
+        for (pattern, line) in [
+            ("zoë.x", "ZOË.X"),
+            ("[é]a", "ÉA"),
+            (r"[а-я]\{2,\}!", "ПРИВЕТ!"),
+            ("[à-ÿ]b", "ÉB"),
+            ("ος.*", "ΟΣ"),
+        ] {
+            assert_eq!(
+                grep(&["-oi", pattern], json!(line)).value,
+                json!(line),
+                "{pattern}"
+            );
+            assert_eq!(
+                grep(&[pattern], json!(line)).status,
+                ExitCode::FAILURE,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn e_gives_one_pattern_or_several_and_leaves_every_word_a_file() {
+        let input = json!("apple\nbanana\n--flag");
+        for (arguments, expected) in [
+            (&["-e", "apple"][..], "apple"),
+            (&["-e", "apple", "-e", "b.n"], "apple\nbanana"),
+            (&["-e", "--flag"], "--flag"),
+            (&["-ne--flag"], "3:--flag"),
+            (&["--regexp=banana"], "banana"),
+            (&["-F", "-e", "b.n", "-e", "le"], "apple"),
+            (&["-E", "-e", "b(a|x)n", "-e", "z"], "banana"),
+            (&["-v", "-e", "a", "-e", "z"], ""),
+        ] {
+            let result = grep(arguments, input.clone());
+            let shown = result.value.as_str().unwrap_or_default();
+            assert_eq!(shown, expected, "{arguments:?}");
+        }
+        let words = ["one.txt", "-e", "x", "two.txt"].map(str::to_owned);
+        let (_, files) = super::GrepConfig::parse(&words, None).expect("both words are files");
+        assert_eq!(files, ["one.txt", "two.txt"]);
+    }
+
+    #[test]
     fn unsupported_flags_are_rejected_by_name() {
         let failure = run_test(Builtin::Grep, &["-w", "a"], json!("a"))
             .expect_err("word matching is not implemented");
@@ -270,14 +424,6 @@ mod tests {
             grep(&["-i", "-E", "^A+$"], json!("aaa")).value,
             json!("aaa")
         );
-    }
-
-    #[test]
-    fn without_the_e_flag_a_regex_is_still_refused_by_name() {
-        let failure =
-            run_test(Builtin::Grep, &["[0-9]"], json!("a1")).expect_err("literal by default");
-        let message = format!("{failure:?}");
-        assert!(message.contains("literal text"), "{message}");
     }
 
     #[test]

@@ -32,6 +32,9 @@ jobs:
           command-arguments: bans licenses sources
           arguments: --all-features
 
+  # cargo-deny matches no advisory to a crate that comes from git, so this covers every crate except
+  # the Wasmtime and tracing forks. The dependency policy job in ci.yml keeps the Wasmtime fork at the
+  # version whose advisories the stock lock's check reports.
   optimized-graph-advisories:
     name: advisories (optimized Wasmtime graph)
     runs-on: ubuntu-24.04
@@ -44,9 +47,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f .cargo/wasmtime-optimization.lock
-          test -f .cargo/wasmtime-optimization.toml
           test ! -e .cargo/config.toml
+          python3 -B .github/scripts/optimized_lock.py
           cp .cargo/wasmtime-optimization.lock Cargo.lock
           cp .cargo/wasmtime-optimization.toml .cargo/config.toml
           rev=$(python3 -c 'import tomllib; print(tomllib.load(open(".cargo/wasmtime-optimization.toml", "rb"))["patch"]["crates-io"]["wasmtime"]["rev"])')

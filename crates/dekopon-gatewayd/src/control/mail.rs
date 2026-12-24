@@ -7,7 +7,7 @@ use axum::{
     http::{Request, StatusCode},
     response::{IntoResponse as _, Response},
 };
-use dekopon_agent::arrival::{Correspondent, MailId};
+use dekopon_agent::arrival::MailId;
 use dekopon_broker_protocol::gateway_control::{
     MAIL_LIST_OPERATION, MAIL_READ_OPERATION, MAIL_READ_PATH, MAIL_SEND_ACROSS_OPERATION,
     MAIL_SEND_ACROSS_PATH, MAIL_SEND_OPERATION, MAIL_SEND_PATH, Scope,
@@ -19,9 +19,11 @@ use crate::store::{Delivery, Listed, MailAddress, MailText, Message, StoreFailed
 
 use super::{
     Control, inline_schema,
-    subagents::{decode, plain, signed_body, text, usage},
-    verify_get,
+    subagents::{decode, plain, signed_body, usage},
+    text, verify_get,
 };
+
+pub(super) mod who;
 
 const REQUEST_BYTES: usize = 16 * 1024;
 
@@ -167,17 +169,23 @@ async fn deliver(
         Ok(body) => body,
         Err(invalid) => return text(StatusCode::BAD_REQUEST, invalid.to_string()),
     };
-    let name = if from.principal == to.principal {
-        Correspondent::SamePerson(to.agent.clone())
+    let name = to.as_seen_by(&from.principal);
+    let sender = from.to_string();
+    let recipient = to.to_string();
+    let configured = state
+        .generation
+        .load()
+        .routes
+        .description(&to.agent)
+        .is_some();
+    let delivery = if configured {
+        // Storing and announcing share one closure, so a caller that hangs up can't separate them.
+        match stored(move || state.mail.send(&from, &to, &body)).await {
+            Ok(delivery) => delivery,
+            Err(response) => return response,
+        }
     } else {
-        Correspondent::Across(to.agent.clone(), to.principal.clone())
-    };
-    let sender = format!("{}@{}", from.agent, from.principal);
-    let recipient = format!("{}@{}", to.agent, to.principal);
-    // Storing and announcing share one closure, so a caller that hangs up can't separate them.
-    let delivery = match stored(move || state.mail.send(&from, &to, &body)).await {
-        Ok(delivery) => delivery,
-        Err(response) => return response,
+        Delivery::NoReader
     };
     let (status, line, outcome, id) = match delivery {
         Delivery::Stored(id) => (

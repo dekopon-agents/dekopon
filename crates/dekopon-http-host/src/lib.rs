@@ -9,13 +9,20 @@
     )
 )]
 pub mod asset;
+mod body;
+mod login;
 mod signed_download;
 mod stream;
 #[cfg(feature = "native-test")]
 pub mod test_transport;
 mod usage;
 mod vm_preconditions;
+pub use body::{BodyRefused, BodyReserve};
 pub use dekopon_core::HttpErrorCode as ErrorCode;
+pub use login::{
+    HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, SECRET_DENIED,
+    SECRET_UNBOUND, UnusableLogin,
+};
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
     CHUNK_BYTES, FilePart, Part, Representation, StreamedRequest, StreamedResponse, read_decoded,
@@ -25,7 +32,7 @@ pub use vm_preconditions::{VmLogin, VmLoginRefusal, vm_login_message};
 
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     error::Error as _,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -34,6 +41,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use body::BufferedBody;
 use dekopon_capability::{
     ChatSlotValues, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
     SecretUseGrant,
@@ -107,6 +115,8 @@ pub enum RequestRefusal {
 enum DenialCause {
     Rule,
     Host(String),
+    UnboundLogin { host: String },
+    ClosedLogin,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -118,15 +128,13 @@ pub struct RequestDenial {
 }
 
 impl RequestDenial {
-    fn new(request: &Request, cause: DenialCause, credential: Option<&BoundCredential>) -> Self {
+    fn new(request: &Request, cause: DenialCause, sent: SentSecrets<'_>) -> Self {
         let method = match Method::from_bytes(request.method.as_bytes()) {
-            Ok(method) => denial_text(method.as_str(), credential),
+            Ok(method) => denial_text(method.as_str(), sent),
             Err(_) => "[invalid method]".to_owned(),
         };
         let path = match Url::parse(&request.uri) {
-            Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                denial_text(url.path(), credential)
-            }
+            Ok(url) if matches!(url.scheme(), "http" | "https") => denial_text(url.path(), sent),
             Ok(_) => "[non-HTTP URL]".to_owned(),
             Err(error) => format!("[invalid URL: {error}]"),
         };
@@ -148,27 +156,82 @@ impl RequestDenial {
         let mut message = match cause {
             DenialCause::Rule => format!("a rule here refuses {method} {path}"),
             DenialCause::Host(reason) => format!("{method} {path}: {reason}"),
+            DenialCause::UnboundLogin { host } => {
+                return ProviderFailureDetail::new(
+                    self.label(),
+                    &format!("{LOGIN_UNBOUND} for {host}"),
+                );
+            }
+            DenialCause::ClosedLogin => {
+                return ProviderFailureDetail::new(self.label(), LOGIN_CLOSED);
+            }
         };
         if !advice.is_empty() {
             message.push('\n');
             message.push_str(advice);
         }
-        ProviderFailureDetail::new("denied", &message)
+        ProviderFailureDetail::new(self.label(), &message)
+    }
+
+    #[must_use]
+    pub fn unbound_login_host(&self) -> Option<&str> {
+        match &self.cause {
+            DenialCause::UnboundLogin { host } => Some(host),
+            DenialCause::Rule | DenialCause::Host(_) | DenialCause::ClosedLogin => None,
+        }
+    }
+
+    const fn label(&self) -> &'static str {
+        match self.cause {
+            DenialCause::Rule | DenialCause::Host(_) => "denied",
+            DenialCause::UnboundLogin { .. } => SECRET_UNBOUND,
+            DenialCause::ClosedLogin => SECRET_DENIED,
+        }
     }
 }
 
-fn denial_text(text: &str, credential: Option<&BoundCredential>) -> String {
+fn denial_text(text: &str, sent: SentSecrets<'_>) -> String {
     let end = text.floor_char_boundary(MAX_FAILURE_MESSAGE_BYTES);
-    if let Some(credential) = credential {
-        for secret in credential.echo_values() {
-            let value = secret.expose();
-            let scan = text.len().min(end.saturating_add(value.len()));
-            if contains_bytes(&text.as_bytes()[..scan], value) {
-                return dekopon_core::REDACTION_MARKER.to_owned();
-            }
+    for secret in sent.values() {
+        let value = secret.expose();
+        let scan = text.len().min(end.saturating_add(value.len()));
+        if contains_bytes(&text.as_bytes()[..scan], value) {
+            return dekopon_core::REDACTION_MARKER.to_owned();
         }
     }
     text[..end].to_owned()
+}
+
+fn traced_text<'a>(text: &'a str, sent: SentSecrets<'_>) -> Cow<'a, str> {
+    if sent.within(text.as_bytes()) {
+        return Cow::Borrowed(dekopon_core::REDACTION_MARKER);
+    }
+    dekopon_core::bounded_attribute(text)
+}
+
+fn traced_destination(uri: &str) -> (Option<String>, String) {
+    let hosted = Url::parse(uri)
+        .ok()
+        .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()));
+    let Some(mut url) = hosted else {
+        // `alice:password@host/a` parses with `alice` as its scheme, so without a host a login has
+        // no reliable place except before an `@`.
+        let url = uri.rsplit_once('@').map_or(uri, |(_login, rest)| rest);
+        return (None, url.to_owned());
+    };
+    if (!url.username().is_empty() || url.password().is_some())
+        && (url.set_username("").is_err() || url.set_password(None).is_err())
+    {
+        return (None, dekopon_core::REDACTION_MARKER.to_owned());
+    }
+    let address = url.host_str().map(|host| {
+        let host = unbracketed_host(host);
+        url.port_or_known_default().map_or_else(
+            || canonical_host(host).into_owned(),
+            |port| canonical_authority(host, port),
+        )
+    });
+    (address, url.into())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,6 +241,7 @@ pub enum PolicyViolation {
     HostCallLimit { max_requests: Option<u32> },
     InvalidHttpRequest,
     ByteLimit(Option<ByteLimitExceeded>),
+    Login(Box<UnusableLogin>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,19 +295,31 @@ impl fmt::Display for ByteLimitExceeded {
 impl PolicyViolation {
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::Denied(_) => "denied",
+            Self::Denied(denial) => denial.label(),
             Self::RedirectRefused => "redirect-refused",
             Self::HostCallLimit { .. } => "host-call-limit",
             Self::InvalidHttpRequest => "invalid-http-request",
             Self::ByteLimit(_) => "byte-limit",
+            Self::Login(failure) => failure.code,
         }
     }
 
-    fn from_error(
-        error: &HttpError,
-        request: &Request,
-        credential: Option<&BoundCredential>,
-    ) -> Option<Self> {
+    fn from_error(error: &HttpError, request: &Request, sent: SentSecrets<'_>) -> Option<Self> {
+        let denied = |cause| {
+            Some(Self::Denied(Box::new(RequestDenial::new(
+                request, cause, sent,
+            ))))
+        };
+        match error.login.as_deref() {
+            Some(LoginRefusal::Unbound { host }) => {
+                return denied(DenialCause::UnboundLogin { host: host.clone() });
+            }
+            Some(LoginRefusal::Closed) => return denied(DenialCause::ClosedLogin),
+            Some(LoginRefusal::Failed(failure)) => {
+                return Some(Self::Login(Box::new(failure.clone())));
+            }
+            None => {}
+        }
         match error.code {
             ErrorCode::Denied => {
                 let cause = match error.refusal {
@@ -251,11 +327,9 @@ impl PolicyViolation {
                     Some(RequestRefusal::PolicyError) => {
                         DenialCause::Host("HTTP request policy evaluation failed".to_owned())
                     }
-                    None => DenialCause::Host(denial_text(&error.message, credential)),
+                    None => DenialCause::Host(denial_text(&error.message, sent)),
                 };
-                Some(Self::Denied(Box::new(RequestDenial::new(
-                    request, cause, credential,
-                ))))
+                denied(cause)
             }
             ErrorCode::HostCallLimit => Some(Self::HostCallLimit {
                 max_requests: error.request_limit,
@@ -284,6 +358,9 @@ pub struct HttpError {
     request_limit: Option<u32>,
     transport_cause: Option<String>,
     refusal: Option<RequestRefusal>,
+    login: Option<Box<LoginRefusal>>,
+    // Set when `message` names where the request was going, which the console never prints.
+    console_message: Option<&'static str>,
 }
 
 impl fmt::Display for HttpError {
@@ -402,42 +479,6 @@ impl NonPublicHttpsAuthority {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ReachableDestinationSettings {
-    pub plaintext_hosts: BTreeSet<String>,
-    pub non_public_https: BTreeSet<String>,
-}
-
-// Matches `plaintext_permitted` (bare host, any port) and `authority_matches` (bare allowed host is
-// HTTPS port 443), so a setting enters the projection whenever enforcement could consult it.
-#[must_use]
-pub fn reachable_destination_settings<'a>(
-    allowed: impl IntoIterator<Item = &'a str>,
-    plaintext_hosts: &PlaintextHosts,
-    non_public_https: &[NonPublicHttpsAuthority],
-) -> ReachableDestinationSettings {
-    let mut reachable = ReachableDestinationSettings::default();
-    for entry in allowed {
-        let entry = entry.trim().to_ascii_lowercase();
-        let (host, authority) = match entry.rsplit_once(':') {
-            Some((host, port)) if !host.ends_with(':') && port.parse::<u16>().is_ok() => {
-                (host.to_owned(), entry.clone())
-            }
-            Some(_) | None => (entry.clone(), format!("{entry}:{DEFAULT_HTTPS_PORT}")),
-        };
-        if plaintext_hosts.contains(&host) {
-            reachable.plaintext_hosts.insert(host);
-        }
-        if non_public_https
-            .iter()
-            .any(|configured| configured.authority == authority)
-        {
-            reachable.non_public_https.insert(authority);
-        }
-    }
-    reachable
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoopbackHttpsPin {
     authority: String,
@@ -519,8 +560,45 @@ pub enum ConfigurationError {
     InvalidCredential { reason: &'static str },
 }
 
+#[allow(
+    clippy::map_err_ignore,
+    reason = "Utf8Error carries the secret-derived invalid byte offset and valid prefix \
+              length; the fixed structural refusal must not expose either"
+)]
+pub fn check_token_secret(secret: &[u8]) -> Result<&str, ConfigurationError> {
+    let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+    let token = std::str::from_utf8(secret).map_err(|_| invalid("token secret must be UTF-8"))?;
+    if token.len() < MIN_CREDENTIAL_BYTES {
+        return Err(invalid("token secret is shorter than the 16-byte minimum"));
+    }
+    if token.len() > MAX_CREDENTIAL_BYTES
+        || token
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(invalid(
+            "token secret must be bounded and free of whitespace or controls",
+        ));
+    }
+    Ok(token)
+}
+
+pub fn check_basic_secret(password: &[u8]) -> Result<(), ConfigurationError> {
+    let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+    if password.len() < MIN_CREDENTIAL_BYTES {
+        return Err(invalid("Basic secret is shorter than the 16-byte minimum"));
+    }
+    if password.len() > MAX_CREDENTIAL_BYTES
+        || password.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        return Err(invalid("Basic secret must be bounded and on one line"));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct BoundCredential {
+    header_name: HeaderName,
     header_value: Redacted<String>,
     assertion: Option<HttpAssertion>,
     companion_header: Option<(HeaderName, Redacted<String>)>,
@@ -537,14 +615,50 @@ pub type AssertionIssuer = Arc<
 
 #[derive(Clone)]
 struct HttpAssertion {
-    method: Method,
-    path: HttpPathRule,
+    scope: AssertionScope,
     issue: AssertionIssuer,
 }
 
-impl HttpAssertion {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssertionScope {
+    method: Method,
+    path: HttpPathRule,
+}
+
+impl AssertionScope {
     fn carries_body(&self) -> bool {
         self.method != Method::GET
+    }
+
+    fn permits(&self, request: &PreparedRequest, streamed: bool) -> bool {
+        request.method == self.method
+            && request.url.scheme() == "https"
+            && self.path.matches(request.url.path())
+            && request.url.query().is_none()
+            && !streamed
+            && (self.carries_body() || request.body.is_empty())
+    }
+}
+
+impl TryFrom<&SecretUseGrant> for AssertionScope {
+    type Error = ConfigurationError;
+
+    fn try_from(grant: &SecretUseGrant) -> Result<Self, ConfigurationError> {
+        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
+        else {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
+            });
+        };
+        if grant.sink != SecretSinkKind::HttpBearer || grant.allow_query {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires an httpBearer sink without a query",
+            });
+        }
+        Ok(Self {
+            method,
+            path: path.clone(),
+        })
     }
 }
 
@@ -580,6 +694,7 @@ impl fmt::Debug for BoundCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BoundCredential")
+            .field("header_name", &self.header_name)
             .field("header_value", &self.header_value)
             .field(
                 "companion_header",
@@ -634,6 +749,7 @@ impl BoundCredential {
         let echo_value = SecretBytes::new(secret.expose().as_bytes().to_vec());
         let header_value = Redacted::new(format!("{scheme} {}", secret.expose()));
         Ok(Self {
+            header_name: AUTHORIZATION,
             header_value,
             assertion: None,
             companion_header: None,
@@ -649,25 +765,11 @@ impl BoundCredential {
         grant: &SecretUseGrant,
         issue: AssertionIssuer,
     ) -> Result<Self, ConfigurationError> {
-        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
-        else {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
-            });
-        };
-        if grant.sink != SecretSinkKind::HttpBearer
-            || grant.max_injections != 1
-            || grant.allow_query
-        {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one injection without a query",
-            });
-        }
         Ok(Self {
+            header_name: AUTHORIZATION,
             header_value: Redacted::new(String::new()),
             assertion: Some(HttpAssertion {
-                method,
-                path: path.clone(),
+                scope: AssertionScope::try_from(grant)?,
                 issue,
             }),
             companion_header: None,
@@ -681,31 +783,19 @@ impl BoundCredential {
         })
     }
 
-    fn authorize_assertion(
+    fn sign_assertion(
         &mut self,
         request: &PreparedRequest,
-        streamed: bool,
         remaining: Duration,
     ) -> Result<(), HttpError> {
         let Some(assertion) = &self.assertion else {
             return Ok(());
         };
-        if request.method != assertion.method
-            || request.url.scheme() != "https"
-            || !assertion.path.matches(request.url.path())
-            || request.url.query().is_some()
-            || streamed
-            || (!assertion.carries_body() && !request.body.is_empty())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "request is outside the assertion scope",
-            ));
-        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
         let body_sha256 = assertion
+            .scope
             .carries_body()
             .then(|| Sha256::digest(&request.body).into());
         let token = (assertion.issue)(
@@ -750,19 +840,36 @@ impl BoundCredential {
         secret: SecretBytes,
         grant: &SecretUseGrant,
     ) -> Result<Self, ConfigurationError> {
-        Self::secret_token(SecretSinkKind::HttpBearer, "Bearer", secret, grant)
+        Self::secret_token(SecretSinkKind::HttpBearer, "Bearer ", secret, grant)
     }
 
     pub fn secret_bot(
         secret: SecretBytes,
         grant: &SecretUseGrant,
     ) -> Result<Self, ConfigurationError> {
-        Self::secret_token(SecretSinkKind::HttpBot, "Bot", secret, grant)
+        Self::secret_token(SecretSinkKind::HttpBot, "Bot ", secret, grant)
+    }
+
+    pub fn secret_header(
+        secret: SecretBytes,
+        grant: &SecretUseGrant,
+    ) -> Result<Self, ConfigurationError> {
+        let header_name = grant
+            .header
+            .as_deref()
+            .and_then(|name| name.parse().ok())
+            .ok_or(ConfigurationError::InvalidCredential {
+                reason: "header secret use requires a valid header name",
+            })?;
+        Ok(Self {
+            header_name,
+            ..Self::secret_token(SecretSinkKind::HttpHeader, "", secret, grant)?
+        })
     }
 
     fn secret_token(
         sink: SecretSinkKind,
-        scheme: &str,
+        prefix: &str,
         secret: SecretBytes,
         grant: &SecretUseGrant,
     ) -> Result<Self, ConfigurationError> {
@@ -771,32 +878,9 @@ impl BoundCredential {
                 reason: "token material does not match the secret-use sink",
             });
         }
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "Utf8Error carries the secret-derived invalid byte offset and valid prefix \
-                      length; the fixed structural refusal must not expose either"
-        )]
-        let token = std::str::from_utf8(secret.expose()).map_err(|_| {
-            ConfigurationError::InvalidCredential {
-                reason: "token secret must be UTF-8",
-            }
-        })?;
-        if token.len() < MIN_CREDENTIAL_BYTES {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "token secret is shorter than the 16-byte minimum",
-            });
-        }
-        if token.len() > MAX_CREDENTIAL_BYTES
-            || token
-                .bytes()
-                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "token secret must be bounded and free of whitespace or controls",
-            });
-        }
-        let rendered = format!("{scheme} {token}");
+        let rendered = format!("{prefix}{}", check_token_secret(secret.expose())?);
         Ok(Self {
+            header_name: AUTHORIZATION,
             header_value: Redacted::new(rendered),
             assertion: None,
             companion_header: None,
@@ -819,18 +903,11 @@ impl BoundCredential {
                 reason: "Basic secret use requires a fixed username",
             });
         };
-        if password.expose().len() < MIN_CREDENTIAL_BYTES {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "Basic secret is shorter than the 16-byte minimum",
-            });
-        }
+        check_basic_secret(password.expose())?;
         if grant.sink != SecretSinkKind::HttpBasic
             || username.is_empty()
             || username.contains(':')
             || username.bytes().any(|byte| byte.is_ascii_control())
-            || password.expose().len() > MAX_CREDENTIAL_BYTES
-            || password.expose().contains(&b'\n')
-            || password.expose().contains(&b'\r')
         {
             return Err(ConfigurationError::InvalidCredential {
                 reason: "Basic credential fields are structurally invalid",
@@ -843,6 +920,7 @@ impl BoundCredential {
         let encoded = STANDARD.encode(&pair);
         let rendered = format!("Basic {encoded}");
         Ok(Self {
+            header_name: AUTHORIZATION,
             header_value: Redacted::new(rendered),
             assertion: None,
             companion_header: None,
@@ -912,42 +990,7 @@ impl BoundCredential {
         )
     }
 
-    fn scan_stream_chunk(
-        &self,
-        window: &mut Vec<u8>,
-        bytes: &[u8],
-        overlap: usize,
-    ) -> Option<usize> {
-        window.extend_from_slice(bytes);
-        if self
-            .echo_values()
-            .any(|secret| !secret.expose().is_empty() && contains_bytes(window, secret.expose()))
-        {
-            return None;
-        }
-        Some(window.len() - window.len().min(overlap))
-    }
-
-    fn echo_overlap(&self) -> usize {
-        self.echo_values()
-            .map(|secret| secret.expose().len().saturating_sub(1))
-            .max()
-            .unwrap_or(0)
-    }
-
-    fn echoes_credential(&self, response: &Response) -> bool {
-        self.echo_values().any(|secret| {
-            let secret = secret.expose();
-            !secret.is_empty()
-                && (contains_bytes(&response.body, secret)
-                    || response.headers.iter().any(|header| {
-                        contains_bytes(header.name.as_bytes(), secret)
-                            || contains_bytes(&header.value, secret)
-                    }))
-        })
-    }
-
-    fn render(&self) -> Result<HeaderValue, HttpError> {
+    fn render(&self) -> Result<(HeaderName, HeaderValue), HttpError> {
         #[allow(
             clippy::map_err_ignore,
             reason = "`InvalidHeaderValue` reports only that parsing failed, and `bearer` already \
@@ -957,7 +1000,7 @@ impl BoundCredential {
         let mut value = HeaderValue::from_str(self.header_value.expose())
             .map_err(|_| http_error(ErrorCode::Internal, "credential could not be rendered"))?;
         value.set_sensitive(true);
-        Ok(value)
+        Ok((self.header_name.clone(), value))
     }
 
     fn pushes_egress(&self) -> bool {
@@ -1002,6 +1045,51 @@ impl BoundCredential {
             rendered.set_sensitive(true);
             (name.clone(), rendered)
         }))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SentSecrets<'a> {
+    credential: Option<&'a BoundCredential>,
+    earlier: &'a [SecretBytes],
+}
+
+impl<'a> SentSecrets<'a> {
+    fn values(self) -> impl Iterator<Item = &'a SecretBytes> {
+        self.credential
+            .into_iter()
+            .flat_map(BoundCredential::echo_values)
+            .chain(self.earlier)
+    }
+
+    fn within(self, bytes: &[u8]) -> bool {
+        self.values()
+            .any(|secret| contains_bytes(bytes, secret.expose()))
+    }
+
+    fn scan_stream_chunk(
+        self,
+        window: &mut Vec<u8>,
+        bytes: &[u8],
+        overlap: usize,
+    ) -> Option<usize> {
+        window.extend_from_slice(bytes);
+        (!self.within(window)).then(|| window.len() - window.len().min(overlap))
+    }
+
+    fn overlap(self) -> usize {
+        self.values()
+            .map(|secret| secret.expose().len().saturating_sub(1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn echoed_by(self, response: &Response) -> bool {
+        self.within(&response.body)
+            || response
+                .headers
+                .iter()
+                .any(|header| self.within(header.name.as_bytes()) || self.within(&header.value))
     }
 }
 
@@ -1093,19 +1181,25 @@ pub type RequestAuthorizer =
 pub struct BufferedHttpClient {
     grant: Option<HttpConstraints>,
     request_authorizer: Option<RequestAuthorizer>,
+    body_reserve: Option<BodyReserve>,
     secret_grant: Option<SecretUseGrant>,
     credential: Option<BoundCredential>,
+    logins: Option<HostLogins>,
+    // A server that heard one login can still echo it after a later request picked another.
+    earlier_logins: Vec<SecretBytes>,
     slots: ChatSlotValues,
     ceilings: HttpHostCeilings,
     timeout: Duration,
     deadline: Instant,
     calls: u32,
-    secret_injections: u32,
+    secret_injections: BTreeMap<String, u32>,
     attempted: bool,
     policy_violation: Option<PolicyViolation>,
     asset_over_budget: bool,
     asset_spool_failed: bool,
     evidence: Vec<HttpCallEvidence>,
+    // The address a templated request asked for, until its span records that or the rebuilt one.
+    asked_url: Option<String>,
     usage_format: Option<UsageFormat>,
     egress_returns: Vec<EgressReturnCapture>,
     resolved: HashMap<String, Vec<SocketAddr>>,
@@ -1205,19 +1299,23 @@ impl BufferedHttpClient {
         Ok(Self {
             grant,
             request_authorizer: None,
+            body_reserve: None,
             secret_grant,
             credential,
+            logins: None,
+            earlier_logins: Vec::new(),
             slots: ChatSlotValues::default(),
             ceilings,
             timeout,
             deadline,
             calls: 0,
-            secret_injections: 0,
+            secret_injections: BTreeMap::new(),
             attempted: false,
             policy_violation: None,
             asset_over_budget: false,
             asset_spool_failed: false,
             evidence: Vec::new(),
+            asked_url: None,
             usage_format: None,
             egress_returns: Vec::new(),
             resolved: HashMap::new(),
@@ -1248,6 +1346,10 @@ impl BufferedHttpClient {
         self
     }
 
+    pub fn set_body_reserve(&mut self, reserve: BodyReserve) {
+        self.body_reserve = Some(reserve);
+    }
+
     pub fn set_usage_format(&mut self, format: UsageFormat) {
         self.usage_format = Some(format);
     }
@@ -1271,10 +1373,7 @@ impl BufferedHttpClient {
     pub fn take_policy_violation(&mut self, stderr: &str) -> Option<PolicyViolation> {
         let mut violation = self.policy_violation.take()?;
         if let PolicyViolation::Denied(denial) = &mut violation {
-            denial.advice = denial_text(
-                stderr.trim_end_matches(['\r', '\n']),
-                self.credential.as_ref(),
-            );
+            denial.advice = denial_text(stderr.trim_end_matches(['\r', '\n']), self.sent_secrets());
         }
         Some(violation)
     }
@@ -1288,22 +1387,7 @@ impl BufferedHttpClient {
     }
 
     pub async fn send(&mut self, mut request: Request) -> Result<Response, HttpError> {
-        let span = tracing::info_span!(
-            "http.request",
-            "http.request.method" = tracing::field::Empty,
-            "server.address" = tracing::field::Empty,
-            "http.response.status_code" = tracing::field::Empty,
-            "dekopon.http.request.accounted_bytes" = tracing::field::Empty,
-            "dekopon.http.response.accounted_bytes" = tracing::field::Empty,
-            "error.code" = tracing::field::Empty,
-            "error.message" = tracing::field::Empty,
-            "dekopon.http.byte_limit.key" = tracing::field::Empty,
-            "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
-            "url.full" = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty,
-        );
-
+        let span = self.open_request_span(&request);
         let evidence_index = self.evidence.len();
         self.attempted = true;
         // This must use instrument, not enter: holding an entered guard across these awaits would
@@ -1319,6 +1403,54 @@ impl BufferedHttpClient {
         result
     }
 
+    fn open_request_span(&mut self, request: &Request) -> tracing::Span {
+        let span = tracing::info_span!(
+            "http.request",
+            "http.request.method" = tracing::field::Empty,
+            "server.address" = tracing::field::Empty,
+            "http.response.status_code" = tracing::field::Empty,
+            "dekopon.http.request.accounted_bytes" = tracing::field::Empty,
+            "dekopon.http.response.accounted_bytes" = tracing::field::Empty,
+            "error.code" = tracing::field::Empty,
+            "error.message" = tracing::field::Empty,
+            "dekopon.http.byte_limit.key" = tracing::field::Empty,
+            "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
+            "url.full" = tracing::field::Empty,
+            "agent.message.route" = tracing::field::Empty,
+            "agent.message.to" = tracing::field::Empty,
+            "agent.message.bytes" = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let sent = self.sent_secrets();
+        let (address, url) = traced_destination(&request.uri);
+        span.record("http.request.method", &*traced_text(&request.method, sent));
+        if let Some(address) = address {
+            span.record("server.address", &*traced_text(&address, sent));
+        }
+        // The exporter keeps every value recorded for a field, so a request a template may still
+        // rebuild waits for its final address, and one whose login is picked by host waits for the
+        // key that address must not show.
+        if self.logins.is_some()
+            || self
+                .grant
+                .as_ref()
+                .is_some_and(|grant| !grant.request_templates.is_empty())
+        {
+            self.asked_url = Some(url);
+        } else {
+            self.asked_url = None;
+            self.record_asked_url(&span, Some(url));
+        }
+        span
+    }
+
+    fn record_asked_url(&self, span: &tracing::Span, url: Option<String>) {
+        if let Some(url) = url {
+            span.record("url.full", &*traced_text(&url, self.sent_secrets()));
+        }
+    }
+
     fn record_request<T>(
         &mut self,
         span: &tracing::Span,
@@ -1327,20 +1459,18 @@ impl BufferedHttpClient {
         result: &Result<T, HttpError>,
     ) {
         let failure = result.as_ref().err();
-        let violation = failure.and_then(|error| {
-            PolicyViolation::from_error(error, request, self.credential.as_ref())
-        });
+        let violation = failure
+            .and_then(|error| PolicyViolation::from_error(error, request, self.sent_secrets()));
         let outcome = match result {
             Ok(_) => "succeeded",
             Err(_) => violation.as_ref().map_or("failed", PolicyViolation::label),
         };
         let byte_limit = failure.and_then(|error| error.byte_limit);
+        let asked_url = self.asked_url.take();
+        self.record_asked_url(span, asked_url);
         span.in_scope(|| {
             let evidence = self.evidence.get(evidence_index);
-            let address = evidence.filter(|_| result.is_ok()).map(|call| call.authority.as_str());
             if let Some(evidence) = evidence {
-                span.record("http.request.method", evidence.method.as_str());
-                span.record("server.address", address);
                 span.record(
                     "dekopon.http.request.accounted_bytes",
                     evidence.request_bytes,
@@ -1355,7 +1485,10 @@ impl BufferedHttpClient {
             }
             if let Some(error) = failure {
                 span.record("error.code", tracing::field::debug(error.code));
-                span.record("error.message", error.message.as_str());
+                span.record(
+                    "error.message",
+                    &*traced_text(&error.message, self.sent_secrets()),
+                );
             }
             if let Some(exceeded) = byte_limit {
                 span.record("dekopon.http.byte_limit.key", exceeded.key.as_str());
@@ -1373,8 +1506,6 @@ impl BufferedHttpClient {
                 target: "dekopon_http_host::audit",
                 {
                     audit.event = "accounting.http.request",
-                    "http.request.method" = evidence.map(|evidence| evidence.method.as_str()),
-                    "server.address" = address,
                     "http.response.status_code" = evidence.and_then(|evidence| evidence.status),
                     "dekopon.http.request.accounted_bytes" =
                         evidence.map(|evidence| evidence.request_bytes),
@@ -1382,7 +1513,8 @@ impl BufferedHttpClient {
                         evidence.map(|evidence| evidence.response_bytes),
                     "error.code" = failure.map(|error| tracing::field::debug(error.code)),
                     "error.cause" = failure.and_then(|error| error.transport_cause.as_deref()),
-                    "error.message" = failure.map(|error| error.message.as_str()),
+                    "error.message" = failure
+                        .map(|error| error.console_message.unwrap_or(&error.message)),
                     "dekopon.http.byte_limit.key" = byte_limit.map(|exceeded| exceeded.key.as_str()),
                     "dekopon.http.byte_limit.bytes" = byte_limit.map(|exceeded| exceeded.limit),
                     outcome = outcome,
@@ -1422,12 +1554,7 @@ impl BufferedHttpClient {
             .checked_add(self.timeout)
             .ok_or_else(|| http_error(ErrorCode::Internal, "request deadline overflowed"))?;
 
-        if self.secret_grant.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "secret-bearing request path uses prohibited encoding or separators",
-            ));
-        }
+        self.forget_picked_login();
         #[cfg(feature = "native-test")]
         let guest = request.clone();
         let mut prepared = self.prepare(request, &grant, streamed).await?;
@@ -1438,29 +1565,20 @@ impl BufferedHttpClient {
         // Credential injection happens strictly after every guest-facing check, and its binding is
         // narrower than the grant and fails closed: an allowed-but-unbound destination is refused
         // rather than sent unauthenticated.
-        let transport_grant = self
-            .credential
-            .as_ref()
-            .and_then(|credential| credential.secret_binding.as_ref())
-            .map(|identity| &identity.grant);
-        if let Some(secret) = transport_grant {
-            if !secret_allows_request(secret, &prepared) {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    "request is outside this secret's authorized HTTP scope",
-                ));
-            }
-            if self.secret_injections >= secret.max_injections {
-                return Err(http_error(
-                    ErrorCode::HostCallLimit,
-                    "the authorized secret injection limit is exhausted",
-                ));
-            }
+        if let Some(secret) = &self.secret_grant
+            && self
+                .secret_injections
+                .get(&secret.binding_id)
+                .is_some_and(|spent| *spent >= secret.max_injections)
+        {
+            return Err(http_error(
+                ErrorCode::HostCallLimit,
+                "the authorized secret injection limit is exhausted",
+            ));
         }
         if let Some(credential) = self.credential.as_mut() {
-            credential.authorize_assertion(
+            credential.sign_assertion(
                 &prepared,
-                streamed.is_some(),
                 self.deadline.saturating_duration_since(Instant::now()),
             )?;
         }
@@ -1495,7 +1613,8 @@ impl BufferedHttpClient {
             usage: None,
         });
         if let Some(header) = credential_header {
-            prepared.headers.insert(AUTHORIZATION, header?);
+            let (name, value) = header?;
+            prepared.headers.insert(name, value);
             // The companion header is inserted only after accounting, alongside the bearer token,
             // so it never counts against the guest's byte grant.
             if let Some(companion) = self
@@ -1519,8 +1638,12 @@ impl BufferedHttpClient {
                 credential.inject_preconditions(&mut prepared)?;
             }
             self.evidence[evidence_index].credential_injected = true;
-            if self.secret_grant.is_some() {
-                self.secret_injections = self.secret_injections.saturating_add(1);
+            if let Some(grant) = &self.secret_grant {
+                let spent = self
+                    .secret_injections
+                    .entry(grant.binding_id.clone())
+                    .or_default();
+                *spent = spent.saturating_add(1);
             }
         }
 
@@ -1548,6 +1671,15 @@ impl BufferedHttpClient {
         metadata: ResponseMetadata,
     ) -> Result<Response, HttpError> {
         let (prepared, grant, evidence_index) = self.authorize_request(request, None).await?;
+        match metadata {
+            ResponseMetadata::SignedDownload if self.credential.is_none() => {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    "a signed download needs a login",
+                ));
+            }
+            ResponseMetadata::SignedDownload | ResponseMetadata::Ordinary => {}
+        }
         let response = self
             .execute(prepared, &grant, evidence_index, metadata)
             .await?;
@@ -1562,16 +1694,360 @@ impl BufferedHttpClient {
         Ok(response)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     async fn prepare(
         &mut self,
         request: &mut Request,
         grant: &HttpConstraints,
         streamed: Option<stream::RequestLengths>,
     ) -> Result<PreparedRequest, HttpError> {
+        let mut asked_url = self.asked_url.take();
+        let prepared = RequestRules {
+            grant,
+            secret: self.secret_grant.as_ref(),
+            logins: self.logins.as_ref().map_or(&[], HostLogins::grants),
+            assertion: self.assertion_scope(),
+            slots: &self.slots,
+            ceilings: &self.ceilings,
+            authorizer: self.request_authorizer.as_ref(),
+        }
+        .prepare(request, streamed, &mut asked_url);
+        let settled = match prepared {
+            Ok(prepared) => self
+                .settle_login(&request.uri, &prepared, streamed.is_some())
+                .await
+                .map(|()| prepared),
+            Err(error) => Err(error),
+        };
+        self.record_asked_url(&tracing::Span::current(), asked_url);
+        let mut prepared = settled?;
+
+        #[cfg(feature = "native-test")]
+        if let Some(transport) = &self.test_transport {
+            if streamed.is_some() {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    "streamed requests have no test script",
+                ));
+            }
+            transport.admit(&prepared.url)?;
+            return Ok(prepared);
+        }
+        let PreparedRequest {
+            url,
+            host,
+            authority,
+            ..
+        } = &prepared;
+
+        // DNS resolution is cached for this context's lifetime, but every cached address is still
+        // validated on each call, so caching narrows latency, not what may be reached.
+        let answer = if let Some(answer) = self.resolved.get(authority) {
+            answer.clone()
+        } else {
+            let remaining = self.remaining()?;
+            #[allow(
+                clippy::map_err_ignore,
+                reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
+                          the Timeout message already states"
+            )]
+            let answer = if let Some(pin) = self
+                .ceilings
+                .loopback_https_pin
+                .as_ref()
+                .filter(|pin| pin.authority == *authority && url.scheme() == "https")
+            {
+                vec![pin.address]
+            } else {
+                timeout(
+                    remaining,
+                    dekopon_concurrency::wait(
+                        "http.dns",
+                        self.resolve(
+                            host,
+                            url.port_or_known_default().unwrap_or(DEFAULT_HTTPS_PORT),
+                        ),
+                    ),
+                )
+                .await
+                .map_err(|_| http_error(ErrorCode::Timeout, "destination resolution timed out"))??
+            };
+            self.resolved.insert(authority.clone(), answer.clone());
+            answer
+        };
+        let addresses = bounded_addresses(answer.iter().copied())?;
+        if !plaintext_permitted(
+            url.scheme(),
+            host,
+            &addresses,
+            &self.ceilings.plaintext_hosts,
+        ) {
+            return Err(destination_denied(
+                format!(
+                    "plaintext HTTP to {host} is refused: not a loopback destination, and not \
+                     listed in the broker's http.plaintextHosts"
+                ),
+                "plaintext HTTP is refused: not a loopback destination, and not listed in the \
+                 broker's http.plaintextHosts",
+            ));
+        }
+        if url.scheme() == "https" {
+            let non_public = self
+                .ceilings
+                .non_public_https
+                .iter()
+                .any(|entry| entry.authority == *authority);
+            let classified = if non_public { &answer } else { &addresses };
+            let pinned_loopback = self
+                .ceilings
+                .loopback_https_pin
+                .as_ref()
+                .is_some_and(|pin| pin.authority == *authority && addresses == [pin.address]);
+            if !pinned_loopback && !https_addresses_permitted(non_public, classified) {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    if non_public {
+                        "non-public HTTPS requires private unicast or loopback addresses"
+                    } else {
+                        "destination resolved to a non-public address"
+                    },
+                ));
+            }
+        }
+
+        prepared.addresses = addresses;
+        Ok(prepared)
+    }
+
+    async fn execute(
+        &mut self,
+        request: PreparedRequest,
+        grant: &HttpConstraints,
+        evidence_index: usize,
+        metadata: ResponseMetadata,
+    ) -> Result<Response, HttpError> {
+        let remaining = self.remaining()?;
+        #[cfg(feature = "native-test")]
+        let scripted = self.test_transport.as_ref().map(|transport| {
+            transport.response(
+                &request.method,
+                &request.url,
+                &request.headers,
+                &request.body,
+            )
+        });
+        #[cfg(not(feature = "native-test"))]
+        let scripted: Option<Result<reqwest::Response, HttpError>> = None;
+        let response = match scripted {
+            Some(response) => response?,
+            None => {
+                let client = self.pinned_client(&request.host, &request.addresses, remaining)?;
+
+                #[allow(
+                    clippy::map_err_ignore,
+                    reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
+                      the Timeout message already states"
+                )]
+                timeout(
+                    remaining,
+                    client
+                        .request(request.method.clone(), request.url)
+                        .headers(request.headers)
+                        .body(request.body)
+                        .send(),
+                )
+                .await
+                .map_err(|_| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
+                .map_err(map_reqwest_error)?
+            }
+        };
+
+        let stream::Head {
+            status,
+            mut headers,
+            bytes: mut response_bytes,
+            body: mut decoded,
+        } = self.accept_head(&request.method, response, grant, evidence_index, metadata)?;
+        let mut redactor = match metadata {
+            ResponseMetadata::Ordinary => None,
+            ResponseMetadata::SignedDownload if status != 302 => Some(
+                signed_download::ApiRedactor::new(&mut headers, self.body_reserve.clone())?,
+            ),
+            ResponseMetadata::SignedDownload => None,
+        };
+        let output_head = returned_head_bytes(&headers);
+        if output_head > grant.max_response_bytes {
+            return Err(byte_limit_error(
+                ByteLimitKey::MaxResponseBytes,
+                grant.max_response_bytes,
+                output_head,
+                "redacted headers exceed the authorized byte limit",
+            ));
+        }
+        if redactor.is_some() && output_head > self.ceilings.max_header_bytes as u64 {
+            return Err(http_error(
+                ErrorCode::ResponseTooLarge,
+                "redacted headers exceed the authorized byte limit",
+            ));
+        }
+        let mut body = BufferedBody::new(
+            grant.max_response_bytes - output_head,
+            self.body_reserve.clone(),
+        );
+        while let Some(chunk) = decoded.next().await? {
+            response_bytes = response_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| {
+                    http_error(ErrorCode::ResponseTooLarge, "response size overflowed")
+                })?;
+            self.evidence[evidence_index].response_bytes += chunk.len() as u64;
+            if response_bytes > grant.max_response_bytes {
+                return Err(byte_limit_error(
+                    ByteLimitKey::MaxResponseBytes,
+                    grant.max_response_bytes,
+                    response_bytes,
+                    "response exceeds the authorized byte limit",
+                ));
+            }
+            match &mut redactor {
+                Some(redactor) => {
+                    for bytes in chunk.chunks(stream::CHUNK_BYTES) {
+                        redactor.push(bytes, &mut body)?;
+                    }
+                }
+                None => body.append(&chunk)?,
+            }
+        }
+
+        if let Some(redactor) = &mut redactor {
+            redactor.finish(&mut body)?;
+        }
+
+        let response = Response {
+            status,
+            headers,
+            body: body.into_bytes(),
+        };
+        if self.sent_secrets().echoed_by(&response) {
+            return Err(stream::echoed());
+        }
+        Ok(response)
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+        #[cfg(test)]
+        if let Some(answer) = self.resolver_answer.clone() {
+            return resolve_destination(std::future::ready(Ok(answer.into_iter()))).await;
+        }
+        resolve_destination(tokio::net::lookup_host((host, port))).await
+    }
+
+    fn sent_secrets(&self) -> SentSecrets<'_> {
+        SentSecrets {
+            credential: self.credential.as_ref(),
+            earlier: &self.earlier_logins,
+        }
+    }
+
+    fn assertion_scope(&self) -> Option<&AssertionScope> {
+        let credential = self.credential.as_ref()?;
+        Some(&credential.assertion.as_ref()?.scope)
+    }
+
+    fn pinned_client(
+        &mut self,
+        host: &str,
+        addresses: &[SocketAddr],
+        budget: Duration,
+    ) -> Result<reqwest::Client, HttpError> {
+        if let Some(pinned) = &self.pinned_client
+            && pinned.host == host
+            && pinned.addresses == addresses
+        {
+            return Ok(pinned.client.clone());
+        }
+        let mut builder = reqwest::Client::builder()
+            .redirect(redirect::Policy::none())
+            .no_proxy()
+            .default_headers(HeaderMap::from_iter([(
+                ACCEPT_ENCODING,
+                HeaderValue::from_static("gzip, deflate"),
+            )]))
+            .connect_timeout(budget)
+            .resolve_to_addrs(host, addresses);
+        if self
+            .assertion_scope()
+            .is_some_and(AssertionScope::carries_body)
+        {
+            builder = builder.retry(reqwest::retry::never());
+        }
+        let pinned_ca = self
+            .ceilings
+            .loopback_https_pin
+            .as_ref()
+            .filter(|pin| {
+                pin.authority == canonical_authority(host, addresses[0].port())
+                    && addresses == [pin.address]
+            })
+            .map(|pin| pin.ca_pem.as_slice());
+        for pem in self
+            .ceilings
+            .extra_ca_bundles
+            .iter()
+            .map(Vec::as_slice)
+            .chain(pinned_ca)
+        {
+            for cert in reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|_error| http_error(ErrorCode::Denied, "invalid configured CA bundle"))?
+            {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder.build().map_err(map_reqwest_error)?;
+        self.pinned_client = Some(PinnedClient {
+            host: host.to_owned(),
+            addresses: addresses.to_vec(),
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+
+    fn remaining(&self) -> Result<Duration, HttpError> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| http_error(ErrorCode::Timeout, "invocation deadline expired"))
+    }
+}
+
+pub struct RequestRules<'a> {
+    pub grant: &'a HttpConstraints,
+    pub secret: Option<&'a SecretUseGrant>,
+    pub logins: &'a [SecretUseGrant],
+    pub assertion: Option<&'a AssertionScope>,
+    pub slots: &'a ChatSlotValues,
+    pub ceilings: &'a HttpHostCeilings,
+    pub authorizer: Option<&'a RequestAuthorizer>,
+}
+
+impl RequestRules<'_> {
+    pub fn check(&self, mut request: Request) -> Result<(), HttpError> {
+        self.prepare(&mut request, None, &mut None).map(drop)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reshaped by the unit that next rewrites this"
+    )]
+    fn prepare(
+        &self,
+        request: &mut Request,
+        streamed: Option<stream::RequestLengths>,
+        asked_url: &mut Option<String>,
+    ) -> Result<PreparedRequest, HttpError> {
+        let grant = self.grant;
+        if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
+            return Err(login::ambiguous_path());
+        }
         #[allow(
             clippy::map_err_ignore,
             reason = "`http::method::InvalidMethod` is an opaque unit error whose whole content is \
@@ -1645,9 +2121,17 @@ impl BufferedHttpClient {
             .iter()
             .any(|allowed| authority_matches(allowed, &host, port, url.scheme()))
         {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "HTTP destination is not authorized for this invocation",
+            let asked = if url.scheme() == "https" && port == DEFAULT_HTTPS_PORT {
+                canonical_host(&host)
+            } else {
+                Cow::Borrowed(authority.as_str())
+            };
+            return Err(destination_denied(
+                format!(
+                    "{asked} isn't open to this command here. Open: {}",
+                    grant.allowed_hosts.join(", ")
+                ),
+                "destination host isn't open to this command",
             ));
         }
 
@@ -1667,7 +2151,10 @@ impl BufferedHttpClient {
                 ));
             }
         }
-        apply_request_templates(grant, &self.slots, &method, &mut url)?;
+        apply_request_templates(grant, self.slots, &method, &mut url)?;
+        if let Some(asked) = asked_url {
+            url.as_str().clone_into(asked);
+        }
         if !grant.request_templates.is_empty()
             && (method == Method::GET || method == Method::HEAD)
             && (bounded_body_bytes > 0 || streamed.is_some())
@@ -1684,6 +2171,17 @@ impl BufferedHttpClient {
                 "request has too many headers",
             ));
         }
+        let login_header = self
+            .secret
+            .or_else(|| {
+                self.logins.iter().find(|login| {
+                    login
+                        .allowed_hosts
+                        .iter()
+                        .any(|allowed| authority_matches(allowed, &host, port, url.scheme()))
+                })
+            })
+            .and_then(|login| login.header.as_deref());
         let mut headers = HeaderMap::new();
         let mut guest_headers = Vec::with_capacity(request.headers.len());
         let mut header_bytes = 0_u64;
@@ -1709,7 +2207,9 @@ impl BufferedHttpClient {
             let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
                 http_error(ErrorCode::InvalidHeader, "request header name is invalid")
             })?;
-            if is_forbidden_request_header(&name) {
+            if is_forbidden_request_header(&name)
+                || login_header.is_some_and(|header| name == *header)
+            {
                 return Err(http_error(
                     ErrorCode::InvalidHeader,
                     "request header is broker-owned or hop-by-hop",
@@ -1755,26 +2255,15 @@ impl BufferedHttpClient {
             ));
         }
 
-        let mut types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
-        let content_type = types.next().and_then(|value| {
-            types
-                .next()
-                .is_none()
-                .then(|| value.to_str().ok())
-                .flatten()
-        });
-        if self.attested_with_body()
-            && (streamed.is_some()
-                || !content_type.is_some_and(dekopon_core::strict_json::is_json)
-                || dekopon_core::strict_json::object(&request.body).is_err())
-        {
-            return Err(http_error(
-                ErrorCode::Denied,
-                "an attested request body must be a strict JSON object",
-            ));
-        }
+        let content_type = single_content_type(&headers);
+        login::check_attested_body(
+            self.assertion,
+            streamed.is_some(),
+            content_type,
+            &request.body,
+        )?;
 
-        if let Some(authorize) = &self.request_authorizer {
+        if let Some(authorize) = self.authorizer {
             let facts = HttpRequestFacts {
                 method: method.as_str().to_owned(),
                 host: host.clone(),
@@ -1791,302 +2280,18 @@ impl BufferedHttpClient {
             }
         }
 
-        #[cfg(feature = "native-test")]
-        if let Some(transport) = &self.test_transport {
-            if streamed.is_some() {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    "streamed requests have no test script",
-                ));
-            }
-            transport.admit(&url)?;
-            return Ok(PreparedRequest {
-                method,
-                url,
-                headers,
-                body: std::mem::take(&mut request.body),
-                host,
-                authority,
-                addresses: Vec::new(),
-                request_bytes,
-            });
-        }
-
-        // DNS resolution is cached for this context's lifetime, but every cached address is still
-        // validated on each call, so caching narrows latency, not what may be reached.
-        let answer = if let Some(answer) = self.resolved.get(&authority) {
-            answer.clone()
-        } else {
-            let remaining = self.remaining()?;
-            #[allow(
-                clippy::map_err_ignore,
-                reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
-                          the Timeout message already states"
-            )]
-            let answer = if let Some(pin) = self
-                .ceilings
-                .loopback_https_pin
-                .as_ref()
-                .filter(|pin| pin.authority == authority && url.scheme() == "https")
-            {
-                vec![pin.address]
-            } else {
-                timeout(
-                    remaining,
-                    dekopon_concurrency::wait("http.dns", self.resolve(&host, port)),
-                )
-                .await
-                .map_err(|_| http_error(ErrorCode::Timeout, "destination resolution timed out"))??
-            };
-            self.resolved.insert(authority.clone(), answer.clone());
-            answer
-        };
-        let addresses = bounded_addresses(answer.iter().copied())?;
-        if !plaintext_permitted(
-            url.scheme(),
-            &host,
-            &addresses,
-            &self.ceilings.plaintext_hosts,
-        ) {
-            return Err(http_error(
-                ErrorCode::Denied,
-                format!(
-                    "plaintext HTTP to {host} is refused: not a loopback destination, and not \
-                     listed in the broker's http.plaintextHosts"
-                ),
-            ));
-        }
-        if url.scheme() == "https" {
-            let non_public = self
-                .ceilings
-                .non_public_https
-                .iter()
-                .any(|entry| entry.authority == authority);
-            let classified = if non_public { &answer } else { &addresses };
-            let pinned_loopback = self
-                .ceilings
-                .loopback_https_pin
-                .as_ref()
-                .is_some_and(|pin| pin.authority == authority && addresses == [pin.address]);
-            if !pinned_loopback && !https_addresses_permitted(non_public, classified) {
-                return Err(http_error(
-                    ErrorCode::Denied,
-                    if non_public {
-                        "non-public HTTPS requires private unicast or loopback addresses"
-                    } else {
-                        "destination resolved to a non-public address"
-                    },
-                ));
-            }
-        }
-
-        Ok(PreparedRequest {
+        let prepared = PreparedRequest {
             method,
             url,
             headers,
             body: std::mem::take(&mut request.body),
             host,
             authority,
-            addresses,
+            addresses: Vec::new(),
             request_bytes: streamed.map_or(request_bytes, |lengths| lengths.total),
-        })
-    }
-
-    async fn execute(
-        &mut self,
-        request: PreparedRequest,
-        grant: &HttpConstraints,
-        evidence_index: usize,
-        metadata: ResponseMetadata,
-    ) -> Result<Response, HttpError> {
-        let remaining = self.remaining()?;
-        #[cfg(feature = "native-test")]
-        let scripted = self.test_transport.as_ref().map(|transport| {
-            transport.response(
-                &request.method,
-                &request.url,
-                &request.headers,
-                &request.body,
-            )
-        });
-        #[cfg(not(feature = "native-test"))]
-        let scripted: Option<Result<reqwest::Response, HttpError>> = None;
-        let response = match scripted {
-            Some(response) => response?,
-            None => {
-                let client = self.pinned_client(&request.host, &request.addresses, remaining)?;
-
-                #[allow(
-                    clippy::map_err_ignore,
-                    reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
-                      the Timeout message already states"
-                )]
-                timeout(
-                    remaining,
-                    client
-                        .request(request.method.clone(), request.url)
-                        .headers(request.headers)
-                        .body(request.body)
-                        .send(),
-                )
-                .await
-                .map_err(|_| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
-                .map_err(map_reqwest_error)?
-            }
         };
-
-        let stream::Head {
-            status,
-            mut headers,
-            bytes: mut response_bytes,
-            body: mut decoded,
-        } = self.accept_head(&request.method, response, grant, evidence_index, metadata)?;
-        let mut redactor = match metadata {
-            ResponseMetadata::Ordinary => None,
-            ResponseMetadata::SignedDownload if status != 302 => {
-                Some(signed_download::ApiRedactor::new(&mut headers)?)
-            }
-            ResponseMetadata::SignedDownload => None,
-        };
-        let output_head = returned_head_bytes(&headers);
-        if output_head > grant.max_response_bytes {
-            return Err(byte_limit_error(
-                ByteLimitKey::MaxResponseBytes,
-                grant.max_response_bytes,
-                output_head,
-                "redacted headers exceed the authorized byte limit",
-            ));
-        }
-        if redactor.is_some() && output_head > self.ceilings.max_header_bytes as u64 {
-            return Err(http_error(
-                ErrorCode::ResponseTooLarge,
-                "redacted headers exceed the authorized byte limit",
-            ));
-        }
-        let maximum = grant.max_response_bytes - output_head;
-        let mut body = Vec::new();
-        while let Some(chunk) = decoded.next().await? {
-            response_bytes = response_bytes
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| {
-                    http_error(ErrorCode::ResponseTooLarge, "response size overflowed")
-                })?;
-            self.evidence[evidence_index].response_bytes += chunk.len() as u64;
-            if response_bytes > grant.max_response_bytes {
-                return Err(byte_limit_error(
-                    ByteLimitKey::MaxResponseBytes,
-                    grant.max_response_bytes,
-                    response_bytes,
-                    "response exceeds the authorized byte limit",
-                ));
-            }
-            match &mut redactor {
-                Some(redactor) => {
-                    for bytes in chunk.chunks(stream::CHUNK_BYTES) {
-                        redactor.push(bytes, &mut body, maximum)?;
-                    }
-                }
-                None => body.extend_from_slice(&chunk),
-            }
-        }
-
-        if let Some(redactor) = &mut redactor {
-            redactor.finish(&mut body, maximum)?;
-        }
-
-        let response = Response {
-            status,
-            headers,
-            body,
-        };
-        if self
-            .credential
-            .as_ref()
-            .is_some_and(|credential| credential.echoes_credential(&response))
-        {
-            return Err(stream::echoed());
-        }
-        if let ResponseMetadata::Ordinary = metadata {
-            decoded.record_url();
-        }
-        Ok(response)
-    }
-
-    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
-        #[cfg(test)]
-        if let Some(answer) = self.resolver_answer.clone() {
-            return resolve_destination(std::future::ready(Ok(answer.into_iter()))).await;
-        }
-        resolve_destination(tokio::net::lookup_host((host, port))).await
-    }
-
-    fn attested_with_body(&self) -> bool {
-        self.credential
-            .as_ref()
-            .and_then(|credential| credential.assertion.as_ref())
-            .is_some_and(HttpAssertion::carries_body)
-    }
-
-    fn pinned_client(
-        &mut self,
-        host: &str,
-        addresses: &[SocketAddr],
-        budget: Duration,
-    ) -> Result<reqwest::Client, HttpError> {
-        if let Some(pinned) = &self.pinned_client
-            && pinned.host == host
-            && pinned.addresses == addresses
-        {
-            return Ok(pinned.client.clone());
-        }
-        let mut builder = reqwest::Client::builder()
-            .redirect(redirect::Policy::none())
-            .no_proxy()
-            .default_headers(HeaderMap::from_iter([(
-                ACCEPT_ENCODING,
-                HeaderValue::from_static("gzip, deflate"),
-            )]))
-            .connect_timeout(budget)
-            .resolve_to_addrs(host, addresses);
-        if self.attested_with_body() {
-            builder = builder.retry(reqwest::retry::never());
-        }
-        let pinned_ca = self
-            .ceilings
-            .loopback_https_pin
-            .as_ref()
-            .filter(|pin| {
-                pin.authority == canonical_authority(host, addresses[0].port())
-                    && addresses == [pin.address]
-            })
-            .map(|pin| pin.ca_pem.as_slice());
-        for pem in self
-            .ceilings
-            .extra_ca_bundles
-            .iter()
-            .map(Vec::as_slice)
-            .chain(pinned_ca)
-        {
-            for cert in reqwest::Certificate::from_pem_bundle(pem)
-                .map_err(|_error| http_error(ErrorCode::Denied, "invalid configured CA bundle"))?
-            {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-        let client = builder.build().map_err(map_reqwest_error)?;
-        self.pinned_client = Some(PinnedClient {
-            host: host.to_owned(),
-            addresses: addresses.to_vec(),
-            client: client.clone(),
-        });
-        Ok(client)
-    }
-
-    fn remaining(&self) -> Result<Duration, HttpError> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| http_error(ErrorCode::Timeout, "invocation deadline expired"))
+        login::check_scope(self.secret, self.assertion, &prepared, streamed.is_some())?;
+        Ok(prepared)
     }
 }
 
@@ -2128,25 +2333,25 @@ fn apply_request_templates(
         .collect::<Vec<_>>();
     for (key, _) in &pairs {
         if template.query.pinned.contains_key(key) {
-            return Err(http_error(
-                ErrorCode::Denied,
+            return Err(destination_denied(
                 format!("query key {key:?} is host-filled by request template {template}"),
+                "a query key is host-filled by its request template",
             ));
         }
         if !template.query.allowed.contains(key) {
-            return Err(http_error(
-                ErrorCode::Denied,
+            return Err(destination_denied(
                 format!("request template {template} does not allow one of the query keys"),
+                "the request template does not allow one of the query keys",
             ));
         }
     }
     let slot_value = |slot| {
         slots.get(slot).ok_or_else(|| {
-            http_error(
-                ErrorCode::Denied,
+            destination_denied(
                 format!(
                     "request template {template} needs {{{slot}}}, which this invocation lacks"
                 ),
+                "the request template needs a value this invocation lacks",
             )
         })
     };
@@ -2221,6 +2426,15 @@ struct PreparedRequest {
     authority: String,
     addresses: Vec<SocketAddr>,
     request_bytes: u64,
+}
+
+fn single_content_type(headers: &HeaderMap) -> Option<&str> {
+    let mut types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+    let value = types.next()?;
+    if types.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()
 }
 
 fn secret_allows_request(secret: &SecretUseGrant, request: &PreparedRequest) -> bool {
@@ -2308,7 +2522,7 @@ fn authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool
 }
 
 const LATER_HEADERS: usize = [
-    "authorization",
+    "credential",
     "credential companion",
     EGRESS_PUSH_HEADER,
     VM_PRECONDITION_HEADER,
@@ -2347,7 +2561,8 @@ fn user_agent(headers: &HeaderMap) -> Result<HeaderValue, HttpError> {
         .map_err(|_| http_error(ErrorCode::InvalidHeader, "request user agent is invalid"))
 }
 
-fn is_forbidden_request_header(name: &HeaderName) -> bool {
+#[must_use]
+pub fn is_forbidden_request_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "authorization"
@@ -2531,6 +2746,15 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
         request_limit: None,
         transport_cause: None,
         refusal: None,
+        login: None,
+        console_message: None,
+    }
+}
+
+fn destination_denied(message: impl AsRef<str>, console_message: &'static str) -> HttpError {
+    HttpError {
+        console_message: Some(console_message),
+        ..http_error(ErrorCode::Denied, message)
     }
 }
 
@@ -2546,6 +2770,8 @@ pub(crate) fn byte_limit_error(
         request_limit: None,
         transport_cause: None,
         refusal: None,
+        login: None,
+        console_message: None,
         byte_limit: Some(ByteLimitExceeded {
             key,
             limit,
@@ -2721,6 +2947,11 @@ mod tests {
 
     #[tokio::test]
     async fn credential_echoes_in_the_request_and_advice_stay_out_of_the_denial() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let authority = "example.test";
         let mut client = BufferedHttpClient::authorized_with_credential(
             grant(authority.to_owned(), "POST"),
@@ -2746,6 +2977,8 @@ mod tests {
             denial.detail().message,
             "GET [REDACTED]: HTTP method is not authorized for this invocation\n[REDACTED]"
         );
+        assert!(!capture.text().contains("fixture-secret-value"));
+        assert!(capture.spans_text().contains("url.full=\"[REDACTED]\""));
     }
 
     #[tokio::test]
@@ -3142,26 +3375,6 @@ mod tests {
         assert!(!is_forbidden_public_destination(
             "2606:4700:4700::1111".parse().expect("valid fixture")
         ));
-    }
-
-    #[test]
-    fn reachable_settings_follow_the_enforcing_destination_rules() {
-        let plaintext = PlaintextHosts::new(["rpi.lan", "other.lan"]).expect("plaintext hosts");
-        let non_public = ["api.example:8443", "other.example:8443"]
-            .map(|authority| super::NonPublicHttpsAuthority::new(authority).expect("authority"));
-        let reachable = super::reachable_destination_settings(
-            ["rpi.lan:8080", " API.example:8443 ", "bare.example"],
-            &plaintext,
-            &non_public,
-        );
-        assert_eq!(
-            reachable.plaintext_hosts.into_iter().collect::<Vec<_>>(),
-            ["rpi.lan"]
-        );
-        assert_eq!(
-            reachable.non_public_https.into_iter().collect::<Vec<_>>(),
-            ["api.example:8443"]
-        );
     }
 
     #[test]
@@ -3570,8 +3783,53 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Denied);
         assert_eq!(
             error.message,
-            "HTTP destination is not authorized for this invocation"
+            "api.example.test:80 isn't open to this command here. Open: other.example.test:80"
         );
+    }
+
+    #[tokio::test]
+    async fn a_host_refusal_names_a_port_the_open_hosts_exclude_and_keeps_the_message_limit() {
+        let many: Vec<String> = (0..40).map(|n| format!("host-{n}.example")).collect();
+        for (uri, hosts, expected) in [
+            (
+                "http://a.example/",
+                vec!["a.example".to_owned()],
+                "a.example:80 isn't open to this command here. Open: a.example".to_owned(),
+            ),
+            (
+                "https://a.example:8443/",
+                vec!["a.example".to_owned()],
+                "a.example:8443 isn't open to this command here. Open: a.example".to_owned(),
+            ),
+            (
+                "https://a.example/",
+                many.clone(),
+                format!(
+                    "a.example isn't open to this command here. Open: {}",
+                    many.join(", ")
+                )[..super::MAX_ERROR_MESSAGE_BYTES]
+                    .to_owned(),
+            ),
+        ] {
+            let mut client = BufferedHttpClient::authorized(
+                HttpConstraints {
+                    allowed_hosts: hosts,
+                    ..grant("unused.example".to_owned(), "GET")
+                },
+                HttpHostCeilings::default(),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let error = client
+                .send(json_request("GET", uri, b""))
+                .await
+                .unwrap_err();
+            assert_eq!(error.message, expected);
+            let Some(PolicyViolation::Denied(denial)) = client.take_policy_violation("") else {
+                panic!("expected an HTTP denial");
+            };
+            assert_eq!(denial.detail().message, format!("GET /: {expected}"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3963,6 +4221,7 @@ mod tests {
             secret: "drn:secret:api/credential".parse().expect("canonical DRN"),
             sink,
             basic_username: username.map(str::to_owned),
+            header: None,
             allowed_hosts: vec![authority.to_owned()],
             allowed_methods: vec!["GET".to_owned()],
             allowed_paths: vec![HttpPathRule::Exact {
@@ -4836,6 +5095,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_signed_token_a_later_answer_echoes_is_discarded_when_the_host_picks_the_login() {
+        const PATH: &str = "/v1/subagents/kimi";
+        for in_header in [true, false] {
+            let listed = ListedLoopback::bind("127.0.0.1:0").await.unwrap();
+            let authority = listed.authority.clone();
+            let mut secret = secret_grant(&authority, SecretSinkKind::HttpBearer, None, PATH);
+            secret.allowed_methods = vec!["POST".to_owned()];
+            secret.allowed_paths = vec![HttpPathRule::SegmentPrefix {
+                path: PATH.to_owned(),
+            }];
+            secret.max_injections = 2;
+            let signed = std::sync::atomic::AtomicU32::new(0);
+            let credential = BoundCredential::attested_bearer(
+                &secret,
+                std::sync::Arc::new(move |_, _, _| {
+                    let nth = signed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Some(Redacted::new(format!("fixture-signed-token-{nth}")))
+                }),
+            )
+            .unwrap();
+            let (logins, mut asked) = crate::HostLogins::queue(vec![secret]);
+            let mut client = BufferedHttpClient::authorized(
+                HttpConstraints {
+                    max_requests: 2,
+                    ..grant(authority.clone(), "POST")
+                },
+                listed.ceilings.clone(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_host_logins(logins);
+            listed.resolving_to_itself(&mut client);
+            let server = tokio::spawn(async move {
+                let mut connection = listed.connection().await;
+                let mut first = None;
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let token =
+                        request.headers()["authorization"].to_str().unwrap()[7..].to_owned();
+                    let echoed = first.get_or_insert_with(|| token.clone()).clone();
+                    let mut answer = http::Response::new(());
+                    let body = if token == echoed {
+                        "ok".to_owned()
+                    } else if in_header {
+                        answer
+                            .headers_mut()
+                            .insert("x-seen", echoed.parse().unwrap());
+                        "ok".to_owned()
+                    } else {
+                        echoed
+                    };
+                    respond
+                        .send_response(answer, false)
+                        .unwrap()
+                        .send_data(body.into(), true)
+                        .unwrap();
+                }
+            });
+            let uri = format!("https://{authority}{PATH}");
+
+            let calls = async {
+                let answered = client.send(json_request("POST", &uri, b"{}")).await;
+                assert_eq!(answered.unwrap().body, b"ok");
+                let echoed = client.send(json_request("POST", &uri, b"{}")).await;
+                assert_eq!(echoed.unwrap_err(), super::stream::echoed());
+                assert!(client.evidence.iter().all(|call| call.status == Some(200)));
+                drop(client);
+            };
+            let desk = async {
+                while let Some(request) = asked.recv().await {
+                    request.answer(Ok(crate::HostLogin::Credential(Box::new(
+                        credential.clone(),
+                    ))));
+                }
+            };
+            tokio::join!(calls, desk);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn an_attested_post_outside_its_segment_prefix_is_refused_before_signing() {
         use std::sync::{
             Arc,
@@ -5004,6 +5343,68 @@ mod tests {
         let evidence = client.into_evidence();
         assert_eq!(evidence[0].status, Some(200));
         assert!(evidence[0].response_bytes > 0);
+        server.join();
+    }
+
+    fn header_grant(authority: &str) -> SecretUseGrant {
+        SecretUseGrant {
+            header: Some("X-Api-Key".to_owned()),
+            ..secret_grant(authority, SecretSinkKind::HttpHeader, None, "/echo")
+        }
+    }
+
+    #[test]
+    fn a_header_secret_passes_the_bearer_shape_checks() {
+        let grant = header_grant("api.example.test");
+        for secret in [
+            "too-short",
+            "sixteen bytes with spaces",
+            "sixteen-bytes\r\nx: y",
+        ] {
+            let error = BoundCredential::secret_header(SecretBytes::new(secret.into()), &grant)
+                .expect_err("a malformed key is refused");
+            assert!(!error.to_string().contains(secret), "{error}");
+        }
+        BoundCredential::secret_header(SecretBytes::new(b"fixture-header-key".to_vec()), &grant)
+            .expect("a token-shaped key is accepted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_echoed_header_secret_is_discarded() {
+        let server = LoopbackServer::once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\nfixture-header-key",
+        );
+        let authority = server.authority().to_owned();
+        let secret = header_grant(&authority);
+        let credential = BoundCredential::secret_header(
+            SecretBytes::new(b"fixture-header-key".to_vec()),
+            &secret,
+        )
+        .expect("valid fixture credential");
+        let mut client = BufferedHttpClient::authorized_with_secret_credential(
+            grant(authority.clone(), "GET"),
+            secret,
+            credential,
+            HttpHostCeilings::default(),
+            Duration::from_secs(5),
+        )
+        .expect("valid fixture authorization");
+        let error = client
+            .send(Request {
+                method: "GET".to_owned(),
+                uri: format!("http://{authority}/echo"),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await
+            .expect_err("an echoed key is never returned");
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert!(!error.message.contains("fixture-header-key"), "{error}");
+        assert!(
+            server
+                .request_text()
+                .contains("x-api-key: fixture-header-key")
+        );
         server.join();
     }
 

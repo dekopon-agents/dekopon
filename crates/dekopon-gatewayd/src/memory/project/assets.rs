@@ -113,7 +113,9 @@ impl Row {
         if !access.is_some_and(|access| access.native_inputs.accepts(self.kind)) {
             self.unshowable = true;
         } else if let Some(access) = access
-            && access.store.is_resident(access.access, self.number)
+            && access
+                .store
+                .is_readable(access.access, self.number, self.kind)
             && let Ok(input) = access
                 .store
                 .summary_input(access.access, self.number, self.kind)

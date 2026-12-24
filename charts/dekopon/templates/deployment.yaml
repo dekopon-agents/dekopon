@@ -41,15 +41,10 @@ spec:
     metadata:
       annotations:
         {{- /*
-          Projected broker content is reloaded by gateway reconciliation, so a checksum would
-          bypass live reload. With the gateway disabled nothing drives that reconciliation, and
-          an inline source changes only through a pod roll.
+          Each daemon reloads its own projected content, so a checksum would bypass live reload.
           Neither ChatGPT seed contributes a checksum because the Secret goes stale at the first
           refresh. Reseed values change the init arguments and roll the pod themselves.
         */}}
-        {{- if and (not .Values.gateway.enabled) (include "dekopon.hasInlineConfig" .) }}
-        checksum/config: {{ include (print $.Template.BasePath "/secret-config.yaml") . | sha256sum }}
-        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -199,9 +194,8 @@ spec:
                 echo "{{ .file }}: got $got, want {{ $seedUid }}:{{ $seedGid }}:600:1:regular file" >&2
                 rc=1
               fi
-              # 0700 on the directory is load-bearing, not hygiene: save_credentials creates a
-              # sibling temporary file here — chatgpt-auth.json becomes chatgpt-auth.tmp-<pid>,
-              # the extension is replaced rather than appended — and renames it over the target.
+              # 0700 on the directory is load-bearing, not hygiene: the daemon writes a sibling,
+              # chatgpt-auth.json.tmp-private-…, here and renames it over the target.
               # dekopon-brokerd additionally refuses to start when a chatgptSubscription authFile
               # sits in a directory it cannot write.
               chmod 0700 "{{ .dir }}"

@@ -9,18 +9,20 @@ use crate::builtins::{BuiltinContext, CommandFailure, CommandResult};
 pub(crate) const HELP: &str = "wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
   when SCRIPT --every T --for T NOTE  Watch until ready or time runs out.
-  list                                Show pending wakes and their IDs.
-  cancel ID                           Cancel a pending wake.
-  every T NOTE [--script SCRIPT]      Repeat until cancelled. A check wakes on a new nonblank finding after its baseline.
+  list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
+  cancel ID                           Cancel a pending wake. A turn that has already started goes on.
+  every T NOTE [--script SCRIPT]      Repeat until cancelled. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
   digest SCRIPT --every T --for T NOTE  Post changed, nonempty snapshots in a mapped channel at most daily.
   subscriptions                       List this channel's PR subscriptions.
   subscriptions cancel ID             Cancel a PR subscription.
 
-WHEN is a delay like 'in 2h'. T takes s, m, h or d. Scripts are read-only. $PREV holds the previous output.
+WHEN is a delay like 'in 2h'. T takes s, m, h or d. A chat may set a shortest T; a refusal names it. Scripts are read-only. $PREV holds the previous output.
+
+The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.
 
 SCRIPT exits 1 to keep waiting and 0 to wake you with what it printed. Any other exit wakes you with the error, so let a failed read through: hidden behind `exit 1`, it waits in silence until the time runs out. The script runs once now, and one that fails isn't set. A watch that's already ready prints its result and isn't set either. For a pull request's checks:
 
-    wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 5m --for 6h 'Say how the checks on #42 went.'
+    wake when 'gh pr checks 42 -R owner/repo > /dev/null; s=$?; case $s in 0) echo passed;; 1) echo failed;; 8) exit 1;; *) exit $s;; esac' --every 10m --for 6h 'Say how the checks on #42 went.'
 
 NOTE is what you'll be told when you wake. You get one ordinary turn here, with this conversation.
 
@@ -34,6 +36,16 @@ const LIST_CAPABILITY: &str = "gateway-actions.list-wakes";
 const CANCEL_CAPABILITY: &str = "gateway-actions.cancel-wake";
 const LIST_SUBSCRIPTIONS_CAPABILITY: &str = "gateway-actions.list-subscriptions";
 const CANCEL_SUBSCRIPTION_CAPABILITY: &str = "gateway-actions.cancel-subscription";
+pub(crate) const CAPABILITIES: &[&str] = &[
+    SCHEDULE_CAPABILITY,
+    WATCH_CAPABILITY,
+    REPEAT_CAPABILITY,
+    DIGEST_CAPABILITY,
+    LIST_CAPABILITY,
+    CANCEL_CAPABILITY,
+    LIST_SUBSCRIPTIONS_CAPABILITY,
+    CANCEL_SUBSCRIPTION_CAPABILITY,
+];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WakeId(pub u32);
@@ -98,6 +110,25 @@ pub enum WatchSummary {
         every: Duration,
         last_output: Option<String>,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WakeList {
+    AllChats(Vec<ListedWake>),
+    ThisChat(Vec<ListedWake>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ListedWake {
+    Ahead(WakeSummary),
+    WaitingItsTurn { id: WakeId, note: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelledWake {
+    BeforeItsTurn,
+    DuringAPersonsTurn,
+    DuringAChannelsTurn,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -170,9 +201,9 @@ pub trait WakeRegistrar: Send + Sync {
         tree: &TreeContext,
     ) -> Result<WakeSummary, WakeRefusal>;
 
-    fn list(&self) -> Vec<WakeSummary>;
+    fn list(&self) -> WakeList;
 
-    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal>;
+    fn cancel(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal>;
 }
 
 #[derive(Debug, Error)]
@@ -291,17 +322,25 @@ impl WakeCall {
             } => registrar
                 .cancel_subscription(WakeId(id))
                 .map(|()| format!("Cancelled subscription {id}.")),
-            Self::List => Ok(match registrar.list().as_slice() {
-                [] => "No pending wakes.".to_owned(),
-                summaries => summaries
-                    .iter()
-                    .map(render)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
+            Self::List => Ok(match registrar.list() {
+                WakeList::AllChats(wakes) => render_all(&wakes),
+                WakeList::ThisChat(wakes) => format!(
+                    "{}\n\nReminders set in other chats aren't listed here.",
+                    render_all(&wakes)
+                ),
             }),
-            Self::Cancel { id } => registrar
-                .cancel(WakeId(id))
-                .map(|()| format!("Cancelled wake {id}.")),
+            Self::Cancel { id } => {
+                let started = format!(
+                    "Wake {id} won't come again, but its turn has already started and this doesn't stop it."
+                );
+                Ok(match registrar.cancel(WakeId(id))? {
+                    CancelledWake::BeforeItsTurn => format!("Cancelled wake {id}."),
+                    CancelledWake::DuringAPersonsTurn => {
+                        format!("{started} They can stop it by saying stop in the chat it runs in.")
+                    }
+                    CancelledWake::DuringAChannelsTurn => started,
+                })
+            }
         }
     }
 }
@@ -341,6 +380,22 @@ pub(crate) fn wake(
     Ok(CommandResult::value(Value::String(text)))
 }
 
+fn render_all(wakes: &[ListedWake]) -> String {
+    if wakes.is_empty() {
+        return "No pending wakes.".to_owned();
+    }
+    wakes
+        .iter()
+        .map(|wake| match wake {
+            ListedWake::Ahead(summary) => render(summary),
+            ListedWake::WaitingItsTurn { id, note } => {
+                format!("wake {id}: due now, waiting its turn\nnote: {note}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn render(summary: &WakeSummary) -> String {
     let mut text = format!(
         "wake {}: next in {} seconds\nnote: {}",
@@ -370,4 +425,41 @@ fn render(summary: &WakeSummary) -> String {
         None => {}
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory as _, Parser as _};
+    use std::collections::BTreeSet;
+
+    use super::{CAPABILITIES, WakeCall};
+
+    #[test]
+    fn every_wake_command_acts_under_a_capability_that_offers_the_page() {
+        let forms: [&[&str]; 8] = [
+            &["at", "1h", "note"],
+            &["when", "true", "--every", "5m", "--for", "1h", "note"],
+            &["every", "1h", "note"],
+            &["digest", "true", "--every", "1d", "--for", "7d", "note"],
+            &["list"],
+            &["cancel", "1"],
+            &["subscriptions"],
+            &["subscriptions", "cancel", "1"],
+        ];
+        let command = WakeCall::command();
+        assert_eq!(
+            forms.iter().map(|form| form[0]).collect::<BTreeSet<_>>(),
+            command
+                .get_subcommands()
+                .map(clap::Command::get_name)
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            forms
+                .iter()
+                .map(|form| WakeCall::try_parse_from(*form).unwrap().capability())
+                .collect::<BTreeSet<_>>(),
+            CAPABILITIES.iter().copied().collect::<BTreeSet<_>>()
+        );
+    }
 }

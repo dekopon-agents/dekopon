@@ -4,6 +4,8 @@ use serde_json::Value;
 
 use crate::builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError};
 
+pub(crate) const CAPABILITY: &str = "gateway-actions.ask";
+
 pub(crate) const HELP: &str = "ask QUESTION CHOICE CHOICE [CHOICE] [CHOICE] [--snippet TEXT] [--link HTTPS_URL]
 Example: ask 'Which month should the chart cover?' 'November' 'December so far'
 
@@ -12,7 +14,13 @@ The button they press starts your next turn. A choice holds up to 75 characters.
 
 It costs them a tap and a wait. It pays when their words fit two readings that lead to different long or billed work, a different picture or chart, or a message to somebody else. When one reply can cover both readings, or a wrong guess takes seconds to redo, answering with your assumption stated is faster for them.";
 
-pub struct Questions(Mutex<Option<Question>>);
+pub struct Questions(Mutex<Option<Asked>>);
+
+#[derive(Debug)]
+pub struct Asked {
+    pub question: Question,
+    pub participant: Option<String>,
+}
 
 impl Default for Questions {
     fn default() -> Self {
@@ -21,12 +29,12 @@ impl Default for Questions {
 }
 
 impl Questions {
-    pub fn take(&self) -> Option<Question> {
+    pub fn take(&self) -> Option<Asked> {
         self.0.lock().take()
     }
 
     pub fn text(&self) -> Option<String> {
-        self.0.lock().as_ref().map(Question::text)
+        self.0.lock().as_ref().map(|asked| asked.question.text())
     }
 }
 
@@ -47,14 +55,17 @@ pub(crate) fn ask(
                 "ask: this turn cannot show buttons. Ask in the text of your reply instead.",
             )
         })?;
-    context.authorize("gateway-actions.ask")?;
+    context.authorize(CAPABILITY)?;
     let mut slot = questions.0.lock();
     if slot.is_some() {
         return Err(CommandFailure::usage(
             "ask: a question is already pending. Wait for the answer.",
         ));
     }
-    *slot = Some(input);
+    *slot = Some(Asked {
+        question: input,
+        participant: context.invoker.participant_handle().map(str::to_owned),
+    });
     Err(CommandFailure::Fatal(FatalError::Asked))
 }
 

@@ -14,14 +14,17 @@ use axum::{
     Router,
     body::{Body, HttpBody as _},
     extract::State,
-    http::{Method, Request, StatusCode, header::AUTHORIZATION},
+    http::{
+        Method, Request, StatusCode,
+        header::{AUTHORIZATION, CONTENT_TYPE},
+    },
     response::{IntoResponse as _, Response},
     routing::{get, post},
 };
 use dekopon_broker_protocol::gateway_control::{
     AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MAIL_PATH, MAIL_READ_PATH,
-    MAIL_SEND_ACROSS_PATH, MAIL_SEND_PATH, MESSAGE_PATH, Refusal, RequestBody, SETTINGS_PATH,
-    SUBAGENTS_PATH, VerifiedAssertion, Verifier,
+    MAIL_SEND_ACROSS_PATH, MAIL_SEND_PATH, MAIL_WHO_PATH, MESSAGE_PATH, Refusal, RequestBody,
+    SETTINGS_PATH, SUBAGENTS_PATH, VerifiedAssertion, Verifier,
     jwks::{Location, PublishedKeys, valid_issuer},
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
@@ -31,8 +34,8 @@ use thiserror::Error;
 use tokio::task::JoinSet;
 
 use crate::{
-    calls::LiveCalls, children::Children, gateway::CurrentGeneration, session::MailRoom,
-    store::DurableStore,
+    calls::LiveCalls, children::Children, gateway::CurrentGeneration, progress::FooterTemplates,
+    session::MailRoom, store::DurableStore,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -129,7 +132,7 @@ impl ResolvedControl {
     pub(crate) async fn listen(
         self,
         generation: CurrentGeneration,
-        durable: Option<Arc<DurableStore>>,
+        stores: Stores,
         mail: MailRoom,
         (calls, children): (Arc<LiveCalls>, Arc<Children>),
         tasks: &mut JoinSet<()>,
@@ -143,7 +146,7 @@ impl ResolvedControl {
                 self.audience,
                 PublishedKeys::new(self.location, self.client),
             ),
-            durable,
+            stores,
             mail,
             (calls, children),
         );
@@ -165,6 +168,7 @@ pub fn openapi() -> serde_json::Value {
         "paths": {
             (SETTINGS_PATH): settings_openapi(),
             (MAIL_PATH): mail::list_openapi(),
+            (MAIL_WHO_PATH): mail::who::describe(),
             (format!("{MAIL_READ_PATH}/{{id}}")): mail::read_openapi(),
             (format!("{MAIL_SEND_PATH}/{{agent}}")): mail::send_openapi(),
             (format!("{MAIL_SEND_ACROSS_PATH}/{{agent}}@{{person}}")): mail::send_across_openapi(),
@@ -217,26 +221,26 @@ fn inline_schema<T: schemars::JsonSchema>() -> schemars::Schema {
 
 fn settings_openapi() -> serde_json::Value {
     let response = serde_json::json!({
-        "description": "The owned settings table and its schema",
-        "content": {"application/json": {"schema": inline_schema::<crate::settings::View>()}}
+        "description": "The conversation's line template and, in a Slack direct message, the owned settings table and its schema. In a Slack channel or group direct message, the room's progressDetail",
+        "content": {"application/json": {"schema": inline_schema::<crate::settings::Reply>()}}
     });
     serde_json::json!({
         "get": {
             "operationId": "readPersonalSettings",
-            "summary": "Read the described settings table for the authenticated Slack direct message",
+            "summary": "Read the line template for the authenticated conversation and, in Slack, the room's progressDetail or the person's described settings table",
             "security": [{"brokerAssertion": []}],
             "responses": {
                 "200": response,
                 "400": {"description": "Unexpected request input"},
                 "401": {"description": "Missing or invalid broker assertion"},
-                "403": {"description": "The conversation is outside the settings scope"},
+                "403": subagents::plain("The chat service or conversation does not take this setting"),
                 "404": {"description": "No route for the authorized agent and conversation"},
                 "503": {"description": "Personal settings are unavailable"}
             }
         },
         "patch": {
             "operationId": "patchPersonalSettings",
-            "summary": "Set or reset properties on the authenticated user's settings table",
+            "summary": "Set or reset the conversation's line template or, in Slack, the room's progressDetail or properties on the authenticated user's settings table",
             "security": [{"brokerAssertion": []}],
             "requestBody": {
                 "required": true,
@@ -244,13 +248,13 @@ fn settings_openapi() -> serde_json::Value {
             },
             "responses": {
                 "200": response,
-                "400": {"description": "The settings patch is invalid"},
+                "400": subagents::plain("The settings patch is invalid"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
-                "403": {"description": "The conversation is outside the settings scope"},
+                "403": subagents::plain("The chat service or conversation does not take this setting"),
                 "404": {"description": "No route for the authorized agent and conversation"},
-                "409": {"description": "The setting or model is not enabled for this conversation"},
-                "413": {"description": "The settings patch is too large"},
-                "415": {"description": "The settings patch must be JSON"},
+                "409": subagents::plain("The setting or model is not enabled for this conversation"),
+                "413": subagents::plain("The settings patch is too large"),
+                "415": subagents::plain("The settings patch must be JSON"),
                 "503": {"description": "Personal settings are unavailable"}
             }
         }
@@ -260,7 +264,7 @@ fn settings_openapi() -> serde_json::Value {
 pub(crate) fn router(
     generation: CurrentGeneration,
     verifier: Verifier,
-    durable: Option<Arc<DurableStore>>,
+    stores: Stores,
     mail: MailRoom,
     (calls, children): (Arc<LiveCalls>, Arc<Children>),
 ) -> Router {
@@ -274,6 +278,7 @@ pub(crate) fn router(
             post(subagents::spawn),
         )
         .route(MAIL_PATH, get(mail::list))
+        .route(MAIL_WHO_PATH, post(mail::who::who))
         .route(&format!("{MAIL_READ_PATH}/{{id}}"), post(mail::read))
         .route(&format!("{MAIL_SEND_PATH}/{{agent}}"), post(mail::send))
         .route(
@@ -283,20 +288,29 @@ pub(crate) fn router(
         .with_state(Arc::new(Control {
             generation,
             verifier,
-            durable,
+            stores,
             mail,
             calls,
             children,
         }))
 }
 
+pub(crate) struct Stores {
+    pub(crate) durable: Option<Arc<DurableStore>>,
+    pub(crate) templates: Arc<FooterTemplates>,
+}
+
 struct Control {
     generation: CurrentGeneration,
     verifier: Verifier,
-    durable: Option<Arc<DurableStore>>,
+    stores: Stores,
     mail: MailRoom,
     calls: Arc<LiveCalls>,
     children: Arc<Children>,
+}
+
+fn text(status: StatusCode, body: String) -> Response {
+    (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
 }
 
 fn clock() -> Result<Duration, StatusCode> {

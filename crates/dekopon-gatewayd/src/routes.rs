@@ -49,6 +49,7 @@ pub(crate) struct BoundRoute {
     pub indicators: std::collections::BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
     pub follow: bool,
     pub wake_on_thumbs_up: bool,
+    pub mail_notices: crate::config::MailNotices,
     pub trigger: Option<crate::config::MessageTrigger>,
 }
 
@@ -97,8 +98,33 @@ impl BoundRoute {
         })
     }
 
+    pub(crate) fn lists(&self, event: GithubEvent) -> bool {
+        self.github_events
+            .as_ref()
+            .is_some_and(|events| events.contains(&event))
+    }
+
     pub(crate) fn supports_follow(&self, conversation: &Conversation) -> bool {
         self.follow && conversation.kind != dekopon_broker_protocol::ConversationKind::DirectMessage
+    }
+
+    pub(crate) fn session_thread<'a>(&self, conversation: &'a Conversation) -> Option<&'a str> {
+        let pooled = conversation.kind == ConversationKind::GroupDirectMessage
+            && self.claim_level() == Some(dekopon_broker_protocol::ConversationLevel::Channel);
+        conversation.thread.as_deref().filter(|_| !pooled)
+    }
+
+    pub(crate) fn session_key(&self, conversation: &Conversation) -> String {
+        let session = Conversation {
+            thread: self.session_thread(conversation).map(str::to_owned),
+            ..conversation.clone()
+        };
+        crate::follow::follow_key(
+            &self.transport,
+            self.agent.as_str(),
+            session.container.as_deref(),
+            &session.key(),
+        )
     }
 
     pub(crate) fn follow_key(&self, conversation: &Conversation) -> String {
@@ -124,9 +150,14 @@ pub(crate) struct RoutingTable {
     routes: Vec<BoundRoute>,
     pub(crate) models: BTreeMap<String, Arc<ModelConfig>>,
     guests: crate::proxy::Grants,
+    descriptions: BTreeMap<String, String>,
 }
 
 impl RoutingTable {
+    pub(crate) fn description(&self, agent: &AgentId) -> Option<&str> {
+        self.descriptions.get(agent.as_str()).map(String::as_str)
+    }
+
     pub(crate) fn routes(&self) -> &[BoundRoute] {
         &self.routes
     }
@@ -284,6 +315,7 @@ impl RoutingTable {
                 indicators: route.indicators.clone(),
                 follow: route.follow,
                 wake_on_thumbs_up: route.wake_on_thumbs_up,
+                mail_notices: config.agent_mail.notices,
                 trigger: route.trigger.clone(),
             });
         }
@@ -291,6 +323,10 @@ impl RoutingTable {
             routes,
             models: by_name,
             guests: crate::proxy::Grants::new(),
+            descriptions: catalog
+                .agents()
+                .map(|agent| (agent.metadata.name.clone(), agent.spec.description.clone()))
+                .collect(),
         };
         match crate::proxy::grants(config.proxy.as_ref(), &table) {
             Ok(guests) => table.guests = guests,
@@ -345,12 +381,7 @@ impl RoutingTable {
     ) -> Option<&BoundRoute> {
         self.find(transport, conversation, subject)
             .map(|(_, route)| route)
-            .filter(|route| {
-                route
-                    .github_events
-                    .as_ref()
-                    .is_some_and(|events| events.contains(&event))
-            })
+            .filter(|route| route.lists(event))
     }
 
     pub fn route(&self, message: &InboundMessage) -> Option<&BoundRoute> {

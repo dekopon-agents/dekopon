@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Read as _,
     net::{SocketAddr, TcpListener},
     path::Path,
@@ -18,13 +18,14 @@ use dekopon_broker_protocol::{
 use dekopon_capability::{HttpConstraints, HttpPathRule, SecretUseGrant};
 use dekopon_core::SecretSinkKind;
 use dekopon_http_host::{
-    AssertionIssuer, BoundCredential, BufferedHttpClient, Header, HttpHostCeilings,
+    AssertionIssuer, BoundCredential, BufferedHttpClient, ErrorCode, Header, HttpHostCeilings,
     LoopbackHttpsPin, Request,
 };
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    MapResolver, Minted, SecretMapError, SecretSource, SourceError, crc32c, load, load_with_bytes,
+    MapResolver, Minted, SecretMapError, SecretMapFile, SecretSource, SourceError, crc32c, load,
+    load_with_bytes,
     tests::{mock_json, resolver, write},
 };
 use crate::test_tls::{TestTls, TokenApi, response};
@@ -490,13 +491,20 @@ fn spawn_scope() -> Scope {
             thread: None,
         },
         invocation: "spawn".parse().unwrap(),
+        provider: None,
     }
 }
 
 #[tokio::test]
-async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_the_sent_body() {
+async fn each_signed_post_up_to_the_binding_count_carries_its_own_token_for_its_own_body() {
+    for (count, permitted) in [("", 1), ("\n        maxInjections: 3", 3)] {
+        assert_signed_posts(count, permitted).await;
+    }
+}
+
+async fn assert_signed_posts(count: &str, permitted: usize) {
     let tls = TestTls::new();
-    let api = TokenApi::serving(&tls, vec![response("200 OK", "{}")]);
+    let api = TokenApi::serving(&tls, vec![response("200 OK", "{}"); permitted + 1]);
     let address: SocketAddr = api
         .endpoint
         .strip_prefix("https://")
@@ -511,11 +519,13 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
     let jwks = key.with_extension("pem.json");
     write(&key, KEY).await;
     write(&jwks, published().1.to_string().as_bytes()).await;
-    write(
-        &map,
-        assertion_map(&key, &authority, "[POST]", SUBAGENTS_PREFIX).as_bytes(),
-    )
-    .await;
+    let config = assertion_map(
+        &key,
+        &authority,
+        &format!("[POST]{count}"),
+        SUBAGENTS_PREFIX,
+    );
+    write(&map, config.as_bytes()).await;
 
     let loaded = load_with_bytes(&map, crate::current_uid()).await.unwrap();
     let resolver = loaded.scheduled.resolver.unwrap();
@@ -528,17 +538,19 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
                 .unwrap(),
         )
     });
+    let file: SecretMapFile = serde_yaml::from_str(&config).unwrap();
     let grant = SecretUseGrant {
         secret: ASSERTION_DRN.parse().unwrap(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![authority.clone()],
         allowed_methods: vec!["POST".to_owned()],
         allowed_paths: vec![HttpPathRule::SegmentPrefix {
             path: "/v1/subagents".to_owned(),
         }],
         allow_query: false,
-        max_injections: 1,
+        max_injections: file.secrets[0].bindings[0].max_injections,
         binding_id: "spawn".to_owned(),
         map_revision: None,
     };
@@ -547,7 +559,7 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
         HttpConstraints {
             allowed_hosts: vec![authority.clone()],
             allowed_methods: vec!["POST".to_owned()],
-            max_requests: 1,
+            max_requests: 8,
             max_request_bytes: 4096,
             max_response_bytes: 4096,
             allow_plaintext_loopback: false,
@@ -567,46 +579,59 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
         Duration::from_secs(5),
     )
     .unwrap();
-    let body = r#"{"input":"summarize the thread"}"#;
-
-    let sent = client
-        .send(Request {
-            method: "POST".to_owned(),
-            uri: format!("{audience}/v1/subagents/kimi-k3.1-pro"),
-            headers: vec![Header {
-                name: "content-type".to_owned(),
-                value: b"application/json".to_vec(),
-            }],
-            body: body.as_bytes().to_vec(),
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(sent.status, 200);
-    let request = api.requests.recv_timeout(Duration::from_secs(5)).unwrap();
-    let request = std::str::from_utf8(&request).unwrap();
-    assert!(request.starts_with("POST /v1/subagents/kimi-k3.1-pro HTTP/1.1\r\n"));
-    let (headers, received) = request.split_once("\r\n\r\n").unwrap();
-    assert_eq!(received, body);
-    let token = headers
-        .lines()
-        .filter_map(|line| line.split_once(": "))
-        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-        .and_then(|(_, value)| value.strip_prefix("Bearer "))
-        .unwrap();
-    let proof = Verifier::new(
+    let mut post = async |body: &str| {
+        client
+            .send(Request {
+                method: "POST".to_owned(),
+                uri: format!("{audience}/v1/subagents/kimi-k3.1-pro"),
+                headers: vec![Header {
+                    name: "content-type".to_owned(),
+                    value: b"application/json".to_vec(),
+                }],
+                body: body.as_bytes().to_vec(),
+            })
+            .await
+    };
+    let verifier = Verifier::new(
         ASSERTION_ISSUER.to_owned(),
-        audience,
+        audience.clone(),
         PublishedKeys::new(Location::File(jwks), reqwest::Client::new()),
-    )
-    .verify_http(token, SPAWN_OPERATION, RequestBody::Sha256)
-    .await
-    .unwrap();
-    assert_eq!(proof.scope, spawn_scope());
-    assert_eq!(
-        proof.body_sha256,
-        Some(<[u8; 32]>::from(Sha256::digest(body)))
     );
+    let mut tokens = BTreeSet::new();
+
+    for index in 0..permitted {
+        let body = format!(r#"{{"input":"request {index}"}}"#);
+        assert_eq!(post(&body).await.unwrap().status, 200);
+        let request = api.requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request = std::str::from_utf8(&request).unwrap();
+        assert!(request.starts_with("POST /v1/subagents/kimi-k3.1-pro HTTP/1.1\r\n"));
+        let (headers, received) = request.split_once("\r\n\r\n").unwrap();
+        assert_eq!(received, body);
+        let token = headers
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, value)| value.strip_prefix("Bearer "))
+            .unwrap();
+        let proof = verifier
+            .verify_http(token, SPAWN_OPERATION, RequestBody::Sha256)
+            .await
+            .unwrap();
+        assert_eq!(proof.scope, spawn_scope());
+        assert_eq!(
+            proof.body_sha256,
+            Some(<[u8; 32]>::from(Sha256::digest(&body)))
+        );
+        assert!(tokens.insert(token.to_owned()), "request {index}");
+    }
+
+    let refused = post(r#"{"input":"one too many"}"#).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::HostCallLimit);
+    assert_eq!(
+        refused.message,
+        "the authorized secret injection limit is exhausted"
+    );
+    assert!(api.requests.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -636,7 +661,7 @@ async fn an_assertion_binding_outside_exact_get_or_patch_and_prefixed_post_is_re
             problems,
             [format!(
                 "{ASSERTION_DRN} binding #1 requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, \
-                 or one segment-prefix POST, with one httpBearer injection and no query"
+                 or one segment-prefix POST, with an httpBearer sink and no query"
             )],
             "{methods} on {paths}"
         );

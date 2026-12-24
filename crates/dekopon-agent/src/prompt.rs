@@ -13,12 +13,12 @@ use dekopon_config::Skill;
 use dekopon_model::error::InferenceError;
 use dekopon_model::model::{
     AudioFormat, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool, ModelToolCall,
-    assistant_message,
+    Spending, assistant_message,
 };
 use dekopon_model::{ModelText, TurnEvent, transcript::TranscriptSegments};
 use dekopon_model_token_governor::ModelUsage;
 use dekopon_shell::{Kept, ScriptOutcome, WholeOutput};
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -28,17 +28,20 @@ use crate::{
     meta::AgentConfigView,
     milliseconds,
     progress::{
-        CancelSource, FailureClass, ProgressEvent, ProgressSink, STREAMED_TEXT_BOUND_BYTES,
-        SessionOutcome,
+        CancelSource, FailureClass, ProgressEvent, ProgressNote, ProgressSink,
+        STREAMED_TEXT_BOUND_BYTES, SessionOutcome, StepCommand, StepOutcome,
     },
     skills::{self, SkillReads},
 };
 
 mod history;
+mod limit;
 mod notice;
 use crate::memory::{Outcome as RecordedOutcome, RecordBuilder};
 pub use dekopon_shell::Question;
 use dekopon_shell::Questions;
+use limit::{AtLimit, Closing};
+pub use limit::{Limit, line_under};
 pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource, ThreadReader};
 
 pub use crate::memory::{CapturedTurn, Item};
@@ -88,6 +91,10 @@ pub trait ScriptRuntime {
         false
     }
 
+    fn fs_put_available(&self) -> bool {
+        false
+    }
+
     fn authorize_host_action(&self, _capability: &str, _input: Value) -> bool {
         false
     }
@@ -105,6 +112,10 @@ pub trait ScriptRuntime {
     }
 
     fn command_word_help(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    fn builtin_help(&self) -> BTreeMap<&'static str, String> {
         BTreeMap::new()
     }
 }
@@ -177,6 +188,10 @@ pub trait CancellationProbe: Send + Sync {
     fn cancel_source(&self) -> Option<CancelSource> {
         None
     }
+
+    fn out_of_time(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub use crate::arrival::Shown;
@@ -198,6 +213,8 @@ pub trait ArrivalSource: Send + Sync {
     fn take(&self) -> Vec<Shown>;
 
     fn seal_or_take(&self) -> Handoff;
+
+    fn begin_last_call(&self) -> Vec<Shown>;
 
     fn seal(&self) -> Seal;
 }
@@ -272,6 +289,20 @@ impl<'a> MailboxLease<'a> {
         }
     }
 
+    fn begin_last_call(
+        &mut self,
+        messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
+        progress: Option<&dyn ProgressSink>,
+        model_turns: u32,
+    ) {
+        let steers = match self.mailbox {
+            Mailbox::Open(mailbox) => mailbox.begin_last_call(),
+            Mailbox::Absent | Mailbox::Closed(_) => Vec::new(),
+        };
+        self.stage(steers, messages, record, progress, model_turns);
+    }
+
     fn seal(&mut self) -> Seal {
         match self.mailbox {
             Mailbox::Open(mailbox) => {
@@ -329,6 +360,7 @@ pub enum ReplyDisposition {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PromptOutcome {
     pub answer: String,
+    pub limit: Option<Limit>,
     pub disposition: ReplyDisposition,
     pub model_turns: u32,
     pub script_calls: u32,
@@ -483,8 +515,10 @@ pub struct SessionInputs<'a> {
     progress: Option<Arc<dyn ProgressSink>>,
     reply_mode: ReplyMode<'a>,
     decline_offer: DeclineOffer,
+    at_limit: AtLimit,
     skills: &'a [Skill],
     progress_notes: bool,
+    step_words: bool,
     capture_cap: usize,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
@@ -521,8 +555,10 @@ impl<'a> SessionInputs<'a> {
             progress: None,
             reply_mode: ReplyMode::Required,
             decline_offer: DeclineOffer::OptionalTurns,
+            at_limit: AtLimit::Answer,
             skills: &[],
             progress_notes: false,
+            step_words: false,
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
             memory_tools: None,
             memory_notice: None,
@@ -588,6 +624,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_progress_notes(mut self) -> Self {
         self.progress_notes = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_step_words(mut self) -> Self {
+        self.step_words = true;
         self
     }
 
@@ -689,6 +731,12 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
+    pub const fn without_closing_answer(mut self) -> Self {
+        self.at_limit = AtLimit::Stop;
+        self
+    }
+
+    #[must_use]
     pub const fn with_decline_offer(mut self, offer: DeclineOffer) -> Self {
         self.decline_offer = offer;
         self
@@ -710,8 +758,10 @@ struct SessionExtensions<'a> {
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode<'a>,
     decline_offer: DeclineOffer,
+    at_limit: AtLimit,
     skills: &'a [Skill],
     progress_notes: bool,
+    step_words: bool,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     native_asset_bytes: usize,
 }
@@ -745,8 +795,10 @@ where
         progress,
         reply_mode,
         decline_offer,
+        at_limit,
         skills,
         progress_notes,
+        step_words,
         capture_cap,
         memory_tools,
         memory_notice,
@@ -842,8 +894,10 @@ where
             progress,
             reply_mode,
             decline_offer,
+            at_limit,
             skills,
             progress_notes,
+            step_words,
         },
     );
     (result, Some(record.finish()))
@@ -877,7 +931,10 @@ fn report_end(
     let Some(sink) = progress else {
         return;
     };
-    if let PromptError::Model(InferenceError::OverBudget(_)) = error {
+    if let PromptError::Model(InferenceError::OverBudget(_))
+    | PromptError::OutOfTokens(_)
+    | PromptError::OutOfTime { .. } = error
+    {
         return;
     }
     sink.emit(match FailureClass::of(error) {
@@ -944,14 +1001,28 @@ where
         progress,
         reply_mode,
         decline_offer,
+        at_limit,
         skills,
         progress_notes,
+        step_words,
         memory_tools,
         native_asset_bytes,
     } = extensions;
-    let mut script = script_tool(&runtime.command_words(), &runtime.command_word_help());
+    let mut script = script_tool(
+        &runtime.command_words(),
+        &runtime.command_word_help(),
+        &runtime.builtin_help(),
+    );
+    if runtime.fs_put_available() {
+        script
+            .description
+            .insert_str(SCRIPT_TOOL_DESCRIPTION.len(), KEEP_FILE_DESCRIPTION);
+    }
     if progress_notes {
         script.description.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
+    }
+    if step_words {
+        offer_step_words(&mut script);
     }
     let mut model_tools = vec![script, improvement::improvement_tool()];
     if agent_config.is_some() {
@@ -1006,15 +1077,46 @@ where
 
     let mut models = Vec::new();
     let mut completed_turns = 0;
+    let ran = |removals: u32| {
+        runtime
+            .capability_calls_used()
+            .saturating_sub(calls_before)
+            .saturating_add(removals)
+    };
+    let closing_options = options.clone().with_spending(Spending::PastLimit);
+    let mut closing: Option<Closing> = None;
+    let mut reached: Option<Closing> = None;
     loop {
-        if completed_turns == limits.max_steps {
-            return Err(PromptError::MaxSteps {
-                maximum: limits.max_steps,
-            });
+        if let Some(progress) = progress {
+            progress.tools_done();
+        }
+        if closing.is_none() && reached.is_none() {
+            if completed_turns == limits.max_steps {
+                reached = Some(Closing::at(Limit::Steps {
+                    maximum: limits.max_steps,
+                }));
+            } else if completed_turns > 0
+                && let Some(allowed) = cancellation.and_then(CancellationProbe::out_of_time)
+            {
+                reached = Some(Closing::at(Limit::Time { allowed }));
+            }
         }
         let model_turns = completed_turns + 1;
+        if let Some(now) = reached.take() {
+            match at_limit {
+                AtLimit::Stop => return Err(now.unanswered),
+                AtLimit::Answer => {}
+            }
+            lease.begin_last_call(&mut messages, record, progress, model_turns);
+            let may_decline = decline_offered && reply_mode.permits_decline(ran(removals));
+            messages.push(ModelMessage::user(now.limit.closing_note(may_decline)));
+            closing = Some(now);
+        }
         check_cancelled(cancellation)?;
-        lease.take(&mut messages, record, progress, model_turns);
+        // What arrives now runs as its own turn, because this one can no longer act on it.
+        if closing.is_none() {
+            lease.take(&mut messages, record, progress, model_turns);
+        }
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,
@@ -1026,7 +1128,7 @@ where
         emit(
             progress,
             ProgressEvent::ModelTurn {
-                turn: model_turns,
+                turn: model_turns.min(limits.max_steps),
                 of: limits.max_steps,
             },
         );
@@ -1042,7 +1144,16 @@ where
         }
         let completion = {
             let mut on_event = |event| stream.observe(event);
-            model.complete(&request_messages, &model_tools, options, &mut on_event)
+            model.complete(
+                &request_messages,
+                &model_tools,
+                if closing.is_some() {
+                    &closing_options
+                } else {
+                    options
+                },
+                &mut on_event,
+            )
         };
         drop(asset_request);
         let prepared: Vec<ModelMessage> = request_messages
@@ -1089,11 +1200,12 @@ where
         }
         transcribed = prepared;
         stream.record_on(&model_span);
-        let turn = match completion {
+        let mut turn = match completion {
             Ok(turn) => turn,
             Err(InferenceError::Cancelled) => {
-                let steered =
-                    lease.is_open() && !cancellation.is_some_and(CancellationProbe::is_cancelled);
+                let steered = closing.is_none()
+                    && lease.is_open()
+                    && !cancellation.is_some_and(CancellationProbe::is_cancelled);
                 tracing::info!(
                     target: "dekopon_agent::audit",
                     {
@@ -1145,7 +1257,14 @@ where
                     },
                     "accounting.model.turn"
                 );
-                return Err(InferenceError::OverBudget(refusal).into());
+                if completed_turns == 0 {
+                    return Err(InferenceError::OverBudget(refusal).into());
+                }
+                if let Some(closing) = closing {
+                    return Err(closing.unanswered);
+                }
+                reached = Some(Closing::at(Limit::Tokens(refusal)));
+                continue;
             }
             Err(error) => {
                 dekopon_core::error_event!(
@@ -1164,7 +1283,7 @@ where
                     },
                     "accounting.model.turn"
                 );
-                return Err(error.into());
+                return Err(closing.map_or_else(|| error.into(), |closing| closing.unanswered));
             }
         };
         completed_turns = model_turns;
@@ -1208,6 +1327,34 @@ where
             },
             "agent.model.answer"
         );
+        if closing.is_some() {
+            let may_decline = decline_offered && reply_mode.permits_decline(ran(removals));
+            turn.tool_calls.retain(|call| {
+                let refused = if call.function.name != DECLINE_REPLY_TOOL_NAME {
+                    "turn-closing"
+                } else if call.id.as_str().trim().is_empty() {
+                    PromptError::EmptyToolCallId.telemetry_kind()
+                } else {
+                    match decline_reply_argument(&call.function.name, &call.function.arguments) {
+                        Ok(()) if may_decline => return true,
+                        Ok(()) => "turn-closing",
+                        Err(error) => error.telemetry_kind(),
+                    }
+                };
+                tracing::info!(
+                    target: "dekopon_agent::audit",
+                    {
+                        audit.event = "agent.tool.rejected",
+                        model.turn = model_turns,
+                        gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
+                        error.type = refused,
+                        rejection.fed_back = false,
+                    },
+                    "agent.tool.rejected"
+                );
+                false
+            });
+        }
         let requested = u32::try_from(turn.tool_calls.len()).unwrap_or(u32::MAX);
         tool_calls = tool_calls.saturating_add(requested);
         emit(
@@ -1272,10 +1419,7 @@ where
                 rejections.answer(&mut messages, record, &turn.tool_calls, rejection)?;
                 continue;
             }
-            let capability_invocations = runtime.capability_calls_used();
-            let ran = capability_invocations
-                .saturating_sub(calls_before)
-                .saturating_add(removals);
+            let ran = ran(removals);
             if reply_mode.permits_decline(ran) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {
@@ -1302,10 +1446,11 @@ where
                 );
                 return Ok(PromptOutcome {
                     answer: String::new(),
+                    limit: None,
                     disposition: ReplyDisposition::Suppress,
                     model_turns,
                     script_calls,
-                    capability_invocations,
+                    capability_invocations: runtime.capability_calls_used(),
                     suggestions,
                 });
             }
@@ -1313,7 +1458,12 @@ where
             // Once a capability has run or memory was removed, the model cannot decline silently,
             // since silence could conceal that effect.
             if model_turns == limits.max_steps && ran > 0 {
-                return Err(PromptError::UnreportedCapabilityWork);
+                reached = Some(Closing {
+                    limit: Limit::Steps {
+                        maximum: limits.max_steps,
+                    },
+                    unanswered: PromptError::UnreportedCapabilityWork,
+                });
             }
             rejected_turns = 0;
             for call in &turn.tool_calls {
@@ -1387,7 +1537,7 @@ where
                 check_cancelled(cancellation)?;
                 heard.map_err(ToolRejection::from)
             } else if name == SCRIPT_TOOL_NAME {
-                let arguments = match script_argument(name, arguments) {
+                let mut arguments = match script_argument(name, arguments) {
                     Ok(arguments) => arguments,
                     Err(error) => {
                         let rejection =
@@ -1405,6 +1555,11 @@ where
                 let remaining = limits
                     .max_capability_calls
                     .saturating_sub(runtime.capability_calls_used());
+                let doing = if step_words {
+                    arguments.take_doing()
+                } else {
+                    None
+                };
                 let ignored_arguments = arguments.ignored_names();
                 let script = arguments.command;
                 let span = tracing::info_span!(
@@ -1429,6 +1584,13 @@ where
                         "agent.tool.script"
                     );
                     check_cancelled(cancellation)?;
+                    emit(
+                        progress,
+                        ProgressEvent::StepStarted {
+                            doing,
+                            command: StepCommand::of(&script),
+                        },
+                    );
                     let outcome = runtime.run_script(&script, arguments.participant.as_deref());
                     tracing::info!(
                         target: "dekopon_agent::audit",
@@ -1442,15 +1604,25 @@ where
                     );
                     outcome
                 };
-                check_cancelled(cancellation)?;
+                let stopped = check_cancelled(cancellation);
+                emit(
+                    progress,
+                    ProgressEvent::StepFinished {
+                        outcome: StepOutcome::of(outcome.exit_code, stopped.is_err()),
+                    },
+                );
                 script_calls = script_calls.saturating_add(1);
                 let mut outcome = outcome;
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
                 let text = if let Some(whole) = outcome.whole.take() {
-                    let kept = if whole.copy().is_some() {
-                        runtime.keep_output(&whole, arguments.participant.as_deref())
-                    } else {
+                    let kept = if whole.copy().is_none() {
                         Kept::Nowhere
+                    } else if stopped.is_err() {
+                        Kept::Failed {
+                            reason: "the turn was stopped".to_owned(),
+                        }
+                    } else {
+                        runtime.keep_output(&whole, arguments.participant.as_deref())
                     };
                     let (preview, receipt) = whole.settle(kept);
                     outcome.output = format!("{preview}\n{receipt}");
@@ -1461,6 +1633,7 @@ where
                     record.exchange(call, &text, exit);
                     text
                 };
+                stopped?;
                 messages.push(ModelMessage::tool(call.id.clone(), text));
                 continue;
             } else {
@@ -1509,7 +1682,7 @@ where
         if turn.tool_calls.is_empty() || asked.is_some() {
             rejected_turns = 0;
             check_cancelled(cancellation)?;
-            let seal = if model_turns < limits.max_steps {
+            let seal = if closing.is_none() && model_turns < limits.max_steps {
                 let seal = lease.seal_or_take(&mut messages, record, progress, model_turns);
                 let Some(seal) = seal else {
                     drop(questions.and_then(Questions::take));
@@ -1526,14 +1699,22 @@ where
             let answer = if let Some(text) = asked {
                 text
             } else {
-                turn.content
+                let answer = turn
+                    .content
                     .filter(|content| !content.trim().is_empty())
                     .or_else(|| {
                         reply_assets
                             .filter(|assets| assets.has_queued())
                             .map(|_| String::new())
-                    })
-                    .ok_or(PromptError::EmptyAnswer)?
+                    });
+                match answer {
+                    Some(answer) => answer,
+                    None => {
+                        return Err(
+                            closing.map_or(PromptError::EmptyAnswer, |closing| closing.unanswered)
+                        );
+                    }
+                }
             };
             emit(
                 progress,
@@ -1547,6 +1728,7 @@ where
             );
             return Ok(PromptOutcome {
                 answer,
+                limit: closing.map(|closing| closing.limit),
                 disposition: ReplyDisposition::Send,
                 model_turns,
                 script_calls,
@@ -1598,8 +1780,12 @@ impl<'a> TurnStream<'a> {
     fn observe(&mut self, event: TurnEvent) -> ControlFlow<()> {
         match event {
             TurnEvent::TextDelta(delta) => self.append(delta),
-            TurnEvent::RetryAnswered => emit(self.progress, ProgressEvent::RetryAnswered),
+            TurnEvent::RetryAnswered => {
+                self.discard_text();
+                emit(self.progress, ProgressEvent::RetryAnswered)
+            }
             TurnEvent::Retrying { deadline } => {
+                self.discard_text();
                 emit(self.progress, ProgressEvent::Retrying { deadline })
             }
         }
@@ -1611,6 +1797,11 @@ impl<'a> TurnStream<'a> {
         } else {
             ControlFlow::Continue(())
         }
+    }
+
+    fn discard_text(&mut self) {
+        self.text = ModelText::default();
+        self.chars = 0;
     }
 
     fn append(&mut self, delta: ModelText) {
@@ -1701,7 +1892,7 @@ fn reject_empty_tool_call(model_turn: u32, position: usize) {
 }
 
 const BAD_SCRIPT_ARGUMENTS_FEEDBACK: &str = "dekopon: bash requires a string argument named \
-    command holding the whole script, for example {\"command\":\"cap --list\"}. The optional `as` argument must be a string.";
+    command holding the whole script, for example {\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}. The optional `as` argument must be a string.";
 
 fn unknown_tool_feedback(tools: &[ModelTool]) -> String {
     let names = tools
@@ -1807,7 +1998,11 @@ impl<'a> Rejections<'a> {
     }
 }
 
-fn script_tool(command_words: &[String], help: &BTreeMap<String, String>) -> ModelTool {
+fn script_tool(
+    command_words: &[String],
+    help: &BTreeMap<String, String>,
+    builtins: &BTreeMap<&'static str, String>,
+) -> ModelTool {
     let mut description = SCRIPT_TOOL_DESCRIPTION.to_owned();
     if !command_words.is_empty() {
         let mut words = command_words.to_vec();
@@ -1835,6 +2030,9 @@ fn script_tool(command_words: &[String], help: &BTreeMap<String, String>) -> Mod
             description.push_str(&format!("\n\n--help for {named}:\n{page}"));
         }
     }
+    for (name, page) in builtins {
+        description.push_str(&format!("\n\n--help for `{name}`:\n{page}"));
+    }
     ModelTool {
         name: SCRIPT_TOOL_NAME.to_owned(),
         description,
@@ -1854,6 +2052,14 @@ fn script_tool(command_words: &[String], help: &BTreeMap<String, String>) -> Mod
             "additionalProperties": false
         }),
     }
+}
+
+fn offer_step_words(script: &mut ModelTool) {
+    script.description.push_str("\n\nThe person watches a card that lists each call of this tool. Set `doing` on every call: a few plain words, in their language, for what the call is for, not the command. For example `{\"doing\":\"Reading the pull request\",\"command\":\"gh pr view 12 -R o/r\"}`.");
+    script.parameters["properties"]["doing"] = json!({
+        "type": "string",
+        "description": "What this call is for, in a few plain words the person sees while it runs and after. At most 80 characters."
+    });
 }
 
 fn decline_reply_tool() -> ModelTool {
@@ -2393,10 +2599,16 @@ struct BashArguments {
     #[serde(default, rename = "as")]
     participant: Option<String>,
     #[serde(flatten)]
-    ignored: BTreeMap<String, IgnoredAny>,
+    ignored: BTreeMap<String, Value>,
 }
 
 impl BashArguments {
+    fn take_doing(&mut self) -> Option<ProgressNote> {
+        let doing = ProgressNote::new(self.ignored.get("doing")?.as_str()?)?;
+        self.ignored.remove("doing");
+        Some(doing)
+    }
+
     fn ignored_names(&self) -> Option<String> {
         if self.ignored.is_empty() {
             return None;
@@ -2427,29 +2639,32 @@ fn script_argument(tool: &str, arguments: &str) -> Result<BashArguments, PromptE
 }
 
 const SCRIPT_TOOL_DESCRIPTION: &str = "\
-Run one script in Dekopon's sandboxed shell. Call this tool with JSON arguments, for example \
-`{\"command\":\"cap --list\"}`; provider command words are not separate model \
-tools. Optional `as`: current participant handle in mapped channels; ignored on unmapped routes; default: asker. Returns the script's combined output followed by an \
-`[exit code: N]` trailer.
+Run one script in Dekopon's sandboxed shell. Pass JSON, for example \
+`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not separate \
+tools. Optional `as`: participant handle, ignored on unmapped routes; default: asker. Returns combined output, \
+then `[exit code: N]`.
 
 - `a & b & wait` runs slow, independent commands concurrently and prints what each wrote. \
 Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.
-- Run provider commands like `gh pr view 12`; their `--help` \
-pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. Report refusals. Grants cannot escalate.
+- Provider `--help` pages: below, or run `<word> --help`. \
+`cap --list` prints granted capability IDs. Report refusals. Grants cannot escalate.
 - Files: an unquoted `chat-asset:N` word hands that file to a command: \
 `asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
 Name and type come from the list, contents only from a read that succeeded. \
 Text commands read workspace paths: `head -n 40 PATH`.
-- Sandbox: no processes, host files, environment variables, network, `ls` or `cd`; \
-`case` supports unquoted globs (`*`, `?`, brackets); other patterns are literal unless `grep -E`/`sed -E`; JSON values. Everything unsupported fails \
+- Sandbox: no processes, host files, environment variables, network or `cd`; \
+`case` supports unquoted globs (`*`, `?`, brackets); patterns in `${x%y}` are literal; variables hold text. Everything unsupported fails \
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
 - Use output as evidence. Never guess what a command returned, accepts, or whether it \
 exists. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
-budget; 124 deadline; 126 authorization refused this use, do not retry; 127 not a command here or \
-not granted, do not guess more names. Variables are script-local.
-- Builtins: `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
+budget; 124 deadline; 126 refused: the message says what. The same command gets the same answer. 127 not a command here or \
+not granted, do not guess more names.
+- Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
 `sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
-Every builtin answers `--help`; there is no separate `help` builtin.";
+Every builtin answers `--help`; there is no separate `help` builtin.
+- Variables and `> NAME` files last one script.";
+
+const KEEP_FILE_DESCRIPTION: &str = " To keep a file for later scripts: `CMD | fs put NAME`.";
 
 #[derive(Debug, Error)]
 pub enum PromptError {
@@ -2506,8 +2721,12 @@ pub enum PromptError {
     UnreportedCapabilityWork,
     #[error("model returned neither tool calls nor a final answer")]
     EmptyAnswer,
+    #[error("{0}")]
+    OutOfTokens(dekopon_model_token_governor::Refusal),
     #[error("model did not produce a final answer within {maximum} turns")]
     MaxSteps { maximum: u32 },
+    #[error("model did not produce a final answer within {} seconds", allowed.as_secs())]
+    OutOfTime { allowed: Duration },
 }
 
 impl PromptError {
@@ -2535,7 +2754,9 @@ impl PromptError {
             Self::InvalidSuggestion { reason, .. } => reason,
             Self::UnreportedCapabilityWork => "unreported-capability-work",
             Self::EmptyAnswer => "empty-answer",
+            Self::OutOfTokens(_) => "over-budget",
             Self::MaxSteps { .. } => "max-steps",
+            Self::OutOfTime { .. } => "out-of-time",
         }
     }
 }
@@ -2548,10 +2769,12 @@ fn tool_calls_json(tool_calls: &[ModelToolCall]) -> String {
 #[path = "prompt"]
 mod tests {
     mod chat_actions;
+    mod closing;
+    mod script_files;
 
     use parking_lot::Mutex;
     use std::{
-        collections::{BTreeMap, VecDeque},
+        collections::{BTreeMap, BTreeSet, VecDeque},
         ops::ControlFlow,
         sync::{
             Arc,
@@ -3005,6 +3228,14 @@ mod tests {
             ProgressEvent::ToolFinished { word, outcome, .. } => {
                 format!("tool-finished {} {outcome:?}", word.as_str())
             }
+            ProgressEvent::StepStarted { doing, command } => {
+                format!(
+                    "step-started {:?} {:?}",
+                    doing.as_ref().map(crate::ProgressNote::as_str),
+                    command.as_ref().map(crate::StepCommand::as_str)
+                )
+            }
+            ProgressEvent::StepFinished { outcome } => format!("step-finished {}", outcome.label()),
             ProgressEvent::Attachment {
                 index,
                 media_type,
@@ -3111,6 +3342,10 @@ mod tests {
             } else {
                 Handoff::Steers(taken)
             }
+        }
+
+        fn begin_last_call(&self) -> Vec<Shown> {
+            Vec::new()
         }
 
         fn seal(&self) -> Seal {
@@ -3261,6 +3496,10 @@ mod tests {
                 } else {
                     Handoff::Steers(steers)
                 }
+            }
+
+            fn begin_last_call(&self) -> Vec<Shown> {
+                Vec::new()
             }
 
             fn seal(&self) -> Seal {
@@ -3560,6 +3799,8 @@ mod tests {
             vec![
                 "model-turn 1/4",
                 "answered 1 calls=1",
+                "step-started None Some(\"echo one\")",
+                "step-finished finished",
                 "model-turn 2/4",
                 "answered 2 calls=0",
                 "finished Answered turns=2 calls=1",
@@ -3630,6 +3871,51 @@ mod tests {
             ],
             "no completed answer was reported for the turn that was cut off"
         );
+    }
+
+    #[test]
+    fn an_interrupted_second_try_records_only_its_own_text() {
+        use dekopon_test_support::CaptureLayer;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        for abandoned in [
+            TurnEvent::Retrying {
+                deadline: tokio::time::Instant::now(),
+            },
+            TurnEvent::RetryAnswered,
+        ] {
+            let model =
+                TranscriptModel::new(&text_transcript(&["lost", "kept"]), answer("unexpected"));
+            model.events.lock().insert(1, abandoned);
+            let (sink, progress) = recording_sink();
+            let probe = StopsDuringTheTurn {
+                reads: AtomicUsize::new(0),
+                after: 3,
+            };
+            let capture = CaptureLayer::workspace();
+            let result = tracing::subscriber::with_default(
+                tracing_subscriber::registry().with(capture.clone()),
+                || {
+                    run_prompt_session(
+                        &model,
+                        &RecordingRuntime::new(0),
+                        SessionInputs::new("go", limits(2, 4))
+                            .with_cancellation(&probe)
+                            .with_progress(progress),
+                        &[],
+                    )
+                    .0
+                },
+            );
+            assert!(matches!(result, Err(PromptError::Cancelled)));
+            assert_eq!(sink.forwarded_chars(), [4, 4]);
+            let answers = capture.events_where(
+                "dekopon_agent::audit",
+                &[("audit.event", "agent.model.answer")],
+            );
+            assert_eq!(answers.len(), 1, "{answers:?}");
+            assert_eq!(answers[0].field("answer"), Some("kept"));
+        }
     }
 
     #[test]
@@ -3717,7 +4003,14 @@ mod tests {
         );
         assert_eq!(
             sink.labels(),
-            vec!["model-turn 1/1", "answered 1 calls=1", "failed StepBudget",]
+            vec![
+                "model-turn 1/1",
+                "answered 1 calls=1",
+                "step-started None Some(\"echo one\")",
+                "step-finished finished",
+                "model-turn 1/1",
+                "failed StepBudget",
+            ]
         );
     }
 
@@ -4713,6 +5006,7 @@ mod tests {
         let tool = script_tool(
             &["gh".to_owned(), "fly".to_owned(), "gh".to_owned()],
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         assert!(
             tool.description.contains("Command words: fly, gh."),
@@ -4732,7 +5026,11 @@ mod tests {
     fn script_tool_bakes_in_the_pages_it_was_given_after_the_word_listing() {
         let mut help = BTreeMap::new();
         help.insert("gh".to_owned(), "Usage: gh <command>".to_owned());
-        let tool = script_tool(&["gh".to_owned(), "fly".to_owned()], &help);
+        let tool = script_tool(
+            &["gh".to_owned(), "fly".to_owned()],
+            &help,
+            &BTreeMap::new(),
+        );
 
         let (listing, pages) = tool
             .description
@@ -4757,7 +5055,7 @@ mod tests {
                 "`ls` runs `fs ls`.\n\nUsage: fs ls [-l] <PATH>\n".to_owned(),
             ),
         ]);
-        let tool = script_tool(&["ls".to_owned(), "fs".to_owned()], &help);
+        let tool = script_tool(&["ls".to_owned(), "fs".to_owned()], &help, &BTreeMap::new());
 
         assert!(
             tool.description.contains("Command words: fs, ls."),
@@ -4782,7 +5080,7 @@ mod tests {
             ("openobserve".to_owned(), page),
         ]);
         let words = ["openobserve", "gh", "broker", "agent"].map(str::to_owned);
-        let tool = script_tool(&words, &help);
+        let tool = script_tool(&words, &help, &BTreeMap::new());
 
         assert_eq!(
             tool.description
@@ -4866,11 +5164,124 @@ mod tests {
                 .iter()
                 .find(|tool| tool.name == SCRIPT_TOOL_NAME)
                 .unwrap();
-            let mut expected = script_tool(&runtime.command_words(), &BTreeMap::new()).description;
+            let mut expected =
+                script_tool(&runtime.command_words(), &BTreeMap::new(), &BTreeMap::new())
+                    .description;
             if enabled {
                 expected.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
             }
             assert_eq!(script.description, expected);
+        }
+    }
+
+    fn offered_script_tool(inputs: SessionInputs<'_>) -> ModelTool {
+        let model = ScriptedModel::new([answer("done")]);
+        run_prompt_session(&model, &RecordingRuntime::new(0), inputs, &[])
+            .0
+            .unwrap();
+        let tools = model.observed_tools.lock();
+        tools[0]
+            .iter()
+            .find(|tool| tool.name == SCRIPT_TOOL_NAME)
+            .expect("bash tool offered")
+            .clone()
+    }
+
+    #[test]
+    fn the_shell_tool_asks_for_step_words_only_where_a_person_sees_them() {
+        let plain = offered_script_tool(SessionInputs::new("work", limits(1, 1)));
+        let words = RecordingRuntime::new(0).command_words();
+        let unchanged = script_tool(&words, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(plain.description, unchanged.description);
+        assert_eq!(plain.parameters, unchanged.parameters);
+
+        let offered =
+            offered_script_tool(SessionInputs::new("work", limits(1, 1)).with_step_words());
+        assert_eq!(offered.parameters["required"], json!(["command"]));
+        assert_eq!(
+            offered.parameters["properties"]["doing"]["type"],
+            json!("string")
+        );
+        let example = offered
+            .description
+            .split('`')
+            .find(|quoted| quoted.starts_with("{\"doing\""))
+            .expect("the description shows a whole call");
+        let mut call = script_argument(SCRIPT_TOOL_NAME, example).expect("the example is a call");
+        assert_eq!(
+            call.take_doing().unwrap().as_str(),
+            "Reading the pull request"
+        );
+        assert_eq!(call.command, "gh pr view 12 -R o/r");
+    }
+
+    #[test]
+    fn each_shell_call_is_one_step_with_its_words_and_its_end() {
+        let long = "word ".repeat(30);
+        let calls = [
+            (
+                json!({"doing": "Reading the <pull> request", "command": "a"}),
+                0,
+            ),
+            (json!({"doing": long, "command": "b"}), 1),
+            (json!({"doing": 7, "command": "c"}), 126),
+            (json!({"command": "d"}), 124),
+        ];
+        struct Exits(Mutex<VecDeque<u8>>);
+        impl ScriptRuntime for Exits {
+            fn run_script(&self, _: &str, _participant: Option<&str>) -> ScriptOutcome {
+                ScriptOutcome {
+                    exit_code: self.0.lock().pop_front().unwrap().into(),
+                    ..RecordingRuntime::new(0).run_script("", None)
+                }
+            }
+            fn capability_calls_used(&self) -> u32 {
+                0
+            }
+        }
+        for offered in [true, false] {
+            let model = ScriptedModel::new(
+                calls
+                    .iter()
+                    .map(|(arguments, _)| tool_call("c", SCRIPT_TOOL_NAME, arguments.clone()))
+                    .chain([answer("done")]),
+            );
+            let runtime = Exits(Mutex::new(calls.iter().map(|(_, exit)| *exit).collect()));
+            let (sink, progress) = recording_sink();
+            let mut inputs = SessionInputs::new("go", limits(5, 8)).with_progress(progress);
+            if offered {
+                inputs = inputs.with_step_words();
+            }
+            run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
+            let steps: Vec<_> = sink
+                .labels()
+                .into_iter()
+                .filter(|label| label.starts_with("step-"))
+                .collect();
+            let cut = format!("{}…", long[..100].trim_end());
+            let words = [
+                Some("Reading the pull request"),
+                Some(cut.as_str()),
+                None,
+                None,
+            ];
+            let ends = ["finished", "finished", "refused", "timed-out"];
+            let expected: Vec<_> = words
+                .into_iter()
+                .zip(["a", "b", "c", "d"])
+                .zip(ends)
+                .flat_map(|((words, command), end)| {
+                    [
+                        format!(
+                            "step-started {:?} {:?}",
+                            words.filter(|_| offered),
+                            Some(command)
+                        ),
+                        format!("step-finished {end}"),
+                    ]
+                })
+                .collect();
+            assert_eq!(steps, expected);
         }
     }
 
@@ -4921,7 +5332,25 @@ mod tests {
         assert!(words <= 300, "{words} words: cut before appending");
         assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
         assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
+        assert!(SCRIPT_TOOL_DESCRIPTION.contains("patterns in `${x%y}` are literal"));
         assert!(SCRIPT_TOOL_DESCRIPTION.contains("prints what each wrote. Files appear then."));
+    }
+
+    #[test]
+    fn the_builtin_list_names_every_text_command() {
+        let listed = SCRIPT_TOOL_DESCRIPTION
+            .split_once("- Builtins: ")
+            .and_then(|(_, rest)| rest.split_once(". "))
+            .map(|(list, _)| list.split(", ").flat_map(|names| names.split('/')))
+            .expect("the description still lists the builtins")
+            .map(|name| name.trim_matches('`'))
+            .collect::<BTreeSet<_>>();
+        // `progress` is described on its own, only in sessions that offer it.
+        let table = dekopon_shell::builtin_pages()
+            .map(|page| page.name)
+            .filter(|name| *name != "progress")
+            .collect::<BTreeSet<_>>();
+        assert_eq!(listed, table);
     }
 
     #[test]
@@ -5120,7 +5549,7 @@ mod tests {
             (ExitCode::TIMEOUT, "124 deadline"),
             (
                 ExitCode::DENIED,
-                "126 authorization refused this use, do not retry",
+                "126 refused: the message says what. The same command gets the same answer.",
             ),
             (
                 ExitCode::NOT_FOUND,
@@ -5178,7 +5607,7 @@ mod tests {
             dekopon_process::Limits::default(),
             dekopon_test_support::shell_threads(),
         )
-        .run("echo abc | grep '[0-9]'", &OutcomeCapabilities);
+        .run("echo abc | grep '[0-9'", &OutcomeCapabilities);
         assert_eq!(usage.exit_code, ExitCode::SYNTAX, "{usage:?}");
         let declined = dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
@@ -5239,7 +5668,7 @@ mod tests {
 
     #[test]
     fn unmapped_route_schema_describes_as_as_ignored() {
-        let tool = script_tool(&[], &BTreeMap::new());
+        let tool = script_tool(&[], &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(
             tool.parameters["properties"]["as"]["description"],
             "One authenticated participant handle from this turn (for example p2). Omit to use the asker. Applies only in mapped channels; ignored on unmapped routes."
@@ -5249,7 +5678,7 @@ mod tests {
 
     #[test]
     fn offers_exactly_one_scripting_tool() {
-        let tool = script_tool(&[], &BTreeMap::new());
+        let tool = script_tool(&[], &BTreeMap::new(), &BTreeMap::new());
 
         assert_eq!(tool.name, "bash");
         assert_eq!(tool.parameters["properties"]["command"]["type"], "string");
@@ -5262,7 +5691,11 @@ mod tests {
             .map(|(example, _)| example)
             .expect("bash tool call example");
         let arguments: serde_json::Value = serde_json::from_str(example).unwrap();
-        assert_eq!(arguments, json!({ "command": "cap --list" }));
+        assert_eq!(
+            arguments,
+            json!({ "command": "gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200" })
+        );
+        assert!(BAD_SCRIPT_ARGUMENTS_FEEDBACK.contains(example));
         assert!(!tool.description.contains("`script`"));
         assert_eq!(
             tool.description.matches("run `<word> --help`").count(),
@@ -5276,6 +5709,7 @@ mod tests {
             "capability invocation",
             "cap --describe",
             "curl",
+            "`ls`",
         ] {
             assert!(
                 !tool.description.contains(retired),
@@ -6613,7 +7047,7 @@ mod tests {
                 BAD_SCRIPT_ARGUMENTS_FEEDBACK,
                 BAD_SCRIPT_ARGUMENTS_FEEDBACK,
                 &unknown_tool_feedback(&[
-                    script_tool(&[], &BTreeMap::new()),
+                    script_tool(&[], &BTreeMap::new(), &BTreeMap::new()),
                     crate::improvement::improvement_tool(),
                 ]),
                 "ran 11 bytes\n[exit code: 0]",

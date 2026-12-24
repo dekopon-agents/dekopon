@@ -45,6 +45,7 @@ use tracing::Instrument as _;
 use wasmtime::component::{HasSelf, Linker};
 use wasmtime::{Engine, Store};
 
+mod allowance;
 pub mod asset;
 mod clock;
 mod cwasm;
@@ -66,16 +67,19 @@ mod stdio;
 mod stop;
 mod storage;
 mod test_component_memo;
+pub use allowance::{CallAllowance, OpenCall};
 use clock::ClockState;
 pub use dekopon_broker_protocol::{LeftWork, Streams, UpcallStdin, UpcallStreams, WorkPhase};
 pub use dekopon_http_host::{
-    HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
-    RequestRefusal, VmLogin, VmLoginRefusal, is_vm_exec_path, reachable_destination_settings,
-    vm_login_message,
+    AssertionScope, Header as HttpHeader, HostLogin, HostLogins, HttpHostCeilings,
+    HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, PolicyViolation,
+    Request as HttpRequest, RequestAuthorizer, RequestRefusal, RequestRules, SECRET_DENIED,
+    SECRET_UNBOUND, UnusableLogin, VmLogin, VmLoginRefusal, check_basic_secret, check_token_secret,
+    is_vm_exec_path, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
-    NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts, destinations_cover,
+    LoginsByHost, NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts, destinations_cover,
 };
 use http::{HttpCeilings, HttpState};
 pub use metadata::LoadedProviderMetadata;
@@ -88,7 +92,7 @@ pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
 };
-pub use storage::CommitHold;
+pub use stop::{ConversationClosed, WorkByHost};
 pub use test_component_memo::{TestComponentMemoization, enable_test_component_memoization};
 
 pub(crate) mod bindings {
@@ -137,7 +141,15 @@ impl HostCallRejection {
         use dekopon_provider_sdk::asset::AssetErrorCode;
         match self {
             Self::MonotonicOverflow | Self::RandomEntropy => true,
-            Self::Http(_) | Self::RandomTooLarge => false,
+            Self::Http(violation) => match violation {
+                dekopon_http_host::PolicyViolation::Login(_) => true,
+                dekopon_http_host::PolicyViolation::Denied(_)
+                | dekopon_http_host::PolicyViolation::RedirectRefused
+                | dekopon_http_host::PolicyViolation::HostCallLimit { .. }
+                | dekopon_http_host::PolicyViolation::InvalidHttpRequest
+                | dekopon_http_host::PolicyViolation::ByteLimit(_) => false,
+            },
+            Self::RandomTooLarge => false,
             Self::AssetCallRejected(rejection) => match rejection.code {
                 AssetErrorCode::Io | AssetErrorCode::Internal => true,
                 AssetErrorCode::UnknownReference
@@ -257,13 +269,6 @@ pub enum CompiledCacheMode {
     #[default]
     Reader,
     Publisher,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct HttpDestinationOptions<'a> {
-    pub plaintext_hosts: &'a PlaintextHosts,
-    pub extra_ca_bundles: &'a [Vec<u8>],
-    pub non_public_https: &'a [NonPublicHttpsAuthority],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -513,9 +518,9 @@ impl Runtime {
         signed_download::bindings::dekopon::http0_1_0::signed_download::add_to_linker::<
             _,
             HasSelf<_>,
-        >(&mut linker, |state| state)
+        >(&mut linker, StoreState::host_call)
         .map_err(|source| BrokerHostError::Linker { source })?;
-        bindings::Provider::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+        bindings::Provider::add_to_linker::<_, HasSelf<_>>(&mut linker, StoreState::host_call)
             .map_err(|source| BrokerHostError::Linker { source })?;
         asset::link_bounded_writer(&mut linker)
             .map_err(|source| BrokerHostError::Linker { source })?;
@@ -562,19 +567,23 @@ impl Runtime {
     fn store_with_fuel(
         &self,
         StoreProfile { provider, fuel }: StoreProfile<'_>,
-        http: HttpState,
+        mut http: HttpState,
         storage: storage::StorageState,
         clock: ClockState,
         settings: SettingsState,
     ) -> Result<Store<StoreState>, BrokerHostError> {
+        let limits = memory::MemoryLimiter::new(
+            self.limits.store_bounds(),
+            self.memory_budget.clone(),
+            provider,
+        );
+        if let Some(reserve) = limits.body_reserve() {
+            http.client.set_body_reserve(reserve);
+        }
         let mut store = Store::new(
             &self.engine,
             StoreState {
-                limits: memory::MemoryLimiter::new(
-                    self.limits.store_bounds(),
-                    self.memory_budget.clone(),
-                    provider,
-                ),
+                limits,
                 http,
                 storage,
                 clock,
@@ -635,6 +644,12 @@ struct InvocationFinalization {
 }
 
 impl StoreState {
+    // The component copies a returned body before it can call the host again, so the broker's copy is gone here.
+    fn host_call(&mut self) -> &mut Self {
+        self.limits.release_responses();
+        self
+    }
+
     fn finish_guest(self, derivable: Option<derivation::Derivable>) -> Box<InvocationFinalization> {
         let Self {
             mut assets,
@@ -785,7 +800,9 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
             bindings::dekopon::http1_1_0::client::HttpError,
         >,
     > {
-        Ok(self.http.send(request).await)
+        let response = self.http.send(request).await;
+        self.limits.check_responses()?;
+        Ok(response)
     }
 }
 struct CompiledComponent {
@@ -1319,8 +1336,7 @@ impl BrokerWasmProvider {
         input: &Value,
         constraints: &ExecutionConstraints,
         credential: Option<BoundCredential>,
-        slots: ChatSlotValues,
-        request_authorizer: Option<RequestAuthorizer>,
+        http: HttpInvocation,
         storage_transaction: Option<storage::Transaction>,
         mut assets: asset::AssetInputs,
         directory: Option<dekopon_http_host::asset::AssetDirectory>,
@@ -1364,6 +1380,8 @@ impl BrokerWasmProvider {
                     .cloned()
             });
         let derivable = match declared.reuse {
+            // The key covers the login a call was authorized with, which is not known yet here.
+            Reuse::Derived if http.logins.is_some() => None,
             Reuse::Derived => derivation::Derivable::for_invocation(
                 &derivation::Origin {
                     provider: self.manifest.id.as_str(),
@@ -1379,6 +1397,11 @@ impl BrokerWasmProvider {
         };
         let reused = derivable.as_ref().and_then(derivation::Derivable::retained);
 
+        let work_login = match (&http.logins, &constraints.secret_use) {
+            (Some(logins), _) => stop::WorkIdentity::ByHost(logins.work.clone()),
+            (None, Some(grant)) => stop::WorkIdentity::Bound(grant.secret.clone()),
+            (None, None) => stop::WorkIdentity::Anonymous,
+        };
         let operation_timeout = Duration::from_millis(constraints.timeout_ms);
         let mut ceilings = self.runtime.http_ceilings();
         if let Some(pin) = test_imports.and_then(|imports| imports.loopback_https_pin.as_ref()) {
@@ -1388,10 +1411,7 @@ impl BrokerWasmProvider {
             constraints.http.clone(),
             constraints.secret_use.clone(),
             credential,
-            HttpInvocation {
-                slots,
-                authorizer: request_authorizer,
-            },
+            http,
             ceilings,
             operation_timeout,
         ) {
@@ -1425,19 +1445,15 @@ impl BrokerWasmProvider {
             ),
             SettingsState::invoke(settings),
         )?;
-        let cancel = assets.cancel.take();
-        let hold = assets.hold.take();
+        let end = CallEnd {
+            peer_gone: assets.cancel.take(),
+            call: std::mem::take(&mut assets.call),
+        };
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
             spawn::SpawnState::invoke(assets.upcalls.take(), self.runtime.limits.max_input_bytes);
-        store.data_mut().stop = stop::StopState::invoke(
-            &self.manifest.capabilities,
-            constraints
-                .secret_use
-                .as_ref()
-                .map(|grant| grant.secret.clone()),
-        );
+        store.data_mut().stop = stop::StopState::invoke(&self.manifest.capabilities, work_login);
         store.data_mut().assets = asset::AssetState::invoke(
             assets,
             constraints.asset.clone().unwrap_or_default(),
@@ -1464,7 +1480,7 @@ impl BrokerWasmProvider {
                 reused,
                 constraints,
                 operation_timeout,
-                cancel,
+                end,
             )
             .await;
         executed = executed
@@ -1506,36 +1522,9 @@ impl BrokerWasmProvider {
             }),
             Err(error) => Err(error),
         };
-        let mut commit = executed.is_ok();
+        let commit = executed.is_ok();
         let usage = record_store_outcome(&mut store, initial_fuel);
         let mut data = store.into_data().finish_guest(derivable.filter(|_| commit));
-        if commit
-            && let Some(hold) = hold
-            && data.storage.holds_commits()
-        {
-            match dekopon_concurrency::wait(
-                "broker.held_commit",
-                hold.wait(usage, clock.remaining(operation_timeout, started)),
-            )
-            .await
-            {
-                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
-                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {
-                    commit = false;
-                }
-                storage::Settled::Gone => {
-                    commit = false;
-                    executed = Err(BrokerHostError::PeerDisconnected);
-                }
-                storage::Settled::Expired => {
-                    commit = false;
-                    executed = Err(BrokerHostError::Timeout {
-                        operation: format!("hold {capability}"),
-                        timeout_ms: constraints.timeout_ms,
-                    });
-                }
-            }
-        }
         if let Err(source) = data.storage.finish(commit).await {
             executed = Err(BrokerHostError::Storage { source });
         }
@@ -1544,6 +1533,7 @@ impl BrokerWasmProvider {
             Err(BrokerHostError::ProviderFailure { .. }) => "provider-error",
             Err(BrokerHostError::Timeout { .. }) => "timeout",
             Err(BrokerHostError::PeerDisconnected) => "peer-disconnected",
+            Err(BrokerHostError::BrokerStopping) => "broker-stopping",
             Err(BrokerHostError::MemoryBudgetExhausted { .. }) => "host-memory-budget",
             Err(error) if error.is_fuel_exhausted() => "fuel-exhausted",
             Err(BrokerHostError::Invoke { .. }) => "trap",
@@ -1583,7 +1573,7 @@ impl BrokerWasmProvider {
         reused: Option<&DerivedAsset>,
         constraints: &ExecutionConstraints,
         operation_timeout: Duration,
-        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        end: CallEnd,
     ) -> Result<u8, BrokerHostError> {
         let clock = store.data().stdio.clock.clone();
         let operation = async {
@@ -1627,17 +1617,9 @@ impl BrokerWasmProvider {
                       Timeout variant already names the operation and the budget it exceeded"
         )]
         let operation_result = tokio::select! {
+            biased;
             result = clock.run(operation_timeout, operation) => result,
-            () = async {
-                if let Some(signal) = cancel.as_mut() {
-                    loop {
-                        if *signal.borrow_and_update() { break; }
-                        if signal.changed().await.is_err() { std::future::pending::<()>().await; }
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => return Err(BrokerHostError::PeerDisconnected),
+            error = end.reached() => return Err(error),
         }
         .ok_or_else(|| BrokerHostError::Timeout {
             operation: format!("invoke {capability}"),
@@ -1681,6 +1663,30 @@ impl BrokerWasmProvider {
                 Ok(1)
             }
             Err(status) => Ok(status),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CallEnd {
+    peer_gone: Option<tokio::sync::watch::Receiver<bool>>,
+    call: OpenCall,
+}
+
+impl CallEnd {
+    async fn reached(mut self) -> BrokerHostError {
+        let peer_gone = async {
+            if let Some(signal) = self.peer_gone.as_mut()
+                && signal.wait_for(|gone| *gone).await.is_ok()
+            {
+                return;
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            biased;
+            () = peer_gone => BrokerHostError::PeerDisconnected,
+            () = self.call.spent() => BrokerHostError::BrokerStopping,
         }
     }
 }
@@ -2089,14 +2095,12 @@ impl BrokerProviderRegistry {
             })
     }
 
-    #[must_use]
-    pub fn host_limits(&self) -> &BrokerHostLimits {
+    fn runtime(&self) -> &Runtime {
         &self
             .providers
             .first()
             .expect("a registry is constructed with at least one provider")
             .runtime
-            .limits
     }
 
     pub fn set_assets(&mut self, directory: dekopon_http_host::asset::AssetDirectory) {
@@ -2104,17 +2108,8 @@ impl BrokerProviderRegistry {
     }
 
     #[must_use]
-    pub fn http_destination_options(&self) -> HttpDestinationOptions<'_> {
-        let runtime = &self
-            .providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime;
-        HttpDestinationOptions {
-            plaintext_hosts: &runtime.plaintext_hosts,
-            extra_ca_bundles: &runtime.extra_ca_bundles,
-            non_public_https: &runtime.non_public_https,
-        }
+    pub fn http_ceilings(&self) -> HttpHostCeilings {
+        self.runtime().http_ceilings()
     }
 
     #[must_use]
@@ -2169,11 +2164,7 @@ impl BrokerProviderRegistry {
         if constraints.storage.is_some() && self.storage.is_none() {
             return Err(BrokerHostError::StorageDisabled);
         }
-        let runtime = &self
-            .providers
-            .first()
-            .expect("a registry is constructed with at least one provider")
-            .runtime;
+        let runtime = self.runtime();
         validate_authorized_constraints(constraints, &runtime.limits)
     }
 
@@ -2222,8 +2213,7 @@ impl BrokerProviderRegistry {
             authorized,
             credential,
             storage_grant,
-            invocation.slots,
-            invocation.authorizer,
+            invocation,
             assets,
             test_imports,
         )
@@ -2245,8 +2235,10 @@ impl BrokerProviderRegistry {
             authorized,
             credential,
             None,
-            slots,
-            None,
+            HttpInvocation {
+                slots,
+                ..HttpInvocation::default()
+            },
             assets,
             test_imports,
         )
@@ -2263,8 +2255,7 @@ impl BrokerProviderRegistry {
         authorized: AuthorizedInvocation,
         credential: Option<BoundCredential>,
         storage_grant: Option<StorageGrant>,
-        slots: ChatSlotValues,
-        request_authorizer: Option<RequestAuthorizer>,
+        http: HttpInvocation,
         assets: asset::AssetInputs,
         test_imports: Option<&TestImports>,
     ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
@@ -2369,8 +2360,7 @@ impl BrokerProviderRegistry {
                 &proposal.input,
                 authorized.constraints(),
                 credential,
-                slots,
-                request_authorizer,
+                http,
                 storage_transaction,
                 assets,
                 test_imports
@@ -2604,6 +2594,8 @@ fn invalid_manifest(source: &Path, message: impl Into<String>) -> BrokerHostErro
 pub enum BrokerHostError {
     #[error("broker peer disconnected during invocation")]
     PeerDisconnected,
+    #[error("broker stopped before the invocation finished")]
+    BrokerStopping,
     #[error("over-budget: broker asset disk capacity exhausted")]
     AssetOverBudget,
     #[error("invalid invocation assets")]

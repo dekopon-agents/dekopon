@@ -7,6 +7,7 @@ struct FakeTransport {
     name: String,
     inbound: mpsc::Receiver<ServiceInput>,
     offline_until: Option<Instant>,
+    failures_left: u32,
     driver: Arc<RecordingDriver>,
 }
 
@@ -19,6 +20,7 @@ impl FakeTransport {
                 name: name.to_owned(),
                 inbound,
                 offline_until: None,
+                failures_left: 0,
                 driver: Arc::new(RecordingDriver::default()),
             },
         )
@@ -31,7 +33,13 @@ impl ChatTransport for FakeTransport {
     }
 
     fn connect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
-        Box::pin(async move { Ok(TransportIdentity::default()) })
+        Box::pin(async move {
+            if self.failures_left > 0 {
+                self.failures_left -= 1;
+                return Err(TransportError::Closed);
+            }
+            Ok(TransportIdentity::default())
+        })
     }
 
     fn reconnect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
@@ -67,7 +75,11 @@ impl ChatTransport for FakeTransport {
 async fn a_transport_reader_forwards_messages() {
     let (sender, transport) = FakeTransport::new("dev");
     let (routed, mut received) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
-    let reader = tokio::spawn(crate::read_transport(Box::new(transport), routed));
+    let reader = tokio::spawn(crate::read_transport(
+        Box::new(transport),
+        routed,
+        crate::StartRefusal::StopsGateway,
+    ));
 
     sender
         .try_send(Ok(message("first")))
@@ -89,7 +101,11 @@ async fn a_transport_reader_forwards_messages() {
 async fn a_reader_that_stops_because_the_daemon_stopped_is_not_a_dead_transport() {
     let (sender, transport) = FakeTransport::new("dev");
     let (routed, mut received) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
-    let reader = tokio::spawn(crate::read_transport(Box::new(transport), routed));
+    let reader = tokio::spawn(crate::read_transport(
+        Box::new(transport),
+        routed,
+        crate::StartRefusal::StopsGateway,
+    ));
 
     assert!(matches!(
         received.recv().await,
@@ -121,7 +137,6 @@ async fn losing_every_transport_ends_the_daemon_as_a_failure() {
         receiver,
         std::future::pending(),
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     )
     .await;
 
@@ -143,7 +158,6 @@ async fn a_requested_shutdown_ends_the_daemon_successfully() {
         receiver,
         std::future::ready(()),
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     )
     .await;
 
@@ -193,7 +207,6 @@ async fn fatal_transport_supervision_bounds_the_drain_of_a_parked_session() {
                 terminal = crate::supervise_transports(&mut readers, std::future::pending()).await;
             },
             Duration::from_millis(50),
-            crate::collection::Collector::new(&[], 4),
         ),
     )
     .await
@@ -265,9 +278,7 @@ async fn exercise_outage(
     people.try_send(Err(online)).expect("disconnected");
     for (index, remaining) in [4 * 3600, 60].into_iter().enumerate() {
         sleep_until(online - Duration::from_secs(remaining)).await;
-        let mut request = message("anyone there?");
-        request.transport = "peer".into();
-        others.try_send(Ok(request)).expect("sent");
+        others.try_send(to_peer("anyone there?")).expect("sent");
         wait_for_reply(healthy, index + 1).await;
     }
     sleep_until(online).await;
@@ -275,10 +286,11 @@ async fn exercise_outage(
     wait_for_reply(driver, 2).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_service_recovers_after_five_hours_while_a_peer_answers_and_a_revoked_service_stays_down()
-{
-    let (capture, _guard) = capture_spans();
+async fn serve_while(
+    transports: Vec<Box<dyn ChatTransport>>,
+    answers: &[&str],
+    asking: impl Future<Output = ()>,
+) {
     let directory = temporary();
     let mut config = document(directory.path());
     config["transports"].as_array_mut().unwrap().push(
@@ -294,29 +306,25 @@ async fn a_service_recovers_after_five_hours_while_a_peer_answers_and_a_revoked_
         stub_broker(directory.path(), listings(8, &["cli-probe.upper"])).await;
     let runner = runner(
         broker,
-        ModelScript::new(["before", "early", "late", "after"].map(answer)),
+        ModelScript::new(answers.iter().copied().map(answer)),
         4,
     );
-    let (people, dev) = FakeTransport::new("dev");
-    let (others, peer) = FakeTransport::new("peer");
-    let driver = Arc::clone(&dev.driver);
-    let healthy = Arc::clone(&peer.driver);
-    let drivers = Arc::new(BTreeMap::from([
-        (dev.name.clone(), dev.driver()),
-        (peer.name.clone(), peer.driver()),
-    ]));
+    let drivers = Arc::new(
+        transports
+            .iter()
+            .map(|transport| (transport.name().to_owned(), transport.driver()))
+            .collect::<BTreeMap<_, _>>(),
+    );
     let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
+    let refusal = crate::StartRefusal::for_services(transports.len());
     let mut readers = tokio::task::JoinSet::new();
-    for transport in [
-        Box::new(RevokedTransport) as Box<dyn ChatTransport>,
-        Box::new(dev),
-        Box::new(peer),
-    ] {
+    for transport in transports {
         readers.spawn(crate::read_transport(
             Box::new(crate::transport::recovery::RecoveringTransport::new(
                 transport,
             )),
             sender.clone(),
+            refusal,
         ));
     }
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -335,19 +343,105 @@ async fn a_service_recovers_after_five_hours_while_a_peer_answers_and_a_revoked_
             .await;
         },
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     );
     let asking = async {
-        exercise_outage(&people, &driver, &others, &healthy).await;
+        asking.await;
         stop.send(()).expect("still serving after the answer");
     };
     let (outcome, ()) = tokio::join!(serving, asking);
     assert!(matches!(outcome, crate::ServeOutcome::Shutdown));
-    terminal.expect("an outage does not fail the gateway");
+    terminal.expect("one service's trouble does not fail the gateway");
+    readers.shutdown().await;
+}
+
+fn to_peer(text: &str) -> ServiceInput {
+    let mut request = message(text);
+    request.transport = "peer".into();
+    Ok(request)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_recovers_after_five_hours_while_a_peer_answers_and_a_revoked_service_stays_down()
+{
+    let (capture, _guard) = capture_spans();
+    let (people, dev) = FakeTransport::new("dev");
+    let (others, peer) = FakeTransport::new("peer");
+    let driver = Arc::clone(&dev.driver);
+    let healthy = Arc::clone(&peer.driver);
+    serve_while(
+        vec![Box::new(RevokedTransport), Box::new(dev), Box::new(peer)],
+        &["before", "early", "late", "after"],
+        exercise_outage(&people, &driver, &others, &healthy),
+    )
+    .await;
     assert_eq!(healthy.replies(), ["early", "late"]);
     assert_eq!(driver.replies(), ["before", "after"]);
-    readers.shutdown().await;
     assert_outage_reports(&capture);
+}
+
+#[tokio::test]
+async fn a_service_refused_at_start_stays_down_while_a_healthy_one_answers() {
+    let (capture, _guard) = capture_spans();
+    let http = spawn_http_mock(|_, _| json!({"ok": false, "error": "invalid_auth"}));
+    let (others, peer) = FakeTransport::new("peer");
+    let healthy = Arc::clone(&peer.driver);
+    let down = || capture.events_where("dekopon_gatewayd", &[("event", "gateway_transport_down")]);
+    serve_while(
+        vec![Box::new(slack(&http.base)), Box::new(peer)],
+        &["still here"],
+        async {
+            timeout(Duration::from_secs(10), async {
+                while down().is_empty() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the refusal is reported");
+            others.try_send(to_peer("anyone there?")).expect("sent");
+            wait_for_reply(&healthy, 1).await;
+        },
+    )
+    .await;
+    assert_eq!(healthy.replies(), ["still here"]);
+    let down = down();
+    assert_eq!(down.len(), 1);
+    assert_eq!(down[0].field("transport"), Some("scientist-slack"));
+    assert_eq!(
+        down[0].field("error"),
+        Some("chat service returned an error: invalid_auth")
+    );
+    assert_eq!(http.calls().len(), 1, "a refused login is not retried");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_that_connects_after_eleven_failures_serves_beside_a_healthy_one() {
+    let (capture, _guard) = capture_spans();
+    let (people, mut dev) = FakeTransport::new("dev");
+    dev.failures_left = 11;
+    let (others, peer) = FakeTransport::new("peer");
+    let driver = Arc::clone(&dev.driver);
+    let healthy = Arc::clone(&peer.driver);
+    serve_while(
+        vec![Box::new(dev), Box::new(peer)],
+        &["meanwhile", "at last"],
+        async {
+            others.try_send(to_peer("anyone there?")).expect("sent");
+            wait_for_reply(&healthy, 1).await;
+            sleep(Duration::from_secs(330)).await;
+            people.try_send(Ok(message("and you?"))).expect("sent");
+            wait_for_reply(&driver, 1).await;
+        },
+    )
+    .await;
+    assert_eq!(healthy.replies(), ["meanwhile"]);
+    assert_eq!(driver.replies(), ["at last"]);
+    for event in ["gateway_transport_down", "gateway_transport_recovered"] {
+        let lines = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", event), ("transport", "dev")],
+        );
+        assert_eq!(lines.len(), 1, "{event}");
+    }
 }
 
 fn assert_outage_reports(capture: &dekopon_test_support::CaptureLayer) {

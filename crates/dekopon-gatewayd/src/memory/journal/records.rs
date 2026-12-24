@@ -23,7 +23,7 @@ use crate::memory::record::{
 const BUFFER: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Header {
     pub id: RecordId,
     pub next_record_id: NonZeroU64,
@@ -54,7 +54,7 @@ pub(crate) struct Header {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Span {
     pub item: u32,
     pub field: Field,
@@ -64,7 +64,6 @@ pub(crate) struct Span {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) enum Field {
     Instruction {
         original_bytes: u64,
@@ -211,25 +210,21 @@ impl Head {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HeaderLine<T = Header> {
     h: T,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SummaryLine {
     s: SlotLine,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PinEnvelope {
     p: PinLine,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ChoiceEnvelope {
     c: ChoiceLine,
 }
@@ -829,6 +824,7 @@ impl Journal {
     ) -> Result<Adopted, JournalError> {
         let mut retired = Vec::new();
         let _lock = self.lock.lock();
+        let mut assets = super::AssetSync::new(self);
         let mut adopted = Adopted::default();
         let mut spools = Vec::new();
         let mut requeued = Vec::new();
@@ -842,6 +838,7 @@ impl Journal {
         let path = self.path(into);
         let held = match self.record_snapshot(into, false) {
             Err(JournalError::Corrupt) => {
+                assets.changed.insert(into.to_owned());
                 super::reset_file(&path);
                 None
             }
@@ -878,6 +875,7 @@ impl Journal {
             return Ok(adopted);
         }
         let next_asset_id = order_room_rows(&mut rows)?;
+        assets.changed.insert(into.to_owned());
         let destination = held.as_ref().and_then(|snapshot| snapshot.records.last());
         let first = held
             .as_ref()
@@ -971,7 +969,7 @@ impl Journal {
             tasks: requeued,
         });
         if let Some((agent, _)) = into.split_once('/') {
-            self.enforce_agent_cap(agent, requeue, &mut retired)?;
+            self.enforce_agent_cap(agent, requeue, &mut assets, &mut retired)?;
         }
         Ok(adopted)
     }
@@ -1793,13 +1791,10 @@ mod boot_io;
 #[cfg(test)]
 pub(crate) mod tests;
 
-const LOADING_MARKER: &str = "loading.marker";
-
 #[derive(Default)]
 pub(crate) struct Boot {
     pub reset: u32,
     pub requeued: u32,
-    pub crashed_files: u32,
     pub overflowed: u32,
     pub tasks: Vec<crate::memory::engine::SlotTask>,
 }
@@ -1820,31 +1815,8 @@ impl Journal {
 
     #[cfg(test)]
     pub(crate) fn load_summary_tasks(&self, queue: NonZeroUsize) -> Result<Boot, JournalError> {
-        let mut boot = self.recover_crashed_load()?;
-        self.load_files(queue, &mut boot)?;
-        Ok(boot)
-    }
-
-    // A file whose load crashed the last boot goes before any rewrite reads it again.
-    pub(super) fn recover_crashed_load(&self) -> Result<Boot, JournalError> {
-        use std::fs;
-        let _lock = self.lock.lock();
         let mut boot = Boot::default();
-        let marker = self.dir.join(LOADING_MARKER);
-        if marker.exists() {
-            if fs::metadata(&marker)?.len() <= 4096 {
-                let previous = fs::read_to_string(&marker)?;
-                if valid_stem(&previous) {
-                    let path = self.path(&previous);
-                    if path.exists() {
-                        fs::remove_file(path)?;
-                        boot.reset = boot.reset.saturating_add(1);
-                    }
-                    boot.crashed_files = boot.crashed_files.saturating_add(1);
-                }
-            }
-            fs::remove_file(&marker)?;
-        }
+        self.load_files(queue, &mut boot)?;
         Ok(boot)
     }
 
@@ -1855,7 +1827,6 @@ impl Journal {
     ) -> Result<(), JournalError> {
         use std::fs;
         let _lock = self.lock.lock();
-        let marker = self.dir.join(LOADING_MARKER);
         let mut agents = fs::read_dir(&self.dir)?.collect::<Result<Vec<_>, _>>()?;
         agents.sort_by_key(std::fs::DirEntry::file_name);
         for agent in agents {
@@ -1886,31 +1857,15 @@ impl Journal {
                 if !valid_stem(&stem) {
                     continue;
                 }
-                let mut marker_file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&marker)?;
-                let marked = marker_file.write_all(stem.as_bytes());
-                drop(marker_file);
-                let loaded = marked
-                    .map_err(JournalError::from)
-                    .and_then(|()| self.record_snapshot(&stem, false));
-                let booted = match loaded {
-                    Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, boot),
-                    Ok(None) => Ok(()),
+                match self.record_snapshot(&stem, false) {
+                    Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, boot)?,
+                    Ok(None) => {}
                     Err(JournalError::Corrupt) => {
                         fs::remove_file(&path)?;
                         boot.reset = boot.reset.saturating_add(1);
-                        Ok(())
                     }
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = booted {
-                    fs::remove_file(&marker)?;
-                    return Err(error);
+                    Err(error) => return Err(error),
                 }
-                fs::remove_file(&marker)?;
             }
         }
         Ok(())
