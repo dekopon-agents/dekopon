@@ -502,7 +502,6 @@ async fn a_whatsapp_delivery_opens_its_trace_around_the_signature_check() {
 }
 
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one long test scenario")]
 async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixed_dispositions() {
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::SpanData;
@@ -528,12 +527,17 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
         "entry": [{"id": "123", "changes": [{"field": "messages", "value": {
             "messaging_product": "whatsapp", "metadata": {"phone_number_id": "456"},
             "contacts": [{"wa_id": "16034700182"}],
-            "messages": (0..9).map(|index| json!({
+            "messages": (0..3).map(|index| json!({
                 "id": format!("wamid.burst-{index}"), "from": "16034700182", "type": "image",
-                "image": {"id": format!("{}", index + 1), "mime_type": "image/png", "caption": format!("reference {index}")}
+                "image": {
+                    "id": format!("{}", index + 1),
+                    "mime_type": if index < 2 { "image/png" } else { "image/gif" },
+                    "caption": format!("reference {index}")
+                }
             })).collect::<Vec<_>>()
         }}]}]
-    })).unwrap();
+    }))
+    .unwrap();
     let response = post_signed(
         &reqwest::Client::new(),
         format!("http://{address}/wa"),
@@ -550,29 +554,20 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let (broker, _observed) =
         stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("Collected answer.")]);
+    let models = ModelScript::new([answer("One answer.")]);
     let runner = runner(broker, Arc::clone(&models), 4);
     let driver = Arc::new(RecordingDriver::default());
     let drivers = BTreeMap::from([("dev".into(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes)
-        .with_drivers(drivers)
-        .with_collector(burst_collector(None));
-    for _ in 0..9 {
+    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+    for _ in 0..3 {
         let input = next_message(&mut transport).await;
         dispatcher.dispatch(&[], input);
     }
     while let Some(result) = dispatcher.sessions.join_next().await {
         result.unwrap();
     }
-    assert_eq!(models.requests(), 0);
-    assert_eq!(driver.replies().len(), 1, "only the ninth input is refused");
-    let batch = dispatcher
-        .collector
-        .take_due(dispatcher.collector.deadline().unwrap())
-        .remove(0);
-    assert_eq!(batch.assets.len(), 8);
-    run_settled(runner, route(model_config()), batch, driver).await;
     assert_eq!(models.requests(), 1);
+    assert_eq!(driver.replies().len(), 2, "one answer and one refusal");
     drop(transport);
     provider.force_flush().unwrap();
     {
@@ -583,14 +578,12 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
                 .find(|item| item.key.as_str() == key)
                 .map(|item| item.value.to_string())
         };
-        let execution = spans
-            .iter()
-            .find(|span| span.name == "gateway.message")
-            .expect("exported execution");
-        assert_eq!(execution.links.links.len(), 8);
         let mut receipt_ids = std::collections::HashSet::new();
         let mut delivery_id = None;
-        for index in 0..9 {
+        for (index, outcome) in ["answered", "steered", "unsupported-message"]
+            .into_iter()
+            .enumerate()
+        {
             let id = format!("wamid.burst-{index}");
             let receipt = spans
                 .iter()
@@ -607,46 +600,48 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
                 *delivery_id.get_or_insert(receipt.parent_span_id),
                 receipt.parent_span_id
             );
-            assert_eq!(
-                receipt.span_context.trace_id(),
-                execution.span_context.trace_id()
-            );
-            assert_eq!(
-                execution
+            let executions: Vec<_> = spans
+                .iter()
+                .filter(|span| {
+                    span.name == "gateway.message"
+                        && span.parent_span_id == receipt.span_context.span_id()
+                })
+                .collect();
+            assert_eq!(executions.len(), usize::from(index < 2), "{id}");
+            for execution in executions {
+                assert_eq!(
+                    execution.span_context.trace_id(),
+                    receipt.span_context.trace_id()
+                );
+                let links: Vec<_> = execution
                     .links
                     .links
                     .iter()
-                    .any(|link| link.span_context == receipt.span_context),
-                index < 8
-            );
-            if index == 0 {
-                assert_eq!(execution.parent_span_id, receipt.span_context.span_id());
+                    .map(|link| link.span_context.span_id())
+                    .collect();
+                assert_eq!(links, [receipt.span_context.span_id()], "{id}");
             }
-            let outcomes: Vec<_> = receipt
-                .events
-                .events
-                .iter()
+            let recorded = |key: &'static str, value: &'static str| {
+                receipt.events.events.iter().filter(move |event| {
+                    event
+                        .attributes
+                        .iter()
+                        .any(|item| item.key.as_str() == key && item.value.to_string() == value)
+                })
+            };
+            let outcomes: Vec<_> = recorded("event", "gateway_input_disposition")
                 .flat_map(|event| &event.attributes)
                 .filter(|item| item.key.as_str() == "outcome")
                 .map(|item| item.value.to_string())
                 .collect();
-            assert_eq!(
-                outcomes,
-                [if index < 8 { "answered" } else { "batch-limit" }],
-                "{id}"
-            );
-            assert!(
-                receipt
-                    .events
-                    .events
-                    .iter()
-                    .any(|event| event
-                        .attributes
-                        .iter()
-                        .any(|item| item.key.as_str() == "audit.event"
-                            && item.value.to_string() == "gateway.message.received")),
-                "original input event for {id}"
-            );
+            assert_eq!(outcomes, [outcome], "{id}");
+            if index == 2 {
+                assert_eq!(
+                    recorded("audit.event", "gateway.message.received").count(),
+                    1,
+                    "original input event for {id}"
+                );
+            }
         }
         let delivery = spans
             .iter()

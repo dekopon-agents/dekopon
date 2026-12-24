@@ -55,7 +55,6 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
             stopped.await.expect("shutdown sender stays alive");
         },
         Duration::from_secs(2),
-        crate::collection::Collector::new(&[], 4),
     ));
 
     let original = transport.next().await.expect("the forward message");

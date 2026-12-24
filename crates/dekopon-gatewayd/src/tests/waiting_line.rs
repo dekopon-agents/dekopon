@@ -198,9 +198,7 @@ async fn a_gateway_that_does_not_reply_when_busy_ends_a_wait_silently() {
     let route = route(model_config());
     let _held = fill(&runner);
     let (waiting, refused) = (signing_driver(), signing_driver());
-    let mut collected = sent("second", "two");
-    collected.constituents = vec![collected.receive_span.clone()];
-    let second = start(&runner, &route, collected, &waiting);
+    let second = start(&runner, &route, sent("second", "two"), &waiting);
     waiting.status_object().unwrap().wait_for_calls(1).await;
     start(&runner, &route, sent("third", "three"), &refused)
         .await
@@ -421,7 +419,6 @@ impl Served {
                 receiver,
                 async { stopped.await.unwrap() },
                 Duration::from_secs(5),
-                crate::collection::Collector::new(&[], 4),
             )
             .with_current_subscriber(),
         );
@@ -1127,10 +1124,9 @@ async fn a_plain_stop_in_a_fresh_slack_thread_reaches_the_request_that_waits() {
             )])),
         );
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
         let mut pending = crate::follow::Debounce::default();
         let asked = next_message(&mut transport).await;
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, asked.clone());
+        gateway.dispatch(&mut sessions, &mut pending, asked.clone());
         assert!(runner.gate.has_waiting(&asked));
 
         let other = next_message(&mut transport).await;
@@ -1140,14 +1136,14 @@ async fn a_plain_stop_in_a_fresh_slack_thread_reaches_the_request_that_waits() {
             "ordinary talk is still dropped"
         );
         assert_eq!(other.addressed, Some(false));
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, other);
+        gateway.dispatch(&mut sessions, &mut pending, other);
         assert!(
             runner.gate.has_waiting(&asked),
             "only its sender may stop it"
         );
 
         let stop = next_message(&mut transport).await;
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, stop);
+        gateway.dispatch(&mut sessions, &mut pending, stop);
         assert!(!runner.gate.has_waiting(&asked));
         drop(held);
         while let Some(session) = sessions.join_next().await {
@@ -1185,7 +1181,6 @@ async fn a_message_whose_trigger_a_reload_removed_leaves_the_line_without_a_turn
     let mut sessions = tokio::task::JoinSet::new();
     gateway.dispatch(
         &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
         &mut crate::follow::Debounce::default(),
         linked.clone(),
     );

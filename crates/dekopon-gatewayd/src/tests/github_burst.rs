@@ -766,7 +766,6 @@ async fn a_dispatcher_ignored_delivery_keeps_its_receipt_trace() {
                     stopped.await.unwrap();
                 },
                 Duration::from_secs(1),
-                crate::collection::Collector::new(&[], 4),
             )
             .await;
         receipt

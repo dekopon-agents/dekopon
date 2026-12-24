@@ -185,7 +185,6 @@ impl SessionGate {
                     assets: Vec::new(),
                     earlier: Vec::new(),
                     waiting: None,
-                    constituents: Vec::new(),
                     receive_span: tracing::Span::none(),
                     tracking: Tracking::default(),
                     ..message.clone()

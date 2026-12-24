@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    collection::Collector,
     follow::{FollowHome, FollowTable, FollowTicket, LEAVE},
     gateway::{CurrentGeneration, Gateway},
 };
@@ -805,12 +804,7 @@ fn start_gateway(
         Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), driver)])),
     );
     let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
-    let task = tokio::spawn(gateway.serve(
-        receiver,
-        std::future::pending(),
-        TIMEOUT,
-        Collector::new(&[], 4),
-    ));
+    let task = tokio::spawn(gateway.serve(receiver, std::future::pending(), TIMEOUT));
     (sender, task)
 }
 

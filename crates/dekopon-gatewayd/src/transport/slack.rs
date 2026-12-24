@@ -985,8 +985,6 @@ impl SlackTransport {
             }),
             receive_span: received.clone(),
             received_at: room_received_at.unwrap_or_else(tokio::time::Instant::now),
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking,
@@ -1043,7 +1041,7 @@ impl SlackTransport {
         let Some(forward) = forward_attachment(message) else {
             return LateEvent::Held;
         };
-        // A late forward skips the collector, so the message's combined files are bounded here as
+        // A late forward never reaches dispatch, so the message's combined files are bounded here as
         // an on-time forward's would be.
         if record.files + forward["files"].as_array().map_or(0, Vec::len) > MAX_ATTACHMENTS {
             crate::collection::disposition(received, "input-limit");
@@ -1076,8 +1074,6 @@ impl SlackTransport {
             liveness: late.liveness,
             receive_span: received.clone(),
             received_at: tokio::time::Instant::now(),
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),
@@ -4223,8 +4219,8 @@ fn user_mentions(raw: &str) -> impl Iterator<Item = &str> {
 }
 
 fn mentions_another_user(raw: &str, bot: Option<&str>) -> bool {
-    let body = if let Some((body, footer)) = raw.trim_end().rsplit_once('\n')
-        && let Some(mention) = footer.strip_prefix("*Sent using* <@")
+    let body = if let Some((body, mention)) = raw.trim_end().rsplit_once("*Sent using* <@")
+        && body.ends_with(char::is_whitespace)
         && let Some(inner) = mention.strip_suffix('>')
         && !inner.contains(['<', '>'])
     {
@@ -9306,6 +9302,14 @@ mod driver_tests {
             ("ask <@UAPP>\n*Sent using* <@UAPP|connector>", None),
             ("done\n*Sent using* <@UAPP|connector> <@UOTHER>", None),
             ("*Sent using* <@UOTHER|other>\nplease review", None),
+            ("done *Sent using* <@UAPP>", Some((false, true))),
+            (
+                "first line\nsecond line. *Sent using* <@UAPP>",
+                Some((false, true)),
+            ),
+            ("thanks <@UOTHER> *Sent using* <@UAPP>", None),
+            ("done *Sent using* <@UAPP> <@UOTHER>", None),
+            ("done*Sent using* <@UAPP>", None),
         ];
         for (index, (text, expected)) in rows.into_iter().enumerate() {
             let event = json!({

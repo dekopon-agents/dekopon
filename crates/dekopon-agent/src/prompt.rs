@@ -91,6 +91,10 @@ pub trait ScriptRuntime {
         false
     }
 
+    fn fs_put_available(&self) -> bool {
+        false
+    }
+
     fn authorize_host_action(&self, _capability: &str, _input: Value) -> bool {
         false
     }
@@ -983,6 +987,11 @@ where
         &runtime.command_word_help(),
         &runtime.builtin_help(),
     );
+    if runtime.fs_put_available() {
+        script
+            .description
+            .insert_str(SCRIPT_TOOL_DESCRIPTION.len(), KEEP_FILE_DESCRIPTION);
+    }
     if progress_notes {
         script.description.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
     }
@@ -2560,14 +2569,14 @@ fn script_argument(tool: &str, arguments: &str) -> Result<BashArguments, PromptE
 }
 
 const SCRIPT_TOOL_DESCRIPTION: &str = "\
-Run one script in Dekopon's sandboxed shell. Call it with JSON arguments, for example \
-`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not separate model \
+Run one script in Dekopon's sandboxed shell. Pass JSON, for example \
+`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not separate \
 tools. Optional `as`: participant handle, ignored on unmapped routes; default: asker. Returns combined output, \
 then `[exit code: N]`.
 
 - `a & b & wait` runs slow, independent commands concurrently and prints what each wrote. \
 Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.
-- Provider `--help` pages are below, or run `<word> --help`. \
+- Provider `--help` pages: below, or run `<word> --help`. \
 `cap --list` prints granted capability IDs. Report refusals. Grants cannot escalate.
 - Files: an unquoted `chat-asset:N` word hands that file to a command: \
 `asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
@@ -2579,10 +2588,13 @@ loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
 - Use output as evidence. Never guess what a command returned, accepts, or whether it \
 exists. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
 budget; 124 deadline; 126 refused: the message says what. The same command gets the same answer. 127 not a command here or \
-not granted, do not guess more names. Variables are script-local.
+not granted, do not guess more names.
 - Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
 `sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
-Every builtin answers `--help`; there is no separate `help` builtin.";
+Every builtin answers `--help`; there is no separate `help` builtin.
+- Variables and `> NAME` files last one script.";
+
+const KEEP_FILE_DESCRIPTION: &str = " To keep a file for later scripts: `CMD | fs put NAME`.";
 
 #[derive(Debug, Error)]
 pub enum PromptError {
@@ -2685,6 +2697,7 @@ fn tool_calls_json(tool_calls: &[ModelToolCall]) -> String {
 mod tests {
     mod chat_actions;
     mod closing;
+    mod script_files;
 
     use parking_lot::Mutex;
     use std::{

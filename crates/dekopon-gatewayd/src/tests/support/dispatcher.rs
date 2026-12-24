@@ -13,13 +13,12 @@ pub(crate) async fn serve<F>(
     receiver: dekopon_concurrency::Receiver<TransportEvent>,
     shutdown: F,
     grace: Duration,
-    collector: crate::collection::Collector,
 ) -> crate::ServeOutcome
 where
     F: std::future::Future<Output = ()> + Send,
 {
     crate::gateway::Gateway::new(runner, routes, identities, drivers, stop_words)
-        .serve(receiver, shutdown, grace, collector)
+        .serve(receiver, shutdown, grace)
         .await
 }
 
@@ -29,7 +28,6 @@ pub(crate) struct Dispatcher<'a> {
     pub(crate) identities: BTreeMap<String, TransportIdentity>,
     pub(crate) drivers: BTreeMap<String, Arc<dyn ChatDriver>>,
     pub(crate) sessions: tokio::task::JoinSet<()>,
-    pub(crate) collector: crate::collection::Collector,
     pub(crate) pending: crate::follow::Debounce,
 }
 
@@ -41,7 +39,6 @@ impl<'a> Dispatcher<'a> {
             identities: BTreeMap::new(),
             drivers: BTreeMap::new(),
             sessions: tokio::task::JoinSet::new(),
-            collector: crate::collection::Collector::new(&[], 4),
             pending: crate::follow::Debounce::default(),
         }
     }
@@ -59,11 +56,6 @@ impl<'a> Dispatcher<'a> {
         self
     }
 
-    pub(crate) fn with_collector(mut self, collector: crate::collection::Collector) -> Self {
-        self.collector = collector;
-        self
-    }
-
     fn gateway(&self, stop_words: &[String]) -> crate::gateway::Gateway {
         crate::gateway::Gateway::new(
             Arc::clone(self.runner),
@@ -75,20 +67,13 @@ impl<'a> Dispatcher<'a> {
     }
 
     pub(crate) fn press_stop(&mut self, request: &crate::transport::CancelRequest) {
-        self.gateway(NO_STOP_WORDS).stop_by_button(
-            &mut self.sessions,
-            &mut self.collector,
-            request,
-        );
+        self.gateway(NO_STOP_WORDS)
+            .stop_by_button(&mut self.sessions, request);
     }
 
     pub(crate) fn dispatch(&mut self, stop_words: &[String], message: InboundMessage) {
-        self.gateway(stop_words).dispatch(
-            &mut self.sessions,
-            &mut self.collector,
-            &mut self.pending,
-            message,
-        );
+        self.gateway(stop_words)
+            .dispatch(&mut self.sessions, &mut self.pending, message);
     }
 }
 
@@ -133,4 +118,16 @@ pub(crate) async fn next_message(transport: &mut dyn ChatTransport) -> InboundMe
         .expect("a message arrives before the test gives up")
         .expect("a routable event");
     expect_message(event)
+}
+
+// The paused clock advances by itself when the runtime idles, so the bound is on the wall clock.
+pub(crate) async fn yield_until(what: &str, mut reached: impl FnMut() -> bool) {
+    let bound = std::time::Instant::now() + Duration::from_secs(60);
+    while !reached() {
+        assert!(
+            std::time::Instant::now() < bound,
+            "gave up waiting until {what}"
+        );
+        tokio::task::yield_now().await;
+    }
 }
