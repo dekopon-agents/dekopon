@@ -122,7 +122,7 @@ async fn fixture_on(
                 vec![],
             ));
         }
-        if matches!(request.request, BrokerRequest::PrepareGeneration { .. }) {
+        if matches!(request.request, BrokerRequest::ObserveGeneration) {
             return Some((
                 ResponseEnvelope {
                     api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
@@ -1273,7 +1273,7 @@ async fn a_reload_that_wants_only_failed_runs_applies_to_the_next_delivery() {
     assert_eq!(fixture.broker.recorded().len(), 1);
     fixture.doc["routes"][0]["githubRunsWithoutPullRequest"] = json!("failed");
     write_config(fixture._directory.path(), &fixture.doc);
-    reconcile_to_prepare(&mut fixture.gateway, &mut fixture.broker).await;
+    reconcile_to_observe(&mut fixture.gateway, &mut fixture.broker).await;
     assert!(!is_delivered(&mut fixture, "after", "workflow_run", &passed).await);
     assert_eq!(models.requests(), 1);
 }

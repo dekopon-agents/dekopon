@@ -295,8 +295,7 @@ impl RoutingTable {
                 model_class: agent.spec.model_class.clone(),
                 instructions: match (&config.system_instructions, &agent.spec.instructions) {
                     (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
-                    (Some(shared), None) => Some(shared.clone()),
-                    (None, agent) => agent.clone(),
+                    (shared, agent) => shared.as_ref().or(agent.as_ref()).cloned(),
                 },
                 private_prompt_overrides: config.private_prompt_overrides,
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
