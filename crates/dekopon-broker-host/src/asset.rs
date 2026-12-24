@@ -66,7 +66,6 @@ pub struct AssetInputs {
     pub upcalls: Option<
         dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
     >,
-    pub hold: Option<crate::CommitHold>,
 }
 
 #[derive(Debug, Default)]

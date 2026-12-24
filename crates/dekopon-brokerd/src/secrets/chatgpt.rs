@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use dekopon_broker::{PushedToken, SecretMaterial, TokenTarget};
+use dekopon_broker::{LoginFailure, PushedToken, SecretMaterial, TokenTarget};
 use dekopon_core::{FileTier, SecretDrn, error_chain, read_trusted_file};
 use dekopon_model_auth::chatgpt::{
     ChatGptAuthStatus, ChatGptError, CredentialFile, RefreshClient, RefreshOutcome,
@@ -198,25 +198,33 @@ impl ChatGptSubscription {
         reason = "ChatGptError is foreign; every variant not named is a permanent local fault"
     )]
     fn classify(&self, error: &ChatGptError) -> RefreshError {
-        let (permanent, category) = match error {
+        let (category, transient) = match error {
             ChatGptError::TokenRefused { status, code, .. } => {
                 if code
                     .as_deref()
                     .is_some_and(|code| REAUTHORIZATION_CODES.contains(&code))
                 {
-                    (true, "reauthorization-required")
+                    ("reauthorization-required", None)
                 } else if (500..600).contains(status) {
-                    (false, "token-endpoint-unavailable")
+                    ("token-endpoint-unavailable", Some(LoginFailure::Unanswered))
                 } else {
-                    (false, "token-endpoint-rejected")
+                    ("token-endpoint-rejected", Some(LoginFailure::Refused))
                 }
             }
-            ChatGptError::RefreshTask(_) => (false, "refresh-task"),
-            ChatGptError::Request(_) => (false, "transport"),
-            ChatGptError::Protocol(_) => (false, "token-endpoint-protocol"),
-            _ => (true, "credential-unusable"),
+            ChatGptError::RefreshTask(_) => ("refresh-task", Some(LoginFailure::Permanent)),
+            ChatGptError::Request(_) => ("transport", Some(LoginFailure::Unanswered)),
+            ChatGptError::Protocol(_) => ("token-endpoint-protocol", Some(LoginFailure::Permanent)),
+            _ => ("credential-unusable", None),
         };
-        if permanent {
+        if let Some(failure) = transient {
+            dekopon_core::warn_event!(
+                event: "broker_chatgpt_credential_refresh_failed",
+                class: category,
+                error: error,
+                credential = %self.drn
+            );
+            RefreshError::Unavailable { category, failure }
+        } else {
             dekopon_core::error_event!(
                 event: "broker_chatgpt_credential_reauth_required",
                 class: category,
@@ -226,14 +234,6 @@ impl ChatGptSubscription {
                 remedy = "dekopon-gatewayd auth chatgpt login --auth-file"
             );
             RefreshError::ReauthorizationRequired
-        } else {
-            dekopon_core::warn_event!(
-                event: "broker_chatgpt_credential_refresh_failed",
-                class: category,
-                error: error,
-                credential = %self.drn
-            );
-            RefreshError::Unavailable { category }
         }
     }
 }

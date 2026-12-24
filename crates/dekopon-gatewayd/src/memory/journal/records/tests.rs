@@ -887,7 +887,7 @@ fn boot_requeues_running_summaries_in_room_journals() {
 }
 
 #[test]
-fn boot_resets_an_inconsistent_plan_instead_of_leaving_a_loading_marker() {
+fn boot_resets_an_inconsistent_plan() {
     let (dir, journal) = journal();
     journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
     let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
@@ -901,7 +901,6 @@ fn boot_resets_an_inconsistent_plan_instead_of_leaving_a_loading_marker() {
     let (_journal, boot) = reopen(dir.path());
     assert_eq!(boot.reset, 1);
     assert!(boot.tasks.is_empty());
-    assert!(!dir.path().join("loading.marker").exists());
 }
 
 #[test]

@@ -78,9 +78,7 @@ impl SecretResolver for ProfileResolver {
         if secret.as_str() == RUNNER {
             Ok(SecretMaterial::new(self.runner.as_bytes().to_vec()))
         } else {
-            Err(SecretResolutionError {
-                category: "missing",
-            })
+            Err(SecretResolutionError::permanent("missing"))
         }
     }
 
@@ -89,9 +87,10 @@ impl SecretResolver for ProfileResolver {
         profile: &SecretDrn,
     ) -> Result<EgressProfileMaterial, SecretResolutionError> {
         self.pushes.fetch_add(1, Ordering::SeqCst);
-        let token = self.tokens.get(profile).ok_or(SecretResolutionError {
-            category: "missing",
-        })?;
+        let token = self
+            .tokens
+            .get(profile)
+            .ok_or(SecretResolutionError::permanent("missing"))?;
         Ok(material(token))
     }
 }
@@ -183,6 +182,7 @@ fn runner_binding(authority: &str) -> SecretUseBinding {
         capabilities: [capability()].into(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![authority.to_owned()],
         allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
         allowed_paths: vec![HttpPathRule::SegmentPrefix {
@@ -417,7 +417,7 @@ async fn every_vm_call_under_an_egress_profile_carries_the_push() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_oversized_push_is_refused_naming_the_profile() {
+async fn an_oversized_push_is_refused_and_only_the_log_names_the_profile() {
     let profile: SecretDrn = PROFILE.parse().expect("profile DRN");
     let oversized = EgressPush {
         profile: profile.clone(),
@@ -433,6 +433,9 @@ async fn an_oversized_push_is_refused_naming_the_profile() {
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, generated_token("oversized").repeat(600))]);
     let broker = vm_broker(&authority, resolver).await;
+    let captured = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
     let (result, _) = invoke(
         &broker,
         "vm-oversized",
@@ -448,9 +451,16 @@ async fn an_oversized_push_is_refused_naming_the_profile() {
         .result
         .detail
         .as_ref()
-        .expect("the failure names its profile");
-    assert_eq!(detail.code, "egress-push-too-large");
-    assert!(detail.message.contains(PROFILE), "{detail}");
+        .expect("the failure says whether to retry");
+    assert_eq!(
+        detail.message,
+        "This login needs the operator. Trying again won't help."
+    );
+    let failures = captured.events_where(
+        "dekopon_broker",
+        &[("event", "broker_egress_push_failed"), ("profile", PROFILE)],
+    );
+    assert_eq!(failures.len(), 1, "{}", captured.text());
     assert!(
         runner.recorded().is_empty(),
         "no request reached the runner"

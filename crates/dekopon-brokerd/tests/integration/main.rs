@@ -12,4 +12,5 @@ mod ipc_process;
 mod probe;
 mod provider_skills;
 mod registry_ca_bundle;
+mod secrets;
 mod server;
