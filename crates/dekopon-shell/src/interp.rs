@@ -2282,19 +2282,6 @@ impl<'a> Evaluator<'a> {
     fn start_job(&mut self, background: &Background) -> Result<ExitCode, FatalError> {
         let local = Arc::clone(&self.jobs.local);
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
-        if control.requires_authorization()
-            && !crate::authorize_host_action(
-                self.invoker,
-                control.start_capability(),
-                serde_json::json!({}),
-                self.budget.tree(),
-            )
-        {
-            self.write_line(
-                "Starting background jobs is not authorized. Run the command without `&`.",
-            );
-            return Ok(ExitCode::FAILURE);
-        }
         let files = Arc::default();
         let completion = crate::JobCompletion::default();
         let started = control
