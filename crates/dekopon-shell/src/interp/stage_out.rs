@@ -65,6 +65,7 @@ impl<'a> WriteTarget<'a> {
                     buffers: &mut evaluator.buffers,
                     charges: &mut evaluator.buffer_charges,
                     shared_charges: &mut evaluator.shared_charges,
+                    written: &mut evaluator.jobs.written,
                 },
             },
         )
@@ -465,6 +466,7 @@ impl StageOut {
                         buffers: evaluator.storage.buffers,
                         charges: evaluator.storage.charges,
                         shared_charges: evaluator.storage.shared_charges,
+                        written: evaluator.storage.written,
                     },
                     name,
                     bytes,

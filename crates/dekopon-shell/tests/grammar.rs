@@ -41,6 +41,9 @@ mod arrays;
 #[path = "grammar/captures.rs"]
 mod captures;
 
+#[path = "grammar/pipe_files.rs"]
+mod pipe_files;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
@@ -4164,7 +4167,7 @@ fn non_final_assignments_are_isolated_and_the_last_stage_keeps_its_scope() {
         ("x=outer; { x=inner; echo ok; } | cat; echo $x", "ok\nouter"),
         ("x=o; f() { x=i; echo ok; }; f|cat; echo $x", "ok\no"),
         ("x=outer; echo inner | { read x; }; echo $x", "inner"),
-        ("echo o > b; { echo i > b; cat b; }|cat; cat b", "i\no"),
+        ("echo o > b; { echo i > b; cat b; }|cat; cat b", "i\ni"),
     ] {
         assert_eq!(output(script), expected);
     }

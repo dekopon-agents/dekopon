@@ -377,7 +377,36 @@ impl JobSeed {
     }
 }
 
-type Files = BTreeMap<String, (crate::interp::CapturedBytes, dekopon_process::RetainedBytes)>;
+#[derive(Clone, Copy)]
+pub(crate) enum Written {
+    Created,
+    Collected,
+    Changed,
+}
+
+impl Written {
+    pub(crate) const fn by_the_command_itself(self) -> bool {
+        match self {
+            Self::Created | Self::Changed => true,
+            Self::Collected => false,
+        }
+    }
+
+    pub(crate) const fn outranks_earlier_commands(self) -> bool {
+        match self {
+            Self::Changed => true,
+            Self::Created | Self::Collected => false,
+        }
+    }
+}
+
+pub(crate) struct ReturnedFile {
+    pub(crate) written: Written,
+    pub(crate) bytes: crate::interp::CapturedBytes,
+    pub(crate) charge: dekopon_process::RetainedBytes,
+}
+
+pub(crate) type Files = BTreeMap<String, ReturnedFile>;
 pub(crate) type ReturnedFiles = std::sync::OnceLock<Result<Files, LimitExceeded>>;
 
 pub(crate) struct Started {
@@ -416,6 +445,7 @@ pub(crate) struct ScriptJobs {
     pub(crate) ready: Vec<Waited>,
     pub(crate) at_join: Option<Vec<Waited>>,
     pub(crate) forwarded: Option<Vec<Waited>>,
-    pub(crate) written: BTreeSet<String>,
+    pub(crate) written: BTreeMap<String, Written>,
+    pub(crate) last_command_wrote: BTreeSet<String>,
     pub(crate) published: BTreeMap<String, JobId>,
 }
