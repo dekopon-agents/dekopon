@@ -1,4 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use dekopon_concurrency::Mutex;
 use dekopon_telemetry::TraceContextParts;
@@ -7,10 +14,38 @@ use serde_json::Value;
 use tokio::{runtime::Handle, task::JoinSet, time::Instant};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
-use super::{LIVENESS_REQUEST_TIMEOUT, Tracked, check_ok, request, retry_after};
+use super::{
+    LIVENESS_REQUEST_TIMEOUT, PROGRESS_MIN_EDIT_INTERVAL, Tracked, check_ok, request, retry_after,
+};
 use crate::transport::{TransportError, request_failed};
 
 const MAX_SECOND_TRIES: usize = 64;
+// Slack allows one app about 50 edits a minute in a workspace; this shares out 40.
+const EDIT_SHARE: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+pub(super) struct WorkingCards(Arc<AtomicU32>);
+
+impl WorkingCards {
+    pub(super) fn join(&self) -> WorkingCard {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        WorkingCard(Arc::clone(&self.0))
+    }
+}
+
+pub(crate) struct WorkingCard(Arc<AtomicU32>);
+
+impl WorkingCard {
+    pub(crate) fn pace(&self) -> Duration {
+        (EDIT_SHARE * self.0.load(Ordering::Relaxed)).max(PROGRESS_MIN_EDIT_INTERVAL)
+    }
+}
+
+impl Drop for WorkingCard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub(super) struct Pauses(Mutex<HashMap<String, Instant>>);
 
@@ -26,9 +61,12 @@ impl Pauses {
 
     pub(super) fn begin(&self, method: &str, refused: &request::Answer) {
         let wait = retry_after(refused.headers());
+        let asked = Instant::now() + wait;
         self.0
             .lock()
-            .insert(method.to_owned(), Instant::now() + wait);
+            .entry(method.to_owned())
+            .and_modify(|until| *until = asked.max(*until))
+            .or_insert(asked);
         refused.span().in_scope(|| {
             dekopon_core::warn_event!(
                 event: "gateway_slack_cooldown_started",
@@ -139,12 +177,13 @@ impl Removals {
         Self(Mutex::new("slack.removals", JoinSet::new()))
     }
 
-    pub(super) async fn remove(
+    pub(super) async fn call(
         &self,
         pauses: &Arc<Pauses>,
         method: &'static str,
         request: RequestBuilder,
         mark: Option<Mark>,
+        again: Again,
     ) -> Result<(), TransportError> {
         let mut first = FirstTry {
             removals: self,
@@ -157,11 +196,11 @@ impl Removals {
                 trace: dekopon_telemetry::current_trace_context(),
             }),
         };
-        let removed = pauses.call(method, request).await;
-        if !removed.as_ref().is_err_and(worth_a_second_try) {
+        let called = pauses.call(method, request).await;
+        if !called.as_ref().is_err_and(|error| again.after(error)) {
             first.second = None;
         }
-        removed.map(|_| ())
+        called.map(|_| ())
     }
 
     fn spawn(&self, second: SecondTry, runtime: &Handle) {
@@ -183,6 +222,21 @@ impl Removals {
             return;
         }
         tasks.spawn_on(second.run().with_current_subscriber(), runtime);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Again {
+    AfterThrottleOrTimeout,
+    AfterAnyRefusal,
+}
+
+impl Again {
+    fn after(self, error: &TransportError) -> bool {
+        match self {
+            Self::AfterThrottleOrTimeout => worth_a_second_try(error),
+            Self::AfterAnyRefusal => !already_gone(error),
+        }
     }
 }
 

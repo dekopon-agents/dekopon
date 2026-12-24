@@ -263,14 +263,15 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
         .await;
         let prompt = models.prompt(index);
         let (role, content) = &prompt[0];
-        assert_eq!(role, "system");
         if let Some(expected) = expected {
+            assert_eq!(role, "system");
             assert!(content.contains(expected), "request {index}: {content}");
         }
-        assert!(!content.contains(excluded), "request {index}: {content}");
         assert!(
-            content.contains("[gateway: 4 steps and 8 capability calls per message.]"),
-            "runtime guidance missing from {content}"
+            prompt
+                .iter()
+                .all(|(_, content)| !content.contains(excluded)),
+            "request {index}: {prompt:?}"
         );
     }
     let pins: i64 = store
@@ -295,7 +296,7 @@ async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_tur
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let _broker = BrokerFixture::scripted(root.path(), |request, _| {
-        let response = if matches!(request.request, BrokerRequest::PrepareGeneration { .. }) {
+        let response = if matches!(request.request, BrokerRequest::ObserveGeneration) {
             ResponseEnvelope {
                 api_version: ProtocolVersion::V1Alpha2,
                 response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),

@@ -10,8 +10,7 @@ use crate::secrets::signed_jwt_tests::{KEY, published};
 use dekopon_broker::{Broker, InvocationRequest};
 use dekopon_broker_protocol::gateway_control::jwks::{Location, PublishedKeys};
 use dekopon_broker_protocol::{
-    Attestation, ChatScopeClaim, ChatTransportKind, Conversation, ConversationKind,
-    GenerationOutcome, Trigger,
+    Attestation, ChatScopeClaim, ChatTransportKind, Conversation, ConversationKind, Trigger,
     gateway_control::{
         INSPECT_OPERATION, INSPECT_PATH, RequestBody, SETTINGS_PATCH_OPERATION, SETTINGS_PATH,
         Verifier,
@@ -163,13 +162,9 @@ async fn assert_policy_reload(operation: Operation) {
         &root.join("policies.cedar"),
         format!("{policy}\n@id(\"deny-operation\") forbid(principal, action == Dekopon::Action::\"{}\", resource);\n", operation.capability).as_bytes(),
     );
-    let (next_digest, prepared) =
-        crate::tests::digest_outcome(owner.prepare(&old_digest, uid).await);
-    assert_eq!(prepared, GenerationOutcome::Prepared);
-    assert_eq!(
-        owner.commit(&next_digest, uid).outcome,
-        GenerationOutcome::Applied
-    );
+    let (next_digest, outcome) = crate::tests::reloaded(&owner).await;
+    assert_eq!(outcome, crate::tests::Reload::Applied);
+    assert_ne!(next_digest, old_digest);
 
     let fresh = inspect(
         Arc::clone(&owner.active().ready.broker),

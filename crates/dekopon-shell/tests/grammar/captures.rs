@@ -41,6 +41,10 @@ fn a_variable_keeps_the_text_jq_printed() {
             "probe args 7",
         ),
         (
+            r#"x='["a b","c"]'; echo "$x" | jq -rc '.[]' | while IFS= read -r item; do probe args "$item"; done"#,
+            r#"for item in 'a b' c; do probe args "$item"; done"#,
+        ),
+        (
             r#"x=$(echo '{"b": 1, "a": 2}'); probe args "$(echo "$x" | jq .b)""#,
             "probe args 1",
         ),
@@ -73,13 +77,94 @@ fn a_capture_holds_what_the_command_prints() {
 #[test]
 fn a_subscript_on_a_plain_variable_is_arithmetic_as_in_bash() {
     for script in [
-        r#"x='[7,8]'; probe args "${x[0]}" "${x[name]}" "[${x[1]}]" "${#x[0]}" "${#x[1]}""#,
-        r#"x='{"name":"v"}'; probe args "${x[name]}" "${x["name"]}" "${x[1-1]}""#,
+        r#"x='[7,8]'; probe args "${x[0]}" "[${x[1]}]" "${#x[0]}" "${#x[1]}""#,
+        r#"x='{"name":"v"}'; probe args "${x[1-1]}""#,
+        r#"x=abc; i=0; probe args "${x[i]}" "${x[$i]}" "${#x[i]}"; i=; probe args "${x[i]}"; x[i]=z; probe args "$x""#,
+        r#"unset x; probe args "[${x[name]}]" "${#x[name]}" "${x[name]:-other}""#,
+        r#"a=(p q); probe args "${a[name]}" "${#a[name]}"; a[name]=z; probe args "${a[@]}""#,
+        r#"x=abc; i='0 && name'; probe args "${x[$i]}"; x=([name]=v); probe args "${x[@]}""#,
+        r#"unset x; x[name]=v; probe args "${x[@]}""#,
         r#"x=abc; name=1; probe args "[${x[name]}]" "${x[name]:-unset}" "${x[name-1]}""#,
         r#"x=abc; probe args "${x[@]}" "${x[*]}" "${#x[@]}" "${#x[*]}""#,
         r#"x=; probe args "${x[@]}" "${#x[@]}"; unset x; probe args "${x[@]}" "${#x[@]}" "${x[0]}""#,
     ] {
         compare(script);
+    }
+}
+
+#[test]
+fn an_unset_name_in_an_index_on_text_stops_the_script() {
+    const READ: &str = r#"x[isDraft]: x holds text, not an array, and isDraft isn't set, so this would give all of x. To read a JSON field: echo "$x" | jq -r .isDraft"#;
+    const WRITE: &str = r#"x[isDraft]: x holds text, not an array, and isDraft isn't set, so this would change all of x. To set a JSON field: x=$(echo "$x" | jq '.isDraft = "value"')"#;
+    for (command, refusal) in [
+        ("if [[ ${x[isDraft]} == true ]]; then exit 0; fi", READ),
+        (r#"probe args "${x["isDraft"]}""#, READ),
+        (r#"probe args "${#x[isDraft]}""#, READ),
+        (r#"probe args "${x[isDraft]:-other}""#, READ),
+        (
+            r#"f() { local x=$x; probe args "${x[isDraft]}"; }; f"#,
+            READ,
+        ),
+        (r#"x=; probe args "${x[isDraft]}""#, READ),
+        ("x[isDraft]=v", WRITE),
+        ("x[isDraft]+=v", WRITE),
+        (
+            r#"hop=isDraft; probe args "${x[hop]}""#,
+            r#"x[hop]: x holds text, not an array, and isDraft isn't set, so this would give all of x. To read a JSON field: echo "$x" | jq -r .hop"#,
+        ),
+        (
+            r#"probe args "${x[created-at]}""#,
+            r#"x[created-at]: x holds text, not an array, and created isn't set. To read a JSON field: echo "$x" | jq -r '.["created-at"]'"#,
+        ),
+        (
+            "x[created-at]=v",
+            r#"x[created-at]: x holds text, not an array, and created isn't set. To set a JSON field: x=$(echo "$x" | jq '.["created-at"] = "value"')"#,
+        ),
+    ] {
+        let script = format!("x=$(echo '{{\"isDraft\":true}}')\n{command}\necho after");
+        let fixture = Fixture::default();
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(&script, &fixture);
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::FAILURE,
+            "{command}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.output,
+            format!("dekopon-shell: {refusal}"),
+            "{command}"
+        );
+        assert!(fixture.calls.lock().is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn the_text_index_refusal_recommends_commands_that_run() {
+    super::worker();
+    let text = r#"x='{"created-at":"noon","isDraft":true}'"#;
+    for (index, read, set) in [
+        (
+            "isDraft",
+            "true",
+            r#"{"created-at":"noon","isDraft":"value"}"#,
+        ),
+        (
+            "created-at",
+            "noon",
+            r#"{"created-at":"value","isDraft":true}"#,
+        ),
+    ] {
+        let advice = |command: &str| {
+            let refusal = output(&format!("{text}; {command}"));
+            let (_, advice) = refusal
+                .split_once(" a JSON field: ")
+                .expect("advice in the refusal");
+            advice.to_owned()
+        };
+        let reading = advice(&format!("echo \"${{x[{index}]}}\""));
+        assert_eq!(output(&format!("{text}; {reading}")), read);
+        let setting = advice(&format!("x[{index}]=v"));
+        assert_eq!(output(&format!("{text}; {setting}; echo \"$x\"")), set);
     }
 }
 
@@ -179,7 +264,7 @@ fn a_bound_or_skipped_name_in_a_subscript_passes_nounset_as_in_bash() {
         r#"set -u; x=abc; name=0; hop=name; probe args "${x[hop]}""#,
         r#"set -u; x=abc; probe args "$((0 && name))" "$((1 || name))""#,
         r#"set -u; a=([1]=y); probe args "$((a + 1))""#,
-        r#"set -u; x=abc; set +u; probe args "${x[name]}" "${x[name]:-fallback}""#,
+        r#"set -u; x=abc; set +u; probe args "$((name + 1))""#,
     ] {
         compare(script);
     }

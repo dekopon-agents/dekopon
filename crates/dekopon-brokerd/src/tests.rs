@@ -14,6 +14,43 @@ pub(crate) fn digest_outcome(
     (reply.digest, reply.outcome)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Reload {
+    Applied,
+    Unchanged,
+    Refused,
+}
+
+pub(crate) async fn reloaded(owner: &super::Coordination) -> (String, Reload) {
+    let before = owner.active();
+    owner.reload().await;
+    let after = owner.active();
+    let outcome = if !std::sync::Arc::ptr_eq(&before, &after) {
+        Reload::Applied
+    } else if owner.state.lock().reported.is_some() {
+        Reload::Refused
+    } else {
+        Reload::Unchanged
+    };
+    (after.digest.clone(), outcome)
+}
+
+async fn polled_past(client: &dekopon_broker_protocol::BrokerClient, old: &str) -> String {
+    let bound = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (digest, outcome) = digest_outcome(client.observe_generation().await.unwrap());
+        assert_eq!(outcome, dekopon_broker_protocol::GenerationOutcome::Active);
+        if digest != old {
+            return digest;
+        }
+        assert!(
+            std::time::Instant::now() < bound,
+            "the broker never applied its own edit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 #[test]
 fn fd_budget_reports_provider_count_and_connection_bound_separately() {
     let budget = super::FdBudget::new(
@@ -73,8 +110,15 @@ fn probe_capabilities() -> serde_json::Value {
 }
 
 pub(super) fn write_owner_only(path: &Path, contents: &[u8]) {
-    fs::write(path, contents).expect("write fixture");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure fixture");
+    // A serving broker polls while a test edits, so a file appears whole or not at all.
+    let name = path
+        .file_name()
+        .expect("fixture file name")
+        .to_string_lossy();
+    let staged = path.with_file_name(format!(".{name}.staged"));
+    fs::write(&staged, contents).expect("write fixture");
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).expect("secure fixture");
+    fs::rename(staged, path).expect("publish fixture");
 }
 
 pub(crate) async fn candidate_or_refusal(
@@ -2432,81 +2476,25 @@ impl ResidentFixture {
 }
 
 #[tokio::test]
-async fn broker_generation_only_applies_on_matched_commit_and_abort_clears_prepare() {
-    use dekopon_broker_protocol::GenerationOutcome;
+async fn a_policy_edit_swaps_in_one_step_and_records_what_it_loaded() {
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
     let fixture = ResidentFixture::boot().await;
     let old_digest = fixture.active.digest.clone();
     let old_policy = fixture.active.ready.broker.policy_digest().to_owned();
+    let owner = super::Coordination::new(fixture.path.clone(), fixture.active);
     write_owner_only(
         &fixture.cedar,
         format!("{POLICIES}\n@id(\"new\") permit(principal, action, resource);\n").as_bytes(),
     );
-    let (next, report) =
-        candidate_or_refusal(&fixture.path, super::Mode::Reload(&fixture.active)).await;
-    assert!(report.problems.is_empty(), "{report:?}");
-    let next_digest = next.unwrap().digest;
-    let owner = super::Coordination::new(fixture.path.clone(), fixture.active);
     let capture = dekopon_test_support::CaptureLayer::new();
-    async {
-        let uid = current_uid();
-        assert_eq!(
-            owner.commit(&next_digest, uid).outcome,
-            GenerationOutcome::Refused
-        );
-        assert_eq!(
-            digest_outcome(owner.prepare(&next_digest, uid).await),
-            (old_digest.clone(), GenerationOutcome::Refused)
-        );
-        assert_eq!(
-            digest_outcome(owner.prepare(&old_digest, uid).await),
-            (next_digest.clone(), GenerationOutcome::Prepared)
-        );
-        assert_eq!(owner.active().ready.broker.policy_digest(), old_policy);
-        assert_eq!(
-            owner.commit(&old_digest, uid).outcome,
-            GenerationOutcome::Refused
-        );
-        assert_eq!(
-            owner.abort(&next_digest, uid + 1).outcome,
-            GenerationOutcome::Refused
-        );
-        assert_eq!(
-            owner.commit(&next_digest, uid + 1).outcome,
-            GenerationOutcome::Refused
-        );
-        assert_eq!(
-            owner.abort(&next_digest, uid).outcome,
-            GenerationOutcome::Aborted
-        );
-        assert_eq!(
-            owner.commit(&next_digest, uid).outcome,
-            GenerationOutcome::Refused
-        );
-        assert_eq!(owner.active().digest, old_digest);
-        assert_eq!(
-            digest_outcome(owner.prepare(&old_digest, uid).await),
-            (next_digest.clone(), GenerationOutcome::Prepared)
-        );
-        assert!(
-            capture
-                .events_where(
-                    "dekopon_broker::audit",
-                    &[("audit.event", "broker.policy.loaded")]
-                )
-                .is_empty()
-        );
-        assert_eq!(
-            owner.commit(&next_digest, uid).outcome,
-            GenerationOutcome::Applied
-        );
-        assert_eq!(owner.active().digest, next_digest);
-        assert_ne!(owner.active().ready.broker.policy_digest(), old_policy);
-    }
-    .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
-    .await;
+    let (next_digest, outcome) = reloaded(&owner)
+        .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+        .await;
+    assert_eq!(outcome, Reload::Applied);
+    assert_ne!(next_digest, old_digest);
+    assert_ne!(owner.active().ready.broker.policy_digest(), old_policy);
     let loaded = capture.events_where(
         "dekopon_broker::audit",
         &[("audit.event", "broker.policy.loaded")],
@@ -2540,7 +2528,6 @@ async fn broker_generation_only_applies_on_matched_commit_and_abort_clears_prepa
 
 #[tokio::test]
 async fn unreadable_reload_source_reports_monitor_failure_not_activation() {
-    use dekopon_broker_protocol::GenerationOutcome;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
@@ -2551,8 +2538,8 @@ async fn unreadable_reload_source_reports_monitor_failure_not_activation() {
     let capture = dekopon_test_support::CaptureLayer::new();
     async {
         assert_eq!(
-            digest_outcome(owner.prepare(&old_digest, current_uid()).await),
-            (old_digest.clone(), GenerationOutcome::Refused)
+            reloaded(&owner).await,
+            (old_digest.clone(), Reload::Refused)
         );
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
@@ -2625,7 +2612,6 @@ fn private_map_and_capability_aggregates_flatten_before_the_record_bound() {
 
 #[tokio::test]
 async fn broker_refusal_repeats_only_after_a_distinct_edit_or_repair() {
-    use dekopon_broker_protocol::GenerationOutcome;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
@@ -2637,30 +2623,18 @@ async fn broker_refusal_repeats_only_after_a_distinct_edit_or_repair() {
     write_owner_only(&fixture.cedar, invalid.as_bytes());
     async {
         for _ in 0..3 {
-            assert_eq!(
-                digest_outcome(owner.prepare(&old, current_uid()).await),
-                (old.clone(), GenerationOutcome::Refused)
-            );
+            assert_eq!(reloaded(&owner).await, (old.clone(), Reload::Refused));
         }
         let refused =
             || capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
         assert_eq!(refused().len(), 1);
         write_owner_only(&fixture.cedar, format!("{invalid}\n").as_bytes());
-        assert_eq!(
-            digest_outcome(owner.prepare(&old, current_uid()).await),
-            (old.clone(), GenerationOutcome::Refused)
-        );
+        assert_eq!(reloaded(&owner).await, (old.clone(), Reload::Refused));
         assert_eq!(refused().len(), 2);
         write_owner_only(&fixture.cedar, POLICIES.as_bytes());
-        assert_eq!(
-            digest_outcome(owner.prepare(&old, current_uid()).await),
-            (old.clone(), GenerationOutcome::Active)
-        );
+        assert_eq!(reloaded(&owner).await, (old.clone(), Reload::Unchanged));
         write_owner_only(&fixture.cedar, format!("{invalid}\n").as_bytes());
-        assert_eq!(
-            digest_outcome(owner.prepare(&old, current_uid()).await),
-            (old.clone(), GenerationOutcome::Refused)
-        );
+        assert_eq!(reloaded(&owner).await, (old.clone(), Reload::Refused));
         assert_eq!(refused().len(), 3);
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
@@ -2702,8 +2676,7 @@ async fn generation_with_github_app_map() -> (ManagedBroker, std::path::PathBuf,
 }
 
 #[tokio::test]
-async fn unchanged_private_inputs_do_not_stage_or_emit_a_broker_activation() {
-    use dekopon_broker_protocol::GenerationOutcome;
+async fn unchanged_private_inputs_emit_no_broker_activation() {
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
@@ -2711,16 +2684,7 @@ async fn unchanged_private_inputs_do_not_stage_or_emit_a_broker_activation() {
     let digest = owner.active().digest.clone();
     let capture = dekopon_test_support::CaptureLayer::new();
     async {
-        let uid = current_uid();
-        assert_eq!(
-            digest_outcome(owner.prepare(&digest, uid).await),
-            (digest.clone(), GenerationOutcome::Active)
-        );
-        assert!(owner.state.lock().prepared.is_none());
-        assert_eq!(
-            owner.commit(&digest, uid).outcome,
-            GenerationOutcome::Refused
-        );
+        assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
         assert_eq!(owner.active().digest, digest);
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
@@ -2733,39 +2697,24 @@ async fn unchanged_private_inputs_do_not_stage_or_emit_a_broker_activation() {
 }
 
 #[tokio::test]
-async fn rotating_only_a_github_app_key_prepares_commits_once_and_reads_it_once_per_poll() {
-    use dekopon_broker_protocol::GenerationOutcome;
+async fn rotating_only_a_github_app_key_applies_once_and_reads_it_once_per_poll() {
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
     let (_broker, key, owner) = generation_with_github_app_map().await;
     let reads = super::private_read_witness::TrackedRead::new(&key);
     let digest = owner.active().digest.clone();
-    let uid = current_uid();
-    assert_eq!(
-        digest_outcome(owner.prepare(&digest, uid).await),
-        (digest.clone(), GenerationOutcome::Active)
-    );
-    assert_eq!(reads.count(), 1, "one key read per prepare");
+    assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
+    assert_eq!(reads.count(), 1, "one key read per poll");
     write_owner_only(&key, &[b"\n".as_slice(), GITHUB_APP_KEY].concat());
     let capture = dekopon_test_support::CaptureLayer::new();
     async {
-        assert_eq!(
-            digest_outcome(owner.prepare(&digest, uid).await),
-            (digest.clone(), GenerationOutcome::Prepared)
-        );
-        assert_eq!(
-            owner.commit(&digest, uid).outcome,
-            GenerationOutcome::Applied
-        );
-        assert_eq!(
-            digest_outcome(owner.prepare(&digest, uid).await),
-            (digest.clone(), GenerationOutcome::Active)
-        );
+        assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Applied));
+        assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
     .await;
-    assert_eq!(reads.count(), 3, "one key read per prepare");
+    assert_eq!(reads.count(), 3, "one key read per poll");
     let applied = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_applied")]);
     assert_eq!(applied.len(), 1);
 }
@@ -2774,7 +2723,6 @@ async fn rotating_only_a_github_app_key_prepares_commits_once_and_reads_it_once_
 async fn a_refused_reload_is_reported_once_until_a_repair_commits() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use dekopon_broker_protocol::GenerationOutcome;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
@@ -2785,28 +2733,14 @@ async fn a_refused_reload_is_reported_once_until_a_repair_commits() {
     let recovered =
         || capture.events_where("dekopon_brokerd", &[("event", "broker_reload_recovered")]);
     async {
-        let uid = current_uid();
         for _ in 0..3 {
-            assert_eq!(
-                digest_outcome(owner.prepare(&digest, uid).await),
-                (digest.clone(), GenerationOutcome::Refused)
-            );
+            assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Refused));
         }
         assert_eq!(owner.active().digest, digest);
-        write_owner_only(&key, &[b"\n".as_slice(), GITHUB_APP_KEY].concat());
-        assert_eq!(
-            digest_outcome(owner.prepare(&digest, uid).await),
-            (digest.clone(), GenerationOutcome::Prepared)
-        );
         assert!(recovered().is_empty());
-        assert_eq!(
-            owner.commit(&digest, uid).outcome,
-            GenerationOutcome::Applied
-        );
-        assert_eq!(
-            digest_outcome(owner.prepare(&digest, uid).await),
-            (digest.clone(), GenerationOutcome::Active)
-        );
+        write_owner_only(&key, &[b"\n".as_slice(), GITHUB_APP_KEY].concat());
+        assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Applied));
+        assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
     .await;
@@ -2866,7 +2800,6 @@ const SEALED_OAUTH_RECORD: &[u8] =
 
 #[tokio::test]
 async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_per_poll() {
-    use dekopon_broker_protocol::GenerationOutcome;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
@@ -2903,33 +2836,21 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
         assert_eq!(reported(), 1, "boot reports the record");
         let owner = super::Coordination::new(broker.config(), active.unwrap());
         let digest = owner.active().digest.clone();
-        let uid = current_uid();
         for _ in 0..2 {
-            assert_eq!(
-                digest_outcome(owner.prepare(&digest, uid).await),
-                (digest.clone(), GenerationOutcome::Active)
-            );
+            assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
         }
         assert_eq!(reported(), 1, "an unchanged poll does not inspect");
         write_owner_only(&bindings, map("two").as_bytes());
-        let (next, outcome) = digest_outcome(owner.prepare(&digest, uid).await);
-        assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(owner.commit(&next, uid).outcome, GenerationOutcome::Applied);
-        assert_eq!(
-            digest_outcome(owner.prepare(&next, uid).await),
-            (next.clone(), GenerationOutcome::Active)
-        );
-        assert_eq!(reported(), 2, "a committed change reports once");
+        let (next, outcome) = reloaded(&owner).await;
+        assert_eq!(outcome, Reload::Applied);
+        assert_eq!(reloaded(&owner).await, (next.clone(), Reload::Unchanged));
+        assert_eq!(reported(), 2, "an applied change reports once");
         assert!(recoveries().is_empty());
 
         fs::remove_file(&record).unwrap();
         write_owner_only(&bindings, map("three").as_bytes());
-        let (missing, outcome) = digest_outcome(owner.prepare(&next, uid).await);
-        assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(
-            owner.commit(&missing, uid).outcome,
-            GenerationOutcome::Applied
-        );
+        let (_, outcome) = reloaded(&owner).await;
+        assert_eq!(outcome, Reload::Applied);
         assert!(
             recoveries().is_empty(),
             "a missing record is not a valid record"
@@ -2937,8 +2858,8 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
 
         write_owner_only(&record, SEALED_OAUTH_RECORD);
         write_owner_only(&bindings, map("four").as_bytes());
-        let (repaired, outcome) = digest_outcome(owner.prepare(&missing, uid).await);
-        assert_eq!(outcome, GenerationOutcome::Prepared);
+        let (repaired, outcome) = reloaded(&owner).await;
+        assert_eq!(outcome, Reload::Applied);
         let recovered = recoveries();
         assert_eq!(recovered.len(), 1);
         assert_eq!(
@@ -2953,121 +2874,10 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
             recovered[0].field("credential.digest"),
             Some(record_digest.as_str())
         );
-        assert_eq!(
-            owner.abort(&repaired, uid).outcome,
-            GenerationOutcome::Aborted
-        );
 
         write_owner_only(&bindings, map("five").as_bytes());
-        let (again, outcome) = digest_outcome(owner.prepare(&missing, uid).await);
-        assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(
-            owner.commit(&again, uid).outcome,
-            GenerationOutcome::Applied
-        );
-        assert_eq!(recoveries().len(), 1);
-    }
-    .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
-    .await;
-}
-
-#[tokio::test]
-async fn only_the_latest_discarded_oauth_candidate_keeps_recovery_markers() {
-    use dekopon_broker_protocol::GenerationOutcome;
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::prelude::*;
-
-    let broker = ManagedBroker::gateway();
-    broker.publish_lock('1');
-    let directory = broker.directory.path().canonicalize().unwrap();
-    let stale = directory.join("stale.json");
-    let record = directory.join("aborted.json");
-    let unrelated = directory.join("unrelated.json");
-    write_owner_only(&unrelated, SEALED_OAUTH_RECORD);
-    let bindings = enable_managed_oauth(&broker);
-    write_owner_only(
-        &bindings,
-        managed_oauth_map(&unrelated, "boot", "other").as_bytes(),
-    );
-
-    let capture = dekopon_test_support::CaptureLayer::new();
-    let recoveries = || {
-        capture.events_where(
-            "dekopon_brokerd",
-            &[("event", "broker_credential_record_recovered")],
-        )
-    };
-    async {
-        let (active, report) = candidate_or_refusal(&broker.config(), super::Mode::Boot).await;
-        assert!(report.problems.is_empty(), "{report:?}");
-        let owner = super::Coordination::new(broker.config(), active.unwrap());
-        let uid = current_uid();
-        let active = owner.active().digest.clone();
-        for (record, name) in [(&stale, "stale"), (&record, "new")] {
-            write_owner_only(record, b"{\"state\":");
-            write_owner_only(&bindings, managed_oauth_map(record, name, name).as_bytes());
-            let (aborted, outcome) = digest_outcome(owner.prepare(&active, uid).await);
-            assert_eq!(outcome, GenerationOutcome::Prepared);
-            assert_eq!(
-                owner.abort(&aborted, uid).outcome,
-                GenerationOutcome::Aborted
-            );
-            assert_eq!(
-                capture
-                    .events_where(
-                        "dekopon_brokerd",
-                        &[
-                            ("event", "broker_credential_record_invalid"),
-                            ("credential", &format!("drn:secret:oauth/{name}")),
-                        ],
-                    )
-                    .len(),
-                1
-            );
-        }
-
-        write_owner_only(
-            &bindings,
-            managed_oauth_map(&unrelated, "next", "other").as_bytes(),
-        );
-        let (next, outcome) = digest_outcome(owner.prepare(&active, uid).await);
-        assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(owner.commit(&next, uid).outcome, GenerationOutcome::Applied);
-        write_owner_only(&stale, SEALED_OAUTH_RECORD);
-        write_owner_only(
-            &bindings,
-            managed_oauth_map(&stale, "valid-stale", "stale").as_bytes(),
-        );
-        let (current, outcome) = digest_outcome(owner.prepare(&next, uid).await);
-        assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(
-            owner.commit(&current, uid).outcome,
-            GenerationOutcome::Applied
-        );
-        assert!(recoveries().is_empty());
-
-        write_owner_only(&record, SEALED_OAUTH_RECORD);
-        write_owner_only(
-            &bindings,
-            managed_oauth_map(&record, "repaired", "new").as_bytes(),
-        );
-        let (repaired, outcome) = digest_outcome(owner.prepare(&current, uid).await);
-        assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(
-            owner.abort(&repaired, uid).outcome,
-            GenerationOutcome::Aborted
-        );
-        let recovered = recoveries();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(
-            recovered[0].field("generation.digest"),
-            Some(repaired.as_str())
-        );
-
-        assert_eq!(
-            digest_outcome(owner.prepare(&current, uid).await),
-            (repaired, GenerationOutcome::Prepared)
-        );
+        let (_, outcome) = reloaded(&owner).await;
+        assert_eq!(outcome, Reload::Applied);
         assert_eq!(recoveries().len(), 1);
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
@@ -3081,15 +2891,12 @@ async fn an_unchanged_poll_keeps_the_active_generation_without_preparing_a_broke
         atomic::{AtomicUsize, Ordering},
     };
 
-    use dekopon_broker_protocol::GenerationOutcome;
-
     let (_broker, key, owner) = generation_with_github_app_map().await;
     let reads = super::private_read_witness::TrackedRead::new(&key);
     let prepares = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&prepares);
     let active = owner.active();
     let digest = active.digest.clone();
-    let uid = current_uid();
     super::BEFORE_BROKER_PREPARE
         .scope(
             Arc::new(move || {
@@ -3097,20 +2904,13 @@ async fn an_unchanged_poll_keeps_the_active_generation_without_preparing_a_broke
             }),
             async {
                 for _ in 0..2 {
-                    assert_eq!(
-                        digest_outcome(owner.prepare(&digest, uid).await),
-                        (digest.clone(), GenerationOutcome::Active)
-                    );
+                    assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
                 }
                 assert_eq!(prepares.load(Ordering::SeqCst), 0);
                 assert_eq!(reads.count(), 2, "one trusted private read per poll");
                 assert!(Arc::ptr_eq(&owner.active(), &active));
-                assert!(owner.state.lock().prepared.is_none());
                 write_owner_only(&key, &[b"\n".as_slice(), GITHUB_APP_KEY].concat());
-                assert_eq!(
-                    digest_outcome(owner.prepare(&digest, uid).await),
-                    (digest.clone(), GenerationOutcome::Prepared)
-                );
+                assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Applied));
                 assert_eq!(prepares.load(Ordering::SeqCst), 1);
             },
         )
@@ -3119,17 +2919,11 @@ async fn an_unchanged_poll_keeps_the_active_generation_without_preparing_a_broke
 
 #[tokio::test]
 async fn same_byte_unmanaged_provider_made_writable_refuses_instead_of_answering_active() {
-    use dekopon_broker_protocol::GenerationOutcome;
-
     let fixture = ResidentFixture::boot().await;
     let digest = fixture.active.digest.clone();
     let provider = fixture.root.path().join("cli-probe.wasm");
     let owner = super::Coordination::new(fixture.path.clone(), fixture.active);
-    let uid = current_uid();
-    assert_eq!(
-        digest_outcome(owner.prepare(&digest, uid).await),
-        (digest.clone(), GenerationOutcome::Active)
-    );
+    assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o666)).unwrap();
     let (refused, report) =
         super::load_candidate(&fixture.path, super::Mode::Reload(&owner.active())).await;
@@ -3141,21 +2935,13 @@ async fn same_byte_unmanaged_provider_made_writable_refuses_instead_of_answering
         )),
         "{report:?}"
     );
-    assert_eq!(
-        digest_outcome(owner.prepare(&digest, uid).await),
-        (digest.clone(), GenerationOutcome::Refused)
-    );
+    assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Refused));
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(
-        digest_outcome(owner.prepare(&digest, uid).await),
-        (digest.clone(), GenerationOutcome::Active)
-    );
+    assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
 }
 
 #[tokio::test]
-async fn a_fragment_edit_after_unchanged_polls_prepares_and_commits() {
-    use dekopon_broker_protocol::GenerationOutcome;
-
+async fn a_fragment_edit_after_unchanged_polls_applies() {
     let uid = current_uid();
     let root = tempfile::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -3194,32 +2980,23 @@ async fn a_fragment_edit_after_unchanged_polls_prepares_and_commits() {
     assert!(report.problems.is_empty(), "{report:?}");
     let owner = super::Coordination::new(directory.clone(), active.expect("fragment boot"));
     let digest = owner.active().digest.clone();
-    assert_eq!(
-        digest_outcome(owner.prepare(&digest, uid).await),
-        (digest.clone(), GenerationOutcome::Active)
-    );
+    assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
     probe["capabilities"]["cli-probe"]["constraints"]["timeoutMs"] = json!(20_000);
     write_config(&directory.join("probe.yaml"), &probe);
-    let (next, outcome) = digest_outcome(owner.prepare(&digest, uid).await);
-    assert_eq!(outcome, GenerationOutcome::Prepared);
+    let (next, outcome) = reloaded(&owner).await;
+    assert_eq!(outcome, Reload::Applied);
     assert_ne!(next, digest);
-    assert_eq!(owner.commit(&next, uid).outcome, GenerationOutcome::Applied);
-    assert_eq!(
-        digest_outcome(owner.prepare(&next, uid).await),
-        (next.clone(), GenerationOutcome::Active)
-    );
+    assert_eq!(reloaded(&owner).await, (next.clone(), Reload::Unchanged));
 }
 
 #[tokio::test]
 async fn unchanged_poll_reads_the_private_file_once_before_answering_active() {
-    use dekopon_broker_protocol::GenerationOutcome;
-
     let (_broker, key, owner) = generation_with_github_app_map().await;
     let tracked = super::private_read_witness::TrackedRead::new(&key);
     let digest = owner.active().digest.clone();
-    let prepared = digest_outcome(owner.prepare(&digest, current_uid()).await);
-    assert_eq!(tracked.count(), 1, "one validated private read per prepare");
-    assert_eq!(prepared, (digest, GenerationOutcome::Active));
+    let polled = reloaded(&owner).await;
+    assert_eq!(tracked.count(), 1, "one validated private read per poll");
+    assert_eq!(polled, (digest, Reload::Unchanged));
 }
 
 #[tokio::test(start_paused = true)]
@@ -3290,6 +3067,7 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
     } = fixture;
     drop(active);
     let broker = ManagedBroker {
+        provider: "cli-probe",
         directory: root,
         component_digest: String::new(),
         component_bytes: 0,
@@ -3306,15 +3084,7 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
     document["capabilities"]["storage-probe"]["constraints"]["storage"]["retention"] =
         json!({"mode": "idle-ttl", "idleTtlMs": 60_000});
     write_config(&path, &document);
-    let (next, GenerationOutcome::Prepared) =
-        digest_outcome(client.prepare_generation(old).await.unwrap())
-    else {
-        panic!("updated retention prepared");
-    };
-    assert_eq!(
-        client.commit_generation(next).await.unwrap().outcome,
-        GenerationOutcome::Applied
-    );
+    polled_past(&client, &old).await;
     tokio::time::advance(std::time::Duration::from_secs(12 * 60 * 60)).await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while resource.exists() && std::time::Instant::now() < deadline {
@@ -3322,7 +3092,7 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
     }
     assert!(
         !resource.exists(),
-        "the next production sweep must use committed retention"
+        "the next production sweep must use the reloaded retention"
     );
     task.abort();
     task.await.unwrap_err();
@@ -3330,7 +3100,6 @@ async fn reaper_sweeps_with_the_committed_generation_retention() {
 
 #[tokio::test]
 async fn preparation_uses_the_validated_private_read_for_runtime_and_digest() {
-    use dekopon_broker_protocol::GenerationOutcome;
     let broker = ManagedBroker::gateway();
     broker.publish_lock('1');
     let bindings = broker.directory.path().join("bindings.yaml");
@@ -3370,53 +3139,25 @@ async fn preparation_uses_the_validated_private_read_for_runtime_and_digest() {
     let owner = super::Coordination::new(broker.config(), active);
     let old = owner.active().digest.clone();
     write_owner_only(&bindings, map("b.example.test").as_bytes());
-    let uid = current_uid();
-    let (digest, outcome) = digest_outcome(owner.prepare(&old, uid).await);
-    assert_eq!(outcome, GenerationOutcome::Prepared);
-    assert_eq!(binding_reads.count(), 1, "prepare secret map read once");
-    let mut observed = owner
-        .state
-        .lock()
-        .prepared
-        .as_ref()
-        .unwrap()
-        .2
-        .snapshot
-        .clone();
+    let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+        write_owner_only(&bindings, b"not-a-secret-map");
+    });
+    let (digest, outcome) = super::AFTER_PRIVATE_READ
+        .scope(hook, reloaded(&owner))
+        .await;
+    assert_eq!(outcome, Reload::Applied);
+    assert_eq!(binding_reads.count(), 1, "reload secret map read once");
+    let mut observed = owner.active().snapshot.clone();
     observed
         .record_authority_references(Some(&binding_reads.last_bytes()))
         .unwrap();
     assert_eq!(
         digest,
         observed.digest().unwrap(),
-        "prepared digest comes from runtime input"
+        "reloaded digest comes from runtime input"
     );
     assert_ne!(digest, old);
-    assert_eq!(
-        owner.abort(&digest, uid).outcome,
-        GenerationOutcome::Aborted
-    );
-    let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
-        write_owner_only(&bindings, b"not-a-secret-map");
-    });
-    let (prepared, outcome) = digest_outcome(
-        super::AFTER_PRIVATE_READ
-            .scope(hook, owner.prepare(&old, uid))
-            .await,
-    );
-    assert_eq!(
-        (prepared.clone(), outcome),
-        (digest.clone(), GenerationOutcome::Prepared)
-    );
-    assert_eq!(
-        owner.commit(&prepared, uid).outcome,
-        GenerationOutcome::Applied
-    );
-    assert_eq!(owner.active().digest, digest);
-    assert_eq!(
-        digest_outcome(owner.prepare(&digest, uid).await),
-        (digest, GenerationOutcome::Refused)
-    );
+    assert_eq!(reloaded(&owner).await, (digest, Reload::Refused));
 }
 
 #[tokio::test]
@@ -3446,7 +3187,7 @@ async fn secret_map_reference_edits_change_digest_but_reordering_does_not() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_serve_observes_edited_configuration_without_claiming_preparation() {
+async fn a_second_serve_activates_the_edited_configuration() {
     use dekopon_broker_protocol::{BrokerClient, FrameLimits, GenerationOutcome};
     let broker = ManagedBroker::gateway();
     broker.publish_lock('1');
@@ -3470,16 +3211,12 @@ async fn a_second_serve_observes_edited_configuration_without_claiming_preparati
     let second = broker.serve(std::future::pending());
     broker.ready(&second).await;
     let client = BrokerClient::new(broker.socket(), current_uid(), FrameLimits::default()).unwrap();
-    let (prepared, outcome) = digest_outcome(client.observe_generation().await.unwrap());
+    let (active, outcome) = digest_outcome(client.observe_generation().await.unwrap());
     assert_eq!(outcome, GenerationOutcome::Active);
-    assert_ne!(prepared, old);
+    assert_ne!(active, old);
     assert_eq!(
-        prepared, expected,
+        active, expected,
         "second serve activates the edited candidate"
-    );
-    assert_eq!(
-        client.commit_generation(prepared).await.unwrap().outcome,
-        GenerationOutcome::Refused
     );
     second.abort();
     second.await.unwrap_err();
@@ -3509,7 +3246,7 @@ thread_local! {
 async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_last_policy() {
     use std::os::unix::fs::symlink;
 
-    use dekopon_broker_protocol::{Attestation, BrokerClient, FrameLimits, GenerationOutcome};
+    use dekopon_broker_protocol::{Attestation, BrokerClient, FrameLimits};
     use tracing_subscriber::prelude::*;
 
     let fixture = ManagedBroker::gateway();
@@ -3583,21 +3320,25 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
             .iter()
             .any(|item| item.capability.id.as_str() == "cli-probe.upper")
     };
-    let apply = async || {
-        let (old, _) = digest_outcome(client.observe_generation().await.unwrap());
-        let (next, outcome) = digest_outcome(client.prepare_generation(old).await.unwrap());
-        assert_eq!(outcome, GenerationOutcome::Prepared);
-        assert_eq!(
-            client.commit_generation(next).await.unwrap().outcome,
-            GenerationOutcome::Applied
-        );
+    let polled = async |want: bool| {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while granted().await != want {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the broker applies its own edit");
+    };
+    let refused_for = |reason: &str| {
+        capture
+            .events_where("dekopon_brokerd", &[("event", "broker_reload_refused")])
+            .iter()
+            .any(|event| event.field("error") == Some(reason))
     };
 
     assert!(!granted().await);
     publish("..added", &[("grant.cedar", grant)]);
-    assert!(!granted().await);
-    apply().await;
-    assert!(granted().await);
+    polled(true).await;
     publish(
         "..removed",
         &[
@@ -3606,10 +3347,9 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
             ("README", "notes"),
         ],
     );
-    apply().await;
-    assert!(!granted().await);
+    polled(false).await;
 
-    let (active, _) = digest_outcome(client.observe_generation().await.unwrap());
+    let active = client.observe_generation().await.unwrap().digest;
     for (name, key, body, reason) in [
         (
             "..collision",
@@ -3637,17 +3377,18 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
         ),
     ] {
         publish(name, &[("grant.cedar", grant), (key, body)]);
-        assert_eq!(
-            digest_outcome(client.prepare_generation(active.clone()).await.unwrap()),
-            (active.clone(), GenerationOutcome::Refused)
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !refused_for(reason) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} is refused with its reason"));
+        assert_eq!(client.observe_generation().await.unwrap().digest, active);
         assert!(!granted().await);
-        let errors = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
-        assert_eq!(errors.last().unwrap().field("error"), Some(reason));
     }
     publish("..repaired", &[("grant.cedar", grant)]);
-    apply().await;
-    assert!(granted().await);
+    polled(true).await;
     stop.send(()).unwrap();
     stopped_within(task).await.unwrap();
     READ_ONLY_MOUNT.set(None);
@@ -3655,7 +3396,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
 
 #[tokio::test]
 async fn a_refused_live_edit_names_what_boot_names_and_the_old_settings_keep_serving() {
-    use dekopon_broker_protocol::{Attestation, BrokerClient, FrameLimits, GenerationOutcome};
+    use dekopon_broker_protocol::{Attestation, BrokerClient, FrameLimits};
     use tracing_subscriber::prelude::*;
 
     let broker = ManagedBroker::gateway();
@@ -3701,7 +3442,13 @@ async fn a_refused_live_edit_names_what_boot_names_and_the_old_settings_keep_ser
     let task = broker.serve(async { stopped.await.unwrap() });
     broker.ready(&task).await;
     let client = BrokerClient::new(broker.socket(), current_uid(), FrameLimits::default()).unwrap();
-    let (active, _) = digest_outcome(client.observe_generation().await.unwrap());
+    let active = client.observe_generation().await.unwrap().digest;
+    let refused_for = |reason: &str| {
+        capture
+            .events_where("dekopon_brokerd", &[("event", "broker_reload_refused")])
+            .iter()
+            .any(|event| event.field("error") == Some(reason))
+    };
 
     let misspelled_login = policy("drn:secret:tracker/adit");
     let misspelled_capability = map("curl.fetch");
@@ -3719,13 +3466,14 @@ async fn a_refused_live_edit_names_what_boot_names_and_the_old_settings_keep_ser
     ] {
         write_owner_only(&policy_path, bad_policy.as_bytes());
         write_owner_only(&map_path, bad_map.as_bytes());
-        assert_eq!(
-            digest_outcome(client.prepare_generation(active.clone()).await.unwrap()),
-            (active.clone(), GenerationOutcome::Refused)
-        );
-        let refused =
-            capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
-        assert_eq!(refused.last().unwrap().field("error"), Some(reason));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !refused_for(reason) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the broker refuses its own edit: {reason}"));
+        assert_eq!(client.observe_generation().await.unwrap().digest, active);
         let (_, boot) = candidate_or_refusal(&broker.config(), super::Mode::Boot).await;
         assert!(
             matches!(boot.problems.as_slice(), [problem]
@@ -3789,22 +3537,6 @@ async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() 
         BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
     let (old_digest, outcome) = digest_outcome(client.observe_generation().await.unwrap());
     assert_eq!(outcome, GenerationOutcome::Active);
-    write_owner_only(
-        &fixture.directory.path().join("policies.cedar"),
-        POLICIES
-            .split("@id(\"chat-agent-upper\")")
-            .next()
-            .unwrap()
-            .replace(
-                "context.via == \"gateway\"",
-                "context.via == \"dekopon-gatewayd\"",
-            )
-            .as_bytes(),
-    );
-    let (next, report) =
-        candidate_or_refusal(&fixture.config(), super::Mode::Reload(&active)).await;
-    assert!(report.problems.is_empty(), "{report:?}");
-    let digest = next.unwrap().digest;
     let claim = Attestation::for_subject(slack_subjects(), "chat-agent".parse().unwrap());
     let (stdin, mut feeder) = std::os::unix::net::UnixStream::pair().unwrap();
     let (stdout, mut receiver) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -3846,22 +3578,23 @@ async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() 
     .await
     .unwrap();
     assert!(!old_leg.is_finished());
-    assert_eq!(
-        digest_outcome(client.prepare_generation(old_digest).await.unwrap()),
-        (digest.clone(), GenerationOutcome::Prepared)
-    );
-    assert_eq!(
-        client
-            .commit_generation(digest.clone())
-            .await
+    write_owner_only(
+        &fixture.directory.path().join("policies.cedar"),
+        POLICIES
+            .split("@id(\"chat-agent-upper\")")
+            .next()
             .unwrap()
-            .outcome,
-        GenerationOutcome::Applied
+            .replace(
+                "context.via == \"gateway\"",
+                "context.via == \"dekopon-gatewayd\"",
+            )
+            .as_bytes(),
     );
-    assert_eq!(
-        digest_outcome(client.observe_generation().await.unwrap()),
-        (digest, GenerationOutcome::Active)
-    );
+    let (next, report) =
+        candidate_or_refusal(&fixture.config(), super::Mode::Reload(&active)).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let digest = next.unwrap().digest;
+    assert_eq!(polled_past(&client, &old_digest).await, digest);
     let denied = client
         .invoke(
             Some(Attestation::for_subject(
@@ -3916,8 +3649,8 @@ async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() 
 #[tokio::test]
 async fn github_login_edits_leave_tools_and_broker_decisions_unchanged() {
     use dekopon_broker_protocol::{
-        Attestation, BrokerClient, ClientError, FrameLimits, GenerationOutcome, InvocationOutcome,
-        InvokeAssets, SessionRefusal, Streams,
+        Attestation, BrokerClient, ClientError, FrameLimits, InvocationOutcome, InvokeAssets,
+        SessionRefusal, Streams,
     };
     let fixture = ManagedBroker::gateway();
     let mut document: serde_json::Value =
@@ -3952,14 +3685,9 @@ async fn github_login_edits_leave_tools_and_broker_decisions_unchanged() {
             } else {
                 entry.as_object_mut().unwrap().remove("githubLogin");
             }
+            let old = client.observe_generation().await.unwrap().digest;
             write_config(&fixture.config(), &document);
-            let (old, _) = digest_outcome(client.observe_generation().await.unwrap());
-            let (next, prepared) = digest_outcome(client.prepare_generation(old).await.unwrap());
-            assert_eq!(prepared, GenerationOutcome::Prepared);
-            assert_eq!(
-                client.commit_generation(next).await.unwrap().outcome,
-                GenerationOutcome::Applied
-            );
+            polled_past(&client, &old).await;
         }
         let mut surface = client.session_surface(Some(claim.clone())).await.unwrap();
         let actual = surface.participant.as_mut().unwrap().github_login.take();
@@ -4034,22 +3762,7 @@ async fn peer_identity_edit_is_published_with_the_broker_generation() {
         candidate_or_refusal(&fixture.config(), super::Mode::Reload(&active.unwrap())).await;
     assert!(report.problems.is_empty(), "{report:?}");
     let digest = next.unwrap().digest;
-    assert_eq!(
-        digest_outcome(client.prepare_generation(old).await.unwrap()),
-        (digest.clone(), GenerationOutcome::Prepared)
-    );
-    assert_eq!(
-        client
-            .commit_generation(digest.clone())
-            .await
-            .unwrap()
-            .outcome,
-        GenerationOutcome::Applied
-    );
-    assert_eq!(
-        digest_outcome(client.observe_generation().await.unwrap()),
-        (digest, GenerationOutcome::Active)
-    );
+    assert_eq!(polled_past(&client, &old).await, digest);
     assert!(matches!(client.session_surface(Some(claim)).await,
         Err(ClientError::Remote { code, .. }) if code == ERROR_UNAUTHENTICATED));
     stop.send(()).unwrap();
@@ -4801,12 +4514,17 @@ async fn check_binds_no_socket_and_reports_the_digests_boot_serves() {
 
 pub(super) struct ManagedBroker {
     pub(super) directory: tempfile::TempDir,
+    provider: &'static str,
     component_digest: String,
     component_bytes: usize,
 }
 
 impl ManagedBroker {
     pub(super) fn new() -> Self {
+        Self::of("cli-probe")
+    }
+
+    pub(super) fn of(provider: &'static str) -> Self {
         let uid = current_uid();
         let directory = tempfile::tempdir().expect("create managed broker fixture");
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
@@ -4815,8 +4533,10 @@ impl ManagedBroker {
             &directory.path().join("policies.cedar"),
             POLICIES.as_bytes(),
         );
-        let component = fs::read(example_path("examples/providers/cli-probe-provider.wasm"))
-            .expect("checked cli-probe component");
+        let component = fs::read(example_path(&format!(
+            "examples/providers/{provider}-provider.wasm"
+        )))
+        .expect("checked provider component");
         let component_digest =
             Sha256::digest(&component)
                 .iter()
@@ -4850,6 +4570,7 @@ impl ManagedBroker {
         write_config(&directory.path().join("broker.yaml"), &document);
         Self {
             directory,
+            provider,
             component_digest,
             component_bytes: component.len(),
         }
@@ -4886,16 +4607,17 @@ impl ManagedBroker {
         self.directory.path().join("providers.lock.yaml")
     }
 
-    fn socket(&self) -> std::path::PathBuf {
+    pub(super) fn socket(&self) -> std::path::PathBuf {
         self.directory.path().join("broker.sock")
     }
 
     pub(super) fn publish_lock(&self, revision: char) {
+        let provider = self.provider;
         let staged = self.directory.path().join("providers.lock.yaml.staged");
         write_owner_only(
             &staged,
             format!(
-                "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: ghcr.io/example/cli-probe:1.0.0\n    resolvedVersion: 1.0.0\n    manifestDigest: sha256:{}\n    componentDigest: sha256:{}\n    componentBytes: {}\n    providerId: cli-probe\n",
+                "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: ghcr.io/example/{provider}:1.0.0\n    resolvedVersion: 1.0.0\n    manifestDigest: sha256:{}\n    componentDigest: sha256:{}\n    componentBytes: {}\n    providerId: {provider}\n",
                 revision.to_string().repeat(64),
                 self.component_digest,
                 self.component_bytes
@@ -5064,7 +4786,7 @@ async fn managed_to_direct_provider_checks_candidate_manifest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn socket_generation_handshake_observes_only_confirmed_activation() {
+async fn observe_names_the_served_files_and_follows_the_brokers_own_reload() {
     use dekopon_broker_protocol::{BrokerClient, FrameLimits, GenerationOutcome};
     let broker = ManagedBroker::new();
     let mut document: serde_json::Value =
@@ -5102,62 +4824,7 @@ async fn socket_generation_handshake_observes_only_confirmed_activation() {
     assert!(report.problems.is_empty(), "{report:?}");
     let digest = next.unwrap().digest;
     assert_ne!(old, digest);
-    assert_eq!(
-        client
-            .commit_generation(digest.clone())
-            .await
-            .unwrap()
-            .outcome,
-        GenerationOutcome::Refused
-    );
-    assert_eq!(
-        digest_outcome(client.prepare_generation(digest.clone()).await.unwrap()),
-        (old.clone(), GenerationOutcome::Refused)
-    );
-    assert_eq!(
-        digest_outcome(client.prepare_generation(old.clone()).await.unwrap()),
-        (digest.clone(), GenerationOutcome::Prepared)
-    );
-    assert_eq!(
-        digest_outcome(client.observe_generation().await.unwrap()),
-        (old.clone(), GenerationOutcome::Active)
-    );
-    assert_eq!(
-        client.commit_generation(old.clone()).await.unwrap().outcome,
-        GenerationOutcome::Refused
-    );
-    assert_eq!(
-        client
-            .abort_generation(digest.clone())
-            .await
-            .unwrap()
-            .outcome,
-        GenerationOutcome::Aborted
-    );
-    assert_eq!(
-        client
-            .commit_generation(digest.clone())
-            .await
-            .unwrap()
-            .outcome,
-        GenerationOutcome::Refused
-    );
-    assert_eq!(
-        digest_outcome(client.prepare_generation(old.clone()).await.unwrap()),
-        (digest.clone(), GenerationOutcome::Prepared)
-    );
-    assert_eq!(
-        client
-            .commit_generation(digest.clone())
-            .await
-            .unwrap()
-            .outcome,
-        GenerationOutcome::Applied
-    );
-    assert_eq!(
-        digest_outcome(client.observe_generation().await.unwrap()),
-        (digest, GenerationOutcome::Active)
-    );
+    assert_eq!(polled_past(&client, &old).await, digest);
     task.abort();
     task.await.unwrap_err();
 }
@@ -5173,13 +4840,13 @@ pub(super) async fn stopped_within(
         .expect("broker task")
 }
 
-async fn connect(broker: &ManagedBroker) -> tokio::net::UnixStream {
+pub(super) async fn connect(broker: &ManagedBroker) -> tokio::net::UnixStream {
     tokio::net::UnixStream::connect(broker.socket())
         .await
         .expect("the broker accepts connections")
 }
 
-async fn answered(mut call: tokio::net::UnixStream) {
+pub(super) async fn answered(mut call: tokio::net::UnixStream) {
     use dekopon_broker_protocol::{
         BrokerResponse, FrameLimits, RequestEnvelope, ResponseEnvelope, read_frame, write_frame,
     };
@@ -5205,7 +4872,7 @@ async fn answered(mut call: tokio::net::UnixStream) {
     ));
 }
 
-async fn logged(
+pub(super) async fn logged(
     capture: &dekopon_test_support::CaptureLayer,
     event: &str,
 ) -> dekopon_test_support::Record {
@@ -5386,7 +5053,7 @@ async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_
     ));
 }
 
-const WORKFLOW_POLICIES: &str = r#"
+pub(super) const WORKFLOW_POLICIES: &str = r#"
 @id("fetch-for-chat-agent")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"http-probe.fetch",
@@ -5439,6 +5106,64 @@ impl WorkflowFixture {
             config,
             workflows,
         }
+    }
+
+    fn log_in(&self, credentials: &serde_json::Value, bound_to: &str, policy: &str) {
+        let root = self._root.path();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&self.config).expect("read fixture config"))
+                .expect("fixture config is JSON");
+        document["secretMapPath"] = json!("secret-map.yaml");
+        document["agents"] = json!({"chat-agent": {"credentials": {"http-probe": credentials}}});
+        document["capabilities"]["http-probe"]["capabilities"]["http-probe.conditional-write"] =
+            json!({});
+        write_config(&self.config, &document);
+        write_config(
+            &root.join("secret-map.yaml"),
+            &json!({
+                "apiVersion": super::SECRET_MAP_API_VERSION,
+                "mapRevision": "fixture",
+                "secrets": [{
+                    "drn": WORKFLOW_LOGIN,
+                    "source": {"kind": "secureFile", "path": root.join("token")},
+                    "destinations": ["example.test"],
+                    "bindings": [{
+                        "id": "login", "capabilities": [bound_to], "sink": "httpBearer",
+                        "allowedHosts": ["example.test"], "allowedMethods": ["GET"],
+                        "allowedPaths": [{"match": "segmentPrefix", "path": "/"}]
+                    }]
+                }]
+            }),
+        );
+        write_owner_only(
+            &root.join("policies.cedar"),
+            format!("{POLICIES}{WORKFLOW_POLICIES}{policy}").as_bytes(),
+        );
+    }
+
+    async fn assert_login_refused(&self, matched: &str) {
+        use super::workflows::{GrantRefusal, Refused};
+
+        let refusals = self.refusals().await;
+        let [refusal] = refusals.as_slice() else {
+            panic!("expected one refusal: {refusals:?}");
+        };
+        assert!(
+            matches!(
+                &refusal.refused,
+                Refused::Grant(GrantRefusal::Login { login, reason: "secret-denied", .. })
+                    if login.as_str() == WORKFLOW_LOGIN
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "approve: fetch: grant: secret-denied: login {WORKFLOW_LOGIN}; the secret map must \
+                 bind it to this call, and the agent's credentials and the policies must allow it \
+                 (policies that matched: {matched})"
+            )
+        );
     }
 
     fn write(&self, subject: &str, steps: &str) {
@@ -5718,6 +5443,106 @@ async fn a_step_whose_capability_the_policy_does_not_permit_is_refused_as_grant(
         ),
         "{refusals:?}"
     );
+}
+
+const WORKFLOW_LOGIN: &str = "drn:secret:example/login";
+const LOGIN_FORBIDDEN: &str = r#"
+@id("no-login")
+forbid(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"secret.use",
+       resource == Dekopon::Secret::"drn:secret:example/login");
+"#;
+const FETCH_WITH_LOGIN: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\", --bearer, \"drn:secret:example/login\"], capability: http-probe.fetch}\n";
+const FETCH: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch}\n";
+
+#[tokio::test]
+async fn a_step_naming_a_login_the_secret_map_does_not_bind_to_its_call_is_refused() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
+    fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.conditional-write", "");
+    fixture.assert_login_refused("fetch-for-chat-agent").await;
+
+    fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
+    let pick = json!([WORKFLOW_LOGIN]);
+    fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
+    fixture
+        .assert_login_refused("fetch-for-chat-agent, no-login")
+        .await;
+
+    fixture.log_in(&pick, "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_naming_no_login_is_refused_when_the_policy_forbids_its_default() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    let default = json!({"default": [WORKFLOW_LOGIN]});
+    fixture.log_in(&default, "http-probe.fetch", LOGIN_FORBIDDEN);
+    fixture
+        .assert_login_refused("fetch-for-chat-agent, no-login")
+        .await;
+
+    fixture.log_in(&default, "http-probe.fetch", "");
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_that_uses_no_login_passes_whatever_the_policy_says_of_logins() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    fixture.log_in(
+        &json!({"pick": [WORKFLOW_LOGIN]}),
+        "http-probe.fetch",
+        LOGIN_FORBIDDEN,
+    );
+    assert!(fixture.refusals().await.is_empty());
+}
+
+#[test]
+fn a_refused_vm_login_prints_which_one_failed() {
+    use super::workflows::{GrantRefusal, Refused};
+
+    let refused = Refused::Grant(GrantRefusal::Login {
+        login: WORKFLOW_LOGIN.parse().expect("DRN"),
+        reason: "secret-denied",
+        policy_ids: vec!["fetch-for-chat-agent".to_owned()],
+        detail: Some(Box::new(dekopon_core::ProviderFailureDetail::new(
+            "vm-precondition-failed",
+            "runner bearer: secret-denied",
+        ))),
+    });
+    assert!(refused.to_string().starts_with(&format!(
+        "secret-denied: login {WORKFLOW_LOGIN}: vm-precondition-failed: runner bearer: secret-denied;"
+    )));
+}
+
+#[tokio::test]
+async fn an_unreadable_secret_map_leaves_step_logins_unchecked_and_says_so_once() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, &format!("{FETCH_WITH_LOGIN}{FETCH}"));
+    for credentials in [json!([WORKFLOW_LOGIN]), json!([])] {
+        fixture.log_in(&credentials, "http-probe.fetch", LOGIN_FORBIDDEN);
+        fs::remove_file(fixture._root.path().join("secret-map.yaml")).expect("remove map");
+        let report = super::check(&fixture.config, None, Some(&fixture.workflows)).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .filter(|warning| matches!(warning, super::StartupWarning::CredentialsUnchecked))
+                .count(),
+            1,
+            "{report:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -93,6 +93,7 @@ mod config_check;
 mod config_defaults;
 mod config_inspection;
 mod config_refusals;
+mod connect_window;
 mod conversation_store;
 mod delivery_records;
 mod derived_assets;
@@ -135,6 +136,7 @@ mod local_transport;
 #[path = "tests/lost_task.rs"]
 mod lost_task;
 mod mail;
+mod mail_count;
 mod mail_who;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
@@ -173,6 +175,7 @@ mod session_answers;
 mod session_cancel;
 mod shared_history;
 mod slack_agent_status;
+mod slack_card;
 mod slack_delivery;
 mod slack_downloads;
 mod slack_follow_route;

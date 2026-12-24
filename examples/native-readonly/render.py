@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sys
 
@@ -16,6 +17,8 @@ MODEL_KEY_ENV = "OPENROUTER_API_KEY"
 PRINCIPAL = "you"
 SUBJECT = "drn:tel:number::15550000001"
 AGENT = "starter"
+HELLO = "shout hello"
+REFUSED = "run `probe reverse --text hello` and quote what it prints"
 
 OPENROUTER = f"""\
   - name: openrouter
@@ -123,19 +126,37 @@ def render(directory):
     return directory
 
 
+def next_steps(directory):
+    def path(name):
+        return shlex.quote(str(directory / name))
+
+    def message(text):
+        return json.dumps({"subject": SUBJECT, "text": text})
+
+    return f"""\
+Rendered {directory}
+
+Run each in its own terminal, in order. The second hides your key:
+  dekopon-brokerd --config {path("broker.yaml")}
+  echo 'OpenRouter key:' && {MODEL_KEY_ENV}="$(read -rs key && printf %s "$key")" dekopon-gatewayd --config {path("gatewayd.yaml")}
+  nc -U {path("local.sock")}
+
+Paste this into nc and leave it open until HELLO comes back:
+  {message(HELLO)}
+
+Then this, refused because policies.cedar and broker.yaml grant only upper:
+  {message(REFUSED)}"""
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Render a dekopon-brokerd and dekopon-gatewayd setup on the cli-probe provider "
-                    "into a new 0700 directory. " + SCOPE,
-        epilog=f"Then: dekopon-brokerd --config DIR/broker.yaml --log-file DIR/logs/brokerd.log; "
-               f"{MODEL_KEY_ENV}=... dekopon-gatewayd --config DIR/gatewayd.yaml "
-               f"--log-file DIR/logs/gatewayd.log; send JSON lines such as "
-               f'{{"subject": "{SUBJECT}", "text": "shout hello"}} to DIR/local.sock.')
+                    "into a new 0700 directory, then print how to run it. " + SCOPE)
     parser.add_argument("dir", help="setup directory to create; an existing path is refused")
     args = parser.parse_args()
     print(SCOPE)
     directory = render(args.dir)
-    print(f"Rendered {directory}")
+    print(next_steps(directory))
 
 
 if __name__ == "__main__":
