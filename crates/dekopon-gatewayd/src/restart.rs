@@ -11,6 +11,7 @@ use dekopon_telemetry::TraceContextParts;
 use tokio::{
     sync::{oneshot, watch},
     task::AbortHandle,
+    time::{Instant, timeout_at},
 };
 
 use crate::{
@@ -209,8 +210,10 @@ impl Saved {
             span_id: parent.parent_id(),
             flags: parent.flags(),
         });
-        if let Some(parts) = received_in {
-            dekopon_telemetry::link_remote(&received, parts);
+        if let Some(parts) = received_in
+            && let Err(error) = dekopon_telemetry::parent_remote(&received, parts)
+        {
+            tracing::debug!(event = "gateway_message_trace_unlinked", error = %error, "gateway.message.trace.unlinked");
         }
         let original = Original(Arc::new(Frame {
             text: self.record.frame,
@@ -320,12 +323,9 @@ impl Inbox {
     }
 
     pub(crate) fn hold(&mut self, event: TransportEvent) -> TransportEvent {
-        if let TransportEvent::Message(message) = event {
-            let (kept, settled) = oneshot::channel();
-            self.unsettled.push(settled);
-            return TransportEvent::Unacknowledged(message, kept);
-        }
-        event
+        let (kept, settled) = oneshot::channel();
+        self.unsettled.push(settled);
+        TransportEvent::Unacknowledged(Box::new(event), kept)
     }
 
     pub(crate) async fn settled(&mut self) -> Kept {
@@ -345,7 +345,7 @@ pub(crate) async fn settled(messages: Vec<oneshot::Receiver<Kept>>) -> Kept {
 }
 
 pub(crate) enum Arrival {
-    Message(Box<InboundMessage>, Option<oneshot::Sender<Kept>>),
+    Message(Box<InboundMessage>),
     Late(Box<InboundMessage>),
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     Due(Box<InboundMessage>),
@@ -355,7 +355,7 @@ pub(crate) enum Arrival {
 impl Arrival {
     pub(crate) fn message(&self) -> Option<&InboundMessage> {
         match self {
-            Self::Message(message, _)
+            Self::Message(message)
             | Self::Late(message)
             | Self::Delivery(message, _)
             | Self::Due(message) => Some(message),
@@ -365,7 +365,7 @@ impl Arrival {
 
     fn into_message(self) -> Option<InboundMessage> {
         match self {
-            Self::Message(message, _)
+            Self::Message(message)
             | Self::Late(message)
             | Self::Delivery(message, _)
             | Self::Due(message) => Some(*message),
@@ -455,15 +455,7 @@ impl Restart {
         })
     }
 
-    pub(crate) fn holds_group_of(&self, message: &InboundMessage) -> bool {
-        message.native_group.is_some()
-            && self.waiting.lock().held.iter().any(|held| {
-                same_sender(&held.message, message)
-                    && held.message.native_group == message.native_group
-            })
-    }
-
-    pub(crate) fn cancel(&self, request: &CancelRequest, scope: OwnerStop) -> bool {
+    pub(crate) fn cancel(&self, request: &CancelRequest, scope: OwnerStop) -> Vec<InboundMessage> {
         // A followed line belongs to its thread, whose own stop ends the follow it is read under.
         let stopped = |message: &InboundMessage| {
             !matches!(message.message_id, MessageId::Follow(..))
@@ -472,30 +464,29 @@ impl Restart {
                 && request.is_from(message.subject.name(), &message.conversation)
         };
         let mut waiting = self.waiting.lock();
-        let before = waiting.ready.len();
-        waiting.ready.retain(|next| {
-            let stop = next.message().is_some_and(stopped);
-            if stop && let Some(message) = next.message() {
-                disposition(&message.receive_span, "stopped");
-            }
-            !stop
-        });
-        let mut cancelled = before != waiting.ready.len();
+        let (cancelled, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut waiting.ready)
+            .into_iter()
+            .partition(|next| next.message().is_some_and(stopped));
+        waiting.ready = ready.into();
+        let mut cancelled: Vec<_> = cancelled
+            .into_iter()
+            .filter_map(Arrival::into_message)
+            .collect();
         let dropped: Vec<_> = waiting
             .held
             .extract_if(.., |held| stopped(&held.message))
             .collect();
-        for held in &dropped {
-            cancelled = true;
-            disposition(&held.message.receive_span, "stopped");
-        }
+        cancelled.extend(dropped.iter().map(|held| held.message.clone()));
         waiting.dropped.extend(dropped);
+        for message in &cancelled {
+            disposition(&message.receive_span, "stopped");
+        }
         cancelled
     }
 
     pub(crate) async fn save(
         &self,
-        store: &Arc<DurableStore>,
+        saving: &Saving,
         message: InboundMessage,
     ) -> Result<(), Unsaved> {
         let Ok(transport) = message.transport.parse::<TransportId>() else {
@@ -524,7 +515,8 @@ impl Restart {
             ));
             rows.push((key.clone(), id));
         }
-        commit(store, changes)
+        saving
+            .commit(changes)
             .await
             .map_err(|StoreFailed| Unsaved::Store)?;
         self.waiting.lock().held.push(Held { rows, message });
@@ -536,18 +528,49 @@ pub(crate) async fn forget(
     store: &Arc<DurableStore>,
     rows: impl IntoIterator<Item = Row>,
 ) -> Result<(), StoreFailed> {
-    let changes = rows
-        .into_iter()
-        .map(|(key, id)| (key, Change::RemoveMessage(id)))
-        .collect();
-    commit(store, changes).await
+    commit(store, removals(rows)).await
 }
 
-pub(crate) async fn forget_held(
-    store: &Arc<DurableStore>,
-    held: &[Held],
-) -> Result<(), StoreFailed> {
-    forget(store, held.iter().flat_map(|held| held.rows.clone())).await
+fn removals(rows: impl IntoIterator<Item = Row>) -> Vec<(ConversationKey, Change)> {
+    rows.into_iter()
+        .map(|(key, id)| (key, Change::RemoveMessage(id)))
+        .collect()
+}
+
+pub(crate) struct Saving {
+    pub(crate) store: Arc<DurableStore>,
+    pub(crate) until: Instant,
+}
+
+impl Saving {
+    async fn commit(&self, changes: Vec<(ConversationKey, Change)>) -> Result<(), StoreFailed> {
+        match timeout_at(self.until, commit(&self.store, changes)).await {
+            Ok(committed) => committed,
+            Err(_) => {
+                dekopon_core::error_event!(
+                    event: "gateway_message_save_failed",
+                    class: "shutdown-timeout"
+                );
+                Err(StoreFailed)
+            }
+        }
+    }
+
+    pub(crate) async fn forget(
+        &self,
+        rows: impl IntoIterator<Item = Row>,
+    ) -> Result<(), StoreFailed> {
+        self.commit(removals(rows)).await
+    }
+
+    pub(crate) async fn forget_held(&self, held: &[Held]) -> Result<(), StoreFailed> {
+        self.forget(held.iter().flat_map(|held| held.rows.clone()))
+            .await
+    }
+}
+
+pub(crate) async fn finished_row(rows: &mut Option<Receiver<Row>>) -> Option<Row> {
+    rows.as_mut()?.recv().await
 }
 
 async fn commit(

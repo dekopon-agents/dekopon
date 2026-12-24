@@ -67,6 +67,7 @@ use crate::{
         CallFailure, Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal,
         UndeliveredAnswer, Visibility, stopped_partway,
     },
+    restart,
     routes::BoundRoute,
     settings::{Overrides, PrivateThread, ThreadTurn},
     transport::{
@@ -468,6 +469,8 @@ pub(crate) struct SessionGate {
     permits: Arc<Semaphore<Refuse>>,
     refusals: Arc<Semaphore<Refuse>>,
     in_flight: Arc<Mutex<BTreeMap<AdmissionKey, Holder>>>,
+    // Present once the gateway stops: what its store carries to the next start, instead of a turn.
+    withheld: Arc<Mutex<Option<Vec<restart::Arrival>>>>,
 }
 
 enum Holder {
@@ -532,6 +535,7 @@ impl Mailbox {
             && arrivals::merge(tail, &entry.message)
         {
             tail.receipts.absorb(&mut entry.receipts);
+            tail.message.originals.append(&mut entry.message.originals);
             record_admission(&tail.message, "queued", depth, None);
             return Admit::Queued;
         }
@@ -632,6 +636,30 @@ impl Mailbox {
         Ok(())
     }
 
+    fn withhold(&mut self) -> Vec<restart::Arrival> {
+        let mut withheld = Vec::<InboundMessage>::new();
+        let mut withholding = false;
+        for mut queued in std::mem::take(&mut self.line) {
+            let rides = queued.scope == JoinScope::WithPost;
+            if !rides {
+                withholding = outlasts_a_stop(&queued.message);
+            }
+            if !withholding {
+                self.line.push_back(queued);
+                continue;
+            }
+            queued.receipts.finish(MessageOutcome::Queued);
+            match withheld.last_mut() {
+                Some(post) if rides => post.originals.append(&mut queued.message.originals),
+                Some(_) | None => withheld.push(queued.message),
+            }
+        }
+        withheld
+            .into_iter()
+            .map(|message| restart::Arrival::Due(Box::new(message)))
+            .collect()
+    }
+
     fn take(&mut self, cancellation: &SessionCancellation, mode: participants::DrainMode) -> Taken {
         let Some(turn) = self.active.iter_mut().find(|turn| turn.owns(cancellation)) else {
             return Taken::Sealed(Seal::Stopped);
@@ -639,14 +667,14 @@ impl Mailbox {
         if !turn.cancellation.running() {
             return Taken::Sealed(Seal::Stopped);
         }
-        self.line.retain(|part| {
+        self.line.retain_mut(|part| {
             let withdrawn = match part.plan.voice {
                 // Its message is a copy of the turn's opening, which can be a stopped job's question.
                 Voice::Mail => false,
                 Voice::Said(_) | Voice::Result | Voice::Fact => part.message.message_id.withdrawn(),
             };
             if withdrawn {
-                crate::collection::disposition(&part.message.receive_span, "stopped");
+                part.receipts.stopped();
             }
             !withdrawn
         });
@@ -666,11 +694,12 @@ impl Mailbox {
         }
         turn.cancellation.rearm_model();
         let mut taken = Vec::new();
-        for (entry, choice) in std::mem::take(&mut self.line).into_iter().zip(selected) {
+        for (mut entry, choice) in std::mem::take(&mut self.line).into_iter().zip(selected) {
             if choice != Selection::Take {
                 self.line.push_back(entry);
                 continue;
             }
+            entry.message.taken_up();
             entry.receipts.finish(MessageOutcome::Steered);
             if entry.plan.post() {
                 turn.remember(&entry.message);
@@ -693,6 +722,12 @@ fn independent(route: &BoundRoute, message: &InboundMessage) -> bool {
 enum Attendance {
     Person,
     Unattended,
+}
+
+// A person's own message behind a turn still runs in the time that is left, or is told it was stopped.
+fn outlasts_a_stop(message: &InboundMessage) -> bool {
+    message.is_restored()
+        || (!message.originals.is_empty() && Attendance::of(message) == Attendance::Unattended)
 }
 
 impl Attendance {
@@ -969,7 +1004,7 @@ pub(crate) enum Taken {
 
 pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
-    pub dropped: bool,
+    pub dropped: Vec<FollowUp>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1082,9 +1117,11 @@ impl SessionGate {
             permits: Arc::new(Semaphore::refusing("session.permits", max_concurrent)),
             refusals: Arc::new(Semaphore::refusing("session.refusals", max_concurrent)),
             in_flight: Arc::new(Mutex::new("session.in_flight", BTreeMap::new())),
+            withheld: Arc::new(Mutex::new("session.withheld", None)),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn max_concurrent(&self) -> usize {
         self.permits.capacity()
     }
@@ -1291,8 +1328,22 @@ impl SessionGate {
         seal_locked(&self.in_flight.lock(), key, cancellation)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
         self.cancel_owner_work(request, crate::transport::OwnerStop::All)
+    }
+
+    pub(crate) fn withhold(&self) -> Vec<restart::Arrival> {
+        let mut entries = self.in_flight.lock();
+        let mut withheld = self.withheld.lock();
+        let withheld = withheld.get_or_insert_default();
+        for holder in entries.values_mut() {
+            match holder {
+                Holder::Session(mailbox) => withheld.extend(mailbox.withhold()),
+                Holder::Probe => {}
+            }
+        }
+        std::mem::take(withheld)
     }
 
     pub(crate) fn stop_for_shutdown(&self) -> Vec<FollowUp> {
@@ -1359,7 +1410,7 @@ impl SessionGate {
     ) -> StopOutcome {
         let mut outcome = StopOutcome {
             running: CancelOutcome::NoSession,
-            dropped: false,
+            dropped: Vec::new(),
         };
         let key = request.place.key();
         let group = request
@@ -1392,9 +1443,8 @@ impl Mailbox {
         scope: crate::transport::OwnerStop,
         outcome: &mut StopOutcome,
     ) {
-        let before = self.line.len();
         let mut keep = true;
-        self.line.retain_mut(|followup| {
+        for mut followup in std::mem::take(&mut self.line) {
             if followup.scope != JoinScope::WithPost {
                 keep = followup.plan.asks_for().is_none_or(|by| {
                     !scope.includes(
@@ -1411,13 +1461,12 @@ impl Mailbox {
                 if followup.plan.starts().is_none() {
                     crate::collection::disposition(&followup.message.receive_span, "stopped");
                 }
-                for receipt in followup.receipts.spans.drain(..) {
-                    crate::collection::disposition(&receipt, "stopped");
-                }
+                followup.receipts.stopped();
+                outcome.dropped.push(followup);
+            } else {
+                self.line.push_back(followup);
             }
-            keep
-        });
-        outcome.dropped |= before != self.line.len();
+        }
         for running in &mut self.active {
             let own_root = scope.includes(
                 running.received_at.into_std(),
@@ -1521,7 +1570,7 @@ impl SessionAdmission {
         message
             .receive_span
             .in_scope(|| crate::collection::record_received(&message));
-        let receipts = Dispositions::new(message.constituents.clone());
+        let receipts = Dispositions::new(vec![message.receive_span.clone()]);
         let plan = Plan::request(route, &mut message, &receipts);
         if let Some(Holder::Session(mailbox)) =
             self.lease.gate.in_flight.lock().get_mut(&self.lease.key)
@@ -1571,6 +1620,9 @@ impl SessionAdmission {
         let Some(_) = mailbox.remove(&self.lease.cancellation) else {
             return Vec::new();
         };
+        if let Some(withheld) = gate.withheld.lock().as_mut() {
+            withheld.extend(mailbox.withhold());
+        }
         let mut held = Some(self.permit);
         let mut ready = Vec::new();
         let mut index = 0;
@@ -1868,6 +1920,13 @@ impl CancelOutcome {
             Self::NoSession => Some("no-session"),
             Self::OtherSubject => Some("other-subject"),
             Self::AlreadyCancelled | Self::Completing => Some("already-ended"),
+        }
+    }
+
+    pub(crate) const fn turn_answers(self) -> bool {
+        match self {
+            Self::Cancelled | Self::AlreadyCancelled => true,
+            Self::NoSession | Self::OtherSubject | Self::Completing => false,
         }
     }
 }
@@ -2207,16 +2266,7 @@ pub(crate) fn run_session_serving(
     (serving, asker, delivery): (Serving, Option<Asker>, Option<crate::wake::DeliveryTicket>),
     resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
-    let receipts = match &message.message_id {
-        MessageId::Github(_) => Dispositions::new(vec![message.receive_span.clone()]),
-        MessageId::Native(_)
-        | MessageId::QuestionAnswer(_)
-        | MessageId::Follow(..)
-        | MessageId::Wake { .. }
-        | MessageId::Subagent { .. }
-        | MessageId::Job { .. } => Dispositions::new(message.constituents.clone()),
-    }
-    .with_delivery(delivery);
+    let receipts = Dispositions::new(vec![message.receive_span.clone()]).with_delivery(delivery);
     // Admission runs before the task is spawned, so a later event for this message finds it in
     // the gate instead of racing the task's first poll.
     let span = message_span(&route, &message, &receipts);
@@ -2335,16 +2385,25 @@ fn admit(
     route: &BoundRoute,
     message: InboundMessage,
     receipts: Dispositions,
-    asker: Option<Asker>,
+    mut asker: Option<Asker>,
 ) -> Admitting {
-    if message.constituents.is_empty() {
-        crate::collection::record_received(&message);
-    }
+    crate::collection::record_received(&message);
     let liveness = message.liveness.clone();
     let message_kind = message.conversation.kind;
     let attendance = Attendance::of(&message);
     let notice = crate::jobs::Notice::of(&message);
     let admitted = if withholds(runner, &message) {
+        Admit::Queued
+    } else if outlasts_a_stop(&message)
+        && let Some(withheld) = runner.gate.withheld.lock().as_mut()
+    {
+        receipts.finish(MessageOutcome::Queued);
+        let message = Box::new(message);
+        // The sender is answered when the message is saved.
+        withheld.push(match asker.take() {
+            Some(Asker::Github(ticket)) => restart::Arrival::Delivery(message, ticket),
+            Some(Asker::Subagent(_)) | None => restart::Arrival::Due(message),
+        });
         Admit::Queued
     } else {
         runner.gate.admit(route, message, receipts)
@@ -2430,7 +2489,7 @@ async fn execute(
             };
             if can_reply
                 && notice.is_none()
-                && (runner.reply_on_busy || !message.constituents.is_empty())
+                && runner.reply_on_busy
                 && let Some(_reply) = runner.gate.refusal()
             {
                 answer(driver, &message, BUSY_REPLY).await;
@@ -2481,6 +2540,7 @@ async fn run_admitted(
         record_admission(&message, "started", 0, None);
     }
     let cancellation = admission.cancellation();
+    message.taken_up();
     message.tracking.set(Stage::Processing);
     let session_span = tracing::info_span!(
         "gateway.session",
@@ -3620,7 +3680,21 @@ async fn session_turn(
     let stop_notice = previous_stop
         .as_ref()
         .map(|notice| notice.told_to(&asset_access))
-        .and_then(|notice| companion(Opening::Previous(notice)));
+        .map(Opening::Previous);
+    // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
+    let stopped_jobs = (!cancellation.signal().is_cancelled())
+        .then(|| runner.jobs.take_untold_stops(&key))
+        .flatten();
+    let stop_notice = stop_notice
+        .into_iter()
+        .chain(
+            stopped_jobs
+                .as_ref()
+                .map(|jobs| jobs.told_to(&asset_access)),
+        )
+        .filter_map(companion)
+        .collect::<Vec<_>>();
+    let stop_notice = (!stop_notice.is_empty()).then(|| stop_notice.join("\n"));
     let inventory = Arc::new(Mutex::new(
         "asset.inventory",
         asset::InventoryUsage::default(),
@@ -3825,6 +3899,17 @@ async fn session_turn(
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
+    let unaddressed = reply_optional
+        || match &message.trigger_instructions {
+            Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
+            Some(crate::transport::slack::SlackTrigger::ThumbsUp(_)) | None => false,
+        };
+    // A turn nobody addressed shows no card.
+    let detail = if unaddressed && settings.progress == crate::config::ProgressSurface::Card {
+        crate::progress::ProgressDetail::Off
+    } else {
+        detail
+    };
     let slack_follow_note = is_follow
         && matches!(
             message.liveness,
@@ -3850,6 +3935,13 @@ async fn session_turn(
     } else {
         Visibility::Normal
     };
+    let shows_card = crate::progress::shows_card(
+        driver.as_ref(),
+        &settings,
+        message.liveness.as_ref(),
+        detail,
+        visibility,
+    );
     let live_text = match crate::progress::active_stream(
         driver.as_ref(),
         settings,
@@ -3864,8 +3956,13 @@ async fn session_turn(
         && message.liveness.is_some()
         && leg.is_granted("gateway-actions.progress")
         && leg.has_command_word("chat-progress")
+        && (shows_card || settings.progress != crate::config::ProgressSurface::Card)
     {
-        instructions.push(crate::transport::slack::plan::INSTRUCTIONS);
+        instructions.push(if shows_card {
+            crate::transport::slack::plan::CARD_INSTRUCTIONS
+        } else {
+            crate::transport::slack::plan::INSTRUCTIONS
+        });
     }
     let slack_turn = !is_digest
         && driver.slack().is_some()
@@ -3991,6 +4088,10 @@ async fn session_turn(
                 runner.broker.clone(),
                 route.job_limits(),
             )
+            .with_history(crate::jobs::History {
+                key: key.clone(),
+                access: assets.access().clone(),
+            })
             .within(read_only_run.as_ref())
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())
@@ -4139,6 +4240,7 @@ async fn session_turn(
             route: route.clone(),
             gate: runner.gate.clone(),
             key: admission_key(message),
+            conversation: key.clone(),
             cancellation: cancellation.clone(),
             asker: message.subject.name().clone(),
             identifiers: identifiers.clone(),
@@ -4515,6 +4617,9 @@ async fn session_turn(
                 .with_cancellation(&prompt_cancellation)
                 .with_steering(session_steers.as_ref())
                 .with_progress(Arc::clone(&progress_sink));
+            if shows_card {
+                inputs = inputs.with_step_words();
+            }
             let memory_tools = memory_journal.as_ref().map(|journal| {
                 let tools = crate::memory::journal::JournalMemoryTools::new(
                     journal,
@@ -4933,7 +5038,16 @@ async fn session_turn(
                     None => outcome.answer.clone(),
                 };
                 if !images.is_empty() {
-                    bound_outbound(&text)
+                    match message.reply {
+                        ReplyTarget::Slack { .. } => text,
+                        ReplyTarget::Fauxlack { .. }
+                        | ReplyTarget::Discord { .. }
+                        | ReplyTarget::Telegram { .. }
+                        | ReplyTarget::WhatsApp { .. }
+                        | ReplyTarget::GithubTrace
+                        | ReplyTarget::Check
+                        | ReplyTarget::Local { .. } => bound_outbound(&text),
+                    }
                 } else if text.is_empty() {
                     EMPTY_REPLY.to_owned()
                 } else {
@@ -4990,13 +5104,18 @@ async fn session_turn(
                 if !is_follow {
                     remember(runner, &key, limit_notice(&Limit::Tokens(refusal.clone())));
                 }
-            } else if let Some(notice) = previous_stop {
-                // No model saw the notice this turn took, so the next turn still needs it.
-                runner
-                    .pending_notices
-                    .lock()
-                    .entry(key.clone())
-                    .or_insert(notice);
+            } else {
+                // No model saw the notices this turn took, so the next turn still needs them.
+                if let Some(notice) = previous_stop {
+                    runner
+                        .pending_notices
+                        .lock()
+                        .entry(key.clone())
+                        .or_insert(notice);
+                }
+                if let Some(stopped_jobs) = stopped_jobs {
+                    runner.jobs.keep_untold_stops(&key, stopped_jobs);
+                }
             }
             (
                 Terminal::Failed(bound_outbound(&refusal.to_string())),

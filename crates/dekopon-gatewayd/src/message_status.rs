@@ -332,6 +332,8 @@ impl Tracking {
             | ProgressEvent::RetryAnswered
             | ProgressEvent::ToolStarted { .. }
             | ProgressEvent::ToolFinished { .. }
+            | ProgressEvent::StepStarted { .. }
+            | ProgressEvent::StepFinished { .. }
             | ProgressEvent::Note { .. }
             | ProgressEvent::TextDelta { .. }
             | ProgressEvent::Attachment { .. }

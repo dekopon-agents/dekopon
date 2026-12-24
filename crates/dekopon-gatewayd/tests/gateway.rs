@@ -2535,6 +2535,7 @@ fn configure_store(directory: &Path, config: &mut Value) -> PathBuf {
     state
 }
 
+#[cfg(feature = "fauxlack")]
 fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
     let state = configure_store(directory, config);
     fs::create_dir_all(&state).unwrap();
@@ -2558,7 +2559,7 @@ fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
 }
 
 #[cfg(feature = "fauxlack")]
-fn stored_wakes(directory: &Path) -> Vec<Value> {
+fn stored_rows(directory: &Path, field: &str) -> Vec<Value> {
     let path = directory.join("state").join("state.sqlite");
     let connection = rusqlite::Connection::open(&path).expect("the stopped gateway's store opens");
     let mut statement = connection
@@ -2569,14 +2570,21 @@ fn stored_wakes(directory: &Path) -> Vec<Value> {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let mut rows: Vec<Value> = snapshots
+    snapshots
         .iter()
         .flat_map(|snapshot| {
-            serde_json::from_str::<Value>(snapshot).unwrap()["wakes"]
+            serde_json::from_str::<Value>(snapshot).unwrap()[field]
                 .as_array()
                 .cloned()
                 .unwrap_or_default()
         })
+        .collect()
+}
+
+#[cfg(feature = "fauxlack")]
+fn stored_wakes(directory: &Path) -> Vec<Value> {
+    let mut rows: Vec<Value> = stored_rows(directory, "wakes")
+        .into_iter()
         .map(legacy_row)
         .collect();
     rows.sort_by_key(|row| row["id"].as_u64());

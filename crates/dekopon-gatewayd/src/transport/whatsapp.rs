@@ -296,7 +296,10 @@ async fn next_delivery(
             if let Some(message) = delivery.messages.pop_front() {
                 let message = Box::new(message);
                 return Ok(match delivery.unacknowledged.pop_front() {
-                    Some(kept) => TransportEvent::Unacknowledged(message, kept),
+                    Some(kept) => TransportEvent::Unacknowledged(
+                        Box::new(TransportEvent::Message(message)),
+                        kept,
+                    ),
                     None => TransportEvent::Message(message),
                 });
             }
@@ -804,8 +807,6 @@ fn parse_delivery(
                     }),
                     receive_span: receipt,
                     received_at: tokio::time::Instant::now(),
-                    native_group: None,
-                    constituents: Vec::new(),
                     earlier: Vec::new(),
                     waiting: None,
                     originals: Vec::from_iter(original),

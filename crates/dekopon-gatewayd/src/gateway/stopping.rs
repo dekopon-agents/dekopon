@@ -11,29 +11,25 @@ use tokio::{
 
 use super::{Gateway, observe_tick};
 use crate::{
-    INBOUND_BUFFER, cancel_session,
-    collection::{Collector, disposition},
+    collection::disposition,
     config::GithubEvent,
     follow, observe_session,
-    restart::{self, Arrival, Kept, Unsaved},
-    store::{DurableStore, StoreFailed},
-    transport::{InboundMessage, MessageId, OwnerStop, Status, TransportEvent, github::Acked},
-    via_label, wake,
+    restart::{Arrival, Kept, Row, Saving, Unsaved, finished_row},
+    store::StoreFailed,
+    transport::{InboundMessage, MessageId, Status, TransportEvent, github::Acked},
+    wake,
 };
-
-const LAST_READS: Duration = Duration::from_secs(2);
 
 // Dropping this ends the working signs still being sent, so they never lengthen a stop.
 pub(super) struct Stopping {
-    pub(super) store: Option<Arc<DurableStore>>,
+    pub(super) saving: Option<Saving>,
     pub(super) receiver: dekopon_concurrency::Receiver<TransportEvent>,
     pub(super) sessions: JoinSet<()>,
     pub(super) controls: JoinSet<()>,
     pub(super) ticks: JoinSet<wake::TickEnd>,
     pub(super) signs: JoinSet<()>,
-    pub(super) collector: Collector,
     pub(super) follow_pending: follow::Debounce,
-    pub(super) arrived: usize,
+    pub(super) finished: Option<dekopon_concurrency::Receiver<Row>>,
 }
 
 #[must_use]
@@ -48,7 +44,6 @@ impl Gateway {
         &mut self,
         sessions: &mut JoinSet<()>,
         controls: &mut JoinSet<()>,
-        collector: &mut Collector,
         follow_pending: &mut follow::Debounce,
         event: TransportEvent,
     ) -> Option<Arrival> {
@@ -56,9 +51,9 @@ impl Gateway {
             TransportEvent::Connected { name, identity } => {
                 Arc::make_mut(&mut self.identities).insert(name, identity);
             }
-            TransportEvent::Message(message) => return Some(Arrival::Message(message, None)),
-            TransportEvent::Unacknowledged(message, kept) => {
-                return Some(Arrival::Message(message, Some(kept)));
+            TransportEvent::Message(message) => return Some(Arrival::Message(message)),
+            TransportEvent::Unacknowledged(event, _) => {
+                return self.control(sessions, controls, follow_pending, *event);
             }
             TransportEvent::LateForward(late) => return Some(Arrival::Late(late)),
             TransportEvent::Delivery(message, ticket) => {
@@ -98,19 +93,7 @@ impl Gateway {
                     });
                 }
             }
-            TransportEvent::CancelRequested(request) => {
-                self.cancel_questions(controls, &request, OwnerStop::All);
-                let saved_dropped = self.restart.cancel(&request, OwnerStop::All);
-                if collector.cancel(&request) || saved_dropped {
-                    tracing::info!(
-                        event = "gateway_input_stop_requested",
-                        transport = %request.transport,
-                        via = via_label(request.via),
-                        "gateway.input.stop.requested"
-                    );
-                }
-                cancel_session(&self.runner, &request);
-            }
+            TransportEvent::CancelRequested(request) => self.stop_by_button(controls, &request),
         }
         None
     }
@@ -119,18 +102,16 @@ impl Gateway {
         &self,
         sessions: &mut JoinSet<()>,
         controls: &mut JoinSet<()>,
-        collector: &mut Collector,
         follow_pending: &mut follow::Debounce,
         arrival: Arrival,
     ) {
         match arrival {
-            Arrival::Message(message, kept) => {
+            Arrival::Message(message) => {
                 let received = message.receive_span.clone();
                 received.in_scope(|| {
                     self.dispatch_group_stop(controls, &message);
-                    self.dispatch(sessions, collector, follow_pending, *message);
+                    self.dispatch(sessions, follow_pending, *message);
                 });
-                answer(kept, Kept::Done);
             }
             Arrival::Late(late) => {
                 if let Err(late) = self.runner.gate.enrich(late) {
@@ -234,7 +215,7 @@ impl Gateway {
             grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX),
             "gateway.stopping"
         );
-        if stopping.store.is_some() {
+        if stopping.saving.is_some() {
             self.restart.listeners.close_unsaved();
             self.restart.intake().stop();
         } else {
@@ -242,31 +223,25 @@ impl Gateway {
         }
     }
 
-    pub(super) async fn save_waiting(
-        &self,
-        stopping: &mut Stopping,
-        finished: Option<dekopon_concurrency::Receiver<restart::Row>>,
-    ) {
-        let mut taken_up = Vec::new();
-        if let Some(mut finished) = finished {
-            while let Ok(row) = finished.try_recv() {
-                taken_up.push(row);
-            }
-        }
-        if let Some(store) = stopping.store.clone()
-            && restart::forget(&store, taken_up).await == Err(StoreFailed)
-        {
-            self.stop_saving(stopping);
-        }
+    pub(super) async fn save_waiting(&self, stopping: &mut Stopping) {
+        self.save_withheld(stopping).await;
         let waiting = self
             .restart
             .take_ready()
             .into_iter()
-            .chain(stopping.collector.take_all())
             .chain(stopping.follow_pending.take_all());
         for message in waiting {
             // What isn't saved is logged where the save was refused.
             self.save(stopping, message).await;
+        }
+    }
+
+    pub(super) async fn save_withheld(&self, stopping: &mut Stopping) {
+        if stopping.saving.is_none() {
+            return;
+        }
+        for arrival in self.runner.gate.withhold() {
+            self.keep_arrival(stopping, arrival).await;
         }
     }
 
@@ -283,9 +258,15 @@ impl Gateway {
                 () = sleep_until(until) => return TurnsEnd::TimeUp,
                 // The store keeps a fired wake pending and offers it again at the next start.
                 Some(result) = stopping.ticks.join_next() => drop(observe_tick(result)),
-                Some(result) = stopping.sessions.join_next() => observe_session(result),
+                Some(result) = stopping.sessions.join_next() => {
+                    observe_session(result);
+                    self.save_withheld(stopping).await;
+                }
                 Some(result) = stopping.controls.join_next() => observe_session(result),
-                Some(event) = stopping.receiver.recv(), if stopping.store.is_some() => {
+                Some(row) = finished_row(&mut stopping.finished), if stopping.saving.is_some() => {
+                    self.forget(stopping, row).await;
+                }
+                Some(event) = stopping.receiver.recv(), if stopping.saving.is_some() => {
                     self.keep(stopping, event).await;
                 }
             }
@@ -308,24 +289,25 @@ impl Gateway {
     }
 
     pub(super) async fn stop_listening(&mut self, stopping: &mut Stopping, deadline: Instant) {
-        if stopping.store.is_none() {
-            self.report_saved();
-            return;
-        }
         let intake = self.restart.intake().clone();
         let quiet = intake.quiet();
         tokio::pin!(quiet);
-        let until = deadline.min(Instant::now() + LAST_READS);
-        loop {
+        while stopping.saving.is_some() {
             tokio::select! {
                 biased;
+                () = sleep_until(deadline) => break,
+                Some(row) = finished_row(&mut stopping.finished) => {
+                    self.forget(stopping, row).await;
+                }
                 Some(event) = stopping.receiver.recv() => self.keep(stopping, event).await,
                 () = &mut quiet => break,
-                () = sleep_until(until) => break,
             }
         }
         self.restart.listeners.close();
-        while let Ok(event) = stopping.receiver.try_recv() {
+        // A reader can hand over its last message between the queue's look and the readers' one.
+        while Instant::now() < deadline
+            && let Ok(event) = stopping.receiver.try_recv()
+        {
             self.keep(stopping, event).await;
         }
         self.report_saved();
@@ -343,77 +325,82 @@ impl Gateway {
     }
 
     async fn keep(&mut self, stopping: &mut Stopping, event: TransportEvent) {
+        let (event, kept) = event.take_receipt();
         let arrival = self.control(
             &mut stopping.sessions,
             &mut stopping.controls,
-            &mut stopping.collector,
             &mut stopping.follow_pending,
             event,
         );
+        let saved = match arrival {
+            Some(arrival) => self.keep_arrival(stopping, arrival).await,
+            None => Kept::Done,
+        };
+        // A stop is acknowledged only once no saved message it ended can run again.
+        let forgotten = self.forget_dropped(stopping).await;
+        answer(
+            kept,
+            match (saved, forgotten) {
+                (Kept::Done, Kept::Done) => Kept::Done,
+                (Kept::NotSaved, _) | (_, Kept::NotSaved) => Kept::NotSaved,
+            },
+        );
+    }
+
+    async fn keep_arrival(&self, stopping: &mut Stopping, arrival: Arrival) -> Kept {
         match arrival {
-            None => {}
-            Some(Arrival::Message(message, kept)) => {
+            Arrival::Message(message) => {
                 let received = message.receive_span.clone();
                 let screened = received.in_scope(|| {
                     self.dispatch_group_stop(&mut stopping.controls, &message);
                     self.screen(
                         &mut stopping.sessions,
-                        &mut stopping.collector,
                         &mut stopping.follow_pending,
                         *message,
                     )
                 });
-                let outcome = match screened {
-                    Some(screened) => self.save_arrival(stopping, screened.into_message()).await,
+                match screened {
+                    Some(screened) => self.save(stopping, screened.into_message()).await,
                     None => Kept::Done,
-                };
-                answer(kept, outcome);
-            }
-            Some(Arrival::Late(late)) => {
-                if let Err(late) = self.runner.gate.enrich(late) {
-                    if self.restart.holds(&late) {
-                        // The message it belongs to is saved and stays answerable without it.
-                        self.save_arrival(stopping, *late).await;
-                    } else {
-                        late.unheld();
-                    }
                 }
             }
-            Some(Arrival::Delivery(message, ticket)) => {
+            Arrival::Late(late) => match self.runner.gate.enrich(late) {
+                Ok(()) => Kept::Done,
+                // The message it belongs to is saved and stays answerable without it.
+                Err(late) if self.restart.holds(&late) => self.save(stopping, *late).await,
+                Err(late) => {
+                    late.unheld();
+                    Kept::Done
+                }
+            },
+            Arrival::Delivery(message, ticket) => {
                 if !self.lists_github(&self.active.load(), &message) {
                     ticket.answer(Acked::Ignored);
-                    return;
+                    return Kept::Done;
                 }
-                ticket.answer(match self.save_arrival(stopping, *message).await {
+                let saved = self.save(stopping, *message).await;
+                ticket.answer(match saved {
                     Kept::Done => Acked::Queued,
                     Kept::NotSaved => Acked::Busy,
                 });
+                saved
             }
-            Some(Arrival::Due(message)) => {
-                self.save(stopping, *message).await;
+            Arrival::Due(message) => self.save(stopping, *message).await,
+            Arrival::Question(press) => {
+                disposition(&press.received, "shutdown");
+                Kept::Done
             }
-            Some(Arrival::Question(press)) => disposition(&press.received, "shutdown"),
         }
-        self.forget_dropped(stopping).await;
-    }
-
-    async fn save_arrival(&self, stopping: &mut Stopping, message: InboundMessage) -> Kept {
-        if stopping.arrived == INBOUND_BUFFER {
-            dekopon_core::warn_event!(event: "gateway_saving_stopped", class: "full");
-            self.stop_saving(stopping);
-        }
-        stopping.arrived += 1;
-        self.save(stopping, message).await
     }
 
     async fn save(&self, stopping: &mut Stopping, message: InboundMessage) -> Kept {
         let received = message.receive_span.clone();
-        let Some(store) = stopping.store.clone() else {
+        let Some(saving) = &stopping.saving else {
             disposition(&received, "shutdown");
             return Kept::NotSaved;
         };
         let sign = self.sign(&message, Status::Working);
-        match self.restart.save(&store, message).await {
+        match self.restart.save(saving, message).await {
             Ok(()) => {
                 disposition(&received, "saved");
                 stopping.signs.spawn(sign);
@@ -430,21 +417,34 @@ impl Gateway {
         }
     }
 
-    async fn forget_dropped(&self, stopping: &mut Stopping) {
-        let dropped = self.restart.take_dropped();
-        let Some(store) = stopping.store.clone() else {
-            return;
-        };
-        if restart::forget_held(&store, &dropped).await == Err(StoreFailed) {
+    async fn forget(&self, stopping: &mut Stopping, row: Row) {
+        if let Some(saving) = &stopping.saving
+            && saving.forget([row]).await == Err(StoreFailed)
+        {
             self.stop_saving(stopping);
+        }
+    }
+
+    async fn forget_dropped(&self, stopping: &mut Stopping) -> Kept {
+        let dropped = self.restart.take_dropped();
+        if dropped.is_empty() {
+            return Kept::Done;
+        }
+        let Some(saving) = &stopping.saving else {
+            return Kept::NotSaved;
+        };
+        if saving.forget_held(&dropped).await == Err(StoreFailed) {
+            self.stop_saving(stopping);
+            return Kept::NotSaved;
         }
         for held in &dropped {
             stopping.signs.spawn(self.sign(&held.message, Status::Idle));
         }
+        Kept::Done
     }
 
     fn stop_saving(&self, stopping: &mut Stopping) {
-        stopping.store = None;
+        stopping.saving = None;
         self.restart.listeners.close();
     }
 
@@ -469,7 +469,7 @@ impl Gateway {
     }
 }
 
-fn answer(kept: Option<tokio::sync::oneshot::Sender<Kept>>, outcome: Kept) {
+pub(super) fn answer(kept: Option<tokio::sync::oneshot::Sender<Kept>>, outcome: Kept) {
     if let Some(kept) = kept
         && kept.send(outcome).is_err()
     {

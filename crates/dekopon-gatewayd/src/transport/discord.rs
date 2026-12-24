@@ -711,8 +711,12 @@ impl DiscordTransport {
         }
     }
 
+    fn waiting_is_full(&self) -> bool {
+        self.waiting.values().map(Vec::len).sum::<usize>() >= MAX_WAITING_MESSAGES
+    }
+
     fn defer(&mut self, guild: &str, message: DiscordMessage) {
-        if self.waiting.values().map(Vec::len).sum::<usize>() >= MAX_WAITING_MESSAGES {
+        if self.waiting_is_full() {
             tracing::debug!(
                 event = "gateway_conversation_unresolved",
                 cause = "queue-full",
@@ -830,8 +834,6 @@ impl DiscordTransport {
             }),
             receive_span: received,
             received_at: Instant::now(),
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             originals: Vec::from_iter(original),
@@ -1004,7 +1006,10 @@ impl ChatTransport for DiscordTransport {
                 if self.waiting.is_empty() {
                     self.inbox.finish();
                 }
-                if let Some(saved) = self.inbox.next_saved() {
+                // A saved message that finds no room to wait for its channel would be lost.
+                if !self.waiting_is_full()
+                    && let Some(saved) = self.inbox.next_saved()
+                {
                     self.read_again(saved).await;
                     continue;
                 }
@@ -1013,6 +1018,7 @@ impl ChatTransport for DiscordTransport {
                     Ok(PumpResult::Ready | PumpResult::Idle) => {}
                     Err(error) => {
                         self.socket = None;
+                        self.inbox.finish();
                         return Err(error);
                     }
                 }
@@ -1988,7 +1994,9 @@ fn pending_assets(
         .iter()
         .take(MAX_ATTACHMENTS)
         .map(|attachment| {
-            let name = attachment["filename"].as_str().unwrap_or("attachment");
+            let name = attachment["filename"]
+                .as_str()
+                .unwrap_or(crate::asset::UNNAMED_FILE);
             let name = name[..floor_boundary(name, MAX_ATTACHMENT_NAME_BYTES)].to_owned();
             let source = attachment["id"]
                 .as_str()

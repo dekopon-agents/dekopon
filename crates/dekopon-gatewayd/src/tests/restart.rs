@@ -92,6 +92,7 @@ struct Life {
     directory: tempfile::TempDir,
     model: Arc<InterruptibleModel>,
     driver: Arc<RecordingDriver>,
+    gate: SessionGate,
     intake: Intake,
     stop: Option<oneshot::Sender<()>>,
     serving: tokio::task::JoinHandle<crate::ServeOutcome>,
@@ -105,7 +106,7 @@ struct Boot {
     answers: Vec<&'static str>,
     held: usize,
     max_concurrent: usize,
-    collector: crate::collection::Collector,
+    grace: Duration,
 }
 
 impl Boot {
@@ -120,7 +121,7 @@ impl Boot {
             answers: vec!["answered"],
             held: usize::MAX,
             max_concurrent: 4,
-            collector: crate::collection::Collector::new(&[], 4),
+            grace: GRACE,
         }
     }
 
@@ -181,6 +182,7 @@ impl Boot {
         runner.follow = Some(table);
         runner.durable = self.store.clone();
 
+        let gate = runner.gate.clone();
         let intake = Intake::default();
         let (mut resume, mut restart) = Resume::new(intake.clone(), messages);
         let mut transport = RecoveringTransport::new(build(generation));
@@ -209,14 +211,13 @@ impl Boot {
         .with_durable(self.store, None, None)
         .with_restart(restart);
         let (stop, stopped) = oneshot::channel::<()>();
-        let collector = self.collector;
+        let grace = self.grace;
         let serving = tokio::spawn(async move {
             gateway
                 .serve(
                     receiver,
                     async move { stopped.await.expect("the test stops the gateway") },
-                    GRACE,
-                    collector,
+                    grace,
                 )
                 .await
         });
@@ -224,6 +225,7 @@ impl Boot {
             directory,
             model,
             driver,
+            gate,
             intake,
             stop: Some(stop),
             serving,
@@ -507,30 +509,24 @@ async fn more_saved_messages_than_places_are_all_answered() {
     next.ended().await;
 }
 
-#[tokio::test]
-async fn a_line_waiting_in_a_followed_thread_is_answered_after_the_restart() {
-    let directory = temporary();
-    let store = durable_store(directory.path());
-    let followed = |store: &Arc<DurableStore>| {
-        let mut boot = Boot::slack(store);
-        boot.route["conversation"] = json!({"kind": ["channel"]});
-        boot.route["memory"] = json!({"mode": "persistent"});
-        boot
-    };
+fn followed_conversation() -> Conversation {
+    Conversation {
+        kind: ConversationKind::Thread,
+        container: Some(TEAM.to_owned()),
+        id: "c0123abc".to_owned(),
+        thread: Some("1700000000.000001".to_owned()),
+    }
+}
+
+fn follow_the_thread(store: &Arc<DurableStore>) {
     let key = crate::follow::follow_key(
         "scientist-slack",
         "reviewer",
         Some(TEAM),
         "c0123abc:1700000000.000001",
     );
-    let line = channel_message(
-        ALICE,
-        "1700000000.000002",
-        Some("1700000000.000001"),
-        "a line nobody addressed",
-    );
     Arc::new(FollowTable::restored(
-        Some(Arc::clone(&store)),
+        Some(Arc::clone(store)),
         Vec::new(),
         SystemTime::now(),
     ))
@@ -538,29 +534,32 @@ async fn a_line_waiting_in_a_followed_thread_is_answered_after_the_restart() {
         &key,
         FollowHome::Conversation(crate::store::ConversationKey::of(
             &"scientist-slack".parse().expect("transport"),
-            &Conversation {
-                kind: ConversationKind::Thread,
-                container: Some(TEAM.to_owned()),
-                id: "c0123abc".to_owned(),
-                thread: Some("1700000000.000001".to_owned()),
-            },
+            &followed_conversation(),
         )),
         SystemTime::now(),
     )
     .expect("the thread is followed");
+}
 
-    let mut socket = LiveSocket::slack();
-    let mut life = followed(&store).start(slack_life(&socket)).await;
-    socket.send(events_envelope("line", line));
-    socket.acknowledged("line").await;
-    life.stopping().await;
-    let model = Arc::clone(&life.model);
-    life.ended().await;
-    assert_eq!(model.requests(), 0);
-    assert_eq!(saved(&store), 1);
+fn followed_boot(store: &Arc<DurableStore>) -> Boot {
+    let mut boot = Boot::slack(store);
+    boot.route["conversation"] = json!({"kind": ["channel"]});
+    boot.route["memory"] = json!({"mode": "persistent"});
+    boot
+}
 
+fn followed_line() -> Value {
+    channel_message(
+        ALICE,
+        "1700000000.000002",
+        Some("1700000000.000001"),
+        "a line nobody addressed",
+    )
+}
+
+async fn the_next_gateway_answers_the_line(store: &Arc<DurableStore>) {
     let socket = LiveSocket::slack();
-    let next = followed(&store).start(slack_life(&socket)).await;
+    let next = followed_boot(store).start(slack_life(&socket)).await;
     for _ in 0..30 {
         // The restored line waits for more lines, as a new one does.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -573,6 +572,62 @@ async fn a_line_waiting_in_a_followed_thread_is_answered_after_the_restart() {
     }
     assert_eq!(next.driver.replies(), ["answered"]);
     assert_eq!(asked_about(&next.model, "a line nobody addressed"), 1);
+}
+
+#[tokio::test]
+async fn a_line_waiting_in_a_followed_thread_is_answered_after_the_restart() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    follow_the_thread(&store);
+    let mut socket = LiveSocket::slack();
+    let mut life = followed_boot(&store).start(slack_life(&socket)).await;
+    socket.send(events_envelope("line", followed_line()));
+    socket.acknowledged("line").await;
+    life.stopping().await;
+    let model = Arc::clone(&life.model);
+    life.ended().await;
+    assert_eq!(model.requests(), 0);
+    assert_eq!(saved(&store), 1);
+    the_next_gateway_answers_the_line(&store).await;
+}
+
+#[tokio::test]
+async fn a_followed_line_behind_a_running_turn_is_answered_after_the_restart() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    follow_the_thread(&store);
+    let mut socket = LiveSocket::slack();
+    let mut life = followed_boot(&store)
+        .holding_the_first_turn()
+        .start(slack_life(&socket))
+        .await;
+    socket.send(events_envelope(
+        "mention",
+        app_mention(
+            "u7other",
+            "1700000000.000001",
+            None,
+            "<@u0botbot> a long question",
+        ),
+    ));
+    socket.acknowledged("mention").await;
+    life.model.wait_until_entered().await;
+    socket.send(events_envelope("line", followed_line()));
+    socket.acknowledged("line").await;
+    let mut line = message("");
+    line.transport = "scientist-slack".to_owned();
+    line.conversation = followed_conversation();
+    until("the line waits behind the turn", || {
+        life.gate.has_waiting(&line)
+    })
+    .await;
+    life.stopping().await;
+    until("the line is saved", || saved(&store) == 1).await;
+    life.model.release();
+    let model = Arc::clone(&life.model);
+    life.ended().await;
+    assert_eq!(model.requests(), 1);
+    the_next_gateway_answers_the_line(&store).await;
 }
 
 fn discord_life(socket: &LiveSocket) -> impl FnOnce(CurrentGeneration) -> Box<dyn ChatTransport> {
@@ -861,49 +916,6 @@ async fn a_whatsapp_message_sent_to_a_stopping_gateway_is_answered_once_by_the_n
 }
 
 #[tokio::test]
-async fn an_album_still_being_collected_at_the_stop_is_saved() {
-    let directory = temporary();
-    let store = durable_store(directory.path());
-    let address = free_address();
-    let mut boot = whatsapp_boot(&store, address);
-    boot.transport["debounceMs"] = json!(5_000);
-    boot.collector = crate::collection::Collector::new(
-        &[serde_json::from_value(boot.transport.clone()).expect("typed transport")],
-        4,
-    );
-    let mut life = boot.start(whatsapp_life(address)).await;
-    listening(address).await;
-    let mut body = json!({
-        "object": "whatsapp_business_account",
-        "entry": [{"id": "123", "changes": [{"field": "messages", "value": {
-            "messaging_product": "whatsapp", "metadata": {"phone_number_id": "456"},
-            "contacts": [{"wa_id": "16035550100"}], "messages": []
-        }}]}]
-    });
-    body["entry"][0]["changes"][0]["value"]["messages"] = ["1", "2"]
-        .map(|id| {
-            json!({"id": format!("wamid.{id}"), "from": "16035550100", "type": "image",
-                "image": {"id": format!("100{id}"), "mime_type": "image/png"}})
-        })
-        .to_vec()
-        .into();
-    let response = post_signed(
-        &reqwest::Client::new(),
-        format!("http://{address}/wa"),
-        b"secret",
-        serde_json::to_vec(&body).expect("body"),
-        &[],
-    )
-    .await;
-    assert!(response.status().is_success());
-    life.stopping().await;
-    let model = Arc::clone(&life.model);
-    life.ended().await;
-    assert_eq!(model.requests(), 0);
-    assert_eq!(saved(&store), 2);
-}
-
-#[tokio::test]
 async fn telegram_is_not_polled_past_a_message_that_was_not_saved() {
     for denied in [false, true] {
         let directory = temporary();
@@ -972,7 +984,20 @@ async fn telegram_is_not_polled_past_a_message_that_was_not_saved() {
     }
 }
 
-struct ScriptedTransport(VecDeque<TransportEvent>);
+#[derive(Default)]
+struct ScriptedTransport {
+    events: VecDeque<TransportEvent>,
+    inbox: crate::restart::Inbox,
+}
+
+impl ScriptedTransport {
+    fn new(events: impl IntoIterator<Item = TransportEvent>) -> Self {
+        Self {
+            events: events.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
 
 impl ChatTransport for ScriptedTransport {
     fn name(&self) -> &str {
@@ -989,14 +1014,19 @@ impl ChatTransport for ScriptedTransport {
         &mut self,
     ) -> futures_util::future::BoxFuture<'_, Result<TransportEvent, TransportError>> {
         Box::pin(async {
-            match self.0.pop_front() {
+            match self.events.pop_front() {
                 Some(event) => Ok(event),
-                None => std::future::pending().await,
+                None => {
+                    self.inbox.finish();
+                    std::future::pending().await
+                }
             }
         })
     }
 
-    fn resume(&mut self, _resume: &mut Resume) -> OnStop {
+    fn resume(&mut self, resume: &mut Resume) -> OnStop {
+        self.inbox = resume.inbox("dev");
+        assert_eq!(self.inbox.begin(), Phase::Serving);
         OnStop::KeepListening
     }
 
@@ -1014,7 +1044,7 @@ async fn a_stop_with_no_turn_running_takes_no_time() {
             document(directory.path())["transports"][0].clone(),
             document(directory.path())["routes"][0].clone(),
         )
-        .start(|_| Box::new(ScriptedTransport(VecDeque::new())))
+        .start(|_| Box::new(ScriptedTransport::default()))
         .await;
     let asked = tokio::time::Instant::now();
     life.stop
@@ -1026,24 +1056,33 @@ async fn a_stop_with_no_turn_running_takes_no_time() {
     assert_eq!(asked.elapsed(), Duration::ZERO);
 }
 
-#[tokio::test]
-async fn a_message_acknowledged_just_before_the_stop_is_saved() {
-    let directory = temporary();
-    let store = durable_store(directory.path());
+fn acknowledged_before_the_stop() -> TransportEvent {
     let mut acknowledged = message("acknowledged, not yet read");
     acknowledged.originals = Vec::from_iter(crate::restart::Original::of(
         &json!({"text": "acknowledged"}),
         &tracing::Span::none(),
     ));
-    let mut life = Boot::slack(&store)
-        .on(
-            document(directory.path())["transports"][0].clone(),
-            document(directory.path())["routes"][0].clone(),
-        )
+    TransportEvent::Message(Box::new(acknowledged))
+}
+
+fn scripted_boot(store: &Arc<DurableStore>, directory: &Path) -> Boot {
+    let document = document(directory);
+    Boot::slack(store).on(
+        document["transports"][0].clone(),
+        document["routes"][0].clone(),
+    )
+}
+
+#[tokio::test]
+async fn every_message_acknowledged_before_the_stop_is_saved() {
+    const ACKNOWLEDGED: usize = 128;
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let mut life = scripted_boot(&store, directory.path())
         .start(|_| {
-            Box::new(ScriptedTransport(VecDeque::from([
-                TransportEvent::Message(Box::new(acknowledged)),
-            ])))
+            Box::new(ScriptedTransport::new(
+                std::iter::repeat_with(acknowledged_before_the_stop).take(ACKNOWLEDGED),
+            ))
         })
         .await;
     // The gateway's task has not run yet, so the stop comes before it reads its queue.
@@ -1055,6 +1094,256 @@ async fn a_message_acknowledged_just_before_the_stop_is_saved() {
     let model = Arc::clone(&life.model);
     life.ended().await;
     assert_eq!(model.requests(), 0);
+    assert_eq!(saved(&store), ACKNOWLEDGED);
+}
+
+#[tokio::test]
+async fn a_store_that_does_not_answer_ends_neither_the_grace_nor_a_delivery() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let mut socket = LiveSocket::slack();
+    let mut boot = Boot::slack(&store).holding_the_first_turn();
+    boot.grace = Duration::from_secs(2);
+    let mut life = boot.start(slack_life(&socket)).await;
+    socket.send(events_envelope(
+        "first",
+        direct_message(ALICE, "1700000000.000001", "a long question"),
+    ));
+    socket.acknowledged("first").await;
+    life.model.wait_until_entered().await;
+    life.stopping().await;
+    let (free, freed) = std::sync::mpsc::channel::<()>();
+    let (taken, held) = oneshot::channel();
+    let stuck = Arc::clone(&store);
+    let holder = std::thread::spawn(move || {
+        let _held = stuck.hold_for_test();
+        taken.send(()).expect("the test waits for the lock");
+        freed.recv().expect("the test frees the store");
+    });
+    held.await.expect("the store is held");
+    socket.send(events_envelope("second", second_question()));
+    socket.closed_without_acknowledging().await;
+    life.ended().await;
+    free.send(()).expect("the holder waits");
+    holder.join().expect("the holder ends");
+}
+
+#[tokio::test]
+async fn a_stop_whose_saved_message_cannot_be_deleted_is_not_acknowledged() {
+    let in_thread = |ts: &str, text: &str| {
+        let mut event = direct_message(ALICE, ts, text);
+        event["thread_ts"] = json!("1700000000.000001");
+        event
+    };
+    let pressed = json!({
+        "type": "interactive",
+        "envelope_id": "stop",
+        "payload": {
+            "type": "block_actions",
+            "team": {"id": TEAM},
+            "user": {"id": ALICE},
+            "channel": {"id": "d0123abc"},
+            "message": {"ts": "1700000000.000009", "thread_ts": "1700000000.000001"},
+            "actions": [{"action_id": "dekopon-cancel", "value": "d0123abc"}],
+        },
+    });
+    let said = events_envelope("stop", in_thread("1700000000.000003", "stop"));
+    for stop in [said, pressed] {
+        let directory = temporary();
+        let store = durable_store(directory.path());
+        let (mut socket, mut life) = held_slack(&store).await;
+        life.stopping().await;
+        socket.send(events_envelope(
+            "second",
+            in_thread("1700000000.000002", "and another thing"),
+        ));
+        socket.acknowledged("second").await;
+        store.deny_writes_for_test(true);
+        socket.send(stop);
+        socket.closed_without_acknowledging().await;
+        life.ended().await;
+    }
+}
+
+#[tokio::test]
+async fn a_saved_message_still_waiting_behind_a_turn_outlasts_a_second_stop() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let (mut socket, mut life) = held_slack(&store).await;
+    life.stopping().await;
+    for (envelope, ts, text) in [
+        ("second", "1700000000.000002", "the second question"),
+        ("third", "1700000000.000003", "the third question"),
+    ] {
+        let mut event = direct_message(ALICE, ts, text);
+        event["thread_ts"] = json!("1700000000.000001");
+        socket.send(events_envelope(envelope, event));
+        socket.acknowledged(envelope).await;
+    }
+    life.model.release();
+    life.ended().await;
+    assert_eq!(saved(&store), 2);
+
+    let socket = LiveSocket::slack();
+    let mut boot = Boot::slack(&store).holding_the_first_turn();
+    boot.route["steering"] = json!("queue");
+    let mut next = boot.start(slack_life(&socket)).await;
+    next.model.wait_until_entered().await;
+    until("the row of the message in a turn is deleted", || {
+        saved(&store) == 1
+    })
+    .await;
+    next.stopping().await;
+    next.model.release();
+    assert_eq!(next.replied(1).await, ["answered"]);
+    assert_eq!(asked_about(&next.model, "the third question"), 0);
+    next.ended().await;
+    assert_eq!(saved(&store), 1);
+
+    let socket = LiveSocket::slack();
+    let last = Boot::slack(&store).start(slack_life(&socket)).await;
+    assert_eq!(last.replied(1).await, ["answered"]);
+    assert_eq!(asked_about(&last.model, "the third question"), 1);
+}
+
+#[tokio::test]
+async fn a_github_event_waiting_behind_a_turn_at_the_stop_is_saved() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let client = reqwest::Client::new();
+    let address = free_address();
+    let mut life = github_boot(&store, address)
+        .holding_the_first_turn()
+        .start(github_life(address))
+        .await;
+    listening(address).await;
+    for guid in ["first", "second", "third"] {
+        assert_eq!(
+            signed_reload_delivery(&client, address, guid, "pull_request", "repo").await,
+            reqwest::StatusCode::OK
+        );
+        if guid == "first" {
+            life.model.wait_until_entered().await;
+        }
+    }
+    life.stopping().await;
+    until("both waiting events are saved", || saved(&store) == 2).await;
+    life.model.release();
+    until("the first turn ends", || !life.driver.replies().is_empty()).await;
+    let model = Arc::clone(&life.model);
+    life.ended().await;
+    assert_eq!(model.requests(), 1);
+    assert_eq!(saved(&store), 2);
+}
+
+#[tokio::test]
+async fn a_saved_message_is_answered_under_the_trace_it_was_received_in() {
+    use dekopon_broker_protocol::ChatTransportKind;
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+    let (provider, _sink) = exporting_provider();
+    let _guard = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")))
+        .set_default();
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let received = crate::transport::receive_span(ChatTransportKind::Slack);
+    let mut question = message("saved");
+    question.originals = Vec::from_iter(crate::restart::Original::of(&json!({}), &received));
+    let (_, restart) = Resume::new(Intake::default(), Vec::new());
+    let saving = crate::restart::Saving {
+        store: Arc::clone(&store),
+        until: tokio::time::Instant::now() + WAIT,
+    };
+    restart.save(&saving, question).await.expect("saves");
+    let rows = store.restore(SystemTime::now()).expect("restores").messages;
+    let (mut resume, _restart) = Resume::new(Intake::default(), rows);
+    let mut saved = resume.saved("dev");
+    let (_original, again) = saved
+        .pop_front()
+        .expect("one saved message")
+        .open(ChatTransportKind::Slack);
+    let trace = |span: &tracing::Span| {
+        dekopon_telemetry::span_trace_context(span)
+            .expect("a sampled receipt")
+            .trace_id
+    };
+    assert_eq!(trace(&again), trace(&received));
+}
+
+#[tokio::test]
+async fn a_discord_channel_with_more_saved_messages_than_lookups_can_hold_answers_them_all() {
+    const SENT: usize = 33;
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let socket = discord_socket();
+    let mut life = discord_boot(&store)
+        .holding_the_first_turn()
+        .start(discord_life(&socket))
+        .await;
+    let sent = |index: usize, channel: &str, guild: Option<&str>, text: &str| {
+        let id = (333_333_333_333_333_000 + index).to_string();
+        let mut message = discord_message(&id, channel, guild, DISCORD_USER, false, text);
+        message["mentions"] = json!([{"id": DISCORD_BOT}]);
+        discord_dispatch(2, "MESSAGE_CREATE", message)
+    };
+    socket.send(sent(0, DISCORD_CHANNEL, None, "a long question"));
+    life.model.wait_until_entered().await;
+    life.stopping().await;
+    let text = |index: usize| format!("mention number {index}.");
+    for index in 1..=SENT {
+        let guild = Some(DISCORD_GUILD);
+        socket.send(sent(index, "222222222222222223", guild, &text(index)));
+        // One at a time, so the channel's own lookup is never full here.
+        until("the mention is saved", || saved(&store) == index).await;
+    }
+    life.model.release();
+    life.ended().await;
+
+    let socket = discord_socket();
+    let mut boot = discord_boot(&store);
+    boot.answers = vec!["answered"; SENT];
+    let next = boot.start(discord_life(&socket)).await;
+    until("every saved mention reaches a turn", || {
+        (1..=SENT).all(|index| asked_about(&next.model, &text(index)) > 0)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_still_being_read_at_the_stop_may_use_the_rest_of_the_grace() {
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let socket = discord_socket();
+    let looked_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&looked_up);
+    let answered = discord_handler(socket.url.clone());
+    let http = spawn_http_mock(move |path: &str, body: &str| {
+        if path.starts_with("/api/v10/channels/") {
+            seen.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(2_500));
+        }
+        answered(path, body)
+    });
+    let mut life = discord_boot(&store)
+        .start(move |_| Box::new(discord(&http.base)))
+        .await;
+    let mut mention = discord_message(
+        DISCORD_MESSAGE,
+        "222222222222222223",
+        Some(DISCORD_GUILD),
+        DISCORD_USER,
+        false,
+        "just before the stop",
+    );
+    mention["mentions"] = json!([{"id": DISCORD_BOT}]);
+    socket.send(discord_dispatch(2, "MESSAGE_CREATE", mention));
+    until("the channel is looked up", || {
+        looked_up.load(Ordering::SeqCst)
+    })
+    .await;
+    life.stopping().await;
+    life.ended().await;
     assert_eq!(saved(&store), 1);
 }
 

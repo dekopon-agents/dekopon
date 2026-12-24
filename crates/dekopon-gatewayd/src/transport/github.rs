@@ -359,8 +359,6 @@ fn screen(
         liveness: None,
         receive_span: receipt.clone(),
         received_at: tokio::time::Instant::now(),
-        native_group: None,
-        constituents: Vec::new(),
         earlier: Vec::new(),
         waiting: None,
         originals: Vec::from_iter(original),

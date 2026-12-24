@@ -1,10 +1,10 @@
 use std::{fmt, num::NonZeroU32};
 
 use dekopon_agent::wake::WakeId;
-use dekopon_broker_protocol::{ChatTransportKind, Conversation, TraceParent};
+use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind, TraceParent};
 use dekopon_core::{AgentId, Subject, TransportId};
 use dekopon_process::JobId;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::{
     memory::journal::FollowMarker,
@@ -77,7 +77,7 @@ impl RecordVersion {
 const ANSWERED_WITHIN_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) wakes: Vec<WakeRow>,
@@ -161,13 +161,14 @@ impl Snapshot {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct AnchorRow {
     pub(crate) transport: TransportId,
     pub(crate) kind: ChatTransportKind,
     pub(crate) subject: Subject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) subject_id: Option<Subject>,
+    #[serde(deserialize_with = "stored_conversation")]
     pub(crate) conversation: Conversation,
     pub(crate) reply: ReplyTarget,
     pub(crate) agent: AgentId,
@@ -177,8 +178,29 @@ pub(crate) struct AnchorRow {
     pub(crate) level: Option<dekopon_broker_protocol::ConversationLevel>,
 }
 
+// `Conversation` refuses unknown fields because it is part of the broker's frames; a saved row may
+// have come from a newer release.
+#[derive(Deserialize)]
+#[serde(remote = "Conversation", rename_all = "camelCase")]
+struct StoredConversation {
+    kind: ConversationKind,
+    container: Option<String>,
+    id: String,
+    thread: Option<String>,
+}
+
+fn stored_conversation<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Conversation, D::Error> {
+    let conversation = StoredConversation::deserialize(deserializer)?;
+    conversation
+        .is_bounded()
+        .then_some(conversation)
+        .ok_or_else(|| D::Error::custom("conversation part is not canonical"))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct WakeRow {
     #[serde(with = "wake_id")]
     pub(crate) id: WakeId,
@@ -191,7 +213,7 @@ pub(crate) struct WakeRow {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "type", deny_unknown_fields, rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum WakeRowKind {
     Once,
     Watch(WatchRow),
@@ -201,14 +223,14 @@ pub(crate) enum WakeRowKind {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RepeatRow {
     pub(crate) every_seconds: NonZeroU32,
     pub(crate) check: Option<RepeatCheck>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RepeatCheck {
     pub(crate) script: String,
     pub(crate) prev: CheckOutput,
@@ -240,7 +262,7 @@ impl CheckState {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct WatchRow {
     pub(crate) script: String,
     pub(crate) prev: String,
@@ -249,7 +271,7 @@ pub(crate) struct WatchRow {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PendingDelivery {
     pub(crate) text: String,
     pub(crate) notice: String,
@@ -258,14 +280,14 @@ pub(crate) struct PendingDelivery {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct FollowRow {
     pub(crate) key: String,
     pub(crate) marker: FollowMarker,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct JobRow {
     #[serde(with = "job_id")]
     pub(crate) id: JobId,
@@ -285,7 +307,7 @@ impl SavedId {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct MessageRow {
     pub(crate) id: SavedId,
     pub(crate) saved_at_ms: u64,

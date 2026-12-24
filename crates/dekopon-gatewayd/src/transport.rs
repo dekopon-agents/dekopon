@@ -65,8 +65,6 @@ pub(crate) struct InboundMessage {
     pub liveness: Option<LivenessTarget>,
     pub receive_span: tracing::Span,
     pub received_at: tokio::time::Instant,
-    pub native_group: Option<String>,
-    pub constituents: Vec<tracing::Span>,
     pub earlier: Vec<String>,
     pub waiting: Option<Box<InboundMessage>>,
     pub originals: Vec<crate::restart::Original>,
@@ -130,11 +128,17 @@ impl InboundMessage {
             .any(crate::restart::Original::is_restored)
     }
 
+    // A mention its sender may not make gives `waiting` back to be answered by itself, so that line
+    // keeps its own originals.
     pub(crate) fn taken_up(&mut self) {
         self.originals.clear();
-        if let Some(waiting) = &mut self.waiting {
-            waiting.taken_up();
-        }
+    }
+
+    pub(crate) fn refusal(&self) -> Option<InputRefusal> {
+        self.input_refusal.or_else(|| {
+            (self.asset_overflow || self.assets.len() > crate::asset::MAX_ASSETS_PER_MESSAGE)
+                .then_some(InputRefusal::TooMuch)
+        })
     }
 
     pub(crate) fn unheld(&self) {
@@ -153,12 +157,25 @@ pub enum MediaRefusal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InputRefusal {
     Unsupported,
+    TooMuch,
 }
 
 impl InputRefusal {
     pub(crate) const fn reason(self) -> &'static str {
         match self {
             Self::Unsupported => "unsupported-message",
+            Self::TooMuch => "input-limit",
+        }
+    }
+
+    pub(crate) const fn reply(self) -> &'static str {
+        match self {
+            Self::Unsupported => {
+                "Please resend as text, a voice note or other audio, a video, a PNG, JPEG, WebP, HEIC or HEIF image, a sticker, a location, a contact card, or a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file."
+            }
+            Self::TooMuch => {
+                "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece."
+            }
         }
     }
 }
@@ -336,7 +353,7 @@ pub(crate) enum TransportEvent {
     },
     Message(Box<InboundMessage>),
     Unacknowledged(
-        Box<InboundMessage>,
+        Box<TransportEvent>,
         tokio::sync::oneshot::Sender<crate::restart::Kept>,
     ),
     LateForward(Box<InboundMessage>),
@@ -351,6 +368,26 @@ pub(crate) enum TransportEvent {
         private_thread: bool,
         received: tracing::Span,
     },
+}
+
+impl TransportEvent {
+    pub(crate) fn take_receipt(
+        self,
+    ) -> (
+        Self,
+        Option<tokio::sync::oneshot::Sender<crate::restart::Kept>>,
+    ) {
+        match self {
+            Self::Unacknowledged(event, kept) => (*event, Some(kept)),
+            event @ (Self::Connected { .. }
+            | Self::Message(_)
+            | Self::LateForward(_)
+            | Self::Delivery(..)
+            | Self::CancelRequested(_)
+            | Self::Question(_)
+            | Self::FollowLeave { .. }) => (event, None),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -429,11 +466,7 @@ pub(crate) fn same_conversation(left: &Conversation, right: &Conversation) -> bo
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
-#[serde(
-    deny_unknown_fields,
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum ThreadClaim {
     Slack {
         team_id: String,
@@ -620,7 +653,6 @@ pub(crate) struct CancelPress {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
-    deny_unknown_fields,
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
@@ -840,6 +872,14 @@ pub(crate) trait ProgressMessage: Send + Sync {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<(), TransportError>;
+    // The last edit of a message that stays.
+    async fn settle(
+        &self,
+        message: &MessageRef,
+        text: &ProgressText,
+    ) -> Result<(), TransportError> {
+        self.edit(message, text, false).await
+    }
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError>;
     async fn finalize(
         &self,

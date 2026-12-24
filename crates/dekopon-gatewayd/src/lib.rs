@@ -87,7 +87,7 @@ use crate::{
         model_bearer_token,
     },
     transport::{
-        AssetFetcher, CancelRequest, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
+        AssetFetcher, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
         discord::{DiscordTransport, MessageContent},
         github::GithubTransport,
         local::LocalTransport,
@@ -456,7 +456,6 @@ where
         }
     };
     let shutdown_grace = config.shutdown_grace;
-    let collector = collection::Collector::new(&config.transports, config.sessions.max_concurrent);
     let proxy_listener = config.proxy.clone();
     let control_listener = config.control_api.clone();
     let control_store = durable.clone();
@@ -513,9 +512,7 @@ where
             enqueue_boot(&sender, boot).await;
         }
     }
-    let outcome = gateway
-        .serve(receiver, stopped, shutdown_grace, collector)
-        .await;
+    let outcome = gateway.serve(receiver, stopped, shutdown_grace).await;
     readers.abort_all();
     owned_tasks.shutdown().await;
     configured.drain_credentials().await;
@@ -1368,26 +1365,6 @@ fn spawn_tick(
         }
     });
     Ok(())
-}
-
-fn cancel_session(runner: &Arc<SessionRunner>, request: &CancelRequest) {
-    runner.jobs.cancel_owner(request);
-    match runner.gate.cancel(request).running.ignored_reason() {
-        None => tracing::info!(
-            event = "gateway_session_stop_requested",
-            transport = %request.transport,
-            via = via_label(request.via),
-            "gateway.session.stop.requested"
-        ),
-        // Ignored here since only the subject that started a session may stop it, and a session
-        // that already ended has nothing left to stop.
-        Some(reason) => tracing::debug!(
-            event = "gateway_session_stop_ignored",
-            transport = %request.transport,
-            reason,
-            "gateway.session.stop.ignored"
-        ),
-    }
 }
 
 const fn via_label(via: dekopon_agent::CancelVia) -> &'static str {
