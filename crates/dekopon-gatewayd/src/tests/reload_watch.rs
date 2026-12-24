@@ -31,6 +31,16 @@ async fn panics() -> GatewaydError {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_reload_task_stops_the_gateway_with_its_cause() {
+    let outcome = serve_seeded(std::future::pending(), panics()).await;
+
+    assert!(matches!(
+        outcome,
+        ServeOutcome::ReloadPanicked(TaskOutcome::Panicked)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_reload_task_stops_the_gateway_with_its_cause() {
     let outcome = serve_seeded(std::future::pending(), async {
         GatewaydError::BrokerGeneration

@@ -1189,7 +1189,7 @@ mod tests {
     #[test]
     fn every_metering_problem_is_reported_at_once() {
         let config = parse(
-            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 10, period: 5h}]\n  idle:\n    meteredModels: []\n    meters: []\n  missing:\n    meteredModels: [absent]\n    meters: []\n  reviewer:\n    meteredModels: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9}\n",
+            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 0, period: 5h}]\n  idle:\n    meteredModels: []\n    meters: []\n  missing:\n    meteredModels: [absent]\n    meters: []\n  reviewer:\n    meteredModels: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9}\n",
         )
         .unwrap();
         let mut problems = Vec::new();
@@ -1203,6 +1203,10 @@ mod tests {
             problems,
             [
                 MeteringProblem::UnknownAgent { entry: 1 },
+                MeteringProblem::ZeroLimit {
+                    agent: "entry #1".to_owned(),
+                    meter: 0
+                },
                 MeteringProblem::EmptyMeters {
                     agent: "idle".to_owned()
                 },

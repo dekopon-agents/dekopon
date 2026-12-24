@@ -5042,6 +5042,15 @@ routes:
                 "{spelling}: {problems:?}"
             );
         }
+        for retired in ["debounceMs", "debounceMaxWaitMs"] {
+            let setting = format!("graphApiVersion: v23.0\n    {retired}: 0");
+            let document = TRANSPORTS.replace("graphApiVersion: v23.0", &setting);
+            let error = super::decode(format!("{PREAMBLE}{document}").as_bytes()).unwrap_err();
+            assert!(
+                dekopon_core::error_chain(&error).contains(&format!("unknown field `{retired}`")),
+                "{error:?}"
+            );
+        }
 
         let error = resolved(
             "transports:
