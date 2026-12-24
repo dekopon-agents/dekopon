@@ -1451,17 +1451,19 @@ impl WakeStore {
                         let wake = &mut wakes[index];
                         wake.pending = None;
                         if let WakeKind::Repeat(repeat) = &wake.kind {
-                            if let Some(reason) = lost {
-                                return Some((wakes.remove(index).note, reason));
+                            if lost.is_some() {
+                                wakes.remove(index);
+                                return lost;
                             }
                             wake.next_at = repeat.next_after(wake.next_at, now);
                         }
                         None
                     },
                 )?;
-                Ok(removed.map(|(note, reason)| {
+                Ok(removed.map(|reason| {
                     tracing::info!(event = "gateway_wake_removed", wake.id = %id, reason, "gateway.wake.removed");
-                    format!("I removed repeating wake {id}, because {reason}. Its note was:\n{note}")
+                    // The note stays out: it can hold what this chat may no longer read.
+                    format!("I removed repeating wake {id}, because {reason}.")
                 }))
             }
             Delivered::Job(id) => self

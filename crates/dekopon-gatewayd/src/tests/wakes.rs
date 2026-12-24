@@ -2041,15 +2041,26 @@ async fn a_repeat_starts_at_its_clock_time_and_one_past_the_horizon_is_refused()
     let directory = temporary();
     let (broker, _observed) = host_stub_broker(directory.path(), vec![probe_listing()]).await;
     let store = wake_store_with_horizon(directory.path(), DAY);
+    let first = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .unwrap()
+        + Duration::from_secs(2 * 3600);
+    let there = first.to_offset(time::macros::offset!(-5));
+    let from = format!(
+        "{}T{:02}:{:02}:{:02}-05:00",
+        there.date(),
+        there.hour(),
+        there.minute(),
+        there.second()
+    );
     let models = ModelScript::new([
         script_call("wake at 2999-12-24T09:00-05:00 'too far'"),
         script_call("wake every 1d 'too far' --from 2999-12-24T09:00-05:00"),
-        script_call(
-            "wake every 1d 'too late' --from 2020-12-24T09:00-05:00; wake every 1d stretch --from 'in 2h'",
-        ),
+        script_call(&format!(
+            "wake every 1d 'too late' --from 2020-12-24T09:00-05:00; wake every 1d stretch --from {from}"
+        )),
         answer("Set."),
     ]);
-    let before = SystemTime::now();
     run_session(
         runner_with_wakes(broker, Arc::clone(&models), &store),
         journal_route(),
@@ -2065,11 +2076,22 @@ async fn a_repeat_starts_at_its_clock_time_and_one_past_the_horizon_is_refused()
     assert_eq!(tool_message(&models, 2), too_far);
     let set = tool_message(&models, 3);
     assert!(set.contains("give one still to come"), "{set}");
-    assert!(set.contains("Z, in 2h\nnote: stretch\nrepeats every 86400"));
+    let due = format!(
+        "wake 1: due {}T{:02}:{:02}:{:02}Z, in 1h 59m ",
+        first.date(),
+        first.hour(),
+        first.minute(),
+        first.second()
+    );
+    assert!(set.contains(&due), "{set}");
+    assert!(set.contains("\nnote: stretch\nrepeats every 86400"));
     let rows = stored_wakes(&store);
     assert_eq!(rows.len(), 1);
-    let first = rows[0]["nextAtMs"].as_u64().unwrap() - crate::store::millis(before);
-    assert!((7_200_000..7_260_000).contains(&first), "{first}");
+    let kept = rows[0]["nextAtMs"].as_u64().unwrap();
+    assert!(
+        kept.abs_diff(crate::store::millis(first.into())) <= 1,
+        "{kept}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2136,7 +2158,7 @@ async fn a_repeat_goes_with_one_message_only_when_its_person_or_channel_lost_acc
             )
             .await;
             let told = format!(
-                "I removed repeating wake {id}, because the person or channel it ran for no longer has access here. Its note was:\nstretch"
+                "I removed repeating wake {id}, because the person or channel it ran for no longer has access here."
             );
             if removed {
                 assert_eq!(driver.replies(), [told], "{response:?}");
@@ -2215,7 +2237,7 @@ async fn a_repeat_whose_agent_was_removed_is_reported_once_and_gone_after_a_rest
     assert_eq!(
         driver.replies(),
         [format!(
-            "I removed repeating wake {id}, because its agent no longer answers here. Its note was:\nstretch"
+            "I removed repeating wake {id}, because its agent no longer answers here."
         )]
     );
     drop(store);
