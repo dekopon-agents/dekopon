@@ -269,12 +269,12 @@ impl CurrentGeneration {
         conversation: &Conversation,
         subject: &Subject,
         event: GithubEvent,
-    ) -> bool {
+    ) -> Option<config::GithubRunsWithoutPullRequest> {
         self.0
             .load()
             .routes
             .github_route(transport, conversation, subject, event)
-            .is_some()
+            .map(|route| route.github_runs_without_pull_request)
     }
 }
 
@@ -1372,9 +1372,13 @@ impl Gateway {
     ) {
         let generation = self.active.load();
         let report = ticket.report.take();
-        let listed = match &message.message_id {
-            MessageId::Github(batch) => {
-                transport::github::starts_a_turn(batch.lead())
+        let refused = match &message.message_id {
+            MessageId::Github(batch) if !transport::github::starts_a_turn(batch.lead()) => {
+                Some(transport::github::without_a_turn(batch.lead()))
+            }
+            MessageId::Github(batch)
+                if message.addressed != Some(false)
+                    && self.drivers.contains_key(&message.transport)
                     && generation
                         .routes
                         .github_route(
@@ -1383,25 +1387,25 @@ impl Gateway {
                             message.subject.name(),
                             batch.lead().event,
                         )
-                        .is_some()
+                        .is_some() =>
+            {
+                None
             }
-            MessageId::Native(_)
+            MessageId::Github(_)
+            | MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
             | MessageId::Wake { .. }
             | MessageId::Subagent { .. }
-            | MessageId::Job { .. } => false,
+            | MessageId::Job { .. } => Some("not-listed"),
         };
-        let starts = listed
-            && self.drivers.contains_key(&message.transport)
-            && message.addressed != Some(false);
         if let (Some(store), Some(report)) = (&self.runner.wakes, report)
             && store.follows(&report, SystemTime::now())
         {
             let store = Arc::clone(store);
             let span = message.receive_span.clone();
             // The turn has its own task, since the serve loop looks for the saved wake when the save's task ends.
-            let turn = starts.then(|| {
+            let turn = refused.is_none().then(|| {
                 let (go, ready) = tokio::sync::oneshot::channel();
                 let runner = Arc::clone(&self.runner);
                 let active = Arc::clone(&self.active);
@@ -1448,8 +1452,8 @@ impl Gateway {
             );
             return;
         }
-        if !starts {
-            session::record_admission(&message, "ignored", 0, None);
+        if let Some(reason) = refused {
+            session::record_admission(&message, "ignored", 0, Some(reason));
             ticket.answer(transport::github::Acked::Ignored);
             return;
         }

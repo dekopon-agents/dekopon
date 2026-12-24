@@ -140,6 +140,8 @@ pub(crate) enum FatalError {
     // Flow::Exit stops at a pipeline stage or command substitution, but ask must end the script.
     Asked,
     Limit(LimitExceeded),
+    OutOfMemory,
+    Process(crate::script_process::ProcessError),
     Unsupported(String),
     Assertion(String),
     IncompleteCapture { omitted: u64 },
@@ -607,7 +609,6 @@ pub(crate) mod test_support {
         );
         let outcome = crate::interp::run_with_tree(
             "cat",
-            None,
             Some(reader),
             context.invoker,
             context.budget.fork().internal(),

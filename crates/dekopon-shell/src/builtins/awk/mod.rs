@@ -193,6 +193,8 @@ impl From<CommandFailure> for RunError {
             other @ (CommandFailure::Status { .. }
             | CommandFailure::Fatal(
                 FatalError::Unsupported(_)
+                | FatalError::OutOfMemory
+                | FatalError::Process(_)
                 | FatalError::Asked
                 | FatalError::Assertion(_)
                 | FatalError::IncompleteCapture { .. },

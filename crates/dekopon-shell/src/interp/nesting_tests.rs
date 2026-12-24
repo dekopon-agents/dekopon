@@ -90,6 +90,8 @@ fn assert_recursion_refusal(error: super::FatalError) {
             maximum: 32,
         }) => {}
         other @ (super::FatalError::Limit(_)
+        | super::FatalError::OutOfMemory
+        | super::FatalError::Process(_)
         | super::FatalError::Unsupported(_)
         | super::FatalError::IncompleteCapture { .. }
         | super::FatalError::Asked

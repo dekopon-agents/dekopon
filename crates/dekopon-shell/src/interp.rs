@@ -735,12 +735,11 @@ struct Frame {
 
 pub(crate) fn run_with_tree(
     script: &str,
-    prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
     invoker: &dyn CapabilityInvoker,
     budget: Budget,
 ) -> ScriptOutcome {
-    match execute(script, prev, stdin, invoker, budget) {
+    match execute(script, None, stdin, invoker, budget) {
         Ok(mut run) => ScriptOutcome {
             output: run.output.render(),
             truncated: run.output.is_truncated(),
@@ -776,18 +775,18 @@ pub(crate) fn run_child(
     }
 }
 
-fn syntax_error(error: ParseError) -> String {
+pub(crate) fn syntax_error(error: ParseError) -> String {
     format!("dekopon-shell: syntax error: {error}")
 }
 
-struct ScriptRun {
+pub(crate) struct ScriptRun {
     output: OutputBuffer,
-    exit_code: ExitCode,
+    pub(crate) exit_code: ExitCode,
     capability_calls: u32,
-    steps: u64,
+    pub(crate) steps: u64,
 }
 
-fn execute(
+pub(crate) fn execute(
     script: &str,
     prev: Option<&str>,
     stdin: Option<PipeReader<StageObservation>>,
@@ -1146,6 +1145,11 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
         FatalError::IncompleteCapture { omitted } => {
             format!("dekopon-shell: incomplete input: capture cut short by {omitted} bytes")
         }
+        FatalError::OutOfMemory => format!(
+            "dekopon-shell: the script needed more than {} MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.",
+            crate::jq_worker::MEMORY_HEADROOM >> 20
+        ),
+        FatalError::Process(error) => format!("dekopon-shell: {error}"),
         FatalError::Unsupported(reason) | FatalError::Assertion(reason) => {
             format!("dekopon-shell: {reason}")
         }
@@ -5959,7 +5963,7 @@ fn denied(capability: &str, reason: &str) -> String {
     format!("{capability}: denied: {reason}")
 }
 
-fn stopped_call(word: &str, result: &crate::RunResult) -> String {
+pub(crate) fn stopped_call(word: &str, result: &crate::RunResult) -> String {
     use crate::RunResult;
     match result {
         RunResult::Returned(

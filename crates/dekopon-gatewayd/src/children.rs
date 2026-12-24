@@ -335,7 +335,9 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     };
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
-         an answer over {ANSWER_LIMIT} bytes is cut{asking}]"
+         an answer over {ANSWER_LIMIT} bytes is cut. You can't see this chat's files, and a \
+         picture or file a command makes for the chat is lost, so leave those to the agent that \
+         started you{asking}]"
     )
 }
 
