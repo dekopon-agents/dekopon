@@ -1082,7 +1082,7 @@ pub enum MemoryLevel {
 )]
 pub enum MemoryConfig {
     OneShot {
-        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        #[serde(default, rename = "recall", deserialize_with = "retired_key")]
         retired_recall: Option<serde::de::IgnoredAny>,
     },
     Persistent {
@@ -1096,7 +1096,7 @@ pub enum MemoryConfig {
         max_turns: usize,
         #[serde(default)]
         max_bytes: Option<usize>,
-        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        #[serde(default, rename = "recall", deserialize_with = "retired_key")]
         retired_recall: Option<serde::de::IgnoredAny>,
         #[serde(default)]
         forget_after_ms: Option<u64>,
@@ -1113,7 +1113,7 @@ pub enum MemoryConfig {
     },
 }
 
-fn retired_memory_key<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn retired_key<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer).map(Some)
@@ -1473,7 +1473,7 @@ pub struct SessionsConfig {
     pub max_conversations: usize,
     #[serde(default = "default_max_jobs")]
     pub max_jobs: usize,
-    #[serde(default, rename = "journal", deserialize_with = "retired_memory_key")]
+    #[serde(default, rename = "journal", deserialize_with = "retired_key")]
     retired_journal: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub assets: Option<AssetsConfig>,
@@ -2179,9 +2179,6 @@ fn only_meter_amounts_can_change_without_a_restart() {
         yaml.replace("[local]", "[other]"),
         format!("{yaml}        - {{kind: fixed, limit: 100, period: 1h}}"),
         format!("{yaml}    other: {{meters: [{{kind: fixed, limit: 100, period: 1h}}]}}"),
-        format!(
-            "{yaml}  restore: {{kind: quickwit, endpoint: 'http://example.internal', index: logs}}"
-        ),
     ] {
         let after = snapshot(&change.replace("limit: 100", "limit: 500"));
         for (old, new) in [(&before, &after), (&after, &before)] {
@@ -3130,7 +3127,6 @@ fn resolve_with_service(
             .map(|route| route.agent.to_string())
             .collect(),
         &model_names,
-        config.telemetry.is_some(),
         &mut metering_problems,
     );
     problems.extend(metering_problems.into_iter().map(ConfigProblem::Metering));
@@ -3158,9 +3154,6 @@ fn resolve_with_service(
             None
         }
     };
-    if let Some(crate::metering::RestoreConfig::Openobserve { auth_env, .. }) = &metering.restore {
-        check_env_name(auth_env, &mut problems);
-    }
 
     let agent_ids = config
         .routes

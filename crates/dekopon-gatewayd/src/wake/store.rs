@@ -6,9 +6,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_agent::wake::{WakeId, WakeRefusal, WakeSummary, WatchSummary};
+use dekopon_agent::wake::{
+    CancelledWake, ListedWake, WakeId, WakeRefusal, WakeSummary, WatchSummary,
+};
 use dekopon_core::github::{GithubEvent, GithubEventName, GithubThread};
-use dekopon_core::{AgentId, AttestedSubject, Subject};
+use dekopon_core::{AgentId, AttestedSubject, PrincipalKind, Subject};
 use dekopon_process::{CancelHandle, CancelSignal, JobId};
 use dekopon_shell::{CapabilityInvoker, Interpreter};
 
@@ -16,6 +18,7 @@ use super::{
     Anchor, Probe, Verdict, WakeOperation, WakeOrigin, WatchPurpose,
     delivery::{
         Delivered, Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport, Replay,
+        TurnState, WakeTurn,
     },
     fired_text, record_digest,
 };
@@ -75,6 +78,7 @@ struct Wake {
 struct Pending {
     delivery: PendingDelivery,
     offer: Offer,
+    turn: WakeTurn,
 }
 
 impl Pending {
@@ -90,6 +94,7 @@ impl Pending {
                 owed: Owed::Turn,
             },
             offer: Offer::InFlight,
+            turn: WakeTurn::default(),
         }
     }
 
@@ -214,6 +219,21 @@ impl Wake {
         }
     }
 
+    fn listed(&self, now: SystemTime) -> Option<ListedWake> {
+        let ahead = || Some(ListedWake::Ahead(self.summary(now)));
+        match &self.pending {
+            None => ahead(),
+            Some(_) if !self.removed_once_delivered() => ahead(),
+            Some(pending) => match pending.turn.state() {
+                TurnState::Waiting => Some(ListedWake::WaitingItsTurn {
+                    id: self.id,
+                    note: self.note.clone(),
+                }),
+                TurnState::Started | TurnState::Cancelled => None,
+            },
+        }
+    }
+
     fn origin(&self, pending: &Pending) -> WakeOrigin {
         match &self.kind {
             WakeKind::Subscription { target } => WakeOrigin::Subscription(target.clone()),
@@ -242,6 +262,7 @@ impl Wake {
             notice: pending.delivery.notice.clone(),
             origin: self.origin(pending),
             owed: pending.delivery.owed.clone(),
+            turn: pending.turn.clone(),
         })
     }
 
@@ -301,7 +322,7 @@ impl Wake {
 
     fn from_row(row: WakeRow, offer: Offer) -> Option<Self> {
         let anchor = Anchor::restored(row.anchor)?;
-        let space = anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space;
+        let space = anchor.subject().principal_kind() == PrincipalKind::Space;
         let run_as = space.then_some(RunAs::Space);
         let watch = |watch: WatchRow, purpose: WatchPurpose| WakeKind::Watch {
             probe: Probe {
@@ -328,7 +349,11 @@ impl Wake {
             next_at: at(row.next_at_ms),
             kind,
             run_as,
-            pending: row.pending.map(|delivery| Pending { delivery, offer }),
+            pending: row.pending.map(|delivery| Pending {
+                delivery,
+                offer,
+                turn: WakeTurn::default(),
+            }),
         };
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -410,6 +435,7 @@ pub(crate) struct Fired {
     notice: String,
     origin: WakeOrigin,
     owed: Owed,
+    turn: WakeTurn,
 }
 
 impl Fired {
@@ -437,8 +463,13 @@ impl Fired {
             ),
             WakeOrigin::Scheduled | WakeOrigin::Repeat => self.text,
         };
-        self.anchor
-            .inbound(self.id, text, (self.notice, self.owed), self.origin)
+        self.anchor.inbound(
+            self.id,
+            text,
+            (self.notice, self.owed),
+            self.origin,
+            self.turn,
+        )
     }
 }
 
@@ -1048,10 +1079,8 @@ impl WakeStore {
         schedule: Schedule,
     ) -> Result<WakeSummary, WakeRefusal> {
         let run_as = match anchor.subject().principal_kind() {
-            dekopon_core::PrincipalKind::Person
-            | dekopon_core::PrincipalKind::Repository
-            | dekopon_core::PrincipalKind::Service => None,
-            dekopon_core::PrincipalKind::Space => {
+            PrincipalKind::Person | PrincipalKind::Repository | PrincipalKind::Service => None,
+            PrincipalKind::Space => {
                 if anchor
                     .as_space()
                     .is_none_or(|space| space.subject() != anchor.subject())
@@ -1153,43 +1182,17 @@ impl WakeStore {
         Ok(summary)
     }
 
-    pub(crate) fn cancel(&self, subject: &Subject, id: WakeId) -> Result<(), WakeRefusal> {
-        let found = self.mutate(
-            |_| WakeOperation::Expired,
-            |wakes| {
-                let before = wakes.len();
-                wakes.retain(|wake| {
-                    wake.id != id
-                        || wake.anchor.subject() != subject
-                        || wake.run_as.is_some()
-                        || wake.is_subscription()
-                });
-                wakes.len() != before
-            },
-        )?;
-        if found {
-            Ok(())
-        } else {
-            Err(WakeRefusal::NotFound)
-        }
-    }
-
-    pub(crate) fn list(&self, subject: &Subject, now: SystemTime) -> Vec<WakeSummary> {
+    pub(crate) fn list(&self, subject: &Subject, now: SystemTime) -> Vec<ListedWake> {
         self.list_personal(now, |anchor| anchor.subject() == subject)
     }
 
-    fn list_personal(&self, now: SystemTime, listed: impl Fn(&Anchor) -> bool) -> Vec<WakeSummary> {
+    fn list_personal(&self, now: SystemTime, listed: impl Fn(&Anchor) -> bool) -> Vec<ListedWake> {
         let state = self.state.lock();
         state
             .wakes
             .iter()
-            .filter(|wake| {
-                listed(&wake.anchor)
-                    && (wake.pending.is_none() || !wake.removed_once_delivered())
-                    && wake.run_as.is_none()
-                    && !wake.is_subscription()
-            })
-            .map(|wake| wake.summary(now))
+            .filter(|wake| listed(&wake.anchor) && wake.run_as.is_none() && !wake.is_subscription())
+            .filter_map(|wake| wake.listed(now))
             .collect()
     }
 
@@ -1198,8 +1201,8 @@ impl WakeStore {
         person: &Anchor,
         space: Option<&Anchor>,
         now: SystemTime,
-    ) -> Vec<WakeSummary> {
-        let mut summaries = if person.is_direct_message() {
+    ) -> Vec<ListedWake> {
+        let mut listed = if person.is_direct_message() {
             self.list(person.subject(), now)
         } else {
             self.list_personal(now, |anchor| {
@@ -1207,7 +1210,7 @@ impl WakeStore {
             })
         };
         if let Some(space) = space {
-            summaries.extend(
+            listed.extend(
                 self.state
                     .lock()
                     .wakes
@@ -1216,13 +1219,12 @@ impl WakeStore {
                         wake.run_as.is_some()
                             && wake.anchor.same_channel(space)
                             && !wake.expired_digest(now)
-                            && (wake.pending.is_none() || !wake.removed_once_delivered())
                             && !wake.is_subscription()
                     })
-                    .map(|wake| wake.summary(now)),
+                    .filter_map(|wake| wake.listed(now)),
             );
         }
-        summaries
+        listed
     }
 
     pub(crate) fn cancel_for(
@@ -1230,30 +1232,31 @@ impl WakeStore {
         person: &Anchor,
         space: Option<&Anchor>,
         id: WakeId,
-    ) -> Result<(), WakeRefusal> {
-        let Some(space) = space else {
-            return self.cancel(person.subject(), id);
+    ) -> Result<CancelledWake, WakeRefusal> {
+        let owned = |wake: &Wake| match wake.run_as {
+            None => wake.anchor.subject() == person.subject(),
+            Some(RunAs::Space) => space.is_some_and(|space| wake.anchor.same_channel(space)),
         };
-        let found = self.mutate(
+        let removed = self.mutate(
             |_| WakeOperation::Cancelled,
             |wakes| {
-                let before = wakes.len();
-                wakes.retain(|wake| {
-                    let owned = match wake.run_as {
-                        None => wake.anchor.subject() == person.subject(),
-                        Some(RunAs::Space) => wake.anchor.same_channel(space),
-                    };
-                    let scheduled = !wake.is_subscription();
-                    !(wake.id == id && owned && scheduled)
-                });
-                before != wakes.len()
+                let index = wakes
+                    .iter()
+                    .position(|wake| wake.id == id && owned(wake) && !wake.is_subscription())?;
+                Some(wakes.remove(index))
             },
         )?;
-        if found {
-            Ok(())
-        } else {
-            Err(WakeRefusal::NotFound)
-        }
+        let wake = removed.ok_or(WakeRefusal::NotFound)?;
+        // Only after the save, so a cancel that failed leaves the turn in line.
+        Ok(match wake.pending.map(|pending| pending.turn.cancel()) {
+            None | Some(TurnState::Waiting | TurnState::Cancelled) => CancelledWake::BeforeItsTurn,
+            Some(TurnState::Started) => match wake.anchor.subject().principal_kind() {
+                PrincipalKind::Person => CancelledWake::DuringAPersonsTurn,
+                PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
+                    CancelledWake::DuringAChannelsTurn
+                }
+            },
+        })
     }
 
     pub(crate) fn next_at(&self) -> Option<SystemTime> {
@@ -1458,6 +1461,7 @@ impl WakeStore {
                     .and_then(|wake| wake.pending.as_mut())
                 {
                     pending.offer = at;
+                    pending.turn = WakeTurn::default();
                 }
             }
             Delivered::Job(id) => {

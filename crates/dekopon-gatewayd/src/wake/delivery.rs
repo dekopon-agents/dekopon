@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::SystemTime};
 
 use dekopon_agent::wake::WakeId;
+use dekopon_concurrency::Mutex;
 use dekopon_process::JobId;
 
 use super::{Anchor, Fired, WakeStore};
@@ -15,6 +16,73 @@ use crate::{
 pub(crate) enum Delivered {
     Wake(WakeId),
     Job(JobId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TurnState {
+    Waiting,
+    Started,
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub(crate) struct WakeTurn(Arc<Mutex<TurnState>>);
+
+impl Default for WakeTurn {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new("wake.turn", TurnState::Waiting)))
+    }
+}
+
+impl std::fmt::Debug for WakeTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("WakeTurn")
+            .field(&self.state())
+            .finish()
+    }
+}
+
+impl PartialEq for WakeTurn {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WakeTurn {}
+
+impl WakeTurn {
+    pub(super) fn state(&self) -> TurnState {
+        *self.0.lock()
+    }
+
+    // A start and a cancel can race; the first one stands and the other reads it.
+    fn leave_the_line(&self, by: TurnState) -> TurnState {
+        let mut state = self.0.lock();
+        match *state {
+            TurnState::Waiting => *state = by,
+            TurnState::Started | TurnState::Cancelled => {}
+        }
+        *state
+    }
+
+    pub(super) fn cancel(&self) -> TurnState {
+        self.leave_the_line(TurnState::Cancelled)
+    }
+
+    pub(crate) fn starts(&self) -> bool {
+        match self.leave_the_line(TurnState::Started) {
+            TurnState::Started => true,
+            TurnState::Waiting | TurnState::Cancelled => false,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        match self.state() {
+            TurnState::Cancelled => true,
+            TurnState::Waiting | TurnState::Started => false,
+        }
+    }
 }
 
 #[must_use = "a delivery stays pending and replays at boot until its ticket is settled"]

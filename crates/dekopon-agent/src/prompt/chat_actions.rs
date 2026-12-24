@@ -9,7 +9,10 @@ use super::{
 };
 use crate::{
     ShellRuntime,
-    wake::{WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{
+        CancelledWake, ListedWake, WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest,
+        WakeSummary,
+    },
 };
 
 #[derive(Default)]
@@ -82,14 +85,15 @@ impl WakeRegistrar for Chat {
     }
 
     fn list(&self) -> WakeList {
-        WakeList::AllChats(self.pending.lock().iter().cloned().collect())
+        let pending = self.pending.lock();
+        WakeList::AllChats(pending.iter().cloned().map(ListedWake::Ahead).collect())
     }
 
-    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
+    fn cancel(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal> {
         let mut pending = self.pending.lock();
         if pending.as_ref().is_some_and(|wake| wake.id == id) {
             *pending = None;
-            Ok(())
+            Ok(CancelledWake::BeforeItsTurn)
         } else {
             Err(WakeRefusal::NotFound)
         }

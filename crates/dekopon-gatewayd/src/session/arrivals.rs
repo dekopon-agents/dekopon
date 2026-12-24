@@ -217,6 +217,7 @@ pub(super) struct Plan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum JobOrigin {
     Live {
+        asked_at: tokio::time::Instant,
         cause: Cause,
         participation: TurnParticipation,
     },
@@ -226,6 +227,7 @@ pub(crate) enum JobOrigin {
 impl JobOrigin {
     pub(crate) fn live(route: &BoundRoute, message: &InboundMessage) -> Self {
         Self::Live {
+            asked_at: message.asked_at(),
             cause: cause(route, message),
             participation: TurnParticipation::of(message),
         }

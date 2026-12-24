@@ -13,6 +13,7 @@ mod file_operand;
 mod nesting;
 mod several_files;
 pub(crate) mod stage_out;
+mod unset;
 use ifs::{Action, Boundary, Ifs, Kind};
 use several_files::{Reading, Several, status_of};
 use stage_out::{Destination, OutputMode, StageOut, WriteTarget};
@@ -1006,6 +1007,15 @@ enum ExpansionOutput {
     Value,
 }
 
+impl ExpansionOutput {
+    fn joins(self) -> bool {
+        match self {
+            Self::Fields => false,
+            Self::Legacy | Self::Unsplit | Self::Value => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PreservedExpansion {
     Legacy,
@@ -1015,8 +1025,18 @@ enum PreservedExpansion {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum FieldContext {
     Fields,
+    Quoted,
     CasePattern,
     QuotedCasePattern,
+}
+
+impl FieldContext {
+    fn quoted(self) -> Self {
+        match self {
+            Self::Fields | Self::Quoted => Self::Quoted,
+            Self::CasePattern | Self::QuotedCasePattern => Self::QuotedCasePattern,
+        }
+    }
 }
 
 struct FieldExpansion<'a> {
@@ -2770,7 +2790,9 @@ impl<'a> Evaluator<'a> {
                     Some(WordPart::Literal(text)) if text.split_once('=').is_some_and(|(name, _)| is_variable_name(name))
                 );
             let expanded = if assignment {
-                self.expand_word_with(word, ExpansionOutput::Unsplit)?
+                let RetainedText { text, retained } = self.expanded_assignment(word)?;
+                self.expansion_charges.extend(retained);
+                vec![text]
             } else {
                 self.expand_word(word)?
             };
@@ -3746,32 +3768,10 @@ impl<'a> Evaluator<'a> {
                     Executed::Result(CommandResult::status(ExitCode::SUCCESS))
                 }
             }
-            ControlWord::Unset => {
-                for name in arguments {
-                    if let Some(index) = self
-                        .frames
-                        .iter()
-                        .rposition(|frame| frame.locals.contains_key(name))
-                    {
-                        let current = self.frames[index].kind == FrameKind::Function
-                            && !self.frames[index + 1..]
-                                .iter()
-                                .any(|frame| frame.kind == FrameKind::Function);
-                        let frame = &mut self.frames[index];
-                        if current {
-                            frame.locals.insert(name.clone(), None);
-                        } else {
-                            frame.locals.remove(name);
-                        }
-                        frame.local_charges.remove(name);
-                    } else {
-                        self.unshare_globals()?;
-                        Arc::make_mut(&mut self.globals).remove(name);
-                        self.global_charges.remove(name);
-                    }
-                }
-                Executed::Result(CommandResult::status(ExitCode::SUCCESS))
-            }
+            ControlWord::Unset => match self.run_unset(arguments) {
+                Ok(result) => Executed::Result(result),
+                Err(failure) => self.failed(failure)?,
+            },
             ControlWord::Colon => Executed::Result(CommandResult::status(ExitCode::SUCCESS)),
         };
         Ok(Some(executed))
@@ -4262,7 +4262,7 @@ impl<'a> Evaluator<'a> {
             FieldContext::CasePattern => {
                 self.record_text(spans, &quoted_text(value), Protection::Unquoted)
             }
-            FieldContext::QuotedCasePattern => {
+            FieldContext::Quoted | FieldContext::QuotedCasePattern => {
                 self.record_text(spans, &quoted_text(value), Protection::Quoted)
             }
         }
@@ -4349,7 +4349,7 @@ impl<'a> Evaluator<'a> {
                     FieldContext::CasePattern => {
                         self.record_text(spans, text, Protection::Unquoted)?
                     }
-                    FieldContext::QuotedCasePattern => {
+                    FieldContext::Quoted | FieldContext::QuotedCasePattern => {
                         self.record_text(spans, text, Protection::Quoted)?
                     }
                 }
@@ -4366,17 +4366,16 @@ impl<'a> Evaluator<'a> {
             }
             WordPart::Arithmetic(expression) => {
                 let text = render_number(self.evaluate_arithmetic(expression)?);
-                let protection = if context == FieldContext::QuotedCasePattern {
-                    Protection::Quoted
-                } else {
-                    Protection::Unquoted
+                let protection = match context {
+                    FieldContext::Quoted | FieldContext::QuotedCasePattern => Protection::Quoted,
+                    FieldContext::Fields | FieldContext::CasePattern => Protection::Unquoted,
                 };
                 self.record_text(spans, &text, protection)?;
                 Ok(Value::String(text))
             }
             WordPart::DoubleQuoted(parts) => {
                 let start = spans.len();
-                self.collect_quoted_parts(parts, spans, context)?;
+                self.collect_quoted_parts(parts, spans, context.quoted())?;
                 match output {
                     ExpansionOutput::Value => {
                         let bytes = spans[start..]
@@ -4409,6 +4408,7 @@ impl<'a> Evaluator<'a> {
                     Parameter::AllPositionalJoined => true,
                     Parameter::Named { .. }
                     | Parameter::Positional(_)
+                    | Parameter::PositionalDefault { .. }
                     | Parameter::AllPositional
                     | Parameter::PositionalCount
                     | Parameter::LastStatus
@@ -4462,30 +4462,7 @@ impl<'a> Evaluator<'a> {
                 }
                 WordPart::Parameter(parameter) => {
                     let mark = self.expansion_charges.len();
-                    if context != FieldContext::Fields {
-                        self.expand_parameter_fields(
-                            parameter,
-                            spans,
-                            FieldContext::QuotedCasePattern,
-                        )?;
-                        self.expansion_charges.truncate(mark);
-                        continue;
-                    }
-                    let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
-                    if splits_inside_quotes(parameter) {
-                        let protection = match parameter {
-                            Parameter::Named { .. } => Protection::Checked,
-                            Parameter::Positional(_)
-                            | Parameter::AllPositional
-                            | Parameter::AllPositionalJoined
-                            | Parameter::PositionalCount
-                            | Parameter::LastStatus
-                            | Parameter::LastJob => Protection::Quoted,
-                        };
-                        self.record_quoted_elements(spans, &value, protection, context)?;
-                    } else {
-                        self.record_text(spans, &quoted_text(&value), Protection::Quoted)?;
-                    }
+                    self.expand_parameter_fields(parameter, spans, context)?;
                     self.expansion_charges.truncate(mark);
                 }
                 WordPart::CommandSubstitution(program) => {
@@ -4692,17 +4669,34 @@ impl<'a> Evaluator<'a> {
                     Some(FieldExpansion {
                         spans,
                         context,
-                        quoted_elements: context == FieldContext::QuotedCasePattern
+                        quoted_elements: context == context.quoted()
                             && splits_inside_quotes(parameter),
                     }),
+                    ExpansionOutput::Unsplit,
+                )
+            }),
+            Parameter::PositionalDefault {
+                position,
+                colon,
+                word,
+            } => self.nested(|this| {
+                let split = FieldExpansion {
+                    spans,
+                    context,
+                    quoted_elements: false,
+                };
+                this.argument_or(
+                    *position,
+                    *colon,
+                    word,
+                    Some(split),
                     ExpansionOutput::Unsplit,
                 )
             }),
             Parameter::AllPositional | Parameter::AllPositionalJoined => {
                 if context != FieldContext::Fields {
                     let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
-                    if context == FieldContext::QuotedCasePattern && splits_inside_quotes(parameter)
-                    {
+                    if context == context.quoted() && splits_inside_quotes(parameter) {
                         self.record_quoted_elements(spans, &value, Protection::Quoted, context)?;
                     } else {
                         self.record_expanded_value(spans, &value, context)?;
@@ -4747,7 +4741,7 @@ impl<'a> Evaluator<'a> {
                 self.record_quoted_elements(
                     split.spans,
                     &value,
-                    Protection::Quoted,
+                    Protection::Checked,
                     split.context,
                 )?;
             } else {
@@ -4763,20 +4757,21 @@ impl<'a> Evaluator<'a> {
         spans: &mut Vec<ExpansionSpan>,
         context: FieldContext,
     ) -> Result<Value, CommandFailure> {
+        if context == context.quoted() {
+            let start = spans.len();
+            self.collect_quoted_parts(&word.parts, spans, context)?;
+            if spans.len() == start {
+                self.record_text(spans, "", Protection::Quoted)?;
+            }
+            return Ok(Value::Null);
+        }
         let mut text = String::new();
         for part in &word.parts {
             let start = spans.len();
             let mark = self.expansion_charges.len();
             let value = match part {
                 WordPart::Literal(literal) => {
-                    match context {
-                        FieldContext::Fields | FieldContext::CasePattern => {
-                            self.record_split_text(spans, literal)?
-                        }
-                        FieldContext::QuotedCasePattern => {
-                            self.record_text(spans, literal, Protection::Quoted)?
-                        }
-                    }
+                    self.record_split_text(spans, literal)?;
                     self.expansion_text(literal, ExpansionOutput::Value)?
                 }
                 WordPart::Asset(_)
@@ -5046,12 +5041,16 @@ impl<'a> Evaluator<'a> {
                     })?
                 }
             }
-            Parameter::Positional(0) => Value::String("dekopon-shell".to_owned()),
-            Parameter::Positional(position) => self
-                .positional()
-                .get(position - 1)
-                .cloned()
-                .unwrap_or(Value::Null),
+            Parameter::Positional(position) => match self.argument(*position) {
+                Some(value) => value,
+                None if self.options.nounset => return Err(unbound(&position.to_string())),
+                None => Value::Null,
+            },
+            Parameter::PositionalDefault {
+                position,
+                colon,
+                word,
+            } => self.nested(|this| this.argument_or(*position, *colon, word, None, output))?,
             Parameter::AllPositional => Value::Array(self.positional().to_vec()),
             Parameter::AllPositionalJoined => {
                 let values = self.positional().to_vec();
@@ -5066,6 +5065,29 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    fn argument(&self, position: usize) -> Option<Value> {
+        match position.checked_sub(1) {
+            None => Some(Value::String("dekopon-shell".to_owned())),
+            Some(index) => self.positional().get(index).cloned(),
+        }
+    }
+
+    fn argument_or(
+        &mut self,
+        position: usize,
+        colon: bool,
+        word: &Word,
+        split: Option<FieldExpansion<'_>>,
+        output: ExpansionOutput,
+    ) -> Result<Value, CommandFailure> {
+        match self.argument(position) {
+            Some(value) if !(colon && value.as_str() == Some("")) => {
+                self.finish_parameter(value, split)
+            }
+            Some(_) | None => self.expand_selected_word(word, split, output),
+        }
+    }
+
     fn named_parameter_value(
         &mut self,
         name: &str,
@@ -5075,16 +5097,29 @@ impl<'a> Evaluator<'a> {
         output: ExpansionOutput,
     ) -> Result<Value, CommandFailure> {
         let mark = self.expansion_charges.len();
+        let selection = if split
+            .as_ref()
+            .is_some_and(|split| split.context == FieldContext::Fields)
+        {
+            ExpansionOutput::Fields
+        } else {
+            output
+        };
+        let edits_items = match modifier {
+            Modifier::StripPrefix(_) | Modifier::StripSuffix(_) | Modifier::Replace { .. } => true,
+            Modifier::None
+            | Modifier::Default { .. }
+            | Modifier::Assign { .. }
+            | Modifier::Require { .. }
+            | Modifier::Alternate { .. } => false,
+        };
         let (value, bound) = self.select_parameter(
             name,
             index,
-            if split
-                .as_ref()
-                .is_some_and(|split| split.context == FieldContext::Fields)
-            {
+            if edits_items {
                 ExpansionOutput::Fields
             } else {
-                output
+                selection
             },
         )?;
         if self.options.nounset && !bound && *modifier == Modifier::None {
@@ -5155,23 +5190,25 @@ impl<'a> Evaluator<'a> {
                 let source = self.charge_uncovered(&value, mark)?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
                 drop(source);
-                let mut text = into_text(value);
-                if text.starts_with(&pattern) {
-                    text.drain(..pattern.len());
-                    text.shrink_to_fit();
-                }
-                Value::String(text)
+                edit_items(value, |mut text| {
+                    if text.starts_with(&pattern) {
+                        text.drain(..pattern.len());
+                        text.shrink_to_fit();
+                    }
+                    Ok(text)
+                })?
             }
             Modifier::StripSuffix(pattern) => {
                 let source = self.charge_uncovered(&value, mark)?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
                 drop(source);
-                let mut text = into_text(value);
-                if text.ends_with(&pattern) {
-                    text.truncate(text.len() - pattern.len());
-                    text.shrink_to_fit();
-                }
-                Value::String(text)
+                edit_items(value, |mut text| {
+                    if text.ends_with(&pattern) {
+                        text.truncate(text.len() - pattern.len());
+                        text.shrink_to_fit();
+                    }
+                    Ok(text)
+                })?
             }
             Modifier::Replace {
                 all,
@@ -5183,34 +5220,54 @@ impl<'a> Evaluator<'a> {
                 let replacement = self.expand_preserved_fields(&replacement.parts, output)?;
                 let (replacement, _replacement_charge) = self.joined(replacement)?;
                 drop(source);
-                let text = into_text(value);
                 if pattern.is_empty() {
                     return Err(CommandFailure::usage(format!(
                         "${{{name}/...}} needs text to replace; an empty pattern matches everywhere"
                     )));
                 }
-                let matches = if *all {
-                    text.match_indices(pattern.as_str()).count()
-                } else {
-                    usize::from(text.contains(pattern.as_str()))
-                };
-                let bytes = replaced_bytes(
-                    self.budget.max_value_bytes(),
-                    &text,
-                    matches,
-                    &pattern,
-                    &replacement,
-                )?;
-                self.expansion_charges
-                    .push(self.budget.charge_value_bytes(bytes)?);
-                Value::String(if *all {
-                    text.replace(&pattern, &replacement)
-                } else {
-                    text.replacen(&pattern, &replacement, 1)
-                })
+                self.replace_in_items(value, *all, &pattern, &replacement)?
             }
         };
+        let value = if edits_items
+            && index == Some(&Index::AllJoined)
+            && selection.joins()
+            && let Value::Array(items) = &value
+        {
+            Value::String(self.ifs_join(items)?)
+        } else {
+            value
+        };
         self.finish_parameter(value, split)
+    }
+
+    fn replace_in_items(
+        &mut self,
+        value: Value,
+        all: bool,
+        pattern: &str,
+        replacement: &str,
+    ) -> Result<Value, LimitExceeded> {
+        edit_items(value, |text| {
+            let matches = if all {
+                text.match_indices(pattern).count()
+            } else {
+                usize::from(text.contains(pattern))
+            };
+            let bytes = replaced_bytes(
+                self.budget.max_value_bytes(),
+                &text,
+                matches,
+                pattern,
+                replacement,
+            )?;
+            self.expansion_charges
+                .push(self.budget.charge_value_bytes(bytes)?);
+            Ok(if all {
+                text.replace(pattern, replacement)
+            } else {
+                text.replacen(pattern, replacement, 1)
+            })
+        })
     }
 
     fn select_parameter(
@@ -5219,10 +5276,6 @@ impl<'a> Evaluator<'a> {
         index: Option<&Index>,
         output: ExpansionOutput,
     ) -> Result<(Value, bool), CommandFailure> {
-        let joins = match output {
-            ExpansionOutput::Fields => false,
-            ExpansionOutput::Legacy | ExpansionOutput::Unsplit | ExpansionOutput::Value => true,
-        };
         if let (Some(Binding::Indexed(array)), Some(all @ (Index::All | Index::AllJoined))) =
             (self.binding(name), index)
         {
@@ -5234,7 +5287,7 @@ impl<'a> Evaluator<'a> {
                 .map(Value::String)
                 .collect();
             if let Index::AllJoined = all
-                && joins
+                && output.joins()
             {
                 return Ok((Value::String(self.ifs_join(&values)?), true));
             }
@@ -5375,13 +5428,9 @@ impl<'a> Evaluator<'a> {
             this.options.errexit = false;
             this.captures.push(Substitution::default());
             let flow = this.execute_program(program);
-            let flow = match flow {
-                Ok(Flow::Exit(status)) if this.options.errexit => {
-                    this.last_status = status;
-                    Ok(Flow::Normal)
-                }
-                flow => flow,
-            };
+            if let Ok(Flow::Exit(status) | Flow::Return(status)) = flow {
+                this.last_status = status;
+            }
             let captured = this.captures.pop().unwrap_or_default().values;
             let status = this.last_status;
             this.frames = saved_frames;
@@ -5397,13 +5446,7 @@ impl<'a> Evaluator<'a> {
         });
         self.status_origin = origin;
         let (flow, mut captured) = nested?;
-        let flow = flow.map_err(CommandFailure::Fatal)?;
-
-        if let Flow::Exit(status) = flow {
-            return Err(CommandFailure::Fatal(FatalError::Unsupported(format!(
-                "exit {status} inside $( ) is not supported"
-            ))));
-        }
+        flow.map_err(CommandFailure::Fatal)?;
 
         let mut retained = capture_charges(&mut captured);
         let mut text = reduce_charged(&self.budget, captured, &mut retained)?;
@@ -6180,6 +6223,24 @@ fn append_rendered(
         }
     }
     Ok(())
+}
+
+fn edit_items(
+    value: Value,
+    mut edit: impl FnMut(String) -> Result<String, LimitExceeded>,
+) -> Result<Value, LimitExceeded> {
+    Ok(match value {
+        Value::Null => Value::Null,
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| edit(into_text(item)).map(Value::String))
+                .collect::<Result<_, _>>()?,
+        ),
+        scalar @ (Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
+            Value::String(edit(into_text(scalar))?)
+        }
+    })
 }
 
 fn into_text(value: Value) -> String {
