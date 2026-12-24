@@ -1628,24 +1628,32 @@ impl Live {
             self.discard().await;
         }
         let driver = Arc::clone(&self.driver);
+        if let Terminal::Answered(reply) = &terminal
+            && driver.slack().is_some()
+            && !reply.images.is_empty()
+        {
+            self.cancellation.start_delivery();
+        }
         if let Terminal::Answered(reply) = &mut terminal
-            && let Some(parts) = driver.text_posts(reply)
-            && (self.message.is_none() || !parts.fits_update())
+            && driver.slack().is_some()
+            && (self.message.is_none()
+                || driver
+                    .text_posts(reply)
+                    .is_some_and(|parts| !parts.fits_update()))
         {
             self.cancellation.start_delivery();
             self.prepare_answer().await;
-            if parts.needs_split() {
+            if driver
+                .text_posts(reply)
+                .is_some_and(|parts| parts.needs_split())
+            {
                 self.ensure_stop_button().await;
             }
-            let result = self
-                .deliver_with_status(async |live| {
-                    parts.send(&live.reply, &live.cancellation.signal()).await
-                })
+            let reply = std::mem::replace(reply, OutboundReply::text(""));
+            let delivery = self
+                .deliver_with_status(async |live| live.deliver_as(reply, Finalizing::Answer).await)
                 .await;
-            self.cancellation.finish_delivery();
-            let delivery = Delivery::of(result);
-            self.coordination
-                .accept(&delivery, Some(std::mem::take(&mut reply.text)));
+            self.coordination.accept(&delivery, self.sent.take());
             self.report_parts(&terminal, &delivery, generation).await;
             delivery
         } else {
@@ -1661,6 +1669,7 @@ impl Live {
                     live.send_terminal(terminal, generation, streamed).await
                 })
                 .await;
+            self.cancellation.finish_delivery();
             self.coordination.accept(&delivery, self.sent.take());
             // Only an answer or question is reported here: a stop or failure line that couldn't be
             // posted keeps the cause it already has.
@@ -1996,12 +2005,16 @@ impl Live {
             .enumerate()
             .map(|(index, image)| image.filename(index))
             .collect();
-        let sent = self
-            .driver
-            .reply(thread, OutboundReply::with_images(String::new(), images))
-            .await;
-        match Delivery::of(sent) {
+        let reply = OutboundReply::with_images(String::new(), images);
+        match send_answer(&*self.driver, &self.cancellation, thread, reply).await {
             Delivery::Delivered => Delivery::Delivered,
+            Delivery::Stopped { .. } => {
+                // The stopped line goes under the text, which is already in the chat.
+                self.reply = thread.clone();
+                Delivery::Stopped {
+                    confirmed: self.sent.as_ref().map_or(0, String::len),
+                }
+            }
             Delivery::MissingAttachments(failed)
             | Delivery::Partial {
                 failed_attachments: failed,
@@ -2019,10 +2032,7 @@ impl Live {
                 Delivery::of(self.driver.reply(thread, OutboundReply::text(line)).await);
                 Delivery::MissingAttachments((0..names.len()).collect())
             }
-            Delivery::NotDelivered
-            | Delivery::Failed { .. }
-            | Delivery::Stopped { .. }
-            | Delivery::Undelivered { .. } => {
+            Delivery::NotDelivered | Delivery::Failed { .. } | Delivery::Undelivered { .. } => {
                 Delivery::MissingAttachments((0..names.len()).collect())
             }
         }
@@ -2055,19 +2065,13 @@ impl Live {
 
     // An answer goes the way a direct one does, so a stop still ends it.
     async fn deliver_as(&mut self, reply: OutboundReply, finalizing: Finalizing) -> Delivery {
-        let driver = Arc::clone(&self.driver);
-        let parts = match finalizing {
-            Finalizing::Answer => driver.text_posts(&reply),
-            Finalizing::Line => None,
-        };
-        let Some(parts) = parts else {
-            return self.deliver(reply).await;
-        };
-        self.sent = Some(reply.text.clone());
-        self.cancellation.start_delivery();
-        let result = parts.send(&self.reply, &self.cancellation.signal()).await;
-        self.cancellation.finish_delivery();
-        Delivery::of(result)
+        match finalizing {
+            Finalizing::Answer => {
+                self.sent = Some(reply.text.clone());
+                send_answer(&*self.driver, &self.cancellation, &self.reply, reply).await
+            }
+            Finalizing::Line => self.deliver(reply).await,
+        }
     }
 
     fn drain_plan(&mut self, events: &mut dekopon_concurrency::Receiver<QueuedEvent>) {
@@ -2193,6 +2197,21 @@ fn native_status<'a>(
         IndicatorSurface::Auto => driver.status(),
         IndicatorSurface::Off => None,
     }
+}
+
+async fn send_answer(
+    driver: &dyn ChatDriver,
+    cancellation: &SessionCancellation,
+    target: &ReplyTarget,
+    reply: OutboundReply,
+) -> Delivery {
+    let Some(slack) = driver.slack() else {
+        return Delivery::of(driver.reply(target, reply).await);
+    };
+    cancellation.start_delivery();
+    let result = slack.answer(target, reply, cancellation).await;
+    cancellation.finish_delivery();
+    Delivery::of(result)
 }
 
 fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32, keep_alives: u32) {

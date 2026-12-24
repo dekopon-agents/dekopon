@@ -46,26 +46,6 @@ fn room(control: &dyn crate::JobControl, tree: &dekopon_process::TreeContext) ->
     )
 }
 
-fn authorize(
-    control: &dyn crate::JobControl,
-    context: &BuiltinContext<'_>,
-    capability: &str,
-) -> Result<(), CommandFailure> {
-    if control.requires_authorization()
-        && !crate::authorize_host_action(
-            context.invoker,
-            capability,
-            serde_json::json!({}),
-            context.budget.tree(),
-        )
-    {
-        return Err(CommandFailure::failed(
-            "That background job action is not authorized. Run `cap --list` to see your grants.",
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn jobs(
     context: &mut BuiltinContext<'_>,
     arguments: &[String],
@@ -77,9 +57,7 @@ pub(crate) fn jobs(
         [one] if one == "-p" => true,
         [option, word] if option == "--result" => {
             let id = id(word)?;
-            let control = control(context);
-            authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
-            let result = control
+            let result = control(context)
                 .result(id)
                 .map_err(|error| CommandFailure::failed(error.to_string()))?;
             use dekopon_core::spool::CopyStatus;
@@ -120,7 +98,6 @@ pub(crate) fn jobs(
         _ => return Err(CommandFailure::usage("usage: jobs [-l | -p | --result N]")),
     };
     let control = control(context);
-    authorize(control, context, crate::job::LIST_JOBS_CAPABILITY)?;
     let lines = control
         .list()
         .into_iter()
@@ -182,7 +159,6 @@ pub(crate) fn wait(
         .iter()
         .map(|word| id(word))
         .collect::<Result<Vec<_>, _>>()?;
-    authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
     let ids = if arguments.is_empty() {
         context.jobs.targets.keys().copied().collect()
     } else {
@@ -248,7 +224,6 @@ pub(crate) fn kill(
     if ids.is_empty() {
         return Err(CommandFailure::usage("usage: kill [-s SIG | -SIG] job ..."));
     }
-    authorize(control, context, crate::job::CANCEL_JOB_CAPABILITY)?;
     let mut refusal = None;
     for id in ids {
         if let Err(error) = control.kill(id) {

@@ -36,7 +36,6 @@ impl Workspace {
         let second =
             attestation.is_some_and(|claim| claim.subjects.name().to_string().ends_with(":u8xyz"));
         let mut grants = vec![capability("cli-probe.upper")];
-        grants.extend(FIXTURE_JOB_ACTIONS.iter().map(|name| capability(name)));
         if !matches!(
             (self, second),
             (Workspace::NoRead, _)
@@ -227,11 +226,6 @@ async fn recording_broker(
                 BrokerRequest::Capabilities { attestation, .. } => {
                     workspace.capabilities(attestation.as_ref())
                 }
-                BrokerRequest::Invoke { invocation, .. }
-                    if FIXTURE_JOB_ACTIONS.contains(&invocation.capability.as_str()) =>
-                {
-                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![])
-                }
                 BrokerRequest::Run {
                     word,
                     argv,
@@ -317,9 +311,6 @@ async fn recording_broker(
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
                 | BrokerRequest::WouldPass { .. }
-                | BrokerRequest::PrepareGeneration { .. }
-                | BrokerRequest::CommitGeneration { .. }
-                | BrokerRequest::AbortGeneration { .. }
                 | BrokerRequest::ObserveGeneration) => {
                     panic!("unexpected broker request: {other:?}")
                 }
@@ -336,6 +327,7 @@ async fn recording_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         received,
     )

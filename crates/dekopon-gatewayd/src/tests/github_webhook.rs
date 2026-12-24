@@ -321,7 +321,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     );
     config["routes"][0]["githubEvents"] = json!(["pull_request", "workflow_run"]);
     write_config(root.path(), &config);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let added =
         take_github_delivery(&mut transport, send("run-added", "workflow_run", "REPO")).await;
     assert_eq!(
@@ -337,7 +337,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     assert_eq!(before_remove.message_id.to_string(), "pr-before-remove");
     config["routes"][0]["githubEvents"] = json!(["workflow_run"]);
     write_config(root.path(), &config);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_eq!(
         send("pr-removed", "pull_request", "REPO").await,
         reqwest::StatusCode::OK

@@ -33,6 +33,7 @@ fn finished(sequence: u64, calls: u32) -> SessionEvent {
 fn answered(answer: &str) -> SessionEvent {
     SessionEvent::Finished(Box::new(Ok(PromptOutcome {
         answer: answer.to_owned(),
+        limit: None,
         disposition: ReplyDisposition::Send,
         model_turns: 2,
         script_calls: 1,
@@ -129,6 +130,7 @@ fn a_suppressed_reply_is_not_an_empty_answer() {
     transcript.open("ask".to_owned());
     transcript.absorb(SessionEvent::Finished(Box::new(Ok(PromptOutcome {
         answer: String::new(),
+        limit: None,
         disposition: ReplyDisposition::Suppress,
         model_turns: 1,
         script_calls: 0,

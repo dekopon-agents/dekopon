@@ -858,20 +858,10 @@ async fn boot_in(
 fn configure_gateway_actions(
     broker: &mut Value,
     policies: &mut String,
-    jobs: bool,
     wakes: bool,
     progress: Option<bool>,
 ) {
     let mut actions = Vec::new();
-    if jobs {
-        actions.extend([
-            "start-job",
-            "start-read-only-probe-job",
-            "list-jobs",
-            "wait-jobs",
-            "cancel-job",
-        ]);
-    }
     if wakes {
         actions.extend([
             "schedule-wake",
@@ -975,7 +965,6 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
     configure_gateway_actions(
         &mut broker_document,
         &mut policies,
-        timing.jobs,
         wakes,
         timing.grant_progress,
     );

@@ -37,6 +37,7 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{SLACK_ENDPOINT, SlackExperience},
     progress::ProgressText,
+    session::SessionCancellation,
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatHistory,
         ChatTransport, InboundMessage, InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES,
@@ -1481,14 +1482,6 @@ impl TextPosts<'_> {
         .collect()
     }
 
-    pub(crate) async fn send(
-        self,
-        target: &ReplyTarget,
-        stop: &CancelSignal,
-    ) -> Result<(), TransportError> {
-        self.send_into(target, stop, &mut Sent::default()).await
-    }
-
     async fn send_into(
         self,
         target: &ReplyTarget,
@@ -1983,14 +1976,11 @@ impl ChatDriver for SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        let mut sent = Sent::default();
-        let result = self
-            .send_reply(target, reply, &CancelSignal::never(), &mut sent)
-            .await;
-        if let Some(file) = &sent.share {
-            self.find_share(target, file).await;
-        }
-        result
+        let stop = ShareStop {
+            signal: &CancelSignal::never(),
+            session: None,
+        };
+        self.send_and_find(target, reply, stop).await
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
@@ -2505,6 +2495,33 @@ impl TextPosts<'_> {
 }
 
 impl SlackReplier {
+    pub(crate) async fn answer(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        cancellation: &SessionCancellation,
+    ) -> Result<(), TransportError> {
+        let stop = ShareStop {
+            signal: &cancellation.signal(),
+            session: Some(cancellation),
+        };
+        self.send_and_find(target, reply, stop).await
+    }
+
+    async fn send_and_find(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        stop: ShareStop<'_>,
+    ) -> Result<(), TransportError> {
+        let mut sent = Sent::default();
+        let result = self.send_reply(target, reply, stop, &mut sent).await;
+        if let Some(file) = &sent.share {
+            self.find_share(target, file).await;
+        }
+        result
+    }
+
     async fn post_message(
         &self,
         channel: &str,
@@ -2601,6 +2618,11 @@ impl SlackReplier {
         if reply.text.len() > super::MAX_OUTBOUND_TEXT_BYTES {
             return Err(PostError::TooLong);
         }
+        let (text, files) = (reply.text.len(), reply.images.len());
+        let stop = ShareStop {
+            signal: stop,
+            session: None,
+        };
         let result = self.send_reply(target, reply, stop, sent).await;
         result.map_err(|error| {
             let cause = if let TransportError::Undelivered {
@@ -2620,8 +2642,14 @@ impl SlackReplier {
             );
             if let TransportError::AttachmentsMissing { failed } = error {
                 PostError::Partial { failed }
-            } else if let TransportError::AnswerStopped { .. } = error {
-                PostError::Stopped
+            } else if let TransportError::AnswerStopped { confirmed } = error {
+                if confirmed > 0 && confirmed >= text {
+                    PostError::Partial {
+                        failed: (0..files).collect(),
+                    }
+                } else {
+                    PostError::Stopped
+                }
             } else if let TransportError::Service { code } = &error
                 && code != "unknown"
                 && !may_pass(code)
@@ -2651,11 +2679,11 @@ impl SlackReplier {
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
-        stop: &CancelSignal,
+        stop: ShareStop<'_>,
         sent: &mut Sent,
     ) -> Result<(), TransportError> {
         if let Some(parts) = self.text_posts(&reply) {
-            return parts.send_into(target, stop, sent).await;
+            return parts.send_into(target, stop.signal, sent).await;
         }
         self.upload_attachments(target, reply, stop, sent).await
     }
@@ -2664,7 +2692,7 @@ impl SlackReplier {
         &self,
         target: &ReplyTarget,
         mut reply: OutboundReply,
-        stop: &CancelSignal,
+        stop: ShareStop<'_>,
         sent: &mut Sent,
     ) -> Result<(), TransportError> {
         let mut images = super::hydration::ImageQueue::new(std::mem::take(&mut reply.images));
@@ -2675,7 +2703,7 @@ impl SlackReplier {
         let mut uploaded = Vec::with_capacity(names.len());
         let mut missing = Vec::new();
         while let Some(read) = images.next().await {
-            if stop.is_cancelled() {
+            if stop.signal.is_cancelled() {
                 return Err(TransportError::AnswerStopped { confirmed: 0 });
             }
             let index = uploaded.len() + missing.len();
@@ -2704,11 +2732,8 @@ impl SlackReplier {
         };
         if files.uploaded.is_empty() {
             return self
-                .send_unattached(target, reply, &files.names, stop, sent)
+                .send_unattached(target, reply, &files.names, stop.signal, sent)
                 .await;
-        }
-        if stop.is_cancelled() {
-            return Err(TransportError::AnswerStopped { confirmed: 0 });
         }
         let comment = files.comment(&reply.text);
         let text = std::mem::replace(&mut reply.text, comment);
@@ -2717,6 +2742,9 @@ impl SlackReplier {
             reply: &reply,
         };
         if posts.fits_a_share() {
+            if !stop.may_share() {
+                return Err(TransportError::AnswerStopped { confirmed: 0 });
+            }
             let shared = self
                 .share_files(
                     channel,
@@ -2736,13 +2764,14 @@ impl SlackReplier {
                         class: "refused",
                         slack.error = code.as_str()
                     );
+                    stop.share_refused();
                 }
                 Err((fate, error)) => {
                     files.warn_unshared(fate, &error);
                     return match fate {
                         PostFate::Refused => {
                             reply.text = text;
-                            self.send_unattached(target, reply, &files.names, stop, sent)
+                            self.send_unattached(target, reply, &files.names, stop.signal, sent)
                                 .await
                         }
                         PostFate::Unconfirmed => Err(PostFailure::Lost(fate, error).after(0)),
@@ -2759,7 +2788,7 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: &OutboundReply,
         files: ReplyFiles,
-        stop: &CancelSignal,
+        stop: ShareStop<'_>,
         sent: &mut Sent,
     ) -> Result<(), TransportError> {
         let ReplyTarget::Slack { channel, thread_ts } = target else {
@@ -2772,13 +2801,11 @@ impl SlackReplier {
         let every_file = (0..files.names.len()).collect();
         let has_text = !reply.text.trim().is_empty();
         if has_text {
-            posts(reply).send_into(target, stop, sent).await?;
+            posts(reply).send_into(target, stop.signal, sent).await?;
         }
-        if stop.is_cancelled() {
-            return Err(if has_text {
-                TransportError::AttachmentsMissing { failed: every_file }
-            } else {
-                TransportError::AnswerStopped { confirmed: 0 }
+        if !stop.may_share() {
+            return Err(TransportError::AnswerStopped {
+                confirmed: if has_text { reply.text.len() } else { 0 },
             });
         }
         let shared = self
@@ -2797,7 +2824,7 @@ impl SlackReplier {
             PostFate::Refused => not_attached("", &titles.join(", ")),
             PostFate::Unconfirmed => may_not_have_attached(&titles.join(", ")),
         });
-        if let Err(error) = posts(&line).send_into(target, stop, sent).await {
+        if let Err(error) = posts(&line).send_into(target, stop.signal, sent).await {
             dekopon_core::warn_event!(
                 event: "gateway_slack_post_failed",
                 class: error.category(),
@@ -2956,6 +2983,29 @@ pub(crate) fn may_not_have_attached(names: &str) -> String {
 struct UploadedFile {
     id: String,
     title: String,
+}
+
+#[derive(Clone, Copy)]
+struct ShareStop<'a> {
+    signal: &'a CancelSignal,
+    session: Option<&'a SessionCancellation>,
+}
+
+impl ShareStop<'_> {
+    // A session's last check and its refusal of later stops are one step, so no stop is both
+    // accepted and too late.
+    fn may_share(self) -> bool {
+        match self.session {
+            Some(session) => session.complete(),
+            None => !self.signal.is_cancelled(),
+        }
+    }
+
+    fn share_refused(self) {
+        if let Some(session) = self.session {
+            session.start_delivery();
+        }
+    }
 }
 
 struct ReplyFiles {
@@ -6221,6 +6271,69 @@ mod driver_tests {
         }
     }
 
+    async fn question_stopped_while_waiting_out_a_429(
+        stopped_by: &str,
+    ) -> (crate::progress::Delivery, SlackTransport, SlackMock) {
+        use crate::progress::{ProgressPolicy, Terminal};
+        let mock = spawn_slack_mock(first_post_answered(429, json!({ "ok": false })));
+        let transport = asking_transport(&mock);
+        let (mut policy, _sink) =
+            ProgressPolicy::start(reaction_progress_inputs(&transport, INBOUND_TS));
+        let (delivery, ()) =
+            tokio::join!(policy.terminal(Terminal::Question(which_format())), async {
+                while answer_posts(&mock).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                transport.replier.cancel_questions(
+                    &super::CancelRequest {
+                        transport: "scientist-slack".to_owned(),
+                        place: crate::transport::StopPlace::Key(CONVERSATION.to_owned()),
+                        subject: stopped_by.to_owned(),
+                        via: CancelVia::Button,
+                    },
+                    crate::transport::OwnerStop::All,
+                );
+            });
+        (delivery, transport, mock)
+    }
+
+    #[tokio::test]
+    async fn a_question_stopped_while_it_waits_for_slack_never_appears() {
+        let (delivery, transport, mock) = question_stopped_while_waiting_out_a_429(SUBJECT).await;
+        let posts = answer_posts(&mock);
+        let questions = posts
+            .iter()
+            .filter(|post| post["blocks"][1]["type"] == "actions")
+            .count();
+        assert_eq!(questions, 1, "only the try Slack refused: {posts:?}");
+        assert!(
+            matches!(
+                delivery,
+                crate::progress::Delivery::Stopped { confirmed: 0 }
+            ),
+            "{delivery:?}"
+        );
+        assert_eq!(posts.len(), 2, "the stopped line follows: {posts:?}");
+        assert!(transport.replier.questions.lock().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_persons_stop_leaves_a_question_waiting_for_slack_alone() {
+        let (delivery, transport, mock) =
+            question_stopped_while_waiting_out_a_429("drn:slack:user:t0123abc:uother").await;
+        assert!(delivery.accepted(), "{delivery:?}");
+        assert_eq!(answer_posts(&mock).len(), 2);
+        assert!(matches!(
+            transport
+                .replier
+                .questions
+                .lock()
+                .get(&format!("{CHANNEL}:{INBOUND_TS}")),
+            Some(super::question::State::Open { .. })
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_question_outlasts_a_slow_post_a_429_and_another_calls_cooldown_and_its_buttons_work()
     {
@@ -6721,7 +6834,7 @@ mod driver_tests {
         let replier = replier(endpoint, SlackExperience::Classic);
         ChatDriver::text_posts(&replier, reply)
             .expect("a text answer posts as text")
-            .send(&answer_target(), stop)
+            .send_into(&answer_target(), stop, &mut super::Sent::default())
             .await
     }
 
