@@ -5,7 +5,7 @@ use dekopon_process::{
     TreeContext,
 };
 mod array;
-use array::Binding;
+use array::{Binding, TextAccess, TextIndex};
 mod case_pattern;
 mod ifs;
 use case_pattern::PatternChar;
@@ -5293,7 +5293,7 @@ impl<'a> Evaluator<'a> {
                     Some(Binding::Indexed(array)) => array.items.len(),
                     Some(Binding::Scalar(_)) | None => 0,
                 };
-                let position = self.subscript(name, word)?;
+                let position = self.subscript(name, word, Some(TextAccess::Read))?;
                 array::resolve(name, position, length)?
             }
             Some(Index::All | Index::AllJoined) | None => 0,
@@ -5433,19 +5433,31 @@ impl<'a> Evaluator<'a> {
         Ok(RetainedText { text, retained })
     }
 
-    fn arithmetic_name(&self, name: &str) -> Result<&str, CommandFailure> {
+    fn arithmetic_name(
+        &self,
+        name: &str,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<&str, CommandFailure> {
         match self.binding(name) {
             Some(binding) => Ok(binding.element(0).unwrap_or_default()),
             None if self.options.nounset => Err(unbound(name)),
-            None => Ok(""),
+            None => text_index.map_or(Ok(""), |index| Err(index.refusal(name))),
         }
+    }
+
+    fn evaluate_arithmetic(&mut self, expression: &ArithExpr) -> Result<Number, CommandFailure> {
+        self.evaluate_arithmetic_with(expression, None)
     }
 
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    fn evaluate_arithmetic(&mut self, expression: &ArithExpr) -> Result<Number, CommandFailure> {
+    fn evaluate_arithmetic_with(
+        &mut self,
+        expression: &ArithExpr,
+        text_index: Option<TextIndex<'_>>,
+    ) -> Result<Number, CommandFailure> {
         self.budget.charge_step()?;
         Ok(match expression.node() {
             crate::ast::ArithNode::Integer(value) => Number::Integer(*value),
@@ -5456,7 +5468,7 @@ impl<'a> Evaluator<'a> {
                         let value = self.parameter_value(&Parameter::Positional(position))?;
                         to_number(name, &into_text(value))?
                     }
-                    Err(_) => to_number(name, self.arithmetic_name(name)?)?,
+                    Err(_) => to_number(name, self.arithmetic_name(name, text_index)?)?,
                 };
                 let mut hops = 0;
                 loop {
@@ -5469,13 +5481,13 @@ impl<'a> Evaluator<'a> {
                                     "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
                                 )));
                             }
-                            operand = to_number(&next, self.arithmetic_name(&next)?)?;
+                            operand = to_number(&next, self.arithmetic_name(&next, text_index)?)?;
                         }
                     }
                 }
             }
             crate::ast::ArithNode::Unary(operator, operand) => {
-                let operand = self.evaluate_arithmetic(operand)?;
+                let operand = self.evaluate_arithmetic_with(operand, text_index)?;
                 match operator {
                     ArithUnaryOp::Negate => match operand {
                         Number::Integer(value) => Number::Integer(value.wrapping_neg()),
@@ -5487,26 +5499,26 @@ impl<'a> Evaluator<'a> {
             crate::ast::ArithNode::Binary(operator, left, right) => {
                 match operator {
                     ArithBinaryOp::And => {
-                        let left = self.evaluate_arithmetic(left)?;
+                        let left = self.evaluate_arithmetic_with(left, text_index)?;
                         if !left.is_truthy() {
                             return Ok(Number::Integer(0));
                         }
-                        let right = self.evaluate_arithmetic(right)?;
+                        let right = self.evaluate_arithmetic_with(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     ArithBinaryOp::Or => {
-                        let left = self.evaluate_arithmetic(left)?;
+                        let left = self.evaluate_arithmetic_with(left, text_index)?;
                         if left.is_truthy() {
                             return Ok(Number::Integer(1));
                         }
-                        let right = self.evaluate_arithmetic(right)?;
+                        let right = self.evaluate_arithmetic_with(right, text_index)?;
                         return Ok(Number::Integer(i64::from(right.is_truthy())));
                     }
                     _ => {}
                 }
 
-                let left = self.evaluate_arithmetic(left)?;
-                let right = self.evaluate_arithmetic(right)?;
+                let left = self.evaluate_arithmetic_with(left, text_index)?;
+                let right = self.evaluate_arithmetic_with(right, text_index)?;
                 arithmetic(*operator, left, right)?
             }
         })
