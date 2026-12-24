@@ -3672,6 +3672,10 @@ async fn go_on_after_a_stop_mid_script(script: &str) -> (String, Vec<RequestEnve
     while let Ok(request) = observed.try_recv() {
         requests.push(request);
     }
+    (replayed_output(&vendor, script), requests)
+}
+
+fn replayed_output(vendor: &Vendor, script: &str) -> String {
     let bodies = vendor.bodies.lock();
     assert_eq!(bodies.len(), 2);
     let next = bodies[1]["messages"].as_array().unwrap();
@@ -3683,13 +3687,11 @@ async fn go_on_after_a_stop_mid_script(script: &str) -> (String, Vec<RequestEnve
         serde_json::from_str::<Value>(call[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
         json!({"command": script})
     );
-    let output = next
-        .iter()
+    next.iter()
         .find(|message| message["role"] == "tool")
         .and_then(|message| message["content"].as_str())
         .expect("the stopped script's output is replayed")
-        .to_owned();
-    (output, requests)
+        .to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3731,6 +3733,102 @@ async fn a_stopped_script_keeps_its_shortened_output_without_asking_the_broker_t
             ]
         ),
         "{requests:?}"
+    );
+}
+
+async fn unanswered_write(directory: &Path) -> (ResolvedBroker, Arc<HeldRun>) {
+    let listing = || {
+        plain_response(ResponseEnvelope::capabilities(
+            vec![capability("cli-probe.upper")],
+            vec!["probe".to_owned()],
+            BTreeMap::new(),
+        ))
+    };
+    let late = plain_response(ResponseEnvelope::command_run(
+        dekopon_broker_protocol::CommandRunOutcome::Rendered {
+            stdout: String::new(),
+            stderr: String::new(),
+            status: 0,
+        },
+    ));
+    let write = Arc::new(HeldRun::default());
+    let (broker, _) = scripted_broker(
+        directory,
+        vec![listing(), late, listing()],
+        &[],
+        Some(Arc::clone(&write)),
+    )
+    .await;
+    (broker, write)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_script_names_the_command_that_may_have_gone_through() {
+    for script in [
+        "probe save note-1",
+        "probe save note-1 2>/dev/null",
+        "probe save note-1 2>&1 | tail -n 1",
+        "{ probe save note-1 | cat; } >/dev/null 2>&1",
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, write) = unanswered_write(directory.path()).await;
+        let vendor = vendor(vec![
+            router_call("cut-off", script),
+            router_answer("recalled"),
+        ])
+        .await;
+        let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
+        let route = router_route(window());
+        stop_first_turn(
+            &runner,
+            &route,
+            message("save a note"),
+            write.reached.notified(),
+        )
+        .await
+        .await
+        .unwrap();
+        write.release.notify_one();
+        run_session(
+            runner,
+            route,
+            message("go on"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        assert_eq!(
+            replayed_output(&vendor, script),
+            "probe: stopped while running; it may have completed\ndekopon-shell: script cancelled\n[exit code: 130]",
+            "{script}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_out_of_time_names_the_command_that_may_have_gone_through() {
+    let script = "probe save note-1";
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _write) = unanswered_write(directory.path()).await;
+    let vendor = vendor(vec![
+        router_call("cut-off", script),
+        router_answer("checked"),
+    ])
+    .await;
+    let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
+    let mut route = router_route(window());
+    route.script_timeout = Duration::from_millis(500);
+    run_session(
+        runner,
+        route,
+        message("save a note"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        replayed_output(&vendor, script),
+        "probe: stopped while running; it may have completed\ndekopon-shell: script exceeded its 500ms deadline\n[exit code: 124]"
     );
 }
 

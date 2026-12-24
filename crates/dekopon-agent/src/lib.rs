@@ -1408,7 +1408,7 @@ impl BrokerLeg {
         match submitted {
             None => (
                 RunResult::Uncertain(CapabilityCallResult::Denied {
-                    reason: "script-cancelled".to_owned(),
+                    reason: "stopped while running; it may have completed".to_owned(),
                 }),
                 None,
             ),

@@ -72,6 +72,7 @@ pub(super) fn evaluator_in(
         last_substitution_status: dekopon_process::ExitCode::SUCCESS,
         jobs: crate::job::ScriptJobs::default(),
         tail: super::TailHold::Off,
+        stopped_calls: Vec::new(),
     }
 }
 
