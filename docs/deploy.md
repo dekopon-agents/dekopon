@@ -34,11 +34,9 @@ select the parent channel, and a route's conversation carries its threads.
 
 Each daemon [refuses](../crates/dekopon-core/src/trusted_file.rs) a symlink, a second hard link,
 or a file another UID owns. The daemons accept read-only projections for configuration sources.
-The gateway also accepts root-owned files on a read-only mount. Configuration and policy must
-clear group and world write bits. Local secret maps, credential files and `--env-file` must be
-`0600`. Directories above the socket, providers and storage must clear group and world write bits
-unless sticky. Directories above `--env-file`
-and `--log-file` must belong to root or the daemon. macOS refuses a socket path of 104 bytes or more.
+The gateway also accepts root-owned files on a read-only mount. Directories above the socket,
+providers and storage must clear group and world write bits unless sticky; those above `--env-file`
+and `--log-file` must belong to root or the daemon.
 
 ## Kubernetes
 
@@ -96,9 +94,9 @@ The pin keeps `brew upgrade` away from running services. Anything running as you
 Homebrew's binaries; the release archives can be installed root-owned instead. Dekopon creates no
 accounts or services. Start each daemon with `--log-file`, since launchd never rotates stdout, and
 keep the Mac awake. The broker applies an edited secret map, policy file, or `broker.yaml` peers,
-people, agents, capabilities or `strict` within seconds. It refuses any other edit until a restart:
-providers, their settings, lock and compilation, CA bundles, the socket path, and HTTP, limit,
-asset, storage, chat memory and telemetry settings.
+people, agents, capabilities or `strict` within seconds. Any other edit needs a restart: providers,
+their settings, lock and compilation, CA bundles, the socket path, and HTTP, limit, asset, storage,
+chat memory and telemetry settings.
 
 ### One account
 
@@ -120,8 +118,7 @@ LaunchAgents run only while you are logged in; FileVault blocks automatic login.
 
 ### Two accounts
 
-Every edit goes through `sudo`, since a file must belong to the daemon that reads it. As an
-administrator:
+As an administrator:
 
 1. Create a group, such as `dekopon-ipc`, and two hidden non-login accounts in it, `_dekopon_broker`
    and `_dekopon_gateway`.

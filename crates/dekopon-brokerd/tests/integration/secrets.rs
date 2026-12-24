@@ -486,14 +486,21 @@ fn refused_files(root: &Path) -> [(PathBuf, String); 4] {
     }
     fs::set_permissions(&readable, fs::Permissions::from_mode(0o644)).unwrap();
     std::os::unix::fs::symlink(&target, &linked).unwrap();
-    // Changing a file's owner needs root, so this borrows a file root already owns.
-    let foreign = PathBuf::from("/etc/hosts");
+    // Changing a file's owner needs root, so anyone else borrows a file root already owns.
+    let (foreign, owner) = if uid == 0 {
+        let foreign = root.join("foreign.key");
+        write_owner_only(&foreign, b"made-up-fixture-good-key\n");
+        std::os::unix::fs::chown(&foreign, Some(1), None).unwrap();
+        (foreign, 1)
+    } else {
+        (PathBuf::from("/etc/hosts"), 0)
+    };
     [
         (
             readable,
             "has mode 0644; a private file needs mode 0600".to_owned(),
         ),
-        (foreign, format!("is owned by uid 0, not uid {uid}")),
+        (foreign, format!("is owned by uid {owner}, not uid {uid}")),
         (absent, "No such file or directory".to_owned()),
         (linked, "is a symbolic link, not a regular file".to_owned()),
     ]

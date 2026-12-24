@@ -541,15 +541,15 @@ fn copied_broker_examples_pass_check() {
     }
 }
 
-fn printed_login_blocks() -> [String; 3] {
+fn printed_login_blocks() -> [String; 4] {
     let page = read_file(&repository_root().join("docs/authorization.md"));
     let (_, section) = page
         .split_once("\n## Give one agent a login\n")
         .expect("the page has the section");
     let section = section.split("\n## ").next().expect("section text");
-    ["sh", "yaml", "cedar"].map(|language| {
+    ["   ```sh", "   ```yaml", "   ```cedar", "```sh"].map(|fence| {
         let (_, block) = section
-            .split_once(&format!("   ```{language}\n"))
+            .split_once(&format!("\n{fence}\n"))
             .expect("the section prints this block");
         block
             .lines()
@@ -563,13 +563,13 @@ fn printed_login_blocks() -> [String; 3] {
 fn the_login_section_works_as_printed_and_overwrites_nothing() {
     use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _, process::Stdio};
 
-    let [script, config, policy] = printed_login_blocks();
+    let [install, config, policy, change] = printed_login_blocks();
     let temporary = tempfile::tempdir().expect("fixture root");
     let root = temporary.path().canonicalize().expect("canonical root");
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
-    let run = |key: &str| {
+    let run = |script: &str, key: &str| {
         let mut shell = std::process::Command::new("bash")
-            .args(["-c", &script])
+            .args(["-c", script])
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
@@ -583,9 +583,12 @@ fn the_login_section_works_as_printed_and_overwrites_nothing() {
             .expect("type the key");
         shell.wait_with_output().expect("the script ends")
     };
-    let first = run("made-up-fixture-key\n");
-    assert!(first.status.success(), "{first:?}");
     let written = ["api-key", "secret-map.yaml"].map(|name| root.join(name));
+    let blank = run(&install, "\n");
+    assert!(!blank.status.success());
+    assert!(!written.iter().any(|path| path.exists()));
+    let first = run(&install, "made-up-fixture-key\n");
+    assert!(first.status.success(), "{first:?}");
     let before = written.each_ref().map(|path| {
         let mode = fs::metadata(path)
             .expect("written file")
@@ -624,9 +627,18 @@ principals:
     write_broker_fixture(&root.join("policies.cedar"), &policy);
     assert_broker_check_passes("docs/authorization.md", &broker, &["--materialized"]);
 
-    let again = run("another-made-up-key\n");
-    assert!(!again.status.success());
+    let [key, map] = &written;
+    assert!(!run(&install, "another-made-up-key\n").status.success());
     assert_eq!(before, written.each_ref().map(|path| read_file(path)));
+    fs::remove_file(map).expect("leave only the key file");
+    assert!(!run(&install, "another-made-up-key\n").status.success());
+    assert!(!map.exists(), "the old key was bound to the new host");
+    assert_eq!(read_file(key), before[0]);
+
+    assert!(!run(&change, "\n").status.success());
+    assert_eq!(read_file(key), before[0]);
+    assert!(run(&change, "another-made-up-key\n").status.success());
+    assert_eq!(read_file(key), "another-made-up-key");
 }
 
 fn chart_values(name: &str) -> serde_json::Value {

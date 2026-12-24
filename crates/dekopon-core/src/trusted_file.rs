@@ -238,10 +238,14 @@ pub fn read_trusted_file(
     let file = options
         .open(path)
         .map_err(|source| match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_symlink() => FileHygieneError::NotRegular {
-                path: path.to_path_buf(),
-                observed: describe(&metadata),
-            },
+            Ok(metadata)
+                if metadata.is_symlink()
+                    || source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                check_trusted_metadata(path, &metadata, expected_uid, tier)
+                    .err()
+                    .unwrap_or_else(|| io_error(source))
+            }
             Ok(_) | Err(_) => io_error(source),
         })?;
     let metadata = file.metadata().map_err(io_error)?;
@@ -436,6 +440,29 @@ mod tests {
                 .category(),
             "io"
         );
+    }
+
+    #[test]
+    fn a_file_that_permission_hides_names_its_owner_and_otherwise_keeps_the_errno() {
+        let hidden = fixture(0o000, b"contents");
+        let expected = hidden.uid.wrapping_add(1);
+        let error = read_trusted_file(&hidden.path, expected, FileTier::Private, 8)
+            .expect_err("another uid's file is refused");
+        assert!(
+            matches!(&error, FileHygieneError::WrongOwner { path, owner, expected: wanted }
+                if *path == hidden.path && *owner == hidden.uid && *wanted == expected),
+            "{error}"
+        );
+
+        if hidden.uid != 0 {
+            let error = read_trusted_file(&hidden.path, hidden.uid, FileTier::Private, 8)
+                .expect_err("mode 0000 opens for nobody but root");
+            assert!(
+                matches!(&error, FileHygieneError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::PermissionDenied),
+                "{error}"
+            );
+        }
     }
 
     #[test]

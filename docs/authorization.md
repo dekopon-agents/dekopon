@@ -101,16 +101,18 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
 
 The broker adds the key to one agent's requests to one host; the agent never sees it. These steps
 give `starter`, from [Try it](../README.md#try-it), a key for `api.example.com`. Use your own agent,
-person, path and host, with its port unless that is 443. DRN means Dekopon resource name: the
-`drn:` name configuration and policy give a secret or a chat sender.
+person, path and host, with its port unless 443. A DRN, or Dekopon resource name, is the `drn:` name
+of a secret or chat sender.
 
-1. As the broker's account, in the folder that holds `broker.yaml`, paste this, then the key and
-   Enter. It won't overwrite a secret map you have; add the entry there yourself.
+1. As the broker's account, in the folder that holds `broker.yaml`, paste and run this. When it
+   prints `Key:`, paste the key and press Enter. It never overwrites a file; if you have a secret
+   map, add the entry there.
 
    ```sh
    (
-   set -C; umask 077
-   read -rs key && printf %s "$key" > api-key
+   set -Ce; umask 077
+   printf 'Key: '; read -rs key
+   printf %s "${key:?none}" > api-key
    cat > secret-map.yaml <<END
    apiVersion: dekopon.dev/secret-map/v1alpha1
    mapRevision: first-login
@@ -165,18 +167,26 @@ person, path and host, with its port unless that is 443. DRN means Dekopon resou
    when { context.via == "dekopon-gatewayd" && context.agent == "starter" };
    ```
 
-4. Run `dekopon-brokerd check --materialized broker.yaml`, which reads the key file too. Restart
-   the broker for the new provider, then ask the agent:
+4. In `catalog.yaml`, let the agent's `instructions` use `httpprobe fetch --uri <url>`. The
+   starter's allow only `probe upper`.
 
-   ```text
-   run `httpprobe fetch --uri https://api.example.com/v1/me` and quote what it prints
+5. Run `dekopon-brokerd check --materialized broker.yaml`. Restart the broker for the new provider,
+   then paste into the starter's `nc`:
+
+   ```json
+   {"subject": "drn:tel:number::15550000001", "text": "run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it"}
    ```
 
-To change the key, write the new one into `api-key`; the next call uses it.
+To change the key, run this in the same folder; the next call uses it:
 
-To take the login back, delete the agent's entry under `agents` and the permit; with the permit
-left, requests go out without a key. Both apply within seconds. Then delete `api-key` and the map
-entry; if it was the only one, delete `secret-map.yaml` and the `secretMapPath` line. Revoke the key.
+```sh
+(printf 'New key: '; read -rs key; printf %s "${key:?none}" >| api-key)
+```
+
+To take the login back, delete the permit first, or requests go out without a key; keep it if the
+agent has another `http-probe` login. Then remove the DRN from the agent. Once none lists it,
+`check` fails until you delete `api-key` and its map entry. If that empties the map, delete it and
+the `secretMapPath` line. Revoke the key.
 
 ## `secret.use` and public DRNs
 
@@ -210,9 +220,10 @@ A shared chat keeps what an agent reads there, mail included, for the next perso
 
 ## Give one agent's VMs a login
 
-In [`examples/vm-login`](../examples/vm-login/), only `builder`'s VMs use the Claude login. The broker sends it to vm-runner in `x-dekopon-egress-push`,
-so the runner must be a version that reads that header. The agent and the VM never see the token,
-but anyone allowed to run `builder`'s VM commands can spend it.
+In [`examples/vm-login`](../examples/vm-login/), only `builder`'s VMs use the Claude login. The
+broker sends it to vm-runner in `x-dekopon-egress-push`, so the runner must be a version that reads
+that header. The agent and the VM never see the token, but anyone allowed to run `builder`'s VM
+commands can spend it.
 
 ## Each outbound request is checked again
 

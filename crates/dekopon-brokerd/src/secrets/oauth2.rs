@@ -7,7 +7,8 @@ use std::{
 
 use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard, OffloadTrace, offload};
 use dekopon_core::{
-    FileTier, Redacted, SecretDrn, private_file::open_lock_file, read_trusted_file,
+    FileHygieneError, FileTier, Redacted, SecretDrn, private_file::open_lock_file,
+    read_trusted_file,
 };
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
@@ -318,7 +319,11 @@ fn read_record(path: &Path, uid: u32) -> Result<OAuth2Record, SourceError> {
 fn stored_record(path: &Path, uid: u32) -> Result<Option<OAuth2Record>, SourceError> {
     match read_record(path, uid) {
         Ok(record) => Ok(Some(record)),
-        Err(SourceError::File(_)) if absent(path) => Ok(None),
+        Err(SourceError::File(FileHygieneError::Io { source, .. }))
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
