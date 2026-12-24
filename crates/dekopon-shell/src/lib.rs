@@ -86,7 +86,7 @@ mod interp;
 mod job;
 pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
-    JobSeed, JobWait, START_JOB_CAPABILITY,
+    JobSeed, JobWait,
 };
 mod jq_worker;
 mod lexer;
@@ -161,11 +161,21 @@ pub enum CapabilityCallResult {
     Denied {
         reason: String,
     },
+    Unanswered {
+        reason: String,
+    },
     Failed {
         error: String,
         detail: Option<ProviderFailureDetail>,
     },
     NotFound,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostActionAnswer {
+    Allowed,
+    Denied,
+    Unanswered { cause: String },
 }
 
 #[derive(Debug)]
@@ -271,10 +281,17 @@ pub fn authorize_host_action(
     capability: &str,
     input: Value,
     tree: &TreeContext,
-) -> bool {
-    interp::check_host_action(invoker, capability, input, tree)
-        .inspect_err(|failure| tracing::debug!(capability, ?failure, "host action refused"))
-        .is_ok()
+) -> HostActionAnswer {
+    match interp::check_host_action(invoker, capability, input, tree) {
+        Ok(()) => HostActionAnswer::Allowed,
+        Err(interp::HostActionFailure::Denied(failure)) => {
+            tracing::debug!(capability, ?failure, "host action refused");
+            HostActionAnswer::Denied
+        }
+        Err(interp::HostActionFailure::Unanswered(failure)) => HostActionAnswer::Unanswered {
+            cause: failure.cause(),
+        },
+    }
 }
 
 pub trait CapabilityInvoker: Send + Sync {
@@ -445,7 +462,9 @@ impl From<&CapabilityCallResult> for ExitCode {
             }
             CapabilityCallResult::Exited { status, .. } => Self::from(status.get()),
             CapabilityCallResult::Failed { .. } => Self::FAILURE,
-            CapabilityCallResult::Denied { .. } => Self::DENIED,
+            CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
+                Self::DENIED
+            }
             CapabilityCallResult::NotFound => Self::NOT_FOUND,
         }
     }
@@ -537,7 +556,7 @@ impl Interpreter {
         invoker: &dyn CapabilityInvoker,
         capability: &str,
         input: Value,
-    ) -> bool {
+    ) -> HostActionAnswer {
         let tree = TreeContext::new(self.limits, CallBudget::new(1), self.threads.clone())
             .with_cancel(invoker.cancel_signals());
         authorize_host_action(invoker, capability, input, &tree)

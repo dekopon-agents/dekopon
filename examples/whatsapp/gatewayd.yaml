@@ -6,8 +6,6 @@ broker:
 transports:
   - name: support-whatsapp
     kind: whatsappCloudApi
-    debounceMs: 5000 # quiet interval; 0 preserves immediate admission
-    debounceMaxWaitMs: 15000 # hard deadline from the first media receipt
     appSecretEnv: DEKOPON_GATEWAYD_WHATSAPP_APP_SECRET
     verifyTokenEnv: DEKOPON_GATEWAYD_WHATSAPP_VERIFY_TOKEN
     accessTokenEnv: DEKOPON_GATEWAYD_WHATSAPP_ACCESS_TOKEN

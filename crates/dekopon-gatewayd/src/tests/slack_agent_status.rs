@@ -250,6 +250,8 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
+            sign: None,
         });
         if retry {
             sink.emit(ProgressEvent::Started {
@@ -348,6 +350,8 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
             visibility: crate::progress::Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
+            sign: None,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".to_owned(),

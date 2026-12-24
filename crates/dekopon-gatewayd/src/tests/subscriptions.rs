@@ -98,7 +98,6 @@ async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -127,6 +126,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
         id: dekopon_agent::wake::WakeId(1),
         notice: "review".into(),
         origin: crate::wake::WakeOrigin::Subscription(subscription_target("acme/widget", 17)),
+        owed: crate::wake::Owed::Turn,
     };
     message.thread_continuation = None;
     message
@@ -201,7 +201,6 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 Vec::new(),
                 Vec::new(),
                 BTreeMap::new(),
-                None,
                 Some("channel-space".parse().unwrap()),
             )),
             "gateway_session_rejected",
@@ -218,6 +217,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 socket_path: directory.path().join("absent.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             }
         };
         let models = ModelScript::new([]);
@@ -321,7 +321,7 @@ async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability
         bound.transport = "scientist-slack".into();
         bound.limits.max_steps = max_steps;
         run_session(running, bound, subscription_wake(), transport.driver()).await;
-        assert_eq!(models.requests(), max_steps as usize);
+        assert_eq!(models.requests(), 3);
         let mut invocations = 0;
         while let Ok(request) = observed.try_recv() {
             if let BrokerRequest::Run { word, .. } = request.request {
@@ -337,12 +337,13 @@ async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability
             .collect::<Vec<_>>();
         assert_eq!(posts.len(), 1);
         let body: Value = serde_json::from_str(&posts[0].1).unwrap();
+        let report = "I ran a capability but refreshed no GitHub review.".to_owned();
         assert_eq!(
             body["text"],
             if max_steps == 2 {
-                crate::session::UNREPORTED_WORK_REPLY
+                format!("{report}\n\n{}", crate::session::MAX_STEPS_REPLY)
             } else {
-                "I ran a capability but refreshed no GitHub review."
+                report
             }
         );
     }

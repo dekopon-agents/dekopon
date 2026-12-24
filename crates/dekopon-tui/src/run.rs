@@ -513,53 +513,6 @@ async fn dispatch_in_context(
                 return;
             }
             let agent = session.agent.clone();
-            if let Some(text) = line.strip_prefix(":smoke record ") {
-                if !options.smoke_conversation {
-                    app.notice = Some(Notice::refusal(
-                        "restart with --smoke-conversation to record a synthetic turn",
-                    ));
-                    return;
-                }
-                let Some(text) = text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
-                    app.notice = Some(Notice::refusal("use :smoke record '<text>'"));
-                    return;
-                };
-                let result = if text.len() <= 64 * 1024 {
-                    crate::session::smoke_record(
-                        client,
-                        options.subject.clone(),
-                        agent,
-                        text.to_owned(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-                } else {
-                    Err("smoke text exceeds 64 KiB".into())
-                };
-                let output = match &result {
-                    Ok((message, _)) => message.clone(),
-                    Err(error) => format!("refused: {error}"),
-                };
-                app.start_shell(line.clone());
-                app.finish_shell(ShellEntry {
-                    input: line,
-                    output,
-                    exit_code: Some(if result.as_ref().is_ok_and(|(_, succeeded)| *succeeded) {
-                        0
-                    } else {
-                        1
-                    }),
-                    truncated: false,
-                });
-                app.busy = false;
-                return;
-            }
-            if line.starts_with(":smoke") {
-                app.notice = Some(Notice::refusal(
-                    "unknown local smoke command; use :smoke record '<text>'",
-                ));
-                return;
-            }
             if let Some(command) = line.strip_prefix(":asset ") {
                 let Some(assets) = app.assets.as_ref() else {
                     return;

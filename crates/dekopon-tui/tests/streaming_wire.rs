@@ -60,11 +60,23 @@ async fn returned_asset_crosses_shell_legs_only_within_one_agent_entry() {
                 let mut file = tempfile::tempfile().unwrap();
                 file.write_all(&[0, 1, 2, 255]).unwrap();
                 attachment = Some(file);
-                ResponseEnvelope::invocation(serde_json::from_value(json!({
-                    "invocation":request["invocation"]["id"],
-                    "decision":{"decisionId":"asset-test", "authorizedBy":"broker", "policyDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-                    "outcome":"Succeeded"
-                })).unwrap(), vec![NewAsset { descriptor:0, content_type:"image/heic".into(), encoding:AssetEncoding::Identity, bytes:4, sha256:String::new(), derivation: None }], vec![], vec![])
+                ResponseEnvelope::invocation(
+                    serde_json::from_value(json!({
+                        "invocation":request["invocation"]["id"],
+                        "outcome":"Succeeded"
+                    }))
+                    .unwrap(),
+                    vec![NewAsset {
+                        descriptor: 0,
+                        content_type: "image/heic".into(),
+                        encoding: AssetEncoding::Identity,
+                        bytes: 4,
+                        sha256: String::new(),
+                        derivation: None,
+                    }],
+                    vec![],
+                    vec![],
+                )
             } else {
                 assert_eq!(request["word"], "probe");
                 assert_eq!(request["argv"], json!([{"asset": 0}]));
@@ -88,10 +100,12 @@ async fn returned_asset_crosses_shell_legs_only_within_one_agent_entry() {
                             secret_use: None,
                             result: serde_json::from_value(json!({
                                 "invocation":request["invocation"],
-                                "decision":{"decisionId":"asset-test", "authorizedBy":"broker", "policyDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
                                 "outcome":"Failed", "exitStatus":141
-                            })).unwrap(),
-                            attached: vec![], removed: vec![], sent: vec![],
+                            }))
+                            .unwrap(),
+                            attached: vec![],
+                            removed: vec![],
+                            sent: vec![],
                         },
                     },
                 }
@@ -273,16 +287,24 @@ async fn console_forwards_attestation_secret_intent_and_descriptors_not_inline_s
                     })
                     .await
                     .unwrap();
-                    ResponseEnvelope { api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2, response: dekopon_broker_protocol::BrokerResponse::Ran { outcome: dekopon_broker_protocol::RunOutcome::Invoked {
-                        capability: "probe.upper".parse().unwrap(),
-                        input: json!({"mode":"upper"}),
-                        secret_use: Some(expected_secret.clone()),
-                        result: serde_json::from_value(json!({
-                            "invocation": request["invocation"],
-                            "decision": {"decisionId":"wire-test", "authorizedBy":"broker", "policyDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-                            "outcome":"Failed", "exitStatus":141
-                        })).unwrap(), attached: vec![], removed: vec![], sent: vec![],
-                    } } }
+                    ResponseEnvelope {
+                        api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
+                        response: dekopon_broker_protocol::BrokerResponse::Ran {
+                            outcome: dekopon_broker_protocol::RunOutcome::Invoked {
+                                capability: "probe.upper".parse().unwrap(),
+                                input: json!({"mode":"upper"}),
+                                secret_use: Some(expected_secret.clone()),
+                                result: serde_json::from_value(json!({
+                                    "invocation": request["invocation"],
+                                    "outcome":"Failed", "exitStatus":141
+                                }))
+                                .unwrap(),
+                                attached: vec![],
+                                removed: vec![],
+                                sent: vec![],
+                            },
+                        },
+                    }
                 }
                 _ => unreachable!(),
             };

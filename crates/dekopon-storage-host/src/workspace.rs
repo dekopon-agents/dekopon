@@ -20,7 +20,6 @@ use dekopon_core::{InvocationId, spool::SpoolInfo};
 use crate::{
     RetentionPolicies, StorageEvidence, StorageHostError, StorageLimits,
     fs_quota::{BrokerLedger, FsConfig, PoolLedger, PoolUsage, QuotaLimit, QuotaRefusal},
-    key::{DOMAIN_DECISION_EVIDENCE, commitment},
     pool_identity::{PoolCarry, PoolIdentity, PoolIsolation},
     workspace_path::{MAX_HOST_PATH_BYTES, WsPath, decode_component},
 };
@@ -1803,7 +1802,6 @@ pub struct WorkspaceSession {
     pool: Arc<Pool>,
     invocation: Invocation,
     access: StorageAccess,
-    base_token: String,
     limits: StorageLimits,
     pending: Vec<Pending>,
     private_conditions: HashMap<std::os::fd::RawFd, Arc<File>>,
@@ -1825,7 +1823,6 @@ impl WorkspaceSession {
         pool: Arc<Pool>,
         id: InvocationId,
         access: StorageAccess,
-        base_token: String,
         limits: StorageLimits,
     ) -> Self {
         let invocation = Invocation {
@@ -1837,7 +1834,6 @@ impl WorkspaceSession {
             pool,
             invocation,
             access,
-            base_token,
             limits,
             pending: Vec::new(),
             private_conditions: HashMap::new(),
@@ -1921,7 +1917,6 @@ impl WorkspaceSession {
     // All or none on error only: a crash between renames leaves the earlier ones published.
     pub fn finish(mut self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
         self.roots.lock().closed = true;
-        let committed = self.pending.len() as u64;
         if succeeded && !self.pending.is_empty() {
             let paths = self.pending.iter().map(|op| &op.path).collect::<Vec<_>>();
             self.pool
@@ -1945,25 +1940,13 @@ impl WorkspaceSession {
                     StorageHostError::QueueRefused(error)
                 })?;
         }
-        let counters = [
-            self.operations,
-            committed,
-            self.quota_denials,
-            self.read_bytes,
-            self.write_bytes,
-        ]
-        .map(u64::to_be_bytes);
-        let mut fields = vec![self.base_token.as_bytes(), b"workspace".as_slice()];
-        fields.extend(counters.iter().map(<[u8; 8]>::as_slice));
-        let evidence = StorageEvidence {
+        Ok(StorageEvidence {
             operations: self.operations,
             syncs: 0,
             quota_denials: self.quota_denials,
             read_bytes: self.read_bytes,
             write_bytes: self.write_bytes,
-            evidence_commitment: commitment(DOMAIN_DECISION_EVIDENCE, &fields),
-        };
-        Ok(evidence)
+        })
     }
 }
 
@@ -2115,7 +2098,6 @@ mod tests {
             Arc::clone(&pool),
             "queue".parse().unwrap(),
             StorageAccess::ReadWrite,
-            String::new(),
             limits,
         );
         call.queue(&[
@@ -2208,7 +2190,6 @@ mod tests {
                 pool(&workspace),
                 "writer".parse().unwrap(),
                 StorageAccess::ReadWrite,
-                String::new(),
                 StorageLimits::default(),
             ),
         )
@@ -2221,7 +2202,6 @@ mod tests {
             Arc::clone(pool),
             "reader".parse().unwrap(),
             StorageAccess::ReadOnly,
-            String::new(),
             StorageLimits::default(),
         );
         let (start, ready) = sync_channel(0);
@@ -2339,7 +2319,6 @@ mod tests {
             pool,
             "observer".parse().unwrap(),
             StorageAccess::ReadOnly,
-            String::new(),
             StorageLimits::default(),
         );
         let steps = Arc::new(AtomicU64::new(0));
@@ -2370,7 +2349,6 @@ mod tests {
                 pool,
                 "interrupted".parse().unwrap(),
                 StorageAccess::ReadWrite,
-                String::new(),
                 StorageLimits::default(),
             );
             for (dir, path) in [("a", "a/file"), ("b", "b/file")] {
@@ -2690,7 +2668,6 @@ mod tests {
                     pool(&workspace),
                     "queue".parse().unwrap(),
                     StorageAccess::ReadWrite,
-                    String::new(),
                     limits,
                 );
                 let mut ops = Vec::new();
@@ -2841,7 +2818,6 @@ mod tests {
             Arc::clone(&writer),
             "queue".parse().unwrap(),
             StorageAccess::ReadWrite,
-            String::new(),
             limits,
         );
         let source = tempfile::tempfile().unwrap();
@@ -2910,7 +2886,6 @@ mod tests {
                         pool(workspace),
                         "queue".parse().unwrap(),
                         StorageAccess::ReadWrite,
-                        String::new(),
                         StorageLimits::default(),
                     );
                     match call.queue(&[Op::Write {

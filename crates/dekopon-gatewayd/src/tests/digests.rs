@@ -77,6 +77,31 @@ fn a_second_digest_is_typed_and_refused_across_threads_agents_and_transport_alia
 }
 
 #[test]
+fn a_jobs_end_and_a_subagents_question_are_a_channels_own_turns_but_not_a_persons() {
+    let job = dekopon_process::JobId::new(1);
+    let person =
+        Anchor::from_inbound(&owned_slack_message("start", false), &journal_route()).unwrap();
+    for (anchor, own) in [(space_anchor(), true), (person, false)] {
+        for message in [
+            anchor.job_inbound(job, "finished".into(), None),
+            anchor.question_inbound(
+                dekopon_process::SubagentId::new(job, 1),
+                "which release?".into(),
+                None,
+                dekopon_process::CancelSignal::never(),
+            ),
+        ] {
+            assert_eq!(
+                crate::wake::space_wake(&message),
+                own,
+                "{}",
+                message.message_id
+            );
+        }
+    }
+}
+
+#[test]
 fn only_digests_have_the_daily_interval_and_quiet_recurring_lifecycle() {
     let directory = temporary();
     let store = store(directory.path());
@@ -280,7 +305,6 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -298,6 +322,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
         id: WakeId(1),
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
+        owed: crate::wake::Owed::Turn,
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -315,7 +340,6 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -324,7 +348,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
         "<@U0123> <!channel> <!subteam^S0123> {}",
         "waiting on octocat 🐙 ".repeat(400)
     );
-    let models = ModelScript::new([answer(&text)]);
+    let models = ModelScript::new([script_call("true"), answer(&text)]);
     let running = runner(broker, models, 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
     let transport = slack_with(
@@ -338,9 +362,11 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
         id: WakeId(1),
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
+        owed: crate::wake::Owed::Turn,
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
+    bound.limits.max_steps = 1;
     run_session(running, bound, message, transport.driver()).await;
     let calls = http.calls();
     assert_eq!(calls.len(), 1);
@@ -351,6 +377,10 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     assert!(!text.contains("<@") && !text.contains("<!"));
     assert!(text.len() <= 1900);
     assert!(text.contains("octocat"));
+    assert!(text.ends_with(&format!(
+        "[truncated]\n\n{}",
+        crate::session::MAX_STEPS_REPLY
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -385,6 +415,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
         id: WakeId(1),
         notice: "digest".into(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
+        owed: crate::wake::Owed::Turn,
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -419,7 +450,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_digest_whose_broker_is_down_reports_once_it_is_back_and_checks_again_the_next_day() {
+async fn a_digest_skips_a_broker_that_is_down_and_a_failed_check_reports_once_it_is_back() {
     use crate::wake::{DeliveryDisposition, TickResult, WakeOrigin};
     let serving = temporary();
     let (broker, mut observed) = host_stub_broker(
@@ -428,7 +459,6 @@ async fn a_digest_whose_broker_is_down_reports_once_it_is_back_and_checks_again_
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -462,8 +492,16 @@ async fn a_digest_whose_broker_is_down_reports_once_it_is_back_and_checks_again_
     })
     .await
     .unwrap();
-    let TickResult::Fired(failure) = ended.result else {
-        panic!("an unreachable broker is reported");
+    assert!(matches!(ended.result, TickResult::Skipped));
+    let again = digests.next_at().expect("the skipped check runs again");
+    assert!(again < SystemTime::now() + Duration::from_secs(60));
+    let tick = digests.take_due(day).unwrap().ticks.pop().unwrap();
+    let failed = Verdict::Failed {
+        exit: dekopon_process::ExitCode::FAILURE,
+        output: "the issue tracker is down".into(),
+    };
+    let Resolved::Fired(failure) = tick.resolve(&digests, failed, day).unwrap() else {
+        panic!("a failed check is reported");
     };
     let driver = Arc::new(RecordingDriver::default());
     let models = ModelScript::new([decline_reply(), answer("Today's check failed.")]);
@@ -474,7 +512,7 @@ async fn a_digest_whose_broker_is_down_reports_once_it_is_back_and_checks_again_
             Some(&WakeOrigin::Digest(crate::store::CheckState::Failed))
         );
         assert_eq!(inbound.subject.name(), anchor.subject());
-        assert!(inbound.text.contains("the broker could not be reached"));
+        assert!(inbound.text.contains("the issue tracker is down"));
         let mut bound = journal_route();
         bound.transport = inbound.transport.clone();
         bound.follow = true;
@@ -615,7 +653,6 @@ impl QuietGateway {
             receiver,
             async move { drop(stopped.await) },
             Duration::from_secs(1),
-            crate::collection::Collector::new(&[], 4),
         ));
         Self {
             serving,
@@ -651,7 +688,6 @@ async fn a_quiet_gateway_acts_on_a_digests_next_deadline_after_a_delivery() {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )
     };

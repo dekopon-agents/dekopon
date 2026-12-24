@@ -72,20 +72,6 @@ pub(crate) async fn signed_reload_delivery(
     .status()
 }
 
-pub(crate) fn burst_collector(millis: Option<u64>) -> crate::collection::Collector {
-    let mut value = json!({
-        "kind": "whatsappCloudApi", "name": "dev", "appSecretEnv": "APP_SECRET",
-        "verifyTokenEnv": "VERIFY_TOKEN", "accessTokenEnv": "ACCESS_TOKEN",
-        "bind": "127.0.0.1:9080", "callbackPath": "/webhooks/whatsapp", "wabaId": "123",
-        "phoneNumberId": "456", "graphApiVersion": "v25.0"
-    });
-    if let Some(millis) = millis {
-        value["debounceMs"] = json!(millis);
-    }
-    let transport: crate::TransportConfig = serde_json::from_value(value).expect("typed transport");
-    crate::collection::Collector::new(&[transport], 4)
-}
-
 pub(crate) fn burst_photo(text: &str) -> InboundMessage {
     let mut message = message(text);
     message.transport_kind = dekopon_broker_protocol::ChatTransportKind::Whatsapp;

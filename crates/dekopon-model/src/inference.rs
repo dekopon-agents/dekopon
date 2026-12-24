@@ -5,7 +5,7 @@ use crate::{
         InferenceError, InferenceErrorKind, ProtocolFailure, RateLimitError, TransportFailure,
     },
     http::StreamEnd,
-    model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool},
+    model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool, Spending},
     openai::OpenAiClient,
     stream::{ModelText, TurnEvent},
 };
@@ -23,7 +23,14 @@ pub struct CallBudget<'a> {
     pub metering: &'a Arc<Metering>,
     pub call: &'a Call,
     pub estimate: Estimate,
-    pub report: &'a (dyn Fn(AttemptOutcome, Option<Duration>) + Sync),
+    pub report: &'a (dyn Fn(AttemptOutcome, AttemptTiming, Option<Duration>) + Sync),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AttemptTiming {
+    pub request_started: Option<Instant>,
+    pub first_content: Option<Instant>,
+    pub duration: Duration,
 }
 
 pub enum AttemptOutcome {
@@ -34,15 +41,17 @@ pub enum AttemptOutcome {
 
 impl CallBudget<'_> {
     pub(crate) fn admit(&self, options: &CompletionOptions) -> Result<Admission, InferenceError> {
-        self.metering
-            .admit(
-                Call {
-                    effort: options.effort,
-                    ..self.call.clone()
-                },
-                self.estimate,
-            )
-            .map_err(InferenceError::OverBudget)
+        let call = Call {
+            effort: options.effort,
+            ..self.call.clone()
+        };
+        match options.spending {
+            Spending::WithinBudget => self
+                .metering
+                .admit(call, self.estimate)
+                .map_err(InferenceError::OverBudget),
+            Spending::PastLimit => Ok(self.metering.admit_past_limit(call, self.estimate)),
+        }
     }
 }
 
@@ -50,12 +59,13 @@ pub(crate) fn settle(
     budget: &CallBudget<'_>,
     admission: Admission,
     retry_wait: Option<Duration>,
+    timing: AttemptTiming,
     result: &Result<AssistantTurn, InferenceError>,
     partial_usage: Option<ModelUsage>,
 ) {
     match result {
         Ok(turn) => {
-            (budget.report)(AttemptOutcome::Succeeded(turn.usage), retry_wait);
+            (budget.report)(AttemptOutcome::Succeeded(turn.usage), timing, retry_wait);
             if let Some(usage) = turn.usage {
                 admission.observe_usage(usage);
             }
@@ -82,7 +92,7 @@ pub(crate) fn settle(
             } else {
                 AttemptOutcome::Failed(partial_usage)
             };
-            (budget.report)(attempt, retry_wait);
+            (budget.report)(attempt, timing, retry_wait);
             admission.settle_with_kind(outcome, error.kind().as_str());
         }
     }
@@ -121,6 +131,7 @@ pub(crate) struct Attempt {
     pub(crate) result: Result<AssistantTurn, InferenceError>,
     pub(crate) stream: StreamEnd,
     pub(crate) usage: Option<ModelUsage>,
+    pub(crate) timing: AttemptTiming,
 }
 
 struct Retry {
@@ -344,6 +355,7 @@ impl ModelClient {
                     budget,
                     admission,
                     retry.as_ref().map(|retry| retry.waited),
+                    attempt.timing,
                     &attempt.result,
                     attempt.usage,
                 );
@@ -404,18 +416,27 @@ impl ModelClient {
 
 pub(crate) enum StreamEvent {
     ModelVerified,
+    Framing,
     NonText,
     Text(ModelText),
 }
 
 impl StreamEvent {
+    pub(crate) fn non_text(content: bool) -> Self {
+        if content {
+            Self::NonText
+        } else {
+            Self::Framing
+        }
+    }
+
     pub(crate) fn deliver(
         self,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> ControlFlow<()> {
         match self {
             Self::Text(text) => observe(TurnEvent::TextDelta(text)),
-            Self::ModelVerified | Self::NonText => ControlFlow::Continue(()),
+            Self::ModelVerified | Self::Framing | Self::NonText => ControlFlow::Continue(()),
         }
     }
 }
@@ -434,7 +455,7 @@ impl ReplayStream {
     ) -> ControlFlow<()> {
         let text = match event {
             StreamEvent::ModelVerified => return self.flush(observe),
-            StreamEvent::NonText => None,
+            StreamEvent::Framing | StreamEvent::NonText => None,
             StreamEvent::Text(text) => Some(text),
         };
         if control.begin_retry_answer() && observe(TurnEvent::RetryAnswered).is_break() {

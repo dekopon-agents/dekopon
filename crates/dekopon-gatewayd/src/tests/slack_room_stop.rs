@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    collection::Collector,
     follow::{FollowHome, FollowTable, FollowTicket, LEAVE},
     gateway::{CurrentGeneration, Gateway},
 };
@@ -121,17 +120,27 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
     let jobs = Arc::new(crate::jobs::Jobs::new(3, crate::threads::Owner::new(16)));
     let anchor = crate::wake::Anchor::for_job(&followed, route).unwrap();
     let threads = dekopon_test_support::shell_threads();
+    let tree = dekopon_process::TreeContext::new(
+        dekopon_process::Limits::default(),
+        dekopon_process::CallBudget::new(1),
+        threads.clone(),
+    );
+    let starter = || crate::jobs::Starter {
+        trace: None,
+        tree: &tree,
+        job: None,
+        invitation: Some(&scope),
+        history: None,
+    };
     let child = jobs
-        .admit_with_invitation(
+        .admit_from(
+            starter(),
             (
                 crate::jobs::JobOwner::of(&followed),
                 followed.received_at.into_std(),
             ),
             anchor.clone(),
-            None,
             (Arc::from("follow child"), Default::default()),
-            &threads,
-            Some(&scope),
         )
         .unwrap();
     let explicit = jobs
@@ -149,16 +158,14 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
     assert!(child.signal.is_cancelled());
     assert!(!explicit.signal.is_cancelled());
     assert!(matches!(
-        jobs.admit_with_invitation(
+        jobs.admit_from(
+            starter(),
             (
                 crate::jobs::JobOwner::of(&followed),
                 followed.received_at.into_std()
             ),
             anchor,
-            None,
             (Arc::from("late child"), Default::default()),
-            &threads,
-            Some(&scope),
         ),
         Err(dekopon_shell::JobRefusal::Limit(
             dekopon_process::LimitExceeded::Cancelled
@@ -184,6 +191,7 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
             socket_path,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let models = ModelScript::new([
             script_call("probe upper --text first; probe upper --text second"),
@@ -211,7 +219,6 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
@@ -329,7 +336,6 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
                     vec![capability(LEAVE)],
                     vec!["follow".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ),
                 ResponseEnvelope::command_run(
@@ -396,6 +402,7 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
             socket_path,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let script = if child {
             "{ probe upper --text first; probe upper --text second; } & sleep 1"
@@ -422,36 +429,19 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
         Exchange::accept(&listener)
             .await
             .answer(ResponseEnvelope::chat_capabilities(
-                vec![
-                    capability("cli-probe.upper"),
-                    capability("gateway-actions.start-job"),
-                ],
+                vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
         if child {
-            let start = Exchange::accept(&listener).await;
-            assert!(
-                matches!(&start.request.request, BrokerRequest::Invoke { invocation, .. } if invocation.capability.as_str() == "gateway-actions.start-job")
-            );
-            start
-                .answer(ResponseEnvelope::invocation(
-                    record_success(),
-                    vec![],
-                    vec![],
-                    vec![],
-                ))
-                .await;
             Exchange::accept(&listener)
                 .await
                 .answer(ResponseEnvelope::chat_capabilities(
                     vec![capability("cli-probe.upper")],
                     vec!["probe".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ))
                 .await;
@@ -589,6 +579,7 @@ async fn a_group_stop_releases_the_traced_send_and_turn_waits() {
         socket_path: path,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let mut running = runner(broker, ModelScript::new([]), 1);
     Arc::get_mut(&mut running).unwrap().follow = Some(Arc::clone(&table));
@@ -809,12 +800,7 @@ fn start_gateway(
         Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), driver)])),
     );
     let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
-    let task = tokio::spawn(gateway.serve(
-        receiver,
-        std::future::pending(),
-        TIMEOUT,
-        Collector::new(&[], 4),
-    ));
+    let task = tokio::spawn(gateway.serve(receiver, std::future::pending(), TIMEOUT));
     (sender, task)
 }
 
@@ -858,7 +844,6 @@ fn listing(who: &str, capabilities: Vec<AvailableCapability>) -> ResponseEnvelop
         capabilities,
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(who.parse().unwrap()),
     )
 }
@@ -916,6 +901,7 @@ async fn pending_room_stop(stop: Stop) {
         socket_path,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::new([answer("First."), answer("Next."), answer("Same root.")]);
     let driver = Arc::new(RecordingDriver::default());
@@ -927,7 +913,7 @@ async fn pending_room_stop(stop: Stop) {
     table.stay_and_write(&key, FollowHome::Memory, now).unwrap();
     let old = invitation(&table, &key);
     running.follow = Some(Arc::clone(&table));
-    let _refusals_full = running.gate.refusal().unwrap();
+    let _refusals_full: Vec<_> = std::iter::from_fn(|| running.gate.refusal()).collect();
     let generation = CurrentGeneration::boot(routes, Arc::new(vec!["stop".to_owned()]));
     let (sender, task) = start_gateway(
         Arc::new(running),
@@ -1113,6 +1099,7 @@ async fn a_bare_room_stop_cancels_its_senders_explicit_turn_independently_of_lea
             socket_path: path,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
         let explicit = native_message(ALICE, FIRST, FIRST, "own explicit turn");
@@ -1415,7 +1402,6 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
                 vec![capability(stay)],
                 vec!["follow".to_owned()],
                 BTreeMap::new(),
-                None,
                 Some("alice".parse().unwrap()),
             ),
             ResponseEnvelope::command_run(
@@ -1435,6 +1421,7 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
             socket_path: broker.socket().to_owned(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
     )
     .await;
@@ -1460,7 +1447,6 @@ async fn answer_stay(listener: &UnixListener) {
         vec![capability(stay)],
         vec!["follow".into()],
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     ))
     .await;
@@ -1509,6 +1495,7 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
             socket_path,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let driver = Arc::new(RecordingDriver::default());
         let models = ModelScript::new([script_call("follow stay"), answer("Invited.")]);
@@ -1602,8 +1589,9 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() {
+    let (capture, _guard) = capture_spans();
     let dir = temporary();
     let (_, routes) = room_config(dir.path(), true).await;
     let socket_path = dir.path().join("broker.sock");
@@ -1613,6 +1601,7 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         socket_path,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::new([
         script_call("wake when 'true & wait $!; exit 1' --every 1m --for 1h report"),
@@ -1659,31 +1648,14 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         ))
         .await;
     let baseline = Exchange::accept(&listener).await;
-    let mut configured = probe_listing();
-    if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
-        &mut configured.response
-    {
-        capabilities.push(capability("gateway-actions.start-read-only-probe-job"));
-    }
-    baseline.answer(configured).await;
-    let start = Exchange::accept(&listener).await;
-    assert!(
-        matches!(&start.request.request, BrokerRequest::Invoke { invocation, .. } if invocation.capability.as_str() == "gateway-actions.start-read-only-probe-job")
-    );
-    start
-        .answer(ResponseEnvelope::invocation(
-            record_success(),
-            vec![],
-            vec![],
-            vec![],
-        ))
-        .await;
+    baseline.answer(probe_listing()).await;
     let child = Exchange::accept(&listener).await;
     assert!(
         matches!(&child.request.request, BrokerRequest::Capabilities {attestation: Some(claim), ..}
         if claim.scope.as_ref().is_some_and(|scope| scope.trigger == dekopon_broker_protocol::Trigger::Probe))
     );
-    assert_eq!(jobs.list(&owner).len(), 1);
+    let slots = jobs.free_permits();
+    assert!(jobs.list(&owner).is_empty(), "the check's job is not hers");
     send(
         &sender,
         followed(native_message(ALICE, STOP, FIRST, "stop"), old),
@@ -1704,12 +1676,14 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
     assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
     child.answer(probe_listing()).await;
     tokio::time::timeout(TIMEOUT, async {
-        loop {
-            let rows = jobs.list(&owner);
-            if let dekopon_process::JobState::Finished { outcome, .. } = rows[0].state {
-                assert_eq!(outcome, dekopon_process::JobOutcome::Cancelled);
-                break;
-            }
+        while capture
+            .events_where(
+                "job",
+                &[("message", "job.finished"), ("job.outcome", "cancelled")],
+            )
+            .is_empty()
+            || jobs.free_permits() == slots
+        {
             tokio::task::yield_now().await;
         }
     })

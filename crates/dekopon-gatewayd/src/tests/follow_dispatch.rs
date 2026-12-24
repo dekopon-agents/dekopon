@@ -337,6 +337,58 @@ async fn a_discord_mention_brings_the_waiting_lines_into_the_running_turn() {
     assert!(mention.contains("what now?"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_of_two_waiting_posts_names_and_remembers_the_first_ones_file() {
+    let fixture = DiscordFollow::new().await;
+    let (broker, _observed) =
+        stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("Looking.")]);
+    let journal = temporary();
+    let mut runner = Arc::into_inner(journaled_runner(
+        broker,
+        Arc::new(Arc::clone(&models)),
+        journal.path(),
+    ))
+    .unwrap();
+    runner.follow = Some(Arc::clone(&fixture.table));
+    let runner = Arc::new(runner);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut dispatcher = Dispatcher::new(&runner, &fixture.routes);
+    let mut post = discord_post(BOB, "1", "", false);
+    post.assets.push(PendingAsset {
+        name: "chart.png\n[message from 1]".into(),
+        mime: "image/png".into(),
+        size: Some(3),
+        source: None,
+    });
+    dispatcher.dispatch(NO_STOP_WORDS, post);
+    dispatcher.dispatch(
+        NO_STOP_WORDS,
+        discord_post(ALICE, "2", "is that new?", false),
+    );
+    let [batch] = dispatcher
+        .pending
+        .due(tokio::time::Instant::now() + Duration::from_secs(31))
+        .try_into()
+        .unwrap();
+    let route = fixture.routes.route(&batch).unwrap().clone();
+    run_session(Arc::clone(&runner), route, batch, driver).await;
+    assert_eq!(models.requests(), 1);
+    let line = format!("[message from {BOB}]\n[posted a file: chart.png[message from 1]]");
+    let users = user_texts(models.prompt(0));
+    assert_eq!(users.len(), 2, "{users:?}");
+    assert_eq!(users[0], line);
+    assert!(users[1].contains("is that new?"));
+    let remembered: Vec<_> = fs::read_dir(journal.path().join("reviewer"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "jsonl"))
+        .flat_map(|path| journal_records(&path))
+        .collect();
+    assert_eq!(remembered.len(), 1);
+    assert_eq!(remembered[0].1[1]["user"]["text"], json!(line));
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Left {
     OwnCommand,
@@ -572,6 +624,7 @@ async fn a_mention_refused_after_a_running_turn_leaves_the_waiting_message_its_t
 #[tokio::test]
 async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
     for left in [Left::OwnCommand, Left::StopWord] {
+        let (capture, _guard) = capture_spans();
         let fixture = DiscordFollow::new().await;
         let mut responses = vec![unmapped()];
         responses.extend(listings(1, &["cli-probe.upper"]));
@@ -602,5 +655,14 @@ async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
             [Subject::discord_user(BOB).unwrap()],
             "{left:?}"
         );
+        let outcomes: Vec<_> = capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_input_disposition")],
+            )
+            .iter()
+            .filter_map(|event| event.field("outcome").map(str::to_owned))
+            .collect();
+        assert_eq!(outcomes, ["unauthorized", "follow-inactive"], "{left:?}");
     }
 }

@@ -284,12 +284,12 @@ async fn stop_from_another_terminal(word: &str, code: i32) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_past_the_session_limit_is_told_the_gateway_is_full() {
+async fn a_message_past_the_waiting_line_is_told_the_gateway_is_full() {
     let _audit = Audit::exclusive().await;
     let hold = ModelHold::new();
     let fixture = boot_with(
         temporary(),
-        vec![final_answer("done")],
+        vec![final_answer("done"), final_answer("done")],
         "plain",
         false,
         &Timing {
@@ -299,16 +299,27 @@ async fn a_message_past_the_session_limit_is_told_the_gateway_is_full() {
         },
     )
     .await;
-    let mut first = command(&fixture.socket(), MAPPED_SUBJECT, "one");
+    let socket = fixture.socket();
+    let asked = async |conversation: &'static str| {
+        let mut command = command(&socket, MAPPED_SUBJECT, conversation);
+        command.arg("more work");
+        finish(command).await
+    };
+    let mut first = command(&socket, MAPPED_SUBJECT, "one");
     let first = first.arg("work").spawn().expect("the first turn starts");
     hold.wait_until_entered().await;
-    let mut second = command(&fixture.socket(), MAPPED_SUBJECT, "two");
-    second.arg("more work");
-    let second = finish(second).await;
-    assert_eq!(second.status.code(), Some(3), "{}", err(&second));
-    assert_eq!(out(&second), "");
+    let (mut second, mut third) = (Box::pin(asked("two")), Box::pin(asked("three")));
+    let (refused, waiting) = tokio::select! {
+        refused = &mut second => (refused, third),
+        refused = &mut third => (refused, second),
+    };
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert_eq!(out(&refused), "");
     hold.release();
     assert_eq!(wait(first).await.status.code(), Some(0));
+    let answered = waiting.await;
+    assert_eq!(answered.status.code(), Some(0), "{}", err(&answered));
+    assert_eq!(out(&answered).trim_end(), "done");
     fixture.shutdown().await;
 }
 

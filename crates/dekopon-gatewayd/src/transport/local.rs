@@ -1674,7 +1674,9 @@ mod unit_tests {
             panic!("a stop line is a cancel request, not a message");
         };
         assert_eq!(request.transport, "dev");
-        assert_eq!(request.place.key(), "session-7");
+        assert!(
+            matches!(&request.place, crate::transport::StopPlace::Conversation(place) if place.key() == "session-7")
+        );
         assert_eq!(request.subject, SUBJECT);
         assert_eq!(
             request.via,

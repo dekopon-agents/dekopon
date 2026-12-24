@@ -225,8 +225,8 @@ async fn scheduled_and_authorized_use_share_the_record_lock() {
     let now: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 22 * 3600);
     let key = drn("one");
     let due = scheduled.refresh(&key, Arc::clone(&now));
-    let use_attempt =
-        super::super::oauth2::resolve_with_clock(super::super::oauth2::RefreshInputs {
+    let use_attempt = super::super::oauth2::resolve_with_clock(
+        super::super::oauth2::RefreshInputs {
             credential: Some(drn("one")),
             path: path.clone(),
             seed_path: None,
@@ -237,7 +237,9 @@ async fn scheduled_and_authorized_use_share_the_record_lock() {
             client: reqwest::Client::new(),
             clock: now,
             scheduled: false,
-        });
+        },
+        None,
+    );
     let (scheduled_result, use_result) = tokio::join!(due, use_attempt);
     assert!(scheduled_result.is_ok());
     assert_eq!(use_result.unwrap(), NEW_ACCESS.as_bytes());
@@ -557,21 +559,24 @@ async fn idle_scheduler_rotates_without_provider_traffic_and_stops_with_server()
     let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(record["lastRefresh"], 66 * 3600);
     assert_eq!(record["expiresAt"], 90 * 3600);
-    let access = super::super::oauth2::resolve_with_clock(super::super::oauth2::RefreshInputs {
-        credential: Some(drn("one")),
-        path: path.clone(),
-        seed_path: None,
-        endpoint: api.endpoint.clone(),
-        client_id: "public-client-id".to_owned(),
-        timeout: Duration::from_secs(5),
-        uid: rustix::process::geteuid().as_raw(),
-        client: reqwest::Client::new(),
-        clock: Arc::new({
-            let now = Arc::clone(&now);
-            move || now.load(Ordering::SeqCst)
-        }),
-        scheduled: false,
-    })
+    let access = super::super::oauth2::resolve_with_clock(
+        super::super::oauth2::RefreshInputs {
+            credential: Some(drn("one")),
+            path: path.clone(),
+            seed_path: None,
+            endpoint: api.endpoint.clone(),
+            client_id: "public-client-id".to_owned(),
+            timeout: Duration::from_secs(5),
+            uid: rustix::process::geteuid().as_raw(),
+            client: reqwest::Client::new(),
+            clock: Arc::new({
+                let now = Arc::clone(&now);
+                move || now.load(Ordering::SeqCst)
+            }),
+            scheduled: false,
+        },
+        None,
+    )
     .await
     .unwrap();
     assert_eq!(access, b"access-3");

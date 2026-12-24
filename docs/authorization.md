@@ -7,19 +7,18 @@ cargo run --locked -p dekopon-gatewayd --example access -- gatewayd.yaml broker.
 ```
 
 Find the gateway's peer UID. Wildcards cover chats left after earlier routes and named rooms.
-Message sessions only. Wake and job grants may differ.
+Message sessions only. Wake grants may differ.
 [Secret](#secretuse-and-public-drns) and [HTTP checks](#each-outbound-request-is-checked-again) still apply.
 
 ## Cedar decides who; constraint sets decide how far
 
 [Cedar](../crates/dekopon-policy) decides whether a principal may act on a resource in context.
-It cannot add hosts, raise limits or bind credentials. At startup the
-[broker](../crates/dekopon-broker) checks constraint sets against provider manifests,
-host limits and credential bindings.
+It cannot add hosts, raise limits or bind credentials.
 
-A capability without a constraint set is denied before Cedar runs. A watch probe and its jobs may
-only read because they run unattended. Storage needs a chat scope. Space storage requires a mapped
-channel. Agent and instance storage are unavailable in mapped channels and their wakes.
+A capability without a constraint set is denied before Cedar runs. Checks, digests and
+their jobs may only read because they run unattended. Storage needs a chat scope. Space storage
+requires a mapped channel. Agent and instance storage are unavailable in mapped channels and their
+wakes.
 
 The broker rejects undeclared principals, groups and secrets. The gateway owns the catalog,
 so a misspelled agent loads and matches nothing.
@@ -143,6 +142,8 @@ Constrain each capability, bind it to the control signing key
 Injected text can redirect every running subagent of that person's job in this conversation, start
 a turn there as that person from a background job's subagent, and redirect any agent reading mail,
 within existing grants. Without the example `forbid`, senders list and reach every mailbox.
+A shared chat keeps what an agent reads there, mail included, for the next person's turn, so grant
+`mail.read` in direct messages only.
 
 ## Give one agent's VMs a login
 
@@ -176,8 +177,7 @@ Upstream token scope bounds effects.
 
 ## Example
 
-Alice may drive `reviewer`, which reads pull requests and comments on them, and its comment
-requests must name `dekopon-agents` as owner:
+Alice may drive `reviewer`, whose pull-request comments must name `dekopon-agents` as owner:
 
 ```cedar
 @id("alice-may-prompt-reviewer")

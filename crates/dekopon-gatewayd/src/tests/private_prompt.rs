@@ -112,15 +112,18 @@ fn as_wake(message: &mut InboundMessage) {
         id: dekopon_agent::wake::WakeId(1),
         notice: "scheduled".into(),
         origin: crate::wake::WakeOrigin::Scheduled,
+        owed: crate::wake::Owed::Turn,
     };
 }
 
 fn as_job(message: &mut InboundMessage) {
     message.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&journal_route(), message),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),
+        ended: SystemTime::now(),
     };
 }
 
@@ -296,7 +299,7 @@ async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_tur
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let _broker = BrokerFixture::scripted(root.path(), |request, _| {
-        let response = if matches!(request.request, BrokerRequest::PrepareGeneration { .. }) {
+        let response = if matches!(request.request, BrokerRequest::ObserveGeneration) {
             ResponseEnvelope {
                 api_version: ProtocolVersion::V1Alpha2,
                 response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),

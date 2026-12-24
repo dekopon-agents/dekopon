@@ -7,6 +7,96 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.131.0] - 2026-12-24
+
+### Changed
+
+- `dekopon-brokerd check --workflows` also decides each step's login, named or default, and refuses a step the broker would refuse `secret-denied`, naming the login. When the secret map can't be read it says once that logins weren't checked.
+- The gateway's wait for a missing broker has its own setting, `broker.connectWindowMs`, 30 seconds when unset. A deployment with a raised `broker.ioTimeoutMs` now waits 30 seconds for a missing broker, not the raised time, unless it sets the new key; one with `ioTimeoutMs` below 30 seconds now waits the full 30.
+- A stopping broker ends a call that would hold it up and tells its caller, so `serverLimits.shutdownGraceMs` no longer has to cover `hostLimits.maxTimeoutMs`. The grace has to be more than twice `ioTimeoutMs` plus the storage `lockTimeoutMs` and `finalizationBudgetMs`.
+
+### Removed
+
+- **Breaking:** a broker answer no longer carries `InvocationResult.decision` or `InvocationResult.evidence`; upgrade `dekopon-brokerd`, `dekopon-gatewayd` and `dekopon-console` together. The broker's log still records each decision, without the hash in `storage.evidence` and without the `broker.decision_evidence` span.
+- **Breaking:** `dekopon-capability` drops `Evidence`, `DecisionReference`, `AuthorizationReceipt`, `AuthorizedInvocation::receipt`, `Serialize` on `AuthorizedInvocation`, and `AuthorizationError::{EmptyDecisionId, InvalidPolicyDigest}`; `AuthorizationGate::authorize` no longer takes a decision id, an authorizing principal or a policy digest.
+- **Breaking:** `dekopon-broker` drops `BrokerError::DecisionEvidence`, and `dekopon-storage-host` drops `StorageEvidence.evidence_commitment` and the `evidence_commitment` functions on `StorageHost`, `StorageGrant` and `StorageGrantPreparation`.
+
+### Fixed
+
+- When someone posts a file in a chat the agent follows and another message then opens the turn, the agent reads that a file was posted, by whom and its name, and in Slack the message and file id to import it with.
+- Stop now ends a Slack answer while its files are still uploading: the files aren't posted, and the next turn knows the answer was stopped.
+- Opening a GIF no longer ends the turn when the model's provider refuses it. The agent is told to have a command make a still of its frames and open that.
+- With attachment summaries on, a picture over 8 MiB no longer keeps later files from getting theirs.
+- A question that was waiting out Slack's rate limit no longer appears after the person presses Stop.
+- A gateway that is stopping no longer waits for a watch's running check, which could keep chats closed for minutes. The check is dropped and runs again at the next start, and a wake that had already fired is answered after the restart.
+
+## [dekopon-chart-0.99.20] - 2026-12-24
+
+### Changed
+
+- Chart 0.99.20 targets core v0.131.0 and renders the `v0.131.0` image tag.
+
+## [0.130.0] - 2026-12-24
+
+### Added
+
+- `context.request.mail.to` lets a Cedar policy name who a mail is for when it goes to a JMAP mail server, with an example policy in `examples/mail-server`.
+- `check --materialized`, boot and reload name each secret whose local source is missing or that its sink would refuse, with the reason and never the value.
+- `agentMail.notices: command` opens each turn that may use `mail.list` with the unread count from `mail list --count`, for mail the gateway doesn't keep.
+- A secret-map binding can use `sink: httpHeader` with `header: <name>` to send its key in the header a service asks for, such as `X-Api-Key`, instead of `Authorization`.
+- `dekopon-gatewayd chat` sends a message and files to a running gateway from a terminal and prints the answer, as text or JSON, with exit codes for failed, refused, full, stopped and timed-out turns.
+- `grep`, `cat`, `head`, `tail`, `wc` and `jq` in the agent shell read any number of files in order, name one that can't be read and go on with the rest.
+- `grep -l` prints the names of the files that match.
+
+### Changed
+
+- `wake list` shows the reminders of the chat it's asked in.
+- **Breaking:** `&`, `jobs`, `wait` and `kill` work for every agent with no permission to grant. The deploy that takes this release and its `gateway-actions` provider must also remove `gateway-actions.start-job`, `start-read-only-probe-job`, `list-jobs`, `wait-jobs` and `cancel-job` and their Cedar rules, or the broker won't start.
+- **Breaking:** an unset name as an index into a variable that holds text, such as `${x[isDraft]}` or `x[isDraft]=v`, stops the script and names the `jq` command to use, where it used to give or replace the whole text.
+- The broker reloads its own policy, secret map and configuration within seconds of an edit, with or without a gateway, and the gateway reloads only its own files. An edit that one of them refuses no longer holds back the other's, so the two may run different versions until the refused file is fixed.
+- The gateway no longer tells agents their step, call and time limits in every prompt. They hear of a limit when they reach it.
+- A failed login tells the agent whether to wait, try once more or leave it to the operator, and the broker's secret failure events carry the secret's DRN.
+- A table in a Slack answer or edited message wraps its text, so every column fits in the thread. If Slack refuses the table, the answer is sent as before.
+- A piped `fs put` now overwrites the file as Bash does, even when an earlier command in the pipe failed.
+- A web request refused by host names the host and the hosts the grant allows. The `accounting.http.request` event no longer carries the method and host of ordinary requests; read them on the `http.request` span.
+- The local socket ends every message with an `outcome` line, puts `traceId` on every line, accepts files, and answers blank, malformed, misnamed, oversized and unrouted requests with the reason.
+- `chat slack import` takes any file in the message, where it used to take only pictures. When it finds nothing, it says to check the message's timestamp.
+- A sent file with a chat number is named after it on every chat service, such as `asset-1007.csv`, so two files sent in one chat no longer share a name.
+- The example in `wake --help` checks every 10 minutes, and the help says a chat may set a shortest interval.
+- A path with `*` that can't be read says file names aren't expanded, and, like `grep -r`, points to `rg` where the agent has it.
+- A job that reaches its token budget or step limit partway makes one last model call and answers with what it found and what is left, above the limit line, instead of sending only that line.
+
+### Removed
+
+- The `holdCommit` field, the `settle` request and the `held` reply between the gateway and the broker, and the requests with which the gateway prepared, committed and aborted the broker's reloads. Upgrade the gateway, broker and console together.
+
+### Fixed
+
+- A watch's check no longer sees, waits for or kills the person's jobs, and jobs it leaves running stop when it ends and start no turn.
+- A background job started in a digest can only read, like the digest itself.
+- Background jobs run in a channel's own reminders, and one that outlives the reply comes back in a turn that can run commands.
+- Where a chat doesn't show an answer as it is written, such as Slack, an answer cut off by a dropped model connection is asked for again and then goes to the next failover model, instead of ending the turn with an error.
+- A subagent with no instructions or skills now works on OpenRouter's `anthropic/` models, instead of failing before the request was sent.
+- A key file that ends in a newline works for HTTP credentials, as it already did for VM logins.
+- Files that anyone posts in a group direct message or a followed private thread stay usable by their chat number after a quiet spell or a restart.
+- When somebody without access mentions the agent, messages already waiting in that chat still get their turn.
+- A renewed ChatGPT or Claude login that could not be written to disk is saved on its next use, so a restart no longer loses it.
+- A gateway killed while it was starting no longer deletes the memory of the chat it was reading at the next start.
+- The trace shows the method, host and address of web requests that were refused or failed, and the JSON console no longer prints the `http.request` span that carried successful ones.
+- When Slack throttles two calls of the same kind at once, the gateway waits out the longer of the two waits instead of the latest one.
+- A Slack question whose post Slack never confirmed keeps working buttons: the first press carries on the task instead of saying the question has lapsed.
+- A local socket client that closes its sending side still receives its answer.
+- The first check of a new watch, repeat or digest continues the turn's call numbers, so the audit no longer mixes its requests with another command's.
+- After a token budget stops a job without an answer, the agent's next turn is told that the last one stopped and why.
+- Mail to an agent that is no longer in the configuration is refused with "nobody reads mail at NAME", where the sender used to be told it was stored.
+
+## [dekopon-chart-0.99.19] - 2026-12-24
+
+### Changed
+
+- Chart 0.99.19 targets core v0.130.0 and renders the `v0.130.0` image tag.
+- An edit to an inline broker configuration no longer rolls the pod when the gateway is disabled, because the broker reloads it by itself.
+
 ## [0.129.0] - 2026-12-23
 
 ### Added

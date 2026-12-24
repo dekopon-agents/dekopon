@@ -49,7 +49,7 @@ async fn telegram_photos_and_documents_are_routed_as_assets() {
         json!({"update_id": 300, "message": {
             "message_id": 9, "from": {"id": 16034700182_i64, "is_bot": false},
             "chat": {"id": 4242, "type": "private"},
-            "caption": "what does this say?", "media_group_id": "native-album-1",
+            "caption": "what does this say?",
             "photo": [{"file_id": "thumb", "file_size": 900}, {"file_id": "full", "file_size": 214_000}]
         }}),
         json!({"update_id": 301, "message": {
@@ -64,7 +64,6 @@ async fn telegram_photos_and_documents_are_routed_as_assets() {
 
     let photo = next_message(&mut transport).await;
     assert_eq!(photo.text, "what does this say?");
-    assert_eq!(photo.native_group.as_deref(), Some("native-album-1"));
     assert_eq!(
         photo.assets,
         vec![PendingAsset {

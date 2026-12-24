@@ -7,24 +7,26 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import socket
 import sqlite3
 import stat
 import subprocess
 import sys
+import termios
 import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render  # noqa: E402
 
-STAND_IN_KEY = "SMOKE_MODEL_KEY"
 CREDENTIAL = "native-readonly-loopback-credential"
 UNMAPPED = "drn:tel:number::15550000002"
 UNLISTED = "drn:tel:number::15550000003"
 FILE = "+ a line only the attached diff has"
 REMEMBER = "Earlier you said HELLO."
+REFUSAL = "cli-probe.reverse isn't granted"
 SUMMARY = "Write only new additive summary information"
 
 
@@ -120,6 +122,8 @@ class Model:
         last = messages[-1]
         if last.get("role") == "tool":
             content = last.get("content") or ""
+            if REFUSAL in content:
+                return {"role": "assistant", "content": content, "tool_calls": []}
             expect("HELLO" in content, "cli-probe output missing from the tool result")
             return {"role": "assistant", "content": "HELLO", "tool_calls": []}
         text = last.get("content") or ""
@@ -127,7 +131,10 @@ class Model:
             history = json.dumps(messages[:-1])
             expect("HELLO" in history, "the earlier turn did not survive the restart")
             return {"role": "assistant", "content": REMEMBER, "tool_calls": []}
-        calls = [("bash", {"command": "probe upper --text hello"})]
+        command = re.search(r"`(probe .*?)`", text)
+        shout = re.search(r"shout (\w+)", text)
+        command = command.group(1) if command else "probe upper --text " + (shout.group(1) if shout else "hello")
+        calls = [("bash", {"command": command})]
         attached = re.search(r"chat-asset:(\d+)", text)
         if attached:
             calls.insert(0, ("fetch_chat_asset", {"id": int(attached.group(1))}))
@@ -141,7 +148,7 @@ class Model:
     kind: openaiCompatible
     model: stand-in
     endpoint: http://127.0.0.1:{self.server.server_port}/v1
-    apiKeyEnv: {STAND_IN_KEY}
+    apiKeyEnv: {render.MODEL_KEY_ENV}
     timeoutMs: 30000
     stream: false
     classes: [reasoning]
@@ -189,6 +196,30 @@ class Run:
             env=self.env(env), stdout=subprocess.DEVNULL, stderr=stderr)
         stderr.close()
         self.processes.append(process)
+        return process
+
+    def start_printed(self, command, config, stand_in_config, log, path):
+        """Run the printed gateway command, with the key typed at its terminal."""
+        printed = f"dekopon-gatewayd --config {shlex.quote(str(config))}"
+        expect(command.endswith(printed), f"unexpected gateway command {command}")
+        ours = shlex.join(["exec", "dekopon-gatewayd", "--config", str(stand_in_config),
+                           "--log-file", str(self.directory / "logs" / f"{log}.log")])
+        keyboard, terminal = os.openpty()
+        try:
+            process = subprocess.Popen(
+                ["bash", "-c", command.removesuffix(printed) + ours], stdin=terminal,
+                env=self.env({"PATH": f"{self.binaries}{os.pathsep}{os.defpath}"}),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.processes.append(process)
+            end = time.monotonic() + 10
+            while termios.tcgetattr(terminal)[3] & termios.ECHO:
+                expect(time.monotonic() < end, "the gateway command never hid its key prompt")
+                time.sleep(0.05)
+            os.write(keyboard, CREDENTIAL.encode() + b"\n")
+            self.ready(process, path)
+        finally:
+            os.close(terminal)
+            os.close(keyboard)
         return process
 
     def ready(self, process, path, deadline=120):
@@ -265,7 +296,7 @@ def validate(binaries, directory):
     gateway_config = directory / "gatewayd.yaml"
     local = directory / "local.sock"
     broker_sock = directory / "broker.sock"
-    stand_in = {STAND_IN_KEY: CREDENTIAL}
+    stand_in = {render.MODEL_KEY_ENV: CREDENTIAL}
     database = directory / "state" / "state.sqlite"
     state = {}
 
@@ -289,6 +320,13 @@ def validate(binaries, directory):
                              capture_output=True, text=True)
         expect(out.returncode == 0, out.stderr.strip())
         expect(out.stdout.splitlines()[0] == render.SCOPE, "first output line is not the scope")
+        printed = [line.strip() for line in out.stdout.splitlines() if line.startswith("  ")]
+        expect(len(printed) == 5, f"wanted three commands and two JSON lines, got {printed}")
+        broker_command, state["gateway command"], nc_command, *lines = printed
+        expect(broker_command == f"dekopon-brokerd --config {shlex.quote(str(broker_config))}",
+               f"unexpected broker command {broker_command}")
+        expect(nc_command == f"nc -U {shlex.quote(str(local))}", f"unexpected nc command {nc_command}")
+        state["lines"] = [json.loads(line) for line in lines]
         expect(stat.S_IMODE(directory.stat().st_mode) == 0o700, "setup directory is not 0700")
         uid = os.getuid()
         render.write(restricted, render.gatewayd_yaml(directory, uid, model.models_block(), [UNMAPPED]))
@@ -346,8 +384,7 @@ def validate(binaries, directory):
         expect(not model.calls, "model contacted despite the wrong serverUid")
 
     def start_gateway():
-        state["gateway"] = run.start("dekopon-gatewayd", smoke, "gatewayd", stand_in)
-        run.ready(state["gateway"], local)
+        state["gateway"] = run.start_printed(state["gateway command"], gateway_config, smoke, "gatewayd", local)
 
     def unlisted():
         gateway = run.start("dekopon-gatewayd", restricted, "gatewayd", stand_in)
@@ -366,11 +403,16 @@ def validate(binaries, directory):
 
     def hello():
         before = len(model.calls)
-        reply = turn("hello", render.SUBJECT, "shout hello")
+        reply = turn("hello", **state["lines"][0])
         expect(not model.failures, "; ".join(model.failures))
         expect(len(model.calls) - before == 2, f"{len(model.calls) - before} model calls, wanted 2")
         expect(reply == "HELLO", f"unexpected reply {reply}")
         return traces["hello"]
+
+    def reverse():
+        reply = turn("reverse", **state["lines"][1])
+        expect(not model.failures, "; ".join(model.failures))
+        expect(REFUSAL in reply, f"unexpected reply {reply}")
 
     def journal_exists():
         files = list((directory / "journal" / render.AGENT).glob("*.jsonl"))
@@ -526,6 +568,7 @@ def validate(binaries, directory):
         run.step("gateway starts on the loopback stand-in", start_gateway)
         run.step("refuse: unmapped subject before the model", unmapped)
         run.step("hello comes back HELLO through the broker", hello)
+        run.step("refuse: the printed reverse line, by name", reverse)
         run.step("both stop cleanly", stop_both)
         run.step("journal and state exist", journal_exists)
         run.step("broker restarts and probe answers", start_broker)
