@@ -37,10 +37,6 @@ pub use conversation::{
     Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
     ConversationMatchProblem, RouteKind,
 };
-use conversation::{
-    bounded_scope_part, canonical_meta_decimal, canonical_positive_service_decimal,
-    canonical_signed_decimal, canonical_slack_timestamp, canonical_unsigned_decimal,
-};
 use dekopon_core::{
     AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, ProviderId,
     SecretUseProposal, TraceId, TraceIdError, TransportId, github::GithubLogin,
@@ -340,16 +336,6 @@ impl ChatScopeClaim {
     }
 }
 
-fn deserialize_scope_part<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 256>(deserializer)?;
-    bounded_scope_part(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("chat scope part is not canonical"))
-}
-
 fn deserialize_bounded_string<'de, D, const MAXIMUM: usize>(
     deserializer: D,
 ) -> Result<String, D::Error>
@@ -457,64 +443,20 @@ impl Attestation {
     }
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(
-    tag = "kind",
-    deny_unknown_fields,
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum DeliveryIdentity {
-    Fauxlack {
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        channel: String,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        message: String,
-    },
-    Github {
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        delivery: String,
-    },
-    Slack {
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        channel: String,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        timestamp: String,
-    },
-    Discord {
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        channel: String,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        message: String,
-    },
-    Telegram {
-        #[serde(deserialize_with = "deserialize_signed_service_decimal")]
-        chat: String,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_optional_positive_service_decimal"
-        )]
-        topic: Option<String>,
-        #[serde(deserialize_with = "deserialize_positive_service_decimal")]
-        message: String,
-    },
-    Whatsapp {
-        #[serde(deserialize_with = "deserialize_meta_decimal")]
-        waba: String,
-        #[serde(deserialize_with = "deserialize_meta_decimal")]
-        phone_number: String,
-        #[serde(deserialize_with = "deserialize_whatsapp_message_id")]
-        message: String,
-    },
-    Local {
-        transport: TransportId,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        conversation: String,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        boot_nonce: String,
-        connection: u64,
-        sequence: u64,
-    },
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct DeliveryIdentity(String);
+
+impl DeliveryIdentity {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Debug for DeliveryIdentity {
@@ -523,162 +465,14 @@ impl fmt::Debug for DeliveryIdentity {
     }
 }
 
-impl DeliveryIdentity {
-    #[must_use]
-    pub fn is_canonical_for(&self, scope: &ChatScopeClaim) -> bool {
-        let conversation = &scope.conversation;
-        let kind = match self {
-            Self::Fauxlack { .. } => ChatTransportKind::Fauxlack,
-            Self::Slack { .. } => ChatTransportKind::Slack,
-            Self::Discord { .. } => ChatTransportKind::Discord,
-            Self::Telegram { .. } => ChatTransportKind::Telegram,
-            Self::Whatsapp { .. } => ChatTransportKind::Whatsapp,
-            Self::Github { .. } => ChatTransportKind::Github,
-            Self::Local { .. } => ChatTransportKind::Local,
-        };
-        if kind != scope.kind {
-            return false;
+impl<'de> Deserialize<'de> for DeliveryIdentity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let message = deserialize_bounded_string::<D, 256>(deserializer)?;
+        if message.is_empty() {
+            return Err(serde::de::Error::custom("delivery identity is empty"));
         }
-        match self {
-            Self::Fauxlack { channel, message } => {
-                channel == &conversation.id && conversation::canonical_fauxlack_message(message)
-            }
-            Self::Github { delivery } => bounded_scope_part(delivery),
-            Self::Slack { channel, timestamp } => {
-                channel == &conversation.id && canonical_slack_timestamp(timestamp)
-            }
-            Self::Discord { channel, message } => {
-                // A Discord thread is itself the channel its messages post in, so delivery names
-                // the thread while the conversation's id names the parent.
-                channel == conversation.api_channel(ChatTransportKind::Discord)
-                    && canonical_unsigned_decimal(channel)
-                    && canonical_unsigned_decimal(message)
-            }
-            Self::Telegram {
-                chat,
-                topic,
-                message,
-            } => {
-                chat == &conversation.id
-                    && canonical_signed_decimal(chat)
-                    && topic.as_deref() == conversation.thread.as_deref()
-                    && topic
-                        .as_deref()
-                        .is_none_or(canonical_positive_service_decimal)
-                    && canonical_positive_service_decimal(message)
-            }
-            Self::Whatsapp {
-                waba,
-                phone_number,
-                message,
-            } => {
-                conversation.container.as_deref() == Some(&format!("{waba}:{phone_number}"))
-                    && canonical_meta_decimal(waba)
-                    && canonical_meta_decimal(phone_number)
-                    && canonical_whatsapp_message_id(message)
-            }
-            Self::Local {
-                transport,
-                conversation: named,
-                boot_nonce,
-                connection,
-                sequence,
-            } => {
-                transport == &scope.transport
-                    && named == &conversation.key()
-                    && boot_nonce.len() == 32
-                    && boot_nonce
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    && *connection > 0
-                    && *sequence > 0
-            }
-        }
+        Ok(Self(message))
     }
-}
-
-fn deserialize_whatsapp_message_id<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 256>(deserializer)?;
-    canonical_whatsapp_message_id(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("WhatsApp message ID is not canonical"))
-}
-
-fn canonical_whatsapp_message_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 256 && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-fn deserialize_meta_decimal<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 64>(deserializer)?;
-    canonical_meta_decimal(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("identifier is not a canonical Meta decimal"))
-}
-
-fn deserialize_positive_service_decimal<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 256>(deserializer)?;
-    canonical_positive_service_decimal(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("identifier is outside the positive service range"))
-}
-
-fn deserialize_signed_service_decimal<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 256>(deserializer)?;
-    canonical_signed_decimal(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("identifier is outside the signed service range"))
-}
-
-fn deserialize_optional_positive_service_decimal<'de, D>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct OptionalServiceDecimal;
-
-    impl<'de> serde::de::Visitor<'de> for OptionalServiceDecimal {
-        type Value = Option<String>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("null or a canonical positive signed-service identifier")
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(None)
-        }
-
-        fn visit_some<Inner>(self, deserializer: Inner) -> Result<Self::Value, Inner::Error>
-        where
-            Inner: serde::Deserializer<'de>,
-        {
-            deserialize_positive_service_decimal(deserializer).map(Some)
-        }
-    }
-
-    deserializer.deserialize_option(OptionalServiceDecimal)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

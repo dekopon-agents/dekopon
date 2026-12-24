@@ -625,10 +625,9 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
             thread: Some("1712345678.000100".into()),
         },
         trigger: dekopon_broker_protocol::Trigger::Message,
-        delivery: Some(dekopon_broker_protocol::DeliveryIdentity::Slack {
-            channel: "c0123abc".into(),
-            timestamp: "1712345678.000101".into(),
-        }),
+        delivery: Some(dekopon_broker_protocol::DeliveryIdentity::new(
+            "1712345678.000101",
+        )),
     };
 
     let (result, _) = invoke_scoped(
