@@ -3861,7 +3861,7 @@ async fn session_turn(
         _ => None,
     };
     let authored = leg.system_instructions(authored_instructions.map(str::to_owned));
-    let mut instructions = [
+    let instructions = [
         authored.as_deref(),
         assets_note,
         (mapped_participants && message.trigger_instructions.is_none())
@@ -4227,26 +4227,10 @@ async fn session_turn(
         None => LiveText::Hidden,
     };
     let options = options.with_live_text(live_text);
-    if settings.mode == crate::config::LivenessMode::Native
-        && driver.slack().is_some()
-        && message.liveness.is_some()
-        && leg.is_granted("gateway-actions.progress")
-        && leg.has_command_word("chat-progress")
-        && (shows_card || settings.progress != crate::config::ProgressSurface::Card)
-    {
-        instructions.push(if shows_card {
-            crate::transport::slack::plan::CARD_INSTRUCTIONS
-        } else {
-            crate::transport::slack::plan::INSTRUCTIONS
-        });
-    }
     let slack_turn = !is_digest
         && driver.slack().is_some()
         && matches!(message.reply, ReplyTarget::Slack { .. });
     let can_post = slack_turn && leg.is_granted(BrokerLeg::MESSAGE_POST);
-    if can_post && leg.has_command_word("chat") {
-        instructions.push("Use `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
-    }
     let instructions = (!instructions.is_empty()).then(|| instructions.join("\n\n"));
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
