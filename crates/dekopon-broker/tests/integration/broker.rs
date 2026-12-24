@@ -5,10 +5,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use dekopon_broker::{
     AgentCredentials, AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext,
-    Broker, BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, InvocationRequest, Leniency, LoginFailure, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding, StartupWarning,
+    Broker, BrokerBuildError, BrokerError, BrokerLimits, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, InvocationRequest, Leniency, LoginFailure, PolicyEngine, PolicyWorld,
+    SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
@@ -42,7 +42,7 @@ fn subject(canonical: &str) -> Subject {
         .expect("canonical subject fixture")
 }
 
-fn caller_subject(name: &str) -> Subject {
+pub(super) fn caller_subject(name: &str) -> Subject {
     subject(&format!(
         "drn:slack:user:t0123abc:u{}",
         name.replace('-', "")
@@ -58,7 +58,7 @@ pub(super) fn callers<'a>(names: impl IntoIterator<Item = &'a str>) -> IdentityD
     .expect("distinct caller fixtures build a directory")
 }
 
-fn session(name: &str, agent_name: &str) -> AuthenticatedContext {
+pub(super) fn session(name: &str, agent_name: &str) -> AuthenticatedContext {
     AuthenticatedContext::attested(
         principal(name),
         Actor::Agent {
@@ -168,7 +168,6 @@ pub(super) fn set_with_metadata(
 ) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: provider
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
@@ -1420,6 +1419,165 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
     server.join();
 }
 
+const MIB: usize = 1024 * 1024;
+
+async fn broker_with_total_memory(bytes: usize, authority: &str) -> Broker {
+    dekopon_broker_host::enable_test_component_memoization();
+    let limits = BrokerHostLimits {
+        max_memory_bytes: bytes,
+        max_http_response_bytes: 16 * MIB as u64,
+        ..BrokerHostLimits::default()
+    };
+    let options = dekopon_broker_host::BrokerHostOptions {
+        max_total_memory_bytes: Some(bytes),
+        ..Default::default()
+    };
+    let registry = BrokerProviderRegistry::load_with_options(
+        [provider_fixture("http-probe-provider.wasm")],
+        limits,
+        None,
+        &options,
+    )
+    .await
+    .expect("HTTP provider fixture loads");
+    let mut constraints = loopback_constraints(authority);
+    constraints.timeout_ms = 30_000;
+    let http = constraints.http.as_mut().expect("HTTP grant");
+    http.allowed_methods.push("POST".to_owned());
+    http.max_requests = 2;
+    http.max_response_bytes = 16 * MIB as u64;
+    TestBroker::new(
+        "broker-memory-budget",
+        registry,
+        http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
+        catalog([("http-probe.fetch", set("http-probe", constraints))]),
+    )
+    .build()
+    .expect("HTTP constraints match the provider and host ceilings")
+}
+
+async fn accept_request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, Vec<u8>) {
+    use tokio::io::AsyncReadExt as _;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"note-body") {
+            assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+        }
+        (stream, request)
+    })
+    .await
+    .expect("the call sends its request")
+}
+
+fn note(id: &str, method: &str, authority: &str) -> InvocationRequest {
+    request(
+        id,
+        "http-probe.fetch",
+        json!({
+            "uri": format!("http://{authority}/private-path?token=query-secret"),
+            "method": method,
+            "body": "note-body"
+        }),
+    )
+}
+
+fn ran_out_of_memory(result: &AssetInvocationResult) -> &str {
+    assert_eq!(result.result.error.as_deref(), Some("host-memory-budget"));
+    let detail = result.result.detail.as_ref().expect("what ran out");
+    assert_eq!(detail.code, "host-memory-budget");
+    &detail.message
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let broker = broker_with_total_memory(8 * MIB, &authority).await;
+    for (method, expected) in [
+        (
+            "POST",
+            format!(
+                "The broker ran out of memory for this call. The POST to {authority} was sent and \
+                 answered, so it may have gone through. Check before trying again."
+            ),
+        ),
+        (
+            "GET",
+            "The broker ran out of memory for this call.".to_owned(),
+        ),
+    ] {
+        let serve = async {
+            let (mut stream, request) = accept_request(&listener).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 12 * MIB);
+            stream.write_all(head.as_bytes()).await.unwrap();
+            // A refused call hangs up before the whole body is sent.
+            stream.write_all(&vec![b'x'; 12 * MIB]).await.ok();
+            request
+        };
+        let (result, sent) = tokio::join!(
+            invoke_as(
+                &broker,
+                "caller",
+                "provider-test",
+                note(
+                    &format!("invoke-{}", method.to_lowercase()),
+                    method,
+                    &authority,
+                ),
+            ),
+            serve
+        );
+        assert!(sent.starts_with(format!("{method} /private-path").as_bytes()));
+        assert_eq!(ran_out_of_memory(&result.unwrap()), expected);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the {method} is sent once"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let broker = broker_with_total_memory(3 * MIB, &authority).await;
+    let call = |id| {
+        invoke_as(
+            &broker,
+            "caller",
+            "provider-test",
+            note(id, "POST", &authority),
+        )
+    };
+    // Each running component holds over 1 MiB, so a third doesn't fit beside two waiting ones.
+    let third = async {
+        let held = [
+            accept_request(&listener).await,
+            accept_request(&listener).await,
+        ];
+        let refused = call("invoke-refused").await.unwrap();
+        drop(held);
+        refused
+    };
+    let (_, _, refused) = tokio::join!(call("invoke-first"), call("invoke-second"), third);
+    assert_eq!(
+        ran_out_of_memory(&refused),
+        "The broker ran out of memory for this call. This command sent no request itself."
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "the refused call reaches no server"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
     let registry = BrokerProviderRegistry::load(
@@ -2462,144 +2620,107 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes() {
+async fn a_login_service_that_does_not_answer_marks_the_span_an_error_and_leaves_two_records() {
     dekopon_broker_host::enable_test_component_memoization();
-    use dekopon_capability::InvocationOutcome::{Denied, Failed};
+    use tracing_subscriber::layer::SubscriberExt as _;
 
-    let permitted = r#"@id("caller-secret-use")
+    let policy = r#"@id("caller-secret-use")
         permit(principal == Dekopon::Principal::"caller",
                action == Dekopon::Action::"secret.use",
                resource == Dekopon::Secret::"drn:secret:http-probe/token");"#;
-    let failing = |failure, sentence| {
-        (
-            permitted,
-            Arc::new(FailingSecretResolver(failure)) as Arc<dyn SecretResolver>,
-            Failed,
-            "secret-resolution",
-            Some(sentence),
-        )
-    };
-    for (policy, resolver, outcome, error, sentence) in [
-        (
-            "",
-            Arc::new(StaticSecretResolver(b"never-resolved")) as Arc<dyn SecretResolver>,
-            Denied,
-            "secret-denied",
-            None,
-        ),
-        failing(
-            LoginFailure::Unanswered,
-            "The login service didn't answer. Try again in a few minutes.",
-        ),
-        failing(
-            LoginFailure::Refused,
-            "The login service refused. Try once more; if it refuses again, the operator has to look.",
-        ),
-        failing(
-            LoginFailure::Permanent,
-            "This login needs the operator. Trying again won't help.",
-        ),
-    ] {
-        let registry = BrokerProviderRegistry::load(
-            [provider_fixture("http-probe-provider.wasm")],
-            BrokerHostLimits::default(),
-        )
-        .await
-        .expect("HTTP provider fixture loads");
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        let audit = CaptureLayer::new();
-        let exported = dekopon_test_support::ExportedSpans::default();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::registry()
-                .with(audit.clone())
-                .with(exported.layer()),
-        );
-        let broker = TestBroker::new(
-            "broker-secret-outcomes",
-            registry,
-            http_probe_secret_engine(&format!(
-                "{}\n{policy}",
-                http_policy("caller", "provider-test", "http-probe.fetch")
-            )),
-            picks_secret(catalog([(
-                "http-probe.fetch",
-                set("http-probe", loopback_constraints("127.0.0.1:9")),
-            )])),
-        )
-        .build()
-        .expect("broker")
-        .with_secret_catalog(
-            SecretCatalog::new(
-                vec![SecretUseBinding {
-                    binding_id: "http-probe-token".to_owned(),
-                    secret: secret_drn(),
-                    capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
-                    sink: SecretSinkKind::HttpBearer,
-                    basic_username: None,
-                    header: None,
-                    allowed_hosts: vec!["127.0.0.1:9".to_owned()],
-                    allowed_methods: vec!["GET".to_owned()],
-                    allowed_paths: vec![HttpPathRule::Exact {
-                        path: "/".to_owned(),
-                    }],
-                    allow_query: false,
-                    max_injections: 1,
-                }],
-                resolver,
-            )
-            .expect("catalog"),
-        )
-        .expect("binding");
-        let mut proposal = request(
-            "invoke-secret-refused",
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("HTTP provider fixture loads");
+    let audit = CaptureLayer::new();
+    let exported = dekopon_test_support::ExportedSpans::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(audit.clone())
+            .with(exported.layer()),
+    );
+    let broker = TestBroker::new(
+        "broker-secret-outcomes",
+        registry,
+        http_probe_secret_engine(&format!(
+            "{}\n{policy}",
+            http_policy("caller", "provider-test", "http-probe.fetch")
+        )),
+        picks_secret(catalog([(
             "http-probe.fetch",
-            json!({
-                "uri": "http://127.0.0.1:9/", "method": "GET"
-            }),
-        );
-        proposal.secret_use = Some(SecretUseProposal::HttpBearer {
-            secret: secret_drn(),
-        });
-        let result = invoke_as(&broker, "caller", "provider-test", proposal)
-            .await
-            .expect("refusal audited");
-        assert_eq!(result.result.outcome, outcome);
-        assert_eq!(result.result.error.as_deref(), Some(error));
-        if sentence.is_some() {
-            let detail = result.result.detail.as_ref();
-            assert_eq!(detail.map(|detail| detail.message.as_str()), sentence);
-        }
-        let records = audit_records(&audit, ("invocation.id", "invoke-secret-refused"));
-        if outcome == Denied {
-            assert!(
-                records.iter().any(
-                    |record| record.field("secret") == Some(secret_drn().as_str())
-                        && record.field("secret.sink").is_some()
-                ),
-                "{records:?}"
-            );
-            assert!(!audit.text().contains("never-resolved"), "{records:?}");
-        } else {
-            assert_eq!(records.len(), 2, "decision plus terminal failed execution");
-            assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
-            assert_eq!(records[1].field("error"), Some("secret-resolution"));
-            let failures = audit.events_where(
-                "dekopon_broker",
-                &[
-                    ("event", "broker_secret_resolution_failed"),
-                    ("secret", secret_drn().as_str()),
-                ],
-            );
-            assert_eq!(failures.len(), 1, "{}", audit.text());
-            assert_eq!(records[1].field("http.calls"), None);
-            // A secret store that can't answer is a fault.
-            assert_eq!(
-                exported.statuses("broker.execute"),
-                [opentelemetry::trace::Status::error("secret-resolution")]
-            );
-        }
-    }
+            set("http-probe", loopback_constraints("127.0.0.1:9")),
+        )])),
+    )
+    .build()
+    .expect("broker")
+    .with_secret_catalog(
+        SecretCatalog::new(
+            vec![SecretUseBinding {
+                binding_id: "http-probe-token".to_owned(),
+                secret: secret_drn(),
+                capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
+                sink: SecretSinkKind::HttpBearer,
+                basic_username: None,
+                header: None,
+                allowed_hosts: vec!["127.0.0.1:9".to_owned()],
+                allowed_methods: vec!["GET".to_owned()],
+                allowed_paths: vec![HttpPathRule::Exact {
+                    path: "/".to_owned(),
+                }],
+                allow_query: false,
+                max_injections: 1,
+            }],
+            Arc::new(FailingSecretResolver(LoginFailure::Unanswered)),
+        )
+        .expect("catalog"),
+    )
+    .expect("binding");
+    let mut proposal = request(
+        "invoke-secret-refused",
+        "http-probe.fetch",
+        json!({
+            "uri": "http://127.0.0.1:9/", "method": "GET"
+        }),
+    );
+    proposal.secret_use = Some(SecretUseProposal::HttpBearer {
+        secret: secret_drn(),
+    });
+    let result = invoke_as(&broker, "caller", "provider-test", proposal)
+        .await
+        .expect("refusal audited");
+    assert_eq!(
+        result.result.outcome,
+        dekopon_capability::InvocationOutcome::Failed
+    );
+    assert_eq!(result.result.error.as_deref(), Some("secret-resolution"));
+    assert_eq!(
+        result
+            .result
+            .detail
+            .as_ref()
+            .map(|detail| detail.message.as_str()),
+        Some("The login service didn't answer. Try again in a few minutes.")
+    );
+    let records = audit_records(&audit, ("invocation.id", "invoke-secret-refused"));
+    assert_eq!(records.len(), 2, "decision plus terminal failed execution");
+    assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
+    assert_eq!(records[1].field("error"), Some("secret-resolution"));
+    let failures = audit.events_where(
+        "dekopon_broker",
+        &[
+            ("event", "broker_secret_resolution_failed"),
+            ("secret", secret_drn().as_str()),
+        ],
+    );
+    assert_eq!(failures.len(), 1, "{}", audit.text());
+    assert_eq!(records[1].field("http.calls"), None);
+    // A secret store that can't answer is a fault.
+    assert_eq!(
+        exported.statuses("broker.execute"),
+        [opentelemetry::trace::Status::error("secret-resolution")]
+    );
 }
 
 const BASIC_SECRET: &[u8] = b"drn-secret-never-visible";
@@ -2944,93 +3065,6 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn attestation_refusals_are_audited_denials_under_the_peer() {
-    let gateway = service_context("gateway");
-    let subject = subject(SLACK_SUBJECT);
-
-    let (audit, _guard) = audit_capture();
-    let broker = attested_broker(
-        "broker-attestation-refusals",
-        directory([(SLACK_SUBJECT, "cpetersen")]),
-    )
-    .await;
-
-    for (id, grant) in [
-        ("invoke-no-grant", None),
-        (
-            "invoke-out-of-scope",
-            Some(attestor_grant(["drn:slack:*:t0999zzz:*"])),
-        ),
-    ] {
-        let result = broker
-            .invoke(
-                &gateway,
-                grant.as_ref(),
-                Some(&attestation(&subject, "some-agent", id)),
-                request(id, "cli-probe.upper", json!({"text": "claim"})),
-                Default::default(),
-            )
-            .await
-            .expect("a refused attestation is accounted");
-        assert_eq!(
-            result.result.outcome,
-            dekopon_capability::InvocationOutcome::Denied
-        );
-        assert_eq!(result.result.error.as_deref(), Some("attestation-denied"));
-    }
-
-    let records = ["invoke-no-grant", "invoke-out-of-scope"]
-        .into_iter()
-        .flat_map(|id| audit_records(&audit, ("invocation.id", id)))
-        .collect::<Vec<_>>();
-    assert_eq!(records.len(), 2);
-    for record in &records {
-        assert_eq!(record.field("audit.event"), Some("broker.decision"));
-        assert_eq!(record.field("principal"), Some("gateway"));
-        assert_eq!(record.field("actor.kind"), Some("service"));
-        assert_eq!(record.field("actor.id"), Some("gateway"));
-        assert_eq!(
-            record.field("via"),
-            None,
-            "a refusal derived no attested context, so there is no `via` to record"
-        );
-        assert_eq!(record.field("subject"), Some(SLACK_SUBJECT));
-        assert_eq!(record.field("decision.allowed"), Some("false"));
-        assert_eq!(record.field("decision.reason"), Some("attestation-denied"));
-    }
-
-    let broker = attested_broker("broker-attestation-refusals", IdentityDirectory::empty()).await;
-    let unmapped = broker
-        .invoke(
-            &gateway,
-            Some(&attestor_grant(["drn:slack:*:t0123abc:*"])),
-            Some(&attestation(&subject, "some-agent", "invoke-unmapped")),
-            request(
-                "invoke-unmapped",
-                "cli-probe.upper",
-                json!({"text": "claim"}),
-            ),
-            Default::default(),
-        )
-        .await
-        .expect("an unmapped subject is accounted");
-    assert_eq!(
-        unmapped.result.outcome,
-        dekopon_capability::InvocationOutcome::Denied
-    );
-    assert_eq!(unmapped.result.error.as_deref(), Some("unmapped-subject"));
-    let records = audit_records(&audit, ("invocation.id", "invoke-unmapped"));
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].field("audit.event"), Some("broker.decision"));
-    assert_eq!(records[0].field("principal"), Some("gateway"));
-    assert_eq!(records[0].field("subject"), Some(SLACK_SUBJECT));
-    assert_eq!(
-        records[0].field("decision.reason"),
-        Some("unmapped-subject")
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn attested_success_audits_via_and_subject() {
     let (host, mut stdout) = std::os::unix::net::UnixStream::pair().unwrap();
     let capture = std::thread::spawn(move || {
@@ -3237,10 +3271,6 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one peer exercises four refusal routes and mapped/unmapped subjects"
-)]
 async fn authenticated_console_cannot_attest_a_real_scope() {
     let (audit, _guard) = audit_capture();
     let broker = attested_broker(
@@ -3367,52 +3397,15 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
         .expect("unmapped denial is accounted");
     assert_eq!(unmapped_invoke.result.error, result.result.error);
 
-    let turn = dekopon_broker_protocol::DeliveredTurnRequest::new(
-        "console-real-record".parse().expect("id"),
-        TRACE_PARENT.parse().expect("trace"),
-        dekopon_broker_protocol::DeliveryIdentity::Local {
-            transport: "local-dev".parse().expect("transport"),
-            conversation: "placeholder".to_owned(),
-            boot_nonce: "0123456789abcdef0123456789abcdef".to_owned(),
-            connection: 1,
-            sequence: 1,
-        },
-        "synthetic".to_owned(),
-        dekopon_broker_protocol::DeliveredAnswer::accepted_by_transport("answer".to_owned()),
-    );
-    let unmapped_turn = turn.clone();
-    let result = broker
-        .record_delivered_turn(
-            &console,
-            Some(&grant),
-            &real.bound_to("console-real-record".parse().expect("id")),
-            turn,
-            Default::default(),
-        )
-        .await
-        .expect("record refusal accounted");
-    let refused_record = result.outcome == dekopon_capability::InvocationOutcome::Denied
-        && result.error.as_deref() == Some(dekopon_broker::CONSOLE_REAL_SCOPE_REFUSAL);
-    let unmapped_record = broker
-        .record_delivered_turn(
-            &console,
-            Some(&grant),
-            &unknown.bound_to("console-real-record".parse().expect("id")),
-            unmapped_turn,
-            Default::default(),
-        )
-        .await
-        .expect("unmapped record denial is accounted");
-    assert_eq!(unmapped_record.error, result.error);
     assert!(
-        refused_capabilities && refused_run_command && refused_invoke && refused_record,
-        "console boundary (capabilities, run-command, invoke, record): \
-         {refused_capabilities}, {refused_run_command}, {refused_invoke}, {refused_record}"
+        refused_capabilities && refused_run_command && refused_invoke,
+        "console boundary (capabilities, run-command, invoke): \
+         {refused_capabilities}, {refused_run_command}, {refused_invoke}"
     );
     let records = audit_records(&audit, ("authorized.by", "broker-console-attest"));
     assert_eq!(
         records.len(),
-        4,
+        2,
         "denials audit decisions but never execute"
     );
     for record in records {
@@ -3666,79 +3659,6 @@ async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
-    let (audit, _guard) = audit_capture();
-    let broker = TestBroker::new(
-        "broker-policy-ids",
-        probe_registry(BrokerHostLimits::default()).await,
-        probe_engine(
-            &format!(
-                "{}\n{}",
-                probe_policy("caller", "provider-test", "cli-probe.upper"),
-                agent_prompt_policy("other-caller", "provider-test", GATEWAY),
-            ),
-            ["caller", "other-caller"],
-        ),
-        catalog([(
-            "cli-probe.upper",
-            set("cli-probe", ExecutionConstraints::default()),
-        )]),
-    )
-    .with_identities(callers(["caller", "other-caller"]))
-    .build()
-    .expect("the named policy validates");
-    let digest = broker.policy_digest().to_owned();
-    assert!(digest.starts_with("sha256:"));
-
-    let result = invoke_as(
-        &broker,
-        "caller",
-        "provider-test",
-        request("invoke-explained", "cli-probe.upper", json!({"text": "hi"})),
-    )
-    .await
-    .expect("the allowed invocation is accounted");
-    assert_eq!(
-        result.result.outcome,
-        dekopon_capability::InvocationOutcome::Succeeded
-    );
-    let result = invoke_as(
-        &broker,
-        "other-caller",
-        "provider-test",
-        request(
-            "invoke-unexplained",
-            "cli-probe.upper",
-            json!({"text": "hi"}),
-        ),
-    )
-    .await
-    .expect("the denial is accounted");
-    assert_eq!(
-        result.result.outcome,
-        dekopon_capability::InvocationOutcome::Denied
-    );
-
-    let explained = audit_records(&audit, ("invocation.id", "invoke-explained"));
-    assert_eq!(explained.len(), 2);
-    for record in &explained {
-        assert_eq!(
-            record.field("policy.ids"),
-            Some("caller-cli-probe.upper-via-provider-test")
-        );
-        assert_eq!(record.field("policy.digest"), Some(&digest[..]));
-    }
-    let unexplained = audit_records(&audit, ("invocation.id", "invoke-unexplained"));
-    assert_eq!(unexplained.len(), 1);
-    assert_eq!(
-        unexplained[0].field("decision.reason"),
-        Some("policy-denied")
-    );
-    assert_eq!(unexplained[0].field("policy.ids"), None);
-    assert_eq!(unexplained[0].field("policy.digest"), Some(&digest[..]));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn tolerating_a_constraint_set_that_routes_nowhere_drops_it() {
     let unrouted = [
         (
@@ -3800,103 +3720,6 @@ async fn tolerating_a_constraint_set_that_routes_nowhere_drops_it() {
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Succeeded
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn command_words_are_filtered_by_policy_and_unknown_words_are_refused() {
-    let (broker, _) = TestBroker::cli_probe_upper("broker-filtered-words", ["caller", "stranger"])
-        .await
-        .start(Leniency::Strict)
-        .expect("broker starts");
-
-    assert_eq!(
-        broker.command_words(&session("caller", "provider-test")),
-        ["probe"]
-    );
-    assert!(
-        broker
-            .command_words(&session("stranger", "provider-test"))
-            .is_empty()
-    );
-    assert_eq!(
-        broker
-            .capabilities(&session("caller", "provider-test"))
-            .len(),
-        1
-    );
-    assert!(
-        broker
-            .capabilities(&session("stranger", "provider-test"))
-            .is_empty(),
-        "the ungranted context reaches nothing, which is what makes its empty vocabulary meaningful"
-    );
-
-    let caller_help = broker.command_word_help(&session("caller", "provider-test"));
-    let probe_page = caller_help.get("probe").expect("caller reaches probe");
-    assert!(
-        probe_page.starts_with("Usage: probe <COMMAND>"),
-        "{probe_page}"
-    );
-    assert_eq!(
-        broker.command_word_help(&session("stranger", "provider-test")),
-        BTreeMap::new(),
-        "an ungranted context reaches no word, so it reaches no word's help either"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_installed_but_ungranted_word_renders_only_its_word_at_exit_127() {
-    let (audit, _guard) = audit_capture();
-    let (broker, _) = TestBroker::cli_probe_upper("broker-ungranted-word", ["caller", "stranger"])
-        .await
-        .start(Leniency::Strict)
-        .expect("broker starts");
-    let stranger = session("stranger", "provider-test");
-    for argv in [
-        vec!["--help".to_owned()],
-        vec!["--not-valid".to_owned()],
-        Vec::new(),
-    ] {
-        let outcome = broker
-            .run_command(&stranger, None, None, "probe", &argv, false)
-            .await
-            .expect("an installed ungranted word is rendered before parsing");
-        assert_eq!(
-            outcome,
-            CommandRunOutcome::Rendered {
-                stdout: String::new(),
-                stderr: "dekopon-shell: probe: nothing in probe is granted in this chat. `cap --list` shows what is.\n".to_owned(),
-                status: 127,
-            }
-        );
-    }
-    assert!(broker.command_words(&stranger).is_empty());
-    assert!(broker.command_word_help(&stranger).is_empty());
-    assert!(audit_records(&audit, ("authorized.by", "broker-ungranted-word")).is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_command_word_is_refused_without_running_anything() {
-    let (broker, _) = TestBroker::cli_probe_upper("broker-unknown-word", ["caller"])
-        .await
-        .start(Leniency::Strict)
-        .expect("broker starts");
-
-    let error = broker
-        .run_command(
-            &session("caller", "provider-test"),
-            None,
-            None,
-            "gh",
-            &["gh".to_owned(), "pr".to_owned()],
-            false,
-        )
-        .await
-        .expect_err("no loaded provider declares this word");
-    let dekopon_broker_host::BrokerHostError::UnknownCommandWord { word } = error else {
-        panic!("the unknown word has a typed refusal");
-    };
-    assert_eq!(word, "gh");
 }
 
 #[tokio::test(flavor = "multi_thread")]

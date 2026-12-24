@@ -2,15 +2,16 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     calls::{Caller, Parent},
-    jobs::{Jobs, Landed, MessageRefusal, Reached},
+    jobs::{Jobs, Landed, MessageRefusal, Reached, To},
     session::When,
 };
 use axum::{
     body::Body,
     extract::State,
-    http::{Request, StatusCode, header::CONTENT_TYPE},
+    http::{Request, StatusCode},
     response::{IntoResponse, Response},
 };
+use dekopon_agent::receipt::{Sent, message_id};
 use dekopon_broker_protocol::{
     TraceParent,
     gateway_control::{
@@ -19,13 +20,13 @@ use dekopon_broker_protocol::{
     },
 };
 use dekopon_core::strict_json;
-use dekopon_process::JobId;
+use dekopon_process::{CallBudget, JobId, SubagentId};
 use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
 
 use crate::children::{ChildRefusal, MODEL_NAME_BYTES, Task, named};
 
-use super::{Control, Refused, clock, refuse, verify, verify_get};
+use super::{Control, Refused, clock, refuse, text, verify, verify_get};
 
 const REFUSAL_BYTES: usize = 512;
 
@@ -124,13 +125,233 @@ impl Message {
     const MAX_JSON_BYTES: usize = 8 * 1024;
 }
 
+#[derive(Clone, Copy)]
 enum Target {
     Parent,
-    Job(JobId),
+    Subagents(To),
+}
+
+impl Target {
+    fn parse(address: &str) -> Option<Self> {
+        let number = |text: &str| -> Option<u64> {
+            let plain = text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0');
+            plain.then(|| text.parse().ok())?
+        };
+        if address == "0" {
+            return Some(Self::Parent);
+        }
+        Some(Self::Subagents(match address.split_once('.') {
+            None => To::All(JobId::new(number(address)?)),
+            Some((job, one)) => To::One(SubagentId::new(JobId::new(number(job)?), number(one)?)),
+        }))
+    }
+
+    fn address(self) -> String {
+        match self {
+            Self::Parent => "parent".to_owned(),
+            Self::Subagents(To::All(job)) => format!("job {job}"),
+            Self::Subagents(To::One(id)) => format!("job {id}"),
+        }
+    }
+}
+
+fn sender(caller: Caller) -> Option<String> {
+    match caller {
+        Caller::Turn => Some("turn".to_owned()),
+        Caller::Job(job) | Caller::Subagent(Parent::Blocked(Some(job))) => {
+            Some(format!("job {job}"))
+        }
+        Caller::Subagent(Parent::Free(id)) => Some(format!("job {id}")),
+        Caller::Subagent(Parent::Blocked(None)) => None,
+    }
 }
 
 fn trace_parent(headers: &axum::http::HeaderMap) -> Option<TraceParent> {
     headers.get("traceparent")?.to_str().ok()?.parse().ok()
+}
+
+fn join_trace(span: &tracing::Span, trace_parent: Option<TraceParent>) {
+    if let Some(trace_parent) = trace_parent
+        && let Err(error) = dekopon_telemetry::parent_remote(
+            span,
+            dekopon_telemetry::TraceContextParts {
+                trace_id: trace_parent.trace_id(),
+                span_id: trace_parent.parent_id(),
+                flags: trace_parent.flags(),
+            },
+        )
+    {
+        tracing::debug!(
+            event = "gateway_subagent_trace_parent_ignored",
+            error = %error,
+            "gateway.subagent.trace.parent.ignored"
+        );
+    }
+}
+
+struct Taken {
+    receivers: usize,
+    report: String,
+}
+
+enum Unsent {
+    Address,
+    Body,
+    TooLong,
+    Refused(MessageRefusal),
+}
+
+impl From<MessageRefusal> for Unsent {
+    fn from(reason: MessageRefusal) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl Unsent {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Address => "invalid-address",
+            Self::Body => "invalid-body",
+            Self::TooLong => "too-long",
+            Self::Refused(reason) => reason.name(),
+        }
+    }
+}
+
+impl IntoResponse for Unsent {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Address => usage(
+                "use a job number from jobs, the number a subagent's question shows, or 0 for the agent that started you",
+            ),
+            Self::Body => usage(r#"send {"text": string} with an optional boolean "steer""#),
+            Self::TooLong => usage("the message is over 8192 bytes as JSON; shorten it"),
+            Self::Refused(reason) => refused(&reason),
+        }
+    }
+}
+
+struct Sending {
+    scope: Scope,
+    caller: Option<(Caller, CallBudget)>,
+    target: Option<Target>,
+    asked_in: Option<TraceParent>,
+    span: tracing::Span,
+}
+
+impl Sending {
+    fn open(
+        state: &Control,
+        scope: Scope,
+        target: Option<Target>,
+        asked_in: Option<TraceParent>,
+    ) -> Self {
+        let caller = state
+            .calls
+            .parent(&scope)
+            .map(|call| (call.origin.caller, call.tree.calls().clone()));
+        let span = tracing::info_span!(
+            "agent.message.send",
+            agent.message.id = tracing::field::Empty,
+            agent.message.route = "live",
+            agent.message.from = caller.as_ref().and_then(|(caller, _)| sender(*caller)),
+            agent.message.to = target.map(Target::address),
+            agent.message.bytes = tracing::field::Empty,
+            agent.message.steer = tracing::field::Empty,
+            agent.message.receivers = tracing::field::Empty,
+            agent.message.outcome = tracing::field::Empty,
+        );
+        join_trace(&span, asked_in);
+        if let Some(context) = dekopon_telemetry::span_trace_context(&span) {
+            span.record("agent.message.id", message_id(context));
+        }
+        Self {
+            scope,
+            caller,
+            target,
+            asked_in,
+            span,
+        }
+    }
+
+    async fn run(&self, jobs: &Jobs, bytes: &[u8]) -> Result<Taken, Unsent> {
+        let target = self.target.ok_or(Unsent::Address)?;
+        let message = decode::<Message>(bytes).map_err(|error| {
+            tracing::debug!(%error, "gateway.message.invalid");
+            Unsent::Body
+        })?;
+        self.span.record("agent.message.bytes", message.text.len());
+        self.span.record(
+            "agent.message.steer",
+            match message.steer {
+                When::Interrupt => true,
+                When::NextStep => false,
+            },
+        );
+        if serde_json::json!(&message.text).to_string().len() > Message::MAX_JSON_BYTES {
+            return Err(Unsent::TooLong);
+        }
+        let sent = dekopon_telemetry::span_trace_context(&self.span)
+            .map(|context| Sent::new(context, target.address()));
+        let to = match (target, &self.caller) {
+            (Target::Parent, _) => {
+                let landed = self.ask(jobs, message, sent).await?;
+                return Ok(Taken {
+                    receivers: 1,
+                    report: landed.report().to_owned(),
+                });
+            }
+            (Target::Subagents(_), Some((Caller::Subagent(Parent::Free(id)), calls))) => {
+                return Err(jobs.only_the_parent(id.job(), calls).into());
+            }
+            (Target::Subagents(_), Some((Caller::Subagent(Parent::Blocked(_)), _))) => {
+                return Err(MessageRefusal::NoJobs.into());
+            }
+            (Target::Subagents(to), Some((Caller::Turn | Caller::Job(_), _)) | None) => to,
+        };
+        let Reached { accepted, full } =
+            jobs.message(&self.scope, to, &message.text, message.steer, sent.as_ref())?;
+        let report = match to {
+            To::One(id) => format!("subagent {id} accepted the message"),
+            To::All(job) if full > 0 => format!(
+                "job {job}: {accepted} of {} running subagents accepted the message; {full} had no room",
+                accepted + full
+            ),
+            To::All(job) if accepted == 1 => format!("job {job}: 1 subagent accepted the message"),
+            To::All(job) => format!("job {job}: {accepted} subagents accepted the message"),
+        };
+        Ok(Taken {
+            receivers: accepted,
+            report,
+        })
+    }
+
+    async fn ask(
+        &self,
+        jobs: &Jobs,
+        message: Message,
+        sent: Option<Sent>,
+    ) -> Result<Landed, MessageRefusal> {
+        let caller = self.caller.as_ref().map(|(caller, _)| *caller);
+        let answer = match (caller, message.steer) {
+            (Some(Caller::Subagent(Parent::Blocked(_))), When::NextStep | When::Interrupt) => {
+                return Err(MessageRefusal::ParentWaiting);
+            }
+            (Some(Caller::Subagent(Parent::Free(_))), When::Interrupt) => {
+                return Err(MessageRefusal::SteeredParent);
+            }
+            (Some(Caller::Subagent(Parent::Free(id))), When::NextStep) => {
+                jobs.ask(id, message.text, self.asked_in, sent)?
+            }
+            (Some(Caller::Turn | Caller::Job(_)) | None, When::NextStep | When::Interrupt) => {
+                return Err(MessageRefusal::NoParent);
+            }
+        };
+        // The gateway drops the reply when no turn takes the question.
+        dekopon_concurrency::wait("jobs.question", answer)
+            .await
+            .map_err(|_untaken| MessageRefusal::ParentBusy)
+    }
 }
 
 pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
@@ -140,112 +361,31 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
         .path()
         .strip_prefix(MESSAGE_PATH)
         .and_then(|rest| rest.strip_prefix('/'))
-        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|id| match id {
-            "0" => Some(Target::Parent),
-            padded if padded.starts_with('0') => None,
-            id => id.parse().ok().map(JobId::new).map(Target::Job),
-        });
+        .and_then(Target::parse);
     let (scope, bytes) = match signed_body(&state, request, MESSAGE_OPERATION, 16 * 1024).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    let Some(target) = target else {
-        return usage("use a job number from jobs, or 0 for the agent that started you");
+    let sending = Sending::open(&state, scope, target, asked_in);
+    // Entering the span here would put a question's new turn in the asker's trace, where call ids repeat.
+    let sent = sending.run(&state.children.jobs, &bytes).await;
+    let (receivers, outcome) = match &sent {
+        Ok(taken) => (taken.receivers, "accepted"),
+        Err(unsent) => (0, unsent.name()),
     };
-    let message = match decode::<Message>(&bytes) {
-        Ok(message) => message,
-        Err(error) => {
-            tracing::debug!(%error, "gateway.message.invalid");
-            return usage(r#"send {"text": string} with an optional boolean "steer""#);
-        }
-    };
-    if serde_json::json!(&message.text).to_string().len() > Message::MAX_JSON_BYTES {
-        return usage("the message is over 8192 bytes as JSON; shorten it");
-    }
-    let jobs = &state.children.jobs;
-    let caller = state
-        .calls
-        .parent(&scope)
-        .map(|call| (call.origin.caller, call.tree.calls().clone()));
-    let sent = match (target, caller) {
-        (Target::Parent, caller) => {
-            let caller = caller.map(|(caller, _)| caller);
-            return match ask(jobs, &scope, caller, message, asked_in).await {
-                Ok(landed) => text(StatusCode::OK, landed.report().to_owned()),
-                Err(reason) => refused(&reason),
-            };
-        }
-        (Target::Job(_), Some((Caller::Subagent(Parent::Free(job)), calls))) => {
-            Err(jobs.only_the_parent(job, &calls))
-        }
-        (Target::Job(_), Some((Caller::Subagent(Parent::Blocked(_)), _))) => {
-            Err(MessageRefusal::NoJobs)
-        }
-        (Target::Job(job), Some((Caller::Turn | Caller::Job(_), _)) | None) => jobs
-            .message(&scope, job, &message.text, message.steer)
-            .map(|reached| (job, reached)),
-    };
+    sending.span.record("agent.message.receivers", receivers);
+    sending.span.record("agent.message.outcome", outcome);
     match sent {
-        Ok((job, Reached { accepted, full })) => {
-            let report = if full > 0 {
-                format!(
-                    "job {job}: {accepted} of {} running subagents accepted the message; {full} had no room",
-                    accepted + full
-                )
-            } else if accepted == 1 {
-                format!("job {job}: 1 subagent accepted the message")
-            } else {
-                format!("job {job}: {accepted} subagents accepted the message")
-            };
-            text(StatusCode::OK, report)
-        }
-        Err(reason) => refused(&reason),
+        Ok(taken) => text(StatusCode::OK, taken.report),
+        Err(unsent) => unsent.into_response(),
     }
-}
-
-async fn ask(
-    jobs: &Jobs,
-    scope: &Scope,
-    caller: Option<Caller>,
-    message: Message,
-    asked_in: Option<TraceParent>,
-) -> Result<Landed, MessageRefusal> {
-    let sent = match (caller, message.steer) {
-        (Some(Caller::Subagent(Parent::Blocked(_))), When::NextStep | When::Interrupt) => {
-            Err(MessageRefusal::ParentWaiting)
-        }
-        (Some(Caller::Subagent(Parent::Free(_))), When::Interrupt) => {
-            Err(MessageRefusal::SteeredParent)
-        }
-        (Some(Caller::Subagent(Parent::Free(job))), When::NextStep) => {
-            jobs.ask(job, message.text, asked_in)
-        }
-        (Some(Caller::Turn | Caller::Job(_)) | None, When::NextStep | When::Interrupt) => {
-            Err(MessageRefusal::NoParent)
-        }
-    };
-    let landed = match sent {
-        // The gateway drops the reply when no turn takes the question.
-        Ok(answer) => dekopon_concurrency::wait("jobs.question", answer)
-            .await
-            .map_err(|_untaken| MessageRefusal::ParentBusy),
-        Err(reason) => Err(reason),
-    };
-    tracing::info!(name: "job.question", target: "job", {
-        job.id = caller.and_then(Caller::job).map(tracing::field::display),
-        job.question.delivery = landed.as_ref().map_or("refused", |landed| landed.delivery()),
-        job.question.refusal = landed.as_ref().err().map(tracing::field::display),
-        agent = %scope.agent,
-        conversation.id = %scope.conversation.key(),
-        subject = %scope.subject.canonical(),
-    }, "job.question");
-    landed
 }
 
 fn refused(reason: &MessageRefusal) -> Response {
     let status = match reason {
-        MessageRefusal::NotYours(..) | MessageRefusal::NoParent => StatusCode::NOT_FOUND,
+        MessageRefusal::NotYours(..) | MessageRefusal::NoSubagent(_) | MessageRefusal::NoParent => {
+            StatusCode::NOT_FOUND
+        }
         MessageRefusal::NoJobs | MessageRefusal::ParentOnly | MessageRefusal::InvitationEnded => {
             StatusCode::FORBIDDEN
         }
@@ -296,22 +436,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         subagent.parent_invocation = %scope.invocation,
         subagent.outcome = tracing::field::Empty,
     );
-    if let Some(trace_parent) = trace_parent
-        && let Err(error) = dekopon_telemetry::parent_remote(
-            &span,
-            dekopon_telemetry::TraceContextParts {
-                trace_id: trace_parent.trace_id(),
-                span_id: trace_parent.parent_id(),
-                flags: trace_parent.flags(),
-            },
-        )
-    {
-        tracing::debug!(
-            event = "gateway_subagent_trace_parent_ignored",
-            error = %error,
-            "gateway.subagent.trace.parent.ignored"
-        );
-    }
+    join_trace(&span, trace_parent);
     let outcome = state
         .children
         .run(Arc::clone(&parent), &model, task)
@@ -418,10 +543,6 @@ pub(super) fn usage(reason: &'static str) -> Response {
     text(StatusCode::BAD_REQUEST, reason.to_owned())
 }
 
-pub(super) fn text(status: StatusCode, body: String) -> Response {
-    (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
-}
-
 pub(super) fn plain(description: &str) -> serde_json::Value {
     serde_json::json!({
         "description": description,
@@ -433,12 +554,13 @@ pub(super) fn message_openapi() -> serde_json::Value {
     serde_json::json!({
         "post": {
             "operationId": "messageSubagents",
-            "summary": "Message every running subagent of your job, or the agent that started you as job 0",
+            "summary": "Message every running subagent of your job, one of them, or the agent that started you as job 0",
             "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a subagent's model reply. Scripts finish first. A message to 0 starts a turn when none is running.", Message::MAX_JSON_BYTES),
             "security": [{"brokerAssertion": []}],
             "parameters": [{
                 "name": "job", "in": "path", "required": true,
-                "schema": {"type": "integer", "minimum": 0, "maximum": u64::MAX}
+                "description": "3 is every running subagent of job 3, 3.482913 is one of them",
+                "schema": {"type": "string", "pattern": r"^(0|[1-9][0-9]*(\.[1-9][0-9]*)?)$"}
             }],
             "requestBody": {
                 "required": true,
@@ -446,10 +568,10 @@ pub(super) fn message_openapi() -> serde_json::Value {
             },
             "responses": {
                 "200": plain("Count accepted and any partial refusal, or when the parent agent reads it"),
-                "400": plain("Invalid job number or message"),
+                "400": plain("Invalid address or message"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
                 "403": plain("Subagents cannot message jobs, or the invitation has ended"),
-                "404": plain("No such job for this person and conversation, or no parent agent"),
+                "404": plain("No such job for this person and conversation, no such subagent, or no parent agent"),
                 "409": plain("The job or its subagent is not running, or the parent agent is waiting for it"),
                 "429": plain("All running subagents have full queues, or the parent agent takes no messages"),
                 "503": {"description": "The verifier clock is unavailable"}

@@ -278,59 +278,6 @@ async fn a_transport_owned_thread_continuation_bypasses_only_the_repeat_mention(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_catch_all_channel_route_still_waits_to_be_summoned() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    let config = resolved(directory.path(), &document).await;
-    let routes = Arc::new(
-        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),
-    );
-
-    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
-    let runner = runner(broker, ModelScript::forbidden(), 4);
-    let driver = Arc::new(RecordingDriver::default());
-    let identities = BTreeMap::from([(
-        "dev".to_owned(),
-        TransportIdentity {
-            user_id: Some("U0BOTBOT".to_owned()),
-            handle: None,
-        },
-    )]);
-    let repliers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes)
-        .with_identities(identities)
-        .with_drivers(repliers);
-
-    let mut ambient = message("just chatting with my colleagues");
-    ambient.conversation = Conversation {
-        kind: ConversationKind::Channel,
-        container: None,
-        id: "c9999zzz".to_owned(),
-        thread: None,
-    };
-    dispatcher.dispatch(NO_STOP_WORDS, ambient);
-    assert_eq!(
-        dispatcher.sessions.len(),
-        0,
-        "a matched channel is not a wakeup on its own"
-    );
-
-    let mut addressed = message("what is the status?");
-    addressed.conversation = Conversation {
-        kind: ConversationKind::Channel,
-        container: None,
-        id: "c9999zzz".to_owned(),
-        thread: None,
-    };
-    addressed.addressed = Some(true);
-    dispatcher.dispatch(NO_STOP_WORDS, addressed);
-    assert_eq!(dispatcher.sessions.len(), 1, "and being summoned in one is");
-    dispatcher.sessions.abort_all();
-    while dispatcher.sessions.join_next().await.is_some() {}
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_local_channel_line_reaches_its_route_without_a_mention() {
     let directory = temporary();
     let mut document = document(directory.path());

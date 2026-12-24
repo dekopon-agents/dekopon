@@ -9,8 +9,8 @@ use axum::{
     routing::post,
 };
 use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
     SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
@@ -28,6 +28,9 @@ const LONG: Duration = Duration::from_secs(3600);
 const SOON: Duration = Duration::from_secs(20);
 
 const LOGINS: [(&str, &str); 2] = [("ann", "a"), ("ben", "b")];
+const NEEDS_NONE: &str = "none";
+const ELSEWHERE: &str = "elsewhere";
+const ELSEWHERE_HOST: &str = "elsewhere.example";
 
 fn login(id: &str) -> SecretDrn {
     format!("drn:secret:farm/{id}").parse().unwrap()
@@ -42,22 +45,30 @@ struct Logins;
 
 impl Logins {
     fn catalog(authority: &str) -> SecretCatalog {
-        let bindings = LOGINS.map(|(_, id)| SecretUseBinding {
+        let binding = |id: &str, sink, host: &str| SecretUseBinding {
             binding_id: format!("farm-{id}"),
             secret: login(id),
             capabilities: ALL.iter().map(|id| id.parse().unwrap()).collect(),
-            sink: SecretSinkKind::HttpBearer,
+            sink,
             basic_username: None,
             header: None,
-            allowed_hosts: vec![authority.to_owned()],
+            allowed_hosts: vec![host.to_owned()],
             allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
             allowed_paths: vec![HttpPathRule::SegmentPrefix {
                 path: "/jobs".to_owned(),
             }],
             allow_query: false,
             max_injections: 1,
-        });
-        SecretCatalog::new(bindings.into(), Arc::new(Self)).unwrap()
+        };
+        let bindings = LOGINS
+            .map(|(_, id)| binding(id, SecretSinkKind::HttpBearer, authority))
+            .into_iter()
+            .chain([
+                binding(NEEDS_NONE, SecretSinkKind::Nothing, authority),
+                binding(ELSEWHERE, SecretSinkKind::HttpBearer, ELSEWHERE_HOST),
+            ])
+            .collect();
+        SecretCatalog::new(bindings, Arc::new(Self)).unwrap()
     }
 }
 
@@ -290,14 +301,13 @@ fn farm_component(authority: &str) -> Vec<u8> {
 fn constraints(provider: &ProviderId, effect: EffectKind, http: Option<&str>) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: provider.clone(),
         effect,
         risk: RiskLevel::Low,
         constraints: ExecutionConstraints {
             timeout_ms: 30_000,
             http: http.map(|authority| HttpConstraints {
-                allowed_hosts: vec![authority.to_owned()],
+                allowed_hosts: vec![authority.to_owned(), ELSEWHERE_HOST.to_owned()],
                 allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
                 max_requests: 1,
                 max_request_bytes: 1024,
@@ -310,6 +320,12 @@ fn constraints(provider: &ProviderId, effect: EffectKind, http: Option<&str>) ->
             ..ExecutionConstraints::default()
         },
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Defaults {
+    One,
+    ByHost,
 }
 
 struct Room {
@@ -338,13 +354,18 @@ impl Room {
             granted,
             cancellers,
             logins,
-            json!({"pick": LOGINS.map(|(_, id)| login(id))}),
+            json!({"default": [login(NEEDS_NONE)], "pick": LOGINS.map(|(_, id)| login(id))}),
         )
         .await
     }
 
-    async fn with_default() -> Self {
-        Self::with_credentials(ALL, &["ann"], &LOGINS, json!([login("a"), login("b")])).await
+    async fn with_default(defaults: Defaults) -> Self {
+        let default = match defaults {
+            Defaults::One => vec![login("a")],
+            Defaults::ByHost => vec![login("a"), login(ELSEWHERE)],
+        };
+        let credentials = json!({"default": default, "pick": [login("b")]});
+        Self::with_credentials(ALL, &["ann"], &LOGINS, credentials).await
     }
 
     async fn with_credentials(
@@ -352,6 +373,16 @@ impl Room {
         cancellers: &[&str],
         logins: &[(&str, &str)],
         credentials: Value,
+    ) -> Self {
+        Self::with_policy(granted, cancellers, logins, credentials, "").await
+    }
+
+    async fn with_policy(
+        granted: &[&str],
+        cancellers: &[&str],
+        logins: &[(&str, &str)],
+        credentials: Value,
+        rules: &str,
     ) -> Self {
         dekopon_broker_host::enable_test_component_memoization();
         let capture = CaptureLayer::workspace();
@@ -392,7 +423,6 @@ impl Room {
         })
         .collect();
         let people: [PrincipalId; 2] = ["ann".parse().unwrap(), "ben".parse().unwrap()];
-        let names = LOGINS.map(|(_, id)| login(id));
         let world = PolicyWorld::new(
             people.clone(),
             capabilities
@@ -400,7 +430,7 @@ impl Room {
                 .map(|(id, set)| (id.clone(), set.provider.clone())),
         )
         .unwrap()
-        .with_secrets(names.clone());
+        .with_secrets(["a", "b", NEEDS_NONE, ELSEWHERE].map(login));
         let mut policy: String = ["agent.prompt"]
             .iter()
             .chain(granted)
@@ -434,6 +464,7 @@ impl Room {
             )
             .unwrap();
         }
+        policy.push_str(rules);
         let broker = Broker::new(
             registry,
             "broker".parse().unwrap(),
@@ -603,31 +634,32 @@ fn stopped(driver: &RecordingDriver) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn direct_invocation_distinguishes_named_default_and_absent_logins_without_values() {
+async fn work_names_the_login_it_started_with_even_when_nobody_named_it_and_never_its_value() {
     use dekopon_broker_protocol::{InvocationRequest, StreamDescriptors};
     use dekopon_core::SecretUseProposal;
     use std::os::fd::AsFd as _;
 
     let room = Room::with_logins(ALL, &["ann"], &LOGINS).await;
-    let default = Room::with_default().await;
+    let default = Room::with_default(Defaults::One).await;
+    let by_host = Room::with_default(Defaults::ByHost).await;
     let ids = dekopon_agent::IdSequence::for_session();
     let claim = Attestation::for_subject(from("a", "start").subject, "reviewer".parse().unwrap());
+    let started_with = |id| json!({"named":{"kind":"httpBearer","secret":login(id)}});
     for (broker, secret_use, declared) in [
-        (&room.broker, None, None),
-        (&default.broker, None, Some(json!({"default":login("a")}))),
+        (&room.broker, None, started_with(NEEDS_NONE)),
+        (&default.broker, None, started_with("a")),
+        (&by_host.broker, None, started_with("a")),
         (
             &default.broker,
             Some(SecretUseProposal::HttpBearer { secret: login("a") }),
-            Some(json!({"named":{"kind":"httpBearer","secret":login("a")}})),
+            started_with("a"),
         ),
     ] {
-        let mut expected = json!({
+        let expected = json!({
             "type": "leftWork",
-            "work": {"phase": "started", "capability": "farm.cancel", "input": {"job": "j1"}}
+            "work": {"phase": "started", "capability": "farm.cancel", "input": {"job": "j1"}},
+            "login": declared
         });
-        if let Some(login) = declared {
-            expected["login"] = login;
-        }
         let invocation = InvocationRequest {
             id: ids.next_invocation(),
             trace_parent: ids.trace_parent(),
@@ -671,13 +703,23 @@ async fn direct_invocation_distinguishes_named_default_and_absent_logins_without
             }
         ));
     }
+    by_host.close().await;
     default.close().await;
     room.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_matches_the_default_login_whether_start_or_wait_names_it() {
-    let room = Room::with_default().await;
+    stop_matches_the_default(Defaults::One).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_matches_a_default_picked_by_host_whether_start_or_wait_names_it() {
+    stop_matches_the_default(Defaults::ByHost).await;
+}
+
+async fn stop_matches_the_default(defaults: Defaults) {
+    let room = Room::with_default(defaults).await;
     let runner = room.runner([
         script_call("farm start j1; farm start j2 a"),
         answer("running"),
@@ -700,13 +742,22 @@ async fn stop_matches_the_default_login_whether_start_or_wait_names_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stop_replays_only_the_starting_proposal_after_the_default_is_removed() {
-    for (start, wait, expected) in [
-        ("farm start j1", "farm wait j1 a", "j1"),
-        ("farm start j1 a", "farm wait j1", "a/j1"),
+async fn stop_keeps_the_starting_login_after_the_default_is_removed() {
+    stop_keeps_the_starting_login(Defaults::One).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_keeps_the_starting_login_when_the_default_was_picked_by_host() {
+    stop_keeps_the_starting_login(Defaults::ByHost).await;
+}
+
+async fn stop_keeps_the_starting_login(defaults: Defaults) {
+    for (start, wait) in [
+        ("farm start j1", "farm wait j1 a"),
+        ("farm start j1 a", "farm wait j1"),
     ] {
         let without_default = Room::with_logins(ALL, &["ann"], &LOGINS).await;
-        let room = Room::with_default().await;
+        let room = Room::with_default(defaults).await;
         let runner = room.runner([script_call(start), answer("running"), script_call(wait)]);
         Room::finish_turn(&runner, from("a", "start")).await;
         assert!(room.farm.runs("a/j1"));
@@ -723,15 +774,101 @@ async fn stop_replays_only_the_starting_proposal_after_the_default_is_removed() 
         })
         .await;
         room.settle(&runner).await;
-        assert_eq!(without_default.farm.cancels(), [expected]);
+        assert_eq!(without_default.farm.cancels(), ["a/j1"]);
         room.close().await;
         without_default.close().await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stop_never_ends_another_accounts_job_when_the_starting_login_is_closed_to_it() {
+    for default in [vec![login("a")], vec![login("a"), login(ELSEWHERE)]] {
+        let room = Room::with_policy(
+            ALL,
+            &["ann"],
+            &[("ann", "a"), ("ann", "b")],
+            json!({"default": default, "pick": [login("b")]}),
+            r#"@id("a-cancels-nothing") forbid(principal, action == Dekopon::Action::"secret.use",
+                resource) when { context.capability == "farm.cancel" &&
+                resource != Dekopon::Secret::"drn:secret:farm/b" };"#,
+        )
+        .await;
+        let runner = room.runner([script_call(
+            "farm start j1 b; farm start j1; farm start j2 b; farm cancel j2; farm wait xx",
+        )]);
+        room.stop_turn(&runner, from("a", "start"), |farm| {
+            !farm.waits.lock().is_empty()
+        })
+        .await;
+        room.settle(&runner).await;
+
+        assert_eq!(
+            room.farm.cancels(),
+            ["b/j2", "b/j1"],
+            "an unnamed cancel takes b, and Stop ends b's job only for b's own start"
+        );
+        assert!(room.farm.runs("a/j1"));
+        let failures = room.events("gateway_left_work_cancel_failed");
+        let [failure] = failures.as_slice() else {
+            panic!("one refusal: {failures:?}")
+        };
+        assert_eq!(failure.field("reason"), Some("secret-denied"));
+        room.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_never_gives_a_login_to_the_cancel_of_a_job_started_without_one() {
+    for default in [
+        vec![login(NEEDS_NONE)],
+        vec![login(NEEDS_NONE), login(ELSEWHERE)],
+    ] {
+        let room = Room::with_policy(
+            ALL,
+            &["ann"],
+            &[("ann", "b")],
+            json!({"default": default, "pick": [login("b")]}),
+            r#"@id("only-b-cancels") forbid(principal, action == Dekopon::Action::"secret.use",
+                resource) when { context.capability == "farm.cancel" &&
+                resource != Dekopon::Secret::"drn:secret:farm/b" };"#,
+        )
+        .await;
+        let runner = room.runner([
+            script_call("farm start j1 b"),
+            answer("running"),
+            script_call("farm start j1; farm wait xx"),
+            script_call("farm wait j1"),
+        ]);
+        Room::finish_turn(&runner, from("a", "start")).await;
+        for (attempt, waited) in [(1, "xx"), (2, "j1")] {
+            room.stop_turn(&runner, from("a", "work"), |farm| {
+                farm.waits.lock().last().is_some_and(|wait| wait == waited)
+            })
+            .await;
+            room.settle(&runner).await;
+
+            assert_eq!(room.farm.cancels(), [""; 0]);
+            assert!(room.farm.runs("b/j1"));
+            assert!(room.farm.runs("j1"));
+            let failures = room.events("gateway_left_work_cancel_failed");
+            assert_eq!(failures.len(), attempt, "a later Stop still knows the job");
+        }
+        room.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn repeated_starts_and_endings_share_the_default_login() {
-    let room = Room::with_default().await;
+    starts_and_endings_share_the_default(Defaults::One).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_starts_and_endings_share_a_default_picked_by_host() {
+    starts_and_endings_share_the_default(Defaults::ByHost).await;
+}
+
+async fn starts_and_endings_share_the_default(defaults: Defaults) {
+    let room = Room::with_default(defaults).await;
     let runner = room.runner([script_call(
         "farm start j1 a; farm start j1; farm start j2; farm cancel j2 a; farm wait xx",
     )]);
@@ -1040,9 +1177,9 @@ async fn the_stopped_reply_does_not_wait_for_the_cancel() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_asks_nothing_about_a_job_the_turn_already_ended() {
     let room = Room::open(ALL).await;
-    let runner = room.runner([script_call("farm start a1; farm cancel a1; sleep 3600")]);
+    let runner = room.runner([script_call("farm start a1; farm cancel a1; farm wait a1")]);
     room.stop_turn(&runner, from("a", "start"), |farm| {
-        farm.cancels() == ["a1"] && !farm.runs("a1")
+        !farm.waits.lock().is_empty()
     })
     .await;
     room.settle(&runner).await;

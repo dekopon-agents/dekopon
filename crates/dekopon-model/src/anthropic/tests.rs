@@ -104,7 +104,8 @@ async fn anthropic_streams_before_stop_and_counts_cache_tokens_once() {
             cache_write_tokens: Some(11),
             output_tokens: Some(8),
             total_tokens: Some(127),
-            reasoning_output_tokens: None
+            reasoning_output_tokens: None,
+            cost: None,
         }
     );
     use base64::Engine as _;
@@ -143,6 +144,12 @@ async fn only_anthropic_credit_errors_allow_failover_on_bad_requests() {
             .await
             .unwrap_err();
         assert_eq!(error.allows_failover(), expected);
+        let class = expected.then_some(crate::error::FailureClass::OutOfCredit);
+        assert_eq!(error.class(), class);
+        assert_eq!(
+            call.trace.field("error.class"),
+            class.map(|class| format!("{:?}", class.as_str()))
+        );
         assert!(matches!(&error, InferenceError::Provider(failure) if failure.status == Some(400)));
         assert!(!format!("{error:?} {}", call.trace.text()).contains("fixture-key"));
         assert!(call.retries.is_empty());
@@ -154,6 +161,25 @@ async fn only_anthropic_credit_errors_allow_failover_on_bad_requests() {
         ))
         .allows_failover()
     );
+}
+
+#[tokio::test]
+async fn an_anthropic_billing_or_size_refusal_is_classed_by_its_status() {
+    use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
+    for (status, kind, class) in [
+        (402, "billing_error", OutOfCredit),
+        (413, "request_too_large", ContextTooLong),
+    ] {
+        let server = MockServer::start(vec![MockResponse::failure(
+            status,
+            json!({"type":"error","error":{"type":kind,"message":"refused"}}),
+        )]);
+        let error = ModelCall::default()
+            .generate(&client(&server), &control())
+            .await
+            .unwrap_err();
+        assert_eq!(error.class(), Some(class));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -238,4 +264,62 @@ async fn an_anthropic_stream_error_preserves_partial_usage_and_redacts_the_key()
     let usage = attempt.usage.unwrap();
     assert_eq!(usage.input_tokens, Some(119));
     assert_eq!(usage.output_tokens, None);
+}
+
+#[tokio::test]
+async fn tool_calls_and_reasoning_are_first_content_and_empty_blocks_are_not() {
+    let opened = |block: serde_json::Value| serde_json::json!({"type":"content_block_start","index":0,"content_block":block});
+    let delta = |delta: serde_json::Value| serde_json::json!({"type":"content_block_delta","index":0,"delta":delta});
+    let thinking = opened(serde_json::json!({"type":"thinking","thinking":"","signature":""}));
+    for (events, content) in [
+        (vec![], false),
+        (
+            vec![opened(serde_json::json!({"type":"text","text":""}))],
+            false,
+        ),
+        (
+            vec![opened(serde_json::json!({"type":"later_kind","data":""}))],
+            false,
+        ),
+        (vec![thinking.clone()], false),
+        (
+            vec![
+                thinking.clone(),
+                delta(serde_json::json!({"type":"thinking_delta","thinking":""})),
+                delta(serde_json::json!({"type":"signature_delta","signature":"signed"})),
+            ],
+            false,
+        ),
+        (
+            vec![
+                thinking,
+                delta(serde_json::json!({"type":"thinking_delta","thinking":"First"})),
+            ],
+            true,
+        ),
+        (
+            vec![opened(
+                serde_json::json!({"type":"tool_use","id":"id","name":"bash","input":{}}),
+            )],
+            true,
+        ),
+    ] {
+        let events: String = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        let server = MockServer::start(vec![MockResponse::sse(&format!(
+            "{START}{events}data: malformed\n\n"
+        ))]);
+        let mut call = ModelCall::default();
+        call.generate(&client(&server), &control())
+            .await
+            .unwrap_err();
+        assert!(call.trace.field("timing.first_event_ms").is_some());
+        assert_eq!(
+            call.trace.field("timing.first_content_ms").is_some(),
+            content,
+            "{events}"
+        );
+    }
 }

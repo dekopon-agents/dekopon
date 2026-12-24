@@ -21,7 +21,8 @@ pub struct Cli {
     /// Retire idle blocking threads after this duration (default: 10s).
     #[arg(long, env = "DEKOPON_BLOCKING_KEEP_ALIVE", value_name = "DURATION")]
     pub blocking_keep_alive: Option<humantime::Duration>,
-    /// Maximum native shell threads shared by the process.
+    /// Maximum shell threads in the gateway, shared by all chats: each command a script asks for
+    /// takes one. A script's own process has the same number again for its pipes.
     #[arg(
         long,
         env = "DEKOPON_SHELL_THREADS",
@@ -100,14 +101,45 @@ pub enum Command {
 }
 
 const CHAT_HELP: &str = r#"Examples:
+  dekopon-gatewayd chat "What would bite us?"
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --file diff.txt "What would bite us?"
   git diff | dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review -
+  dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --json --listen "Check it in the background and tell me."
+  dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --listen
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --stop
 
+Without --as, the message comes from the one person the gateway's `allowedSubjects` lists. With
+several listed, or none, it is refused.
+
 The answer goes to stdout. The trace id, progress and every other word go to stderr; search the
-gateway and broker logs for the trace id. A second message in a conversation whose turn is running
-steers that turn, and the first command prints the answer. Interrupting this command does not stop
-the turn; --stop does.
+gateway and broker logs for the trace id. The id of a result this message did not ask for follows
+"another turn's trace". A second message in a conversation whose turn is running steers that turn,
+and the first command prints the answer.
+
+Ctrl-C after sending a message does what --stop does: it ends this person's running turn and
+background jobs in the conversation, and leaves reminders and watches. The command waits a few
+seconds for the turn to end and exits 4, or prints the answer of a turn that was just finishing. A
+second Ctrl-C exits at once. A command that is killed or loses its connection stops nothing, and
+neither does Ctrl-C in --pipe or in --listen without a message.
+
+--listen stays until the conversation owes this person nothing more: no running turn, background
+job, reminder or watch. Then it exits with the code of the message it sent, or 0 when it sent none.
+A refused message, or a full gateway, ends it at once. Without a message or --file it reads no
+stdin, starts no turn and costs nothing, though a finished job, reminder or watch runs a turn of
+its own. Each result is printed as it arrives.
+
+A result that comes when nobody listens is kept, and the next chat of the same person and
+conversation prints it first; give --out if it may bring a file. The gateway keeps the newest 64
+results, up to 8 MiB in all, and loses them when it stops.
+
+--json prints a line when a command starts and one when it ends:
+  {"call":{"state":"started","id":1,"command":"gh pr diff 12"},"traceId":"..."}
+  {"call":{"state":"done","id":1,"exit":0,"ms":812},"traceId":"..."}
+An id counts within one trace id. A command that a stop cuts off ends as "done" with exit 126, or as
+"cancelled" without an exit code. A command is the program and its arguments after the shell
+expanded them, cut at 500 characters; its output is never shown. Only provider commands have lines:
+shell builtins such as echo and sleep have none, and neither do commands inside a background job. A
+reply with "late":true answers something this command did not send.
 
 Exit codes:
   0  answered, joined a running turn, or --stop delivered
@@ -122,13 +154,20 @@ exit code is the last one's:
   {"subject":"drn:slack:user:t0123abc:u0123abc","conversation":{"kind":"directMessage","id":"review"},"text":"What would bite us?"}
 A request with "files":[{"name":"diff.txt","bytes":5}] is followed by lines of {"data":"<base64>"}
 until every declared byte has arrived. {"subject":...,"conversation":...,"stop":true} stops the turn
-and is answered by {"cancel":{"acked":true}}."#;
+and is answered by {"cancel":{"acked":true}}. "listen":true, with a message or alone, hears late
+results for as long as stdin stays open, and {"listen":{"ended":true}} says nothing more is owed.
+"subject" may be left out wherever --as may."#;
 
 /// Options for one message to a running gateway.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one flag, and clap refuses the pairs that make no sense together"
+)]
 #[derive(Debug, Args)]
 pub struct ChatArgs {
-    /// Person the message comes from, as the gateway's `allowedSubjects` lists them.
-    #[arg(long = "as", value_name = "SUBJECT", required_unless_present = "pipe")]
+    /// Person the message comes from, as the gateway's `allowedSubjects` lists them; may be left out
+    /// when it lists exactly one.
+    #[arg(long = "as", value_name = "SUBJECT")]
     pub subject: Option<Subject>,
     /// Conversation to start or carry on; its history and its running turn go by this name.
     /// Letters, digits and . - _ : only, and capitals count as small letters.
@@ -145,19 +184,24 @@ pub struct ChatArgs {
     /// Save the files the agent sends back in this directory, creating it if needed.
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
-    /// Print the gateway's own JSON lines instead of the answer.
+    /// Print the gateway's own JSON lines instead of the answer, with one line when a command starts
+    /// and one when it ends.
     #[arg(long)]
     pub json: bool,
-    /// Stop the conversation's running turn.
-    #[arg(long, conflicts_with_all = ["message", "files", "out"])]
+    /// Wait for everything the conversation still owes: background jobs, reminders and watches.
+    /// Needs no message.
+    #[arg(long)]
+    pub listen: bool,
+    /// Stop the conversation's running turn, as Ctrl-C does in the command waiting for it.
+    #[arg(long, conflicts_with_all = ["message", "files", "out", "listen"])]
     pub stop: bool,
     /// Relay stdin and stdout to the gateway's socket and add nothing, as `kubectl exec -i` needs.
-    #[arg(long, conflicts_with_all = ["subject", "conversation", "files", "out", "json", "stop", "message"])]
+    #[arg(long, conflicts_with_all = ["subject", "conversation", "files", "out", "json", "listen", "stop", "message"])]
     pub pipe: bool,
     /// Socket of the gateway to use; without it, the one gateway this user runs on this machine.
     #[arg(long, value_name = "PATH")]
     pub socket: Option<PathBuf>,
-    /// What to say; `-`, or nothing at all when there is no --file, reads it from stdin.
+    /// What to say; `-`, or nothing at all when there is no --file or --listen, reads it from stdin.
     #[arg(value_name = "MESSAGE")]
     pub message: Option<String>,
 }
@@ -489,6 +533,17 @@ mod tests {
 
         assert!(refused.to_string().contains("--expose-credential"));
 
+        let quiet = [
+            "auth",
+            "chatgpt",
+            "export",
+            "--expose-credential",
+            "--quiet",
+        ];
+        let refused = Cli::try_parse_from(["dekopon-gatewayd"].into_iter().chain(quiet))
+            .expect_err("a quiet export would print nothing");
+        assert!(refused.to_string().contains("--quiet"));
+
         let cli = Cli::try_parse_from([
             "dekopon-gatewayd",
             "auth",
@@ -524,6 +579,20 @@ mod tests {
         assert!(dns_subdomain("Upper").is_err());
         assert!(dns_subdomain("double..dot").is_err());
         assert!(dns_subdomain(&"a".repeat(254)).is_err());
+
+        let export = ["auth", "chatgpt", "export", "--expose-credential"];
+        let named = |name| {
+            Cli::try_parse_from(
+                ["dekopon-gatewayd"]
+                    .into_iter()
+                    .chain(export)
+                    .chain(["--secret-name", name]),
+            )
+        };
+        assert!(named("a-b.c9.d").is_ok());
+        for name in ["Not_A_Name", "a.-b.c", "a-.b"] {
+            assert!(named(name).is_err(), "{name}");
+        }
 
         assert!(dns_label("dekopon").is_ok());
         assert!(dns_label("dekopon.agents").is_err());

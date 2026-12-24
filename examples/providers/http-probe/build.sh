@@ -3,7 +3,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 manifest="$root/examples/providers/http-probe/Cargo.toml"
-core="$root/examples/providers/http-probe/target/wasm32-unknown-unknown/release/dekopon_http_probe_provider.wasm"
+core="$root/examples/providers/target/wasm32-unknown-unknown/release/dekopon_http_probe_provider.wasm"
 component="$root/examples/providers/http-probe-provider.wasm"
 
 "$root/examples/providers/build-component.sh" \

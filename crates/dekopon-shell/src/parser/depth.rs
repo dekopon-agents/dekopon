@@ -1,26 +1,34 @@
 use super::{Construct, TooDeep};
-use super::{MAX_NESTING_DEPTH, ParseError, Program, too_deep};
+use super::{Definitions, MAX_NESTING_DEPTH, ParseError, too_deep};
+use std::cell::RefCell;
 
 pub(super) const MAX_PARAMETER_NESTING: u32 = 32;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Depth {
+pub(crate) struct Depth<'d> {
     lexer: u32,
     block: u32,
-}
-
-pub(super) const TOP: Depth = Depth { lexer: 0, block: 1 };
-
-pub(super) fn parse(source: &str) -> Result<Program, ParseError> {
-    super::parse_nested(source, TOP, 1)
+    pub(super) definitions: &'d RefCell<Definitions>,
 }
 
 #[cfg(test)]
-pub(crate) fn test_depth() -> Depth {
-    Depth { lexer: 0, block: 0 }
+pub(crate) fn test_depth() -> Depth<'static> {
+    Depth {
+        lexer: 0,
+        block: 0,
+        definitions: Box::leak(Box::default()),
+    }
 }
 
-impl Depth {
+impl<'d> Depth<'d> {
+    pub(super) const fn top(definitions: &'d RefCell<Definitions>) -> Self {
+        Self {
+            lexer: 0,
+            block: 1,
+            definitions,
+        }
+    }
+
     pub(super) fn nest(
         self,
         units: u32,
@@ -47,6 +55,7 @@ impl Depth {
         Ok(Self {
             lexer: sum + 1,
             block: 1,
+            ..self
         })
     }
 

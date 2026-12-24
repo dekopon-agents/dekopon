@@ -19,14 +19,9 @@ const GRAMMAR_TEST: dekopon_process::ThreadName =
     dekopon_process::ThreadName::new("sh-grammar-test");
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 #[path = "grammar/ifs.rs"]
@@ -41,21 +36,22 @@ mod arrays;
 #[path = "grammar/captures.rs"]
 mod captures;
 
+#[path = "grammar/failures.rs"]
+mod failures;
+
+#[path = "grammar/pipe_files.rs"]
+mod pipe_files;
+
+#[path = "grammar/subagents.rs"]
+mod subagents;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
 
+#[derive(Default)]
 struct Fixture {
     calls: Mutex<Vec<(String, Value)>>,
-}
-
-impl Default for Fixture {
-    fn default() -> Self {
-        worker();
-        Self {
-            calls: Mutex::default(),
-        }
-    }
 }
 
 impl Fixture {
@@ -92,6 +88,7 @@ impl Fixture {
             ["denied"] => proposal("policy.denied", json!({})),
             ["broken"] => proposal("provider.broken", json!({})),
             ["refused"] => proposal("provider.refused", json!({})),
+            ["starved"] => proposal("provider.starved", json!({})),
             ["ungranted"] => proposal("nothing.granted", json!({})),
             ["decline"] => Err(CommandRun::Failed {
                 message: "probe: declined".to_owned(),
@@ -125,6 +122,7 @@ impl CapabilityInvoker for Fixture {
             "policy.denied".to_owned(),
             "provider.broken".to_owned(),
             "provider.refused".to_owned(),
+            "provider.starved".to_owned(),
         ]
     }
 
@@ -141,10 +139,6 @@ impl CapabilityInvoker for Fixture {
 
     fn has_command_word(&self, word: &str) -> bool {
         word == PROBE
-    }
-
-    fn command_word_help(&self) -> std::collections::BTreeMap<String, String> {
-        std::collections::BTreeMap::from([(PROBE.to_owned(), PROBE_HELP.to_owned())])
     }
 
     fn run(
@@ -257,6 +251,13 @@ impl CapabilityInvoker for Fixture {
                     "the image route refused the request with HTTP 400 (moderation_blocked)",
                 )),
             },
+            "provider.starved" => CapabilityCallResult::Failed {
+                error: "host-memory-budget".to_owned(),
+                detail: Some(dekopon_core::ProviderFailureDetail::new(
+                    "host-memory-budget",
+                    "The broker ran out of memory for this call.",
+                )),
+            },
             "http-probe.fetch" => streams.reply(&json!({
                 "status": 200,
                 "bodyText": "alpha\nbeta\nalpha",
@@ -271,7 +272,6 @@ fn proposal(capability: &str, input: Value) -> Result<dekopon_shell::CommandProp
         capability: capability.to_owned(),
         input,
         secret_use: None,
-        report: None,
     })
 }
 
@@ -287,12 +287,6 @@ fn object_from_flags(flags: &[&str]) -> Option<Value> {
         object.insert(key.to_owned(), value);
     }
     Some(Value::Object(object))
-}
-
-fn worker() {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
 }
 
 fn run(script: &str) -> ScriptOutcome {
@@ -317,7 +311,7 @@ fn converted_builtin_argv_keeps_clusters_values_and_refusals_local() {
         ("printf 'aa\\nbb\\n' | grep -inv bb", "1:aa"),
         ("printf 'aa\\nbb\\n' | grep -i -n -v bb", "1:aa"),
         ("printf 'aa\\nbb\\n' | grep -i -i -n -v bb", "1:aa"),
-        ("printf 'a\\nb\\n' | wc -lwc", "[2,2,4]"),
+        ("printf 'a\\nb\\n' | wc -lwc", "2 2 4"),
         ("printf '2\\n1\\n1\\n' | sort -rnu", "2\n1"),
         ("printf '2\\n1\\n1\\n' | sort -r -n -u", "2\n1"),
         ("printf 'a:b\\n' | cut -d: -f1", "a"),
@@ -362,13 +356,13 @@ fn converted_builtin_argv_keeps_clusters_values_and_refusals_local() {
     let result = run("grep --bogus; echo after");
     assert_eq!(
         result.output,
-        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)\nafter"
+        "grep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)\nafter"
     );
     assert_eq!(result.exit_code.get(), 0);
     let result = run("printf 'unread\\n' | { grep --bogus; cat; }");
     assert_eq!(
         result.output,
-        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
+        "unread\ngrep: option not yet supported: --bogus (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)"
     );
     let result = run("head -n 3 --help; echo after");
     assert!(result.output.contains("--help"), "{result:?}");
@@ -966,6 +960,7 @@ fn an_endless_slurp_holds_none_of_its_input_and_ends_on_the_step_budget() {
         "while true; do printf '12345678901234567890123456789012\\n'; done | jq -s .",
         Limits {
             max_value_bytes: STAGE_STACK + 4096,
+            max_steps: 10_000,
             ..Limits::default()
         },
     );
@@ -1019,11 +1014,8 @@ fn cut_uniq_wc_and_sort_preserve_fragmented_and_unterminated_lines() {
     );
     assert_eq!(output("printf '10\\n2\\n1' | sort -n -r -u"), "10\n2\n1");
     assert_eq!(output("printf 'α β\\nγ' | wc -w"), "3");
-    assert_eq!(
-        serde_json::from_str::<Value>(&output("printf 'α β\\nγ' | wc")).expect("wc result is JSON"),
-        json!({"bytes": 8, "lines": 2, "words": 3})
-    );
-    assert_eq!(output("printf 'a\\nb' | wc -l"), "2");
+    assert_eq!(output("printf 'α β\\nγ' | wc"), "1 3 8");
+    assert_eq!(output("printf 'a\\nb' | wc -l"), "1");
     assert_eq!(output("printf /w== | base64 -d | wc -c"), "1");
 }
 
@@ -1896,6 +1888,86 @@ fn xargs_skips_blank_input_lines() {
 }
 
 #[test]
+fn xargs_makes_one_call_for_each_word() {
+    for (input, expected) in [
+        ("1 2", "<1>\n<2>"),
+        (" a\t b \n\n \t\nc", "<a>\n<b>\n<c>"),
+        (r#"a"b c"d 'e  f'"#, "<ab cd>\n<e  f>"),
+        (r#""it's" 'say "hi"'"#, "<it's>\n<say \"hi\">"),
+        (r#""" b"#, "<>\n<b>"),
+        (r"a\ b \'c '\'", "<a b>\n<'c>\n<\\>"),
+        ("a\\\nb c", "<a\nb>\n<c>"),
+        ("\u{e9}\r\n\r\n", "<\u{e9}\r>"),
+    ] {
+        let script = format!("xargs printf '<%s>\\n' <<'EOF'\n{input}\nEOF");
+        assert_eq!(output(&script), expected, "{script}");
+    }
+    assert_eq!(output("echo 1 2 | xargs -n 1 echo"), "1\n2");
+    assert_eq!(output(r"printf 'a b\\' | xargs echo"), "a\nb");
+    assert_eq!(
+        output("xargs -I {} echo '<{}>' <<'EOF'\n it's  \\ \"a\nEOF"),
+        "< it's  \\ \"a>"
+    );
+}
+
+#[test]
+fn xargs_names_an_unclosed_quote_and_stops() {
+    for (input, before, named) in [
+        ("it's", "", "unmatched single quote (')"),
+        ("a \"b\nc\" d", "a\n", "unmatched double quote (\")"),
+    ] {
+        let outcome = run(&format!("xargs echo <<'EOF'\n{input}\nEOF"));
+        assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{outcome:?}");
+        assert_eq!(
+            outcome.output,
+            format!(
+                "{before}xargs: {named}: quotes and backslashes are special in the input; \
+                 `xargs -I {{}} COMMAND {{}}` passes each line as it is"
+            )
+        );
+    }
+}
+
+#[test]
+fn xargs_charges_a_word_that_continues_over_lines() {
+    let part = "a".repeat(1024);
+    let outcome = run_with(
+        &format!("while true; do printf '{part}\\\\\\n'; done | xargs echo"),
+        Limits {
+            max_value_bytes: STAGE_STACK + 1024 * 1024,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+}
+
+#[test]
+fn xargs_pays_a_step_for_each_call_whether_or_not_the_input_ends_its_last_line() {
+    let steps = |input: &str| {
+        let outcome = run_with(&format!("printf '{input}' | xargs echo"), Limits::default());
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        outcome.steps
+    };
+    for input in ["a", "a b", "a b c", "a\\n\"b c\" d"] {
+        assert_eq!(steps(input), steps(&format!("{input}\\n")), "{input}");
+    }
+
+    let outcome = run_with(
+        "printf 'a b' | xargs echo",
+        Limits {
+            max_steps: steps("a b") - 1,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(
+        !outcome.output.lines().any(|line| line == "b"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn xargs_maps_a_command_over_a_list() {
     let fixture = Fixture::default();
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
@@ -1933,12 +2005,12 @@ fn help_interception_decides_on_the_unexpanded_word_not_the_expanded_string() {
     assert_eq!(output(r#"x=--help; echo "$x""#), "--help");
     assert_eq!(
         output(r#"pat=--help; grep "$pat""#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)"
     );
     assert_eq!(output(r#"printf 'a\n--help\n' | xargs echo"#), "a\n--help");
     assert_eq!(
         output(r#"f() { "$@" --help; }; f grep -v"#),
-        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -o -q -l -m N -A N -B N -C N)"
+        "grep: option not yet supported: --help (supported: -v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N)"
     );
 }
 
@@ -1973,6 +2045,18 @@ fn a_typed_provider_failure_renders_its_code_and_message_after_the_classificatio
         outcome.output,
         "provider.refused: failed: provider-failure: upstream-rejected: the image route refused \
          the request with HTTP 400 (moderation_blocked)"
+    );
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE);
+}
+
+#[test]
+fn a_failure_detail_with_the_classifications_own_code_prints_the_code_once() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads())
+        .run("probe starved", &Fixture::default());
+
+    assert_eq!(
+        outcome.output,
+        "provider.starved: failed: host-memory-budget: The broker ran out of memory for this call."
     );
     assert_eq!(outcome.exit_code, ExitCode::FAILURE);
 }
@@ -2018,8 +2102,7 @@ fn globbing_is_dropped_and_stays_literal() {
 }
 
 #[test]
-fn brace_and_tilde_expansion_are_dropped_and_stay_literal() {
-    assert_eq!(output("echo {a,b,c}"), "{a,b,c}");
+fn tilde_expansion_is_dropped_and_stays_literal() {
     assert_eq!(output("echo ~"), "~");
     assert_eq!(output("echo ~/x"), "~/x");
 }
@@ -2471,7 +2554,97 @@ fn a_here_document_replaces_what_a_pipe_would_have_supplied() {
 
 #[test]
 fn here_documents_on_one_line_fill_in_header_order() {
-    assert_eq!(output("cat <<A; cat <<B\na\nA\nb\nB"), "ab");
+    assert_eq!(output("cat <<A; cat <<B\na\nA\nb\nB"), "a\nb");
+}
+
+#[test]
+fn a_here_document_keeps_the_newline_that_was_typed() {
+    for (script, expected) in [
+        (
+            "cat <<EOF | while read -r l; do echo \"$l\"; done\na\nb\nEOF",
+            "a\nb",
+        ),
+        (
+            "cat <<EOF > f\nk: v\nEOF\necho 'k2: v2' >> f; grep -c k f",
+            "2",
+        ),
+        ("cat <<EOF\na\nEOF\necho b", "a\nb"),
+        ("cat <<-EOF\n\ta\n\tEOF\necho b", "a\nb"),
+        ("cat <<'EOF'\n$a\nEOF\necho b", "$a\nb"),
+        ("a=1; cat <<EOF\n$a\nEOF\necho b", "1\nb"),
+        ("cat <<EOF\nEOF\necho b", "b"),
+        ("cat <<EOF | wc -c\n\nEOF", "1"),
+        ("f() { cat; echo end; }\nf <<EOF\na\nEOF", "a\nend"),
+        ("sort <<EOF\nb\na\nEOF\necho c", "a\nb\nc"),
+        ("awk '{ print NR, $0 }' <<EOF\na\nb\nEOF", "1 a\n2 b"),
+        ("x=$(cat <<EOF\na\nb\nEOF\n); echo \"[$x]\"", "[a\nb]"),
+    ] {
+        assert_eq!(output(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn a_here_document_joins_a_continued_line_before_it_looks_for_the_delimiter() {
+    for (script, expected) in [
+        ("cat <<true | wc -l\nflag=\\\ntrue\necho more\ntrue", "2"),
+        ("cat <<EOF\na\\\nEOF\nb\nEOF\necho c", "aEOF\nb\nc"),
+        ("cat <<EOF\na\nE\\\nOF\necho c", "a\nc"),
+        ("cat <<EOF\na\\\\\nEOF\necho c", "a\\\nc"),
+        ("cat <<EOF\na\\\\\\\nEOF\nEOF\necho c", "a\\EOF\nc"),
+        ("v=7; cat <<EOF\n$\\\n{v}\nEOF", "7"),
+        (
+            "cat <<-EOF\n\ta\\\n\tb\n\t\\\n\tc\n\tx\\\n\tEOF\n\tE\\\nOF\necho d",
+            "a\tb\nc\nx\tEOF\nd",
+        ),
+        ("cat <<'EOF'\na\\\nEOF\necho c", "a\\\nc"),
+        ("cat <<-'EOF'\n\ta\\\n\tEOF\necho c", "a\\\nc"),
+    ] {
+        assert_eq!(output(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn wc_counts_newlines_and_prints_its_counts_as_columns() {
+    for (script, expected) in [
+        ("printf '' | wc", "0 0 0"),
+        ("printf 'a b\\n' | wc | awk '{print $1}'", "1"),
+        (
+            "printf 'a b\\nc' > f; wc f; wc -l f; wc -lw f",
+            "1 3 5\n1\n1 3",
+        ),
+        (
+            "printf a > f; printf 'b\\n' > g; wc -l f g",
+            "0 f\n1 g\n1 total",
+        ),
+    ] {
+        assert_eq!(output(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn commands_that_print_whole_lines_end_the_last_one() {
+    for (command, lines) in [
+        ("sort", "a\nb"),
+        ("uniq", "b\na"),
+        ("uniq -c", "1 b\n1 a"),
+        ("cut -c1", "b\na"),
+        ("cut -d: -f1", "b\na"),
+        ("base64", "Ygph"),
+    ] {
+        assert_eq!(
+            output(&format!(
+                "printf 'b\\na' | {command}; echo end; printf 'b\\na' | {command} | wc -l"
+            )),
+            format!("{lines}\nend\n{}", lines.lines().count()),
+            "{command}"
+        );
+        assert_eq!(
+            output(&format!("printf '' | {command} | wc -c")),
+            "0",
+            "{command}"
+        );
+    }
+    assert_eq!(output("printf abc | base64 | base64 -d | wc -c"), "3");
 }
 
 #[test]
@@ -2826,6 +2999,33 @@ fn comparison_operands_inside_double_brackets_stay_literal() {
 }
 
 #[test]
+fn a_pattern_without_the_e_flag_gives_the_answer_of_gnu_grep_and_sed() {
+    for (script, expected, status) in [
+        (r"printf 'foo\nbar\n' | grep 'foo\|bar'", "foo\nbar", 0),
+        ("echo abc | grep 'a.c'", "abc", 0),
+        (r"printf 'abc\nx\n' | grep -v 'a.c'", "x", 0),
+        ("echo abc | sed 's/a.c/X/'", "X", 0),
+        (r"echo ab | sed 's/a\|b/X/'", "Xb", 0),
+        (
+            "echo 'fn main() {' > main.rs; grep 'fn main()' main.rs",
+            "fn main() {",
+            0,
+        ),
+        ("echo abc | grep 'a.d'", "", 1),
+        ("echo ab | grep -oE 'a|ab'", "a", 0),
+        ("echo ab | sed -E 's/a|ab/X/'", "Xb", 0),
+        ("echo 'a;b' | grep -e 'a;' -e x", "a;b", 0),
+    ] {
+        let outcome = run(script);
+        assert_eq!(
+            (outcome.output.as_str(), outcome.exit_code.get()),
+            (expected, status),
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn a_malformed_double_bracket_condition_names_what_is_wrong() {
     assert!(run("[[ -n x ").output.contains("expected `]]`"));
     assert!(run("[[ ]]").output.contains("expected a condition"));
@@ -2835,7 +3035,15 @@ fn a_malformed_double_bracket_condition_names_what_is_wrong() {
             .contains("at most three operands")
     );
     assert!(run("[[ ( -n x ]]").output.contains("expected `)`"));
-    assert!(run("[[ -f x ]]").output.contains("no filesystem"));
+}
+
+#[test]
+fn an_unknown_nl_names_cat_n_and_a_function_of_that_name_runs() {
+    assert_eq!(
+        output("nl notes.txt; echo $?"),
+        "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines\n127"
+    );
+    assert_eq!(output("nl() { echo mine; }; nl notes.txt"), "mine");
 }
 
 #[test]
@@ -3735,7 +3943,7 @@ cap --list | jq length";
     assert!(outcome.output.contains("3-2"), "{}", outcome.output);
     assert!(outcome.output.contains("10"), "{}", outcome.output);
     assert!(
-        outcome.output.trim_end().ends_with('8'),
+        outcome.output.trim_end().ends_with('9'),
         "{}",
         outcome.output
     );
@@ -3779,12 +3987,9 @@ fn cat_redirected_to_diagnostics_consumes_its_pipe_without_leaking_into_a_captur
 
 #[test]
 fn text_commands_count_and_transform_pipe_bytes_not_json_array_elements() {
-    assert_eq!(output("printf '[\"a\",\"b\"]' | wc -l"), "1");
-    assert_eq!(
-        serde_json::from_str::<Value>(&output("printf 'a b\\nc d' | wc")).expect("wc JSON"),
-        json!({"lines": 2, "words": 4, "bytes": 7})
-    );
-    assert_eq!(output("printf 'a b\\nc d' | wc -l -w"), "[2,4]");
+    assert_eq!(output("printf '[\"a\",\"b\"]' | wc -l"), "0");
+    assert_eq!(output("printf 'a b\\nc d' | wc"), "1 4 7");
+    assert_eq!(output("printf 'a b\\nc d' | wc -l -w"), "1 4");
     assert_eq!(output("printf 'foo\\nbop' | sed s/o/0/g"), "f00\nb0p");
     assert_eq!(output("printf 'alpha\\nbravo' | grep b"), "bravo");
 }
@@ -3979,7 +4184,7 @@ fn a_builtin_writes_its_lines_and_xargs_reads_text_not_json() {
         output("printf 'b\\na\\n' | sort | { read first; echo $first; }"),
         "a"
     );
-    assert_eq!(output(r#"echo '["a","b"]' | xargs echo"#), r#"["a","b"]"#);
+    assert_eq!(output(r#"echo '["a","b"]' | xargs echo"#), "[a,b]");
 }
 
 #[test]
@@ -3993,12 +4198,15 @@ fn a_final_cat_streams_its_input_to_the_output_as_it_arrives() {
     let line = "x".repeat(1023);
     let limits = Limits {
         max_value_bytes: STAGE_STACK + 256 * 1024,
-        timeout: Duration::from_millis(500),
         ..Limits::default()
     };
     let script = format!("i=0; while [ $i -lt 1024 ]; do echo {line}; i=$((i+1)); done | cat");
     assert_eq!(run_with(&script, limits).exit_code, ExitCode::SUCCESS);
-    let slow = run_with("{ echo first; sleep 5; } | cat", limits);
+    let limits = Limits {
+        timeout: Duration::from_secs(2),
+        ..limits
+    };
+    let slow = run_with("{ echo first; sleep 60; } | cat", limits);
     assert!(slow.output.starts_with("first\n"), "{}", slow.output);
     assert_eq!(output("printf a | cat > buf\necho ---\ncat buf"), "---\na");
 }
@@ -4164,7 +4372,7 @@ fn non_final_assignments_are_isolated_and_the_last_stage_keeps_its_scope() {
         ("x=outer; { x=inner; echo ok; } | cat; echo $x", "ok\nouter"),
         ("x=o; f() { x=i; echo ok; }; f|cat; echo $x", "ok\no"),
         ("x=outer; echo inner | { read x; }; echo $x", "inner"),
-        ("echo o > b; { echo i > b; cat b; }|cat; cat b", "i\no"),
+        ("echo o > b; { echo i > b; cat b; }|cat; cat b", "i\ni"),
     ] {
         assert_eq!(output(script), expected);
     }
@@ -4525,18 +4733,18 @@ impl StubJobs {
     }
 
     fn run(&self, seed: JobSeed) {
-        let tree = seed.tree().clone();
-        let outcome = Interpreter::new(Limits::default(), shell_threads()).run_seed(
-            seed,
-            &Fixture::default(),
-            &tree,
-        );
-        self.outputs
-            .lock()
-            .push(outcome.output.settle_job(|_| dekopon_shell::Kept::Spooled {
-                id: "sample".into(),
-            }));
+        self.outputs.lock().push(run_job(seed, &Fixture::default()));
     }
+}
+
+fn run_job(seed: JobSeed, invoker: &dyn CapabilityInvoker) -> dekopon_shell::JobOutput {
+    let tree = seed.tree().clone();
+    Interpreter::new(Limits::default(), shell_threads())
+        .run_seed(seed, invoker, &tree)
+        .output
+        .settle_job(|_| dekopon_shell::Kept::Spooled {
+            id: "sample".into(),
+        })
 }
 
 impl JobControl for StubJobs {

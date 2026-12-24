@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use dekopon_model_token_governor::Refusal;
 
@@ -8,6 +8,7 @@ use super::{DECLINE_REPLY_TOOL_NAME, PromptError};
 pub enum Limit {
     Tokens(Refusal),
     Steps { maximum: u32 },
+    Time { allowed: Duration },
 }
 
 impl Limit {
@@ -16,6 +17,12 @@ impl Limit {
             Self::Tokens(_) => "You have reached your token budget".to_owned(),
             Self::Steps { maximum } => {
                 format!("You have reached the limit of {maximum} steps for one message")
+            }
+            Self::Time { allowed } => {
+                format!(
+                    "You have reached your time limit of {} seconds",
+                    allowed.as_secs()
+                )
             }
         };
         let decline = if may_decline {
@@ -34,6 +41,7 @@ impl From<Limit> for PromptError {
         match limit {
             Limit::Tokens(refusal) => Self::OutOfTokens(refusal),
             Limit::Steps { maximum } => Self::MaxSteps { maximum },
+            Limit::Time { allowed } => Self::OutOfTime { allowed },
         }
     }
 }
@@ -46,6 +54,13 @@ impl fmt::Display for Limit {
                 write!(
                     formatter,
                     "Stopped at the limit of {maximum} steps before finishing."
+                )
+            }
+            Self::Time { allowed } => {
+                write!(
+                    formatter,
+                    "Stopped at its limit of {} seconds before finishing.",
+                    allowed.as_secs()
                 )
             }
         }

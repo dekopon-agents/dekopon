@@ -76,6 +76,13 @@ impl Cards {
         self.schedule();
     }
 
+    pub(super) fn owes_a_post(&self) -> bool {
+        match self.posting {
+            Posting::Open { .. } => self.posted.len() < self.steps.borrow().cards(),
+            Posting::Over => false,
+        }
+    }
+
     pub(super) fn hold(&mut self) {
         self.next = None;
     }
@@ -160,7 +167,6 @@ impl Cards {
         let until = self.ended.unwrap_or_else(Instant::now);
         ProgressText::Card {
             title: card.title(until.duration_since(self.started)),
-            draw: self.draws,
             card: card.clone(),
         }
     }
@@ -247,6 +253,16 @@ impl Cards {
             .slack
             .paused_until("chat.update")
             .unwrap_or(self.last + CLOCK_EVERY);
+    }
+
+    pub(super) async fn remove(self, slack: &SlackReplier) {
+        for posted in &self.posted {
+            match within(CALL_DEADLINE, slack.delete(&posted.message)).await {
+                Ok(Ok(())) => rendered("removed", None),
+                Ok(Err(error)) => rendered("error", Some(error.category())),
+                Err(_elapsed) => rendered("error", Some("deadline")),
+            }
+        }
     }
 
     pub(super) async fn finish(mut self, surface: Surface<'_>, ending: Phase) -> u32 {

@@ -17,14 +17,14 @@ word budget, or `docs/` holds more than seven Markdown files. A Markdown-only ch
 
 ## Provider contract or host
 
-Each probe under `examples/providers/` is its own Cargo workspace. Root commands don't reach it, nor
+The providers under `examples/providers/` share one Cargo workspace. Root commands don't reach it, nor
 does the root `[patch]` of `tracing-core`. Never edit a checked `.wasm`: rebuild it with its
 `build.sh`, pinned by `rust-toolchain.toml` and `ci/toolchain.env`;
-[`wit-package.yml`](../.github/workflows/wit-package.yml) rebuilds each one and fails on a changed
-byte. WIT mirrors stay byte-identical (the `wit_mirror` and `host` tests list them), and a changed
-contract takes a new package version.
+[`wit-package.yml`](../.github/workflows/wit-package.yml) fails on a changed byte. Git holds neither
+gateway provider, since it can't merge them. WIT mirrors stay byte-identical (the `wit_mirror` and
+`host` tests list them), and a changed contract takes a new package version.
 
-The `gh`, JSONPlaceholder and memory-chat providers live in their own repositories;
+The `gh`, JSONPlaceholder and follow providers live in their own repositories;
 `ci/fetch-external-provider-components.sh examples/providers` installs the pinned releases core
 tests read. After a fixture bump a fresh worktree holds stale copies: refetch before bisecting.
 

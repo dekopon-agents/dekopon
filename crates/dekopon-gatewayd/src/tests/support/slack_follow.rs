@@ -9,7 +9,6 @@ pub(crate) fn follow_home(message: &InboundMessage) -> crate::follow::FollowHome
 
 pub(crate) struct SlackFollowFixture {
     pub(crate) directory: tempfile::TempDir,
-    pub(crate) journal: Arc<crate::journal::Journal>,
     pub(crate) routes: Arc<RoutingTable>,
     pub(crate) generation: crate::gateway::CurrentGeneration,
     pub(crate) table: Arc<crate::follow::FollowTable>,
@@ -36,14 +35,6 @@ impl SlackFollowFixture {
         let config = resolved(directory.path(), &doc).await;
         let routes =
             Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-        let journal = Arc::new(
-            crate::journal::Journal::open(
-                &directory.path().join("journal"),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
         let store = durable_store(directory.path());
         let table = Arc::new(crate::follow::FollowTable::restored(
             Some(Arc::clone(&store)),
@@ -62,7 +53,6 @@ impl SlackFollowFixture {
         generation.set_follow(Some(Arc::clone(&table)));
         Self {
             directory,
-            journal,
             store,
             routes,
             generation,

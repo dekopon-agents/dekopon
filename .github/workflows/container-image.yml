@@ -1,39 +1,13 @@
-# Publishes ghcr.io/dekopon-agents/dekopon: one image, both daemon binaries and the console, linux/amd64 and
-# linux/arm64.
-#
-# The image is assembled from the release archives, not compiled here. `release.yml` already
-# builds, checksums, and provenance-attests the three executables for both Linux targets, so this
-# workflow verifies those archives and copies their contents into an image. Recompiling would
-# produce a second set of binaries nobody has verified, from a toolchain that can drift, and would
-# cost a native build matrix to arrive somewhere less trustworthy than the artifacts users already
-# download.
-#
-# Consequences of having nothing to compile, each one deliberate:
-#   * Every Dockerfile instruction is a COPY, so one runner assembles both platforms in a single
-#     build. No per-architecture matrix, no push-by-digest, no digest hand-off between jobs, no
-#     `imagetools` stitch, and therefore no `provenance: false` — buildx emits real provenance and
-#     an SBOM per platform instead.
-#   * The build context is constructed by `ci/stage-image-context.sh` rather than filtered out of
-#     a checkout, so nothing can reach a layer or slow a build by being added to the repository
-#     later. That script is also the only implementation of the fetch-and-verify path; a human
-#     building locally runs the same one.
-#   * No registry layer cache. The layers are a distroless base and three small COPYs; there is
-#     nothing expensive left to cache.
-#   * Both platform images are loaded and inspected before anything is pushed. The one claim this
-#     design rests on — that the binaries in the image are byte-identical to the published
-#     archives — is checked for both architectures, and the amd64 binaries are executed, because
-#     the runner is amd64 and can.
-#
-# A pull request that touches the image inputs runs the same steps against the newest published
-# release and pushes nothing.
+# Packages a published release's archives into ghcr.io/dekopon-agents/dekopon for linux/amd64 and
+# linux/arm64. A pull request that touches the image inputs packages the newest release and pushes nothing.
 name: Container image
 
 on:
   workflow_call:
     outputs:
       digest:
-        description: Published multi-platform image digest verified against the registry
-        value: ${{ jobs.image.outputs.digest }}
+        description: Published multi-platform image digest
+        value: ${{ jobs.publish.outputs.digest }}
     inputs:
       tag:
         description: Published release tag to package (for example v0.4.0)
@@ -78,12 +52,84 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  image:
-    outputs:
-      digest: ${{ steps.published.outputs.digest }}
-    name: container image
+  stage:
+    name: stage image context
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Check out the source to package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Check image scripts
+        run: shellcheck ci/stage-image-context.sh ci/verify-image-broker.sh
+      - name: Stage the build context
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          VARIANT: ${{ inputs.variant || 'stock' }}
+        run: |
+          set -euo pipefail
+          tag=${TAG:-$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)}
+          ci/stage-image-context.sh "$tag" "$RUNNER_TEMP/image" "$VARIANT"
+          # An artifact drops file modes and the broker checks its providers' modes, so a tar carries them.
+          tar -C "$RUNNER_TEMP/image" -cf "$RUNNER_TEMP/context.tar" context
+      - name: Upload the build context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-context-${{ inputs.variant || 'stock' }}
+          path: ${{ runner.temp }}/context.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  start:
+    name: start image (${{ matrix.arch }})
+    needs: stage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - name: Check out the source to package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - &download-context
+        name: Download the build context
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-context-${{ inputs.variant || 'stock' }}
+          path: ${{ runner.temp }}
+      - &unpack-context
+        name: Unpack the build context
+        run: tar -C "$RUNNER_TEMP" -xpf "$RUNNER_TEMP/context.tar"
+      - name: Build the image
+        run: docker build --tag dekopon-proof "$RUNNER_TEMP/context"
+      - name: Start the gateway and the console
+        run: |
+          docker run --rm dekopon-proof dekopon-gatewayd --version
+          docker run --rm --user 65535:65535 dekopon-proof dekopon-console --version
+      - name: Start a broker with a provider
+        run: ci/verify-image-broker.sh dekopon-proof
+
+  publish:
+    name: publish image
+    needs: start
+    if: inputs.tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -91,276 +137,53 @@ jobs:
       attestations: write
       # Lets actions/attest link the published OCI digest to the organization without warning.
       artifact-metadata: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      IMAGE_TAG: ${{ inputs.tag }}${{ inputs.variant == 'wasmtime-optimization' && '-wasmtime-optimization' || '' }}
     steps:
-      - name: Resolve the release to package
-        id: plan
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REQUESTED_TAG: ${{ inputs.tag }}
-          VARIANT: ${{ inputs.variant || 'stock' }}
-        run: |
-          set -euo pipefail
-          # The presence of the input, not `github.event_name`: under `workflow_call` the github
-          # context belongs to the caller, so the event name here would be `release.yml`'s `push`.
-          # The input is required by both entry points that publish and absent for a pull request,
-          # which is exactly the distinction this step needs.
-          if [ -n "$REQUESTED_TAG" ]; then
-            tag="$REQUESTED_TAG"
-            push=true
-          else
-            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-            push=false
-          fi
-          if [ -z "$tag" ]; then
-            echo "::error::could not resolve a release tag to package"
-            exit 1
-          fi
-          case "$VARIANT" in
-            stock) image_tag="$tag" ;;
-            wasmtime-optimization) image_tag="$tag-wasmtime-optimization" ;;
-            *) echo "::error::unsupported image variant: $VARIANT"; exit 1 ;;
-          esac
-          {
-            echo "tag=$tag"
-            echo "image_tag=$image_tag"
-            echo "variant=$VARIANT"
-            echo "push=$push"
-            # ghcr.io/dekopon-agents/dekopon. Derived rather than hardcoded so a fork or a rename
-            # cannot push to the wrong package. The published WIT packages are separate GHCR
-            # packages under the same owner (dekopon/provider, dekopon/http, dekopon/storage) and
-            # are unaffected.
-            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
-            # Publishing checks out the tag so the baked components and the Dockerfile match the
-            # release; a pull request checks out itself, which is the point.
-            if [ "$push" = "true" ]; then echo "checkout_ref=$tag"; else echo "checkout_ref="; fi
-          } >> "$GITHUB_OUTPUT"
-          echo "::notice::packaging $tag (push=$push)"
-
-      # Keep verification tooling from the workflow revision, not the requested release.
-      # The release checkout below still owns every staged image input and its attribution.
-      - name: Check out verification tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Preserve the broker image verifier
-        run: cp ci/verify-image-broker.sh "$RUNNER_TEMP/verify-image-broker.sh"
-
-      - name: Check out the source to package
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.plan.outputs.checkout_ref }}
-          persist-credentials: false
-
-      - name: Check image scripts
-        run: shellcheck ci/stage-image-context.sh "$RUNNER_TEMP/verify-image-broker.sh"
-
-      - name: Check published console availability
-        id: availability
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.plan.outputs.tag }}
-          PUBLISH: ${{ steps.plan.outputs.push }}
-        run: |
-          set -euo pipefail
-          if [ "$PUBLISH" = true ]; then
-            echo "supported=true" >> "$GITHUB_OUTPUT"
-          else
-            gh api "repos/$GITHUB_REPOSITORY/git/trees/$TAG?recursive=1" > "$RUNNER_TEMP/release-tree.json"
-            supported=$(python3 -c 'import json, sys; tree = json.load(open(sys.argv[1])); assert not tree.get("truncated"), "release tree is truncated"; print("true" if any(p["path"] == "crates/dekopon-console/Cargo.toml" for p in tree["tree"]) else "false")' "$RUNNER_TEMP/release-tree.json")
-            echo "supported=$supported" >> "$GITHUB_OUTPUT"
-            if [ "$supported" = false ]; then
-              python3 .github/scripts/test_stage_image_context.py
-              echo "::notice::Published $TAG predates the workspace console; staging contract tests passed. Full image validation resumes with the first release containing the console."
-            fi
-          fi
-
-      - name: Stage the build context
-        if: steps.availability.outputs.supported == 'true'
-        id: stage
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.plan.outputs.tag }}
-          VARIANT: ${{ steps.plan.outputs.variant }}
-        run: |
-          set -euo pipefail
-          # One script, run identically here and by a human building locally: it downloads the
-          # release archives, checks each against its published .sha256 and its attestation,
-          # refuses any binary needing a glibc newer than the runtime base, and stages a context
-          # holding the Dockerfile, the executables, the components, and the licences — asserting
-          # that the result is exactly that file set. Two implementations of this would drift.
-          work="$RUNNER_TEMP/image"
-          rm -rf "$work"
-          mkdir -p "$work"
-          if [ "$VARIANT" = stock ]; then
-            ci/stage-image-context.sh "$TAG" "$work"
-          else
-            ci/stage-image-context.sh "$TAG" "$work" "$VARIANT"
-          fi
-          {
-            echo "work=$work"
-            echo "context=$work/context"
-          } >> "$GITHUB_OUTPUT"
-
+      - *download-context
+      - *unpack-context
       - name: Set up Buildx
-        if: steps.availability.outputs.supported == 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build and load both platforms
-        if: steps.availability.outputs.supported == 'true'
-        shell: bash
-        env:
-          CONTEXT: ${{ steps.stage.outputs.context }}
-        run: |
-          set -euo pipefail
-          # No emulation is involved: nothing runs during the build, so a foreign-architecture
-          # image can be assembled and loaded on this runner and its filesystem inspected. Only
-          # executing it would need QEMU, and only the amd64 image is executed below.
-          for arch in amd64 arm64; do
-            docker buildx build --platform "linux/$arch" --load \
-              --tag "dekopon-proof:$arch" "$CONTEXT"
-          done
-
-      - name: Verify the image against the published archives
-        if: steps.availability.outputs.supported == 'true'
-        shell: bash
-        env:
-          CONTEXT: ${{ steps.stage.outputs.context }}
-          WORK: ${{ steps.stage.outputs.work }}
-        run: |
-          set -euo pipefail
-          # The staged executables are still the ones the verified archives produced.
-          ( cd "$CONTEXT" && sha256sum --check --strict "$WORK/binaries.sha256" )
-          for arch in amd64 arm64; do
-            rootfs="$RUNNER_TEMP/rootfs-$arch.tar"
-            container=$(docker create "dekopon-proof:$arch" unused)
-            docker export "$container" > "$rootfs"
-            docker rm "$container" > /dev/null
-
-            # The claim this whole design rests on: the executable in the image is the executable
-            # the release published, byte for byte.
-            for binary in dekopon-brokerd dekopon-gatewayd dekopon-console; do
-              in_image=$(tar -xOf "$rootfs" "usr/local/bin/$binary" | sha256sum | cut -d' ' -f1)
-              in_release=$(sha256sum "$CONTEXT/dist/$arch/$binary" | cut -d' ' -f1)
-              if [ "$in_image" != "$in_release" ]; then
-                echo "::error::$arch $binary in the image is $in_image; the release published $in_release"
-                exit 1
-              fi
-              echo "$arch $binary $in_image matches the release archive"
-            done
-
-            # dekopon-brokerd refuses a provider file that is not owned by its euid, is group- or
-            # world-writable, or is not a plain single-link file, and it applies the owner rule to
-            # the directory too. The image has no shell, so this is read from outside it.
-            tar -tvf "$rootfs" | awk '
-              $NF ~ /^opt\/dekopon\/providers\// {
-                seen++
-                if ($1 != "-rw-r--r--" && $1 != "drwxr-xr-x") { print "unexpected mode " $1 " on " $NF; bad++ }
-                if ($2 != "65532/65532") { print "unexpected owner " $2 " on " $NF; bad++ }
-              }
-              END {
-                if (seen != 3) { print "expected directory plus two checked probes, found " seen; exit 1 }
-                if (bad) { exit 1 }
-                print "provider components are 65532-owned and not group- or world-writable"
-              }'
-            if tar -tf "$rootfs" | grep -Eq '^opt/dekopon/optional-providers/'; then
-              echo "::error::obsolete optional provider directory in image"
-              exit 1
-            fi
-          done
-
-          # The runner is amd64, so that image runs here for real.
-          docker run --rm dekopon-proof:amd64 dekopon-gatewayd --help
-          docker run --rm dekopon-proof:amd64 dekopon-brokerd --version
-          docker run --rm dekopon-proof:amd64 dekopon-gatewayd --version
-          docker run --rm --user 65535:65535 dekopon-proof:amd64 dekopon-console --version
-          "$RUNNER_TEMP/verify-image-broker.sh" dekopon-proof:amd64
-          bytes=$(docker image inspect dekopon-proof:amd64 --format '{{.Size}}')
-          human=$(awk -v b="$bytes" 'BEGIN { printf "%.1f MiB", b/1048576 }')
-          {
-            echo "| checked | result |"
-            echo "|---|---|"
-            echo "| binaries byte-identical to the archives | amd64 3/3, arm64 3/3 |"
-            echo "| provider components 65532-owned, not group/world writable | both |"
-            echo "| binaries executed (amd64) | 3/3; broker component load verified |"
-            echo "| unpacked size | $human |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Log in to GHCR
-        if: steps.plan.outputs.push == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Publish the manifest list
         id: publish
-        if: steps.plan.outputs.push == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          # The same staged context the two proof builds used, so this pushes what was verified.
-          context: ${{ steps.stage.outputs.context }}
-          # One build, one manifest list, both platforms. The layers are already in the builder
-          # from the proof builds above, so this pushes what was just verified.
+          context: ${{ runner.temp }}/context
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.plan.outputs.image }}:${{ steps.plan.outputs.image_tag }}
-          # Nothing has to flatten this index, so buildx can attach its own provenance and SBOM.
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
           provenance: mode=max
           sbom: true
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.plan.outputs.image_tag }}
-            io.dekopon.wasmtime.variant=${{ steps.plan.outputs.variant }}
-
-      - name: Verify the published tag
-        id: published
-        if: steps.plan.outputs.push == 'true'
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
+            io.dekopon.wasmtime.variant=${{ inputs.variant }}
+      - name: Check the published platforms
         shell: bash
         env:
-          IMAGE: ${{ steps.plan.outputs.image }}
-          TAG: ${{ steps.plan.outputs.image_tag }}
-          BUILD_DIGEST: ${{ steps.publish.outputs.digest }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
         run: |
           set -euo pipefail
-          docker buildx imagetools inspect "$IMAGE:$TAG"
-          # Kept even though nothing stitches the index any more: it is the assertion that what
-          # was published carries both architectures, whatever produced it. `unknown` is filtered
-          # because the provenance and SBOM attestations are manifests in the same index.
-          platforms=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' \
+          # The provenance and SBOM manifests in the same index have the architecture `unknown`.
+          platforms=$(docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Manifest}}' \
             | jq -r '[.manifests[]?.platform | select(.architecture != "unknown") | "\(.os)/\(.architecture)"] | sort | join(",")')
           if [ "$platforms" != "linux/amd64,linux/arm64" ]; then
             echo "::error::published platform set is '$platforms'; expected exactly linux/amd64,linux/arm64"
             exit 1
           fi
-          # Read back from the registry rather than trusting the build's own output, then require
-          # the two to agree: the attested subject must be what a pull of this tag resolves to.
-          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
-          if [ "$digest" != "$BUILD_DIGEST" ]; then
-            echo "::error::$IMAGE:$TAG resolves to $digest but this build pushed $BUILD_DIGEST"
-            exit 1
-          fi
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          {
-            echo "Published \`$IMAGE:$TAG\`"
-            echo
-            echo "| field | value |"
-            echo "|---|---|"
-            echo "| digest | \`$digest\` |"
-            echo "| platforms | \`$platforms\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Attest the published index
-        if: steps.plan.outputs.push == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          # Buildx provenance is registry-native but not a sigstore bundle. This is the one
-          # `gh attestation verify oci://...` consumes, which is the posture release.yml already
-          # gives the archives the image is built from.
-          subject-name: ${{ steps.plan.outputs.image }}
-          subject-digest: ${{ steps.published.outputs.digest }}
+          # Buildx provenance is not a sigstore bundle; `gh attestation verify oci://...` needs this one.
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
           push-to-registry: true

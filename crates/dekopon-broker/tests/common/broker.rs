@@ -1,6 +1,6 @@
 use dekopon_broker::{
-    Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet, IdentityDirectory,
-    InvocationRequest, PolicyEngine,
+    Broker, BrokerLimits, ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest,
+    PolicyEngine,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints};
@@ -27,7 +27,6 @@ pub(crate) fn constraint_set(capability_id: &str) -> (CapabilityId, ConstraintSe
         capability(capability_id),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider: provider(),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,

@@ -1,9 +1,8 @@
 use std::{io::IsTerminal as _, time::Duration};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use dekopon_agent::prompt::{ConversationTurn, History};
 use dekopon_broker_protocol::{BrokerClient, FrameLimits};
-use dekopon_process::Limits;
+use dekopon_process::{CancelSignal, Limits};
 use dekopon_protocol::{Agent, AgentKind, AgentSpec, ApiVersion, ObjectMeta};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, CommandRun,
@@ -20,9 +19,17 @@ use super::{Action, RunningTurn, TerminalGuard, dispatch, drive_event_loop, on_k
 use crate::{
     app::{App, Mode, Pane},
     profile::OperatorProfile,
-    record::{CallOutcome, CapabilityCall, RecordingInvoker, Sequence, SessionEvent},
     session::{ConsoleOptions, StopFlag},
 };
+
+dekopon_test_support::script_worker!();
+
+fn stoppable() -> (StopFlag, CancelSignal) {
+    let stop = StopFlag::default();
+    let (handle, signal) = CancelSignal::pair();
+    stop.bind_broker(handle);
+    (stop, signal)
+}
 
 fn press(code: KeyCode) -> KeyEvent {
     KeyEvent {
@@ -53,7 +60,6 @@ fn console() -> App {
         vec![agent],
         "drn:slack:user:t0123abc:u9xyz".to_owned(),
         "/run/dekopon/broker.sock".to_owned(),
-        "/config/dekopon/chatgpt-auth.console.json".to_owned(),
     )
 }
 
@@ -92,10 +98,6 @@ fn terminal_guard_restores_after_normal_exit_and_panic_when_run_under_a_pty() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the existing end-to-end witness keeps setup, operation and assertions together"
-)]
 fn cancelled_running_event_loop_restores_pty_after_join() {
     use std::{
         io::{Read as _, Write as _},
@@ -112,32 +114,29 @@ fn cancelled_running_event_loop_restores_pty_after_join() {
             let (guard, mut terminal) = TerminalGuard::enter().unwrap();
             let mut app = console();
             app.busy = true;
-            app.transcript.open("in flight".into());
             let mut options = ConsoleOptions::new(
                 "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
-                "unused".into(),
                 dekopon_test_support::shell_threads(),
             );
-            let mut history = History::new(options.history_limits);
             let stop = StopFlag::default();
             let mut keys = crossterm::event::EventStream::new();
             let (sender, receiver) = crate::session::session_channel();
             let finished = Arc::new(AtomicBool::new(false));
             let done = Arc::clone(&finished);
-            let probe = stop.clone();
+            let (cancel, signal) = CancelSignal::pair();
+            stop.bind_broker(cancel);
             let handle = tokio::spawn(async move {
-                while !probe.is_requested() {
+                while !signal.is_cancelled() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 done.store(true, Ordering::SeqCst);
                 eprintln!("CANCEL_HANDLED");
                 drop(sender);
-                Ok(History::default())
+                Ok(())
             });
             let mut running = Some(RunningTurn {
                 events: receiver,
                 handle,
-                shell: false,
             });
             let dir = tempfile::tempdir().unwrap();
             let client = BrokerClient::new(
@@ -153,7 +152,6 @@ fn cancelled_running_event_loop_restores_pty_after_join() {
                 &mut options,
                 &mut keys,
                 &mut running,
-                &mut history,
                 &stop,
             )
             .await
@@ -163,7 +161,6 @@ fn cancelled_running_event_loop_restores_pty_after_join() {
                 "cancelled work was not joined"
             );
             assert!(running.is_none());
-            assert!(app.transcript.turns()[0].stop_requested);
             drop(guard);
             assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
             eprintln!("PTY_RESTORED");
@@ -318,9 +315,9 @@ fn composing_preserves_a_refused_shell_line_without_an_agent() {
 }
 
 #[test]
-fn escape_while_composing_discards_rather_than_stopping_a_turn() {
+fn escape_while_composing_discards_rather_than_stopping_a_command() {
     let mut app = console();
-    let stop = StopFlag::default();
+    let (stop, signal) = stoppable();
     app.pane = Pane::Shell;
     app.mode = Mode::Composing;
     app.composer = "half a thought".to_owned();
@@ -329,27 +326,15 @@ fn escape_while_composing_discards_rather_than_stopping_a_turn() {
     assert_eq!(app.mode, Mode::Browsing);
     assert!(app.composer.is_empty());
     assert!(
-        !stop.is_requested(),
-        "leaving the composer must not stop the running turn"
+        !signal.is_cancelled(),
+        "leaving the composer must not stop the running command"
     );
-}
-
-#[test]
-fn escape_while_browsing_stops_a_running_turn() {
-    let mut app = console();
-    let stop = StopFlag::default();
-    app.busy = true;
-    app.transcript.open("ask".to_owned());
-
-    on_key(&mut app, press(KeyCode::Esc), &stop);
-    assert!(stop.is_requested());
-    assert!(app.transcript.turns()[0].stop_requested);
 }
 
 struct BlockingCommands {
     started: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,
-    stop: StopFlag,
+    stop: CancelSignal,
     accepted: Arc<AtomicUsize>,
 }
 
@@ -367,7 +352,6 @@ impl BlockingCommands {
             capability: format!("probe.{}", argv.first()?),
             input: json!({}),
             secret_use: None,
-            report: None,
         }))
     }
 }
@@ -434,7 +418,7 @@ impl CapabilityInvoker for BlockingCommands {
         _tree: &dekopon_process::TreeContext,
     ) -> CapabilityCallResult {
         let capability = proposal.capability;
-        if self.stop.is_requested() {
+        if self.stop.is_cancelled() {
             return CapabilityCallResult::Denied {
                 reason: "session-cancelled".into(),
             };
@@ -456,28 +440,25 @@ impl CapabilityInvoker for BlockingCommands {
 fn esc_during_an_accepted_command_prevents_the_next_broker_effect() {
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    let (events_tx, mut events_rx) = crate::session::session_channel();
     let accepted = Arc::new(AtomicUsize::new(0));
-    let stop = StopFlag::default();
+    let (stop, signal) = stoppable();
     let commands = BlockingCommands {
         started: started_tx,
         release: Mutex::new(release_rx),
-        stop: stop.clone(),
+        stop: signal.clone(),
         accepted: Arc::clone(&accepted),
     };
     let task = std::thread::spawn(move || {
-        let invoker = RecordingInvoker::new(commands, events_tx, Sequence::default());
         Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
-            .run("probe first; probe second", &invoker)
+            .run("probe first; probe second", &commands)
     });
     started_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("first command reached broker seam");
     let mut app = console();
     app.busy = true;
-    app.transcript.open("run two commands".into());
     on_key(&mut app, press(KeyCode::Esc), &stop);
-    assert!(stop.is_requested());
+    assert!(signal.is_cancelled());
     release_tx.send(()).unwrap();
     let result = task.join().unwrap();
     assert_eq!(
@@ -485,90 +466,25 @@ fn esc_during_an_accepted_command_prevents_the_next_broker_effect() {
         1,
         "second effect must not reach broker after stop: {result:?}"
     );
-    app.on_session_event(SessionEvent::ScriptStarted {
-        sequence: 0,
-        script: "probe first; probe second".into(),
-    });
-    while let Ok(event) = events_rx.try_recv() {
-        app.on_session_event(event);
-    }
-    assert!(app.transcript.turns()[0].stop_requested);
-    let calls = app.calls();
-    assert_eq!(
-        calls.len(),
-        2,
-        "the refused second proposal remains observable"
-    );
-    assert!(matches!(
-        app.call_at(calls[0]).unwrap().outcome,
-        CallOutcome::Succeeded
-    ));
-    assert!(matches!(
-        app.call_at(calls[1]).unwrap().outcome,
-        CallOutcome::Denied(_)
-    ));
-}
-
-#[test]
-fn cancellation_does_not_erase_an_effect_the_broker_already_accepted() {
-    let mut app = console();
-    app.busy = true;
-    app.transcript.open("perform action".into());
-    let stop = StopFlag::default();
-    let (handle, signal) = dekopon_process::CancelSignal::pair();
-    stop.bind_broker(handle);
-    on_key(&mut app, press(KeyCode::Esc), &stop);
-    assert!(signal.is_cancelled(), "Esc reaches the broker leg");
-    app.on_session_event(SessionEvent::ScriptStarted {
-        sequence: 0,
-        script: "probe action".into(),
-    });
-    app.on_session_event(SessionEvent::Capability(Box::new(CapabilityCall {
-        sequence: 1,
-        capability: "probe.action".into(),
-        input: json!({}),
-        outcome: CallOutcome::Succeeded,
-        elapsed: Duration::from_millis(5),
-    })));
-    assert!(app.transcript.turns()[0].stop_requested);
-    assert!(
-        matches!(
-            app.transcript.turns()[0].scripts[0].calls[0].outcome,
-            CallOutcome::Succeeded
-        ),
-        "accepted effects are still visible after a stop request"
-    );
 }
 
 #[tokio::test]
-async fn switching_profiles_clears_the_model_replay_and_visible_history() {
+async fn switching_profiles_clears_the_visible_history() {
     let first = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
     let second = "drn:slack:user:t0123abc:u8xyz".parse().unwrap();
-    let mut options = ConsoleOptions::new(
-        first,
-        "test-model".into(),
-        dekopon_test_support::shell_threads(),
-    );
+    let mut options = ConsoleOptions::new(first, dekopon_test_support::shell_threads());
     options.profiles.push(OperatorProfile {
         name: "second".into(),
         agent: "other".parse().unwrap(),
         subject: second,
-        model: None,
-        max_steps: None,
         max_capability_calls: None,
     });
-    let mut history = History::new(options.history_limits);
-    history.record(ConversationTurn::completed(
-        "first profile secret",
-        "answer",
-    ));
     let mut app = console();
     let mut other = app.agents[0].clone();
     other.metadata.name = "other".into();
     app.agents.push(other);
     app.selected_agent = 1;
     app.profile = Some("first".into());
-    app.transcript.open("first profile secret".into());
     app.start_shell("first profile shell".into());
     app.fail_shell(crate::ErrorReport::from_message(
         "run shell command",
@@ -589,19 +505,11 @@ async fn switching_profiles_clears_the_model_replay_and_visible_history() {
         &client,
         &mut options,
         &mut running,
-        &mut history,
         &StopFlag::default(),
     )
     .await;
     assert_eq!(app.profile.as_deref(), Some("second"));
     assert_eq!(app.subject, "drn:slack:user:t0123abc:u8xyz");
-    assert_eq!(app.model_source, crate::session::ModelSource::Default);
-    assert_eq!(app.model, crate::session::DEFAULT_MODEL);
-    assert!(
-        history.is_empty(),
-        "new profile must not replay the old subject's turns"
-    );
-    assert!(app.transcript.turns().is_empty());
     assert!(app.shell_history.is_empty());
     assert!(
         app.session.is_none(),
@@ -610,12 +518,12 @@ async fn switching_profiles_clears_the_model_replay_and_visible_history() {
 }
 
 #[test]
-fn escape_stops_a_manual_shell_command_without_an_open_model_turn() {
+fn escape_stops_a_running_command() {
     let mut app = console();
-    let stop = StopFlag::default();
+    let (stop, signal) = stoppable();
     app.busy = true;
     on_key(&mut app, press(KeyCode::Esc), &stop);
-    assert!(stop.is_requested());
+    assert!(signal.is_cancelled());
     assert!(
         app.notice
             .as_ref()
@@ -626,9 +534,9 @@ fn escape_stops_a_manual_shell_command_without_an_open_model_turn() {
 #[test]
 fn escape_with_nothing_running_requests_nothing() {
     let mut app = console();
-    let stop = StopFlag::default();
+    let (stop, signal) = stoppable();
     on_key(&mut app, press(KeyCode::Esc), &stop);
-    assert!(!stop.is_requested());
+    assert!(!signal.is_cancelled());
 }
 
 #[test]
@@ -655,23 +563,18 @@ fn composing_is_only_offered_where_there_is_something_to_type_into() {
 }
 
 #[tokio::test]
-async fn profile_switches_preserve_cli_override_and_update_model_provenance() {
-    use crate::session::{DEFAULT_MODEL, ModelSource};
+async fn the_call_bound_comes_from_the_command_line_then_the_profile_then_the_shell() {
+    let mut app = console();
     let mut options = ConsoleOptions::new(
-        "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
-        DEFAULT_MODEL.into(),
+        app.subject.parse().unwrap(),
         dekopon_test_support::shell_threads(),
     );
     options.profiles.push(OperatorProfile {
         name: "authored".into(),
-        agent: "reviewer".parse().unwrap(),
+        agent: app.agents[0].metadata.name.parse().unwrap(),
         subject: options.subject.clone(),
-        model: Some("profile-model".into()),
-        max_steps: None,
         max_capability_calls: None,
     });
-    let mut app = console();
-    options.profiles[0].agent = app.agents[0].metadata.name.parse().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let client = BrokerClient::new(
         directory.path().join("absent.sock"),
@@ -679,46 +582,23 @@ async fn profile_switches_preserve_cli_override_and_update_model_provenance() {
         FrameLimits::default(),
     )
     .unwrap();
-    let mut history = History::new(options.history_limits);
-    let mut running = None;
-    for (cli, profile, expected, source) in [
-        (
-            Some("cli-model"),
-            Some("profile-model"),
-            "cli-model",
-            ModelSource::CliOverride,
-        ),
-        (
-            Some("cli-model"),
-            Some("other-profile-model"),
-            "cli-model",
-            ModelSource::CliOverride,
-        ),
-        (
-            None,
-            Some("other-profile-model"),
-            "other-profile-model",
-            ModelSource::Profile,
-        ),
-        (None, None, DEFAULT_MODEL, ModelSource::Default),
+    for (cli, profile, expected) in [
+        (Some(3), Some(5), 3),
+        (None, Some(5), 5),
+        (None, None, Limits::default().max_capability_calls),
     ] {
-        options.model_override = cli.map(str::to_owned);
-        options.profiles[0].model = profile.map(str::to_owned);
+        options.calls_override = cli;
+        options.profiles[0].max_capability_calls = profile;
         dispatch(
             &mut app,
             Action::Enter,
             &client,
             &mut options,
-            &mut running,
-            &mut history,
+            &mut None,
             &StopFlag::default(),
         )
         .await;
-        assert_eq!((app.model.as_str(), app.model_source), (expected, source));
-        assert_eq!(
-            (options.model.as_str(), options.model_source),
-            (expected, source)
-        );
+        assert_eq!(options.shell_limits.max_capability_calls, expected);
     }
 }
 
@@ -753,7 +633,7 @@ fn shell_paging_works_while_composing_and_tab_remains_reachable() {
 #[test]
 fn busy_shell_refuses_second_submission_and_escape_requests_stop_while_typing() {
     let mut app = console();
-    let stop = StopFlag::default();
+    let (stop, signal) = stoppable();
     app.pane = Pane::Shell;
     app.mode = Mode::Composing;
     app.start_shell("first".into());
@@ -762,7 +642,7 @@ fn busy_shell_refuses_second_submission_and_escape_requests_stop_while_typing() 
     assert_eq!(app.shell_history.len(), 1);
     assert_eq!(app.composer, "second");
     on_key(&mut app, press(KeyCode::Esc), &stop);
-    assert!(stop.is_requested());
+    assert!(signal.is_cancelled());
     assert_eq!(app.mode, Mode::Composing);
 }
 
@@ -816,17 +696,14 @@ fn empty_surface_frame() -> Value {
 async fn hop(app: &mut App, client: &BrokerClient) {
     let mut options = ConsoleOptions::new(
         app.subject.parse().unwrap(),
-        "test-model".into(),
         dekopon_test_support::shell_threads(),
     );
-    let mut history = History::new(options.history_limits);
     dispatch(
         app,
         Action::Enter,
         client,
         &mut options,
         &mut None,
-        &mut history,
         &StopFlag::default(),
     )
     .await;
@@ -962,117 +839,6 @@ async fn an_empty_surface_says_what_the_broker_accepted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn smoke_record_uses_existing_frame_and_binds_invocation() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = directory.path().join("b.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let client = BrokerClient::new(
-        &path,
-        rustix::process::geteuid().as_raw(),
-        FrameLimits::default(),
-    )
-    .unwrap();
-    let response = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for _ in 0..2 {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = dekopon_broker_protocol::DescriptorStream::new(stream);
-            let (request, _) = stream
-                .read_frame::<Value>(FrameLimits::default())
-                .await
-                .unwrap();
-            stream
-                .write_frame(&refusal_frame(), &[], FrameLimits::default())
-                .await
-                .unwrap();
-            requests.push(request);
-        }
-        requests
-    });
-    let result = crate::session::smoke_record(
-        &client,
-        "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
-        "ville-github".parse().unwrap(),
-        "marker".into(),
-    )
-    .await;
-    assert!(result.is_err());
-    let second = crate::session::smoke_record(
-        &client,
-        "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
-        "ville-github".parse().unwrap(),
-        "second".into(),
-    )
-    .await;
-    assert!(second.is_err());
-    let requests = response.await.unwrap();
-    for request in &requests {
-        let wire = request["request"].to_string();
-        assert!(wire.contains("recordDeliveredTurn"), "{wire}");
-        assert!(wire.contains("console-smoke"), "{wire}");
-        assert_eq!(
-            request["request"]["attestation"]["invocation"],
-            request["request"]["turn"]["id"]
-        );
-    }
-    let turn = |index: usize| &requests[index]["request"]["turn"];
-    assert_eq!(turn(0)["user"], "marker");
-    assert_eq!(turn(1)["user"], "second");
-    assert_ne!(turn(0)["id"], turn(1)["id"]);
-    assert_eq!(
-        turn(0)["delivery"]["bootNonce"],
-        turn(1)["delivery"]["bootNonce"]
-    );
-    assert_ne!(turn(0)["traceParent"], turn(1)["traceParent"]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn smoke_record_without_flag_is_local_refusal() {
-    let (_directory, client) = fake_broker(vec![empty_surface_frame()]);
-    let mut app = console();
-    let leg = crate::session::open_agent(
-        client.clone(),
-        app.subject.parse().unwrap(),
-        "ville-github".parse().unwrap(),
-        None,
-    )
-    .await
-    .unwrap();
-    app.enter(crate::session::AgentSession::new(
-        "ville-github".parse().unwrap(),
-        leg,
-        dekopon_agent::prompt::HistoryLimits::default(),
-    ));
-    let mut options = ConsoleOptions::new(
-        app.subject.parse().unwrap(),
-        "test-model".into(),
-        dekopon_test_support::shell_threads(),
-    );
-    let mut history = History::new(options.history_limits);
-    dispatch(
-        &mut app,
-        Action::Shell(":smoke record 'marker'".into()),
-        &client,
-        &mut options,
-        &mut None,
-        &mut history,
-        &StopFlag::default(),
-    )
-    .await;
-    assert!(
-        app.notice
-            .as_ref()
-            .unwrap()
-            .text
-            .contains("--smoke-conversation")
-    );
-    assert!(app.shell_history.is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refused_shell_command_is_written_in_full_into_the_transcript() {
     let (_directory, client) = fake_broker(vec![empty_surface_frame(), refusal_frame()]);
     let mut app = console();
@@ -1087,24 +853,20 @@ async fn a_refused_shell_command_is_written_in_full_into_the_transcript() {
     app.enter(crate::session::AgentSession::new(
         "ville-github".parse().unwrap(),
         leg,
-        dekopon_agent::prompt::HistoryLimits::default(),
     ));
     app.assets = Some(std::sync::Arc::new(
         crate::session::assets::ConsoleAssets::default(),
     ));
     let mut options = ConsoleOptions::new(
         app.subject.parse().unwrap(),
-        "test-model".into(),
         dekopon_test_support::shell_threads(),
     );
-    let mut history = History::new(options.history_limits);
     dispatch(
         &mut app,
         Action::Shell("gh issue list".into()),
         &client,
         &mut options,
         &mut None,
-        &mut history,
         &StopFlag::default(),
     )
     .await;
@@ -1136,31 +898,12 @@ async fn a_logged_console_error_carries_its_class_and_safe_cause_and_not_the_rep
     let _subscriber = tracing_subscriber::registry()
         .with(capture.clone())
         .set_default();
-    let echoed = "Invalid 'input': meet me at noon";
-    let refused =
-        crate::session::SessionError::Model(dekopon_model::error::InferenceError::Provider(
-            dekopon_model::error::ProviderFailure::new(400, echoed),
-        ));
     let died = tokio::spawn(async { std::panic::panic_any("the payload says noon".to_owned()) })
         .await
-        .expect_err("the session task panicked");
+        .expect_err("the shell task panicked");
     let mut app = console();
-    let mut history = History::default();
     let stop = StopFlag::default();
-    super::settle_turn(&mut app, false, Ok(Err(refused)), &mut history, &stop);
-    let screen = app
-        .last_error
-        .as_ref()
-        .expect("the report stays")
-        .to_string();
-    assert!(screen.contains("meet me at noon"), "{screen}");
-    // A one-word reply looks like a code and can still be the person's word echoed back.
-    let short =
-        crate::session::SessionError::Model(dekopon_model::error::InferenceError::Provider(
-            dekopon_model::error::ProviderFailure::new(400, "lunch"),
-        ));
-    super::settle_turn(&mut app, false, Ok(Err(short)), &mut history, &stop);
-    super::settle_turn(&mut app, false, Err(died), &mut history, &stop);
+    super::settle_turn(&mut app, Err(died), &stop);
     let screen = app
         .last_error
         .as_ref()
@@ -1175,23 +918,13 @@ async fn a_logged_console_error_carries_its_class_and_safe_cause_and_not_the_rep
         .collect::<Vec<_>>();
     assert_eq!(
         causes,
-        [
-            (
-                Some("run model turn"),
-                Some("model request failed: HTTP 400: [32 bytes of remote text]")
-            ),
-            (
-                Some("run model turn"),
-                Some("model request failed: HTTP 400: [5 bytes of remote text]")
-            ),
-            (
-                Some("run model turn (the session task died)"),
-                Some("task panicked")
-            ),
-        ]
+        [(
+            Some("run shell command (the shell task died)"),
+            Some("task panicked")
+        )]
     );
     let text = capture.events_text();
-    for kept_off in ["noon", "lunch", "broker socket", "ville-github"] {
+    for kept_off in ["noon", "broker socket", "ville-github"] {
         assert!(!text.contains(kept_off), "{kept_off} in {text}");
     }
 }

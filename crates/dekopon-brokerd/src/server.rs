@@ -16,14 +16,14 @@ use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
     ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
     ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
-    ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome, InvocationRequest,
-    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
-    UpcallExit, WorkLogin, write_frame,
+    ERROR_TOOL_LIST_TOO_LONG, ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome,
+    InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams,
+    TraceParent, UpcallExit, WorkLogin, write_frame,
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, ProviderFailureDetail,
-    SecretDrn, SecretUseProposal, retryable_accept_error,
+    retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
@@ -39,7 +39,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{Coordination, GithubLogins, RECONCILIATION_OWNER, config::HARD_MAX_CONNECTIONS};
 
-pub(crate) fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
+fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
     let RetiredWorkspace {
         generation,
         at,
@@ -608,7 +608,7 @@ async fn handle(
             });
             let _entered = span.as_ref().map(tracing::Span::enter);
             match broker.session_surface(context, peer.attestor.as_ref(), attestation.as_ref()) {
-                Ok((capabilities, command_words, command_word_help, chat_memory)) => {
+                Ok((capabilities, command_words, command_word_help)) => {
                     if let (Some(_), Some(claim)) = (trace_parent, &attestation) {
                         tracing::info!(
                             event = "broker_capabilities_listed",
@@ -620,7 +620,7 @@ async fn handle(
                     }
                     let policy = attestation
                         .as_ref()
-                        .map(|_| broker.chat_memory().continuity_policy())
+                        .map(|_| broker.chat_memory().continuity_policy)
                         .unwrap_or_default();
                     let principal = attestation
                         .as_ref()
@@ -674,7 +674,6 @@ async fn handle(
                                 capabilities,
                                 command_words,
                                 command_word_help,
-                                chat_memory,
                                 principal,
                             )
                             .with_continuity_policy(policy)
@@ -815,6 +814,21 @@ async fn handle(
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(&mut stream, limits, RunOutcome::NotFound).await;
                 }
+                Err(error @ dekopon_broker_host::BrokerHostError::MemoryBudgetExhausted { .. }) => {
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
+                    return answer_run(
+                        &mut stream,
+                        limits,
+                        RunOutcome::Refused {
+                            error: dekopon_broker_protocol::ComponentFailure {
+                                code: "host-memory-budget".to_owned(),
+                                // The agent is shown the message and never the code.
+                                message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
+                            },
+                        },
+                    )
+                    .await;
+                }
                 Err(error) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(
@@ -889,8 +903,8 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
+                broker,
                 parent: &parent,
-                secret_use: reported.2.as_ref(),
                 span: &span,
                 limits,
                 call: &call,
@@ -932,7 +946,6 @@ async fn handle(
             let span = invocation_span(&invocation, attestation.as_ref());
             adopt_trace_parent(&span, invocation.trace_parent);
             let parent = invocation.id.clone();
-            let secret_use = invocation.secret_use.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
             let operation = broker
@@ -953,8 +966,8 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
+                broker,
                 parent: &parent,
-                secret_use: secret_use.as_ref(),
                 span: &span,
                 limits,
                 call: &call,
@@ -1007,27 +1020,6 @@ async fn handle(
                 .await
                 .map_err(ConnectionError::Write)?;
             return Err(ConnectionError::InvalidRequest);
-        }
-        BrokerRequest::RecordDeliveredTurn { attestation, turn } => {
-            if !claim_is_valid(Some(&attestation), Some(&turn.id)) || !turn.is_bounded() {
-                return refuse_invalid_claim(&mut stream, limits).await;
-            }
-            let span = tracing::info_span!(
-                "broker.invocation",
-                invocation = %turn.id,
-                trace = %turn.trace_parent.trace(),
-                subject = %attestation.subjects,
-                agent = %attestation.agent,
-            );
-            adopt_trace_parent(&span, turn.trace_parent);
-            match broker
-                .record_delivered_turn(context, peer.attestor.as_ref(), &attestation, turn, call)
-                .instrument(span)
-                .await
-            {
-                Ok(result) => ResponseEnvelope::invocation(result, vec![], vec![], vec![]),
-                Err(error) => return write_broker_failure(&mut stream, limits, error).await,
-            }
         }
         BrokerRequest::CarryWorkspace {
             attestation,
@@ -1168,33 +1160,35 @@ async fn handle(
         .map(|file| file.file().as_fd())
         .chain(workspace_lease.iter().map(AsFd::as_fd))
         .collect::<Vec<_>>();
-    stream
-        .write_frame(&response, &descriptors, limits)
-        .await
-        .map_err(ConnectionError::Write)
+    match (
+        stream.write_frame(&response, &descriptors, limits).await,
+        &response.response,
+    ) {
+        (
+            Err(source @ ProtocolError::FrameTooLarge { .. }),
+            dekopon_broker_protocol::BrokerResponse::Capabilities { .. },
+        ) => {
+            let error = ConnectionError::ToolListTooLong(source);
+            stream
+                .write_frame(
+                    &ResponseEnvelope::error(ERROR_TOOL_LIST_TOO_LONG, error.to_string()),
+                    &[],
+                    limits,
+                )
+                .await
+                .map_err(ConnectionError::Write)?;
+            Err(error)
+        }
+        (written, _) => written.map_err(ConnectionError::Write),
+    }
 }
 
 struct Upcaller<'a> {
+    broker: &'a Broker,
     parent: &'a InvocationId,
-    secret_use: Option<&'a SecretUseProposal>,
     span: &'a tracing::Span,
     limits: FrameLimits,
     call: &'a OpenCall,
-}
-
-fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
-    WorkLogin::Named(match proposal {
-        None => return WorkLogin::Default(secret),
-        Some(SecretUseProposal::HttpBearer { .. } | SecretUseProposal::VmPreconditions { .. }) => {
-            SecretUseProposal::HttpBearer { secret }
-        }
-        Some(SecretUseProposal::HttpBot { .. }) => SecretUseProposal::HttpBot { secret },
-        Some(SecretUseProposal::HttpHeader { .. }) => SecretUseProposal::HttpHeader { secret },
-        Some(SecretUseProposal::HttpBasic { username, .. }) => SecretUseProposal::HttpBasic {
-            secret,
-            username: username.clone(),
-        },
-    })
 }
 
 impl Upcaller<'_> {
@@ -1263,8 +1257,10 @@ impl Upcaller<'_> {
                 let frame = ResponseEnvelope {
                     api_version: ProtocolVersion::V1Alpha2,
                     response: dekopon_broker_protocol::BrokerResponse::LeftWork {
+                        login: login.map(|secret| {
+                            WorkLogin::Named(self.broker.stop_login(&work.capability, secret))
+                        }),
                         work,
-                        login: login.map(|secret| work_login(secret, self.secret_use)),
                     },
                 };
                 stream
@@ -1328,7 +1324,6 @@ impl Upcaller<'_> {
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
@@ -1400,6 +1395,10 @@ enum ConnectionError {
     },
     #[error("response write failed")]
     Write(#[source] ProtocolError),
+    #[error(
+        "the tool list is too long for one message: raise serverLimits.maxFrameBytes in the broker's settings, or grant fewer tools"
+    )]
+    ToolListTooLong(#[source] ProtocolError),
 }
 
 impl ConnectionError {
@@ -1409,6 +1408,7 @@ impl ConnectionError {
             Self::InvalidRequest => "invalid-request",
             Self::Broker { .. } => "broker",
             Self::Write(_) => "response-write",
+            Self::ToolListTooLong(_) => ERROR_TOOL_LIST_TOO_LONG,
         }
     }
 }
@@ -1487,7 +1487,6 @@ impl ReceivedRequest {
                 None
             }
             BrokerRequest::Capabilities { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::WouldPass { .. }
@@ -1505,22 +1504,6 @@ impl ReceivedRequest {
             streams,
         })
     }
-}
-
-#[test]
-fn vm_work_keeps_only_the_runner_login_for_stop() {
-    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
-    let proposal = SecretUseProposal::VmPreconditions {
-        secret: secret.clone(),
-        preconditions: vec![dekopon_core::VmPrecondition {
-            name: "site".into(),
-            secret: "drn:secret:farm/site".parse().unwrap(),
-        }],
-    };
-    assert_eq!(
-        work_login(secret.clone(), Some(&proposal)),
-        WorkLogin::Named(SecretUseProposal::HttpBearer { secret })
-    );
 }
 
 #[cfg(test)]

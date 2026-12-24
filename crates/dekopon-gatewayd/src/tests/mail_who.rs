@@ -5,7 +5,7 @@ use crate::{
         Children,
         tests::{SUBJECT, direct, route, routes},
     },
-    control::tests::{ISSUER, RSA_FIXTURE, key_list, verifier},
+    control::tests::{ISSUER, RSA_FIXTURE, key_list, stores, verifier},
     gateway::CurrentGeneration,
     session::{MailRoom, run_session_serving},
     store::MailAddress,
@@ -33,6 +33,7 @@ const SAME: &str = "drn:secret:control/send";
 const ACROSS: &str = "drn:secret:control/send-across";
 const SERVER: &str = "drn:secret:mail/server";
 const SERVER_PATH: &str = "/messages";
+const SIGNED: &str = "drn:secret:mail/signed";
 const ANYONE: &str = "true";
 
 const OWN: [&str; 2] = ["helper", "reviewer"];
@@ -42,6 +43,7 @@ const THEIRS: [&str; 2] = ["reviewer@bob", "writer@bob"];
 enum Store {
     Gateway,
     Server,
+    Signed,
 }
 
 type Answer = (StatusCode, Vec<u8>);
@@ -90,7 +92,7 @@ fn only_path(path: &str) -> String {
     format!(r#"context.request.url.path == "{path}""#)
 }
 
-fn config(root: &Path, gateway: &str, server: &str, default: Option<&str>) -> Value {
+fn config(root: &Path, gateway: &str, server: &str, defaults: &[&str]) -> Value {
     let signed = |drn: &str, operation: &str, path: &str| {
         json!({
             "drn": drn,
@@ -123,6 +125,22 @@ fn config(root: &Path, gateway: &str, server: &str, default: Option<&str>) -> Va
                     "allowedPaths": [{"match": "exact", "path": SERVER_PATH}],
                 }],
             },
+            {
+                "drn": SIGNED,
+                "source": {
+                    "kind": "signedJwt", "privateKey": root.join("signing.pem"),
+                    "iss": ISSUER, "jwksUri": root.join("jwks.json"), "mailDomain": "agents.example",
+                },
+                "destinations": [server],
+                "bindings": [{
+                    "id": "signed", "capabilities": [FETCH], "sink": "httpBearer",
+                    "allowedHosts": [server], "allowedMethods": ["GET", "POST"],
+                    "allowedPaths": [
+                        {"match": "exact", "path": "/jmap/session"}, {"match": "exact", "path": "/jmap"},
+                    ],
+                    "maxInjections": 3,
+                }],
+            },
         ],
     });
     json!({
@@ -136,12 +154,12 @@ fn config(root: &Path, gateway: &str, server: &str, default: Option<&str>) -> Va
         "secretMapPath": write(root, "secrets.json", &serde_json::to_vec(&secrets).unwrap()),
         "principals": {"alice": {"subjects": [SUBJECT]}},
         "agents": {"writer": {"credentials": {"http-probe": {
-            "default": default.into_iter().collect::<Vec<_>>(), "pick": [WHO],
+            "default": defaults, "pick": [WHO],
         }}}},
         "http": {"nonPublicHttps": [gateway, server], "extraCABundles": [root.join("cert.pem")]},
         "capabilities": {"http-probe": {
             "constraints": {"timeoutMs": 30000, "http": {
-                "allowedHosts": [gateway, server], "allowedMethods": ["POST"], "maxRequests": 1,
+                "allowedHosts": [gateway, server], "allowedMethods": ["GET", "POST"], "maxRequests": 3,
                 "maxRequestBytes": 16384, "maxResponseBytes": 65536,
             }},
             "capabilities": {(FETCH): {}},
@@ -169,7 +187,7 @@ fn address(name: &str) -> MailAddress {
 }
 
 impl Rig {
-    async fn new(default: Option<&str>, policy: &str) -> Self {
+    async fn new(defaults: &[&str], policy: &str) -> Self {
         let directory = temporary();
         let root = directory.path().canonicalize().unwrap();
         let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -181,7 +199,7 @@ impl Rig {
         let (server_listener, server) = listener(&root).await;
         let (stop_broker, stopped) = tokio::sync::oneshot::channel();
         write(&root, "policies.cedar", policy.as_bytes());
-        let broker = config(&root, &gateway, &server, default);
+        let broker = config(&root, &gateway, &server, defaults);
         let config_path = write(&root, "broker.json", &serde_json::to_vec(&broker).unwrap());
         let (broker, broker_task) =
             serve_chat_broker(config_path, root.join("broker.sock"), stopped).await;
@@ -202,7 +220,7 @@ impl Rig {
         let app = crate::control::router(
             generation.clone(),
             verifier(&jwks, &format!("https://{gateway}")),
-            None,
+            stores(None),
             room.clone(),
             (Arc::clone(&calls), Arc::clone(&children)),
         )
@@ -223,9 +241,24 @@ impl Rig {
         ));
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let stored = Arc::clone(&delivered);
+        let audience = format!("https://{server}");
         let mail_server = Router::new().fallback(move |request: Request<Body>| {
             let stored = Arc::clone(&stored);
+            let audience = audience.clone();
             async move {
+                if request.uri().path() == "/jmap" {
+                    let claims = claims(&request);
+                    assert_eq!(claims["aud"], audience);
+                    assert_eq!(claims["email"], "writer@alice.agents.example");
+                    let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    let mail: Value = serde_json::from_slice(&body).unwrap();
+                    let to = &mail["methodCalls"][0][1]["create"]["draft"]["to"][0]["email"];
+                    let to = to.as_str().unwrap().strip_suffix(".agents.example");
+                    stored.lock().push(to.unwrap().to_owned());
+                    return StatusCode::OK.into_response();
+                }
                 if request
                     .headers()
                     .get(AUTHORIZATION)
@@ -299,7 +332,7 @@ impl Rig {
         tool_message(&models, 1)
     }
 
-    fn sends(&self, store: Store) -> [(String, &'static str); 2] {
+    fn sends(&self, store: Store) -> [(String, String); 2] {
         match store {
             Store::Gateway => [
                 format!("https://{}{MAIL_SEND_PATH}/{{agent}}", self.gateway),
@@ -308,11 +341,18 @@ impl Rig {
                     self.gateway
                 ),
             ]
-            .map(|url| (url, r#"{"text":"{agent}, this is {from}."}"#)),
+            .map(|url| (url, r#"{"text":"{agent}, this is {from}."}"#.to_owned())),
             Store::Server => [(); 2].map(|()| {
                 (
                     format!("https://{}{SERVER_PATH}", self.server),
-                    r#"{"to":"{agent}@{person}","from":"{from}"}"#,
+                    r#"{"to":"{agent}@{person}","from":"{from}"}"#.to_owned(),
+                )
+            }),
+            Store::Signed => [(); 2].map(|()| {
+                let (from, to) = ("{from}.agents.example", "{agent}@{person}.agents.example");
+                (
+                    format!("https://{}/jmap", self.server),
+                    jmap_mail(from, from, to),
                 )
             }),
         }
@@ -384,7 +424,7 @@ impl Rig {
                 })
                 .map(|name| (*name).to_owned())
                 .collect(),
-            Store::Server => self
+            Store::Server | Store::Signed => self
                 .delivered
                 .lock()
                 .drain(..)
@@ -415,10 +455,33 @@ impl Rig {
     }
 }
 
-fn operation_and_provider(request: &Request<Body>) -> Option<Token> {
-    let token = request.headers().get(AUTHORIZATION)?.to_str().unwrap();
+fn jmap_mail(from: &str, envelope: &str, to: &str) -> String {
+    json!({
+        "using": ["urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
+        "methodCalls": [
+            ["Email/set", {"accountId": "a", "create": {"draft": {
+                "mailboxIds": {"d": true}, "from": [{"email": from}], "to": [{"email": to}],
+                "subject": "hello", "textBody": [{"partId": "text", "type": "text/plain"}],
+                "bodyValues": {"text": {"value": "hello"}},
+            }}}, "0"],
+            ["EmailSubmission/set", {"accountId": "a", "create": {"send": {
+                "emailId": "#draft", "identityId": "i",
+                "envelope": {"mailFrom": {"email": envelope}, "rcptTo": [{"email": to}]},
+            }}}, "1"],
+        ],
+    })
+    .to_string()
+}
+
+fn claims(request: &Request<Body>) -> Value {
+    let token = request.headers()[AUTHORIZATION].to_str().unwrap();
     let claims = token.split('.').nth(1).unwrap();
-    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap()
+}
+
+fn operation_and_provider(request: &Request<Body>) -> Option<Token> {
+    request.headers().get(AUTHORIZATION)?;
+    let claims = claims(request);
     let provider = claims["scope"].get("provider");
     Some((
         claims["operation"].as_str().unwrap().to_owned(),
@@ -442,11 +505,7 @@ fn fetch(url: &str, body: &str, credential: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_is_the_pair_the_fence_names_and_follows_a_reload() {
-    let rig = Rig::new(
-        Some(SAME),
-        &policy(&only_path("/v1/mail/send/reviewer"), ""),
-    )
-    .await;
+    let rig = Rig::new(&[SAME], &policy(&only_path("/v1/mail/send/reviewer"), "")).await;
     assert_eq!(
         rig.who(Store::Gateway).await,
         [json!({"to": "reviewer", "about": "Reviews things"})]
@@ -478,7 +537,7 @@ async fn the_list_is_the_pair_the_fence_names_and_follows_a_reload() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_reaches_only_the_paths_its_binding_covers_until_a_forbid_stops_it() {
-    let rig = Rig::new(Some(SAME), &policy(ANYONE, "")).await;
+    let rig = Rig::new(&[SAME], &policy(ANYONE, "")).await;
     rig.agrees(Store::Gateway, &OWN).await;
     rig.agrees(Store::Server, &[]).await;
     rig.reload(&policy(
@@ -495,29 +554,60 @@ async fn a_token_reaches_only_the_paths_its_binding_covers_until_a_forbid_stops_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mail_across_people_is_listed_with_the_persons_name() {
-    let rig = Rig::new(Some(ACROSS), &policy(ANYONE, "")).await;
+    let rig = Rig::new(&[ACROSS], &policy(ANYONE, "")).await;
     rig.agrees(Store::Gateway, &THEIRS).await;
     rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_that_lists_no_sending_token_gets_an_empty_list() {
-    let rig = Rig::new(None, &policy(ANYONE, "")).await;
+    let rig = Rig::new(&[], &policy(ANYONE, "")).await;
     assert_eq!(
         rig.ask(&rig.question(Store::Gateway, FETCH)).await,
         (200, "[]".to_owned())
     );
-    for store in [Store::Gateway, Store::Server] {
+    for (store, told) in [
+        (
+            Store::Gateway,
+            format!(
+                "is outside {WHO}, the login used when you name none. \
+                 No login you hold for this command covers it."
+            ),
+        ),
+        (
+            Store::Server,
+            format!("this command's login isn't set up here for {}", rig.server),
+        ),
+    ] {
         rig.agrees(store, &[]).await;
         let (_, output) = rig.reached_by_sending(store).await;
-        assert_eq!(output.matches(r#""status":401"#).count(), 4, "{output}");
+        assert_eq!(output.matches(&told).count(), 4, "{output}");
     }
     rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_question_checks_each_request_against_the_default_login_for_its_host() {
+    let rig = Rig::new(&[SAME, SERVER], &policy(ANYONE, "")).await;
+    let everyone = ["helper", "reviewer", "reviewer@bob", "writer@bob"];
+    rig.agrees(Store::Gateway, &OWN).await;
+    rig.agrees(Store::Server, &everyone).await;
+    rig.reload(&policy(
+        ANYONE,
+        &format!(
+            r#"@id("stopped") forbid(principal, action == Dekopon::Action::"secret.use",
+                resource == Dekopon::Secret::"{SAME}");"#
+        ),
+    ))
+    .await;
+    rig.agrees(Store::Gateway, &[]).await;
+    rig.agrees(Store::Server, &everyone).await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_mail_servers_recipients_in_the_body_are_listed_as_a_send_reaches_them() {
-    let rig = Rig::new(Some(SERVER), &policy(ANYONE, "")).await;
+    let rig = Rig::new(&[SERVER], &policy(ANYONE, "")).await;
     rig.agrees(
         Store::Server,
         &["helper", "reviewer", "reviewer@bob", "writer@bob"],
@@ -543,8 +633,44 @@ async fn a_mail_servers_recipients_in_the_body_are_listed_as_a_send_reaches_them
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_signed_mail_server_lists_whom_a_send_reaches_and_never_hears_another_sender() {
+    let rig = Rig::new(&[SIGNED], &policy(ANYONE, "")).await;
+    let everyone = ["helper", "reviewer", "reviewer@bob", "writer@bob"];
+    rig.agrees(Store::Signed, &everyone).await;
+
+    let own = "writer@alice.agents.example";
+    let boss = "boss@bob.agents.example";
+    let url = format!("https://{}/jmap", rig.server);
+    let to = "reviewer@alice.agents.example";
+    for (from, envelope, told) in [
+        (
+            boss,
+            own,
+            format!("the mail's From can't be {boss}: put {own} there"),
+        ),
+        (
+            own,
+            boss,
+            format!("the envelope's mailFrom can't be {boss}: put {own} there"),
+        ),
+    ] {
+        let mail = jmap_mail(from, envelope, to);
+        let output = rig.run(&fetch(&url, &mail, "")).await;
+        assert!(output.contains(&told), "{output}");
+        let request = json!({
+            "capability": FETCH, "method": "POST", "url": url,
+            "headers": {"content-type": "application/json"}, "body": mail,
+        });
+        let question = json!({"samePerson": request, "across": request});
+        assert_eq!(rig.ask(&question).await, (200, "[]".to_owned()));
+    }
+    assert!(rig.delivered.lock().is_empty());
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_question_about_another_providers_capability_is_refused_without_saying_it_exists() {
-    let rig = Rig::new(Some(SAME), &policy(ANYONE, "")).await;
+    let rig = Rig::new(&[SAME], &policy(ANYONE, "")).await;
     for capability in ["gateway-actions.ask", "nobody.has-this"] {
         assert_eq!(
             rig.ask(&rig.question(Store::Gateway, capability)).await,
@@ -559,7 +685,7 @@ async fn a_question_about_another_providers_capability_is_refused_without_saying
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_control_token_passes_only_for_a_claim_from_a_real_chat() {
-    let rig = Rig::new(Some(SAME), &policy(ANYONE, "")).await;
+    let rig = Rig::new(&[SAME], &policy(ANYONE, "")).await;
     let chat = crate::children::tests::claim(
         "writer",
         dekopon_broker_protocol::ChatTransportKind::Slack,

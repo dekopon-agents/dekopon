@@ -481,6 +481,10 @@ async fn a_deployment_whose_secrets_are_all_good_passes_the_check_and_boots_with
     let mut fixture = Fixture::new();
     fixture.file(GOOD, "api.example.test", Some("made-up-fixture-good-key\n"));
     let config = fixture.finish("api.example.test");
+    let default = fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"pick\"", "\"default\"");
+    write_owner_only(&config, default.as_bytes());
     let (report, checked) = fixture.check(&config);
     assert_eq!(report["problems"], json!([]), "{checked}");
     let _broker = fixture.serve(&config).await;

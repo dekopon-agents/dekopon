@@ -23,7 +23,8 @@ models:
 routes:
   - transport: github
     conversation: {kind: [channel], container: acme, ids: [acme.widget]}
-    githubEvents: [pull_request]
+    githubEvents: [pull_request, workflow_run]
+    githubRunsWithoutPullRequest: failed # all (default) also wakes for passing runs outside a pull request
     agent: starter
     memory: {mode: oneShot}
 sessions:

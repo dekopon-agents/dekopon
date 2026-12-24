@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::{CapabilityCallResult, CapabilityInvoker, Interpreter};
+use crate::{CapabilityCallResult, CapabilityInvoker, in_place::Interpreter};
 use dekopon_process::ExitCode;
 use dekopon_process::Limits;
 

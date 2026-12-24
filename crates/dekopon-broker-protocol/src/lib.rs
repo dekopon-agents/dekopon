@@ -26,13 +26,8 @@ mod conversation;
 #[cfg(unix)]
 mod descriptor;
 mod left_work;
-#[cfg(unix)]
-mod send_gate;
 pub use left_work::{LeftWork, WorkLogin, WorkPhase, WorkSink};
-#[cfg(unix)]
-pub use send_gate::{SendDecision, SendGate};
 pub mod gateway_control;
-mod grant;
 #[cfg(unix)]
 pub use descriptor::DescriptorStream;
 #[cfg(unix)]
@@ -42,17 +37,12 @@ pub use conversation::{
     Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
     ConversationMatchProblem, RouteKind,
 };
-use conversation::{
-    bounded_scope_part, canonical_meta_decimal, canonical_positive_service_decimal,
-    canonical_signed_decimal, canonical_slack_timestamp, canonical_unsigned_decimal,
-};
 use dekopon_core::{
     AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, ProviderId,
     SecretUseProposal, TraceId, TraceIdError, TransportId, github::GithubLogin,
 };
 use dekopon_provider_sdk::ProviderCapability;
 pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse};
-pub use grant::{Grant, GrantId, PlanReading, Tally, UsageClasses};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
@@ -96,6 +86,7 @@ impl SessionRefusal {
 pub const ERROR_INVALID_REQUEST: &str = "invalid-request";
 pub const ERROR_FOREIGN_CAPABILITY: &str = "foreign-capability";
 pub const ERROR_BROKER_UNAVAILABLE: &str = "broker-unavailable";
+pub const ERROR_TOOL_LIST_TOO_LONG: &str = "tool-list-too-long";
 
 pub const ERROR_STORAGE_QUOTA: &str = "storage-quota";
 pub const ERROR_STORAGE_BUSY: &str = "storage-busy";
@@ -346,16 +337,6 @@ impl ChatScopeClaim {
     }
 }
 
-fn deserialize_scope_part<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 256>(deserializer)?;
-    bounded_scope_part(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("chat scope part is not canonical"))
-}
-
 fn deserialize_bounded_string<'de, D, const MAXIMUM: usize>(
     deserializer: D,
 ) -> Result<String, D::Error>
@@ -463,240 +444,14 @@ impl Attestation {
     }
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(
-    tag = "kind",
-    deny_unknown_fields,
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum DeliveryIdentity {
-    Fauxlack {
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        channel: String,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        message: String,
-    },
-    Github {
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        delivery: String,
-    },
-    Slack {
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        channel: String,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        timestamp: String,
-    },
-    Discord {
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        channel: String,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        message: String,
-    },
-    Telegram {
-        #[serde(deserialize_with = "deserialize_signed_service_decimal")]
-        chat: String,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_optional_positive_service_decimal"
-        )]
-        topic: Option<String>,
-        #[serde(deserialize_with = "deserialize_positive_service_decimal")]
-        message: String,
-    },
-    Whatsapp {
-        #[serde(deserialize_with = "deserialize_meta_decimal")]
-        waba: String,
-        #[serde(deserialize_with = "deserialize_meta_decimal")]
-        phone_number: String,
-        #[serde(deserialize_with = "deserialize_whatsapp_message_id")]
-        message: String,
-    },
-    Local {
-        transport: TransportId,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        conversation: String,
-        #[serde(deserialize_with = "deserialize_scope_part")]
-        boot_nonce: String,
-        connection: u64,
-        sequence: u64,
-    },
-}
-
-impl fmt::Debug for DeliveryIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("DeliveryIdentity([REDACTED])")
-    }
-}
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct DeliveryIdentity(String);
 
 impl DeliveryIdentity {
     #[must_use]
-    pub fn is_canonical_for(&self, scope: &ChatScopeClaim) -> bool {
-        let conversation = &scope.conversation;
-        let kind = match self {
-            Self::Fauxlack { .. } => ChatTransportKind::Fauxlack,
-            Self::Slack { .. } => ChatTransportKind::Slack,
-            Self::Discord { .. } => ChatTransportKind::Discord,
-            Self::Telegram { .. } => ChatTransportKind::Telegram,
-            Self::Whatsapp { .. } => ChatTransportKind::Whatsapp,
-            Self::Github { .. } => ChatTransportKind::Github,
-            Self::Local { .. } => ChatTransportKind::Local,
-        };
-        if kind != scope.kind {
-            return false;
-        }
-        match self {
-            Self::Fauxlack { channel, message } => {
-                channel == &conversation.id && conversation::canonical_fauxlack_message(message)
-            }
-            Self::Github { delivery } => bounded_scope_part(delivery),
-            Self::Slack { channel, timestamp } => {
-                channel == &conversation.id && canonical_slack_timestamp(timestamp)
-            }
-            Self::Discord { channel, message } => {
-                // A Discord thread is itself the channel its messages post in, so delivery names
-                // the thread while the conversation's id names the parent.
-                channel == conversation.api_channel(ChatTransportKind::Discord)
-                    && canonical_unsigned_decimal(channel)
-                    && canonical_unsigned_decimal(message)
-            }
-            Self::Telegram {
-                chat,
-                topic,
-                message,
-            } => {
-                chat == &conversation.id
-                    && canonical_signed_decimal(chat)
-                    && topic.as_deref() == conversation.thread.as_deref()
-                    && topic
-                        .as_deref()
-                        .is_none_or(canonical_positive_service_decimal)
-                    && canonical_positive_service_decimal(message)
-            }
-            Self::Whatsapp {
-                waba,
-                phone_number,
-                message,
-            } => {
-                conversation.container.as_deref() == Some(&format!("{waba}:{phone_number}"))
-                    && canonical_meta_decimal(waba)
-                    && canonical_meta_decimal(phone_number)
-                    && canonical_whatsapp_message_id(message)
-            }
-            Self::Local {
-                transport,
-                conversation: named,
-                boot_nonce,
-                connection,
-                sequence,
-            } => {
-                transport == &scope.transport
-                    && named == &conversation.key()
-                    && boot_nonce.len() == 32
-                    && boot_nonce
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    && *connection > 0
-                    && *sequence > 0
-            }
-        }
-    }
-}
-
-fn deserialize_whatsapp_message_id<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 256>(deserializer)?;
-    canonical_whatsapp_message_id(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("WhatsApp message ID is not canonical"))
-}
-
-fn canonical_whatsapp_message_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 256 && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-fn deserialize_meta_decimal<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 64>(deserializer)?;
-    canonical_meta_decimal(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("identifier is not a canonical Meta decimal"))
-}
-
-fn deserialize_positive_service_decimal<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 256>(deserializer)?;
-    canonical_positive_service_decimal(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("identifier is outside the positive service range"))
-}
-
-fn deserialize_signed_service_decimal<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = deserialize_bounded_string::<D, 256>(deserializer)?;
-    canonical_signed_decimal(&value)
-        .then_some(value)
-        .ok_or_else(|| serde::de::Error::custom("identifier is outside the signed service range"))
-}
-
-fn deserialize_optional_positive_service_decimal<'de, D>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct OptionalServiceDecimal;
-
-    impl<'de> serde::de::Visitor<'de> for OptionalServiceDecimal {
-        type Value = Option<String>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("null or a canonical positive signed-service identifier")
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(None)
-        }
-
-        fn visit_some<Inner>(self, deserializer: Inner) -> Result<Self::Value, Inner::Error>
-        where
-            Inner: serde::Deserializer<'de>,
-        {
-            deserialize_positive_service_decimal(deserializer).map(Some)
-        }
-    }
-
-    deserializer.deserialize_option(OptionalServiceDecimal)
-}
-
-const MAX_DELIVERED_TURN_TEXT_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct DeliveredAnswer(String);
-
-impl DeliveredAnswer {
-    #[must_use]
-    pub fn accepted_by_transport(text: String) -> Self {
-        Self(text)
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
     }
 
     #[must_use]
@@ -705,86 +460,20 @@ impl DeliveredAnswer {
     }
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct DeliveredTurnRequest {
-    pub id: InvocationId,
-    pub trace_parent: TraceParent,
-    pub delivery: DeliveryIdentity,
-    #[serde(deserialize_with = "deserialize_turn_text")]
-    user: String,
-    #[serde(deserialize_with = "deserialize_delivered_answer")]
-    assistant: DeliveredAnswer,
-}
-
-impl fmt::Debug for DeliveredTurnRequest {
+impl fmt::Debug for DeliveryIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("DeliveredTurnRequest([REDACTED])")
+        formatter.write_str("DeliveryIdentity([REDACTED])")
     }
 }
 
-impl DeliveredTurnRequest {
-    #[must_use]
-    pub fn new(
-        id: InvocationId,
-        trace_parent: TraceParent,
-        delivery: DeliveryIdentity,
-        mut user: String,
-        assistant: DeliveredAnswer,
-    ) -> Self {
-        let budget = MAX_DELIVERED_TURN_TEXT_BYTES.saturating_sub(assistant.0.len());
-        if user.len() > budget {
-            const MARKER: &str = "[…]";
-            user.truncate(user.floor_char_boundary(budget.saturating_sub(MARKER.len())));
-            user.push_str(MARKER);
+impl<'de> Deserialize<'de> for DeliveryIdentity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let message = deserialize_bounded_string::<D, 256>(deserializer)?;
+        if message.is_empty() {
+            return Err(serde::de::Error::custom("delivery identity is empty"));
         }
-        Self {
-            id,
-            trace_parent,
-            delivery,
-            user,
-            assistant,
-        }
+        Ok(Self(message))
     }
-
-    #[must_use]
-    pub fn user(&self) -> &str {
-        &self.user
-    }
-
-    #[must_use]
-    pub fn assistant(&self) -> &DeliveredAnswer {
-        &self.assistant
-    }
-
-    #[must_use]
-    pub fn is_bounded(&self) -> bool {
-        self.user
-            .len()
-            .checked_add(self.assistant.0.len())
-            .is_some_and(|bytes| bytes <= MAX_DELIVERED_TURN_TEXT_BYTES)
-    }
-}
-
-fn deserialize_turn_text<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_bounded_string::<D, MAX_DELIVERED_TURN_TEXT_BYTES>(deserializer)
-}
-
-fn deserialize_delivered_answer<'de, D>(deserializer: D) -> Result<DeliveredAnswer, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_turn_text(deserializer).map(DeliveredAnswer)
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ChatMemorySurface {
-    pub max_lookback_turns: u32,
-    pub prompt_note: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -798,7 +487,6 @@ pub struct SessionSurface {
     pub capabilities: Vec<AvailableCapability>,
     pub command_words: Vec<String>,
     pub command_word_help: BTreeMap<String, String>,
-    pub chat_memory: Option<ChatMemorySurface>,
     pub continuity_policy: ContinuityPolicy,
     pub participant: Option<SessionParticipant>,
     pub space: Option<Vec<CapabilityId>>,
@@ -875,17 +563,6 @@ impl RequestEnvelope {
             },
         }
     }
-
-    #[must_use]
-    pub const fn record_delivered_turn(
-        attestation: Attestation,
-        turn: DeliveredTurnRequest,
-    ) -> Self {
-        Self {
-            api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::RecordDeliveredTurn { attestation, turn },
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -925,10 +602,6 @@ pub enum BrokerRequest {
         sends_remaining: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         streams: Option<StreamDescriptors>,
-    },
-    RecordDeliveredTurn {
-        attestation: Attestation,
-        turn: DeliveredTurnRequest,
     },
     CarryWorkspace {
         attestation: Attestation,
@@ -1043,7 +716,6 @@ impl BrokerRequest {
             }
             Self::Invoke { .. }
             | Self::Capabilities { .. }
-            | Self::RecordDeliveredTurn { .. }
             | Self::CarryWorkspace { .. }
             | Self::ManageSpools { .. }
             | Self::SpoolOutput { .. }
@@ -1151,7 +823,6 @@ pub const MAX_ASSET_ROWS: usize = MAX_ASSET_DESCRIPTORS;
 pub const MAX_ASSET_DESCRIPTORS: usize = 5;
 pub const MAX_DECODED_INPUT_BYTES: usize =
     MAX_ASSET_DESCRIPTORS * dekopon_core::asset::MAX_DECODED_DOCUMENT_BYTES;
-pub const MAX_STREAM_DESCRIPTORS: usize = 2;
 pub const MAX_DESCRIPTORS_PER_FRAME: usize = 8;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1388,7 +1059,6 @@ impl ResponseEnvelope {
             } => *continuity_policy = policy,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1405,7 +1075,6 @@ impl ResponseEnvelope {
             BrokerResponse::Capabilities { github_login, .. } => *github_login = login,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1422,7 +1091,6 @@ impl ResponseEnvelope {
             BrokerResponse::Capabilities { space, .. } => *space = grants,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1441,7 +1109,6 @@ impl ResponseEnvelope {
             } => *retired_workspaces = retired,
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
@@ -1465,7 +1132,6 @@ impl ResponseEnvelope {
                 capabilities,
                 command_words,
                 command_word_help,
-                chat_memory: None,
                 principal: None,
                 github_login: None,
                 space: None,
@@ -1480,7 +1146,6 @@ impl ResponseEnvelope {
         capabilities: Vec<AvailableCapability>,
         command_words: Vec<String>,
         command_word_help: BTreeMap<String, String>,
-        chat_memory: Option<ChatMemorySurface>,
         principal: Option<PrincipalId>,
     ) -> Self {
         Self {
@@ -1490,21 +1155,12 @@ impl ResponseEnvelope {
                 capabilities,
                 command_words,
                 command_word_help,
-                chat_memory,
                 principal,
                 github_login: None,
                 space: None,
                 continuity_policy: ContinuityPolicy::Paranoid,
                 retired_workspaces: Vec::new(),
             },
-        }
-    }
-
-    #[must_use]
-    pub const fn command_run(result: CommandRunOutcome) -> Self {
-        Self {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::CommandRun { result },
         }
     }
 
@@ -1606,8 +1262,6 @@ pub enum BrokerResponse {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         command_word_help: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        chat_memory: Option<ChatMemorySurface>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         principal: Option<PrincipalId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         github_login: Option<GithubLogin>,
@@ -1630,9 +1284,6 @@ pub enum BrokerResponse {
         removed: Vec<u64>,
         #[serde(default)]
         sent: Vec<u64>,
-    },
-    CommandRun {
-        result: CommandRunOutcome,
     },
     Upcall {
         parent: InvocationId,
@@ -2007,7 +1658,6 @@ pub struct BrokerClient {
     expected_server_uid: u32,
     limits: FrameLimits,
     connect_window: Duration,
-    send_gate: Option<SendGate>,
     work_sink: Option<WorkSink>,
 }
 
@@ -2083,18 +1733,8 @@ impl BrokerClient {
             expected_server_uid,
             limits: limits.validate().map_err(ClientError::Limits)?,
             connect_window: Duration::ZERO,
-            send_gate: None,
             work_sink: None,
         })
-    }
-
-    pub fn set_send_gate(&mut self, gate: SendGate) {
-        self.send_gate = Some(gate);
-    }
-
-    #[must_use]
-    pub const fn send_gate(&self) -> Option<&SendGate> {
-        self.send_gate.as_ref()
     }
 
     pub fn set_work_sink(&mut self, sink: WorkSink) {
@@ -2143,7 +1783,6 @@ impl BrokerClient {
                 capabilities,
                 command_words,
                 command_word_help,
-                chat_memory,
                 principal,
                 github_login,
                 space,
@@ -2153,7 +1792,6 @@ impl BrokerClient {
                 capabilities,
                 command_words,
                 command_word_help,
-                chat_memory,
                 participant: principal.map(|principal| SessionParticipant {
                     principal,
                     github_login,
@@ -2172,8 +1810,7 @@ impl BrokerClient {
                     Err(source) => Err(ClientError::MalformedRefusal { source }),
                 }
             }
-            BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Ran { .. }
+            BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
@@ -2235,7 +1872,6 @@ impl BrokerClient {
                     },
                 },
                 &descriptors,
-                self.send_gate.as_ref(),
             )
             .await?;
         let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
@@ -2247,7 +1883,6 @@ impl BrokerClient {
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2294,7 +1929,6 @@ impl BrokerClient {
                     shape,
                 ),
                 &descriptors,
-                self.send_gate.as_ref(),
             )
             .await?;
         let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
@@ -2314,7 +1948,6 @@ impl BrokerClient {
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2357,7 +1990,6 @@ impl BrokerClient {
                 response @ (BrokerResponse::Ran { .. }
                 | BrokerResponse::Capabilities { .. }
                 | BrokerResponse::Invocation { .. }
-                | BrokerResponse::CommandRun { .. }
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
                 | BrokerResponse::WouldPass { .. }
@@ -2380,29 +2012,6 @@ impl BrokerClient {
                 Err(source) if source.is_peer_closed() => Some(source),
                 Err(source) => return Err(response_failure(source)),
             };
-        }
-    }
-
-    pub async fn record_delivered_turn(
-        &self,
-        attestation: Attestation,
-        turn: DeliveredTurnRequest,
-    ) -> Result<InvocationResult, ClientError> {
-        let attestation = attestation.bound_to(turn.id.clone());
-        match self
-            .exchange(RequestEnvelope::record_delivered_turn(attestation, turn))
-            .await?
-        {
-            BrokerResponse::Invocation { result, .. } => Ok(result),
-            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Capabilities { .. }
-            | BrokerResponse::Ran { .. }
-            | BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
-            | BrokerResponse::Spools { .. }
-            | BrokerResponse::WouldPass { .. }
-            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2434,7 +2043,6 @@ impl BrokerClient {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2463,7 +2071,6 @@ impl BrokerClient {
                     },
                 },
                 &[source],
-                None,
             )
             .await?;
         let (response, descriptors) = stream
@@ -2483,7 +2090,6 @@ impl BrokerClient {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2509,7 +2115,6 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
@@ -2542,7 +2147,6 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2563,7 +2167,6 @@ impl BrokerClient {
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
@@ -2581,7 +2184,7 @@ impl BrokerClient {
         &self,
         request: RequestEnvelope,
     ) -> Result<(BrokerResponse, Vec<OwnedFd>), ClientError> {
-        let mut stream = self.open(request, &[], None).await?;
+        let mut stream = self.open(request, &[]).await?;
         let (response, descriptors) = stream
             .read_frame::<ResponseEnvelope>(self.limits)
             .await
@@ -2595,7 +2198,6 @@ impl BrokerClient {
         &self,
         request: RequestEnvelope,
         descriptors: &[BorrowedFd<'_>],
-        gate: Option<&SendGate>,
     ) -> Result<DescriptorStream, ClientError> {
         request
             .request
@@ -2619,14 +2221,7 @@ impl BrokerClient {
             });
         }
         let mut stream = DescriptorStream::new(stream);
-        let write = {
-            let _permit = match gate {
-                Some(gate) => Some(gate.acquire().await?),
-                None => None,
-            };
-            stream.write_frame(&request, descriptors, self.limits).await
-        };
-        if let Err(source) = write {
+        if let Err(source) = stream.write_frame(&request, descriptors, self.limits).await {
             return Err(refusal_after_write_failure(&mut stream, source, self.limits).await);
         }
         Ok(stream)
@@ -2766,7 +2361,6 @@ fn validate_response_descriptors(
         }
         | BrokerResponse::Spools { .. }
         | BrokerResponse::WouldPass { .. }
-        | BrokerResponse::CommandRun { .. }
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Generation { .. } => 0,
@@ -2802,8 +2396,6 @@ async fn validate_socket_path(path: &Path, expected_uid: u32) -> Result<(), Clie
 #[cfg(unix)]
 #[derive(Debug, Error)]
 pub enum ClientError {
-    #[error("the request is no longer admitted")]
-    AdmissionEnded,
     #[error("could not inspect broker socket")]
     SocketMetadata {
         #[source]

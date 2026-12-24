@@ -108,14 +108,20 @@ impl<C> PipeReader<C> {
         context: C,
         observe: fn(usize, &C),
     ) -> std::io::Result<Self> {
+        // The timeout belongs to the socket, so it crosses to another process with it. macOS
+        // refuses to set one after the writer has gone.
         socket.set_read_timeout(Some(POLL))?;
-        Ok(Self {
+        Ok(Self::from_timed_socket(socket, context, observe))
+    }
+
+    pub fn from_timed_socket(socket: UnixStream, context: C, observe: fn(usize, &C)) -> Self {
+        Self {
             source: Source::Socket(socket),
             pending: VecDeque::new(),
             ended: Arc::default(),
             context,
             observe,
-        })
+        }
     }
 
     pub fn from_bytes(bytes: Vec<u8>, context: C, observe: fn(usize, &C)) -> Self {
@@ -125,6 +131,13 @@ impl<C> PipeReader<C> {
             ended: Arc::new(AtomicBool::new(true)),
             context,
             observe,
+        }
+    }
+
+    pub fn into_socket(self) -> Option<UnixStream> {
+        match self.source {
+            Source::Socket(socket) => Some(socket),
+            Source::Channel(_) | Source::Fixed => None,
         }
     }
 

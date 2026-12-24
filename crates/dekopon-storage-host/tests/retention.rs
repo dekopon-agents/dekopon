@@ -12,65 +12,50 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod common;
+
+use common::{save, size};
 use dekopon_capability::{StorageAccess, StorageInterface, StorageRetention, StorageScope};
-use dekopon_storage_host::{
-    GrantContinuity, RetentionPolicies, StorageGrantRequest, StorageHost, StorageLimits,
-};
+use dekopon_storage_host::{RetentionPolicies, StorageGrantRequest, StorageHost, StorageLimits};
+use dekopon_test_support::{CaptureLayer, Record, snapshot_tree};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 fn request(
     scope: StorageScope,
-    subject: &str,
     agent: &str,
     provider: &str,
     conversation: &str,
-    surface: &[u8],
 ) -> StorageGrantRequest {
     request_at(
         scope,
-        subject,
         agent,
         provider,
         "slack",
         "scientist-slack",
         conversation,
-        surface,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reshaped by the unit that next rewrites this"
-)]
 fn request_at(
     scope: StorageScope,
-    subject: &str,
     agent: &str,
     provider: &str,
     kind: &str,
     transport: &str,
     conversation: &str,
-    surface: &[u8],
 ) -> StorageGrantRequest {
     StorageGrantRequest::new(
         "retention-invocation".parse().unwrap(),
         "probe.vfs".parse().unwrap(),
         provider.parse().unwrap(),
-        StorageInterface::Jsonl,
+        StorageInterface::DurableFiles,
         StorageAccess::ReadWrite,
         scope,
         agent.parse().unwrap(),
-        subject.parse().unwrap(),
         kind,
         transport,
         "c0123abc",
         conversation,
-        if scope == StorageScope::PrivateConversation {
-            GrantContinuity::Paranoid {
-                surface: surface.to_vec(),
-            }
-        } else {
-            GrantContinuity::Relaxed
-        },
     )
 }
 
@@ -123,30 +108,18 @@ fn an_instance_survives_transport_changes_and_is_private_to_its_agent_and_princi
     let root = temporary.path().canonicalize().unwrap().join("storage");
     let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
     let at = |agent, principal, discord| {
-        let (subject, kind, transport, conversation) = if discord {
-            (
-                "drn:discord:user::123",
-                "discord",
-                "scientist-discord",
-                "456",
-            )
+        let (kind, transport, conversation) = if discord {
+            ("discord", "scientist-discord", "456")
         } else {
-            (
-                "drn:slack:user:t0123abc:u9xyz",
-                "slack",
-                "scientist-slack",
-                "thread-1",
-            )
+            ("slack", "scientist-slack", "thread-1")
         };
         request_at(
             StorageScope::Instance,
-            subject,
             agent,
             "storage-probe",
             kind,
             transport,
             conversation,
-            b"same",
         )
         .with_principal(principal)
     };
@@ -185,173 +158,179 @@ fn an_instance_survives_transport_changes_and_is_private_to_its_agent_and_princi
 }
 
 #[test]
-fn private_shared_and_agent_scopes_have_distinct_resolved_identities() {
+fn shared_and_agent_scopes_have_distinct_resolved_identities() {
     let temporary = tempfile::tempdir().unwrap();
     let host = StorageHost::open(
         temporary.path().canonicalize().unwrap().join("storage"),
         StorageLimits::default(),
     )
     .unwrap();
-    let token = |scope, subject, agent, provider, conversation| {
-        host.prepare_grant(request(
-            scope,
-            subject,
-            agent,
-            provider,
-            conversation,
-            b"same",
-        ))
-        .unwrap()
-        .namespace()
-        .to_owned()
+    let token = |scope, agent, provider, conversation| {
+        host.prepare_grant(request(scope, agent, provider, conversation))
+            .unwrap()
+            .namespace()
+            .to_owned()
     };
-    let private = StorageScope::PrivateConversation;
     let shared = StorageScope::SharedConversation;
     let agent = StorageScope::Agent;
-    let a = "drn:slack:user:t0123abc:u9xyz";
-    let b = "drn:slack:user:t0123abc:u8xyz";
-    assert_eq!(
-        token(private, a, "reviewer", "storage-probe", "thread-1"),
-        "6b2bba73389f531924dac95bb3fe66cd5c38298c911047b79a41c01cbd1494da"
-    );
     assert_ne!(
-        token(private, a, "reviewer", "storage-probe", "thread-1"),
-        token(private, b, "reviewer", "storage-probe", "thread-1")
+        token(shared, "reviewer", "storage-probe", "thread-1"),
+        token(shared, "reviewer", "storage-probe", "thread-2")
     );
     assert_eq!(
-        token(shared, a, "reviewer", "storage-probe", "thread-1"),
-        token(shared, b, "reviewer", "storage-probe", "thread-1")
+        token(agent, "reviewer", "storage-probe", "thread-1"),
+        token(agent, "reviewer", "storage-probe", "thread-2")
     );
     assert_ne!(
-        token(shared, a, "reviewer", "storage-probe", "thread-1"),
-        token(shared, a, "reviewer", "storage-probe", "thread-2")
-    );
-    assert_eq!(
-        token(agent, a, "reviewer", "storage-probe", "thread-1"),
-        token(agent, b, "reviewer", "storage-probe", "thread-2")
+        token(agent, "reviewer", "storage-probe", "thread-1"),
+        token(agent, "other", "storage-probe", "thread-1")
     );
     assert_ne!(
-        token(agent, a, "reviewer", "storage-probe", "thread-1"),
-        token(agent, a, "other", "storage-probe", "thread-1")
+        token(agent, "reviewer", "storage-probe", "thread-1"),
+        token(agent, "reviewer", "other-probe", "thread-1")
     );
     assert_ne!(
-        token(agent, a, "reviewer", "storage-probe", "thread-1"),
-        token(agent, a, "reviewer", "other-probe", "thread-1")
+        token(agent, "reviewer", "storage-probe", "thread-1"),
+        token(shared, "reviewer", "storage-probe", "thread-1")
     );
-    assert_ne!(
-        token(agent, a, "reviewer", "storage-probe", "thread-1"),
-        token(shared, a, "reviewer", "storage-probe", "thread-1")
-    );
-    let cross_transport = |scope| {
-        host.prepare_grant(request_at(
+    let on_discord = |scope| {
+        request_at(
             scope,
-            "drn:discord:user::123456789012345678",
             "reviewer",
             "storage-probe",
             "discord",
             "discord-server",
             "other-thread",
-            b"same",
-        ))
-        .unwrap()
-        .namespace()
-        .to_owned()
+        )
     };
-    assert_eq!(
-        token(agent, a, "reviewer", "storage-probe", "thread-1"),
-        cross_transport(agent)
-    );
-    assert_ne!(
-        token(shared, a, "reviewer", "storage-probe", "thread-1"),
-        cross_transport(shared)
-    );
-    for (scope, file, conversation) in [
-        (agent, "shared.jsonl", "thread-2"),
-        (shared, "conversation.jsonl", "thread-1"),
-    ] {
-        let make = |subject, conversation, surface: &[u8]| {
-            request(
-                scope,
-                subject,
-                "reviewer",
-                "storage-probe",
-                conversation,
-                surface,
-            )
-        };
+    for (scope, reaches_every_chat) in [(agent, true), (shared, false)] {
+        let on_slack = |conversation| request(scope, "reviewer", "storage-probe", conversation);
         let mut writer = host
-            .begin(host.grant(make(a, "thread-1", b"broad")).unwrap())
+            .begin(host.grant(on_slack("thread-1")).unwrap())
             .unwrap();
-        writer.jsonl_append(file, 0, br#"{"shared":true}"#).unwrap();
+        save(&mut writer, "kept.db", 0, b"kept").unwrap();
         writer.commit().unwrap();
-        let mut reader = host
-            .begin(host.grant(make(b, conversation, b"narrow")).unwrap())
-            .unwrap();
-        assert!(reader.jsonl_size(file).unwrap() > 0);
-        match scope {
-            StorageScope::Agent => {
-                reader.commit().unwrap();
-                let mut third = host
-                    .begin(
-                        host.grant(request_at(
-                            agent,
-                            "drn:discord:user::123456789012345678",
-                            "reviewer",
-                            "storage-probe",
-                            "discord",
-                            "discord-server",
-                            "other-thread",
-                            b"other-authority",
-                        ))
-                        .unwrap(),
-                    )
-                    .unwrap();
-                assert!(third.jsonl_size(file).unwrap() > 0);
-                third.commit().unwrap();
-            }
-            StorageScope::SharedConversation => {
-                reader.finish_read().unwrap();
-                let mut elsewhere = host
-                    .begin(host.grant(make(b, "thread-2", b"narrow")).unwrap())
-                    .unwrap();
-                assert!(matches!(
-                    elsewhere.jsonl_size(file),
-                    Err(dekopon_storage_host::StorageHostError::NotFound)
-                ));
-                elsewhere.finish_read().unwrap();
-            }
-            StorageScope::PrivateConversation | StorageScope::Space | StorageScope::Instance => {
-                unreachable!()
-            }
+        for (reader, found) in [
+            (on_slack("thread-1"), true),
+            (on_slack("thread-2"), reaches_every_chat),
+            (on_discord(scope), reaches_every_chat),
+        ] {
+            let mut reader = host.begin(host.grant(reader).unwrap()).unwrap();
+            assert_eq!(size(&mut reader, "kept.db").is_some(), found, "{scope:?}");
+            reader.finish_read().unwrap();
         }
     }
+}
+
+const PRIVATE_FOLDER: &str = "6b2bba73389f531924dac95bb3fe66cd5c38298c911047b79a41c01cbd1494da";
+
+fn write_private_folder(root: &std::path::Path) {
+    let folder = base(root, PRIVATE_FOLDER);
+    let generation = folder.join("1".repeat(64));
+    for directory in [&folder, &generation, &generation.join("data")] {
+        fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
+    }
+    for (path, contents) in [
+        (folder.join("base.lock"), ""),
+        (folder.join("last-used"), ""),
+        (
+            folder.join("identity"),
+            concat!(
+                r#"{"apiVersion":"dekopon.dev/storage-resource/v1alpha1","#,
+                r#""scope":"private-conversation","values":["storage-probe","reviewer","#,
+                r#""drn:slack:user:t0123abc:u9xyz","slack","scientist-slack","c0123abc","#,
+                r#""thread-1"]}"#,
+            ),
+        ),
+        (folder.join("current"), "{}"),
+        (generation.join("lease.lock"), ""),
+        (
+            generation.join("data").join("2".repeat(64)),
+            "{\"turn\":1}\n",
+        ),
+    ] {
+        empty_private_file(&path);
+        fs::write(path, contents).unwrap();
+    }
+    old_marker(&folder.join("last-used"));
+}
+
+#[test]
+fn an_old_private_folder_is_kept_quietly_and_still_counts() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap().join("storage");
+    drop(StorageHost::open(&root, StorageLimits::default()).unwrap());
+    let empty = logical_usage(&root).0;
+    write_private_folder(&root);
+    let used = logical_usage(&root).0;
+    let folder = snapshot_tree(&base(&root, PRIVATE_FOLDER));
+
+    let capture = CaptureLayer::workspace();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
+        let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
+        for retention in [
+            RetentionPolicies::new(),
+            policies(StorageRetention::IdleTtl(Duration::from_secs(1))),
+        ] {
+            let swept = host.sweep(&retention).unwrap();
+            assert_eq!((swept.deleted, swept.errors), (0, 0));
+        }
+    });
+    let loud = capture
+        .records()
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record,
+                Record::Event {
+                    level: "WARN" | "ERROR",
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(loud.is_empty(), "{loud:?}");
+    assert_eq!(snapshot_tree(&base(&root, PRIVATE_FOLDER)), folder);
+
+    let new_folder = |max_root_bytes| {
+        let host = StorageHost::open(
+            &root,
+            StorageLimits {
+                max_root_bytes,
+                max_namespace_bytes: 32 * 1024,
+                max_file_bytes: 4096,
+                ..StorageLimits::default()
+            },
+        )
+        .unwrap();
+        host.grant(request(
+            StorageScope::Agent,
+            "reviewer",
+            "storage-probe",
+            "thread-1",
+        ))
+        .map(drop)
+    };
+    assert!(used > empty);
+    assert!(matches!(
+        new_folder(used),
+        Err(dekopon_storage_host::StorageHostError::QuotaExceeded)
+    ));
+    assert!(matches!(new_folder(used + 32 * 1024), Ok(())));
 }
 
 #[test]
 fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_reused() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap().join("storage");
-    let limits = StorageLimits {
-        max_namespaces: 1,
-        ..StorageLimits::default()
-    };
-    let host = StorageHost::open(&root, limits).unwrap();
-    let first = request(
-        StorageScope::Agent,
-        "drn:slack:user:t0123abc:u9xyz",
-        "reviewer",
-        "storage-probe",
-        "thread-1",
-        b"first",
-    );
+    let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
+    let first = request(StorageScope::Agent, "reviewer", "storage-probe", "thread-1");
     let token = host
         .prepare_grant(request(
             StorageScope::Agent,
-            "drn:slack:user:t0123abc:u9xyz",
             "reviewer",
             "storage-probe",
             "thread-1",
-            b"first",
         ))
         .unwrap()
         .namespace()
@@ -360,6 +339,26 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
         .unwrap()
         .commit()
         .unwrap();
+    drop(host);
+    let limits = StorageLimits {
+        max_root_bytes: logical_usage(&root).0 + 4 * 4_096,
+        max_namespace_bytes: 32 * 1024,
+        max_file_bytes: 4_096,
+        ..StorageLimits::default()
+    };
+    let host = StorageHost::open(&root, limits).unwrap();
+    let second = || {
+        host.grant(request(
+            StorageScope::SharedConversation,
+            "reviewer",
+            "storage-probe",
+            "thread-2",
+        ))
+    };
+    assert!(matches!(
+        second(),
+        Err(dekopon_storage_host::StorageHostError::QuotaExceeded)
+    ));
     old_marker(&base(&root, &token).join("last-used"));
     assert_eq!(host.sweep(&RetentionPolicies::new()).unwrap().deleted, 0);
     assert_eq!(
@@ -377,31 +376,20 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
         1
     );
     assert!(!base(&root, &token).exists());
-    let second = request(
-        StorageScope::PrivateConversation,
-        "drn:slack:user:t0123abc:u9xyz",
-        "reviewer",
-        "storage-probe",
-        "thread-2",
-        b"second",
-    );
-    host.begin(host.grant(second).unwrap())
-        .unwrap()
-        .commit()
-        .unwrap();
-    let private_base = fs::read_dir(root.join("namespaces"))
+    host.begin(second().unwrap()).unwrap().commit().unwrap();
+    let shared_base = fs::read_dir(root.join("namespaces"))
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path();
-    fs::remove_file(private_base.join("identity")).unwrap();
-    fs::remove_file(private_base.join("last-used")).unwrap();
+    fs::remove_file(shared_base.join("identity")).unwrap();
+    fs::remove_file(shared_base.join("last-used")).unwrap();
     assert_eq!(
         host.sweep(&RetentionPolicies::from([(
             (
                 "storage-probe".parse().unwrap(),
-                StorageScope::PrivateConversation
+                StorageScope::SharedConversation
             ),
             StorageRetention::IdleTtl(Duration::from_millis(1))
         )]))
@@ -409,23 +397,13 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
         .deleted,
         0
     );
-    assert!(private_base.exists());
-    host.begin(
-        host.grant(request(
-            StorageScope::PrivateConversation,
-            "drn:slack:user:t0123abc:u9xyz",
-            "reviewer",
-            "storage-probe",
-            "thread-2",
-            b"second",
-        ))
-        .unwrap(),
-    )
-    .unwrap()
-    .finish_read()
-    .unwrap();
-    assert!(private_base.join("identity").exists());
-    assert!(private_base.join("last-used").exists());
+    assert!(shared_base.exists());
+    host.begin(second().unwrap())
+        .unwrap()
+        .finish_read()
+        .unwrap();
+    assert!(shared_base.join("identity").exists());
+    assert!(shared_base.join("last-used").exists());
 }
 
 #[test]
@@ -433,16 +411,7 @@ fn admitted_reads_refresh_mtime_and_future_markers_and_busy_leases_are_not_expir
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap().join("storage");
     let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
-    let make = || {
-        request(
-            StorageScope::Agent,
-            "drn:slack:user:t0123abc:u9xyz",
-            "reviewer",
-            "storage-probe",
-            "thread-1",
-            b"same",
-        )
-    };
+    let make = || request(StorageScope::Agent, "reviewer", "storage-probe", "thread-1");
     let token = host.prepare_grant(make()).unwrap().namespace().to_owned();
     host.begin(host.grant(make()).unwrap())
         .unwrap()
@@ -485,16 +454,7 @@ fn missing_or_corrupt_metadata_cannot_authorize_deletion() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap().join("storage");
     let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
-    let make = || {
-        request(
-            StorageScope::Agent,
-            "drn:slack:user:t0123abc:u9xyz",
-            "reviewer",
-            "storage-probe",
-            "thread-1",
-            b"same",
-        )
-    };
+    let make = || request(StorageScope::Agent, "reviewer", "storage-probe", "thread-1");
     let token = host.prepare_grant(make()).unwrap().namespace().to_owned();
     host.begin(host.grant(make()).unwrap())
         .unwrap()
@@ -529,7 +489,6 @@ fn in_every_conversation_and_agent_scope(
     check: impl Fn(&StorageHost, &std::path::Path, &dyn Fn() -> StorageGrantRequest),
 ) {
     for scope in [
-        StorageScope::PrivateConversation,
         StorageScope::SharedConversation,
         StorageScope::Agent,
         StorageScope::Instance,
@@ -539,15 +498,8 @@ fn in_every_conversation_and_agent_scope(
         let root = temporary.path().canonicalize().unwrap().join("storage");
         let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
         let make = || {
-            request(
-                scope,
-                "drn:slack:user:t0123abc:u9xyz",
-                "reviewer",
-                "storage-probe",
-                "thread-1",
-                b"same",
-            )
-            .with_principal("alice".parse().unwrap())
+            request(scope, "reviewer", "storage-probe", "thread-1")
+                .with_principal("alice".parse().unwrap())
         };
         let path = base(&root, host.prepare_grant(make()).unwrap().namespace());
         check(&host, &path, &make);
@@ -568,16 +520,14 @@ fn a_used_folder_that_lost_its_last_files_opens_with_its_data() {
     for lost in [&["last-used"][..], &["last-used", "identity"]] {
         in_every_conversation_and_agent_scope(|host, path, make| {
             let mut writer = host.begin(host.grant(make()).unwrap()).unwrap();
-            let size = writer
-                .jsonl_append("turns.jsonl", 0, br#"{"one":true}"#)
-                .unwrap();
+            save(&mut writer, "kept.db", 0, b"kept").unwrap();
             writer.commit().unwrap();
             let identity = fs::read(path.join("identity")).unwrap();
             for name in lost {
                 fs::remove_file(path.join(name)).unwrap();
             }
             let mut reader = host.begin(host.grant(make()).unwrap()).unwrap();
-            assert_eq!(reader.jsonl_size("turns.jsonl").unwrap(), size);
+            assert_eq!(size(&mut reader, "kept.db"), Some(4));
             reader.finish_read().unwrap();
             assert_eq!(fs::read(path.join("identity")).unwrap(), identity);
             assert_eq!(fs::read(path.join("last-used")).unwrap(), b"");
@@ -634,16 +584,7 @@ fn concurrent_grant_and_sweep_never_recreate_a_path_behind_an_unlinked_lease() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap().join("storage");
     let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
-    let make = || {
-        request(
-            StorageScope::Agent,
-            "drn:slack:user:t0123abc:u9xyz",
-            "reviewer",
-            "storage-probe",
-            "thread-1",
-            b"same",
-        )
-    };
+    let make = || request(StorageScope::Agent, "reviewer", "storage-probe", "thread-1");
     let token = host.prepare_grant(make()).unwrap().namespace().to_owned();
     let ttl = policies(StorageRetention::IdleTtl(Duration::from_secs(10)));
     host.begin(host.grant(make()).unwrap())
@@ -676,11 +617,6 @@ fn concurrent_grant_and_sweep_never_recreate_a_path_behind_an_unlinked_lease() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    clippy::wildcard_enum_match_arm,
-    reason = "one long test scenario"
-)]
 fn partial_sweep_preserves_metadata_and_releases_quota() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -688,75 +624,43 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
     enum Ceiling {
         Namespaces,
         Bytes,
-        Entries,
     }
-    for ceiling in [Ceiling::Namespaces, Ceiling::Bytes, Ceiling::Entries] {
+    for ceiling in [Ceiling::Namespaces, Ceiling::Bytes] {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap().join("storage");
-        let seed = StorageHost::open(
-            &root,
-            StorageLimits {
-                max_namespaces: match ceiling {
-                    Ceiling::Namespaces => 1,
-                    _ => StorageLimits::default().max_namespaces,
-                },
-                ..StorageLimits::default()
-            },
-        )
-        .unwrap();
-        let make = |surface: &[u8]| {
+        let seed = StorageHost::open(&root, StorageLimits::default()).unwrap();
+        let make = || {
             request(
-                StorageScope::PrivateConversation,
-                "drn:slack:user:t0123abc:u9xyz",
+                StorageScope::SharedConversation,
                 "reviewer",
                 "storage-probe",
                 "thread-1",
-                surface,
             )
         };
-        let token = seed
-            .prepare_grant(make(b"a"))
-            .unwrap()
-            .namespace()
-            .to_owned();
+        let token = seed.prepare_grant(make()).unwrap().namespace().to_owned();
         let path = base(&root, &token);
-        let mut first_generation = None;
-        let mut pointers = Vec::new();
-        for surface in [b"a".as_slice(), b"b"] {
-            let mut handle = seed.begin(seed.grant(make(surface)).unwrap()).unwrap();
-            handle
-                .jsonl_append("turns.jsonl", 0, br#"{"one":true}"#)
-                .unwrap();
-            handle.commit().unwrap();
-            pointers.push(fs::read(path.join("current")).unwrap());
-            if first_generation.is_none() {
-                first_generation = Some(
-                    fs::read_dir(&path)
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .find(|entry| entry.is_dir())
-                        .unwrap(),
-                );
-            }
-        }
-        let mut generations = fs::read_dir(&path)
+        let mut writer = seed.begin(seed.grant(make()).unwrap()).unwrap();
+        save(&mut writer, "kept.db", 0, b"kept").unwrap();
+        writer.commit().unwrap();
+        let current = fs::read_dir(&path)
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|entry| entry.is_dir())
-            .collect::<Vec<_>>();
-        generations.sort();
-        assert_eq!(generations.len(), 2);
-        let current = match ceiling {
-            Ceiling::Namespaces => 0,
-            Ceiling::Bytes | Ceiling::Entries => 1,
+            .find(|entry| entry.is_dir())
+            .unwrap();
+        // The sweep removes generations in name order and stops at the protected one.
+        let (other, protected) = match ceiling {
+            Ceiling::Namespaces => {
+                let other = path.join("f".repeat(64));
+                (other.clone(), other)
+            }
+            Ceiling::Bytes => (path.join("0".repeat(64)), current),
         };
-        let (retained_pointer, current_surface): (&[u8], &[u8]) =
-            if generations[current] == first_generation.unwrap() {
-                (&pointers[0], b"a")
-            } else {
-                (&pointers[1], b"b")
-            };
-        fs::write(path.join("current"), retained_pointer).unwrap();
+        for directory in [&other, &other.join("data")] {
+            fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
+        }
+        empty_private_file(&other.join("lease.lock"));
+        empty_private_file(&other.join("data").join("a".repeat(64)));
+        let protected = protected.join("data");
         let baseline = logical_usage(&root);
         let limits = StorageLimits {
             max_root_bytes: if matches!(ceiling, Ceiling::Bytes) {
@@ -764,44 +668,32 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
             } else {
                 StorageLimits::default().max_root_bytes
             },
-            startup_max_entries: if matches!(ceiling, Ceiling::Entries) {
-                baseline.1
-            } else {
-                StorageLimits::default().startup_max_entries
-            },
-            max_namespaces: 2,
             max_namespace_bytes: 32 * 1024,
             max_file_bytes: 4096,
-            max_files_per_namespace: 4,
             ..StorageLimits::default()
         };
-        let host = match ceiling {
-            Ceiling::Namespaces => seed,
-            Ceiling::Bytes | Ceiling::Entries => {
-                drop(seed);
-                let host = StorageHost::open(&root, limits).unwrap();
-                let mut before = host
-                    .begin(host.grant(make(current_surface)).unwrap())
-                    .unwrap();
+        drop(seed);
+        let host = StorageHost::open(&root, limits).unwrap();
+        match ceiling {
+            Ceiling::Namespaces => {}
+            Ceiling::Bytes => {
+                let mut before = host.begin(host.grant(make()).unwrap()).unwrap();
                 assert!(
                     matches!(
-                        before.jsonl_append("extra.jsonl", 0, br#"{"extra":true}"#),
+                        save(&mut before, "extra.db", 0, b"extra"),
                         Err(dekopon_storage_host::StorageHostError::QuotaExceeded)
                     ),
                     "{ceiling:?}"
                 );
-                drop(before);
-                host
             }
-        };
+        }
 
-        let protected = generations[1].join("data");
         fs::set_permissions(&protected, fs::Permissions::from_mode(0o500)).unwrap();
         old_marker(&path.join("last-used"));
         let ttl = RetentionPolicies::from([(
             (
                 "storage-probe".parse().unwrap(),
-                StorageScope::PrivateConversation,
+                StorageScope::SharedConversation,
             ),
             StorageRetention::IdleTtl(Duration::from_secs(10)),
         )]);
@@ -811,39 +703,33 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
             Ceiling::Namespaces => {
                 assert!(path.join("identity").exists());
                 assert!(path.join("last-used").exists());
-                assert_eq!(fs::read(path.join("current")).unwrap(), retained_pointer);
-                let reset = host.grant(make(current_surface)).unwrap_err();
-                assert!(reset.namespace_reset(), "{reset:?}");
+                let mut after = host.begin(host.grant(make()).unwrap()).unwrap();
+                assert_eq!(size(&mut after, "kept.db"), None);
+                after.finish_read().unwrap();
             }
-            Ceiling::Bytes | Ceiling::Entries => {
+            Ceiling::Bytes => {
                 let after_partial = logical_usage(&root);
                 assert!(
                     after_partial.0 < baseline.0 && after_partial.1 < baseline.1,
                     "{ceiling:?}"
                 );
-                assert!(path.join("current").exists(), "{ceiling:?}");
-                let mut after = host
-                    .begin(host.grant(make(current_surface)).unwrap())
-                    .unwrap();
-                assert!(after.jsonl_size("turns.jsonl").unwrap() > 0, "{ceiling:?}");
-                after
-                    .jsonl_append("extra.jsonl", 0, br#"{"extra":true}"#)
-                    .unwrap();
+                let mut after = host.begin(host.grant(make()).unwrap()).unwrap();
+                assert_eq!(size(&mut after, "kept.db"), Some(4), "{ceiling:?}");
+                save(&mut after, "extra.db", 0, b"extra").unwrap();
                 after.commit().unwrap();
             }
         }
 
         old_marker(&path.join("last-used"));
-        assert_eq!(host.sweep(&ttl).unwrap().deleted, 1, "{ceiling:?}");
+        let swept = host.sweep(&ttl).unwrap();
+        assert_eq!(swept.deleted, 1, "{ceiling:?} {swept:?}");
         assert!(!path.exists(), "{ceiling:?}");
         host.begin(
             host.grant(request(
                 StorageScope::Agent,
-                "drn:slack:user:t0123abc:u9xyz",
                 "reviewer",
                 "storage-probe",
                 "thread-2",
-                b"new",
             ))
             .unwrap(),
         )
@@ -859,20 +745,14 @@ fn idle_space_storage_is_swept_with_its_configured_retention() {
     let root = temporary.path().canonicalize().unwrap().join("storage");
     let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
     let make = || {
-        request(
-            StorageScope::Space,
-            "drn:slack:user:t0123abc:u9xyz",
-            "reviewer",
-            "storage-probe",
-            "thread-1",
-            b"same",
-        )
-        .with_space_key(Some(dekopon_core::SpaceKey {
-            agent: "reviewer".parse().unwrap(),
-            transport: "scientist-slack".to_owned().into(),
-            workspace: Some("t0123abc".to_owned().into()),
-            channel: "c0123abc".to_owned().into(),
-        }))
+        request(StorageScope::Space, "reviewer", "storage-probe", "thread-1").with_space_key(Some(
+            dekopon_core::SpaceKey {
+                agent: "reviewer".parse().unwrap(),
+                transport: "scientist-slack".to_owned().into(),
+                workspace: Some("t0123abc".to_owned().into()),
+                channel: "c0123abc".to_owned().into(),
+            },
+        ))
     };
     let token = host.prepare_grant(make()).unwrap().namespace().to_owned();
     host.begin(host.grant(make()).unwrap())
@@ -888,7 +768,7 @@ fn idle_space_storage_is_swept_with_its_configured_retention() {
 }
 
 #[test]
-fn a_long_space_identity_can_be_reopened_read_and_swept() {
+fn a_long_space_identity_can_be_reopened_and_swept() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap().join("storage");
     let agent = "a".repeat(253);
@@ -896,13 +776,11 @@ fn a_long_space_identity_can_be_reopened_read_and_swept() {
     let make = || {
         request_at(
             StorageScope::Space,
-            "drn:slack:user:t0123abc:u9xyz",
             &agent,
             "storage-probe",
             "slack",
             &transport,
             "thread-1",
-            b"same",
         )
         .with_space_key(Some(dekopon_core::SpaceKey {
             agent: agent.parse().unwrap(),
@@ -916,18 +794,13 @@ fn a_long_space_identity_can_be_reopened_read_and_swept() {
         let prepared = host.prepare_grant(make()).unwrap();
         let token = prepared.namespace().to_owned();
         let mut writer = host.begin(prepared.materialize().unwrap()).unwrap();
-        writer
-            .jsonl_append("rows.jsonl", 0, br#"{"space":true}"#)
-            .unwrap();
+        save(&mut writer, "shared.db", 0, b"space").unwrap();
         writer.commit().unwrap();
         token
     };
     let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
     let mut reader = host.begin(host.grant(make()).unwrap()).unwrap();
-    assert_eq!(
-        reader.jsonl_read_chunk("rows.jsonl", 0, 64).unwrap().bytes,
-        b"{\"space\":true}\n"
-    );
+    assert_eq!(size(&mut reader, "shared.db"), Some(5));
     reader.finish_read().unwrap();
     old_marker(&base(&root, &token).join("last-used"));
     let policies = RetentionPolicies::from([(

@@ -349,7 +349,9 @@ async fn a_steered_cancellation_repeats_the_full_prompt_with_resolved_image_dige
         fn seal_or_take(&self) -> Handoff {
             Handoff::Sealed(self.seal())
         }
-        fn begin_last_call(&self) {}
+        fn begin_last_call(&self) -> Vec<Shown> {
+            Vec::new()
+        }
         fn seal(&self) -> Seal {
             Seal::Sealed {
                 leftover: self.0.lock().len(),

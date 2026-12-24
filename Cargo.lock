@@ -719,6 +719,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cap"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f125eb85b84a24c36b02ed1d22c9dd8632f53b3cde6e4d23512f94021030003"
+
+[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1341,6 +1347,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "wat",
 ]
 
@@ -1494,9 +1501,13 @@ name = "dekopon-console"
 version = "0.131.0"
 dependencies = [
  "clap",
+ "dekopon-broker",
+ "dekopon-brokerd",
  "dekopon-config",
  "dekopon-core",
+ "dekopon-gatewayd",
  "dekopon-process",
+ "dekopon-shell",
  "dekopon-telemetry",
  "dekopon-test-support",
  "dekopon-tui",
@@ -1506,6 +1517,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1550,13 +1562,13 @@ dependencies = [
  "dekopon-concurrency",
  "dekopon-config",
  "dekopon-core",
+ "dekopon-gatewayd",
  "dekopon-http-host",
  "dekopon-model",
  "dekopon-model-auth",
  "dekopon-model-proxy",
  "dekopon-model-token-governor",
  "dekopon-process",
- "dekopon-provider-sdk",
  "dekopon-shell",
  "dekopon-storage-host",
  "dekopon-telemetry",
@@ -1571,6 +1583,7 @@ dependencies = [
  "libc",
  "mime",
  "mime_guess",
+ "minijinja",
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",
@@ -1598,6 +1611,8 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "vt100",
+ "wasm-encoder 0.262.0",
+ "wasmtime",
  "wat",
 ]
 
@@ -1746,6 +1761,8 @@ dependencies = [
  "dekopon-core",
  "dekopon-test-support",
  "parking_lot 0.13.0",
+ "serde",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1772,6 +1789,7 @@ version = "0.131.0"
 dependencies = [
  "dekopon-concurrency",
  "dekopon-core",
+ "serde",
  "tokio",
 ]
 
@@ -1834,21 +1852,25 @@ version = "0.131.0"
 dependencies = [
  "arbitrary",
  "base64 0.23.1",
+ "cap",
  "clap",
  "dekopon-broker-protocol",
  "dekopon-concurrency",
  "dekopon-core",
  "dekopon-process",
  "dekopon-test-support",
+ "humantime",
  "jaq-core",
  "jaq-json",
  "jaq-std",
  "parking_lot 0.13.0",
  "regex-bites",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1931,11 +1953,8 @@ dependencies = [
  "dekopon-agent",
  "dekopon-broker-protocol",
  "dekopon-concurrency",
- "dekopon-config",
  "dekopon-core",
  "dekopon-model",
- "dekopon-model-auth",
- "dekopon-model-token-governor",
  "dekopon-process",
  "dekopon-protocol",
  "dekopon-shell",
@@ -3181,6 +3200,12 @@ dependencies = [
  "mime",
  "unicase",
 ]
+
+[[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
 
 [[package]]
 name = "minimal-lexical"
@@ -4720,7 +4745,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
