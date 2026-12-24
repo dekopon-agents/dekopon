@@ -4,22 +4,25 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use dekopon_concurrency::{Backpressure, Mutex, OffloadError, Queue, Receiver, Sender, offload};
+use dekopon_concurrency::{
+    Backpressure, Mutex, OffloadError, Queue, Receiver, Semaphore, Sender, offload,
+};
+use futures_util::{StreamExt as _, future::join, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     task::JoinSet,
-    time::{Instant, sleep_until},
+    time::{Instant, sleep, sleep_until},
 };
 use tracing::{Instrument as _, Span};
 
 use super::{
-    HISTORY_PAGE_LIMIT, Observation, SlackChannelKind, SlackReplier, canonical_timestamp,
+    HISTORY_PAGE_LIMIT, Observation, SlackChannelKind, SlackReplier, canonical_timestamp, may_pass,
     slack_instant, slack_timestamp, timed,
 };
 use crate::{
     store::{DurableStore, StoreFailed},
-    transport::TransportError,
+    transport::{InboundMessage, ReplyTarget, TransportError},
 };
 
 // Slack stamps messages with its own clock, and the saved time can come from this host's.
@@ -29,11 +32,14 @@ const SAVE_EVERY: Duration = Duration::from_secs(60);
 // Slack's last try of a message comes about six minutes after its first.
 const SLACK_RETRIES: Duration = Duration::from_secs(10 * 60);
 const MAX_KNOWN: usize = 4096;
-pub(super) const HOLD: Duration = Duration::from_secs(30);
-const READ_TIME: Duration = Duration::from_secs(3 * 60);
-const CHAT_PAGES: usize = 10;
+pub(super) const READ_TIME: Duration = Duration::from_secs(3 * 60);
+const LIST_PAGES: usize = 10;
 const OWNED_LIST_PAGES: usize = 3;
+const REPLY_PAGES: usize = 10;
 const READ_BUFFER: usize = 8;
+const READS_AT_ONCE: usize = 4;
+const SECOND_TRY: Duration = Duration::from_secs(1);
+const MAX_HELD: usize = 1024;
 
 // Slack's fixed-width timestamps sort as text.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -77,6 +83,17 @@ impl Line {
         })
     }
 
+    pub(super) fn of_message(team: &str, message: &InboundMessage) -> Option<Self> {
+        let ts = message.message_id.native_id()?;
+        let ReplyTarget::Slack { channel, .. } = &message.reply else {
+            return None;
+        };
+        Some(Self {
+            key: delivery_key(team, channel, ts),
+            ts: Stamp::parse(ts)?,
+        })
+    }
+
     pub(super) fn key(&self) -> &str {
         &self.key
     }
@@ -101,6 +118,7 @@ struct Saved {
     until: Stamp,
     received: VecDeque<Line>,
     read: VecDeque<ReadLine>,
+    unacknowledged: VecDeque<Line>,
 }
 
 impl Saved {
@@ -117,16 +135,16 @@ impl Saved {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
 enum Connection {
     Down,
-    CatchingUp,
+    CatchingUp { heard: Stamp },
     Current,
 }
 
-struct Unacknowledged {
-    key: String,
+struct Acknowledging {
+    line: Line,
     until: Stamp,
+    frame_before: SystemTime,
 }
 
 pub(super) struct Since {
@@ -140,22 +158,25 @@ pub(super) struct Heard {
     saved: Option<Saved>,
     connection: Connection,
     last_frame: SystemTime,
+    frame_before: SystemTime,
     due: Instant,
-    unacknowledged: Option<Unacknowledged>,
+    acknowledging: Option<Acknowledging>,
     writes: u64,
     written: Arc<Mutex<u64>>,
 }
 
 impl Heard {
     pub(super) fn new(transport: &str) -> Self {
+        let now = SystemTime::now();
         Self {
             note: format!("slack-heard-{transport}"),
             store: None,
             saved: None,
             connection: Connection::Down,
-            last_frame: SystemTime::now(),
+            last_frame: now,
+            frame_before: now,
             due: Instant::now(),
-            unacknowledged: None,
+            acknowledging: None,
             writes: 0,
             written: Arc::new(Mutex::new("slack.heard_written", 0)),
         }
@@ -170,20 +191,26 @@ impl Heard {
             self.saved = self.load().await?;
         }
         let now = SystemTime::now();
-        self.last_frame = now;
+        (self.last_frame, self.frame_before) = (now, now);
         self.due = Instant::now() + SAVE_EVERY;
         let Some(saved) = &self.saved else {
             self.saved = Some(Saved {
                 until: Stamp::at(now),
                 received: VecDeque::new(),
                 read: VecDeque::new(),
+                unacknowledged: VecDeque::new(),
             });
             self.connection = Connection::Current;
             self.save().await?;
             return Ok(None);
         };
-        self.connection = Connection::CatchingUp;
-        let from = saved.until.clone().min(Stamp::at(now)).earlier(OVERLAP);
+        let heard = saved.until.clone().min(Stamp::at(now)).earlier(OVERLAP);
+        let from = saved
+            .unacknowledged
+            .iter()
+            .map(|line| line.ts.earlier(OVERLAP))
+            .fold(heard.clone(), Stamp::min);
+        self.connection = Connection::CatchingUp { heard };
         let oldest = Stamp::at(now).earlier(LOOK_BACK);
         Ok(Some(Since {
             older_left: from < oldest,
@@ -220,14 +247,28 @@ impl Heard {
         })
     }
 
-    pub(super) fn knows(&self, line: &Line) -> bool {
+    pub(super) fn heard(&self, line: &Line) -> bool {
+        let Some(saved) = &self.saved else {
+            return false;
+        };
+        saved.knows(&line.key)
+            || match &self.connection {
+                Connection::CatchingUp { heard } => {
+                    line.ts <= *heard
+                        && !saved.unacknowledged.iter().any(|lost| lost.key == line.key)
+                }
+                Connection::Current | Connection::Down => false,
+            }
+    }
+
+    pub(super) fn has_read(&self, key: &str) -> bool {
         self.saved
             .as_ref()
-            .is_some_and(|saved| saved.knows(&line.key))
+            .is_some_and(|saved| saved.read.iter().any(|line| line.key == key))
     }
 
     pub(super) fn frame(&mut self) {
-        self.last_frame = SystemTime::now();
+        self.frame_before = std::mem::replace(&mut self.last_frame, SystemTime::now());
     }
 
     pub(super) fn due(&self) -> Instant {
@@ -238,14 +279,16 @@ impl Heard {
         let Some(saved) = self.saved.as_mut().filter(|saved| !saved.knows(&line.key)) else {
             return Ok(());
         };
-        self.unacknowledged = Some(Unacknowledged {
-            key: line.key.clone(),
+        self.acknowledging = Some(Acknowledging {
+            line: line.clone(),
             until: saved.until.clone(),
+            frame_before: self.frame_before,
         });
         match self.connection {
             Connection::Current => saved.until = saved.until.clone().max(line.ts.clone()),
-            Connection::CatchingUp | Connection::Down => {}
+            Connection::CatchingUp { .. } | Connection::Down => {}
         }
+        saved.unacknowledged.retain(|lost| lost.key != line.key);
         saved.received.push_back(line);
         if saved.received.len() > MAX_KNOWN {
             saved.received.pop_front();
@@ -254,23 +297,23 @@ impl Heard {
     }
 
     pub(super) fn acknowledged(&mut self) {
-        self.unacknowledged = None;
+        self.acknowledging = None;
     }
 
+    // The message can be older than the saved time, when this was a later try of Slack's.
     fn take_back(&mut self) {
-        if let (Some(message), Some(saved)) = (self.unacknowledged.take(), self.saved.as_mut()) {
-            saved.received.retain(|line| line.key != message.key);
+        if let (Some(message), Some(saved)) = (self.acknowledging.take(), self.saved.as_mut()) {
+            saved.received.retain(|line| line.key != message.line.key);
             saved.until = message.until;
+            saved.unacknowledged.push_back(message.line);
+            self.last_frame = message.frame_before;
         }
     }
 
-    pub(super) async fn took(
-        &mut self,
-        lines: impl Iterator<Item = &Line>,
-    ) -> Result<(), StoreFailed> {
+    pub(super) fn took(&mut self, lines: &[Line]) {
         if let Some(saved) = &mut self.saved {
             let at = Stamp::at(SystemTime::now());
-            saved.read.extend(lines.map(|line| ReadLine {
+            saved.read.extend(lines.iter().map(|line| ReadLine {
                 key: line.key.clone(),
                 at: at.clone(),
             }));
@@ -278,7 +321,6 @@ impl Heard {
                 saved.read.pop_front();
             }
         }
-        self.save().await
     }
 
     pub(super) async fn minute(&mut self) -> Result<(), StoreFailed> {
@@ -289,10 +331,11 @@ impl Heard {
 
     pub(super) async fn caught_up(&mut self) -> Result<(), StoreFailed> {
         self.connection = Connection::Current;
-        if let Some(saved) = &mut self.saved
-            && let Some(newest) = saved.received.iter().map(|line| &line.ts).max().cloned()
-        {
-            saved.until = saved.until.clone().max(newest);
+        if let Some(saved) = &mut self.saved {
+            saved.unacknowledged.clear();
+            if let Some(newest) = saved.received.iter().map(|line| &line.ts).max().cloned() {
+                saved.until = saved.until.clone().max(newest);
+            }
         }
         self.minute().await
     }
@@ -314,11 +357,11 @@ impl Heard {
                 saved.until = saved.until.clone().max(Stamp::at(self.last_frame));
                 saved.forget_covered(SystemTime::now());
             }
-            Connection::CatchingUp | Connection::Down => {}
+            Connection::CatchingUp { .. } | Connection::Down => {}
         }
     }
 
-    async fn save(&mut self) -> Result<(), StoreFailed> {
+    pub(super) async fn save(&mut self) -> Result<(), StoreFailed> {
         match self.write() {
             Some(write) => joined(offload(write).await),
             None => Ok(()),
@@ -344,10 +387,6 @@ impl Heard {
 
 impl Drop for Heard {
     fn drop(&mut self) {
-        match self.connection {
-            Connection::Down => return,
-            Connection::CatchingUp | Connection::Current => {}
-        }
         self.take_back();
         self.advance();
         if let Some(write) = self.write() {
@@ -458,7 +497,6 @@ pub(super) struct CatchUp {
     unread: Vec<Chat>,
     directs: DirectMessages,
     held: Vec<Held>,
-    hold_until: Option<Instant>,
 }
 
 impl CatchUp {
@@ -466,21 +504,22 @@ impl CatchUp {
         replier: Arc<SlackReplier>,
         since: Stamp,
         (followed, owned): (Vec<Chat>, Vec<Chat>),
-        hold: Duration,
+        read_time: Duration,
         held: Vec<Held>,
     ) -> Self {
         let (sender, reads) = Queue::backpressure("slack.missed", READ_BUFFER);
-        let unread = followed.iter().chain(&owned).cloned().collect();
+        let chats: Vec<Chat> = followed.into_iter().chain(owned).collect();
+        let unread = chats.clone();
         let reader = Reader {
             replier,
             since,
             sender,
-            deadline: Instant::now() + READ_TIME,
+            requests: Semaphore::backpressure("slack.missed_requests", READS_AT_ONCE),
+            deadline: Instant::now() + read_time,
         };
         let mut tasks = JoinSet::new();
         tasks.spawn(
-            reader
-                .run(followed, owned)
+            async move { reader.run(chats).await }
                 .instrument(tracing::info_span!("slack.catch_up")),
         );
         Self {
@@ -489,7 +528,6 @@ impl CatchUp {
             unread,
             directs: DirectMessages::Unlisted,
             held,
-            hold_until: Some(Instant::now() + hold),
         }
     }
 
@@ -497,18 +535,17 @@ impl CatchUp {
         self.reads.recv().await
     }
 
-    pub(super) fn hold_until(&self) -> Option<Instant> {
-        self.hold_until
-    }
-
     pub(super) fn stop(&mut self) {
         self.reader.abort_all();
     }
 
+    // Past this, frames stay unread in the socket, and Slack tries an unacknowledged one again.
+    pub(super) fn has_room(&self) -> bool {
+        self.held.len() < MAX_HELD
+    }
+
     pub(super) fn waits_for(&self, event: &Value) -> bool {
-        if self.hold_until.is_none()
-            || !matches!(event["type"].as_str(), Some("message" | "app_mention"))
-        {
+        if !matches!(event["type"].as_str(), Some("message" | "app_mention")) {
             return false;
         }
         let Some(channel) = event["channel"].as_str() else {
@@ -549,9 +586,8 @@ impl CatchUp {
         released
     }
 
-    pub(super) fn release(&mut self) -> Vec<Held> {
-        self.hold_until = None;
-        std::mem::take(&mut self.held)
+    pub(super) fn into_held(self) -> Vec<Held> {
+        self.held
     }
 
     pub(super) async fn finish(mut self) -> Vec<Held> {
@@ -600,7 +636,6 @@ impl Stopped {
 struct Listing<'a> {
     channel: &'a str,
     kind: SlackChannelKind,
-    pages: usize,
     rows: &'a mut Vec<Value>,
 }
 
@@ -616,49 +651,64 @@ impl Listing<'_> {
     }
 }
 
-struct Recent {
+#[derive(Default)]
+struct Roots {
     listed: HashSet<String>,
     answered: Vec<String>,
-    whole: bool,
+}
+
+struct Pages {
+    cursor: String,
+    left: usize,
+}
+
+impl Pages {
+    fn at_most(left: usize) -> Self {
+        Self {
+            cursor: String::new(),
+            left,
+        }
+    }
 }
 
 struct Reader {
     replier: Arc<SlackReplier>,
     since: Stamp,
     sender: Sender<Read, Backpressure>,
+    requests: Semaphore<Backpressure>,
     deadline: Instant,
 }
 
 impl Reader {
-    async fn run(self, followed: Vec<Chat>, owned: Vec<Chat>) {
-        for chat in followed {
-            if !self.deliver(chat).await {
-                return;
+    async fn run(self, chats: Vec<Chat>) {
+        let directs = async {
+            let channels = self.direct_messages().await;
+            let listed = Read::DirectMessages(channels.clone());
+            if self.sender.send(listed).await.is_ok() {
+                let directs = channels.into_iter().map(|channel| Chat::Direct { channel });
+                self.deliver_all(directs).await;
             }
-        }
-        let directs = self.direct_messages().await;
-        if self
-            .sender
-            .send(Read::DirectMessages(directs.clone()))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let directs = directs.into_iter().map(|channel| Chat::Direct { channel });
-        for chat in directs.chain(owned) {
-            if !self.deliver(chat).await {
-                return;
-            }
-        }
+        };
+        join(self.deliver_all(chats.into_iter()), directs).await;
     }
 
-    async fn deliver(&self, chat: Chat) -> bool {
+    async fn deliver_all(&self, chats: impl Iterator<Item = Chat>) {
+        chats
+            .map(|chat| self.deliver(chat))
+            .collect::<FuturesUnordered<_>>()
+            .collect::<()>()
+            .await;
+    }
+
+    async fn deliver(&self, chat: Chat) {
         let mut rows = Vec::new();
         if let Err(stopped) = self.read(&chat, &mut rows).await {
             stopped.report(&self.replier.name, chat.channel(), chat.thread());
         }
-        self.sender.send(Read::Chat { chat, rows }).await.is_ok()
+        match self.sender.send(Read::Chat { chat, rows }).await {
+            // Nobody waits for this read any more, and the next connection does it again.
+            Ok(()) | Err(_) => {}
+        }
     }
 
     async fn direct_messages(&self) -> Vec<String> {
@@ -668,15 +718,10 @@ impl Reader {
             ("exclude_archived", "true"),
             ("limit", limit.as_str()),
         ];
-        let (mut cursor, mut pages, mut channels) = (String::new(), 0, Vec::new());
+        let (mut pages, mut channels) = (Pages::at_most(LIST_PAGES), Vec::new());
         loop {
             let page = self
-                .page(
-                    "users.conversations",
-                    &query,
-                    &mut cursor,
-                    (&mut pages, CHAT_PAGES),
-                )
+                .page("users.conversations", &query, &mut pages)
                 .await
                 .and_then(|page| {
                     listed(&page["channels"]).map(|rows| {
@@ -691,7 +736,7 @@ impl Reader {
                 stopped.report(&self.replier.name, "direct messages", None);
                 return channels;
             }
-            if cursor.is_empty() {
+            if pages.cursor.is_empty() {
                 return channels;
             }
         }
@@ -707,82 +752,93 @@ impl Reader {
         let mut listing = Listing {
             channel,
             kind,
-            pages: 0,
             rows,
         };
         match chat {
             Chat::Direct { .. } => self.room(&mut listing, None).await,
             Chat::Room { thread, .. } => self.room(&mut listing, thread.as_deref()).await,
-            Chat::Thread { thread, .. } => self.replies(&mut listing, thread).await,
+            Chat::Thread { thread, .. } => {
+                self.replies(&mut listing, thread, &mut Pages::at_most(REPLY_PAGES))
+                    .await
+            }
             Chat::Owned { threads, .. } => self.owned(&mut listing, threads).await,
         }
     }
 
     async fn room(&self, listing: &mut Listing<'_>, thread: Option<&str>) -> Result<(), Stopped> {
-        let mut recent = self.recent(listing, &self.since, CHAT_PAGES).await?;
+        let mut roots = Roots::default();
+        let listed = self.recent(listing, None, LIST_PAGES, &mut roots).await;
         if let Some(thread) = thread
-            && !recent.listed.contains(thread)
+            && !roots.listed.contains(thread)
         {
-            recent.answered.push(thread.to_owned());
+            roots.answered.insert(0, thread.to_owned());
         }
-        for root in &recent.answered {
-            self.replies(listing, root).await?;
-        }
-        if recent.whole {
-            Ok(())
-        } else {
-            Err(Stopped::PageLimit)
-        }
+        let replied = self.threads(listing, &roots.answered).await;
+        listed.and(replied)
     }
 
     async fn owned(&self, listing: &mut Listing<'_>, threads: &[String]) -> Result<(), Stopped> {
         if let [thread] = threads {
-            return self.replies(listing, thread).await;
+            return self
+                .replies(listing, thread, &mut Pages::at_most(REPLY_PAGES))
+                .await;
         }
         let oldest = threads
             .iter()
             .filter_map(|thread| Stamp::parse(thread))
-            .min()
-            .map_or_else(
-                || self.since.clone(),
-                |oldest| oldest.min(self.since.clone()),
-            );
+            .min();
         let already = listing.rows.len();
-        let recent = self.recent(listing, &oldest, OWNED_LIST_PAGES).await?;
+        let mut roots = Roots::default();
+        let listed = self
+            .recent(listing, oldest.as_ref(), OWNED_LIST_PAGES, &mut roots)
+            .await;
         listing.rows.truncate(already);
-        for root in recent.answered.iter().filter(|root| threads.contains(root)) {
-            self.replies(listing, root).await?;
-        }
-        if threads.iter().all(|thread| recent.listed.contains(thread)) {
-            Ok(())
-        } else {
-            Err(Stopped::PageLimit)
+        // A thread the list didn't reach can have a new reply too.
+        let unread: Vec<String> = threads
+            .iter()
+            .filter(|thread| roots.answered.contains(thread) || !roots.listed.contains(*thread))
+            .cloned()
+            .collect();
+        let replied = self.threads(listing, &unread).await;
+        match listed {
+            Ok(()) | Err(Stopped::PageLimit) => replied,
+            Err(stopped @ (Stopped::Refused(_) | Stopped::OutOfTime)) => Err(stopped),
         }
     }
 
-    // A thread's newest reply shows only on its first message, which can be older than the gap.
+    async fn threads(&self, listing: &mut Listing<'_>, roots: &[String]) -> Result<(), Stopped> {
+        let mut pages = Pages::at_most(REPLY_PAGES);
+        let mut refused = Ok(());
+        for root in roots {
+            pages.cursor.clear();
+            match self.replies(listing, root, &mut pages).await {
+                Ok(()) => {}
+                // A deleted thread says nothing about the others.
+                Err(Stopped::Refused(error)) => {
+                    refused = refused.and(Err(Stopped::Refused(error)));
+                }
+                Err(stopped @ (Stopped::OutOfTime | Stopped::PageLimit)) => {
+                    return Err(stopped);
+                }
+            }
+        }
+        refused
+    }
+
+    // A thread's newest reply shows only on its first message, which can be much older than the gap.
     async fn recent(
         &self,
         listing: &mut Listing<'_>,
-        back_to: &Stamp,
+        back_to: Option<&Stamp>,
         most: usize,
-    ) -> Result<Recent, Stopped> {
+        roots: &mut Roots,
+    ) -> Result<(), Stopped> {
         let limit = HISTORY_PAGE_LIMIT.to_string();
         let query = [("channel", listing.channel), ("limit", limit.as_str())];
-        let mut cursor = String::new();
-        let mut recent = Recent {
-            listed: HashSet::new(),
-            answered: Vec::new(),
-            whole: true,
-        };
+        let mut pages = Pages::at_most(most);
         loop {
             let page = self
-                .page(
-                    "conversations.history",
-                    &query,
-                    &mut cursor,
-                    (&mut listing.pages, CHAT_PAGES),
-                )
+                .page("conversations.history", &query, &mut pages)
                 .await?;
             let mut reached = false;
             for row in listed(&page["messages"])? {
@@ -797,29 +853,23 @@ impl Reader {
                     .and_then(Stamp::parse)
                     .is_some_and(|latest| latest > self.since)
                 {
-                    recent.answered.push(ts.0.clone());
+                    roots.answered.push(ts.0.clone());
                 }
-                reached |= ts <= *back_to;
-                recent.listed.insert(ts.0);
+                reached |= back_to.is_some_and(|oldest| ts <= *oldest);
+                roots.listed.insert(ts.0);
             }
-            if cursor.is_empty() {
-                return Ok(recent);
-            }
-            if reached || listing.pages >= most {
-                recent.whole = reached;
-                tracing::info!(
-                    event = "gateway_slack_catch_up_bounded",
-                    transport = %self.replier.name,
-                    conversation.id = listing.channel,
-                    slack.pages = listing.pages,
-                    "gateway.slack.catch_up.bounded"
-                );
-                return Ok(recent);
+            if pages.cursor.is_empty() || reached {
+                return Ok(());
             }
         }
     }
 
-    async fn replies(&self, listing: &mut Listing<'_>, root: &str) -> Result<(), Stopped> {
+    async fn replies(
+        &self,
+        listing: &mut Listing<'_>,
+        root: &str,
+        pages: &mut Pages,
+    ) -> Result<(), Stopped> {
         let limit = HISTORY_PAGE_LIMIT.to_string();
         let query = [
             ("channel", listing.channel),
@@ -827,16 +877,8 @@ impl Reader {
             ("oldest", self.since.0.as_str()),
             ("limit", limit.as_str()),
         ];
-        let mut cursor = String::new();
         loop {
-            let page = self
-                .page(
-                    "conversations.replies",
-                    &query,
-                    &mut cursor,
-                    (&mut listing.pages, CHAT_PAGES),
-                )
-                .await?;
+            let page = self.page("conversations.replies", &query, pages).await?;
             // Slack repeats the thread's first message whatever `oldest` says.
             for row in listed(&page["messages"])? {
                 if row["ts"]
@@ -847,20 +889,16 @@ impl Reader {
                     listing.take(row);
                 }
             }
-            if cursor.is_empty() {
+            if pages.cursor.is_empty() {
                 return Ok(());
             }
         }
     }
 
     async fn channel_kind(&self, channel: &str) -> Result<SlackChannelKind, Stopped> {
+        let query = [("channel", channel)];
         let page = self
-            .page(
-                "conversations.info",
-                &[("channel", channel)],
-                &mut String::new(),
-                (&mut 0, 1),
-            )
+            .page("conversations.info", &query, &mut Pages::at_most(1))
             .await?;
         SlackChannelKind::of_info(&page["channel"])
             .ok_or(Stopped::Refused(TransportError::Response))
@@ -870,23 +908,79 @@ impl Reader {
         &self,
         method: &str,
         query: &[(&str, &str)],
-        cursor: &mut String,
-        (pages, most): (&mut usize, usize),
+        pages: &mut Pages,
     ) -> Result<Value, Stopped> {
-        // One refused chat pauses the method, which the chats after it can wait out.
-        while let Some(until) = self.replier.pauses.until(method) {
-            if until >= self.deadline {
-                return Err(Stopped::OutOfTime);
-            }
-            sleep_until(until).await;
+        pages.left = pages.left.checked_sub(1).ok_or(Stopped::PageLimit)?;
+        let mut query = query.to_vec();
+        if !pages.cursor.is_empty() {
+            query.push(("cursor", pages.cursor.as_str()));
         }
-        timed(
-            self.deadline,
-            self.replier.capped_page(method, query, cursor, pages, most),
-        )
-        .await?
-        .ok_or(Stopped::OutOfTime)?
-        .ok_or(Stopped::PageLimit)
+        let page = match self.request(method, &query).await {
+            Err(Stopped::Refused(error)) if passes(&error) => {
+                sleep(SECOND_TRY).await;
+                self.request(method, &query).await
+            }
+            answered => answered,
+        }?;
+        page["response_metadata"]["next_cursor"]
+            .as_str()
+            .unwrap_or_default()
+            .clone_into(&mut pages.cursor);
+        Ok(page)
+    }
+
+    async fn request(&self, method: &str, query: &[(&str, &str)]) -> Result<Value, Stopped> {
+        let _permit = loop {
+            // Slack pauses one method, so its reads wait without a permit and the others go on.
+            if let Some(until) = self.replier.pauses.until(method) {
+                if until >= self.deadline {
+                    return Err(Stopped::OutOfTime);
+                }
+                sleep_until(until).await;
+                continue;
+            }
+            let permit = self.requests.acquire().await;
+            if self.replier.pauses.until(method).is_none() {
+                break permit;
+            }
+        };
+        timed(self.deadline, self.replier.history_page(method, query))
+            .await?
+            .ok_or(Stopped::OutOfTime)
+    }
+}
+
+fn passes(error: &TransportError) -> bool {
+    match error {
+        TransportError::Request(_) => true,
+        TransportError::Service { code } => may_pass(code),
+        TransportError::AssetType { .. }
+        | TransportError::MediaSend(_)
+        | TransportError::Attachment(_)
+        | TransportError::AttachmentTask { .. }
+        | TransportError::MissingCredential { .. }
+        | TransportError::EmptyCredential { .. }
+        | TransportError::NonUtf8Credential { .. }
+        | TransportError::RestCooldown
+        | TransportError::ProgressCooldown
+        | TransportError::ReplyRefused { .. }
+        | TransportError::AssetTooLarge { .. }
+        | TransportError::AssetRefused { .. }
+        | TransportError::DisallowedIntents
+        | TransportError::Response
+        | TransportError::MalformedResponse(_)
+        | TransportError::AnswerStopped { .. }
+        | TransportError::Undelivered { .. }
+        | TransportError::PartialDelivery { .. }
+        | TransportError::AttachmentsMissing { .. }
+        | TransportError::ConnectTimeout
+        | TransportError::RecoveryExhausted { .. }
+        | TransportError::IdentityChanged
+        | TransportError::Closed
+        | TransportError::Io(_)
+        | TransportError::InsecureSocket { .. }
+        | TransportError::Subject(_)
+        | TransportError::Entropy(_) => false,
     }
 }
 
@@ -943,10 +1037,11 @@ mod tests {
         let mut heard = heard_until(ago(200)).await;
         heard.last_frame = ago(100);
         let lost = line(ago(50));
+        heard.frame();
         heard.received(lost.clone()).await.unwrap();
-        assert!(heard.knows(&lost));
+        assert!(heard.heard(&lost));
         heard.closed().await.unwrap();
-        assert!(!heard.knows(&lost));
+        assert!(!heard.heard(&lost));
         assert!(*until(&heard) < lost.ts);
 
         let kept = line(ago(20));
@@ -954,8 +1049,28 @@ mod tests {
         heard.received(kept.clone()).await.unwrap();
         heard.acknowledged();
         heard.closed().await.unwrap();
-        assert!(heard.knows(&kept));
+        assert!(heard.heard(&kept));
         assert_eq!(*until(&heard), kept.ts);
+    }
+
+    #[tokio::test]
+    async fn a_later_try_that_was_not_acknowledged_is_read_and_its_neighbours_are_not() {
+        let mut heard = heard_until(ago(200)).await;
+        heard.last_frame = ago(30);
+        let lost = line(ago(120));
+        heard.frame();
+        heard.received(lost.clone()).await.unwrap();
+        heard.closed().await.unwrap();
+        assert!(*until(&heard) > lost.ts);
+        let since = heard.opened(None).await.unwrap().unwrap();
+        assert!(since.from < lost.ts);
+        assert!(!heard.heard(&lost));
+        assert!(heard.heard(&line(ago(110))));
+        assert!(!heard.heard(&line(ago(10))));
+        heard.caught_up().await.unwrap();
+        heard.closed().await.unwrap();
+        let since = heard.opened(None).await.unwrap().unwrap();
+        assert!(since.from > lost.ts);
     }
 
     #[tokio::test]
@@ -977,12 +1092,12 @@ mod tests {
     async fn a_read_message_stays_known_until_slack_has_stopped_trying() {
         let mut heard = heard_until(ago(200)).await;
         let lines = [line(ago(150)), line(ago(140))];
-        heard.took(lines.iter()).await.unwrap();
+        heard.took(&lines);
         heard.minute().await.unwrap();
-        assert!(lines.iter().all(|line| heard.knows(line)));
+        assert!(lines.iter().all(|line| heard.heard(line)));
         heard.saved.as_mut().unwrap().read[0].at = Stamp::at(ago(11 * 60));
         heard.minute().await.unwrap();
-        assert!(!heard.knows(&lines[0]));
-        assert!(heard.knows(&lines[1]));
+        assert!(!heard.heard(&lines[0]));
+        assert!(heard.heard(&lines[1]));
     }
 }

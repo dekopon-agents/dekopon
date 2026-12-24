@@ -300,6 +300,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         received_at: tokio::time::Instant::now(),
         earlier: Vec::new(),
         waiting: None,
+        gathered: Default::default(),
         tracking: Default::default(),
     };
     let (permit, ticket, receiver) = {

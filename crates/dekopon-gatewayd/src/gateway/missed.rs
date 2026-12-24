@@ -9,16 +9,32 @@ use super::{Came, Gateway, ServingGeneration};
 use crate::{
     asset::MAX_ASSETS_PER_MESSAGE,
     collection, follow,
-    session::{self, MAILBOX_CAPACITY, MessageOutcome},
+    session::{MAILBOX_CAPACITY, MessageOutcome},
     transport::{InboundMessage, MessageId},
 };
 
 // A check that runs outside a chat can hold the last place, and nothing here sees it end.
 pub(super) const PLACE_RETRY: Duration = Duration::from_secs(1);
 
+// Past this a new message gets the ordinary answer of a busy gateway.
+const MAX_WAITING: usize = 10 * MAILBOX_CAPACITY;
+
 #[derive(Default)]
 pub(super) struct Missed {
-    waiting: VecDeque<Vec<InboundMessage>>,
+    waiting: VecDeque<Group>,
+}
+
+struct Group {
+    lines: Vec<InboundMessage>,
+    begins: Begins,
+}
+
+#[derive(Clone, Copy)]
+enum Begins {
+    // Lines join a turn already running in their own thread, as live ones do.
+    InAnyTurn,
+    // The rest of a group too large for one turn, which the turn before must not take piece by piece.
+    AfterThatTurn,
 }
 
 impl Missed {
@@ -27,23 +43,28 @@ impl Missed {
     }
 
     pub(super) fn waits_before(&self, message: &InboundMessage) -> bool {
-        self.waiting.iter().any(|lines| together(lines, message))
+        self.waiting
+            .iter()
+            .any(|group| group.lines.len() < MAX_WAITING && together(&group.lines, message))
     }
 
     fn push(&mut self, message: InboundMessage) {
         match self
             .waiting
             .iter_mut()
-            .find(|lines| together(lines, &message))
+            .find(|group| together(&group.lines, &message))
         {
-            Some(lines) => lines.push(message),
-            None => self.waiting.push_back(vec![message]),
+            Some(group) => group.lines.push(message),
+            None => self.waiting.push_back(Group {
+                lines: vec![message],
+                begins: Begins::InAnyTurn,
+            }),
         }
     }
 
     fn withdraw(&mut self, stop: &InboundMessage) -> bool {
         let mut withdrawn = false;
-        for lines in &mut self.waiting {
+        for Group { lines, .. } in &mut self.waiting {
             if !together(lines, stop) {
                 continue;
             }
@@ -53,7 +74,7 @@ impl Missed {
                 collection::disposition(&line.receive_span, "stopped");
             }
         }
-        self.waiting.retain(|lines| !lines.is_empty());
+        self.waiting.retain(|group| !group.lines.is_empty());
         withdrawn
     }
 }
@@ -98,26 +119,39 @@ impl Gateway {
         follow_pending: &mut follow::Debounce,
         missed: &mut Missed,
     ) {
-        while let Some(lines) = missed.waiting.pop_front() {
-            let running = lines
-                .first()
-                .is_some_and(|line| self.runner.gate.has_session(line));
-            if !running && !self.runner.gate.has_place() {
-                missed.waiting.push_front(lines);
-                return;
+        let gate = &self.runner.gate;
+        for Group { lines, begins } in std::mem::take(&mut missed.waiting) {
+            let (busy, answering) = lines.first().map_or((false, false), |line| {
+                (gate.has_session(line), gate.is_answering(line))
+            });
+            let waits = match begins {
+                Begins::InAnyTurn => false,
+                Begins::AfterThatTurn => answering,
+            };
+            if waits || (!busy && !gate.has_place()) {
+                missed.waiting.push_back(Group { lines, begins });
+                continue;
             }
             let generation = self.active.load();
             let lines = lines
                 .into_iter()
                 .filter(|line| self.still_followed(&generation, line))
                 .collect();
-            let turns = if running {
-                lines
-            } else {
-                self.one_turn(&generation, follow_pending, lines)
-            };
-            for turn in turns {
+            if answering {
+                for line in lines {
+                    self.start_session(sessions, &generation, line);
+                }
+                continue;
+            }
+            let (turn, rest) = self.one_turn(&generation, follow_pending, lines);
+            if let Some(turn) = turn {
                 self.start_session(sessions, &generation, turn);
+            }
+            if !rest.is_empty() {
+                missed.waiting.push_back(Group {
+                    lines: rest,
+                    begins: Begins::AfterThatTurn,
+                });
             }
         }
     }
@@ -146,36 +180,33 @@ impl Gateway {
         generation: &ServingGeneration,
         follow_pending: &mut follow::Debounce,
         lines: Vec<InboundMessage>,
-    ) -> Vec<InboundMessage> {
-        let mut turns: Vec<InboundMessage> = Vec::new();
-        let mut gathered = 0;
-        for mut line in lines {
-            let Some(route) = generation.routes.route(&line) else {
-                collection::disposition(&line.receive_span, "route-lost");
-                continue;
-            };
-            let older = turns.pop_if(|older| {
-                gathered < MAILBOX_CAPACITY
-                    && older.assets.len() + line.assets.len() <= MAX_ASSETS_PER_MESSAGE
-            });
-            if let Some(older) = older {
-                gathered += 1;
-                let room = session::keeps_room(route, &line);
-                follow::gather(older, &mut line, room);
-            } else {
-                gathered = 1;
-                if turns.is_empty()
-                    && route.supports_follow(&line.conversation)
-                    && !line.is_slack_group_dm()
-                    && let Some(table) = self.runner.follow.as_ref()
-                {
-                    let key = route.follow_key(&line.conversation);
-                    let ticket = table.ticket(&key, SystemTime::now());
-                    follow_pending.hand_over(&key, ticket, &mut line);
-                }
-            }
-            turns.push(line);
+    ) -> (Option<InboundMessage>, Vec<InboundMessage>) {
+        let (mut lines, lost): (Vec<_>, Vec<_>) = lines
+            .into_iter()
+            .partition(|line| generation.routes.route(line).is_some());
+        for line in lost {
+            collection::disposition(&line.receive_span, "route-lost");
         }
-        turns
+        if let Some(line) = lines.first_mut()
+            && let Some(route) = generation.routes.route(line)
+            && route.supports_follow(&line.conversation)
+            && !line.is_slack_group_dm()
+            && let Some(table) = self.runner.follow.as_ref()
+        {
+            let key = route.follow_key(&line.conversation);
+            let ticket = table.ticket(&key, SystemTime::now());
+            follow_pending.hand_over(&key, ticket, line);
+        }
+        let mut files = 0;
+        let fits = lines
+            .iter()
+            .take(MAILBOX_CAPACITY)
+            .take_while(|line| {
+                files += line.assets.len();
+                files <= MAX_ASSETS_PER_MESSAGE
+            })
+            .count();
+        let rest = lines.split_off(fits);
+        (InboundMessage::newest_of(lines), rest)
     }
 }

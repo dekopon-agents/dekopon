@@ -74,7 +74,8 @@ enum Push {
 #[derive(Clone, Copy)]
 enum Refusal {
     Error(&'static str),
-    RateLimited,
+    Once(&'static str),
+    RateLimited { seconds: u64 },
 }
 
 #[derive(Default)]
@@ -222,13 +223,11 @@ struct FakeSlack {
 }
 
 fn answered(status: u16, body: &Value) -> Response {
-    let mut response = Response::builder()
+    Response::builder()
         .status(status)
-        .header("content-type", "application/json");
-    if status == 429 {
-        response = response.header("retry-after", "1");
-    }
-    response.body(Body::from(body.to_string())).unwrap()
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
 }
 
 async fn fake_http(State(slack): State<Arc<FakeSlack>>, request: Request) -> Response {
@@ -255,10 +254,20 @@ async fn fake_http(State(slack): State<Arc<FakeSlack>>, request: Request) -> Res
         .refused
         .iter()
         .find(|((refused, chat), _)| *refused == method && *chat == channel)
-        .map(|(_, refusal)| *refusal);
+        .map(|(place, refusal)| (*place, *refusal));
     match refusal {
-        Some(Refusal::Error(error)) => answered(200, &json!({"ok": false, "error": error})),
-        Some(Refusal::RateLimited) => answered(429, &json!({"ok": false, "error": "ratelimited"})),
+        Some((_, Refusal::Error(error))) => answered(200, &json!({"ok": false, "error": error})),
+        Some((place, Refusal::Once(error))) => {
+            slack.chats.lock().refused.remove(&place);
+            answered(200, &json!({"ok": false, "error": error}))
+        }
+        Some((_, Refusal::RateLimited { seconds })) => {
+            let mut response = answered(429, &json!({"ok": false, "error": "ratelimited"}));
+            response
+                .headers_mut()
+                .insert("retry-after", seconds.to_string().parse().unwrap());
+            response
+        }
         None => {
             let reply = slack
                 .chats
@@ -476,7 +485,7 @@ impl World {
             "memory": {"path": directory.path().join("journal")},
             "assets": {"path": directory.path().join("assets")},
             "durable": {"path": directory.path().join("state").join("state.sqlite")}});
-        config["shutdownGraceMs"] = json!(300);
+        config["shutdownGraceMs"] = json!(3000);
         Self {
             directory,
             slack,
@@ -756,46 +765,136 @@ enum Retry {
     AfterTheRead,
 }
 
-#[tokio::test]
-async fn a_message_missed_while_the_connection_was_lost_is_answered_without_a_restart() {
-    for channel in [ROOM, CHANNEL, DIRECT] {
-        let world = World::new().await;
-        let running = world.start().await;
-        let root = match channel {
-            DIRECT => Some(world.direct_thread()),
-            _ => Some(world.followed(channel).await),
-        };
-        let posts = world.see(|chats| chats.posts.len());
-        let before = world.asked().len();
+#[derive(Clone, Copy)]
+enum Loss {
+    Dropped,
+    Refreshed,
+}
+
+impl World {
+    async fn lose_connection(&self, loss: Loss, meanwhile: &[Value]) {
         let opens = |world: &World| {
             world.see(|chats| {
                 let opens = |(method, _): &&(String, _)| method == "apps.connections.open";
                 chats.calls.iter().filter(opens).count()
             })
         };
-        let opened = opens(&world);
-        world.see(|chats| {
+        let opened = opens(self);
+        self.see(|chats| {
             chats.parked.insert(("apps.connections.open", ""));
-            chats.line.take().unwrap().send(Push::Drop).unwrap();
-        });
-        world
-            .until("the gateway asks for a connection", |world| {
-                opens(world) > opened
+            let line = chats.line.take().unwrap();
+            line.send(match loss {
+                Loss::Dropped => Push::Drop,
+                Loss::Refreshed => {
+                    Push::Frame(json!({"type": "disconnect", "reason": "refresh_requested"}))
+                }
             })
-            .await;
+            .unwrap();
+        });
+        self.until("the gateway asks for a connection", |world| {
+            opens(world) > opened
+        })
+        .await;
+        for message in meanwhile {
+            self.post(message);
+        }
+        self.see(|chats| chats.parked.remove(&("apps.connections.open", "")));
+    }
+}
+
+#[tokio::test]
+async fn a_message_missed_while_the_connection_was_lost_is_answered_without_a_restart() {
+    for (loss, stored) in [
+        (Loss::Dropped, true),
+        (Loss::Dropped, false),
+        (Loss::Refreshed, true),
+    ] {
+        for channel in [ROOM, CHANNEL, DIRECT] {
+            let mut world = World::new().await;
+            if !stored {
+                world.config["sessions"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("durable");
+            }
+            let running = world.start().await;
+            let root = match channel {
+                DIRECT => world.direct_thread(),
+                _ => world.followed(channel).await,
+            };
+            let posts = world.see(|chats| chats.posts.len());
+            let before = world.asked().len();
+            let missed = said(channel, Some(&root), ASKER, "please redo it in blue");
+            world.lose_connection(loss, &[missed]).await;
+            world.caught_up(1).await;
+            world.answers(posts + 1).await;
+            let turns = world.turns_since(before);
+            assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
+            in_order(&turns[0], &["please redo it in blue"]);
+            running.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_thread_followed_from_a_top_level_mention_is_read_after_a_lost_connection() {
+    for channel in [CHANNEL, PRIVATE] {
+        let mut world = World::new().await;
+        world.config["transports"][0]["experience"] = json!("classic");
+        let running = world.start().await;
+        let invite = said(channel, None, ASKER, INVITE);
+        world.post(&invite);
+        world.deliver(&invite);
+        world.answers(1).await;
+        let before = world.asked().len();
+        let missed = said(
+            channel,
+            Some(ts(&invite)),
+            COLLEAGUE,
+            "please redo it in blue",
+        );
+        world.lose_connection(Loss::Dropped, &[missed]).await;
+        world.caught_up(1).await;
+        world.answers(2).await;
+        let turns = world.turns_since(before);
+        assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
+        in_order(&turns[0], &["please redo it in blue"]);
+        running.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_reply_in_an_old_thread_is_read_behind_newer_posts() {
+    for channel in [ROOM, DIRECT] {
+        let world = World::new().await;
+        let first = world.start().await;
+        if channel == ROOM {
+            world.followed(channel).await;
+        }
+        let old = said_at(channel, None, ASKER, "an older matter", &ago(3500));
+        world.post(&old);
+        for minutes in 1..=5 {
+            let newer = said_at(channel, None, ROBOT, "chatter", &ago(60 * minutes));
+            world.post(&newer);
+        }
+        let posts = world.see(|chats| chats.posts.len());
+        first.stop().await;
+        let before = world.asked().len();
+        world.see(|chats| chats.page = Some(2));
         world.post(&said(
             channel,
-            root.as_deref(),
+            Some(ts(&old)),
             ASKER,
             "please redo it in blue",
         ));
-        world.see(|chats| chats.parked.clear());
+        let second = world.start().await;
         world.caught_up(1).await;
         world.answers(posts + 1).await;
         let turns = world.turns_since(before);
         assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
         in_order(&turns[0], &["please redo it in blue"]);
-        running.stop().await;
+        assert_eq!(world.incomplete(channel), 0);
+        second.stop().await;
     }
 }
 
@@ -934,16 +1033,19 @@ async fn strangers_bots_and_threads_nobody_follows_start_nothing() {
 
 #[tokio::test]
 async fn a_refused_read_names_its_chat_and_leaves_the_others_answered() {
-    for refusal in [Refusal::Error("missing_scope"), Refusal::RateLimited] {
+    for refusal in [
+        Refusal::Error("missing_scope"),
+        Refusal::RateLimited { seconds: 1 },
+    ] {
         let world = World::new().await;
         let first = world.start().await;
         let root = world.followed(ROOM).await;
         first.stop().await;
         let before = world.asked().len();
         world.see(|chats| {
-            chats
-                .refused
-                .insert(("conversations.history", ROOM), refusal);
+            for method in ["conversations.history", "conversations.replies"] {
+                chats.refused.insert((method, ROOM), refusal);
+            }
         });
         world.post(&said(
             ROOM,
@@ -986,9 +1088,49 @@ async fn a_read_that_never_ends_delays_neither_the_start_nor_a_chat_it_does_not_
 }
 
 #[tokio::test]
-async fn a_live_message_waits_for_its_chats_read_no_longer_than_the_limit() {
+async fn a_read_that_fails_once_for_a_passing_reason_is_tried_again() {
     let world = World::new().await;
-    let mut slack = crate::transport::slack::SlackTransport::new(
+    world.start().await.stop().await;
+    world.see(|chats| {
+        chats.refused.insert(
+            ("conversations.history", DIRECT),
+            Refusal::Once("internal_error"),
+        )
+    });
+    world.post(&said(DIRECT, None, ASKER, "are you there"));
+    let running = world.start().await;
+    world.answers(1).await;
+    in_order(&world.asked()[0], &["are you there"]);
+    assert_eq!(world.incomplete(DIRECT), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_paused_method_holds_up_only_the_chats_that_need_it() {
+    let world = World::new().await;
+    let first = world.start().await;
+    world.followed(CHANNEL).await;
+    world.followed(PRIVATE).await;
+    first.stop().await;
+    let before = world.asked().len();
+    world.see(|chats| {
+        for channel in [CHANNEL, PRIVATE] {
+            chats.refused.insert(
+                ("conversations.replies", channel),
+                Refusal::RateLimited { seconds: 60 },
+            );
+        }
+    });
+    world.post(&said(DIRECT, None, ASKER, "are you there"));
+    let second = world.start().await;
+    world.answers(3).await;
+    in_order(&world.turns_since(before)[0], &["are you there"]);
+    assert_eq!(world.events("gateway_slack_caught_up"), 0);
+    second.stop().await;
+}
+
+fn transport(world: &World) -> crate::transport::slack::SlackTransport {
+    crate::transport::slack::SlackTransport::new(
         "fixture-slack".to_owned(),
         world.config["transports"][0]["endpoint"]
             .as_str()
@@ -996,10 +1138,29 @@ async fn a_live_message_waits_for_its_chats_read_no_longer_than_the_limit() {
             .to_owned(),
         "synthetic-app".to_owned(),
         "synthetic-bot".to_owned(),
-        SlackExperience::Classic,
+        SlackExperience::Agent,
     )
     .unwrap()
-    .with_hold(Duration::from_millis(200));
+}
+
+async fn next_event(slack: &mut crate::transport::slack::SlackTransport) -> TransportEvent {
+    tokio::time::timeout(Duration::from_secs(10), slack.next())
+        .await
+        .expect("an event comes")
+        .unwrap()
+}
+
+fn missed_texts(event: &TransportEvent) -> Vec<&str> {
+    let TransportEvent::Missed(lines) = event else {
+        panic!("the lines come from the read: {event:?}");
+    };
+    lines.iter().map(|line| line.text.as_str()).collect()
+}
+
+#[tokio::test]
+async fn nothing_older_follows_a_live_message_whose_chats_read_ran_out_of_time() {
+    let world = World::new().await;
+    let mut slack = transport(&world).with_read_time(Duration::from_millis(700));
     slack.connect().await.unwrap();
     world.connected(1).await;
     world.see(|chats| chats.line.take().unwrap().send(Push::Drop).unwrap());
@@ -1011,25 +1172,85 @@ async fn a_live_message_waits_for_its_chats_read_no_longer_than_the_limit() {
     let live = said(DIRECT, None, ASKER, "the live line");
     world.post(&live);
     world.deliver(&live);
-    let first = tokio::time::timeout(Duration::from_secs(10), slack.next())
-        .await
-        .expect("the wait has a limit")
-        .unwrap();
     assert!(
-        matches!(&first, TransportEvent::Message(message) if message.text == "the live line"),
-        "{first:?}"
+        tokio::time::timeout(Duration::from_millis(300), slack.next())
+            .await
+            .is_err(),
+        "the live line waits while its chat is read"
     );
-    assert_eq!(world.events("gateway_slack_catch_up_slow"), 1);
+    let event = next_event(&mut slack).await;
+    assert!(
+        matches!(&event, TransportEvent::Message(message) if message.text == "the live line"),
+        "{event:?}"
+    );
+    assert_eq!(world.incomplete(DIRECT), 1);
     world.see(|chats| chats.parked.clear());
-    let second = tokio::time::timeout(Duration::from_secs(10), slack.next())
-        .await
-        .expect("the read goes on")
-        .unwrap();
-    let TransportEvent::Missed(lines) = second else {
-        panic!("the missed line comes from the read: {second:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), slack.next())
+            .await
+            .is_err(),
+        "an older line comes after a newer one"
+    );
+}
+
+#[tokio::test]
+async fn a_missed_line_counts_as_read_only_once_it_was_handed_over() {
+    let world = World::new().await;
+    let generation = crate::gateway::CurrentGeneration::boot(Arc::default(), Arc::default());
+    generation.set_store(Some(durable_store(world.directory.path())));
+    let open = async || {
+        let mut slack = transport(&world).with_generation(generation.clone());
+        slack.connect().await.unwrap();
+        slack
     };
-    let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-    assert_eq!(texts, ["the missed line"]);
+    drop(open().await);
+    world.post(&said(DIRECT, None, ASKER, "the first matter"));
+    world.post(&said(DIRECT, None, ASKER, "the second matter"));
+
+    let mut stopped = open().await;
+    let event = next_event(&mut stopped).await;
+    assert_eq!(missed_texts(&event), ["the first matter"]);
+    // The stop comes before the gateway's queue has taken the event.
+    drop(stopped);
+
+    let mut stopped = open().await;
+    let event = next_event(&mut stopped).await;
+    assert_eq!(missed_texts(&event), ["the first matter"]);
+    let event = next_event(&mut stopped).await;
+    assert_eq!(missed_texts(&event), ["the second matter"]);
+    drop(stopped);
+
+    let mut last = open().await;
+    let event = next_event(&mut last).await;
+    assert_eq!(missed_texts(&event), ["the second matter"]);
+}
+
+#[tokio::test]
+async fn slacks_later_try_of_a_read_message_starts_nothing_after_a_thousand_others() {
+    let world = World::new().await;
+    let mut slack = transport(&world);
+    slack.connect().await.unwrap();
+    world.connected(1).await;
+    world.see(|chats| chats.line.take().unwrap().send(Push::Drop).unwrap());
+    slack.next().await.unwrap_err();
+    let missed = said(DIRECT, None, ASKER, "please redo it in blue");
+    world.post(&missed);
+    slack.connect().await.unwrap();
+    world.connected(2).await;
+    let event = next_event(&mut slack).await;
+    assert_eq!(missed_texts(&event), ["please redo it in blue"]);
+    let others = 1030;
+    for other in 0..others {
+        world.deliver(&said(DIRECT, None, ASKER, &format!("other {other}")));
+        next_event(&mut slack).await;
+    }
+    world.deliver(&missed);
+    world.deliver(&said(DIRECT, None, ASKER, "the last one"));
+    let event = next_event(&mut slack).await;
+    assert!(
+        matches!(&event, TransportEvent::Message(message) if message.text == "the last one"),
+        "{event:?}"
+    );
 }
 
 #[tokio::test]
@@ -1039,7 +1260,7 @@ async fn nothing_older_than_an_hour_is_read_and_the_log_says_so() {
     durable_store(world.directory.path())
         .keep_note(
             HEARD,
-            &json!({"until": ago(7200), "received": [], "read": []}),
+            &json!({"until": ago(7200), "received": [], "read": [], "unacknowledged": []}),
         )
         .unwrap();
     world.post(&said_at(DIRECT, None, ASKER, "the stale line", &ago(5400)));
@@ -1109,6 +1330,239 @@ async fn lines_missed_from_several_people_become_one_turn_with_their_files() {
         in_order(&turns[0], &["here is the sketch", "build what it shows"]);
         assert!(turns[0].contains("sketch.txt"), "{}", turns[0]);
         second.stop().await;
+    }
+}
+
+fn with_sketch(mut message: Value) -> Value {
+    message["files"] = json!([{"id": "F0SKETCH", "name": "sketch.txt", "mimetype": "text/plain",
+        "size": 24, "url_private_download": "https://files.slack.com/f/F0SKETCH/sketch.txt"}]);
+    message
+}
+
+#[tokio::test]
+async fn a_strangers_file_is_not_attached_to_a_known_persons_turn() {
+    for channel in [ROOM, PRIVATE, CHANNEL] {
+        let world = World::new().await;
+        let first = world.start().await;
+        let root = world.followed(channel).await;
+        first.stop().await;
+        let before = world.asked().len();
+        world.post(&with_sketch(said(
+            channel,
+            Some(&root),
+            STRANGER,
+            "here is the sketch",
+        )));
+        world.post(&said(channel, Some(&root), ASKER, "build what it shows"));
+        let second = world.start().await;
+        world.answers(2).await;
+        let turns = world.turns_since(before);
+        assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
+        in_order(&turns[0], &["build what it shows"]);
+        assert!(!turns[0].contains("chat-asset:"), "{channel}: {}", turns[0]);
+        if channel != CHANNEL {
+            assert!(!turns[0].contains("sketch"), "{channel}: {}", turns[0]);
+        }
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn each_missed_file_is_named_only_with_its_own_line() {
+    for channel in [ROOM, CHANNEL] {
+        let world = World::new().await;
+        let first = world.start().await;
+        let root = world.followed(channel).await;
+        first.stop().await;
+        let before = world.asked().len();
+        world.post(&with_sketch(said(
+            channel,
+            Some(&root),
+            COLLEAGUE,
+            "here is the sketch",
+        )));
+        world.post(&said(channel, Some(&root), ASKER, "build what it shows"));
+        world.post(&said(channel, Some(&root), COLLEAGUE, "and make it larger"));
+        let second = world.start().await;
+        world.answers(2).await;
+        let turns = world.turns_since(before);
+        assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
+        in_order(
+            &turns[0],
+            &[
+                "[posted a file: sketch.txt",
+                "here is the sketch",
+                "build what it shows",
+                "and make it larger",
+                "chat-asset:",
+            ],
+        );
+        assert_eq!(turns[0].matches("posted a file").count(), 1, "{}", turns[0]);
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn two_threads_missed_in_one_room_each_become_one_turn() {
+    let mut world = World::new().await;
+    world.config["routes"][0]["steering"] = json!("queue");
+    let first = world.start().await;
+    let root = world.followed(ROOM).await;
+    let other = said_at(ROOM, None, COLLEAGUE, "another matter", &ago(2000));
+    world.post(&other);
+    first.stop().await;
+    let before = world.asked().len();
+    for (thread, line) in [
+        (root.as_str(), "one, first"),
+        (root.as_str(), "one, second"),
+        (ts(&other), "two, first"),
+        (ts(&other), "two, second"),
+    ] {
+        world.post(&said(ROOM, Some(thread), ASKER, line));
+    }
+    world.see(|chats| chats.parked.insert(("model", "")));
+    let second = world.start().await;
+    world
+        .until("both threads are taken up", |world| {
+            world.asked().len() >= before + 2
+        })
+        .await;
+    world.see(|chats| chats.parked.clear());
+    world.answers(3).await;
+    let mut turns = world.turns_since(before);
+    turns.sort_by_key(|turn| turn.contains("two, second"));
+    assert_eq!(turns.len(), 2, "{turns:#?}");
+    in_order(&turns[0], &["one, first", "one, second"]);
+    in_order(&turns[1], &["two, first", "two, second"]);
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn every_missed_line_reaches_the_model_once_however_short_the_rooms_history_is() {
+    for channel in [ROOM, PRIVATE] {
+        let world = World::new().await;
+        let first = world.start().await;
+        let root = world.followed(channel).await;
+        first.stop().await;
+        let before = world.asked().len();
+        let lines: Vec<String> = (1..=30).map(|line| format!("line {line:02}.")).collect();
+        for line in &lines {
+            world.post(&said(channel, Some(&root), COLLEAGUE, line));
+        }
+        let second = world.start().await;
+        world.answers(2).await;
+        let turns = world.turns_since(before);
+        assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        in_order(&turns[0], &lines);
+        let more = said(channel, Some(&root), ASKER, "<@U0BOTBOT> and now");
+        world.post(&more);
+        world.deliver(&more);
+        world.answers(3).await;
+        for request in world.see(|chats| chats.asked.split_off(before)) {
+            let request = json!(request).to_string();
+            assert_eq!(request.matches("line 30.").count(), 1, "{request}");
+        }
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn more_missed_lines_than_one_turn_takes_are_answered_by_a_second_turn() {
+    let world = World::new().await;
+    let first = world.start().await;
+    let root = world.followed(ROOM).await;
+    first.stop().await;
+    let before = world.asked().len();
+    let lines: Vec<String> = (1..=130).map(|line| format!("line {line:03}.")).collect();
+    for line in &lines {
+        world.post(&said(ROOM, Some(&root), COLLEAGUE, line));
+    }
+    let second = world.start().await;
+    world.answers(3).await;
+    let turns = world.turns_since(before);
+    assert_eq!(turns.len(), 2, "{turns:#?}");
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    in_order(&turns[0], &lines[..100]);
+    in_order(&turns[1], &lines[100..]);
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_strangers_line_stays_after_the_missed_request_in_the_rooms_history() {
+    for channel in [ROOM, PRIVATE] {
+        let world = World::new().await;
+        let first = world.start().await;
+        let root = world.followed(channel).await;
+        first.stop().await;
+        let before = world.asked().len();
+        world.post(&said(
+            channel,
+            Some(&root),
+            COLLEAGUE,
+            "please redo it in blue",
+        ));
+        world.post(&said(channel, Some(&root), STRANGER, "me too"));
+        let second = world.start().await;
+        world.answers(2).await;
+        let turns = world.turns_since(before);
+        assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
+        let more = said(channel, Some(&root), ASKER, "<@U0BOTBOT> and now");
+        world.post(&more);
+        world.deliver(&more);
+        world.answers(3).await;
+        let request = world.see(|chats| json!(chats.asked.last()).to_string());
+        in_order(
+            &request,
+            &[
+                "please redo it in blue",
+                "[ message from unregistered user, ignore ]",
+                "and now",
+            ],
+        );
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_of_missed_lines_links_the_receipt_of_each_with_its_sender() {
+    for channel in [ROOM, CHANNEL] {
+        let world = World::new().await;
+        let first = world.start().await;
+        let root = world.followed(channel).await;
+        first.stop().await;
+        let lines = [
+            (COLLEAGUE, "please redo it in blue"),
+            (ASKER, "and make it larger"),
+        ]
+        .map(|(who, text)| said(channel, Some(&root), who, text));
+        for line in &lines {
+            world.post(line);
+        }
+        let (exported, _exporting) = dekopon_test_support::ExportedSpans::install();
+        let second = world.start().await;
+        world.answers(2).await;
+        second.stop().await;
+        let turn = exported.find("gateway.message", &[]).unwrap();
+        let linked: Vec<_> = turn
+            .links
+            .links
+            .iter()
+            .map(|link| link.span_context.span_id())
+            .collect();
+        for line in &lines {
+            let subject = Subject::slack_user(WORKSPACE, line["user"].as_str().unwrap()).unwrap();
+            let receipt = exported
+                .find(
+                    "transport.receive",
+                    &[("message.id", ts(line)), ("subject", &subject.to_string())],
+                )
+                .unwrap_or_else(|| panic!("no receipt names the sender of {line}"));
+            assert!(
+                linked.contains(&receipt.span_context.span_id()),
+                "{channel}: {line}"
+            );
+        }
     }
 }
 

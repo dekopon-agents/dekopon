@@ -242,6 +242,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         received_at: tokio::time::Instant::now(),
         earlier: Vec::new(),
         waiting: None,
+        gathered: Default::default(),
         tracking: crate::message_status::Tracking::watched(TurnWatch { answer, held }),
     })));
     // The turn is stopped if this request is answered at the limit, and also if its connection

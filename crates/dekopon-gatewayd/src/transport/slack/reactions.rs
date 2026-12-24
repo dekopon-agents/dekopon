@@ -284,6 +284,7 @@ impl SlackTransport {
                 received_at: Instant::now(),
                 earlier: Vec::new(),
                 waiting: None,
+                gathered: Default::default(),
                 tracking: Default::default(),
             })));
         Ok(())

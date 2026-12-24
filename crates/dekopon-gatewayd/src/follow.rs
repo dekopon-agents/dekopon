@@ -41,20 +41,25 @@ impl Arrival for Overheard<'_> {
 
     fn words(self) -> Words {
         let post = self.0;
-        // The files come first because a long post is cut at its end.
-        let mut lines: Vec<_> = post
-            .assets
-            .iter()
-            .map(|file| posted(file, &post.message_id))
-            .collect();
-        if lines.is_empty() || !post.text.is_empty() {
-            lines.push(std::mem::take(&mut post.text));
-        }
+        let text = std::mem::take(&mut post.text);
         Words::Said {
             by: Speaker::Person(post.subject.name().clone()),
-            text: lines.join("\n"),
+            text: with_files(post, text),
         }
     }
+}
+
+pub(crate) fn with_files(post: &InboundMessage, text: String) -> String {
+    // The files come first because a long post is cut at its end.
+    let mut lines: Vec<_> = post
+        .assets
+        .iter()
+        .map(|file| posted(file, &post.message_id))
+        .collect();
+    if lines.is_empty() || !text.is_empty() {
+        lines.push(text);
+    }
+    lines.join("\n")
 }
 
 fn posted(file: &PendingAsset, message: &MessageId) -> String {
@@ -95,36 +100,6 @@ fn carry(from: &mut InboundMessage, to: &mut InboundMessage) -> bool {
     to.earlier = std::mem::take(&mut from.earlier);
     to.earlier.push(line);
     true
-}
-
-pub(crate) fn gather(mut older: InboundMessage, newest: &mut InboundMessage, room: KeepsRoom) {
-    match room {
-        // The turn writes the older lines to the room's history, under their own speakers.
-        KeepsRoom::Yes => {}
-        KeepsRoom::No => {
-            let (text, earlier) = (older.text.clone(), older.earlier.clone());
-            carry(&mut older, newest);
-            (older.text, older.earlier) = (text, earlier);
-        }
-    }
-    // A follow turn may stay silent, which is no answer to this person's own request.
-    if older.subject == newest.subject
-        && let (MessageId::Native(_), MessageId::Follow(id, _)) =
-            (&older.message_id, &mut newest.message_id)
-    {
-        newest.message_id = MessageId::Native(std::mem::take(id));
-    }
-    newest.assets.splice(0..0, older.assets.iter().cloned());
-    if let Some(waiting) = &older.waiting {
-        older.tracking.absorb(waiting.tracking.clone());
-    }
-    newest.waiting = Some(Box::new(older));
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum KeepsRoom {
-    Yes,
-    No,
 }
 
 #[derive(Default)]

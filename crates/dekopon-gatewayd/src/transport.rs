@@ -67,7 +67,20 @@ pub(crate) struct InboundMessage {
     pub received_at: tokio::time::Instant,
     pub earlier: Vec<String>,
     pub waiting: Option<Box<InboundMessage>>,
+    pub gathered: Gathered,
     pub tracking: crate::message_status::Tracking,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Gathered {
+    pub before: Vec<InboundMessage>,
+    pub refused: Vec<RefusedLine>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RefusedLine {
+    pub message: InboundMessage,
+    pub speaker: Option<dekopon_broker_protocol::SessionParticipant>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +102,40 @@ impl InboundMessage {
         match &self.trigger_instructions {
             Some(slack::SlackTrigger::ThumbsUp(agent)) => Some(agent),
             Some(slack::SlackTrigger::Message(_)) | None => None,
+        }
+    }
+
+    pub(crate) fn newest_of(mut lines: Vec<Self>) -> Option<Self> {
+        let mut newest = lines.pop()?;
+        // A follow turn may stay silent, which is no answer to this person's own request.
+        if let MessageId::Follow(id, _) = &mut newest.message_id
+            && lines.iter().any(|line| {
+                line.subject == newest.subject && matches!(line.message_id, MessageId::Native(_))
+            })
+        {
+            newest.message_id = MessageId::Native(std::mem::take(id));
+        }
+        newest.gathered.before = lines;
+        Some(newest)
+    }
+
+    pub(crate) fn receive_spans(&self) -> Vec<tracing::Span> {
+        self.gathered
+            .before
+            .iter()
+            .chain([self])
+            .map(|line| line.receive_span.clone())
+            .collect()
+    }
+
+    pub(crate) fn track_together(&self) {
+        for line in self.gathered.before.iter().chain([self]) {
+            if let Some(waiting) = &line.waiting {
+                self.tracking.absorb(waiting.tracking.clone());
+            }
+        }
+        for line in &self.gathered.before {
+            self.tracking.absorb(line.tracking.clone());
         }
     }
 

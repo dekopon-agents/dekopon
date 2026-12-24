@@ -15,7 +15,7 @@ use removal::{Mark, Pauses, Removals, timed_out};
 
 use dekopon_concurrency::Mutex;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -142,10 +142,14 @@ struct Observation {
 
 type Frame = Option<Result<Message, tokio_tungstenite::tungstenite::Error>>;
 
+enum Arrived {
+    Read(Value),
+    Held(Held),
+}
+
 enum Pumped {
     Frame(Result<Frame, tokio::time::error::Elapsed>),
     Read(Option<Read>),
-    HeldTooLong,
     Minute,
 }
 
@@ -171,7 +175,8 @@ pub(crate) struct SlackTransport {
     seen: SeenIds,
     heard: Heard,
     catch_up: Option<CatchUp>,
-    hold: Duration,
+    read_time: Duration,
+    handed: Vec<Line>,
     waiting_since: Instant,
     receipts: Tracked<Receipt>,
     channel_kinds: Tracked<SlackChannelKind>,
@@ -231,7 +236,8 @@ impl SlackTransport {
             seen: SeenIds::new(DEDUP_CAPACITY),
             heard: Heard::new(&heard_as),
             catch_up: None,
-            hold: missed::HOLD,
+            read_time: missed::READ_TIME,
+            handed: Vec::new(),
             waiting_since: Instant::now(),
             receipts: Tracked::new(DEDUP_CAPACITY),
             channel_kinds: Tracked::new(MAX_TRACKED_CHANNEL_KINDS),
@@ -256,8 +262,8 @@ impl SlackTransport {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_hold(mut self, hold: Duration) -> Self {
-        self.hold = hold;
+    pub(crate) fn with_read_time(mut self, read_time: Duration) -> Self {
+        self.read_time = read_time;
         self
     }
 
@@ -317,14 +323,15 @@ impl SlackTransport {
     async fn pump(&mut self) -> Result<(), TransportError> {
         let silent_at = self.waiting_since + self.deadline;
         let minute_at = self.heard.due();
-        let hold_until = self.catch_up.as_ref().and_then(CatchUp::hold_until);
+        let has_room = self.catch_up.as_ref().is_none_or(CatchUp::has_room);
         let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
         let pumped = tokio::select! {
-            frame = timeout_at(silent_at, socket.stream.next()) => Pumped::Frame(frame),
+            frame = timeout_at(silent_at, socket.stream.next()), if has_room => {
+                Pumped::Frame(frame)
+            }
             Some(read) = OptionFuture::from(self.catch_up.as_mut().map(CatchUp::next)) => {
                 Pumped::Read(read)
             }
-            Some(()) = OptionFuture::from(hold_until.map(sleep_until)) => Pumped::HeldTooLong,
             () = sleep_until(minute_at) => Pumped::Minute,
         };
         match pumped {
@@ -334,19 +341,6 @@ impl SlackTransport {
                 taken
             }
             Pumped::Read(read) => self.take_read(read).await,
-            Pumped::HeldTooLong => {
-                let held = self.catch_up.as_mut().map(CatchUp::release);
-                let held = held.unwrap_or_default();
-                if !held.is_empty() {
-                    dekopon_core::warn_event!(
-                        event: "gateway_slack_catch_up_slow",
-                        class: "hold-limit",
-                        transport = %self.name,
-                        message.count = held.len()
-                    );
-                }
-                self.accept_held(held).await
-            }
             Pumped::Minute => self.heard.minute().await.map_err(unsaved),
         }
     }
@@ -458,7 +452,7 @@ impl SlackTransport {
         for key in self.heard.known() {
             self.seen.insert(key.to_owned());
         }
-        let held = self.catch_up.take().map(|mut last| last.release());
+        let held = self.catch_up.take().map(CatchUp::into_held);
         let Some(since) = since else {
             return Ok(());
         };
@@ -474,7 +468,7 @@ impl SlackTransport {
             Arc::clone(&self.replier),
             since.from,
             self.unread_chats(),
-            self.hold,
+            self.read_time,
             held.unwrap_or_default(),
         ));
         Ok(())
@@ -488,14 +482,7 @@ impl SlackTransport {
             .and_then(crate::gateway::CurrentGeneration::follow_table)
         {
             let live = table.followed(&self.name, SystemTime::now());
-            if live.unplaced > 0 {
-                dekopon_core::warn_event!(
-                    event: "gateway_slack_catch_up_incomplete",
-                    class: "place-unknown",
-                    transport = %self.name,
-                    follow.count = live.unplaced
-                );
-            }
+            let mut unplaced = live.unplaced;
             for Conversation {
                 kind, id, thread, ..
             } in live.places
@@ -505,17 +492,28 @@ impl SlackTransport {
                     (ConversationKind::GroupDirectMessage, thread) => {
                         Chat::Room { channel, thread }
                     }
-                    (ConversationKind::Thread, Some(thread)) => Chat::Thread { channel, thread },
-                    (
-                        ConversationKind::Thread
-                        | ConversationKind::Channel
-                        | ConversationKind::DirectMessage,
-                        _,
-                    ) => continue,
+                    // A follow made by a channel's top-level message keeps that message's kind.
+                    (ConversationKind::Thread | ConversationKind::Channel, Some(thread)) => {
+                        Chat::Thread { channel, thread }
+                    }
+                    // Every direct message is read anyway.
+                    (ConversationKind::DirectMessage, _) => continue,
+                    (ConversationKind::Thread | ConversationKind::Channel, None) => {
+                        unplaced += 1;
+                        continue;
+                    }
                 };
                 if !followed.contains(&chat) {
                     followed.push(chat);
                 }
+            }
+            if unplaced > 0 {
+                dekopon_core::warn_event!(
+                    event: "gateway_slack_catch_up_incomplete",
+                    class: "place-unknown",
+                    transport = %self.name,
+                    follow.count = unplaced
+                );
             }
         }
         let mut owned = BTreeMap::<String, Vec<String>>::new();
@@ -596,10 +594,10 @@ impl SlackTransport {
         let mut missed = BTreeMap::new();
         for row in rows {
             if let Some(line) = Line::of(&team, &row)
-                && !self.heard.knows(&line)
+                && !self.heard.heard(&line)
                 && !self.seen.contains(line.key())
             {
-                missed.insert(line.ts().clone(), (line, row, None));
+                missed.insert(line.ts().clone(), (line, Arrived::Read(row)));
             }
         }
         if missed.is_empty() {
@@ -612,38 +610,45 @@ impl SlackTransport {
                 edits.push(held);
                 continue;
             };
-            let event = held.event().clone();
-            missed.entry(line.ts().clone()).or_insert((
-                line,
-                event,
-                Some((held.received, held.observed)),
-            ));
+            match missed.entry(line.ts().clone()) {
+                Entry::Vacant(place) => {
+                    place.insert((line, Arrived::Held(held)));
+                }
+                Entry::Occupied(mut place) => match &place.get().1 {
+                    Arrived::Read(_) => {
+                        place.insert((line, Arrived::Held(held)));
+                    }
+                    Arrived::Held(_) => {}
+                },
+            }
         }
-        // Saved before any turn starts, so a stop from here on leaves the lines read.
-        self.heard
-            .took(missed.values().map(|(line, ..)| line))
-            .await
-            .map_err(unsaved)?;
         let mut conversations: Vec<Vec<InboundMessage>> = Vec::new();
-        for (_, event, receipt) in missed.into_values() {
-            let (received, observed) = receipt.unwrap_or_else(|| {
-                let received = receive_span(ChatTransportKind::Slack);
-                let observed = Observation {
-                    received_at: Instant::now(),
-                    invitation: self.group_invitation_at_receipt(Some(&team), &event),
-                    thread_invitation: self.thread_invitation_at_receipt(Some(&team), &event),
-                    invitations: Arc::default(),
-                };
-                (received, Some(observed))
-            });
-            record_attachment_shape(&event, &received);
+        for (line, arrived) in missed.into_values() {
+            let (frame, received, observed) = match arrived {
+                Arrived::Held(Held {
+                    frame,
+                    received,
+                    observed,
+                }) => (frame, received, observed),
+                Arrived::Read(row) => {
+                    let received = receive_span(ChatTransportKind::Slack);
+                    let frame = json!({"payload": {"team_id": team, "event": row}});
+                    let observed = self.observe_receipt(&frame, &received);
+                    (frame, received, observed)
+                }
+            };
+            let event = &frame["payload"]["event"];
+            record_attachment_shape(event, &received);
             let routed = self
-                .routable_observed(&team, &event, &received, observed)
+                .routable_observed(&team, event, &received, observed)
                 .instrument(received.clone())
                 .await;
             let message = match routed {
                 Ok(Some(message)) => message,
-                Ok(None) => continue,
+                Ok(None) => {
+                    self.heard.took(&[line]);
+                    continue;
+                }
                 Err(error) => {
                     received.in_scope(|| {
                         dekopon_core::warn_event!(
@@ -657,7 +662,7 @@ impl SlackTransport {
                 }
             };
             received.record("message.id", message.message_id.to_string().as_str());
-            self.remember_for_late_forward(&team, &event, &message);
+            self.remember_for_late_forward(&team, event, &message);
             match conversations.iter_mut().find(|lines| {
                 lines
                     .iter()
@@ -677,6 +682,27 @@ impl SlackTransport {
         self.pending
             .extend(conversations.into_iter().map(TransportEvent::Missed));
         self.accept_held(edits).await
+    }
+
+    fn hand_over(&mut self, event: &TransportEvent) {
+        if let (TransportEvent::Missed(lines), Some(team)) = (event, &self.team_id) {
+            self.handed = lines
+                .iter()
+                .filter_map(|line| Line::of_message(team, line))
+                .collect();
+        }
+    }
+
+    // The caller comes back once its queue holds the event, so a stop before that reads the lines again.
+    async fn settle_handed(&mut self) {
+        if self.handed.is_empty() {
+            return;
+        }
+        self.heard.took(&std::mem::take(&mut self.handed));
+        match self.heard.save().await {
+            // The store has reported the failure and stops the gateway.
+            Ok(()) | Err(crate::store::StoreFailed) => {}
+        }
     }
 
     async fn cancel_pressed(&mut self, frame: &Value) -> Result<(), TransportError> {
@@ -1100,7 +1126,7 @@ impl SlackTransport {
             return Ok(None);
         };
         let delivery_key = delivery_key(team, channel, ts);
-        if self.seen.contains(&delivery_key) {
+        if self.seen.contains(&delivery_key) || self.heard.has_read(&delivery_key) {
             return Ok(None);
         }
         let tracking = match (&self.generation, &self.workspace) {
@@ -1299,6 +1325,7 @@ impl SlackTransport {
             received_at: room_received_at.unwrap_or_else(tokio::time::Instant::now),
             earlier: Vec::new(),
             waiting: None,
+            gathered: Default::default(),
             tracking,
             asset_overflow: projection.asset_overflow,
             input_refusal: None,
@@ -1388,6 +1415,7 @@ impl SlackTransport {
             received_at: tokio::time::Instant::now(),
             earlier: Vec::new(),
             waiting: None,
+            gathered: Default::default(),
             tracking: Default::default(),
             asset_overflow: file_count > MAX_ATTACHMENTS,
             input_refusal: None,
@@ -1730,8 +1758,10 @@ impl ChatTransport for SlackTransport {
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
         Box::pin(async move {
             self.waiting_since = Instant::now();
+            self.settle_handed().await;
             loop {
                 if let Some(event) = self.pending.pop_front() {
+                    self.hand_over(&event);
                     return Ok(event);
                 }
                 if let Err(error) = self.pump().await {

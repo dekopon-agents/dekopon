@@ -83,6 +83,7 @@ use arrivals::{Plan, Voice};
 use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsAs, companion};
 mod failover;
 pub(crate) use failover::Failover;
+mod gathered;
 mod learned;
 mod mail;
 pub(crate) use mail::MailRoom;
@@ -456,14 +457,6 @@ impl ModelCache {
 
     pub(crate) fn retire(&self) {
         self.factory.retire();
-    }
-}
-
-pub(crate) fn keeps_room(route: &BoundRoute, message: &InboundMessage) -> crate::follow::KeepsRoom {
-    if slack_history::enabled(route, message) {
-        crate::follow::KeepsRoom::Yes
-    } else {
-        crate::follow::KeepsRoom::No
     }
 }
 
@@ -1114,6 +1107,16 @@ impl SessionGate {
         }
     }
 
+    pub(crate) fn is_answering(&self, message: &InboundMessage) -> bool {
+        match self.in_flight.lock().get(&admission_key(message)) {
+            Some(Holder::Session(mailbox)) => {
+                mailbox.active.iter().any(|turn| turn.matches(message))
+                    || mailbox.waiting(message) != 0
+            }
+            Some(Holder::Probe) | None => false,
+        }
+    }
+
     pub(crate) fn admit(
         &self,
         route: &BoundRoute,
@@ -1517,10 +1520,7 @@ impl SessionAdmission {
     }
 
     fn give_back(&self, route: &BoundRoute, mut message: InboundMessage) {
-        message
-            .receive_span
-            .in_scope(|| crate::collection::record_received(&message));
-        let receipts = Dispositions::new(vec![message.receive_span.clone()]);
+        let receipts = Dispositions::new(message.receive_spans());
         let plan = Plan::request(route, &mut message, &receipts);
         if let Some(Holder::Session(mailbox)) =
             self.lease.gate.in_flight.lock().get_mut(&self.lease.key)
@@ -2213,7 +2213,7 @@ pub(crate) fn run_session_serving(
     (serving, asker, delivery): (Serving, Option<Asker>, Option<crate::wake::DeliveryTicket>),
     resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
-    let receipts = Dispositions::new(vec![message.receive_span.clone()]).with_delivery(delivery);
+    let receipts = Dispositions::new(message.receive_spans()).with_delivery(delivery);
     // Admission runs before the task is spawned, so a later event for this message finds it in
     // the gate instead of racing the task's first poll.
     let span = message_span(&route, &message, &receipts);
@@ -2334,6 +2334,10 @@ fn admit(
     receipts: Dispositions,
     asker: Option<Asker>,
 ) -> Admitting {
+    for line in &message.gathered.before {
+        line.receive_span
+            .in_scope(|| crate::collection::record_received(line));
+    }
     crate::collection::record_received(&message);
     let liveness = message.liveness.clone();
     let message_kind = message.conversation.kind;
@@ -2502,6 +2506,7 @@ async fn run_admitted(
         span_failure,
         deferred,
         delivery,
+        refused_in_room,
     } = session(
         runner,
         route,
@@ -2517,13 +2522,17 @@ async fn run_admitted(
     .instrument(session_span)
     .await;
     let span = tracing::Span::current();
-    let given_back = match message.waiting.take() {
-        Some(waiting) if outcome == MessageOutcome::Unauthorized => Some(waiting),
-        Some(waiting) => {
-            message.tracking.absorb(waiting.tracking);
-            None
+    let mut refused = std::mem::take(&mut message.gathered.refused);
+    let given_back = if outcome == MessageOutcome::Unauthorized {
+        let before = std::mem::take(&mut message.gathered.before);
+        if let Some(RefusedInRoom(speaker)) = refused_in_room {
+            let message = message.clone();
+            refused.insert(0, crate::transport::RefusedLine { message, speaker });
         }
-        None => None,
+        gathered::next_lead(before, &mut message, &mut refused)
+    } else {
+        message.track_together();
+        None
     };
     message.tracking.finished(TurnEnd {
         outcome,
@@ -2536,10 +2545,22 @@ async fn run_admitted(
         span.record("error.type", span_failure.or(failure));
     }
     receipts.settle(delivery).await;
+    if given_back.is_some() {
+        receipts.spans = vec![message.receive_span.clone()];
+    }
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
-    if let Some(waiting) = given_back {
-        admission.give_back(route, *waiting);
+    for line in &refused {
+        slack_history::record_line(runner, route, &line.message, line.speaker.as_ref()).await;
+    }
+    if let Some(gathered::NextLead { message, received }) = given_back {
+        match received {
+            gathered::Received::Recorded => {}
+            gathered::Received::Unrecorded => message
+                .receive_span
+                .in_scope(|| crate::collection::record_received(&message)),
+        }
+        admission.give_back(route, message);
     }
     admission
 }
@@ -2551,9 +2572,19 @@ struct Ended {
     span_failure: Option<&'static str>,
     deferred: Deferred,
     delivery: crate::wake::DeliveryDisposition,
+    refused_in_room: Option<RefusedInRoom>,
 }
 
+struct RefusedInRoom(Option<SessionParticipant>);
+
 impl Ended {
+    fn refused_in_room(speaker: Option<SessionParticipant>) -> Self {
+        Self {
+            refused_in_room: Some(RefusedInRoom(speaker)),
+            ..MessageOutcome::Unauthorized.into()
+        }
+    }
+
     fn failed(class: &'static str) -> Self {
         Self {
             failure: Some(class),
@@ -2571,6 +2602,7 @@ impl From<MessageOutcome> for Ended {
             span_failure: None,
             deferred: Deferred::default(),
             delivery: crate::wake::DeliveryDisposition::Handled,
+            refused_in_room: None,
         }
     }
 }
@@ -3059,6 +3091,7 @@ async fn session_turn(
             refusal,
         )))) => {
             revoke_thread_ownership(runner, message).await;
+            let mut refused_in_room = None;
             let quiet = message.trigger_instructions.is_some()
                 && match &refusal {
                     SessionRefusal::UnmappedSubject | SessionRefusal::AgentDenied { .. } => true,
@@ -3089,8 +3122,7 @@ async fn session_turn(
                         "gateway.session.rejected"
                     );
                     if shared_room {
-                        slack_history::record_refusal(runner, route, &key, message, None).await;
-                        return MessageOutcome::Unauthorized.into();
+                        return Ended::refused_in_room(None);
                     }
                     if !quiet && !runner.gate.stranger_reply() {
                         return MessageOutcome::Unauthorized.into();
@@ -3105,17 +3137,10 @@ async fn session_turn(
                 }
                 SessionRefusal::AgentDenied { principal } => {
                     if shared_room {
-                        slack_history::record_refusal(
-                            runner,
-                            route,
-                            &key,
-                            message,
-                            Some(&SessionParticipant {
-                                principal,
-                                github_login: None,
-                            }),
-                        )
-                        .await;
+                        refused_in_room = Some(RefusedInRoom(Some(SessionParticipant {
+                            principal,
+                            github_login: None,
+                        })));
                     }
                     tracing::info!(
                         event = "gateway_session_rejected",
@@ -3152,7 +3177,10 @@ async fn session_turn(
             if !is_follow && !is_space_wake && !quiet && answer(driver, message, &reply).await {
                 reply_delivered(MessageOutcome::Unauthorized);
             }
-            return MessageOutcome::Unauthorized.into();
+            return Ended {
+                refused_in_room,
+                ..MessageOutcome::Unauthorized.into()
+            };
         }
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::Remote {
             code, ..
@@ -3285,13 +3313,9 @@ async fn session_turn(
     // exchange left resident for its idle timeout would hold exactly the text the revocation was
     // about.
     if shared_room && leg.participant().is_none() {
-        slack_history::record_refusal(runner, route, &key, message, None).await;
-        return MessageOutcome::Unauthorized.into();
+        return Ended::refused_in_room(None);
     }
     if granted.is_empty() {
-        if shared_room {
-            slack_history::record_refusal(runner, route, &key, message, leg.participant()).await;
-        }
         revoke_thread_ownership(runner, message).await;
         if space_grants.is_none() {
             runner
@@ -3317,11 +3341,33 @@ async fn session_turn(
         if !is_follow && !is_space_wake && answer(driver, message, UNAUTHORIZED_REPLY).await {
             reply_delivered(MessageOutcome::Unauthorized);
         }
-        return MessageOutcome::Unauthorized.into();
+        return if shared_room {
+            Ended::refused_in_room(leg.participant().cloned())
+        } else {
+            MessageOutcome::Unauthorized.into()
+        };
     }
-    if let Some(waiting) = &message.waiting {
-        message.tracking.absorb(waiting.tracking.clone());
-    }
+    let place = if shared_room {
+        gathered::Place::Room
+    } else {
+        gathered::Place::Elsewhere
+    };
+    let mut spoken =
+        match gathered::speakers(runner, route, message, leg.participant(), place).await {
+            Ok(spoken) => spoken,
+            Err(error) => {
+                dekopon_core::error_event!(
+                    event: "gateway_session_failed",
+                    class: error.category(),
+                    error: &error
+                );
+                if !is_follow && answer(driver, message, FAILURE_REPLY).await {
+                    reply_delivered(MessageOutcome::Failed);
+                }
+                return Ended::failed(error.category());
+            }
+        };
+    message.track_together();
     let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
@@ -3401,25 +3447,6 @@ async fn session_turn(
     if let (true, Some(_), Some(window)) = (message.is_slack_group_dm(), &room_message, window) {
         slack_history::carry_moves(&recall, window, &identifiers).await;
     }
-    let mut unrecorded = Vec::new();
-    if shared_room {
-        let lead = slack_history::Room {
-            key: &key,
-            message,
-            participant: participant.as_ref(),
-        };
-        unrecorded = match slack_history::record_waiting(runner, route, lead).await {
-            Ok(unrecorded) => unrecorded,
-            Err(error) => {
-                dekopon_core::error_event!(
-                    event: "gateway_session_failed",
-                    class: error.category(),
-                    error: &error
-                );
-                return Ended::failed(error.category());
-            }
-        };
-    }
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
     let mut recalled_notice = None;
@@ -3443,6 +3470,10 @@ async fn session_turn(
                         tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
                         return MessageOutcome::Declined.into();
                     }
+                    spoken.retain(|spoken| {
+                        !slack_history::source(spoken.line)
+                            .is_some_and(|line| recalled.contains_message(&line))
+                    });
                     recalled_notice = recalled.next_notice;
                     recalled_journal = recalled.snapshot;
                     (recalled.assets, recalled.next_asset_id)
@@ -3511,6 +3542,17 @@ async fn session_turn(
             AssetAccess::one_shot(key.clone(), crate::memory::journal::grant_digest(&granted)),
         ),
     };
+    if shared_room {
+        // After the recall, so the lines reach the model from this turn and not a second time from the history.
+        for spoken in &spoken {
+            slack_history::record_line(runner, route, spoken.line, spoken.speaker.as_ref()).await;
+        }
+    }
+    let arriving: Vec<_> = gathered::files(&spoken)
+        .into_iter()
+        .chain(arriving)
+        .collect();
+    let mut earlier = gathered::texts(&spoken, place);
     let span = tracing::Span::current();
     span.record("conversation.turns", seeded.turns());
     span.record("conversation.bytes", seeded.bytes());
@@ -4265,7 +4307,6 @@ async fn session_turn(
         .summaries
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
-    let mut earlier = unrecorded;
     earlier.extend(message.earlier.iter().cloned());
     earlier.extend(asker_join);
     let preceding = earlier.len();
@@ -4761,6 +4802,7 @@ async fn session_turn(
                 span_failure: delivery.failure(),
                 deferred,
                 delivery: crate::wake::DeliveryDisposition::Handled,
+                refused_in_room: None,
             };
         }
     };
@@ -4847,7 +4889,7 @@ async fn session_turn(
                         &source.message_id,
                         text,
                         cap,
-                        &mut steers.raw_texts.lock(),
+                        (preceding, &mut steers.raw_texts.lock()),
                     );
                     retain_completed_work(
                         &mut captured,
@@ -5374,6 +5416,7 @@ async fn session_turn(
             span_failure: None,
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
+            refused_in_room: None,
         }
     } else {
         Ended {
@@ -5389,6 +5432,7 @@ async fn session_turn(
             span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
             deferred,
             delivery: crate::wake::DeliveryDisposition::Handled,
+            refused_in_room: None,
         }
     }
 }
