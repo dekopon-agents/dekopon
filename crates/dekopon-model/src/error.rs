@@ -19,6 +19,93 @@ impl ProviderCode {
     }
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct WireError {
+    pub(crate) code: Option<ProviderCode>,
+    pub(crate) message: Option<String>,
+    // `Value`, so an odd type or time does not lose the code and message beside it.
+    #[serde(rename = "type", default)]
+    kind: serde_json::Value,
+    #[serde(default)]
+    resets_at: serde_json::Value,
+}
+
+impl WireError {
+    pub(crate) fn describe(
+        &self,
+        failure: &mut ProviderFailure,
+        secrets: crate::diagnostic::DiagnosticSecrets<'_>,
+    ) {
+        failure.code = self.code.as_ref().map(|code| code.sanitized(secrets));
+        let code = match &self.code {
+            Some(ProviderCode::Text(code)) => Some(code.as_str()),
+            Some(ProviderCode::Number(_)) | None => None,
+        };
+        failure.named = Named::read([code, self.kind.as_str()]);
+        match failure.named {
+            Named::ResetsItself => {
+                failure.retry_after = self.until_reset().or(failure.retry_after);
+            }
+            Named::Unlisted | Named::Listed(_) => {}
+        }
+    }
+
+    fn until_reset(&self) -> Option<std::time::Duration> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        self.resets_at
+            .as_u64()?
+            .checked_sub(now.as_secs())
+            .map(std::time::Duration::from_secs)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureClass {
+    OutOfCredit,
+    ContextTooLong,
+}
+
+impl FailureClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OutOfCredit => "out-of-credit",
+            Self::ContextTooLong => "context-too-long",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Named {
+    Unlisted,
+    ResetsItself,
+    Listed(FailureClass),
+}
+
+impl Named {
+    fn read(names: [Option<&str>; 2]) -> Self {
+        let has = |listed: fn(&str) -> bool| names.into_iter().flatten().any(listed);
+        if has(|name| name == "usage_limit_reached") {
+            Self::ResetsItself
+        } else if has(|name| {
+            matches!(
+                name,
+                "insufficient_quota"
+                    | "credit_balance_exhausted"
+                    | "usage_not_included"
+                    | "organization_usage_limit_exceeded"
+            ) || name.ends_with("_spend_limit_exceeded")
+        }) {
+            Self::Listed(FailureClass::OutOfCredit)
+        } else if has(|name| name == "context_length_exceeded") {
+            Self::Listed(FailureClass::ContextTooLong)
+        } else {
+            Self::Unlisted
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum InferenceError {
     #[error("invalid model request: {0}")]
@@ -92,6 +179,35 @@ impl InferenceErrorKind {
 }
 
 impl InferenceError {
+    pub fn class(&self) -> Option<FailureClass> {
+        self.provider_failure().and_then(ProviderFailure::class)
+    }
+
+    pub(crate) fn provider_failure(&self) -> Option<&ProviderFailure> {
+        match self {
+            Self::Provider(failure)
+            | Self::Authentication(AuthError::Provider(failure))
+            | Self::RateLimited(RateLimitError(failure))
+            | Self::Transport(TransportFailure::Http {
+                context: failure, ..
+            }) => Some(failure),
+            Self::Authentication(AuthError::Aws(_) | AuthError::Credential(_))
+            | Self::Transport(
+                TransportFailure::Body(_)
+                | TransportFailure::Blocking(_)
+                | TransportFailure::Encoding(_)
+                | TransportFailure::Credential(_),
+            )
+            | Self::InvalidRequest(_)
+            | Self::Protocol(_)
+            | Self::Attachment(_)
+            | Self::DeadlineExceeded
+            | Self::Cancelled
+            | Self::OverBudget(_)
+            | Self::Unsaved(_) => None,
+        }
+    }
+
     pub fn upstream(&self) -> UpstreamFields<'_> {
         match self {
             Self::Provider(failure)
@@ -228,6 +344,7 @@ pub struct UpstreamFields<'a> {
 #[derive(Debug)]
 pub struct ProviderFailure {
     pub(crate) billing: Billing,
+    pub(crate) named: Named,
     pub phase: FailurePhase,
     pub code: Option<String>,
     pub request_id: Option<String>,
@@ -273,6 +390,38 @@ impl ProviderFailure {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 
+    fn class(&self) -> Option<FailureClass> {
+        let status = match self.status {
+            // A stream answers HTTP 200 first, so its error's numeric code is the status.
+            Some(200..=299) => self.code.as_deref().and_then(|code| code.parse().ok()),
+            status => status,
+        };
+        let class = match self.named {
+            Named::ResetsItself => None,
+            Named::Listed(class) => Some(class),
+            Named::Unlisted => match (&self.billing, status) {
+                (Billing::OutOfCredit, _) | (Billing::Unspecified, Some(402)) => {
+                    Some(FailureClass::OutOfCredit)
+                }
+                (Billing::Unspecified, Some(413)) => Some(FailureClass::ContextTooLong),
+                (Billing::Unspecified, _) => None,
+            },
+        };
+        // A provider that names a wait on a 402 expects the account to work after it.
+        let clears = status == Some(402) && self.retry_after.is_some();
+        class.filter(|class| match class {
+            FailureClass::OutOfCredit => !clears,
+            FailureClass::ContextTooLong => true,
+        })
+    }
+
+    pub(crate) fn plan_reset(&self) -> Option<std::time::Duration> {
+        match self.named {
+            Named::ResetsItself => self.retry_after,
+            Named::Unlisted | Named::Listed(_) => None,
+        }
+    }
+
     fn credential_source(&self) -> Option<&ChatGptError> {
         match self.origin.as_deref()? {
             Origin::Credential(source) => Some(source),
@@ -289,6 +438,13 @@ impl ProviderFailure {
 
     #[must_use]
     pub(crate) fn with_upstream(mut self, upstream: Upstream) -> Self {
+        match upstream.error_type.as_ref().map(PlainName::as_str) {
+            Some("payment_required") => self.named = Named::Listed(FailureClass::OutOfCredit),
+            Some("context_length_exceeded") => {
+                self.named = Named::Listed(FailureClass::ContextTooLong);
+            }
+            _ => {}
+        }
         self.origin = Some(Box::new(Origin::Upstream(upstream)));
         self
     }
@@ -335,6 +491,7 @@ impl ProviderFailure {
             retry_after: None,
             status: Some(status),
             billing: Billing::Unspecified,
+            named: Named::Unlisted,
             diagnostic: sanitize_diagnostic(diagnostic).into(),
             origin: None,
         }
@@ -352,6 +509,7 @@ impl ProviderFailure {
             retry_after,
             status: Some(status),
             billing: Billing::Unspecified,
+            named: Named::Unlisted,
             diagnostic: sanitize_diagnostic(&source.to_string()).into(),
             origin: Some(Box::new(Origin::Credential(source))),
         }

@@ -995,6 +995,19 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_empty_router_account_is_told_only_when_no_other_model_answers() {
+    let error = json!({"error":{"code":402,"message":"Insufficient credits","metadata":{"error_type":"payment_required"}}});
+    for failed in [response(402, error.clone()), router_stream_error(&error)] {
+        let alone = router_turn(failed, &["first"]).await;
+        assert_eq!(alone.called, ["first"]);
+        assert_eq!(alone.replies, [session::MODEL_OUT_OF_CREDIT_REPLY]);
+    }
+    let moved = router_turn(response(402, error), &["first", "second"]).await;
+    assert_eq!(moved.called, ["first", "second"]);
+    assert_eq!(moved.replies, ["done"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_bad_request_or_a_moderation_refusal_still_stops_at_the_first_model() {
     for metadata in [
         json!({"error_type":"invalid_request"}),
