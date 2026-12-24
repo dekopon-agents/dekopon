@@ -2,7 +2,6 @@ use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
 
 use dekopon_broker::{AssetInvocationResult, Attestation};
 use dekopon_broker_host::{Streams, asset::AssetInputs};
-use dekopon_broker_protocol::GenerationOutcome;
 use dekopon_capability::InvocationOutcome;
 use dekopon_core::{
     AttestedSubject, SecretDrn, SecretUseProposal,
@@ -16,7 +15,10 @@ use tracing_subscriber::prelude::*;
 
 use crate::{
     Candidate, CheckConfig, Mode,
-    tests::{candidate_or_refusal, generation_invocation, write_config, write_owner_only},
+    tests::{
+        Reload, candidate_or_refusal, generation_invocation, reloaded, write_config,
+        write_owner_only,
+    },
 };
 
 const RUNNER: &str = "drn:secret:vm/runner";
@@ -329,7 +331,6 @@ async fn a_short_vm_login_is_good_and_a_two_word_one_is_named_by_check_and_boot(
 async fn a_reload_names_a_login_that_went_bad_once_and_still_serves() {
     let login = VmLogin::new("127.0.0.1:9");
     let owner = crate::Coordination::new(login.path("broker.yaml"), login.boot().await);
-    let digest = owner.active().digest.clone();
     login.write("claude", &format!("{TOKEN} second-word"));
     login.edit(
         "secret-map.yaml",
@@ -339,13 +340,9 @@ async fn a_reload_names_a_login_that_went_bad_once_and_still_serves() {
     let captured = CaptureLayer::new();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
-    let (next, outcome) =
-        crate::tests::digest_outcome(owner.prepare(&digest, crate::current_uid()).await);
-    assert_eq!(outcome, GenerationOutcome::Prepared);
-    let applied = owner.commit(&next, crate::current_uid()).outcome;
-    assert_eq!(applied, GenerationOutcome::Applied);
-    let polled = crate::tests::digest_outcome(owner.prepare(&next, crate::current_uid()).await);
-    assert_eq!(polled, (next, GenerationOutcome::Active));
+    let (next, outcome) = reloaded(&owner).await;
+    assert_eq!(outcome, Reload::Applied);
+    assert_eq!(reloaded(&owner).await, (next, Reload::Unchanged));
     let warnings = captured.events_where("dekopon_brokerd::audit", &[("reason", "secret-lint")]);
     assert_eq!(warnings.len(), 1, "{}", captured.text());
     assert!(captured.text().contains(CLAUDE));

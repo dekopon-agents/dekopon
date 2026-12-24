@@ -319,7 +319,7 @@ async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability
         bound.transport = "scientist-slack".into();
         bound.limits.max_steps = max_steps;
         run_session(running, bound, subscription_wake(), transport.driver()).await;
-        assert_eq!(models.requests(), max_steps as usize);
+        assert_eq!(models.requests(), 3);
         let mut invocations = 0;
         while let Ok(request) = observed.try_recv() {
             if let BrokerRequest::Run { word, .. } = request.request {
@@ -335,12 +335,13 @@ async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability
             .collect::<Vec<_>>();
         assert_eq!(posts.len(), 1);
         let body: Value = serde_json::from_str(&posts[0].1).unwrap();
+        let report = "I ran a capability but refreshed no GitHub review.".to_owned();
         assert_eq!(
             body["text"],
             if max_steps == 2 {
-                crate::session::UNREPORTED_WORK_REPLY
+                format!("{report}\n\n{}", crate::session::MAX_STEPS_REPLY)
             } else {
-                "I ran a capability but refreshed no GitHub review."
+                report
             }
         );
     }

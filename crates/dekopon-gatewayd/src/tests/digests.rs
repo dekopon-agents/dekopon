@@ -347,7 +347,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
         "<@U0123> <!channel> <!subteam^S0123> {}",
         "waiting on octocat 🐙 ".repeat(400)
     );
-    let models = ModelScript::new([answer(&text)]);
+    let models = ModelScript::new([script_call("true"), answer(&text)]);
     let running = runner(broker, models, 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
     let transport = slack_with(
@@ -364,6 +364,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
+    bound.limits.max_steps = 1;
     run_session(running, bound, message, transport.driver()).await;
     let calls = http.calls();
     assert_eq!(calls.len(), 1);
@@ -374,6 +375,10 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     assert!(!text.contains("<@") && !text.contains("<!"));
     assert!(text.len() <= 1900);
     assert!(text.contains("octocat"));
+    assert!(text.ends_with(&format!(
+        "[truncated]\n\n{}",
+        crate::session::MAX_STEPS_REPLY
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread")]

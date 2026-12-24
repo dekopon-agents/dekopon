@@ -533,19 +533,23 @@ async fn an_empty_answer_and_max_steps_name_their_cause_in_chat() {
 async fn the_stop_notice_reaches_the_next_turn_once() {
     for (stopped, cause) in [
         (
-            Err(InferenceError::DeadlineExceeded),
+            vec![Err(InferenceError::DeadlineExceeded)],
             "the model call failed (deadline-exceeded)",
         ),
-        (Ok(script_call("true")), "it reached its step limit"),
+        (
+            vec![Ok(script_call("true")), Ok(answer(""))],
+            "it reached its step limit",
+        ),
     ] {
         let directory = temporary();
         let (broker, _observed) =
             stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
-        let models = ModelScript::results([
-            stopped,
-            Ok(answer("second answer")),
-            Ok(answer("third answer")),
-        ]);
+        let next = stopped.len();
+        let models = ModelScript::results(
+            stopped
+                .into_iter()
+                .chain([Ok(answer("second answer")), Ok(answer("third answer"))]),
+        );
         let runner = runner(broker, Arc::clone(&models), 4);
         let mut route = persistent_route(model_config(), window());
         route.limits.max_steps = 1;
@@ -563,12 +567,12 @@ async fn the_stop_notice_reaches_the_next_turn_once() {
             "[gateway: the previous turn stopped before answering: {cause}. Capability calls already made were not undone.]"
         );
         assert_eq!(
-            models.prompt(1).last().unwrap().1,
+            models.prompt(next).last().unwrap().1,
             format!("[gateway: unmapped participant]\n{notice}\nsecond question")
         );
         assert!(
             models
-                .prompt(2)
+                .prompt(next + 1)
                 .iter()
                 .all(|(_, text)| !text.contains(&notice))
         );

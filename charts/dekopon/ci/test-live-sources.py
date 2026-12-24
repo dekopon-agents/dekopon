@@ -158,7 +158,7 @@ def test_inline_gateway_source_changes_without_broker_roll():
     assert catalog_changed[2]["metadata"].get("annotations") == first[2]["metadata"].get("annotations")
 
 
-def test_inline_broker_checksum_follows_the_reload_driver():
+def test_an_inline_broker_edit_never_rolls_the_pod():
     gateway = ("--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=g", "--set", "gateway.catalog.existingConfigMap=agents")
     inline = (
         ("broker.config.inline", "apiVersion: dekopon.dev/brokerd/v1alpha1\nidentities: [{uid: 65532}]"),
@@ -167,15 +167,13 @@ def test_inline_broker_checksum_follows_the_reload_driver():
     )
     for key, value in inline:
         base = ("--set", f"{key}={value}")
-        for enabled, extra in ((False, ()), (True, gateway)):
-            annotations = render(*base, *extra)[2]["metadata"].get("annotations") or {}
-            assert ("checksum/config" in annotations) is (not enabled), (key, enabled)
-            if not enabled:
-                changed = render(*base, *extra, "--set", f"{key}={value} ")[2]["metadata"]["annotations"]
-                assert changed["checksum/config"] != annotations["checksum/config"], key
-    existing = ("--set", "broker.config.inline=", "--set", "broker.config.existingSecret=broker-authored")
-    assert "rollout restart" in notes(*existing)
-    assert "rollout restart" not in notes(*existing, *gateway)
+        for extra in ((), gateway):
+            before, after = (
+                render(*base, *extra, *edit)[2]["metadata"].get("annotations")
+                for edit in ((), ("--set", f"{key}={value} "))
+            )
+            assert before == after, (key, extra)
+            assert "checksum/config" not in (before or {}), (key, extra)
 
 
 def test_restart_notice_names_only_copied_sources():
@@ -189,9 +187,11 @@ def test_restart_notice_names_only_copied_sources():
     directory = ("-f", str(DIRECTORY))
     assert "rollout restart" not in notes(*directory)
     assert "restart-required" in notes(*directory)
-    assert "rollout restart" in notes(*BROKER_ONLY)
-    assert "rollout restart" in notes(*directory, "--set-json",
-        'broker.privateFiles=[{"file":"app-key","existingSecret":"app","existingSecretKey":"key"}]')
+    assert "rollout restart" not in notes(*BROKER_ONLY)
+    assert "restart-required" in notes(*BROKER_ONLY)
+    copied = ("--set-json", 'broker.privateFiles=[{"file":"app-key","existingSecret":"app","existingSecretKey":"key"}]')
+    for install in (directory, BROKER_ONLY):
+        assert "rollout restart" in notes(*install, *copied)
 
 
 def test_broker_projections_and_init_copies():
@@ -543,7 +543,7 @@ def test_console_trusts_the_gateway_otlp_ca():
 if __name__ == "__main__":
     test_live_gateway_directory_and_nested_skills()
     test_inline_gateway_source_changes_without_broker_roll()
-    test_inline_broker_checksum_follows_the_reload_driver()
+    test_an_inline_broker_edit_never_rolls_the_pod()
     test_restart_notice_names_only_copied_sources()
     test_broker_projections_and_init_copies()
     test_only_brokers_mount_the_live_directory_and_chart_peers()

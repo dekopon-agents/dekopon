@@ -16,12 +16,9 @@ use super::{
 
 #[tokio::test]
 async fn generation_frames_are_versioned_bounded_and_carry_no_authority() {
-    let digest = "a".repeat(64);
     let frame = RequestEnvelope {
         api_version: ProtocolVersion::V1Alpha3,
-        request: BrokerRequest::PrepareGeneration {
-            digest: digest.clone(),
-        },
+        request: BrokerRequest::ObserveGeneration,
     };
     let bytes = serde_json::to_vec(&frame).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -29,26 +26,19 @@ async fn generation_frames_are_versioned_bounded_and_carry_no_authority() {
         value,
         json!({
             "apiVersion": "dekopon.dev/broker/v1alpha3",
-            "request": {"operation": "prepareGeneration", "digest": digest}
+            "request": {"operation": "observeGeneration"}
         })
     );
-    for invalid in [
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration"}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration", "digest": null}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "activateGeneration", "digest": digest}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration", "digest": digest, "grant": "sentinel-authority"}}),
-    ] {
-        assert!(serde_json::from_value::<RequestEnvelope>(invalid).is_err());
+    for retired in ["prepareGeneration", "commitGeneration", "abortGeneration"] {
+        assert!(
+            serde_json::from_value::<RequestEnvelope>(json!({
+                "apiVersion": "dekopon.dev/broker/v1alpha3",
+                "request": {"operation": retired, "digest": "a".repeat(64)}
+            }))
+            .is_err(),
+            "{retired}"
+        );
     }
-    let malformed: RequestEnvelope = serde_json::from_value(json!({
-        "apiVersion": "dekopon.dev/broker/v1alpha3",
-        "request": {"operation": "commitGeneration", "digest": "ABC"}
-    }))
-    .unwrap();
-    assert!(matches!(
-        malformed.request.validate(),
-        Err(ProtocolError::InvalidGenerationDigest)
-    ));
     let (mut writer, _reader) = duplex(256);
     let tiny = FrameLimits {
         max_frame_bytes: 16,
@@ -3222,40 +3212,6 @@ fn a_frame_limit_outside_the_hard_bounds_is_refused() {
 }
 
 #[test]
-fn a_generation_digest_is_exactly_sixty_four_lowercase_hex_digits() {
-    let request = |digest: String| BrokerRequest::CommitGeneration { digest };
-    assert!(request("a1".repeat(32)).validate().is_ok());
-    for malformed in [
-        "a".repeat(63),
-        "a".repeat(65),
-        "A".repeat(64),
-        format!("{}g", "a".repeat(63)),
-        String::new(),
-    ] {
-        assert!(
-            matches!(
-                request(malformed.clone()).validate(),
-                Err(ProtocolError::InvalidGenerationDigest)
-            ),
-            "{malformed}"
-        );
-    }
-    for operation in [
-        BrokerRequest::PrepareGeneration {
-            digest: "A".repeat(64),
-        },
-        BrokerRequest::AbortGeneration {
-            digest: "A".repeat(64),
-        },
-    ] {
-        assert!(matches!(
-            operation.validate(),
-            Err(ProtocolError::InvalidGenerationDigest)
-        ));
-    }
-}
-
-#[test]
 fn canonical_conversation_text_refuses_what_is_not_canonical() {
     use super::conversation::{canonical_meta_decimal, canonical_signed_decimal};
 
@@ -3399,77 +3355,6 @@ async fn a_connect_failure_other_than_absent_broker_is_not_retried() {
         .expect_err("an unsafe socket is refused");
     assert!(matches!(error, ClientError::UnsafeSocket), "{error:?}");
     assert_eq!(started.elapsed(), Duration::ZERO);
-}
-
-#[cfg(unix)]
-async fn serve_one_generation_reply(
-    digest: &str,
-) -> (
-    tempfile::TempDir,
-    std::path::PathBuf,
-    tokio::task::JoinHandle<()>,
-) {
-    use tokio::net::UnixListener;
-
-    let directory = private_socket_directory();
-    let socket = directory.path().join("broker.sock");
-    let listener = UnixListener::bind(&socket).expect("bind broker fixture");
-    private_socket(&socket);
-    let reply = ResponseEnvelope {
-        api_version: ProtocolVersion::V1Alpha3,
-        response: super::BrokerResponse::Generation(super::Generation {
-            files: Vec::new(),
-            digest: digest.to_owned(),
-            outcome: super::GenerationOutcome::Applied,
-        }),
-    };
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept client fixture");
-        read_frame::<_, RequestEnvelope>(&mut stream, RETRY_LIMITS)
-            .await
-            .expect("server decodes the request");
-        write_frame(&mut stream, &reply, RETRY_LIMITS)
-            .await
-            .expect("answer");
-    });
-    (directory, socket, server)
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_generation_reply_for_the_expected_digest_returns_its_outcome() {
-    use super::{BrokerClient, GenerationOutcome};
-
-    let digest = "a".repeat(64);
-    let (directory, socket, server) = serve_one_generation_reply(&digest).await;
-    let client = BrokerClient::new(&socket, owner(directory.path()), RETRY_LIMITS).expect("client");
-    assert_eq!(
-        client
-            .commit_generation(digest)
-            .await
-            .expect("matching reply")
-            .outcome,
-        GenerationOutcome::Applied
-    );
-    server.await.expect("server fixture");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_generation_reply_for_another_digest_is_an_unexpected_response() {
-    use super::{BrokerClient, ClientError};
-
-    let (directory, socket, server) = serve_one_generation_reply(&"b".repeat(64)).await;
-    let client = BrokerClient::new(&socket, owner(directory.path()), RETRY_LIMITS).expect("client");
-    let error = client
-        .commit_generation("a".repeat(64))
-        .await
-        .expect_err("another digest's reply is refused");
-    assert!(
-        matches!(error, ClientError::UnexpectedResponse),
-        "{error:?}"
-    );
-    server.await.expect("server fixture");
 }
 
 #[cfg(unix)]
