@@ -3,7 +3,7 @@ use std::{
     fmt,
     ops::Range,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -65,9 +65,31 @@ pub(crate) struct InboundMessage {
     pub liveness: Option<LivenessTarget>,
     pub receive_span: tracing::Span,
     pub received_at: tokio::time::Instant,
+    pub arrival: Option<Arrival>,
     pub earlier: Vec<String>,
     pub waiting: Option<Box<InboundMessage>>,
     pub tracking: crate::message_status::Tracking,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arrival {
+    sent: SystemTime,
+    pub(crate) took: Duration,
+}
+
+impl Arrival {
+    pub(crate) fn new(sent_since_epoch: Duration, received: tokio::time::Instant) -> Option<Self> {
+        let sent = SystemTime::UNIX_EPOCH.checked_add(sent_since_epoch)?;
+        let received = SystemTime::now().checked_sub(received.elapsed())?;
+        Some(Self {
+            sent,
+            took: received.duration_since(sent).unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.sent.elapsed().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug)]
