@@ -1054,7 +1054,7 @@ pub(crate) fn reference_note(
             complete = false;
             break;
         }
-        full.push_str(&line);
+        full.insert_str(NOTE_HEADER.len(), &line);
     }
     if complete {
         if !inventory.is_empty() {
@@ -1077,6 +1077,7 @@ pub(crate) fn reference_note(
         } else {
             String::new()
         };
+        let first_line = text.len();
         let mut listed = 0;
         let mut shown = false;
         for asset in &inventory {
@@ -1096,7 +1097,7 @@ pub(crate) fn reference_note(
             if text.len() + line.len() + omission(listed + 1).len() + footer_len + close > budget {
                 break;
             }
-            text.push_str(&line);
+            text.insert_str(first_line, &line);
             listed += 1;
             shown = next_shown;
         }
@@ -1111,7 +1112,7 @@ pub(crate) fn reference_note(
             text.clear();
             listed = 0;
         } else if !inventory.is_empty() {
-            text.push_str(&omitted_line);
+            text.insert_str(first_line, &omitted_line);
             if framed {
                 if shown {
                     text.push_str(footer);

@@ -237,6 +237,48 @@ async fn a_photo_steer_is_acknowledged_and_offers_fetch_in_the_retried_turn() {
     assert_eq!(capability_listings(&mut observed), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_a_running_turn_takes_is_listed_below_the_one_sent_before_it() {
+    let directory = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = InterruptibleModel::new([answer("both received")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let driver = Arc::new(RecordingDriver::default().with_steer_ack());
+    let mut config = model_config();
+    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut config {
+        *modalities = vec![crate::config::Modality::Image];
+    }
+    let route = persistent_route(config, window());
+    let photo = |name: &str| {
+        let mut photo = burst_photo("");
+        photo.assets = vec![pending(name, "image/png", 12)];
+        photo
+    };
+    let held = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        photo("open.png"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    models.wait_until_entered().await;
+    run_session(
+        runner,
+        route,
+        photo("closed.png"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    finish_run(held).await;
+    assert_eq!(models.requests(), 2);
+    let prompt = models.prompt(1);
+    assert!(
+        prompt.iter().any(|(role, text)| role == "user"
+            && text.contains("[gateway: files in this conversation\n  chat-asset:1 — open.png (image/png, 12 B)\n  chat-asset:2 — closed.png (image/png, 12 B) — attached to this message\n")),
+        "{prompt:?}"
+    );
+}
+
 pub(super) struct HeldReplyDriver {
     pub(super) recording: RecordingDriver,
     pub(super) entered: tokio::sync::Notify,

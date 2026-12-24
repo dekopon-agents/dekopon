@@ -84,9 +84,7 @@ async fn photo_burst_three_references_and_edit_prompt_make_one_authorized_model_
         .collect::<Vec<_>>()
         .join("\n");
     for needle in [
-        "chat-asset:1",
-        "chat-asset:2",
-        "chat-asset:3",
+        "chat-asset:1 — reference-0.png (image/png, 12 B) — attached to this message\n  chat-asset:2 — reference-1.png (image/png, 12 B) — attached to this message\n  chat-asset:3 — reference-2.png (image/png, 12 B) — attached to this message\n",
         "edit these three together",
         "first reference",
         "third reference",
