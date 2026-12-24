@@ -1534,9 +1534,10 @@ impl SessionAdmission {
         self,
         resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<BoundRoute>,
     ) -> Option<(Self, FollowUp)> {
-        let mut ready = self.next_or_release_with(&|message, queued| {
-            resolve(message, queued).map(|route| (route, ()))
-        });
+        let mut ready = self.next_or_release_with(
+            &|message, queued| resolve(message, queued).map(|route| (route, ())),
+            |_| false,
+        );
         assert!(ready.len() <= 1, "expected a single successor");
         ready
             .pop()
@@ -1546,6 +1547,7 @@ impl SessionAdmission {
     fn next_or_release_with<T>(
         self,
         resolve: &impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
+        withheld: impl Fn(&InboundMessage) -> bool,
     ) -> Vec<ResolvedFollowUp<T>> {
         let gate = &self.lease.gate;
         let key = &self.lease.key;
@@ -1562,6 +1564,10 @@ impl SessionAdmission {
         while let Some(queued) = mailbox.line.get(index) {
             if queued.plan.starts().is_none() {
                 index += 1;
+                continue;
+            }
+            if withheld(&queued.message) {
+                drop(mailbox.line.remove(index));
                 continue;
             }
             if !mailbox.active.is_empty() && !queued.message.is_slack_group_dm() {
@@ -2210,7 +2216,9 @@ pub(crate) fn run_session_serving(
         let mut completed = admission.map(|admission| (admission, held_by));
         let mut turns = futures_util::stream::FuturesUnordered::new();
         while let Some((admission, held_by)) = completed {
-            for resolved in admission.next_or_release_with(&resolve) {
+            for resolved in
+                admission.next_or_release_with(&resolve, |message| withholds(&runner, message))
+            {
                 let ResolvedFollowUp {
                     admission: next,
                     followup,
@@ -2281,6 +2289,34 @@ struct Admitting {
     notice: Option<crate::jobs::Notice>,
 }
 
+// The store keeps a fired wake pending, so the next start gives it a whole turn instead of one the stop can cut.
+fn withholds(runner: &SessionRunner, message: &InboundMessage) -> bool {
+    let id = match &message.message_id {
+        MessageId::Wake { id, .. } => id,
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Github(_)
+        | MessageId::Follow(..)
+        | MessageId::Subagent { .. }
+        | MessageId::Job { .. } => return false,
+    };
+    let stopping = runner
+        .wakes
+        .as_ref()
+        .is_some_and(|store| store.stopping().is_cancelled());
+    if stopping {
+        message.receive_span.in_scope(|| {
+            tracing::info!(
+                event = "gateway_wake_withheld",
+                wake.id = %id,
+                reason = "stopping",
+                "gateway.wake.withheld"
+            );
+        });
+    }
+    stopping
+}
+
 fn admit(
     runner: &SessionRunner,
     route: &BoundRoute,
@@ -2295,7 +2331,11 @@ fn admit(
     let message_kind = message.conversation.kind;
     let attendance = Attendance::of(&message);
     let notice = crate::jobs::Notice::of(&message);
-    let admitted = runner.gate.admit(route, message, receipts);
+    let admitted = if withholds(runner, &message) {
+        Admit::Queued
+    } else {
+        runner.gate.admit(route, message, receipts)
+    };
     if let Some(asker) = asker {
         asker.answer(&admitted);
     }
