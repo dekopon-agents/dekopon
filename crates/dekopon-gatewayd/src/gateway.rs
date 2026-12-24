@@ -1699,7 +1699,7 @@ impl Gateway {
         let message = anchor.job_inbound(
             row.id,
             format!(
-                "[gateway: job {} was interrupted by a gateway restart before it finished; its deadline was {deadline}]\n{}",
+                "[gateway: job {} was running when the gateway restarted. Some or all of it may have happened; check before running it again. Its deadline was {deadline}.]\n{}",
                 row.id, row.script_head
             ),
             None,

@@ -2608,9 +2608,6 @@ impl SlackReplier {
         sent: &mut Sent,
     ) -> Result<(), dekopon_agent::attachment::PostError> {
         use dekopon_agent::attachment::PostError;
-        if reply.text.len() > super::MAX_OUTBOUND_TEXT_BYTES {
-            return Err(PostError::TooLong);
-        }
         let (text, files) = (reply.text.len(), reply.images.len());
         let stop = ShareStop {
             signal: stop,
@@ -2636,12 +2633,14 @@ impl SlackReplier {
             if let TransportError::AttachmentsMissing { failed } = error {
                 PostError::Partial { failed }
             } else if let TransportError::AnswerStopped { confirmed } = error {
-                if confirmed > 0 && confirmed >= text {
+                if confirmed == 0 {
+                    PostError::Stopped
+                } else if confirmed >= text {
                     PostError::Partial {
                         failed: (0..files).collect(),
                     }
                 } else {
-                    PostError::Stopped
+                    PostError::Unclear { cause }
                 }
             } else if let TransportError::Service { code } = &error
                 && code != "unknown"
@@ -7728,6 +7727,46 @@ mod driver_tests {
             assert!(expected, "{stopped_at}: {stopped:?}");
             assert_eq!(posted_texts(&mock).len(), posts, "{stopped_at}");
             assert_eq!(shares(&mock), 1, "{stopped_at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_post_stopped_between_its_messages_is_unclear_once_one_has_landed() {
+        use dekopon_agent::attachment::PostError;
+        for files in [0, 1] {
+            for landed in [0, 1] {
+                let case = format!("{files} files, {landed} landed");
+                let (handle, stop) = CancelSignal::pair();
+                let posted = AtomicUsize::new(0);
+                let mock = spawn_files_mock(move |path, _| {
+                    let limited = path == "/api/chat.postMessage"
+                        && posted.fetch_add(1, Ordering::SeqCst) == landed;
+                    limited.then(|| {
+                        handle.cancel();
+                        (429, json!({ "ok": false, "error": "ratelimited" }))
+                    })
+                });
+                let reply =
+                    OutboundReply::with_images(table(105, 20), (0..files).map(|_| png()).collect());
+                let mut sent = super::Sent::default();
+                let stopped = replier(&mock.base, SlackExperience::Classic)
+                    .post_now(&answer_target(), reply, &stop, &mut sent)
+                    .await
+                    .unwrap_err();
+                let expected = match landed {
+                    0 => matches!(&stopped, PostError::Stopped),
+                    _ => matches!(
+                        &stopped,
+                        PostError::Unclear {
+                            cause: "answer-stopped"
+                        }
+                    ),
+                };
+                assert!(expected, "{case}: {stopped:?}");
+                assert_eq!(sent.messages.len(), landed, "{case}");
+                assert_eq!(answer_posts(&mock).len(), landed + 1, "{case}");
+                assert_eq!(shares(&mock), 0, "{case}");
+            }
         }
     }
 

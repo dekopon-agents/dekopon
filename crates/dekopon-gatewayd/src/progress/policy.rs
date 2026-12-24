@@ -32,8 +32,8 @@ use crate::{
     },
     session::SessionCancellation,
     transport::{
-        ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, PostFate, ReplyTarget,
-        Status, StreamedText, TextStream, TransportError,
+        ChatDriver, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageRef, NativeStatus,
+        OutboundReply, PostFate, ReplyTarget, Status, StreamedText, TextStream, TransportError,
         deadline::within,
         slack::{
             Sent,
@@ -478,7 +478,7 @@ impl ProgressPolicy {
     ) -> ReplyAttachments {
         let coordination = Arc::clone(&self.coordination);
         let runtime = tokio::runtime::Handle::current();
-        attachments.with_post(Box::new(move |text, images, tree| {
+        attachments.with_post(MAX_OUTBOUND_TEXT_BYTES, move |text, images, tree| {
             let Some(slack) = driver.slack() else {
                 return PostError::Unavailable.into();
             };
@@ -516,7 +516,7 @@ impl ProgressPolicy {
                 }
             });
             PostReport { messages, outcome }
-        }))
+        })
     }
 
     pub(crate) fn posted_text(&self) -> Option<String> {
