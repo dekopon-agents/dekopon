@@ -1690,6 +1690,17 @@ async fn resolve(
     })
 }
 
+impl ResolvedConfig {
+    pub(crate) fn use_locked(&mut self, sources: Vec<LockedProviderSource>, store: &Path) {
+        self.host_options.cwasm_dir = (!self.compile_on_load).then(|| store.join("cwasm"));
+        self.providers = sources
+            .iter()
+            .map(|source| source.path().to_path_buf())
+            .collect();
+        self.locked_providers = Some(sources);
+    }
+}
+
 fn managed_artifacts_absent(lock_path: &Path, store_path: &Path) -> Result<bool, ConfigError> {
     let paths = [lock_path, store_path];
     let metadata = paths.map(std::fs::symlink_metadata);

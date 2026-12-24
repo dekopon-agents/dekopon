@@ -16,7 +16,7 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{CommandFactory as _, Parser, error::ErrorKind};
+use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 use dekopon_config::load_discovered;
 use dekopon_core::{AgentId, Subject};
 use dekopon_process::ShellThreads;
@@ -27,6 +27,7 @@ use dekopon_tui::{
 };
 use serde::Deserialize;
 use thiserror::Error;
+mod access;
 mod telemetry;
 
 /// Connection, identity, and model settings for the console.
@@ -39,13 +40,17 @@ mod telemetry;
     name = "dekopon-console",
     version,
     about = "Interactive terminal console for a running Dekopon broker",
-    long_about = None
+    long_about = None,
+    args_conflicts_with_subcommands = true
 )]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent CLI switches preserve the existing command-line contract"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Tokio worker threads (1 to 4096); otherwise TOKIO_WORKER_THREADS or the available CPU count.
     /// Idle mode has no workers unless this option or DEKOPON_WORKER_THREADS is supplied.
     #[arg(long, env = "DEKOPON_WORKER_THREADS", value_name = "COUNT")]
@@ -165,8 +170,20 @@ struct Cli {
     verbose: u8,
 }
 
+#[derive(Clone, Debug, Subcommand)]
+enum Command {
+    /// Check a gateway and broker configuration offline: list what each person may do on each
+    /// route, then every web call they may make that no login open to them is listed for.
+    ///
+    /// Exits 1 for such a call. A call that none of the agent's logins is listed for is a warning.
+    /// Reminders and jobs are not covered.
+    Access(access::Args),
+}
+
 #[derive(Debug, Error)]
 enum ConsoleError {
+    #[error(transparent)]
+    Access(#[from] access::AccessError),
     #[error(transparent)]
     Config(Box<dekopon_config::ConfigError>),
     #[error(transparent)]
@@ -196,11 +213,12 @@ enum ConsoleError {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let builder = runtime_builder(&cli).unwrap_or_else(|error| error.exit());
-    match if cli.idle {
-        idle(builder)
-    } else {
-        run_console(&cli, builder)
-    } {
+    let result = match &cli.command {
+        Some(Command::Access(args)) => check_access(args, builder),
+        None if cli.idle => idle(builder),
+        None => run_console(&cli, builder),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {}", dekopon_tui::report::chain(&error));
@@ -526,7 +544,7 @@ const MAX_RUNTIME_THREADS: usize = 4096;
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "owner: idle drops it at termination; run_console uses shutdown_console_runtime; bound: one runtime, configured workers and blocking cap or Tokio defaults"
+    reason = "owner: idle and check_access drop it when they finish; run_console uses shutdown_console_runtime; bound: one runtime, configured workers and blocking cap or Tokio defaults"
 )]
 fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
     let workers = match cli.worker_threads {
@@ -584,6 +602,14 @@ fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
         builder.thread_keep_alive(keep_alive.into());
     }
     Ok(builder)
+}
+
+fn check_access(
+    args: &access::Args,
+    mut builder: tokio::runtime::Builder,
+) -> Result<(), ConsoleError> {
+    let runtime = builder.build().map_err(ConsoleError::Runtime)?;
+    Ok(runtime.block_on(access::run(args))?)
 }
 
 fn idle(mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {

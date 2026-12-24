@@ -5,6 +5,9 @@
     reason = "tests spawn, join and drain freely"
 )]
 
+#[cfg(unix)]
+mod access;
+
 use std::{path::Path, process::Command};
 
 use tempfile::TempDir;
