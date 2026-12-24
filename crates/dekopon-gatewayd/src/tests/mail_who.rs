@@ -503,16 +503,22 @@ async fn an_agent_that_lists_no_sending_token_gets_an_empty_list() {
         rig.ask(&rig.question(Store::Gateway, FETCH)).await,
         (200, "[]".to_owned())
     );
-    for store in [Store::Gateway, Store::Server] {
+    for (store, told) in [
+        (
+            Store::Gateway,
+            format!(
+                "is outside {WHO}, the login used when you name none. \
+                 No login you hold for this command covers it."
+            ),
+        ),
+        (
+            Store::Server,
+            format!("this command's login isn't set up here for {}", rig.server),
+        ),
+    ] {
         rig.agrees(store, &[]).await;
         let (_, output) = rig.reached_by_sending(store).await;
-        assert_eq!(
-            output
-                .matches("http-probe.fetch: denied: name a login with --secret")
-                .count(),
-            4,
-            "{output}"
-        );
+        assert_eq!(output.matches(&told).count(), 4, "{output}");
     }
     rig.finish().await;
 }

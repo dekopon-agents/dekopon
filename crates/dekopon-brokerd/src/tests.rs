@@ -5488,6 +5488,7 @@ forbid(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:example/login");
 "#;
+const LOGIN_UNUSABLE: &str = ": drn:secret:example/login can't be used here";
 const LOGIN_CLOSED_HERE: &str = ": this login isn't open to the person asking";
 const FETCH_WITH_LOGIN: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\", --bearer, \"drn:secret:example/login\"], capability: http-probe.fetch}\n";
 const FETCH: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch}\n";
@@ -5498,7 +5499,7 @@ async fn a_step_naming_a_login_the_secret_map_does_not_bind_to_its_call_is_refus
     fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
     fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.conditional-write", "");
     fixture
-        .assert_login_refused("", "fetch-for-chat-agent")
+        .assert_login_refused(LOGIN_UNUSABLE, "fetch-for-chat-agent")
         .await;
 
     fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.fetch", "");
@@ -5512,7 +5513,7 @@ async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
     let pick = json!([WORKFLOW_LOGIN]);
     fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused(LOGIN_CLOSED_HERE, "fetch-for-chat-agent, no-login")
+        .assert_login_refused(LOGIN_UNUSABLE, "fetch-for-chat-agent, no-login")
         .await;
 
     fixture.log_in(&pick, "http-probe.fetch", "");
@@ -5576,6 +5577,21 @@ async fn a_step_is_refused_when_its_command_has_no_login_or_only_one_to_name() {
             "{refusal}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_step_naming_no_login_passes_with_the_one_pick_open_to_its_person() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    let permit = LOGIN_FORBIDDEN
+        .replace("no-login", "own-login")
+        .replace("forbid", "permit");
+    fixture.log_in(
+        &json!({"pick": [WORKFLOW_LOGIN]}),
+        "http-probe.fetch",
+        &permit,
+    );
+    assert!(fixture.refusals().await.is_empty());
 }
 
 #[tokio::test]

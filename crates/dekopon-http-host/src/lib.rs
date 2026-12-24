@@ -20,8 +20,8 @@ mod vm_preconditions;
 pub use body::{BodyRefused, BodyReserve};
 pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use login::{
-    HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, SECRET_DENIED,
-    SECRET_UNBOUND, UnusableLogin,
+    AskedScope, HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest,
+    SECRET_DENIED, SECRET_UNBOUND, UnusableLogin,
 };
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
@@ -47,7 +47,8 @@ use dekopon_capability::{
     SecretUseGrant,
 };
 use dekopon_core::{
-    MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretSinkKind,
+    MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretDrn,
+    SecretSinkKind,
 };
 use reqwest::{
     Method, Url,
@@ -115,8 +116,18 @@ pub enum RequestRefusal {
 enum DenialCause {
     Rule,
     Host(String),
-    UnboundLogin { host: String },
-    ClosedLogin,
+    UnboundLogin {
+        host: String,
+        asked: AskedScope,
+    },
+    OutsideLogin {
+        login: SecretDrn,
+        only_query: bool,
+        asked: AskedScope,
+    },
+    ClosedLogin {
+        asked: AskedScope,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,7 +157,7 @@ impl RequestDenial {
         }
     }
 
-    pub fn detail(&self) -> ProviderFailureDetail {
+    pub fn detail(&self, way_on: &str) -> ProviderFailureDetail {
         let Self {
             method,
             path,
@@ -156,14 +167,26 @@ impl RequestDenial {
         let mut message = match cause {
             DenialCause::Rule => format!("a rule here refuses {method} {path}"),
             DenialCause::Host(reason) => format!("{method} {path}: {reason}"),
-            DenialCause::UnboundLogin { host } => {
+            DenialCause::OutsideLogin {
+                login, only_query, ..
+            } => {
+                let query = if *only_query { " with a query" } else { "" };
                 return ProviderFailureDetail::new(
                     self.label(),
-                    &format!("{LOGIN_UNBOUND} for {host}"),
+                    &format!("{method} {path}{query} is outside {login}{way_on}"),
                 );
             }
-            DenialCause::ClosedLogin => {
-                return ProviderFailureDetail::new(self.label(), LOGIN_CLOSED);
+            DenialCause::UnboundLogin { host, .. } => {
+                return ProviderFailureDetail::new(
+                    self.label(),
+                    &format!("{LOGIN_UNBOUND} for {host}{way_on}"),
+                );
+            }
+            DenialCause::ClosedLogin { .. } => {
+                return ProviderFailureDetail::new(
+                    self.label(),
+                    &format!("{LOGIN_CLOSED}{way_on}"),
+                );
             }
         };
         if !advice.is_empty() {
@@ -176,16 +199,40 @@ impl RequestDenial {
     #[must_use]
     pub fn unbound_login_host(&self) -> Option<&str> {
         match &self.cause {
-            DenialCause::UnboundLogin { host } => Some(host),
-            DenialCause::Rule | DenialCause::Host(_) | DenialCause::ClosedLogin => None,
+            DenialCause::UnboundLogin { host, .. } => Some(host),
+            DenialCause::Rule
+            | DenialCause::Host(_)
+            | DenialCause::OutsideLogin { .. }
+            | DenialCause::ClosedLogin { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn outside_login(&self) -> bool {
+        match &self.cause {
+            DenialCause::OutsideLogin { .. } => true,
+            DenialCause::Rule
+            | DenialCause::Host(_)
+            | DenialCause::UnboundLogin { .. }
+            | DenialCause::ClosedLogin { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub fn asked_of_a_login(&self) -> Option<&AskedScope> {
+        match &self.cause {
+            DenialCause::UnboundLogin { asked, .. }
+            | DenialCause::OutsideLogin { asked, .. }
+            | DenialCause::ClosedLogin { asked } => Some(asked),
+            DenialCause::Rule | DenialCause::Host(_) => None,
         }
     }
 
     const fn label(&self) -> &'static str {
         match self.cause {
-            DenialCause::Rule | DenialCause::Host(_) => "denied",
+            DenialCause::Rule | DenialCause::Host(_) | DenialCause::OutsideLogin { .. } => "denied",
             DenialCause::UnboundLogin { .. } => SECRET_UNBOUND,
-            DenialCause::ClosedLogin => SECRET_DENIED,
+            DenialCause::ClosedLogin { .. } => SECRET_DENIED,
         }
     }
 }
@@ -310,15 +357,18 @@ impl PolicyViolation {
                 request, cause, sent,
             ))))
         };
-        match error.login.as_deref() {
-            Some(LoginRefusal::Unbound { host }) => {
-                return denied(DenialCause::UnboundLogin { host: host.clone() });
-            }
-            Some(LoginRefusal::Closed) => return denied(DenialCause::ClosedLogin),
-            Some(LoginRefusal::Failed(failure)) => {
-                return Some(Self::Login(Box::new(failure.clone())));
-            }
-            None => {}
+        if let Some(login::RefusedLogin { refusal, asked }) = error.login.as_deref() {
+            let asked = asked.clone();
+            return match refusal.clone() {
+                LoginRefusal::Unbound { host } => denied(DenialCause::UnboundLogin { host, asked }),
+                LoginRefusal::Outside { login, only_query } => denied(DenialCause::OutsideLogin {
+                    login,
+                    only_query,
+                    asked,
+                }),
+                LoginRefusal::Closed => denied(DenialCause::ClosedLogin { asked }),
+                LoginRefusal::Failed(failure) => Some(Self::Login(Box::new(failure))),
+            };
         }
         match error.code {
             ErrorCode::Denied => {
@@ -358,7 +408,7 @@ pub struct HttpError {
     request_limit: Option<u32>,
     transport_cause: Option<String>,
     refusal: Option<RequestRefusal>,
-    login: Option<Box<LoginRefusal>>,
+    login: Option<Box<login::RefusedLogin>>,
     // Set when `message` names where the request was going, which the console never prints.
     console_message: Option<&'static str>,
 }
@@ -2437,25 +2487,6 @@ fn single_content_type(headers: &HeaderMap) -> Option<&str> {
     value.to_str().ok()
 }
 
-fn secret_allows_request(secret: &SecretUseGrant, request: &PreparedRequest) -> bool {
-    let port = request
-        .url
-        .port_or_known_default()
-        .unwrap_or(DEFAULT_HTTPS_PORT);
-    secret
-        .allowed_paths
-        .iter()
-        .any(|rule| rule.matches(request.url.path()))
-        && secret
-            .allowed_methods
-            .iter()
-            .any(|method| method == request.method.as_str())
-        && secret.allowed_hosts.iter().any(|authority| {
-            authority_matches(authority, &request.host, port, request.url.scheme())
-        })
-        && (secret.allow_query || request.url.query().is_none())
-}
-
 async fn resolve_destination(
     lookup: impl Future<Output = std::io::Result<impl Iterator<Item = SocketAddr>>>,
 ) -> Result<Vec<SocketAddr>, HttpError> {
@@ -2941,7 +2972,7 @@ mod tests {
             else {
                 panic!("expected an HTTP denial");
             };
-            assert_eq!(denial.detail().message, expected);
+            assert_eq!(denial.detail("").message, expected);
         }
     }
 
@@ -2974,7 +3005,7 @@ mod tests {
             panic!("expected an HTTP denial");
         };
         assert_eq!(
-            denial.detail().message,
+            denial.detail("").message,
             "GET [REDACTED]: HTTP method is not authorized for this invocation\n[REDACTED]"
         );
         assert!(!capture.text().contains("fixture-secret-value"));
@@ -3828,7 +3859,7 @@ mod tests {
             let Some(PolicyViolation::Denied(denial)) = client.take_policy_violation("") else {
                 panic!("expected an HTTP denial");
             };
-            assert_eq!(denial.detail().message, format!("GET /: {expected}"));
+            assert_eq!(denial.detail("").message, format!("GET /: {expected}"));
         }
     }
 

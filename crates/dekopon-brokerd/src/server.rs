@@ -22,8 +22,8 @@ use dekopon_broker_protocol::{
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, ProviderFailureDetail,
-    SecretDrn, SecretUseProposal, retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Actor, Backoff, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
+    ProviderFailureDetail, SecretDrn, SecretUseProposal, retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
@@ -903,6 +903,9 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
+                broker,
+                actor: acting(context, attestation.as_ref()),
+                capability: &reported.0,
                 parent: &parent,
                 secret_use: reported.2.as_ref(),
                 span: &span,
@@ -947,6 +950,7 @@ async fn handle(
             adopt_trace_parent(&span, invocation.trace_parent);
             let parent = invocation.id.clone();
             let secret_use = invocation.secret_use.clone();
+            let capability = invocation.capability.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
             let operation = broker
@@ -967,6 +971,9 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
+                broker,
+                actor: acting(context, attestation.as_ref()),
+                capability: &capability,
                 parent: &parent,
                 secret_use: secret_use.as_ref(),
                 span: &span,
@@ -1168,6 +1175,9 @@ async fn handle(
 }
 
 struct Upcaller<'a> {
+    broker: &'a Broker,
+    actor: Actor,
+    capability: &'a CapabilityId,
     parent: &'a InvocationId,
     secret_use: Option<&'a SecretUseProposal>,
     span: &'a tracing::Span,
@@ -1175,10 +1185,26 @@ struct Upcaller<'a> {
     call: &'a OpenCall,
 }
 
-fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
+fn acting(context: &AuthenticatedContext, attestation: Option<&Attestation>) -> Actor {
+    match attestation {
+        Some(claim) => Actor::Agent {
+            agent: claim.agent.clone(),
+        },
+        None => context.actor().clone(),
+    }
+}
+
+fn work_login(
+    secret: SecretDrn,
+    proposal: Option<&SecretUseProposal>,
+    lone_pick: impl FnOnce(&SecretDrn) -> Option<SecretUseProposal>,
+) -> WorkLogin {
     WorkLogin::Named(match proposal {
         None | Some(SecretUseProposal::VmPreconditionsWithDefault { .. }) => {
-            return WorkLogin::Default(secret);
+            match lone_pick(&secret) {
+                Some(named) => named,
+                None => return WorkLogin::Default(secret),
+            }
         }
         Some(SecretUseProposal::HttpBearer { .. } | SecretUseProposal::VmPreconditions { .. }) => {
             SecretUseProposal::HttpBearer { secret }
@@ -1259,7 +1285,11 @@ impl Upcaller<'_> {
                     api_version: ProtocolVersion::V1Alpha2,
                     response: dekopon_broker_protocol::BrokerResponse::LeftWork {
                         work,
-                        login: login.map(|secret| work_login(secret, self.secret_use)),
+                        login: login.map(|secret| {
+                            work_login(secret, self.secret_use, |secret| {
+                                self.broker.lone_pick(&self.actor, self.capability, secret)
+                            })
+                        }),
                     },
                 };
                 stream
@@ -1511,7 +1541,7 @@ fn vm_work_keeps_only_the_runner_login_for_stop() {
         }],
     };
     assert_eq!(
-        work_login(secret.clone(), Some(&proposal)),
+        work_login(secret.clone(), Some(&proposal), |_| None),
         WorkLogin::Named(SecretUseProposal::HttpBearer { secret })
     );
 }
@@ -1526,9 +1556,27 @@ fn vm_work_started_with_the_default_runner_login_is_stopped_with_the_default() {
         }],
     };
     assert_eq!(
-        work_login(secret.clone(), Some(&proposal)),
+        work_login(secret.clone(), Some(&proposal), |_| None),
         WorkLogin::Default(secret)
     );
+}
+
+#[test]
+fn work_started_with_a_lone_pick_is_stopped_by_its_name() {
+    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
+    let vm = SecretUseProposal::VmPreconditionsWithDefault {
+        preconditions: Vec::new(),
+    };
+    let pick = SecretUseProposal::HttpBasic {
+        secret: secret.clone(),
+        username: "reader".to_owned(),
+    };
+    for unnamed in [None, Some(&vm)] {
+        assert_eq!(
+            work_login(secret.clone(), unnamed, |_| Some(pick.clone())),
+            WorkLogin::Named(pick.clone())
+        );
+    }
 }
 
 #[cfg(test)]

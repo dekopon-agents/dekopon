@@ -5535,10 +5535,6 @@ mod tests {
             vec!["probe".to_owned()]
         }
 
-        fn command_word_help(&self) -> BTreeMap<String, String> {
-            BTreeMap::from([("probe".to_owned(), "Usage: probe <COMMAND>".to_owned())])
-        }
-
         fn run(
             &self,
             call: dekopon_shell::RunCall,

@@ -746,6 +746,15 @@ impl SecretResolver for MapResolver {
         }
     }
 
+    fn vm_site(&self, secret: &SecretDrn) -> Option<String> {
+        match self.entries.get(secret)?.minted.as_deref()? {
+            Minted::SignedJwt(Issuer::Persona(issuer)) => Some(issuer.site().to_owned()),
+            Minted::SignedJwt(Issuer::Control(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_) => {
+                None
+            }
+        }
+    }
+
     async fn vm_login(
         &self,
         secret: &SecretDrn,

@@ -114,8 +114,10 @@ List one default per host. A host none binds is refused, so a missing login neve
 anonymous request. Where none is needed, list a secret-map entry with `sink: none` and no `source`.
 
 As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owner grant
-(`reader-may-select-archive`) and a binding.
-Refusals conceal which unlisted names exist, but a public DRN can reveal its purpose.
+(`reader-may-select-archive`) and a binding. An open default always goes first; with none open, the
+only open pick goes without being named.
+Refusals conceal which unlisted names exist, but a public DRN can reveal its purpose. `--help` lists
+the speaker's own logins, and a shared chat keeps that list for everyone in it.
 
 Custom key header:
 
@@ -127,8 +129,9 @@ Custom key header:
 ```
 
 For two GitHub organizations, install the app in each and create one `githubApp` entry per
-installation. Both reach one host, so list one as the default and the other under `pick`. Select it
-with `--secret` ([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
+installation. Both reach one host, so list one as the default and the other under `pick`. While the
+default is open to the person, select the pick with `--secret`
+([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
 
 ## Message and mail agents
 

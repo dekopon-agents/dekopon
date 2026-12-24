@@ -3074,7 +3074,13 @@ async fn a_refusal_from_authorization_carries_its_policy_evaluation() {
         .expect("the capability is permitted");
     assert!(!decision.errors_present);
     let refusal = secret_broker
-        .bind_secret_use(&context, &capability, &mut decision, Some(&secret_use()))
+        .bind_secret_use(
+            &context,
+            &capability,
+            &mut decision,
+            Some(&secret_use()),
+            super::LoginNaming::Named,
+        )
         .expect_err("the secret policy errors, so the use is denied");
     assert_eq!(refusal.reason, "secret-denied");
     let evaluation = refusal

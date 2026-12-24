@@ -659,7 +659,9 @@ when { context.capability == "http-probe.fetch"
     let detail = denied.result.detail.expect("secret scope denial");
     assert_eq!(
         detail.message.lines().next(),
-        Some("GET /api/v1/other: request is outside this secret's authorized HTTP scope")
+        Some(
+            "GET /api/v1/other is outside drn:secret:api/token. No login you hold for this command covers it."
+        )
     );
 
     stop.send(()).expect("stop service");

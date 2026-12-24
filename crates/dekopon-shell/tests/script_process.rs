@@ -48,10 +48,6 @@ impl CapabilityInvoker for Provider {
             .into()
     }
 
-    fn command_word_help(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([("upper".to_owned(), "upper: print in capitals\n".to_owned())])
-    }
-
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         Some(CapabilityDescription {
             capability: capability.to_owned(),
@@ -370,14 +366,14 @@ fn the_gateway_counts_the_calls_a_check_makes_across_its_turn() {
 }
 
 #[test]
-fn a_check_still_reads_prev_help_capabilities_and_sends_notes() {
+fn a_check_still_reads_prev_capabilities_and_sends_notes() {
     let provider = Provider::default();
     let outcome = check_with(
-        "echo $PREV; upper --help; cap --describe probe.upper | grep -c capitals; progress working --eta 5",
+        "echo $PREV; cap --describe probe.upper | grep -c capitals; progress working --eta 5",
         Limits::default(),
         &provider,
     );
-    assert_eq!(outcome.output, "before\nupper: print in capitals\n1");
+    assert_eq!(outcome.output, "before\n1");
     assert_eq!(
         *provider.notes.lock(),
         [("working".to_owned(), Some(Duration::from_secs(5)))]

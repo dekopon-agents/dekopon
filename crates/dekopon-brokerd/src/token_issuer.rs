@@ -321,6 +321,10 @@ impl SelfSignedIssuer {
         })
     }
 
+    pub(crate) fn site(&self) -> &str {
+        &self.config.aud
+    }
+
     #[expect(
         clippy::map_err_ignore,
         reason = "ring errors have no diagnostic detail"

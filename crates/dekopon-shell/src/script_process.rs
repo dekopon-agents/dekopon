@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     io::Read as _,
     os::{
         fd::{AsFd as _, OwnedFd},
@@ -83,7 +82,6 @@ enum Message {
     Run { span: Option<u64>, call: RunCall },
     Borrow { kind: Borrowed, short: u64 },
     Return(Unused),
-    Help,
     Describe(String),
     Note { text: String, eta: Option<Duration> },
     Ended { exit: u8 },
@@ -313,11 +311,6 @@ impl<'env> Host<'env> {
                     }
                 }
                 Message::Return(unused) => loans.settle(unused),
-                Message::Help => {
-                    if let Some(reply) = descriptors.next() {
-                        sent(answer(reply, &self.invoker.command_word_help()).await);
-                    }
-                }
                 Message::Describe(capability) => {
                     if let Some(reply) = descriptors.next() {
                         let description = self.invoker.describe(&capability);

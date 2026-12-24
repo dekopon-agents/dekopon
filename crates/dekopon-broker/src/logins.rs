@@ -4,14 +4,14 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, SECRET_DENIED,
-    SECRET_UNBOUND, UnusableLogin, WorkByHost,
+    HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, RequestDenial,
+    SECRET_DENIED, SECRET_UNBOUND, UnusableLogin, WorkByHost,
 };
 use dekopon_broker_protocol::pre_execution_denial;
 use dekopon_concurrency::Receiver;
 use dekopon_core::{
-    Actor, CapabilityId, InvocationId, ProviderFailureDetail, SecretDrn, SecretSinkKind, SecretUse,
-    SecretUseForm, SecretUseProposal,
+    Actor, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
+    SecretSinkKind, SecretUse, SecretUseForm, SecretUseProposal,
 };
 use dekopon_policy::SecretSelection;
 use tracing::Instrument as _;
@@ -19,7 +19,7 @@ use tracing::Instrument as _;
 use crate::{
     AuditEvent, AuthenticatedContext, Broker, CapabilityDecision, ConstraintSet, CredentialFailure,
     EvaluatedDecision, LoginFailure, Refusal, SecretUseBinding, actor_id, broker_stopping,
-    credentials::{CommandLogin, SelectedSecret},
+    credentials::{CommandKind, CommandLogin},
     decision_authority, denial_reason, determined_refusal, emit_audit_event, joined, mark_fault,
     warn_unusable_secret,
 };
@@ -27,27 +27,34 @@ use crate::{
 const NEEDS_NAME: &str = "name a login with --secret";
 const NEEDS_RUNNER: &str =
     "no default login for the runner: name the runner's secret with --secret";
-const LEAVE_OUT: &str = "; this command has a default login: leave out `--secret` to use it";
 
-fn told(code: &str, capability: &CapabilityId, sentence: String) -> ProviderFailureDetail {
+pub(crate) fn told(
+    code: &str,
+    capability: &CapabilityId,
+    sentence: String,
+) -> ProviderFailureDetail {
     ProviderFailureDetail::new(code, &pre_execution_denial(capability.as_str(), sentence))
 }
 
 fn missing_login<'a>(
-    sentence: &str,
+    sentence: String,
     capability: &CapabilityId,
     listed: impl IntoIterator<Item = &'a SecretDrn>,
     policy_ids: Vec<String>,
 ) -> Refusal {
     Refusal {
-        detail: Some(Box::new(told(
-            SECRET_UNBOUND,
-            capability,
-            sentence.to_owned(),
-        ))),
+        detail: Some(Box::new(told(SECRET_UNBOUND, capability, sentence))),
         secrets: listed.into_iter().cloned().collect(),
         ..determined_refusal(SECRET_UNBOUND, policy_ids)
     }
+}
+
+fn among(sentence: &str, open: &[&SecretDrn]) -> String {
+    if open.is_empty() {
+        return sentence.to_owned();
+    }
+    let open = open.iter().map(|secret| secret.as_str());
+    format!("{sentence}: {}", open.collect::<Vec<_>>().join(", "))
 }
 
 fn naming(refusal: Refusal, secret_use: Option<&SecretUse>) -> Refusal {
@@ -62,6 +69,12 @@ fn naming(refusal: Refusal, secret_use: Option<&SecretUse>) -> Refusal {
 
 pub(crate) fn drns(secrets: &[SecretDrn]) -> Option<String> {
     joined(&secrets.iter().map(ToString::to_string).collect::<Vec<_>>())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LoginNaming {
+    Named,
+    Unnamed,
 }
 
 enum LoginOutcome<'a> {
@@ -282,9 +295,87 @@ pub(crate) fn credential_failure(
 }
 
 impl Broker {
+    pub(crate) fn login_open(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        binding: &SecretUseBinding,
+        selection: SecretSelection,
+    ) -> bool {
+        let decision = self.authorize_secret_sink(
+            context,
+            capability,
+            set,
+            (&binding.secret, binding.sink),
+            selection,
+        );
+        if decision.errors_present {
+            tracing::debug!(
+                event = "broker_login_policy_error",
+                secret = %binding.secret,
+                %capability,
+                policy.error_ids = joined(&decision.erroring_policy_ids),
+                "broker.login.policy_error"
+            );
+        }
+        decision.allowed
+    }
+
+    pub(crate) fn unnamed_login(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        kind: CommandKind,
+    ) -> CommandLogin<'_> {
+        let Some((set, list)) = self.constraints.get(capability).and_then(|set| {
+            Some((
+                set,
+                self.constraints.listed(context.actor(), &set.provider)?,
+            ))
+        }) else {
+            return CommandLogin::Anonymous;
+        };
+        let listed = self.secrets.unnamed_login(list, capability, set);
+        let closed = |binding: &SecretUseBinding| {
+            !self.login_open(context, capability, set, binding, SecretSelection::Default)
+        };
+        let picks = self.secrets.sendable_picks(list, capability, kind);
+        let no_default_open = !picks.is_empty()
+            && match &listed {
+                CommandLogin::NeedsName { .. } => true,
+                CommandLogin::One { binding, .. } => closed(binding),
+                CommandLogin::ByHost { bindings, .. } => {
+                    bindings.iter().all(|binding| closed(binding))
+                }
+                CommandLogin::Named
+                | CommandLogin::Anonymous
+                | CommandLogin::LonePick(_)
+                | CommandLogin::Unbound(_)
+                | CommandLogin::NeedsRunner { .. } => false,
+            };
+        if !no_default_open {
+            return listed;
+        }
+        let open = picks
+            .into_iter()
+            .filter(|binding| {
+                self.login_open(context, capability, set, binding, SecretSelection::Proposed)
+            })
+            .collect::<Vec<_>>();
+        match open.as_slice() {
+            [] => listed,
+            [only] => CommandLogin::LonePick(only),
+            [_, ..] => CommandLogin::NeedsName {
+                listed: &list.pick,
+                open: open.iter().map(|binding| &binding.secret).collect(),
+            },
+        }
+    }
+
     pub(crate) fn command_login(
         &self,
-        actor: &Actor,
+        context: &AuthenticatedContext,
         capability: &CapabilityId,
         proposal: Option<SecretUseProposal>,
     ) -> (CommandLogin<'_>, Option<SecretUse>) {
@@ -293,35 +384,175 @@ impl Broker {
             Some(Err(preconditions)) => Some(preconditions),
             None => None,
         };
-        let login = self.unnamed_login(actor, capability);
         let Some(preconditions) = preconditions else {
+            let login = self.unnamed_login(context, capability, CommandKind::Http);
             let secret_use = match &login {
-                CommandLogin::One { binding, .. } => binding.secret_use(),
+                CommandLogin::One { binding, .. } | CommandLogin::LonePick(binding) => {
+                    binding.secret_use()
+                }
                 CommandLogin::Named
                 | CommandLogin::Anonymous
                 | CommandLogin::ByHost { .. }
                 | CommandLogin::Unbound(_)
-                | CommandLogin::NeedsName(_)
-                | CommandLogin::NeedsRunner(_) => None,
+                | CommandLogin::NeedsName { .. }
+                | CommandLogin::NeedsRunner { .. } => None,
             };
             return (login, secret_use);
         };
-        match login {
-            CommandLogin::One { binding, .. } if binding.sink == SecretSinkKind::HttpBearer => {
+        let login = self.unnamed_login(context, capability, CommandKind::Vm);
+        let (listed, open) = match login {
+            CommandLogin::One { binding, .. } | CommandLogin::LonePick(binding)
+                if CommandKind::Vm.sends(binding) =>
+            {
                 let secret_use = SecretUse {
                     secret: binding.secret.clone(),
                     form: SecretUseForm::VmPreconditions { preconditions },
                 };
-                (login, Some(secret_use))
+                return (login, Some(secret_use));
             }
+            CommandLogin::NeedsName { listed, open } => (Some(listed), open),
             CommandLogin::One { listed, .. }
             | CommandLogin::ByHost { listed, .. }
-            | CommandLogin::Unbound(listed)
-            | CommandLogin::NeedsName(listed) => (CommandLogin::NeedsRunner(Some(listed)), None),
-            CommandLogin::Named | CommandLogin::Anonymous | CommandLogin::NeedsRunner(_) => {
-                (CommandLogin::NeedsRunner(None), None)
-            }
+            | CommandLogin::Unbound(listed) => (Some(listed), Vec::new()),
+            CommandLogin::Named
+            | CommandLogin::Anonymous
+            | CommandLogin::LonePick(_)
+            | CommandLogin::NeedsRunner { .. } => (None, Vec::new()),
+        };
+        (CommandLogin::NeedsRunner { listed, open }, None)
+    }
+
+    // Work a lone pick started is named to the gateway, because no default can end it.
+    #[must_use]
+    pub fn lone_pick(
+        &self,
+        actor: &Actor,
+        capability: &CapabilityId,
+        secret: &SecretDrn,
+    ) -> Option<SecretUseProposal> {
+        let binding = self.secrets.http_binding(capability, secret)?;
+        match self.select_binding(actor, capability, binding)?.selection {
+            SecretSelection::Proposed => binding.proposal(),
+            SecretSelection::Default | SecretSelection::Egress => None,
         }
+    }
+
+    fn leaves_with_a_login(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        kind: CommandKind,
+    ) -> bool {
+        let goes = |binding: &SecretUseBinding| {
+            kind.sends(binding)
+                && self.login_open(context, capability, set, binding, SecretSelection::Default)
+        };
+        match (self.unnamed_login(context, capability, kind), kind) {
+            (CommandLogin::LonePick(_), _) => true,
+            (CommandLogin::One { binding, .. }, _) => goes(binding),
+            (CommandLogin::ByHost { bindings, .. }, CommandKind::Http) => {
+                bindings.into_iter().any(goes)
+            }
+            (CommandLogin::ByHost { .. }, CommandKind::Vm)
+            | (
+                CommandLogin::Named
+                | CommandLogin::Anonymous
+                | CommandLogin::Unbound(_)
+                | CommandLogin::NeedsName { .. }
+                | CommandLogin::NeedsRunner { .. },
+                _,
+            ) => false,
+        }
+    }
+
+    // One sentence whether the login is closed, unlisted or unknown, so it never says which exist.
+    pub(crate) fn unusable_login(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        secret_use: &SecretUse,
+    ) -> String {
+        let mut sentence = format!("{} can't be used here", secret_use.secret);
+        if let Some(set) = self.constraints.get(capability)
+            && self.leaves_with_a_login(context, capability, set, CommandKind::of(Some(secret_use)))
+        {
+            sentence.push_str(&format!(
+                ". Leave out --secret: this chat has a login for {}",
+                self.command_of(&set.provider)
+            ));
+        }
+        sentence
+    }
+
+    fn command_of<'a>(&'a self, provider: &'a ProviderId) -> &'a str {
+        self.registry
+            .manifests()
+            .find(|manifest| &manifest.id == provider)
+            .and_then(|manifest| match manifest.command_words.as_slice() {
+                [only] => Some(only.as_str()),
+                [] | [_, _, ..] => None,
+            })
+            .unwrap_or(provider.as_str())
+    }
+
+    pub(crate) fn denied_request(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        (login, kind): (&CommandLogin<'_>, CommandKind),
+        denial: &RequestDenial,
+    ) -> ProviderFailureDetail {
+        let Some(asked) = denial.asked_of_a_login() else {
+            return denial.detail("");
+        };
+        let open = |binding: &&SecretUseBinding, selection| {
+            asked.covered_by(&binding.grant())
+                && self.login_open(context, capability, set, binding, selection)
+        };
+        let covering = self
+            .constraints
+            .listed(context.actor(), &set.provider)
+            .into_iter()
+            .flat_map(|list| {
+                let defaults = self.secrets.default_bindings(list, capability);
+                defaults
+                    .into_iter()
+                    .filter(|binding| {
+                        kind.sends(binding) && open(binding, SecretSelection::Default)
+                    })
+                    .chain(
+                        self.secrets
+                            .sendable_picks(list, capability, kind)
+                            .into_iter()
+                            .filter(|binding| open(binding, SecretSelection::Proposed)),
+                    )
+            })
+            .map(|binding| binding.secret.as_str())
+            .collect::<Vec<_>>();
+        let mut way_on = match (denial.outside_login(), login) {
+            (false, _) | (true, CommandLogin::Named) => String::new(),
+            (
+                true,
+                CommandLogin::Anonymous
+                | CommandLogin::One { .. }
+                | CommandLogin::LonePick(_)
+                | CommandLogin::ByHost { .. }
+                | CommandLogin::Unbound(_)
+                | CommandLogin::NeedsName { .. }
+                | CommandLogin::NeedsRunner { .. },
+            ) => ", the login used when you name none".to_owned(),
+        };
+        match covering.as_slice() {
+            [] if denial.outside_login() => {
+                way_on.push_str(". No login you hold for this command covers it.");
+            }
+            [] => {}
+            [only] => way_on.push_str(&format!(". {only} covers it.")),
+            several => way_on.push_str(&format!(". {} cover it.", several.join(", "))),
+        }
+        denial.detail(&way_on)
     }
 
     pub fn check_login(
@@ -331,7 +562,7 @@ impl Broker {
         proposal: Option<SecretUseProposal>,
         decision: &mut CapabilityDecision,
     ) -> Result<(), Refusal> {
-        let (login, secret_use) = self.command_login(context.actor(), capability, proposal);
+        let (login, secret_use) = self.command_login(context, capability, proposal);
         match &login {
             CommandLogin::ByHost { bindings, .. } => {
                 self.one_open_login(context, capability, bindings, decision)
@@ -339,9 +570,10 @@ impl Broker {
             CommandLogin::Named
             | CommandLogin::Anonymous
             | CommandLogin::One { .. }
+            | CommandLogin::LonePick(_)
             | CommandLogin::Unbound(_)
-            | CommandLogin::NeedsName(_)
-            | CommandLogin::NeedsRunner(_) => self
+            | CommandLogin::NeedsName { .. }
+            | CommandLogin::NeedsRunner { .. } => self
                 .bind_login(context, capability, secret_use.as_ref(), &login, decision)
                 .map_err(|refusal| naming(refusal, secret_use.as_ref())),
         }
@@ -392,56 +624,38 @@ impl Broker {
         login: &CommandLogin<'_>,
         decision: &mut CapabilityDecision,
     ) -> Result<(), Refusal> {
-        match login {
-            CommandLogin::Unbound(listed) => Err(missing_login(
-                LOGIN_UNBOUND,
-                capability,
-                *listed,
-                decision.policy_ids.clone(),
-            )),
-            CommandLogin::NeedsName(listed) => Err(missing_login(
-                NEEDS_NAME,
-                capability,
-                *listed,
-                decision.policy_ids.clone(),
-            )),
-            CommandLogin::NeedsRunner(listed) => Err(missing_login(
-                NEEDS_RUNNER,
-                capability,
-                listed.iter().copied().flatten(),
-                decision.policy_ids.clone(),
-            )),
-            CommandLogin::Named
-            | CommandLogin::Anonymous
-            | CommandLogin::One { .. }
-            | CommandLogin::ByHost { .. } => {
-                self.bind_secret_use(context, capability, decision, secret_use)
+        let naming = match login {
+            CommandLogin::Unbound(listed) => {
+                return Err(missing_login(
+                    LOGIN_UNBOUND.to_owned(),
+                    capability,
+                    *listed,
+                    decision.policy_ids.clone(),
+                ));
             }
-        }
-    }
-
-    pub(crate) fn closed_login(
-        &self,
-        actor: &Actor,
-        capability: &CapabilityId,
-        selected: &SelectedSecret<'_>,
-    ) -> ProviderFailureDetail {
-        let mut sentence = LOGIN_CLOSED.to_owned();
-        let has_default = match selected.selection {
-            SecretSelection::Proposed => match self.unnamed_login(actor, capability) {
-                CommandLogin::One { .. } | CommandLogin::ByHost { .. } => true,
-                CommandLogin::Named
-                | CommandLogin::Anonymous
-                | CommandLogin::Unbound(_)
-                | CommandLogin::NeedsName(_)
-                | CommandLogin::NeedsRunner(_) => false,
-            },
-            SecretSelection::Default | SecretSelection::Egress => false,
+            CommandLogin::NeedsName { listed, open } => {
+                return Err(missing_login(
+                    among(NEEDS_NAME, open),
+                    capability,
+                    *listed,
+                    decision.policy_ids.clone(),
+                ));
+            }
+            CommandLogin::NeedsRunner { listed, open } => {
+                return Err(missing_login(
+                    among(NEEDS_RUNNER, open),
+                    capability,
+                    listed.iter().copied().flatten(),
+                    decision.policy_ids.clone(),
+                ));
+            }
+            CommandLogin::Named => LoginNaming::Named,
+            CommandLogin::Anonymous
+            | CommandLogin::One { .. }
+            | CommandLogin::LonePick(_)
+            | CommandLogin::ByHost { .. } => LoginNaming::Unnamed,
         };
-        if has_default {
-            sentence.push_str(LEAVE_OUT);
-        }
-        told(SECRET_DENIED, capability, sentence)
+        self.bind_secret_use(context, capability, decision, secret_use, naming)
     }
 
     pub(crate) fn record_unbound_grant(
@@ -452,6 +666,7 @@ impl Broker {
     ) {
         let secrets = match login {
             CommandLogin::One { listed, .. } => listed.iter().cloned().collect(),
+            CommandLogin::LonePick(binding) => vec![binding.secret.clone()],
             CommandLogin::Named => login_use
                 .set
                 .constraints
@@ -462,8 +677,8 @@ impl Broker {
             CommandLogin::ByHost { .. }
             | CommandLogin::Anonymous
             | CommandLogin::Unbound(_)
-            | CommandLogin::NeedsName(_)
-            | CommandLogin::NeedsRunner(_) => return,
+            | CommandLogin::NeedsName { .. }
+            | CommandLogin::NeedsRunner { .. } => return,
         };
         self.record_unbound_host(login_use, secrets, host);
     }

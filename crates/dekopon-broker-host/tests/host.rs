@@ -312,7 +312,7 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
             panic!("{failure:?}");
         };
         assert_eq!(
-            denial.detail().message.lines().next(),
+            denial.detail("").message.lines().next(),
             Some("a rule here refuses POST /reply")
         );
         assert!(failure.http_calls.is_empty());

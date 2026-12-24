@@ -1224,31 +1224,6 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn emit_rendered(
-        &mut self,
-        stdout: String,
-        stderr: String,
-        status: u8,
-    ) -> Result<Executed, FatalError> {
-        let retained = self
-            .budget
-            .charge_value_bytes((stdout.len() + stderr.len()) as u64)?;
-        if !stderr.is_empty() {
-            self.write_line(stderr.strip_suffix('\n').unwrap_or(&stderr));
-        }
-        let status = ExitCode::from(status);
-        if stdout.is_empty() {
-            return Ok(Executed::Result(CommandResult::status(status)));
-        }
-        let mut result = match stdout.strip_suffix('\n') {
-            Some(terminated) => CommandResult::value(Value::String(terminated.to_owned())),
-            None => CommandResult::value(Value::String(stdout)).without_newline(),
-        };
-        result.status = status;
-        result.retained.push(retained);
-        Ok(Executed::Result(result))
-    }
-
     fn declared(&self, name: &str) -> bool {
         self.frames
             .iter()
@@ -3457,16 +3432,6 @@ impl<'a> Evaluator<'a> {
                 stdout_sink,
             ),
             Resolution::ProviderCommand => {
-                if literal_help {
-                    if let Some(page) = self.invoker.command_word_help().get(command) {
-                        return self.emit_rendered(page.clone(), String::new(), 0);
-                    }
-                    return self.emit_rendered(
-                        String::new(),
-                        format!("{command}: help is unavailable\n"),
-                        2,
-                    );
-                }
                 let call = crate::RunCall {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
