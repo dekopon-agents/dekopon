@@ -4,7 +4,7 @@
     reason = "tests spawn, join and build runtimes freely; production sites carry their own expectation"
 )]
 use dekopon_process::Limits;
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter};
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter, ProbeRun};
 
 fn shell_threads() -> dekopon_process::ShellThreads {
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
@@ -42,4 +42,18 @@ fn a_worker_without_an_executable_fails_the_stage() {
         "{outcome:?}"
     );
     assert!(outcome.output.ends_with("alive"), "{outcome:?}");
+}
+
+#[test]
+fn a_check_without_an_executable_never_runs_in_the_gateway() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run_probe(
+        "echo ran",
+        ProbeRun::Tick(""),
+        &Invoker,
+    );
+    assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+    assert_eq!(
+        outcome.output,
+        "dekopon-shell: no program was supplied to run the script in"
+    );
 }

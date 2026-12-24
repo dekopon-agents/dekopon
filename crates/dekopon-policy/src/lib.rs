@@ -67,14 +67,12 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
-mod continuity;
 mod preview;
 pub use preview::ChatPartition;
 mod github;
 mod request;
 mod secret_use;
-pub use continuity::RequestOutcome;
-pub use request::{HttpRequestFacts, OpaqueBody, RequestBody};
+pub use request::{HttpRequestFacts, MailFact, OpaqueBody, OpaqueMail, RequestBody};
 pub use secret_use::{SecretUseEffect, SecretUseFlag, SecretUsePolicy};
 
 pub const NAMESPACE: &str = "Dekopon";
@@ -852,24 +850,6 @@ impl PolicyEngine {
         Ok(Access::Conditional(pending))
     }
 
-    #[must_use]
-    pub fn request_outcome(&self, request: PolicyRequest) -> RequestOutcome {
-        match self.build_request(request, RequestFacts::Unknown) {
-            Ok((request, _)) => RequestOutcome::from_partial(
-                &self
-                    .authorizer
-                    .is_authorized_partial(&request, &self.policies, &self.entities),
-                &self.entities,
-            ),
-            Err(_) => RequestOutcome::Denied,
-        }
-    }
-
-    #[must_use]
-    pub fn routing_dependent_policies(&self) -> Vec<String> {
-        continuity::routing_dependent_policies(&self.policies)
-    }
-
     pub fn referenced_capabilities(&self) -> impl Iterator<Item = &CapabilityId> {
         self.referenced_capabilities.iter()
     }
@@ -904,7 +884,7 @@ impl PolicyEngine {
         } = request;
         let skip_schema = match request_facts {
             RequestFacts::Absent => false,
-            RequestFacts::Known(_) | RequestFacts::Unknown | RequestFacts::Preview(_) => true,
+            RequestFacts::Known(_) | RequestFacts::Preview(_) => true,
         };
         let action = entity_uid(&self.entity_types.action, target.action());
         let principal = entity_uid(&self.entity_types.principal, principal.as_str());
@@ -987,15 +967,6 @@ impl PolicyEngine {
                 let (request, opaque_body) = facts.context()?;
                 (context.merge(request).map_err(merge_error)?, opaque_body)
             }
-            RequestFacts::Unknown => (
-                context
-                    .merge([(
-                        "request".to_owned(),
-                        RestrictedExpression::new_unknown("request"),
-                    )])
-                    .map_err(merge_error)?,
-                None,
-            ),
             RequestFacts::Preview(extra) => (context.merge(extra).map_err(merge_error)?, None),
             RequestFacts::Absent => (context, None),
         };
@@ -1083,7 +1054,6 @@ enum RequestFacts {
     Preview(Vec<(String, RestrictedExpression)>),
     Absent,
     Known(HttpRequestFacts),
-    Unknown,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]

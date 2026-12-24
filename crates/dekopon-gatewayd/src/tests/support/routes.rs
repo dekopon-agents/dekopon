@@ -23,6 +23,7 @@ pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         },
         subjects: None,
         github_events: None,
+        github_runs_without_pull_request: Default::default(),
         agent: "reviewer".parse().expect("valid agent fixture"),
         description: "Reviews things".to_owned(),
         model_class: Some("reasoning".to_owned()),
@@ -49,6 +50,7 @@ pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         follow: false,
         trigger: None,
         wake_on_thumbs_up: false,
+        mail_notices: crate::config::MailNotices::Gateway,
     }
 }
 

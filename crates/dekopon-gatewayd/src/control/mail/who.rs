@@ -20,7 +20,8 @@ use crate::store::MailAddress;
 use super::{REQUEST_BYTES, UNSIGNED, stored};
 use crate::control::{
     Control, inline_schema,
-    subagents::{decode, plain, signed_body, text, usage},
+    subagents::{decode, plain, signed_body, usage},
+    text,
 };
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]

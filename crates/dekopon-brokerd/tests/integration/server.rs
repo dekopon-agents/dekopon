@@ -16,18 +16,17 @@ use std::{
 
 use dekopon_agent::BrokerLeg;
 use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, Broker, BrokerBuildError, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerBuildError, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
 };
-use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
+use dekopon_broker_host::{BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
-    ChildUsage, ClientError, Conversation, ConversationKind, DeliveredAnswer, DeliveredTurnRequest,
-    DeliveryIdentity, DescriptorStream, ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST,
-    ERROR_UNAUTHENTICATED, FrameLimits, ProtocolVersion, RequestEnvelope, ResponseEnvelope,
-    Trigger, UpcallStdin, UpcallStreams, read_frame, write_frame,
+    ChildUsage, ClientError, Conversation, ConversationKind, DescriptorStream,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_UNAUTHENTICATED, FrameLimits,
+    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Trigger, UpcallStdin, UpcallStreams,
+    read_frame, write_frame,
 };
 use dekopon_brokerd::{
     BrokerServer, BrokerdError, CONFIG_API_VERSION, MappedPeer, ServerError, ServerLimits,
@@ -63,7 +62,7 @@ mod spawn_component;
 #[path = "../../../dekopon-broker-host/tests/fixture/workspace_component.rs"]
 mod workspace_component;
 
-const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
+pub(super) const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
 static CAPTURE: OnceLock<CaptureLayer> = OnceLock::new();
 
@@ -122,7 +121,6 @@ when { context.via == "caller" && context.agent == "chat-agent" };
 fn probe_constraint_set() -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: "cli-probe"
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
@@ -170,7 +168,7 @@ fn probe_engine<'a>(policies: &str, principals: impl IntoIterator<Item = &'a str
     PolicyEngine::new(policies, &world).expect("fixture policy validates")
 }
 
-fn stdio(
+pub(super) fn stdio(
     stdin: Option<&[u8]>,
 ) -> (
     dekopon_broker_protocol::InvokeAssets,
@@ -319,6 +317,7 @@ fn server_limits() -> ServerLimits {
         },
         max_connections: 4,
         shutdown_grace: Duration::from_secs(2),
+        call_allowance: Duration::from_millis(500),
     }
 }
 
@@ -670,7 +669,7 @@ when { context.capability == "http-probe.fetch"
         .expect("service stops");
 }
 
-async fn wait_for_socket(
+pub(super) async fn wait_for_socket(
     path: &Path,
     task: &mut tokio::task::JoinHandle<Result<(), BrokerdError>>,
 ) {
@@ -794,6 +793,7 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
                 capabilities: ["cli-probe.upper".parse().unwrap()].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
+                header: None,
                 allowed_hosts: vec!["127.0.0.1:9".to_owned()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {
@@ -1293,68 +1293,6 @@ when { context.via == "caller" && context.agent == "chat-agent" };"#;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mismatched_smoke_delivery_reaches_broker_denial_not_duplicate_socket_canonicality() {
-    let uid = current_uid();
-    let directory = private_directory();
-    let socket_path = directory.path().join("broker.sock");
-    let listener = bind_fixture(&socket_path);
-    let broker = broker("broker-smoke-delivery").await;
-    let mut peers = BTreeMap::new();
-    peers.insert(
-        uid,
-        MappedPeer {
-            context: context("caller"),
-            attestor: Some(attestor_grant()),
-        },
-    );
-    let limits = server_limits();
-    let server = BrokerServer::new(broker, peers, limits).expect("server");
-    let (stop, stopped) = oneshot::channel::<()>();
-    let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
-    let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client");
-    let attestation = Attestation::for_chat(
-        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
-        agent("chat-agent"),
-        ChatScopeClaim {
-            level: None,
-            participant: None,
-            github: None,
-            transport: "console-smoke".parse().expect("transport"),
-            kind: ChatTransportKind::Local,
-            conversation: Conversation {
-                kind: ConversationKind::DirectMessage,
-                container: None,
-                id: "console-smoke".to_owned(),
-                thread: None,
-            },
-            delivery: None,
-            trigger: Trigger::Message,
-        },
-    );
-    let turn = DeliveredTurnRequest::new(
-        "socket-smoke-record".parse().expect("id"),
-        TRACE_PARENT.parse().expect("trace"),
-        DeliveryIdentity::Local {
-            transport: "local-dev".parse().expect("transport"),
-            conversation: "placeholder".to_owned(),
-            boot_nonce: "0123456789abcdef0123456789abcdef".to_owned(),
-            connection: 1,
-            sequence: 1,
-        },
-        "synthetic".to_owned(),
-        DeliveredAnswer::accepted_by_transport("answer".to_owned()),
-    );
-    let response = client
-        .record_delivered_turn(attestation, turn)
-        .await
-        .expect("broker result, not socket invalid-request");
-    assert_eq!(response.outcome, InvocationOutcome::Denied);
-    assert_eq!(response.error.as_deref(), Some("memory-unavailable"));
-    stop.send(()).expect("stop");
-    task.await.expect("join").expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn strict_startup_refuses_every_policy_that_names_something_absent() {
     let uid = current_uid();
     let directory = private_directory();
@@ -1573,7 +1511,6 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
         capability.clone(),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider,
             effect: EffectKind::ExternalWrite,
             risk: RiskLevel::High,
@@ -2330,6 +2267,142 @@ async fn gateway_hangup_mid_upcall() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_broker_answers_a_call_still_waiting_on_its_script() {
+    for (trap, error) in [(false, "broker-stopping"), (true, "provider-trap")] {
+        let id = format!("invoke-stopping-upcall-{trap}");
+        let SpawnBroker {
+            socket,
+            shutdown,
+            server,
+            _directory,
+            _component,
+        } = SpawnBroker::start(&format!("broker-stopping-upcall-{trap}"), 4).await;
+        let client = BrokerClient::new(&socket, current_uid(), server_limits().frame).unwrap();
+        let mut invocation = request(&id);
+        invocation.input = json!({"trap": trap});
+        let mut broker = Some((shutdown, server));
+        let result = client
+            .invoke(
+                Some(session()),
+                invocation,
+                Default::default(),
+                async |upcall| {
+                    use std::io::Write as _;
+                    let (shutdown, server) = broker.take().expect("one upcall");
+                    let mut stdout = std::os::unix::net::UnixStream::from(upcall.streams.stdout);
+                    if trap {
+                        stdout.write_all(b"x").unwrap();
+                    }
+                    shutdown.send(()).unwrap();
+                    server
+                        .await
+                        .unwrap()
+                        .expect("the script does not hold the broker up");
+                    dekopon_broker_protocol::UpcallExit {
+                        status: 0,
+                        stderr: String::new(),
+                        usage: ChildUsage::default(),
+                    }
+                },
+            )
+            .await
+            .expect("the answer outlives the broker")
+            .result;
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.error.as_deref(), Some(error));
+        let records = audit_records(("invocation.id", &id));
+        assert_eq!(records.len(), 2, "one decision and one outcome");
+        assert_eq!(records[1].field("error"), Some(error));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_result_too_large_to_send_fails_without_waiting_for_an_answer() {
+    let broker = SpawnBroker::start("broker-oversized-exit", 4).await;
+    let client = BrokerClient::new(&broker.socket, current_uid(), server_limits().frame).unwrap();
+    let call = client.invoke(
+        Some(session()),
+        request("invoke-oversized-exit"),
+        Default::default(),
+        async |_| dekopon_broker_protocol::UpcallExit {
+            status: 0,
+            stderr: "x".repeat(server_limits().frame.max_frame_bytes),
+            usage: ChildUsage::default(),
+        },
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("a broker still waiting for the result has no answer to read");
+    assert!(matches!(
+        result,
+        Err(ClientError::Protocol {
+            source: dekopon_broker_protocol::ProtocolError::FrameTooLarge { .. },
+            ..
+        })
+    ));
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_broker_ends_a_command_line_that_never_finishes_parsing() {
+    use dekopon_broker_protocol::{InvokeAssets, RunOutcome, RunRequest, Streams};
+
+    let SpawnBroker {
+        socket,
+        shutdown,
+        server,
+        _directory,
+        _component,
+    } = SpawnBroker::serve(
+        "broker-stopping-parse",
+        4,
+        parked_component::component(),
+        BrokerHostLimits {
+            max_timeout: Duration::from_secs(60),
+            fuel: u64::MAX,
+            ..BrokerHostLimits::default()
+        },
+        probe_engine(POLICY, ["caller", "cpetersen"]),
+        probe_catalog(),
+    )
+    .await;
+    let client = BrokerClient::new(&socket, current_uid(), server_limits().frame).unwrap();
+    let (stdin, _feeder) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let call = client.run(
+        Some(session()),
+        RunRequest {
+            invocation: "stopping-parse".parse().unwrap(),
+            trace_parent: TRACE_PARENT.parse().unwrap(),
+            word: "probe".to_owned(),
+            argv: Vec::new(),
+        },
+        InvokeAssets {
+            streams: Some(Streams {
+                stdin: Some(stdin.into()),
+                stdout: stdout.into(),
+            }),
+            ..Default::default()
+        },
+        async |_| unreachable!(),
+    );
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shutdown.send(()).unwrap();
+    };
+    let (response, ()) = tokio::join!(call, stop);
+    let outcome = response.expect("the broker answers").outcome;
+    assert!(
+        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"),
+        "{outcome:?}"
+    );
+    server
+        .await
+        .unwrap()
+        .expect("the drain finishes inside the grace");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn capacity_exhausted_frame() {
     let broker = SpawnBroker::start("broker-capacity-frame", 1).await;
     let mut parent = broker.invoke("invoke-holds-the-permit", json!({})).await;
@@ -2454,6 +2527,7 @@ async fn a_connection_outliving_the_shutdown_deadline_fails_the_drain_at_that_de
         },
         max_connections: 4,
         shutdown_grace: Duration::from_millis(200),
+        call_allowance: Duration::MAX,
     };
     let deadline = ShutdownDeadline::default();
     let server = BrokerServer::new(broker, identities, limits)
@@ -2484,50 +2558,12 @@ struct RunHarness {
 
 impl RunHarness {
     async fn start(principal: &str, broker_principal: &str) -> Self {
-        Self::start_for(principal, broker_principal, false).await
+        Self::start_with(principal, broker_principal, POLICY).await
     }
 
-    async fn start_for(principal: &str, broker_principal: &str, memory_route: bool) -> Self {
-        dekopon_broker_host::enable_test_component_memoization();
+    async fn start_with(principal: &str, broker_principal: &str, policies: &str) -> Self {
         let directory = private_directory();
-        let broker = if memory_route {
-            let registry = BrokerProviderRegistry::load_with_storage(
-                [provider_fixture("cli-probe-provider.wasm")],
-                BrokerHostLimits::default(),
-                Some(
-                    dekopon_storage_host::StorageHost::open(
-                        directory.path().join("memory-storage"),
-                        dekopon_storage_host::StorageLimits::default(),
-                    )
-                    .unwrap(),
-                ),
-            )
-            .await
-            .unwrap();
-            let mut set = probe_constraint_set();
-            set.route = CapabilityRoute::ChatMemoryRecent;
-            set.constraints.storage = Some(dekopon_capability::StorageConstraints {
-                isolation: Default::default(),
-                interface: dekopon_capability::StorageInterface::Jsonl,
-                access: dekopon_capability::StorageAccess::ReadOnly,
-                scope: dekopon_capability::StorageScope::PrivateConversation,
-                namespace: None,
-                retention: Default::default(),
-            });
-            install_capture();
-            let broker = Broker::new(
-                registry,
-                broker_principal.parse().unwrap(),
-                probe_engine(POLICY, ["caller", "cpetersen"]),
-                ConstraintCatalog::new([("cli-probe.upper".parse().unwrap(), set)]).unwrap(),
-                identities(),
-                BrokerLimits::default(),
-            )
-            .unwrap();
-            Arc::new(broker)
-        } else {
-            broker(broker_principal).await
-        };
+        let broker = broker_with(broker_principal, policies).await;
         Self::serve(principal, broker_principal, broker, directory)
     }
 
@@ -2697,8 +2733,8 @@ async fn an_ungranted_proposal_answers_not_granted() {
 }
 
 // Provider `fs` with `fs.read` and `fs.list`, and alias `ll` for `fs ls -l`. Its command proposes
-// `fs.list` for exactly `ls -l x`, answers `ls -l y` with output that is not a command outcome, and
-// answers anything else with usage.
+// `fs.list` for exactly `ls -l x`, answers `ls -l y` with output that is not a command outcome,
+// traps on `ls -l z`, and answers anything else with usage.
 fn aliased_fs_component() -> tempfile::NamedTempFile {
     use std::io::Write as _;
 
@@ -2747,7 +2783,7 @@ fn aliased_fs_component() -> tempfile::NamedTempFile {
                 (data (i32.const 8) "{proposed_at}")
                 (data (i32.const 16) "{usage_at}")
                 (data (i32.const 24) "{malformed_at}")
-                (data (i32.const 48) "ls-lxy")
+                (data (i32.const 48) "ls-lxyz")
                 (data (i32.const 1024) "{manifest}")
                 (data (i32.const 4096) "{proposed}")
                 (data (i32.const 5120) "{usage}")
@@ -2787,6 +2823,8 @@ fn aliased_fs_component() -> tempfile::NamedTempFile {
                             if i32.const 8 return end
                             local.get $argv i32.const 2 i32.const 53 i32.const 1 call $is
                             if i32.const 24 return end
+                            local.get $argv i32.const 2 i32.const 54 i32.const 1 call $is
+                            if unreachable end
                         end
                     end
                     i32.const 16)
@@ -2968,6 +3006,7 @@ async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
         ("alias-denied", "ll", &["x"][..]),
         ("full-denied", "fs", &["ls", "-l", "x"][..]),
         ("alias-malformed", "ll", &["y"][..]),
+        ("alias-crashed", "ll", &["z"][..]),
         ("alias-unknown", "lx", &["x"][..]),
     ] {
         let (stdout, mut reader) = UnixStream::pair().unwrap();
@@ -3012,15 +3051,21 @@ async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
         "the alias is refused as `fs ls -l x`, which needs fs.list"
     );
     assert_eq!(outcomes[1], outcomes[0]);
+    for outcome in &outcomes[2..4] {
+        assert_eq!(
+            *outcome,
+            RunOutcome::Refused {
+                error: dekopon_broker_protocol::ComponentFailure {
+                    code: "command-failed".to_owned(),
+                    message: "command word could not be run".to_owned(),
+                },
+            }
+        );
+    }
     assert!(
-        matches!(&outcomes[2], RunOutcome::Refused { error } if error.code == "command-failed"),
+        matches!(outcomes[4], RunOutcome::NotFound),
         "{:?}",
-        outcomes[2]
-    );
-    assert!(
-        matches!(outcomes[3], RunOutcome::NotFound),
-        "{:?}",
-        outcomes[3]
+        outcomes[4]
     );
 
     let capture = CAPTURE.get().unwrap();
@@ -3038,7 +3083,12 @@ async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
         .filter(|word| ["fs", "ll", "lx"].contains(&word.as_str()))
         .collect::<Vec<_>>();
     words.sort();
-    assert_eq!(words, ["fs", "fs", "fs", "lx"], "{}", capture.spans_text());
+    assert_eq!(
+        words,
+        ["fs", "fs", "fs", "fs", "lx"],
+        "{}",
+        capture.spans_text()
+    );
     let failed = |word: &str| {
         capture
             .events_where(
@@ -3052,10 +3102,120 @@ async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
     };
     assert_eq!(
         [failed("fs"), failed("ll"), failed("lx")],
-        [1, 0, 1],
+        [2, 0, 1],
         "{}",
         capture.events_text()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_word_without_memory_says_so_and_works_once_memory_is_free() {
+    use dekopon_broker_protocol::{Arg, RunOutcome};
+
+    // Room for one running probe, which starts with 17 pages, and not for two.
+    const MEMORY_BYTES: usize = 24 * 65_536;
+    install_capture();
+    dekopon_broker_host::enable_test_component_memoization();
+    let registry = BrokerProviderRegistry::load_with_options(
+        [provider_fixture("cli-probe-provider.wasm")],
+        BrokerHostLimits {
+            max_memory_bytes: MEMORY_BYTES,
+            ..BrokerHostLimits::default()
+        },
+        None,
+        &BrokerHostOptions {
+            max_total_memory_bytes: Some(MEMORY_BYTES),
+            ..BrokerHostOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let broker = Broker::new(
+        registry,
+        "broker-out-of-memory".parse().unwrap(),
+        probe_engine(POLICY, ["caller", "cpetersen"]),
+        probe_catalog(),
+        identities(),
+        BrokerLimits::default(),
+    )
+    .unwrap();
+    let harness = RunHarness::serve(
+        "caller",
+        "broker-out-of-memory",
+        Arc::new(broker),
+        private_directory(),
+    );
+    let run = async |id: &str, argv: &[&str], stdin: Option<std::os::fd::OwnedFd>| {
+        let (stdout, mut reader) = UnixStream::pair().unwrap();
+        let mut output = Vec::new();
+        let (response, read) = tokio::join!(
+            harness.client.run(
+                Some(session()),
+                dekopon_broker_protocol::RunRequest {
+                    invocation: id.parse().unwrap(),
+                    trace_parent: TRACE_PARENT.parse().unwrap(),
+                    word: "probe".to_owned(),
+                    argv: argv
+                        .iter()
+                        .map(|argument| Arg::Text((*argument).to_owned()))
+                        .collect(),
+                },
+                dekopon_broker_protocol::InvokeAssets {
+                    streams: Some(dekopon_broker_protocol::Streams {
+                        stdin,
+                        stdout: stdout.into_std().unwrap().into(),
+                    }),
+                    ..Default::default()
+                },
+                async |_| panic!("probe cannot upcall"),
+            ),
+            reader.read_to_end(&mut output),
+        );
+        read.unwrap();
+        (response.unwrap().outcome, output)
+    };
+    let succeeded = |outcome: &RunOutcome| {
+        matches!(outcome, RunOutcome::Invoked { result, .. }
+            if result.outcome == InvocationOutcome::Succeeded)
+    };
+
+    let (stdin, mut feeder) = UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&feeder, 4096).unwrap();
+    let ((held, _), refused) = tokio::join!(
+        run(
+            "memory-held",
+            &["upper", "-"],
+            Some(stdin.into_std().unwrap().into())
+        ),
+        async {
+            // More than the socket holds, so the write ends only once the probe runs and reads it.
+            feeder.write_all(&[b'x'; 12 * 1024]).await.unwrap();
+            let refused = run("memory-refused", &["upper", "--text", "hi"], None).await;
+            drop(feeder);
+            refused
+        }
+    );
+    assert_eq!(
+        refused,
+        (
+            RunOutcome::Refused {
+                error: dekopon_broker_protocol::ComponentFailure {
+                    code: "host-memory-budget".to_owned(),
+                    message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
+                },
+            },
+            Vec::new(),
+        )
+    );
+    assert!(succeeded(&held), "{held:?}");
+
+    let (outcome, output) = run("memory-free", &["upper", "--text", "hi"], None).await;
+    assert!(succeeded(&outcome), "{outcome:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap(),
+        json!({"text": "HI"})
+    );
+    harness.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3168,9 +3328,9 @@ async fn a_console_scope_refusal_answers_before_the_guest_parses() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
-    struct Memory(BrokerLeg);
-    impl CapabilityInvoker for Memory {
+async fn a_word_with_nothing_granted_is_refused_and_refunded() {
+    struct Ungranted(BrokerLeg);
+    impl CapabilityInvoker for Ungranted {
         fn granted(&self) -> Vec<String> {
             self.0.granted()
         }
@@ -3189,8 +3349,19 @@ async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
             panic!("Run owns dispatch")
         }
     }
-    let harness = RunHarness::start_for("caller", "broker-memory-gate", true).await;
-    let invoker = Memory(
+    let harness = RunHarness::start_with(
+        "caller",
+        "broker-ungranted-word",
+        r#"
+@id("chat-agent-session")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"chat-agent")
+when { context.via == "caller" };
+"#,
+    )
+    .await;
+    let invoker = Ungranted(
         BrokerLeg::connect(harness.client.clone(), Some(session()))
             .await
             .unwrap(),
@@ -3239,64 +3410,6 @@ fn published(root: &Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: FrameLimits) {
-    use dekopon_broker_protocol::{RunOutcome, StreamDescriptors};
-    use std::os::fd::AsFd as _;
-
-    for invalid_frame in [false, true] {
-        let mut stream = DescriptorStream::new(UnixStream::connect(socket).await.unwrap());
-        let (stdout, _read) = UnixStream::pair().unwrap();
-        let invocation: InvocationId = format!("abandon-held-{invalid_frame}").parse().unwrap();
-        let request = RequestEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::Run {
-                attestation: Some(claim.clone().bound_to(invocation.clone())),
-                trace_parent: TRACE_PARENT.parse().unwrap(),
-                invocation,
-                word: workspace_component::WORD.to_owned(),
-                argv: Vec::new(),
-                assets: Vec::new(),
-                sends_remaining: 0,
-                streams: StreamDescriptors { stdin: false },
-                hold_commit: true,
-            },
-        };
-        stream
-            .write_frame(&request, &[stdout.as_fd()], limits)
-            .await
-            .unwrap();
-        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
-        assert!(descriptors.is_empty());
-        let BrokerResponse::Ran {
-            outcome: RunOutcome::Held {
-                usage: Some(held), ..
-            },
-        } = reply.response
-        else {
-            panic!("expected a held write with its cost, received {reply:?}");
-        };
-        if invalid_frame {
-            stream
-                .write_frame(&RequestEnvelope::capabilities(None, None), &[], limits)
-                .await
-                .unwrap();
-        } else {
-            stream.shutdown().await.unwrap();
-        }
-        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
-        assert!(descriptors.is_empty());
-        let BrokerResponse::Ran {
-            outcome: RunOutcome::Invoked { result, .. },
-        } = reply.response
-        else {
-            panic!("expected a failed invocation, received {reply:?}");
-        };
-        assert_eq!(result.outcome, InvocationOutcome::Failed);
-        assert_eq!(result.error.as_deref(), Some("peer-disconnected"));
-        assert_eq!(result.usage, Some(held));
-    }
-}
-
 async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
     let seeded = client
         .invoke(
@@ -3304,7 +3417,7 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
             InvocationRequest {
                 capability: workspace_component::CAPABILITY.parse().unwrap(),
                 input: json!({"text": "old"}),
-                ..request("seed-held-workspace")
+                ..request("seed-workspace")
             },
             Default::default(),
             async |_| panic!("workspace writer does not upcall"),
@@ -3315,7 +3428,7 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
+async fn a_workspace_write_ending_a_pipeline_lands_when_an_earlier_command_fails() {
     use workspace_component::Writes;
     dekopon_broker_host::enable_test_component_memoization();
     for (writes, files) in [
@@ -3328,8 +3441,6 @@ async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_su
 
 struct WorkspaceServer {
     root: PathBuf,
-    socket: PathBuf,
-    limits: FrameLimits,
     claim: Attestation,
     client: BrokerClient,
     stop: oneshot::Sender<()>,
@@ -3379,7 +3490,6 @@ async fn serve_workspace(
     .unwrap();
     let set = ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: PROVIDER.parse().unwrap(),
         effect: EffectKind::LocalWrite,
         risk: RiskLevel::Low,
@@ -3420,7 +3530,7 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     install_capture();
     let broker = Broker::new(
         registry,
-        "broker-held-commit".parse().unwrap(),
+        "broker-workspace-commit".parse().unwrap(),
         PolicyEngine::new(&policy, &world).unwrap(),
         ConstraintCatalog::new([(CAPABILITY.parse().unwrap(), set)]).unwrap(),
         identities(),
@@ -3460,8 +3570,6 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     WorkspaceServer {
         root,
         client: BrokerClient::new(&socket, uid, limits.frame).unwrap(),
-        socket,
-        limits: limits.frame,
         claim,
         stop,
         task,
@@ -3470,19 +3578,14 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
 }
 
 async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize) {
-    use workspace_component::CAPABILITY;
     let WorkspaceServer {
         root,
-        socket,
-        limits,
         claim,
         client,
         stop,
         task,
         _directory,
     } = serve_workspace(writes, dekopon_capability::StorageInterface::Workspace).await;
-    abandon_workspace_write(&socket, &claim, limits).await;
-    assert!(published(&root).is_empty());
     seed_workspace_write(&client, &claim).await;
     let paths = published(&root);
     assert_eq!(paths.len(), files);
@@ -3492,7 +3595,11 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
         }
     };
     assert_contents(br#"{"text":"old"}"#);
-    let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
+    let leg = Arc::new(
+        BrokerLeg::connect(client.clone(), Some(claim.clone()))
+            .await
+            .unwrap(),
+    );
     let prompt = leg.system_instructions(None).unwrap();
     assert!(prompt.contains("including unpushed changes"));
     let run = |script| spawn_script(&leg, script);
@@ -3501,10 +3608,21 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
         run("set -o pipefail; : | { echo first; exit 7; } | put; echo ${PIPESTATUS[@]} $?")
             .await
             .unwrap();
-    assert_eq!(
-        failed.output,
-        format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n0 7 0 7")
-    );
+    assert_eq!(failed.output, "0 7 0 7");
+    assert_eq!(published(&root), paths);
+    assert_contents(br#"{"text":"new"}"#);
+
+    seed_workspace_write(&client, &claim).await;
+    assert_contents(br#"{"text":"old"}"#);
+
+    let limited = run("recurse() { recurse; }; { echo first; recurse; } | put")
+        .await
+        .unwrap();
+    assert_eq!(limited.exit_code, ExitCode::SYNTAX, "{}", limited.output);
+    assert_eq!(published(&root), paths);
+    assert_contents(br#"{"text":"new"}"#);
+
+    seed_workspace_write(&client, &claim).await;
     assert_contents(br#"{"text":"old"}"#);
 
     let succeeded = run("echo first | put; echo ${PIPESTATUS[@]}")
@@ -3552,7 +3670,7 @@ async fn a_command_that_finds_damaged_storage_says_to_run_it_again() {
     dekopon_broker_host::enable_test_component_memoization();
     let served = serve_workspace(
         workspace_component::Writes::Staged,
-        dekopon_capability::StorageInterface::Jsonl,
+        dekopon_capability::StorageInterface::DurableFiles,
     )
     .await;
     let leg = Arc::new(

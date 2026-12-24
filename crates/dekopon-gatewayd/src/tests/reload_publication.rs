@@ -77,63 +77,21 @@ async fn queued_new_speaker_reconnects_for_its_own_grant_after_route_publication
 }
 
 #[tokio::test]
-async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() {
+async fn gateway_publishes_its_change_beside_the_active_broker_generation() {
     use dekopon_broker_protocol::{
         BrokerRequest, BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
     };
     use dekopon_test_support::BrokerFixture;
 
-    for (preparation, confirmation, published, same_broker_digest, gateway_edit) in [
-        (
-            GenerationOutcome::Prepared,
-            GenerationOutcome::Refused,
-            false,
-            false,
-            true,
-        ),
-        (
-            GenerationOutcome::Prepared,
-            GenerationOutcome::Applied,
-            true,
-            false,
-            true,
-        ),
-        (
-            GenerationOutcome::Prepared,
-            GenerationOutcome::Applied,
-            true,
-            true,
-            true,
-        ),
-        (
-            GenerationOutcome::Prepared,
-            GenerationOutcome::Applied,
-            true,
-            false,
-            false,
-        ),
-        (
-            GenerationOutcome::Prepared,
-            GenerationOutcome::Applied,
-            false,
-            true,
-            false,
-        ),
-        (
-            GenerationOutcome::Active,
-            GenerationOutcome::Refused,
-            true,
-            true,
-            true,
-        ),
-        (
-            GenerationOutcome::Active,
-            GenerationOutcome::Refused,
-            false,
-            true,
-            false,
-        ),
+    for (outcome, same_broker_digest, gateway_edit) in [
+        (GenerationOutcome::Refused, false, true),
+        (GenerationOutcome::Active, false, true),
+        (GenerationOutcome::Active, true, true),
+        (GenerationOutcome::Active, false, false),
+        (GenerationOutcome::Active, true, false),
     ] {
+        let observed = outcome == GenerationOutcome::Active;
+        let published = observed && (gateway_edit || !same_broker_digest);
         let root = catalog_root();
         let mut document = document(root.path());
         document["routes"][0]["steering"] = json!("abort");
@@ -146,7 +104,7 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
             Path::new("policy.cedar"),
             b"// new",
         );
-        let response = |outcome| ResponseEnvelope {
+        let response = ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha2,
             response: BrokerResponse::Generation(dekopon_broker_protocol::Generation {
                 files: vec![policy.clone()],
@@ -154,8 +112,7 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
                 outcome,
             }),
         };
-        let mut broker =
-            BrokerFixture::answering(root.path(), [response(preparation), response(confirmation)]);
+        let mut broker = BrokerFixture::answering(root.path(), [response]);
         let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
         let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
         if gateway_edit {
@@ -166,15 +123,10 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
         let prior_digest = gateway.digest_for_test();
         let (capture, _guard) = capture_spans();
         gateway.reconcile().await;
-        assert_eq!(
-            gateway.digest_for_test() != prior_digest,
-            published && (gateway_edit || !same_broker_digest)
-        );
-        let confirmed =
-            confirmation == GenerationOutcome::Applied || preparation == GenerationOutcome::Active;
+        assert_eq!(gateway.digest_for_test() != prior_digest, published);
         assert_eq!(
             gateway.generation_for_test().config.broker,
-            confirmed.then_some(policy).into_iter().collect::<Vec<_>>()
+            observed.then_some(policy).into_iter().collect::<Vec<_>>()
         );
         let (selected, words) = gateway.snapshot_for_test(&message("after")).unwrap();
         assert_eq!(
@@ -207,21 +159,14 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
         }
         assert!(matches!(
             broker.request().await.request,
-            BrokerRequest::PrepareGeneration { .. }
+            BrokerRequest::ObserveGeneration
         ));
-        if preparation == GenerationOutcome::Prepared {
-            assert!(matches!(
-                broker.request().await.request,
-                BrokerRequest::CommitGeneration { .. }
-            ));
-        } else {
-            assert!(broker.recorded().is_empty(), "Active is not committed");
-        }
+        assert!(broker.recorded().is_empty(), "one question per reload");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn inbound_starts_while_reconcile_waits_for_broker_prepare() {
+async fn inbound_starts_while_reconcile_waits_for_broker_observe() {
     let root = catalog_root();
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
@@ -262,13 +207,12 @@ async fn inbound_starts_while_reconcile_waits_for_broker_prepare() {
             stopped.await.expect("shutdown sender stays alive");
         },
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     ));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(1), requests.recv()).await,
-        Ok(Some(BrokerRequest::PrepareGeneration { .. }))
+        Ok(Some(BrokerRequest::ObserveGeneration))
     ));
     tx.send(TransportEvent::Message(Box::new(message(
         "while broker is blocked",
@@ -316,7 +260,7 @@ async fn dispatched_message_starts_on_its_captured_generation_after_route_remova
     let dispatched = gateway.generation_for_test();
     document["routes"][0]["conversation"]["kind"] = json!(["channel"]);
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(gateway.route_for_test(&message("not routed now")).is_none());
     let mut sessions = tokio::task::JoinSet::new();
     gateway.start_with_generation_for_test(
@@ -333,78 +277,6 @@ async fn dispatched_message_starts_on_its_captured_generation_after_route_remova
     );
     sessions.abort_all();
     while sessions.join_next().await.is_some() {}
-}
-
-#[tokio::test]
-async fn refused_broker_digest_is_adopted_for_next_prepare_and_publication() {
-    use dekopon_broker_protocol::{
-        BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
-    };
-    use dekopon_test_support::BrokerFixture;
-
-    let root = catalog_root();
-    let mut document = document(root.path());
-    document["routes"][0]["steering"] = json!("abort");
-    document["broker"]["serverUid"] = json!(crate::current_uid());
-    let path = write_config(root.path(), &document);
-    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
-    let old = "b".repeat(64);
-    let current = "c".repeat(64);
-    let response = |outcome| ResponseEnvelope {
-        api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::Generation(dekopon_broker_protocol::Generation {
-            files: Vec::new(),
-            digest: current.clone(),
-            outcome,
-        }),
-    };
-    let mut broker = BrokerFixture::answering(
-        root.path(),
-        [
-            response(GenerationOutcome::Refused),
-            response(GenerationOutcome::Active),
-        ],
-    );
-    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
-    let mut gateway = crate::gateway::Gateway::new(
-        runner,
-        Arc::new(candidate.routes.clone()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(Vec::new()),
-    )
-    .with_reload(path.clone(), candidate, old.clone())
-    .unwrap();
-    let prior = gateway.digest_for_test();
-    document["routes"][0]["steering"] = json!("boundary");
-    write_config(root.path(), &document);
-    let (capture, _guard) = capture_spans();
-    gateway.reconcile().await;
-    assert!(
-        matches!(broker.request().await.request, BrokerRequest::PrepareGeneration { digest } if digest == old)
-    );
-    assert_eq!(
-        gateway.digest_for_test(),
-        prior,
-        "refusal is not publication"
-    );
-    gateway.reconcile().await;
-    assert!(
-        matches!(broker.request().await.request, BrokerRequest::PrepareGeneration { digest } if digest == current)
-    );
-    assert!(broker.recorded().is_empty(), "Active needs no commit");
-    assert_eq!(gateway.broker_digest_for_test(), current);
-    assert_ne!(gateway.digest_for_test(), prior);
-    assert_eq!(
-        gateway.route_for_test(&message("new")).unwrap().steering,
-        crate::config::Steering::Boundary
-    );
-    assert_eq!(
-        capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
-            .len(),
-        1
-    );
 }
 
 #[tokio::test]
@@ -489,137 +361,221 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
     );
     assert!(matches!(
         broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
+        BrokerRequest::ObserveGeneration
     ));
-    assert!(
-        broker.recorded().is_empty(),
-        "unchanged broker response needs no commit"
-    );
 }
 
 #[tokio::test]
-async fn a_lost_commit_confirmation_requires_observation_before_gateway_publication() {
+async fn every_agent_in_one_catalog_file_is_served_and_reloaded() {
     use dekopon_broker_protocol::{
         BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
     };
     use dekopon_test_support::BrokerFixture;
 
     let root = catalog_root();
+    let catalog = root.path().join("dekopon.yaml");
+    let first = catalog_text(true, Some("reasoning"));
+    let second = first.replace("name: reviewer", "name: second");
+    fs::write(&catalog, format!("{first}---\n{second}")).unwrap();
     let mut document = document(root.path());
-    document["routes"][0]["steering"] = json!("abort");
     document["broker"]["serverUid"] = json!(crate::current_uid());
+    document["routes"][0]["agent"] = json!("second");
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
-    let policy = |bytes: &[u8]| {
-        dekopon_broker_protocol::gateway_control::ConfigFile::at_root(
-            Path::new("rules.cedar"),
-            bytes,
-        )
+    let unchanged = || ResponseEnvelope {
+        api_version: ProtocolVersion::V1Alpha2,
+        response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
     };
-    let mut sequence = 0;
-    let mut broker = BrokerFixture::scripted(root.path(), move |_, _| {
-        sequence += 1;
-        let response = match sequence {
-            1 => BrokerResponse::Generation(dekopon_broker_protocol::Generation {
-                files: vec![policy(b"prepared")],
-                digest: "a".repeat(64),
-                outcome: GenerationOutcome::Prepared,
-            }),
-            2 => BrokerResponse::Error {
-                code: dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE.into(),
-                message: "unavailable".into(),
-            },
-            3 => BrokerResponse::Error {
-                code: "private-code".into(),
-                message: "unavailable".into(),
-            },
-            4 => BrokerResponse::Generation(dekopon_broker_protocol::Generation {
-                files: vec![policy(b"aborted")],
-                digest: "a".repeat(64),
-                outcome: GenerationOutcome::Aborted,
-            }),
-            _ => BrokerResponse::Generation(dekopon_broker_protocol::Generation {
-                files: vec![policy(b"active")],
-                digest: "a".repeat(64),
-                outcome: GenerationOutcome::Active,
-            }),
-        };
-        Some((
-            ResponseEnvelope {
-                api_version: ProtocolVersion::V1Alpha2,
-                response,
-            },
-            Vec::new(),
-        ))
-    });
+    let mut broker = BrokerFixture::answering(root.path(), [unchanged(), unchanged()]);
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
-    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
-    document["routes"][0]["steering"] = json!("boundary");
-    write_config(root.path(), &document);
+    let mut gateway = reloading_gateway(runner, path, candidate, BTreeMap::new());
+    let before = gateway.digest_for_test();
+
+    fs::write(
+        &catalog,
+        format!("# both agents\n---\n{first}\n---\n# the second\n{second}---\n"),
+    )
+    .unwrap();
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_eq!(
+        gateway.digest_for_test(),
+        before,
+        "comments and empty documents are not effective config"
+    );
+
+    let edited = second.replace("Answer briefly", "Answer at length");
+    fs::write(&catalog, format!("{first}---\n{edited}")).unwrap();
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_ne!(gateway.digest_for_test(), before);
+    assert_eq!(
+        gateway
+            .route_for_test(&message("next turn"))
+            .unwrap()
+            .instructions
+            .as_deref(),
+        Some("Answer at length and never claim authority.")
+    );
+}
+
+#[tokio::test]
+async fn an_undecodable_catalog_file_is_named() {
+    let root = catalog_root();
+    let mut document = document(root.path());
+    document["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(root.path(), &document);
+    let (mut candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let catalog = candidate.config.catalog_path.clone();
+    candidate
+        .sources
+        .catalog
+        .0
+        .insert(catalog.clone(), b"kind: Agent\n---\nkind: [".to_vec());
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let refused = crate::gateway::Gateway::new(
+        runner,
+        Arc::new(candidate.routes.clone()),
+        Arc::new(BTreeMap::new()),
+        Arc::new(BTreeMap::new()),
+        Arc::new(Vec::new()),
+    )
+    .with_reload(path, candidate, "b".repeat(64));
+    assert!(matches!(
+        refused,
+        Err(ConfigError::DecodeCatalog { path, .. }) if path == catalog
+    ));
+}
+
+#[tokio::test]
+async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
+    use dekopon_broker_protocol::{
+        Attestation, BrokerClient, InvocationOutcome, InvocationRequest, InvokeAssets, Streams,
+    };
+
+    const GRANTED: &str = r#"
+        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("upper") permit(principal, action == Dekopon::Action::"cli-probe.upper", resource);
+    "#;
+    let (prompt, _) = GRANTED.split_at(GRANTED.find("@id(\"upper\")").unwrap());
+
+    let root = catalog_root();
+    let broker_root = temporary();
+    let policy = broker_root.path().join("policies.cedar");
     let (capture, _guard) = capture_spans();
-    gateway.reconcile().await;
-    assert!(gateway.generation_for_test().config.broker.is_empty());
-    assert_eq!(
-        gateway
-            .route_for_test(&message("still old"))
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) = start_chat_broker(
+        broker_root.path(),
+        prompt,
+        json!({
+            "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
+            "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
+            "capabilities": {"cli-probe": {"constraints": {"timeoutMs": 30_000},
+                "capabilities": {"cli-probe.upper": {}}}}
+        }),
+        stopped,
+    )
+    .await;
+    let client = BrokerClient::new(&broker.socket_path, broker.server_uid, broker.frame).unwrap();
+    let call = async |id: &str| {
+        let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        client
+            .invoke(
+                Some(Attestation::for_subject(
+                    dekopon_core::AttestedSubject::one(
+                        "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
+                    )
+                    .unwrap(),
+                    "reviewer".parse().unwrap(),
+                )),
+                InvocationRequest {
+                    id: id.parse().unwrap(),
+                    capability: "cli-probe.upper".parse().unwrap(),
+                    trace_parent: "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+                        .parse()
+                        .unwrap(),
+                    secret_use: None,
+                    input: json!({"text": "hello", "piped": false}),
+                },
+                InvokeAssets {
+                    streams: Some(Streams {
+                        stdin: None,
+                        stdout: stdout.into(),
+                    }),
+                    ..Default::default()
+                },
+                async |_upcall| unreachable!(),
+            )
+            .await
             .unwrap()
-            .steering,
-        crate::config::Steering::Abort
-    );
-    assert!(
-        capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
-            .is_empty()
-    );
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
-    ));
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::CommitGeneration { .. }
-    ));
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::ObserveGeneration
-    ));
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
-    assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].field("cause"), Some("broker-unavailable"));
-    assert_eq!(refused[0].field("observation"), Some("remote-error"));
-    assert!(!capture.events_text().contains("private-code"));
+            .result
+            .outcome
+    };
+    let count = |target: &str, event: &str| capture.events_where(target, &[("event", event)]).len();
+
+    let mut config = document(root.path());
+    config["broker"]["serverUid"] = json!(broker.server_uid);
+    config["broker"]["socketPath"] = json!(broker.socket_path);
+    let path = write_config(root.path(), &config);
+    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let active = client.observe_generation().await.unwrap();
+    let runner = runner(broker, ModelScript::forbidden(), 4);
+    let mut gateway = crate::gateway::Gateway::new(
+        runner,
+        Arc::new(candidate.routes.clone()),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+    )
+    .with_reload(path, candidate, active.digest.clone())
+    .unwrap();
+    let steering = |gateway: &crate::gateway::Gateway| {
+        gateway.route_for_test(&message("now")).unwrap().steering
+    };
+
+    config["routes"][0]["steering"] = json!("boundary");
+    write_config(root.path(), &config);
+    publish_file(&policy, b"permit(principal, action, resource");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while count("dekopon_brokerd", "broker_reload_refused") == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the broker refuses its bad half");
     gateway.reconcile().await;
-    assert!(gateway.generation_for_test().config.broker.is_empty());
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::ObserveGeneration
-    ));
-    let failed = capture.events_where(
-        "dekopon_gatewayd",
-        &[("event", "gateway_reload_monitor_failed")],
+    assert_eq!(steering(&gateway), crate::config::Steering::Boundary);
+    assert_eq!(count("dekopon_gatewayd", "gateway_reload_applied"), 1);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(count("dekopon_brokerd", "broker_reload_refused"), 1);
+    assert_eq!(
+        client.observe_generation().await.unwrap().digest,
+        active.digest
     );
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].field("cause"), Some("aborted"));
+    assert_eq!(call("before-repair").await, InvocationOutcome::Denied);
+
+    publish_file(&policy, GRANTED.as_bytes());
+    let granted = broker_polled(&client, |observed| observed.digest != active.digest).await;
+    assert_eq!(call("after-repair").await, InvocationOutcome::Succeeded);
     gateway.reconcile().await;
-    assert_eq!(
-        gateway.generation_for_test().config.broker,
-        [policy(b"active")]
-    );
-    assert_eq!(
-        gateway
-            .route_for_test(&message("confirmed later"))
-            .unwrap()
-            .steering,
-        crate::config::Steering::Boundary
-    );
-    assert_eq!(
-        capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
-            .len(),
-        1
-    );
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::ObserveGeneration
-    ));
+    let held = gateway.digest_for_test();
+
+    config["routes"][0]["agent"] = json!("unknown-agent");
+    write_config(root.path(), &config);
+    publish_file(&policy, prompt.as_bytes());
+    broker_polled(&client, |observed| observed.digest != granted.digest).await;
+    for _ in 0..3 {
+        gateway.reconcile().await;
+    }
+    assert_eq!(count("dekopon_gatewayd", "gateway_reload_refused"), 1);
+    assert_eq!(gateway.digest_for_test(), held);
+    assert_eq!(steering(&gateway), crate::config::Steering::Boundary);
+    assert_eq!(call("grant-removed").await, InvocationOutcome::Denied);
+
+    config["routes"][0]["agent"] = json!("reviewer");
+    write_config(root.path(), &config);
+    gateway.reconcile().await;
+    assert_ne!(gateway.digest_for_test(), held);
+    assert_eq!(count("dekopon_gatewayd", "gateway_reload_recovered"), 1);
+
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }

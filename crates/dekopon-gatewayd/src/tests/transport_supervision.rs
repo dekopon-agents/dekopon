@@ -137,7 +137,6 @@ async fn losing_every_transport_ends_the_daemon_as_a_failure() {
         receiver,
         std::future::pending(),
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     )
     .await;
 
@@ -159,7 +158,6 @@ async fn a_requested_shutdown_ends_the_daemon_successfully() {
         receiver,
         std::future::ready(()),
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     )
     .await;
 
@@ -209,7 +207,6 @@ async fn fatal_transport_supervision_bounds_the_drain_of_a_parked_session() {
                 terminal = crate::supervise_transports(&mut readers, std::future::pending()).await;
             },
             Duration::from_millis(50),
-            crate::collection::Collector::new(&[], 4),
         ),
     )
     .await
@@ -346,7 +343,6 @@ async fn serve_while(
             .await;
         },
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     );
     let asking = async {
         asking.await;

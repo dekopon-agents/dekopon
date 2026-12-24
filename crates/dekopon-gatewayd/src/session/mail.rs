@@ -1,9 +1,15 @@
-use dekopon_agent::arrival::{Fact, Words};
+use std::num::NonZeroU32;
+
+use dekopon_agent::{
+    arrival::{Fact, UnreadMail, Words},
+    prompt::ScriptRuntime as _,
+};
 
 use super::*;
 use crate::store::{Delivery, MailAddress, MailStore, MailText, StoreFailed};
 
 const READ: &str = "mail.read";
+const LIST: &str = "mail.list";
 
 pub(super) struct Landed {
     who: RunsAs,
@@ -50,9 +56,14 @@ impl TurnMail {
     ) -> Option<String> {
         // Listening starts before the listing, so mail landing between them is shown twice, not missed.
         gate.hears_mail(cancellation, message, &self.address);
+        notice(self.open_mailbox().await?)
+    }
+
+    pub(super) async fn open_mailbox(&self) -> Option<UnreadMail> {
         let mail = self.clone();
         match offload(move || mail.store.opened(&mail.address)).await {
-            Ok(unread) => notice(unread),
+            // The store reports its own failure, and a turn is worth more than its notice.
+            Ok(unread) => unread.ok().flatten(),
             Err(error) => {
                 dekopon_core::warn_event!(
                     event: "gateway_mail_opening_task_failed",
@@ -64,15 +75,67 @@ impl TurnMail {
     }
 
     pub(super) fn landed(&self) -> Option<String> {
-        notice(self.store.unread(&self.address))
+        notice(self.store.unread(&self.address).ok().flatten()?)
     }
 }
 
-// The store reports its own failure, and a turn is worth more than its notice.
-fn notice(
-    unread: Result<Option<dekopon_agent::arrival::UnreadMail>, StoreFailed>,
+fn notice(unread: UnreadMail) -> Option<String> {
+    Words::Fact(Fact::Unread(unread)).at_arrival()
+}
+
+pub(super) fn may_count(leg: &BrokerLeg) -> bool {
+    leg.is_granted(LIST) && leg.has_command_word("mail")
+}
+
+pub(super) async fn count(
+    runner: &SessionRunner,
+    runtime: ShellRuntime<Arc<BrokerLeg>>,
 ) -> Option<String> {
-    Words::Fact(Fact::Unread(unread.ok()??)).at_arrival()
+    let span = tracing::Span::current();
+    let counted = runner
+        .thread_owner
+        .run(
+            &runner.shell_threads,
+            crate::threads::Work::Turn,
+            move || span.in_scope(|| unread_count(&runtime)),
+        )
+        .await;
+    match counted {
+        Ok(unread) => companion(Opening::MailWaiting { unread: unread? }),
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "gateway_mail_count_task_failed",
+                class: error.category(),
+                error: &error
+            );
+            None
+        }
+    }
+}
+
+fn unread_count(runtime: &ShellRuntime<Arc<BrokerLeg>>) -> Option<NonZeroU32> {
+    let result = runtime.run_script("mail list --count", None);
+    if result.exit_code != dekopon_process::ExitCode::SUCCESS || result.truncated {
+        tracing::info!(
+            event = "gateway_mail_count_failed",
+            exit_code = result.exit_code.get(),
+            truncated = result.truncated,
+            "gateway.mail.count.failed"
+        );
+        return None;
+    }
+    match result.output.trim().parse() {
+        Ok(unread) => NonZeroU32::new(unread),
+        Err(error) => {
+            tracing::info!(
+                event = "gateway_mail_count_failed",
+                exit_code = result.exit_code.get(),
+                error = %error,
+                "gateway.mail.count.failed"
+            );
+            None
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -111,8 +174,8 @@ impl SessionGate {
         message: &InboundMessage,
         address: &MailAddress,
     ) {
-        let mut entries = self.in_flight.lock();
-        if let Some(Holder::Session(mailbox)) = entries.get_mut(&admission_key(message))
+        let mut floor = self.in_flight.lock();
+        if let Some(Holder::Session(mailbox)) = floor.holders.get_mut(&admission_key(message))
             && let Some(running) = mailbox.turn(cancellation)
         {
             running.reader = Some(Reader {
@@ -121,7 +184,7 @@ impl SessionGate {
                     text: String::new(),
                     assets: Vec::new(),
                     earlier: Vec::new(),
-                    constituents: Vec::new(),
+                    waiting: None,
                     receive_span: tracing::Span::none(),
                     tracking: Tracking::default(),
                     ..message.clone()
@@ -131,7 +194,7 @@ impl SessionGate {
     }
 
     fn mail_landed(&self, to: &MailAddress) {
-        for holder in self.in_flight.lock().values_mut() {
+        for holder in self.in_flight.lock().holders.values_mut() {
             match holder {
                 Holder::Session(mailbox) => mailbox.mail_landed(to),
                 Holder::Probe => {}

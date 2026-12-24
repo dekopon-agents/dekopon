@@ -1,7 +1,8 @@
 use std::{
+    collections::BTreeMap,
     io,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -17,7 +18,9 @@ use tokio::{
 use super::{History, Message};
 use crate::current_uid;
 
+pub(crate) const GATEWAYS: &str = "/tmp";
 const SOCKET: &str = "status.sock";
+const CHAT_LINK: &str = "chat-";
 const DEADLINE: Duration = Duration::from_secs(2);
 const LIMIT: u64 = 4096;
 
@@ -54,14 +57,34 @@ fn check_peer(stream: &UnixStream, owner: u32) -> Result<(), LookupError> {
     Ok(())
 }
 
-pub(crate) fn listen(history: Arc<History>, tasks: &mut JoinSet<()>) -> io::Result<()> {
-    let directory = tempfile::Builder::new()
+// Commands run by the same user find this process here, so the directory lives as long as it does.
+pub(crate) fn directory() -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
         .prefix(&prefix(Some(std::process::id())))
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")?;
-    let listener = UnixListener::bind(directory.path().join(SOCKET))?;
+        .tempdir_in(GATEWAYS)
+}
+
+pub(crate) fn link_chats<'a>(
+    directory: &Path,
+    sockets: impl Iterator<Item = &'a Path>,
+) -> io::Result<()> {
+    for (index, socket) in sockets.enumerate() {
+        std::os::unix::fs::symlink(
+            std::path::absolute(socket)?,
+            directory.join(format!("{CHAT_LINK}{index}.sock")),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn listen(
+    directory: &Path,
+    history: Arc<History>,
+    tasks: &mut JoinSet<()>,
+) -> io::Result<()> {
+    let listener = UnixListener::bind(directory.join(SOCKET))?;
     tasks.spawn(async move {
-        let _directory = directory;
         loop {
             let (stream, _) = match listener.accept().await {
                 Ok(peer) => peer,
@@ -107,10 +130,10 @@ async fn respond(mut stream: UnixStream, history: &History) -> Result<(), Lookup
     .await?
 }
 
-async fn connect(directory: &Path, pid: Option<u32>) -> Result<UnixStream, LookupError> {
+async fn running(directory: &Path, pid: Option<u32>) -> io::Result<Vec<PathBuf>> {
     let mut entries = tokio::fs::read_dir(directory).await?;
     let prefix = prefix(pid);
-    let mut found = None;
+    let mut found = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         if !entry
             .file_name()
@@ -120,28 +143,66 @@ async fn connect(directory: &Path, pid: Option<u32>) -> Result<UnixStream, Looku
             continue;
         }
         let metadata = entry.metadata().await?;
-        if !metadata.is_dir() || metadata.uid() != current_uid() {
-            continue;
+        if metadata.is_dir() && metadata.uid() == current_uid() {
+            found.push(entry.path());
         }
-        match UnixStream::connect(entry.path().join(SOCKET)).await {
-            Ok(stream) => {
-                check_peer(&stream, current_uid())?;
-                if found.replace(stream).is_some() {
-                    return Err(LookupError::Ambiguous);
-                }
+    }
+    Ok(found)
+}
+
+async fn reach(socket: &Path) -> io::Result<Option<UnixStream>> {
+    match UnixStream::connect(socket).await {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            tracing::debug!(%error, "gateway.message_status.stale_socket");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn connect(directory: &Path, pid: Option<u32>) -> Result<UnixStream, LookupError> {
+    let mut found = None;
+    for gateway in running(directory, pid).await? {
+        if let Some(stream) = reach(&gateway.join(SOCKET)).await? {
+            check_peer(&stream, current_uid())?;
+            if found.replace(stream).is_some() {
+                return Err(LookupError::Ambiguous);
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                ) =>
-            {
-                tracing::debug!(%error, "gateway.message_status.stale_socket");
-            }
-            Err(error) => return Err(error.into()),
         }
     }
     found.ok_or(LookupError::Unavailable)
+}
+
+pub(crate) async fn chats(directory: &Path) -> io::Result<BTreeMap<PathBuf, UnixStream>> {
+    let mut found = BTreeMap::new();
+    for gateway in running(directory, None).await? {
+        let mut links = tokio::fs::read_dir(gateway).await?;
+        while let Some(link) = links.next_entry().await? {
+            if !link
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(CHAT_LINK.as_bytes())
+            {
+                continue;
+            }
+            // A socket path can be longer than the kernel accepts for a direct connection, and the
+            // short link to it is not.
+            if let Some(stream) = reach(&link.path()).await? {
+                if let Err(error) = check_peer(&stream, current_uid()) {
+                    tracing::debug!(%error, "gateway.message_status.foreign_socket");
+                    continue;
+                }
+                found.insert(tokio::fs::read_link(link.path()).await?, stream);
+            }
+        }
+    }
+    Ok(found)
 }
 
 pub async fn lookup(link: &str, pid: Option<u32>) -> Result<String, LookupError> {
@@ -151,7 +212,7 @@ pub async fn lookup(link: &str, pid: Option<u32>) -> Result<String, LookupError>
         message.workspace, message.channel, message.stamp
     );
     timeout(DEADLINE, async {
-        let mut stream = connect(Path::new("/tmp"), pid).await?;
+        let mut stream = connect(Path::new(GATEWAYS), pid).await?;
         stream.write_all(request.as_bytes()).await?;
         stream.shutdown().await?;
         Ok(read(&mut stream).await?)
@@ -192,5 +253,22 @@ mod tests {
         let _client = connect(directory.path(), None).await.unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         check_peer(&stream, current_uid()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_finds_each_running_gateway_once_and_skips_a_dead_one() {
+        let directory = crate::tests::temporary();
+        let sockets = crate::tests::temporary();
+        let live = sockets.path().join("dev.sock");
+        let dead = sockets.path().join("dead.sock");
+        let _listener = UnixListener::bind(&live).unwrap();
+        drop(UnixListener::bind(&dead).unwrap());
+        for (pid, socket) in [(1, &live), (2, &live), (3, &dead)] {
+            let gateway = directory.path().join(prefix(Some(pid)));
+            std::fs::create_dir(&gateway).unwrap();
+            link_chats(&gateway, [socket.as_path()].into_iter()).unwrap();
+        }
+        let found = chats(directory.path()).await.unwrap();
+        assert_eq!(found.into_keys().collect::<Vec<_>>(), [live]);
     }
 }

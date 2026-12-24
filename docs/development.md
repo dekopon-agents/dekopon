@@ -20,11 +20,11 @@ word budget, or `docs/` holds more than seven Markdown files. A Markdown-only ch
 Each probe under `examples/providers/` is its own Cargo workspace. Root commands don't reach it, nor
 does the root `[patch]` of `tracing-core`. Never edit a checked `.wasm`: rebuild it with its
 `build.sh`, pinned by `rust-toolchain.toml` and `ci/toolchain.env`;
-[`wit-package.yml`](../.github/workflows/wit-package.yml) rebuilds each one and fails on a changed
-byte. WIT mirrors stay byte-identical (the `wit_mirror` and `host` tests list them), and a changed
-contract takes a new package version.
+[`wit-package.yml`](../.github/workflows/wit-package.yml) fails on a changed byte. Git holds neither
+gateway provider, since it can't merge them. WIT mirrors stay byte-identical (the `wit_mirror` and
+`host` tests list them), and a changed contract takes a new package version.
 
-The `gh`, JSONPlaceholder and memory-chat providers live in their own repositories;
+The `gh`, JSONPlaceholder and follow providers live in their own repositories;
 `ci/fetch-external-provider-components.sh examples/providers` installs the pinned releases core
 tests read. After a fixture bump a fresh worktree holds stale copies: refetch before bisecting.
 
@@ -32,18 +32,15 @@ tests read. After a fixture bump a fresh worktree holds stale copies: refetch be
 
 The Raspberry Pi runs an ARM64 build against a [Wasmtime fork](../.cargo/wasmtime-optimization.toml)
 that shrinks compiled-code memory. Cargo features cannot select a `[patch]`, so the build loads its
-own config and lock in a separate worktree:
+own config, and a lock written for it, in a separate worktree:
 
 ```console
 git worktree add --detach ../dekopon-wasmtime-optimization HEAD
 cd ../dekopon-wasmtime-optimization
-cp .cargo/wasmtime-optimization.lock Cargo.lock
+.github/scripts/optimized_lock.py Cargo.lock
 cargo --config .cargo/wasmtime-optimization.toml build --release --locked \
   -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
 ```
-
-Never copy that lock into a release checkout. When moving the pin, regenerate the lock with Cargo
-in the separate worktree.
 
 To save runner time, the optional [Wasmtime check](../.github/workflows/wasmtime-optimization.yml)
 stops after the ARM64 broker tests on Rust pull requests. Merge groups also build the release CLIs

@@ -22,14 +22,17 @@ use super::{
     webhook::{self, VerifyFailure},
     whatsapp::WhatsappTransport,
 };
-use crate::{config::GithubEvent, gateway::CurrentGeneration};
+use crate::{
+    config::{GithubEvent, GithubRunsWithoutPullRequest},
+    gateway::CurrentGeneration,
+};
 
 const CALLBACK: &str = "/webhooks/github";
 const RECENT_DELIVERIES: usize = 1024;
 const QUEUE: usize = 64;
 
 mod facts;
-use dekopon_core::github::{GithubBatch, GithubEvent as TypedGithubEvent, GithubWord};
+use dekopon_core::github::{GithubBatch, GithubEvent as TypedGithubEvent, GithubWord, Target};
 use facts::parse;
 
 pub(super) enum Reservation {
@@ -84,6 +87,16 @@ impl AdmissionTicket {
             self.answer(answer);
         };
         (tickets, answer)
+    }
+
+    pub(crate) fn queued(self) -> Self {
+        let answered = Self {
+            delivery: self.delivery.clone(),
+            accepted: None,
+            reply: None,
+        };
+        self.answer(Acked::Queued);
+        answered
     }
 
     pub(crate) fn answer(mut self, answer: Acked) {
@@ -266,15 +279,24 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         id: format!("{owner}.{repo}"),
         thread: Some(entry.thread().to_string()),
     };
-    if !state
-        .generation
-        .admits_github(&state.name, &conversation, subject.name(), event_kind)
-    {
+    let Some(runs) =
+        state
+            .generation
+            .admits_github(&state.name, &conversation, subject.name(), event_kind)
+    else {
         ignored(state, &delivery, "not-listed");
         return webhook::content_free(StatusCode::OK);
-    }
+    };
     if !eligible(&entry) {
         ignored(state, &delivery, "action-filtered");
+        return webhook::content_free(StatusCode::OK);
+    }
+    let wanted = match runs {
+        GithubRunsWithoutPullRequest::All => true,
+        GithubRunsWithoutPullRequest::Failed => !passed_without_pull_request(&entry),
+    };
+    if !wanted {
+        ignored(state, &delivery, "passed-without-pull-request");
         return webhook::content_free(StatusCode::OK);
     }
     let receipt = received.in_scope(|| receive_span(ChatTransportKind::Github));
@@ -298,9 +320,9 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         liveness: None,
         receive_span: receipt.clone(),
         received_at: tokio::time::Instant::now(),
-        native_group: None,
-        constituents: Vec::new(),
+        arrival: None,
         earlier: Vec::new(),
+        waiting: None,
         tracking: Default::default(),
     };
     let (permit, ticket, receiver) = {
@@ -413,7 +435,7 @@ fn ignored(state: &StateData, delivery: &str, reason: &str) {
     );
     dekopon_telemetry::with_event_string_array("github.deliveries", &[delivery], || {
         tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.admission",
-            outcome = "ignored", transport = %state.name, queue.depth = 0 }, "gateway.admission");
+            outcome = "ignored", busy.cause = reason, transport = %state.name, queue.depth = 0 }, "gateway.admission");
     });
 }
 
@@ -487,6 +509,24 @@ fn eligible(entry: &TypedGithubEvent) -> bool {
         | GithubEvent::WorkflowDispatch
         | GithubEvent::WorkflowJob => true,
     }
+}
+
+fn passed_without_pull_request(entry: &TypedGithubEvent) -> bool {
+    let Target::Run { run } = &entry.target else {
+        return false;
+    };
+    // GitHub sends an empty `pull_requests` for a pull request from a fork, so the trigger decides too.
+    let of_pull_request = run
+        .pull_requests
+        .as_ref()
+        .is_some_and(|numbers| !numbers.as_slice().is_empty())
+        || matches!(
+            run.trigger.as_ref().map(GithubWord::as_str),
+            Some("pull_request" | "pull_request_target")
+        );
+    entry.event == GithubEvent::WorkflowRun
+        && entry.author_set.conclusion.as_ref().map(GithubWord::as_str) != Some("failure")
+        && !of_pull_request
 }
 
 pub(crate) struct GithubTransport {

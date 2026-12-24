@@ -164,6 +164,37 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
 }
 
 #[tokio::test]
+async fn a_runs_setting_is_refused_on_a_route_that_does_not_list_workflow_run() {
+    let directory = catalog_root();
+    let mut doc = document(directory.path());
+    doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": "127.0.0.1:9080", "secretEnv": "PATH"});
+    doc["routes"][0]["transport"] = json!("github");
+    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    doc["routes"][0]["conversation"] =
+        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
+    doc["routes"][0]["githubEvents"] = json!(["workflow_run"]);
+    let mut second = doc["routes"][0].clone();
+    second["conversation"]["ids"] = json!(["owner.other"]);
+    doc["routes"].as_array_mut().unwrap().push(second);
+    for setting in ["all", "failed"] {
+        doc["routes"][1]["githubRunsWithoutPullRequest"] = json!(setting);
+        doc["routes"][1]["githubEvents"] = json!(["workflow_run"]);
+        load(directory.path(), &doc).await.unwrap();
+        doc["routes"][1]["githubEvents"] = json!(["pull_request", "workflow_job"]);
+        assert!(
+            reports(
+                &load(directory.path(), &doc).await.unwrap_err(),
+                |problem| matches!(
+                    problem,
+                    ConfigProblem::GithubRunsWithoutWorkflowRun { route: 1 }
+                )
+            ),
+            "{setting}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn github_first_selector_wins_before_event_filter() {
     use crate::config::GithubEvent;
     use dekopon_broker_protocol::{Conversation, ConversationKind};
@@ -321,7 +352,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     );
     config["routes"][0]["githubEvents"] = json!(["pull_request", "workflow_run"]);
     write_config(root.path(), &config);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let added =
         take_github_delivery(&mut transport, send("run-added", "workflow_run", "REPO")).await;
     assert_eq!(
@@ -337,7 +368,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     assert_eq!(before_remove.message_id.to_string(), "pr-before-remove");
     config["routes"][0]["githubEvents"] = json!(["workflow_run"]);
     write_config(root.path(), &config);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_eq!(
         send("pr-removed", "pull_request", "REPO").await,
         reqwest::StatusCode::OK
@@ -471,14 +502,12 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
                 vec![capability("repo.read")],
                 Vec::new(),
                 BTreeMap::new(),
-                None,
                 Some("repo-principal".parse().unwrap()),
             ),
             dekopon_broker_protocol::ResponseEnvelope::chat_capabilities(
                 vec![capability("repo.read")],
                 Vec::new(),
                 BTreeMap::new(),
-                None,
                 Some("repo-principal".parse().unwrap()),
             ),
         ],

@@ -270,6 +270,7 @@ async fn sealing_one_private_speaker_ends_the_shared_follow_marker() {
         socket_path: directory.path().join("unused.sock"),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let mut runner = journaled_runner(
         broker,
@@ -362,7 +363,6 @@ async fn slack_follow_mute_and_lapse_close_the_ticket_without_a_model_call() {
         let (capture, _guard) = capture_spans();
         gateway.dispatch(
             &mut sessions,
-            &mut crate::collection::Collector::new(&[], 4),
             &mut crate::follow::Debounce::default(),
             inbound,
         );
@@ -480,7 +480,6 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
         receiver,
         std::future::pending(),
         Duration::from_secs(2),
-        crate::collection::Collector::new(&[], 4),
     )
     .await;
     assert_eq!(
@@ -716,7 +715,6 @@ async fn dispatch_racing_an_expiry_sweep_records_exactly_one_follow_leave() {
     let mut sessions = tokio::task::JoinSet::new();
     gateway.dispatch(
         &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
         &mut crate::follow::Debounce::default(),
         incoming,
     );
@@ -775,7 +773,6 @@ async fn recall_then_dispatch_records_exactly_one_follow_leave() {
     let mut sessions = tokio::task::JoinSet::new();
     gateway.dispatch(
         &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
         &mut crate::follow::Debounce::default(),
         incoming,
     );
@@ -857,7 +854,6 @@ async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() 
         receiver,
         shutdown,
         Duration::from_secs(2),
-        crate::collection::Collector::new(&[], 4),
     )
     .await;
     drop(received);

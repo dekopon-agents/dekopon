@@ -78,7 +78,8 @@ impl GeneratedImage {
             other if other.starts_with("text/") => "txt",
             _ => "bin",
         };
-        format!("asset-{}.{extension}", index + 1)
+        let number = self.chat_asset.unwrap_or(index as u64 + 1);
+        format!("asset-{number}.{extension}")
     }
     pub fn bytes(&self) -> Result<Vec<u8>, BlobError> {
         match self.encoding {
@@ -317,6 +318,10 @@ pub enum PostError {
         "Slack confirmed the post except for file indices {failed:?} (zero-based). Do not repeat the post."
     )]
     Partial { failed: Vec<usize> },
+    #[error(
+        "Slack confirmed the post's text but gave no clear answer about its files. Do not repeat the post or its files."
+    )]
+    FilesUnclear,
 }
 
 #[derive(Debug, Serialize)]
@@ -375,6 +380,11 @@ type Messages = dyn Fn(MessageAction<'_>, &dekopon_process::TreeContext) -> Resu
     + Send
     + Sync;
 
+struct Posting {
+    max_text_bytes: usize,
+    send: Box<Post>,
+}
+
 struct QueuedFile {
     id: u64,
     name: String,
@@ -394,7 +404,7 @@ pub struct ReplyAttachments {
     registrar: Arc<dyn GeneratedAssetStore>,
     transport: String,
     preflight: Option<AttachmentPreflight>,
-    post: Option<Box<Post>>,
+    post: Option<Posting>,
     messages: Option<Box<Messages>>,
 }
 impl ReplyAttachments {
@@ -413,8 +423,18 @@ impl ReplyAttachments {
             queued: Mutex::new("attachment.queued", Default::default()),
         }
     }
-    pub fn with_post(mut self, post: Box<Post>) -> Self {
-        self.post = Some(post);
+    pub fn with_post(
+        mut self,
+        max_text_bytes: usize,
+        send: impl Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> PostReport
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.post = Some(Posting {
+            max_text_bytes,
+            send: Box::new(send),
+        });
         self
     }
     pub fn with_messages(mut self, messages: Box<Messages>) -> Self {
@@ -433,17 +453,22 @@ impl ReplyAttachments {
         let Some(post) = &self.post else {
             return PostError::Unavailable.into();
         };
+        if text.len() > post.max_text_bytes {
+            return PostError::TooLong.into();
+        }
         let batch = std::mem::take(&mut *self.queued.lock());
         if batch.images.is_empty() && text.trim().is_empty() {
             return PostError::Empty.into();
         }
-        let report = post(text, batch.images, tree);
+        let report = (post.send)(text, batch.images, tree);
         let disposition = match &report.outcome {
             Ok(()) => AssetDeliveryDisposition::Delivered,
             Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
                 failed: failed.clone(),
             },
-            Err(PostError::Unclear { .. }) => AssetDeliveryDisposition::Unconfirmed,
+            Err(PostError::Unclear { .. } | PostError::FilesUnclear) => {
+                AssetDeliveryDisposition::Unconfirmed
+            }
             Err(
                 PostError::Refused { .. }
                 | PostError::Stopped
@@ -503,9 +528,9 @@ impl ReplyAttachments {
                 queued.bytes = size;
             }
         }
+        image.chat_asset = Some(id);
         let name = image.filename(queued.files.len());
         queued.files.push(QueuedFile { id, name });
-        image.chat_asset = Some(id);
         queued.images.push(image);
         Ok(SendOutcome::Queued(queued.files.len()))
     }
@@ -1143,7 +1168,7 @@ mod tests {
             assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 0);
             queue.receive([], vec![], vec![7], ("", ""), None);
             let images = queue.take();
-            assert_eq!(images[0].filename(0), "asset-1.mp4");
+            assert_eq!(images[0].filename(0), "asset-7.mp4");
             assert_eq!(images[0].media_type(), "video/mp4");
             assert_eq!(images[0].bytes().unwrap(), b"mp4\0frames");
             queue.finish(AssetDeliveryDisposition::Delivered);
