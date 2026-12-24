@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -12,7 +11,10 @@ use dekopon_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{Projection, ProjectionError};
+use crate::{
+    Projection, ProjectionError, SkillMount, SourceError, SourceReader, SourceRefusal,
+    source::Unchecked,
+};
 
 pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 1024;
 
@@ -42,8 +44,6 @@ pub struct Skill {
     source: PathBuf,
     #[serde(skip)]
     file: String,
-    #[serde(skip)]
-    directories: BTreeMap<PathBuf, Vec<OsString>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -119,11 +119,6 @@ impl Skill {
     pub fn file(&self) -> &str {
         &self.file
     }
-
-    #[must_use]
-    pub fn directories(&self) -> &BTreeMap<PathBuf, Vec<OsString>> {
-        &self.directories
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,24 +137,7 @@ struct FrontMatter {
 }
 
 pub fn load_skill(directory: impl AsRef<Path>) -> Result<Skill, SkillError> {
-    load_skill_on(directory.as_ref(), Projection::mounted_read_only)
-}
-
-fn load_skill_on(
-    directory: &Path,
-    read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
-) -> Result<Skill, SkillError> {
-    let uid = rustix::process::geteuid().as_raw();
-    load_skill_with(directory, |mount| match mount {
-        Mount::Entry(entry) => Projection::resolve_with(entry, uid, read_only),
-        Mount::Root(root) => Projection::resolve_root_with(root, uid, read_only),
-    })
-}
-
-#[derive(Clone, Copy)]
-enum Mount<'a> {
-    Entry(&'a Path),
-    Root(&'a Path),
+    load_skill_from(directory.as_ref(), &mut Unchecked)
 }
 
 #[derive(Clone, Copy)]
@@ -178,11 +156,42 @@ impl Tree<'_> {
             }),
         }
     }
+
+    fn admit_folder(
+        self,
+        path: &Path,
+        metadata: &fs::Metadata,
+        reader: &mut impl SourceReader,
+    ) -> Result<(), SkillError> {
+        match self {
+            Self::Plain => reader
+                .skill_folder(path, metadata)
+                .map_err(|error| SkillError::source(path, error)),
+            Self::Projected(_) => self.admit(path, metadata),
+        }
+    }
 }
 
-fn load_skill_with(
+#[derive(Clone, Copy)]
+struct Folder<'a> {
+    declared: &'a Path,
+    root: &'a Path,
+    tree: Tree<'a>,
+}
+
+impl Folder<'_> {
+    fn relative<'p>(&self, path: &'p Path) -> Result<&'p Path, SkillError> {
+        path.strip_prefix(self.root)
+            .map_err(|source| SkillError::OutsideRoot {
+                path: path.to_path_buf(),
+                source,
+            })
+    }
+}
+
+pub(super) fn load_skill_from(
     directory: &Path,
-    trust: impl FnOnce(Mount<'_>) -> Result<Projection, ProjectionError>,
+    reader: &mut impl SourceReader,
 ) -> Result<Skill, SkillError> {
     // A trailing separator makes symlink_metadata follow a projected entry past every check.
     let directory = directory.components().as_path();
@@ -196,11 +205,18 @@ fn load_skill_with(
                 path: directory.to_path_buf(),
             });
         }
-        Mount::Entry(directory)
+        SkillMount::Entry(directory)
     } else if metadata.is_dir() && Projection::is_root(directory) {
-        Mount::Root(directory)
+        SkillMount::Root(directory)
     } else {
-        return load_tree(directory, directory, Tree::Plain);
+        return load_tree(
+            Folder {
+                declared: directory,
+                root: directory,
+                tree: Tree::Plain,
+            },
+            reader,
+        );
     };
     let refusal = |error| match error {
         ProjectionError::Untrusted { .. } => SkillError::InsecureProjection {
@@ -211,32 +227,25 @@ fn load_skill_with(
         },
         ProjectionError::Io { path, source } => SkillError::Read { path, source },
     };
-    let projection = trust(mount).map_err(refusal)?;
-    let mut skill = load_tree(directory, projection.target(), Tree::Projected(&projection))?;
-    skill.directories = skill
-        .directories
-        .into_iter()
-        .map(|(path, names)| {
-            let relative = path.strip_prefix(projection.target()).map_err(|source| {
-                SkillError::OutsideRoot {
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-            Ok((
-                directory
-                    .components()
-                    .chain(relative.components())
-                    .collect(),
-                names,
-            ))
-        })
-        .collect::<Result<_, SkillError>>()?;
+    let projection = reader.skill_mount(mount).map_err(refusal)?;
+    let skill = load_tree(
+        Folder {
+            declared: directory,
+            root: projection.target(),
+            tree: Tree::Projected(&projection),
+        },
+        reader,
+    );
     projection.confirm().map_err(refusal)?;
-    Ok(skill)
+    skill
 }
 
-fn load_tree(declared: &Path, directory: &Path, tree: Tree<'_>) -> Result<Skill, SkillError> {
+fn load_tree(folder: Folder<'_>, reader: &mut impl SourceReader) -> Result<Skill, SkillError> {
+    let Folder {
+        declared,
+        root: directory,
+        tree,
+    } = folder;
     let metadata = fs::symlink_metadata(directory).map_err(|source| SkillError::Read {
         path: directory.to_path_buf(),
         source,
@@ -246,6 +255,7 @@ fn load_tree(declared: &Path, directory: &Path, tree: Tree<'_>) -> Result<Skill,
             path: directory.to_path_buf(),
         });
     }
+    tree.admit_folder(directory, &metadata, reader)?;
     let directory_name = declared
         .file_name()
         .and_then(|name| name.to_str())
@@ -254,7 +264,7 @@ fn load_tree(declared: &Path, directory: &Path, tree: Tree<'_>) -> Result<Skill,
         })?;
 
     let skill_file = directory.join(SKILL_FILE_NAME);
-    let text = read_bounded_text(&skill_file, MAX_SKILL_FILE_BYTES, tree)?;
+    let text = read_bounded_text(folder, &skill_file, MAX_SKILL_FILE_BYTES, reader)?;
     let (front_matter, body) = split_front_matter(&text, &skill_file)?;
     let front_matter = serde_yaml::from_str::<FrontMatter>(front_matter).map_err(|source| {
         SkillError::FrontMatter {
@@ -312,14 +322,13 @@ fn load_tree(declared: &Path, directory: &Path, tree: Tree<'_>) -> Result<Skill,
 
     let mut resources = Vec::new();
     let mut total_bytes = 0_usize;
-    let mut directories = BTreeMap::new();
     collect_resources(
-        (directory, tree),
+        folder,
         directory,
         0,
         &mut resources,
         &mut total_bytes,
-        &mut directories,
+        reader,
     )?;
     resources.sort_by(|left, right| left.path.cmp(&right.path));
 
@@ -341,7 +350,6 @@ fn load_tree(declared: &Path, directory: &Path, tree: Tree<'_>) -> Result<Skill,
         resources,
         source: declared.to_path_buf(),
         file: text,
-        directories,
     })
 }
 
@@ -372,13 +380,14 @@ fn split_front_matter<'a>(text: &'a str, path: &Path) -> Result<(&'a str, &'a st
 }
 
 fn collect_resources(
-    (root, tree): (&Path, Tree<'_>),
+    folder: Folder<'_>,
     directory: &Path,
     depth: usize,
     resources: &mut Vec<SkillResource>,
     total_bytes: &mut usize,
-    directories: &mut BTreeMap<PathBuf, Vec<OsString>>,
+    reader: &mut impl SourceReader,
 ) -> Result<(), SkillError> {
+    let Folder { root, tree, .. } = folder;
     let mut entries = fs::read_dir(directory)
         .map_err(|source| SkillError::Read {
             path: directory.to_path_buf(),
@@ -390,10 +399,6 @@ fn collect_resources(
             source,
         })?;
     entries.sort_by_key(fs::DirEntry::file_name);
-    directories.insert(
-        directory.to_path_buf(),
-        entries.iter().map(fs::DirEntry::file_name).collect(),
-    );
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name();
@@ -411,21 +416,14 @@ fn collect_resources(
             return Err(SkillError::Symlink { path });
         }
         if metadata.is_dir() {
-            tree.admit(&path, &metadata)?;
+            tree.admit_folder(&path, &metadata, reader)?;
             if depth + 1 > MAX_SKILL_RESOURCE_DEPTH {
                 return Err(SkillError::TooDeep {
                     path,
                     maximum: MAX_SKILL_RESOURCE_DEPTH,
                 });
             }
-            collect_resources(
-                (root, tree),
-                &path,
-                depth + 1,
-                resources,
-                total_bytes,
-                directories,
-            )?;
+            collect_resources(folder, &path, depth + 1, resources, total_bytes, reader)?;
             continue;
         }
         if !metadata.is_file() {
@@ -440,7 +438,7 @@ fn collect_resources(
                 maximum: MAX_SKILL_RESOURCES,
             });
         }
-        let text = read_bounded_text(&path, MAX_SKILL_RESOURCE_BYTES, tree)?;
+        let text = read_bounded_text(folder, &path, MAX_SKILL_RESOURCE_BYTES, reader)?;
         *total_bytes = total_bytes.saturating_add(text.len());
         if *total_bytes > MAX_SKILL_TOTAL_BYTES {
             return Err(SkillError::ResourcesTooLarge {
@@ -448,12 +446,8 @@ fn collect_resources(
                 maximum: MAX_SKILL_TOTAL_BYTES,
             });
         }
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|source| SkillError::OutsideRoot {
-                path: path.clone(),
-                source,
-            })?
+        let relative = folder
+            .relative(&path)?
             .components()
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
@@ -466,7 +460,12 @@ fn collect_resources(
     Ok(())
 }
 
-fn read_bounded_text(path: &Path, maximum: usize, tree: Tree<'_>) -> Result<String, SkillError> {
+fn read_bounded_text(
+    folder: Folder<'_>,
+    path: &Path,
+    maximum: usize,
+    reader: &mut impl SourceReader,
+) -> Result<String, SkillError> {
     let metadata = fs::symlink_metadata(path).map_err(|source| SkillError::Read {
         path: path.to_path_buf(),
         source,
@@ -476,7 +475,7 @@ fn read_bounded_text(path: &Path, maximum: usize, tree: Tree<'_>) -> Result<Stri
             path: path.to_path_buf(),
         });
     }
-    tree.admit(path, &metadata)?;
+    folder.tree.admit(path, &metadata)?;
     if !metadata.is_file() {
         return Err(SkillError::NotRegular {
             path: path.to_path_buf(),
@@ -490,10 +489,9 @@ fn read_bounded_text(path: &Path, maximum: usize, tree: Tree<'_>) -> Result<Stri
             maximum,
         });
     }
-    let bytes = fs::read(path).map_err(|source| SkillError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let bytes = reader
+        .read(&folder.declared.join(folder.relative(path)?), path)
+        .map_err(|error| SkillError::source(path, error))?;
     // The metadata length is only a hint a concurrent writer can outrun; the actual read length is
     // what's enforced.
     if bytes.len() > maximum {
@@ -519,6 +517,8 @@ pub enum SkillError {
         #[source]
         source: io::Error,
     },
+    #[error("refused a skill source: {0}")]
+    Refused(#[source] SourceRefusal),
     #[error("skill file {path} is {length} bytes; the maximum is {maximum}")]
     TooLarge {
         path: PathBuf,
@@ -587,6 +587,18 @@ pub enum SkillError {
     MetadataValue { path: PathBuf, key: String },
 }
 
+impl SkillError {
+    fn source(path: &Path, error: SourceError) -> Self {
+        match error {
+            SourceError::Read(source) => Self::Read {
+                path: path.to_path_buf(),
+                source,
+            },
+            SourceError::Refused(refusal) => Self::Refused(refusal),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path};
@@ -594,10 +606,43 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::{
-        MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_RESOURCES, Mount,
-        SKILL_FILE_NAME, SkillError, load_skill, load_skill_on, load_skill_with,
+        MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_RESOURCES, SKILL_FILE_NAME,
+        SkillError, load_skill, load_skill_from,
     };
-    use crate::{Projection, ProjectionError};
+    use crate::{
+        Projection, ProjectionError, SkillMount, SourceError, SourceReader, source::Unchecked,
+    };
+
+    struct Mounted<F>(F);
+
+    impl<F: FnMut(SkillMount<'_>) -> Result<Projection, ProjectionError>> SourceReader for Mounted<F> {
+        fn yaml_files(&mut self, folder: &Path) -> Result<Vec<std::path::PathBuf>, SourceError> {
+            Unchecked.yaml_files(folder)
+        }
+
+        fn read(&mut self, file: &Path, at: &Path) -> Result<Vec<u8>, SourceError> {
+            Unchecked.read(file, at)
+        }
+
+        fn skill_folder(
+            &mut self,
+            folder: &Path,
+            metadata: &fs::Metadata,
+        ) -> Result<(), SourceError> {
+            Unchecked.skill_folder(folder, metadata)
+        }
+
+        fn skill_mount(&mut self, mount: SkillMount<'_>) -> Result<Projection, ProjectionError> {
+            (self.0)(mount)
+        }
+    }
+
+    fn load_skill_with(
+        directory: &Path,
+        trust: impl FnMut(SkillMount<'_>) -> Result<Projection, ProjectionError>,
+    ) -> Result<super::Skill, SkillError> {
+        load_skill_from(directory, &mut Mounted(trust))
+    }
 
     fn uid() -> u32 {
         rustix::process::geteuid().as_raw()
@@ -656,10 +701,6 @@ mod tests {
         );
         assert!(skill.resource(".hidden").is_none());
         assert_eq!(skill.source(), directory);
-        assert_eq!(
-            skill.directories().keys().collect::<Vec<_>>(),
-            [&directory, &directory.join("references")]
-        );
     }
 
     const PROJECTED: &str =
@@ -724,11 +765,12 @@ mod tests {
         (mount, root)
     }
 
-    fn verify(mount: Mount<'_>, uid: u32, read_only: bool) -> Result<Projection, ProjectionError> {
-        match mount {
-            Mount::Entry(entry) => Projection::verify(entry, uid, read_only),
-            Mount::Root(root) => Projection::verify_root(root, uid, read_only),
-        }
+    fn verify(
+        mount: SkillMount<'_>,
+        uid: u32,
+        read_only: bool,
+    ) -> Result<Projection, ProjectionError> {
+        mount.resolve(uid, |_| Ok(read_only))
     }
 
     #[test]
@@ -752,14 +794,6 @@ mod tests {
             ]
         );
         assert_eq!(skill.source(), root);
-        assert_eq!(
-            skill.directories().keys().collect::<Vec<_>>(),
-            [&root, &root.join("references")]
-        );
-        assert_eq!(
-            skill.directories()[&root],
-            ["SKILL.md", "checklist.md", "references"]
-        );
     }
 
     #[test]
@@ -829,7 +863,7 @@ mod tests {
         let (_mount, root) = configmap_root();
         let (_root, entry) = atomic_writer_mount();
         for declared in [&root, &entry] {
-            let skill = load_skill_on(declared, |_| Ok(true))
+            let skill = load_projected(declared, uid(), true)
                 .expect("a read-only projection owned by this uid loads");
             assert_eq!(skill.body(), "first");
             assert_eq!(skill.source(), declared);
@@ -852,10 +886,6 @@ mod tests {
             Some("- read the tests\n")
         );
         assert_eq!(skill.source(), entry);
-        assert_eq!(
-            skill.directories().keys().collect::<Vec<_>>(),
-            [&entry, &entry.join("references")]
-        );
     }
 
     #[test]
@@ -987,10 +1017,6 @@ mod tests {
             ));
             let skill = load_projected(&spelled, uid(), true).expect("read-only projection loads");
             assert_eq!(skill.source(), entry);
-            assert_eq!(
-                skill.directories().keys().collect::<Vec<_>>(),
-                [&entry, &entry.join("references")]
-            );
         }
     }
 
