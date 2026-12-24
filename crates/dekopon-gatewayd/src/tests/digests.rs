@@ -77,6 +77,31 @@ fn a_second_digest_is_typed_and_refused_across_threads_agents_and_transport_alia
 }
 
 #[test]
+fn a_jobs_end_and_a_subagents_question_are_a_channels_own_turns_but_not_a_persons() {
+    let job = dekopon_process::JobId::new(1);
+    let person =
+        Anchor::from_inbound(&owned_slack_message("start", false), &journal_route()).unwrap();
+    for (anchor, own) in [(space_anchor(), true), (person, false)] {
+        for message in [
+            anchor.job_inbound(job, "finished".into(), None),
+            anchor.question_inbound(
+                job,
+                "which release?".into(),
+                None,
+                dekopon_process::CancelSignal::never(),
+            ),
+        ] {
+            assert_eq!(
+                crate::wake::space_wake(&message),
+                own,
+                "{}",
+                message.message_id
+            );
+        }
+    }
+}
+
+#[test]
 fn only_digests_have_the_daily_interval_and_quiet_recurring_lifecycle() {
     let directory = temporary();
     let store = store(directory.path());

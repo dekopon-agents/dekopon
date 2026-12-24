@@ -420,28 +420,13 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
         Exchange::accept(&listener)
             .await
             .answer(ResponseEnvelope::chat_capabilities(
-                vec![
-                    capability("cli-probe.upper"),
-                    capability("gateway-actions.start-job"),
-                ],
+                vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
                 Some("bob".parse().unwrap()),
             ))
             .await;
         if child {
-            let start = Exchange::accept(&listener).await;
-            assert!(
-                matches!(&start.request.request, BrokerRequest::Invoke { invocation, .. } if invocation.capability.as_str() == "gateway-actions.start-job")
-            );
-            start
-                .answer(ResponseEnvelope::invocation(
-                    record_success(),
-                    vec![],
-                    vec![],
-                    vec![],
-                ))
-                .await;
             Exchange::accept(&listener)
                 .await
                 .answer(ResponseEnvelope::chat_capabilities(
@@ -1595,8 +1580,9 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() {
+    let (capture, _guard) = capture_spans();
     let dir = temporary();
     let (_, routes) = room_config(dir.path(), true).await;
     let socket_path = dir.path().join("broker.sock");
@@ -1652,31 +1638,14 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         ))
         .await;
     let baseline = Exchange::accept(&listener).await;
-    let mut configured = probe_listing();
-    if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
-        &mut configured.response
-    {
-        capabilities.push(capability("gateway-actions.start-read-only-probe-job"));
-    }
-    baseline.answer(configured).await;
-    let start = Exchange::accept(&listener).await;
-    assert!(
-        matches!(&start.request.request, BrokerRequest::Invoke { invocation, .. } if invocation.capability.as_str() == "gateway-actions.start-read-only-probe-job")
-    );
-    start
-        .answer(ResponseEnvelope::invocation(
-            record_success(),
-            vec![],
-            vec![],
-            vec![],
-        ))
-        .await;
+    baseline.answer(probe_listing()).await;
     let child = Exchange::accept(&listener).await;
     assert!(
         matches!(&child.request.request, BrokerRequest::Capabilities {attestation: Some(claim), ..}
         if claim.scope.as_ref().is_some_and(|scope| scope.trigger == dekopon_broker_protocol::Trigger::Probe))
     );
-    assert_eq!(jobs.list(&owner).len(), 1);
+    let slots = jobs.free_permits();
+    assert!(jobs.list(&owner).is_empty(), "the check's job is not hers");
     send(
         &sender,
         followed(native_message(ALICE, STOP, FIRST, "stop"), old),
@@ -1697,12 +1666,14 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
     assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
     child.answer(probe_listing()).await;
     tokio::time::timeout(TIMEOUT, async {
-        loop {
-            let rows = jobs.list(&owner);
-            if let dekopon_process::JobState::Finished { outcome, .. } = rows[0].state {
-                assert_eq!(outcome, dekopon_process::JobOutcome::Cancelled);
-                break;
-            }
+        while capture
+            .events_where(
+                "job",
+                &[("message", "job.finished"), ("job.outcome", "cancelled")],
+            )
+            .is_empty()
+            || jobs.free_permits() == slots
+        {
             tokio::task::yield_now().await;
         }
     })

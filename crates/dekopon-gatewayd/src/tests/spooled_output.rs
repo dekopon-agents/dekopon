@@ -36,7 +36,6 @@ impl Workspace {
         let second =
             attestation.is_some_and(|claim| claim.subjects.name().to_string().ends_with(":u8xyz"));
         let mut grants = vec![capability("cli-probe.upper")];
-        grants.extend(FIXTURE_JOB_ACTIONS.iter().map(|name| capability(name)));
         if !matches!(
             (self, second),
             (Workspace::NoRead, _)
@@ -223,11 +222,6 @@ async fn recording_broker(
             let response = match request.request {
                 BrokerRequest::Capabilities { attestation, .. } => {
                     workspace.capabilities(attestation.as_ref())
-                }
-                BrokerRequest::Invoke { invocation, .. }
-                    if FIXTURE_JOB_ACTIONS.contains(&invocation.capability.as_str()) =>
-                {
-                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![])
                 }
                 BrokerRequest::Run {
                     word,

@@ -657,8 +657,8 @@ async fn github_facts_must_match_the_attested_scope() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_space_wake_or_probe_refuses_a_different_channel_a_dm_a_participant_or_a_message_trigger()
-{
+async fn a_space_wake_probe_or_job_refuses_a_different_channel_a_dm_a_participant_or_a_message_trigger()
+ {
     let broker = space_broker(SPACE_PROMPT, "").await;
     let mut original = channel_claim(
         ChatTransportKind::Slack,
@@ -682,6 +682,7 @@ async fn a_space_wake_or_probe_refuses_a_different_channel_a_dm_a_participant_or
     for trigger in [
         dekopon_broker::Trigger::Wake,
         dekopon_broker::Trigger::Probe,
+        dekopon_broker::Trigger::Job,
     ] {
         original.scope.as_mut().unwrap().trigger = trigger;
         assert!(
