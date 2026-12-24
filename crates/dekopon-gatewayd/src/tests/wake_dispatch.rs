@@ -1350,8 +1350,13 @@ async fn a_followed_turn_at_work_when_the_gateway_stops_is_told_in_a_group_and_k
         model.wait_until_entered().await;
         tokio::time::pause();
         if !told.is_empty() {
-            tokio::time::advance(Duration::from_secs(3)).await;
-            wait_until(|| driver.status_object().unwrap().calls() > 0).await;
+            let shown = || driver.status_object().unwrap().calls() > 0;
+            for _ in 0..50 {
+                if !shown() {
+                    tokio::time::advance(Duration::from_millis(100)).await;
+                }
+            }
+            assert!(shown(), "the turn shows that it is working");
         }
         let task = serving.drain().await;
         tokio::time::advance(Duration::from_millis(4500)).await;
