@@ -5550,38 +5550,7 @@ mod tests {
             streams: dekopon_shell::Streams,
             tree: &dekopon_process::TreeContext,
         ) -> dekopon_shell::RunResult {
-            let argv = call
-                .argv
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            match self.parse_command(&call.word, &argv, streams.stdin.is_some()) {
-                Some(Ok(proposal)) => {
-                    let capability = proposal.capability.clone();
-                    let input = proposal.input.clone();
-                    let secret_use = proposal.secret_use.clone();
-                    if !self.is_granted(&capability) {
-                        return dekopon_shell::render_command(
-                            streams,
-                            "",
-                            format!(
-                                "dekopon-shell: {}: requires capability {}, which is not granted in this session\n",
-                                call.word, capability
-                            ),
-                            127,
-                        );
-                    }
-                    let result = self.invoke(proposal, streams, tree);
-                    dekopon_shell::RunResult::Invoked {
-                        capability,
-                        input,
-                        secret_use,
-                        result,
-                    }
-                }
-                Some(Err(rendered)) => dekopon_shell::render_run(call, Some(rendered), streams),
-                None => dekopon_shell::render_run(call, None, streams),
-            }
+            dekopon_test_support::run_parsed(self, call, streams, tree, Self::parse_command)
         }
 
         fn describe(&self, _capability: &str) -> Option<dekopon_shell::CapabilityDescription> {
