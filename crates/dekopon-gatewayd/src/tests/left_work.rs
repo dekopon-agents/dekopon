@@ -484,6 +484,7 @@ impl Room {
                 socket_path: socket,
                 server_uid: crate::current_uid(),
                 frame,
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             directory,
             farm,

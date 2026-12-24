@@ -56,6 +56,9 @@ pub(crate) struct Gateway {
     calls: Option<Arc<LiveCalls>>,
 }
 
+// Aborting a turn at the deadline only tells its thread to stop, so the thread needs time to end.
+const THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
+
 fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option<wake::Delivery> {
     match result {
         Ok(wake::TickEnd {
@@ -74,7 +77,7 @@ fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option
             None
         }
         Ok(wake::TickEnd {
-            result: wake::TickResult::Rearmed | wake::TickResult::Gone,
+            result: wake::TickResult::Rearmed | wake::TickResult::Cut | wake::TickResult::Gone,
             ..
         }) => None,
         Err(error) => {
@@ -84,6 +87,23 @@ fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option
             );
             None
         }
+    }
+}
+
+async fn drain_sessions(
+    ticks: &mut JoinSet<wake::TickEnd>,
+    sessions: &mut JoinSet<()>,
+    controls: &mut JoinSet<()>,
+) {
+    while let Some(result) = ticks.join_next().await {
+        // The store keeps a fired wake pending and offers it again at the next start.
+        drop(observe_tick(result));
+    }
+    while let Some(result) = sessions.join_next().await {
+        observe_session(result);
+    }
+    while let Some(result) = controls.join_next().await {
+        observe_session(result);
     }
 }
 
@@ -749,6 +769,9 @@ impl Gateway {
             }
         }
 
+        if let Some(store) = &self.runner.wakes {
+            store.stop_checks();
+        }
         drop(wake_query);
         let deadline = tokio::time::Instant::now() + grace;
         let reply_budget = (grace / 5).min(Duration::from_secs(5));
@@ -765,7 +788,7 @@ impl Gateway {
 
         if timeout_at(
             stop_at,
-            self.drain_sessions(&mut ticks, &mut sessions, &mut controls),
+            drain_sessions(&mut ticks, &mut sessions, &mut controls),
         )
         .await
         .is_err()
@@ -779,7 +802,7 @@ impl Gateway {
         }
         if timeout_at(
             deadline,
-            self.drain_sessions(&mut ticks, &mut sessions, &mut controls),
+            drain_sessions(&mut ticks, &mut sessions, &mut controls),
         )
         .await
         .is_err()
@@ -796,19 +819,19 @@ impl Gateway {
             while let Some(result) = sessions.join_next().await {
                 observe_session(result);
             }
-            while let Some(result) = ticks.join_next().await {
-                if let Some(fired) = observe_tick(result) {
-                    self.start_wake(&mut sessions, fired);
-                }
-            }
-            while let Some(result) = sessions.join_next().await {
-                observe_session(result);
-            }
         }
         if let Some(summaries) = &self.runner.summaries {
             summaries.stop();
         }
-        self.runner.thread_owner.shutdown().await;
+        if timeout_at(
+            deadline + THREAD_EXIT_TIMEOUT,
+            self.runner.thread_owner.shutdown(),
+        )
+        .await
+        .is_err()
+        {
+            dekopon_core::warn_event!(event: "gateway_threads_abandoned", class: "shutdown-timeout");
+        }
         if timeout_at(deadline, self.runner.jobs.left_work.drain())
             .await
             .is_err()
@@ -816,26 +839,6 @@ impl Gateway {
             dekopon_core::warn_event!(event: "gateway_left_work_cancel_abandoned", class: "timeout");
         }
         outcome
-    }
-
-    async fn drain_sessions(
-        &self,
-        ticks: &mut JoinSet<wake::TickEnd>,
-        sessions: &mut JoinSet<()>,
-        controls: &mut JoinSet<()>,
-    ) {
-        // A tick that fires here has already retired its row, so its wake must still start.
-        while let Some(result) = ticks.join_next().await {
-            if let Some(fired) = observe_tick(result) {
-                self.start_wake(sessions, fired);
-            }
-        }
-        while let Some(result) = sessions.join_next().await {
-            observe_session(result);
-        }
-        while let Some(result) = controls.join_next().await {
-            observe_session(result);
-        }
     }
 
     #[expect(

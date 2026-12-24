@@ -184,6 +184,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
             socket_path: broker.socket().to_path_buf(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         Arc::clone(&models),
         4,
@@ -332,6 +333,7 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
             socket_path: broker.socket().to_path_buf(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let models = ModelScript::forbidden();
         let mut runner = Arc::into_inner(runner(resolved, Arc::clone(&models), 4)).unwrap();
@@ -397,6 +399,7 @@ async fn an_inactive_invitation_runs_nothing(asked: bool) {
         socket_path: broker.socket().to_path_buf(),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::forbidden();
     let mut runner = Arc::into_inner(runner(resolved, Arc::clone(&models), 4)).unwrap();

@@ -160,6 +160,7 @@ fn endpoint(broker: &BrokerFixture) -> ResolvedBroker {
         socket_path: broker.socket().to_owned(),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     }
 }
 
