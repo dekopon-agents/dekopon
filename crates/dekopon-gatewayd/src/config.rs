@@ -1164,6 +1164,8 @@ pub struct RouteConfig {
     #[serde(default, deserialize_with = "github_events_present")]
     pub github_events: Option<Vec<GithubEvent>>,
     #[serde(default)]
+    pub(crate) github_runs_without_pull_request: Option<GithubRunsWithoutPullRequest>,
+    #[serde(default)]
     pub subjects: Option<Vec<Subject>>,
     pub agent: AgentId,
     #[serde(default)]
@@ -1213,6 +1215,14 @@ pub struct RouteConfig {
 }
 
 pub use dekopon_core::github::GithubEventName as GithubEvent;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum GithubRunsWithoutPullRequest {
+    #[default]
+    All,
+    Failed,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -1340,6 +1350,7 @@ pub struct ResolvedRoute {
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
+    pub(crate) github_runs_without_pull_request: GithubRunsWithoutPullRequest,
     pub conversation: ConversationMatch,
     pub subjects: Option<Vec<Subject>>,
     pub agent: AgentId,
@@ -3233,6 +3244,14 @@ fn resolve_with_service(
             (None, false) => {}
             _ => problems.push(ConfigProblem::InvalidGithubEvents { route: index }),
         }
+        if route.github_runs_without_pull_request.is_some()
+            && !route
+                .github_events
+                .as_ref()
+                .is_some_and(|events| events.contains(&GithubEvent::WorkflowRun))
+        {
+            problems.push(ConfigProblem::GithubRunsWithoutWorkflowRun { route: index });
+        }
         if github_route && !matches!(route.memory, MemoryConfig::OneShot { .. }) {
             problems.push(ConfigProblem::GithubRequiresOneShot { route: index });
         }
@@ -3507,6 +3526,9 @@ fn resolve_with_service(
             wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
+            github_runs_without_pull_request: route
+                .github_runs_without_pull_request
+                .unwrap_or_default(),
             conversation,
             subjects: route.subjects,
             agent: route.agent,
@@ -4206,6 +4228,10 @@ pub enum ConfigProblem {
     },
     #[error("routes[{route}]: githubEvents must be nonempty, unique and GitHub-only")]
     InvalidGithubEvents { route: usize },
+    #[error(
+        "routes[{route}]: githubRunsWithoutPullRequest needs workflow_run in the route's githubEvents"
+    )]
+    GithubRunsWithoutWorkflowRun { route: usize },
     #[error("routes[{route}]: GitHub requires memory.mode: oneShot")]
     GithubRequiresOneShot { route: usize },
     #[error("WhatsApp transport {name:?} must bind an explicit nonzero port")]
