@@ -4290,6 +4290,12 @@ async fn session_turn(
     } else {
         detail
     };
+    // On Slack a turn nobody addressed answers whole.
+    if driver.slack().is_some()
+        && (reply_optional || unaddressed || message.message_id.is_from_job())
+    {
+        settings.stream = false;
+    }
     let slack_follow_note = is_follow
         && matches!(
             message.liveness,
@@ -4326,13 +4332,15 @@ async fn session_turn(
         detail,
         visibility,
     );
-    let live_text = match crate::progress::active_stream(
+    let live_text = if crate::progress::shows_live_text(
         driver.as_ref(),
         settings,
         message.liveness.as_ref(),
+        &message.reply,
     ) {
-        Some(_) => LiveText::Shown,
-        None => LiveText::Hidden,
+        LiveText::Shown
+    } else {
+        LiveText::Hidden
     };
     let options = options.with_live_text(live_text);
     let slack_turn = !is_digest

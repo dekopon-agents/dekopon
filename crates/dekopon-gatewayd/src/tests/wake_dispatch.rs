@@ -1031,6 +1031,7 @@ impl Room {
             thread_ts: "1700000000.000001".into(),
             message_ts: "1700000000.000001".into(),
             initiator_user_id: "U1".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: inbound.conversation.key(),
         });
         inbound.assets.clear();

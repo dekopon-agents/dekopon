@@ -80,6 +80,7 @@ fn target_in(channel: &str) -> LivenessTarget {
         thread_ts: "1700000000.000001".to_owned(),
         message_ts: "1700000000.000001".to_owned(),
         initiator_user_id: "u9xyz".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: format!("{channel}:1700000000.000001"),
     }
 }

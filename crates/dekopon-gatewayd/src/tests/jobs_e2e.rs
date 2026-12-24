@@ -3776,6 +3776,7 @@ async fn a_job_cannot_use_the_foreground_slack_question_slot() {
             thread_ts: "1712345678.000100".into(),
             message_ts: "1712345678.000100".into(),
             initiator_user_id: "u9xyz".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: inbound.conversation.key(),
         });
         let http = spawn_http_mock(

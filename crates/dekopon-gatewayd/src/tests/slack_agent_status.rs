@@ -39,6 +39,7 @@ fn start_native_follow(
         thread_ts: root.into(),
         message_ts: root.into(),
         initiator_user_id: "U1".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     let table = Arc::new(crate::follow::FollowTable::restored(
@@ -232,6 +233,7 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
                 thread_ts: root.into(),
                 message_ts: root.into(),
                 initiator_user_id: "U1".into(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: format!("C1:{root}"),
             }),
             reply: ReplyTarget::Slack {

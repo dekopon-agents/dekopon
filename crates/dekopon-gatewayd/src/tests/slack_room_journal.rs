@@ -2022,6 +2022,7 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
             thread_ts: root.clone(),
             message_ts: id.into(),
             initiator_user_id: "U1".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: msg.conversation.key(),
         });
         msg
@@ -5714,6 +5715,7 @@ async fn check_interrupted_answer(
         thread_ts: root.into(),
         message_ts: root.into(),
         initiator_user_id: "U1".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: msg.conversation.key(),
     });
     let (capture, _subscriber) = capture_spans();
@@ -6025,6 +6027,7 @@ async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() 
             thread_ts: ROOT.into(),
             message_ts: ROOT.into(),
             initiator_user_id: "U1".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: first.conversation.key(),
         });
         let http =
@@ -6109,6 +6112,7 @@ async fn granted_questions_post_buttons_on_follows_and_trigger_matches() {
             thread_ts: root.clone(),
             message_ts: root,
             initiator_user_id: "U1".into(),
+            initiator_team_id: "T0123ABC".to_owned(),
             conversation_id: inbound.conversation.key(),
         });
         let http =
