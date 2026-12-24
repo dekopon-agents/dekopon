@@ -980,6 +980,16 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
     (broker_document, policies)
 }
 
+#[cfg_attr(not(feature = "fauxlack"), expect(unused_variables))]
+fn fixture_catalog(timing: &Timing) -> String {
+    let catalog = catalog_text();
+    #[cfg(feature = "fauxlack")]
+    if timing.subscriptions.is_some() {
+        return subscriptions::with_route_agent(catalog);
+    }
+    catalog
+}
+
 async fn boot_with(
     directory: tempfile::TempDir,
     responses: Vec<Value>,
@@ -1016,13 +1026,10 @@ async fn boot_with(
     ));
     wait_for_socket(&directory.path().join("broker.sock"), &mut broker).await;
 
-    let catalog = catalog_text();
-    #[cfg(feature = "fauxlack")]
-    let catalog = match &timing.subscriptions {
-        Some(_) => subscriptions::with_route_agent(catalog),
-        None => catalog,
-    };
-    write_owner_only(&directory.path().join("dekopon.yaml"), catalog.as_bytes());
+    write_owner_only(
+        &directory.path().join("dekopon.yaml"),
+        fixture_catalog(timing).as_bytes(),
+    );
     let SpawnedModel {
         endpoint,
         requests: model_requests,
