@@ -668,14 +668,19 @@ fn reserve_writes(
     };
     let reserve = || pool.shared.ledger.reserve_bytes(&pool.ledger, total);
     if let Err(refusal) = reserve() {
-        // Making room deletes another workspace for good, so a queue that already fails stops here.
-        if refusal.limit.spans_all_pools() {
-            plan_all(
-                pool,
-                &Roots::new(),
-                pending.iter().chain(visible.iter().map(|(item, _)| item)),
-            )?;
+        #[cfg(test)]
+        if let Some(gap) = tests::RESERVE_GAP.take() {
+            gap();
         }
+        // Making room deletes another workspace for good, so a queue that already fails stops here.
+        if !refusal.limit.spans_all_pools() {
+            return Err(pool.refuse(&path, refusal));
+        }
+        plan_all(
+            pool,
+            &Roots::new(),
+            pending.iter().chain(visible.iter().map(|(item, _)| item)),
+        )?;
         pool.workspace
             .admit(disk, reserve)
             .map_err(|err| pool.refuse(&path, err))?;

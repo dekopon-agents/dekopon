@@ -1955,6 +1955,7 @@ mod tests {
         pub(super) static REMOVE_RETIRED: std::cell::RefCell<Option<RemoveRetired>> = const { std::cell::RefCell::new(None) };
         pub(super) static LIST_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static APPLY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static RESERVE_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static CARRY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
@@ -2732,6 +2733,42 @@ mod tests {
             assert_eq!(workspace.used_bytes(), 6);
             assert_eq!((call.pool.ledger.used(), call.pool.ledger.files()), (3, 1));
         }
+    }
+
+    #[test]
+    fn a_queue_over_its_own_limit_leaves_idle_workspaces_alone_when_room_appears() {
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = reclaim_limits();
+        limits.fs.per_pool.max_bytes = 4;
+        limits.fs.per_pool.max_file_bytes = 4;
+        let workspace = Workspace::boot(root.path(), &limits, writer_lock()).unwrap();
+        let writer = pool(&workspace);
+        put(&writer, "x", b"ab");
+        put(&writer, "y", b"c");
+        let victim = channel_pool(&workspace, "old");
+        victim.touch();
+        put(&victim, "f", b"old");
+        let kept = host(&victim, "f");
+        drop(victim);
+        let mut call = WorkspaceSession::begin(
+            Arc::clone(&writer),
+            "queue".parse().unwrap(),
+            StorageAccess::ReadWrite,
+        );
+        RESERVE_GAP.set(Some(Box::new(move || writer.remove("y").unwrap())));
+        let refusal = call.queue(&[Op::Write {
+            path: "x",
+            bytes: b"12",
+            expect: Expect::Absent,
+        }]);
+        assert_eq!(fs::read(kept).unwrap(), b"old");
+        assert!(!workspace.records.exists());
+        let Err(QueueError::Entry(error)) = refusal else {
+            panic!("expected a refusal, got {refusal:?}");
+        };
+        assert_eq!(refused(error).limit, QuotaLimit::PoolBytes);
+        assert_eq!((call.pool.ledger.used(), call.pool.ledger.files()), (2, 1));
+        assert_eq!(workspace.used_bytes(), 5);
     }
 
     #[test]
