@@ -32,10 +32,12 @@ impl ConversationKey {
         Self(key)
     }
 
+    fn parts(&self) -> Option<(Option<String>, String, Option<String>)> {
+        serde_json::from_str(self.0.split_once(':')?.1).ok()
+    }
+
     pub(crate) fn coordinates(&self) -> Option<(Option<String>, String)> {
-        let (_, encoded) = self.0.split_once(':')?;
-        let (container, id, thread): (Option<String>, String, Option<String>) =
-            serde_json::from_str(encoded).ok()?;
+        let (container, id, thread) = self.parts()?;
         Some((
             container,
             match thread {
@@ -46,11 +48,10 @@ impl ConversationKey {
     }
 
     pub(crate) fn thread(&self) -> Option<Place> {
-        let (transport, encoded) = self.0.split_once(':')?;
-        let (container, id, thread): (Option<String>, String, Option<String>) =
-            serde_json::from_str(encoded).ok()?;
+        let transport = self.0.split_once(':')?.0.to_owned();
+        let (container, id, thread) = self.parts()?;
         thread.map(|thread| Place {
-            transport: transport.to_owned(),
+            transport,
             conversation: Conversation {
                 kind: ConversationKind::Thread,
                 container,

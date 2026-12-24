@@ -158,16 +158,20 @@ async fn a_job_that_runs_out_of_steps_answers_above_the_limit_line() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_last_call_leaves_a_notice_that_a_refused_message_does_not_use_up() {
+async fn a_refused_message_does_not_use_up_the_notices_of_a_failed_last_call_and_a_stopped_job() {
     let directory = temporary();
-    let (broker, _) = stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+    let (broker, _) = stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
+    let [_, last_call] = job_that_runs_out();
     let models = ModelScript::results(
-        job_that_runs_out()
+        [Ok(spending(1_000, script_call("sleep 3600 &"))), last_call]
             .into_iter()
             .chain([Err(InferenceError::DeadlineExceeded), Ok(answer("resumed"))]),
     );
     let runner = metered_runner(broker, Arc::new(Arc::clone(&models)), "reviewer", ROOM);
-    let route = persistent_route(model_config(), window());
+    let route = BoundRoute {
+        background_job_max_runtime: Duration::from_secs(3600),
+        ..persistent_route(model_config(), window())
+    };
     let driver = Arc::new(RecordingDriver::default());
 
     asks(&runner, &route, &driver, "review it").await;
@@ -177,6 +181,11 @@ async fn a_failed_last_call_leaves_a_notice_that_a_refused_message_does_not_use_
         replies[0].starts_with("I'm at 99% of my token budget"),
         "{replies:?}"
     );
+    let stop = cancel(SUBJECT, CancelVia::Button);
+    let stopped = runner
+        .jobs
+        .cancel_owner_work(&stop, crate::transport::OwnerStop::All);
+    runner.jobs.tell_agent(&stopped);
     asks(&runner, &route, &driver, "too soon").await;
     assert_eq!(models.requests(), 3);
 
@@ -194,6 +203,10 @@ async fn a_failed_last_call_leaves_a_notice_that_a_refused_message_does_not_use_
         asked.contains(
             "[gateway: the previous turn stopped before answering: it reached its token budget. Capability calls already made were not undone.]"
         ),
+        "{asked}"
+    );
+    assert!(
+        asked.contains(r#"[gateway: the person stopped job 1 ("sleep 3600")."#),
         "{asked}"
     );
 }
