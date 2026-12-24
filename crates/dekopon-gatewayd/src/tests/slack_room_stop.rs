@@ -19,10 +19,19 @@ async fn room_config(
     directory: &Path,
     watch_jobs: bool,
 ) -> (crate::ResolvedConfig, Arc<RoutingTable>) {
+    followed_config(directory, watch_jobs, "groupDirectMessage", "oneShot").await
+}
+
+async fn followed_config(
+    directory: &Path,
+    watch_jobs: bool,
+    kind: &str,
+    memory: &str,
+) -> (crate::ResolvedConfig, Arc<RoutingTable>) {
     let mut doc = document(directory);
     doc["routes"][0]["transport"] = json!(TRANSPORT);
-    doc["routes"][0]["conversation"] = json!({"kind": ["groupDirectMessage"]});
-    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    doc["routes"][0]["conversation"] = json!({"kind": [kind]});
+    doc["routes"][0]["memory"] = json!({"mode": memory});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
@@ -235,20 +244,7 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
             &sender,
             followed(native_message(ALICE, STOP, STOP, "stop"), old),
         );
-        let leave = Exchange::accept(&listener).await;
-        assert_leave(&leave.request, ALICE, STOP);
-        leave
-            .answer(ResponseEnvelope::invocation(
-                record_success(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ))
-            .await;
-        tokio::time::timeout(TIMEOUT, table.wait_for_group_stop(&key))
-            .await
-            .unwrap();
-        assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
+        until_left(&table, &key).await;
         table
             .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
             .unwrap();
@@ -295,13 +291,150 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Said {
+    Word(&'static str),
+    ThumbsDown,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_silent() {
+    for (kind, private) in [
+        (ConversationKind::GroupDirectMessage, false),
+        (ConversationKind::Thread, true),
+        (ConversationKind::Thread, false),
+    ] {
+        for said in [Said::Word("stop"), Said::Word("mute"), Said::ThumbsDown] {
+            let case = format!("{kind:?}, private: {private}, {said:?}");
+            let in_chat = |user, ts, text| {
+                let mut msg = native_message(user, ts, FIRST, text);
+                msg.conversation.kind = kind;
+                msg.slack_private_follow = private;
+                msg.slack_room_text = msg
+                    .is_slack_room()
+                    .then(|| crate::transport::SlackRoomText::Authored(text.to_owned()));
+                msg
+            };
+            let probes = || {
+                ResponseEnvelope::chat_capabilities(
+                    vec![capability("cli-probe.upper")],
+                    vec!["probe".into()],
+                    BTreeMap::new(),
+                    None,
+                    Some("bob".parse().unwrap()),
+                )
+            };
+            let directory = temporary();
+            let route_kind = if kind == ConversationKind::Thread {
+                "channel"
+            } else {
+                "groupDirectMessage"
+            };
+            let (_, routes) =
+                followed_config(directory.path(), true, route_kind, "persistent").await;
+            let path = directory.path().join("broker.sock");
+            let listener = listen(&path);
+            let models = ModelScript::new([
+                script_call(
+                    "probe upper --text job & probe upper --text turn; probe upper --text late",
+                ),
+                answer("Back."),
+            ]);
+            let mut running =
+                Arc::into_inner(runner(served_by(path), Arc::clone(&models), 2)).unwrap();
+            let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+            let lead = in_chat(BOB, FIRST, "Work here and in the background.");
+            let owner = crate::jobs::JobOwner::of(&lead);
+            let key = routes.routes()[0].follow_key(&lead.conversation);
+            table
+                .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+                .unwrap();
+            let id = invitation(&table, &key);
+            running.follow = Some(Arc::clone(&table));
+            let jobs = Arc::clone(&running.jobs);
+            let driver = Arc::new(RecordingDriver::default());
+            let (sender, task) = start_gateway(
+                Arc::new(running),
+                CurrentGeneration::boot(routes, Arc::new(vec!["stop".into()])),
+                None,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            );
+            send(&sender, followed(lead, id));
+            let mut unanswered = Vec::new();
+            while unanswered.len() < 2 {
+                let asked = Exchange::accept(&listener).await;
+                if matches!(asked.request.request, BrokerRequest::Capabilities { .. }) {
+                    asked.answer(probes()).await;
+                } else {
+                    unanswered.push(asked);
+                }
+            }
+            match said {
+                Said::Word(word) => {
+                    let mut stop = in_chat(ALICE, STOP, word);
+                    stop.addressed = Some(false);
+                    if private || kind == ConversationKind::GroupDirectMessage {
+                        stop = followed(stop, id);
+                    }
+                    send(&sender, stop);
+                }
+                Said::ThumbsDown => {
+                    let reaction = in_chat(ALICE, STOP, "");
+                    sender
+                        .try_send(TransportEvent::FollowLeave {
+                            subject: Box::new(reaction.subject),
+                            transport: TRANSPORT.to_owned(),
+                            conversation: reaction.conversation,
+                            invitation: id,
+                            received: tracing::Span::none(),
+                        })
+                        .unwrap();
+                }
+            }
+            until_left(&table, &key).await;
+            tokio::time::timeout(TIMEOUT, async {
+                while !jobs.list(&owner).iter().all(|job| {
+                    matches!(
+                        job.state,
+                        dekopon_process::JobState::Finished {
+                            outcome: dekopon_process::JobOutcome::Cancelled,
+                            ..
+                        }
+                    )
+                }) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the stop ended the job"));
+            assert_eq!(jobs.list(&owner).len(), 1, "{case}");
+
+            send(&sender, in_chat(BOB, NEXT, "What happened?"));
+            let next = Exchange::accept(&listener).await;
+            assert!(
+                matches!(next.request.request, BrokerRequest::Capabilities { .. }),
+                "{case}: the stopped turn made another call"
+            );
+            next.answer(probes()).await;
+            finish_gateway(sender, task).await;
+            drop(unanswered);
+            assert_eq!(driver.replies(), ["Back."], "{case}");
+            assert_eq!(models.requests(), 2, "{case}");
+            let heard = models.prompt(1).pop().unwrap().1;
+            assert!(
+                heard.contains(r#"the person stopped job 1 ("probe upper --text job")"#),
+                "{case}: {heard}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
-async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delivery_failure() {
+async fn an_agent_leaves_a_room_only_once_its_farewell_is_delivered() {
     struct Farewell {
         table: Arc<FollowTable>,
         key: String,
         deliver: bool,
-        attempted: tokio::sync::Notify,
     }
     #[async_trait]
     impl ChatDriver for Farewell {
@@ -315,10 +448,6 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
                 self.table.ticket(&self.key, SystemTime::now()),
                 FollowTicket::Active { .. }
             ));
-            let wait = self.table.wait_for_group_stop(&self.key);
-            tokio::pin!(wait);
-            assert!(futures_util::poll!(wait.as_mut()).is_pending());
-            self.attempted.notify_one();
             if self.deliver {
                 Ok(())
             } else {
@@ -326,7 +455,12 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
             }
         }
     }
-    for deliver in [true, false] {
+    for (home, deliver) in [
+        (FollowHome::Retained, true),
+        (FollowHome::Retained, false),
+        (FollowHome::Memory, true),
+        (FollowHome::Memory, false),
+    ] {
         let dir = temporary();
         let (_, routes) = room_config(dir.path(), false).await;
         let route = routes.routes()[0].clone();
@@ -355,9 +489,7 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
         let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
         let msg = native_message(BOB, FIRST, FIRST, "leave");
         let key = route.follow_key(&msg.conversation);
-        table
-            .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
-            .unwrap();
+        table.stay_and_write(&key, home, SystemTime::now()).unwrap();
         let id = invitation(&table, &key);
         let signal = table.running_invitation(key.clone(), id).unwrap().signal;
         runner.follow = Some(Arc::clone(&table));
@@ -365,7 +497,6 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
             table: Arc::clone(&table),
             key: key.clone(),
             deliver,
-            attempted: tokio::sync::Notify::new(),
         });
         tokio::time::timeout(
             TIMEOUT,
@@ -378,187 +509,21 @@ async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delive
         )
         .await
         .unwrap();
-        tokio::time::timeout(TIMEOUT, driver.attempted.notified())
-            .await
-            .unwrap();
         assert_eq!(signal.is_cancelled(), deliver);
         assert_eq!(
             table.ticket(&key, SystemTime::now()).invitation(),
             (!deliver).then_some(id)
         );
-        tokio::time::timeout(TIMEOUT, table.wait_for_group_stop(&key))
-            .await
-            .unwrap();
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
-    for (authorized, child) in [(false, false), (true, false), (false, true), (true, true)] {
-        let directory = temporary();
-        let (_, routes) = room_config(directory.path(), child).await;
-        let socket_path = directory.path().join("broker.sock");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
-        let broker = ResolvedBroker {
-            socket_path,
-            server_uid: crate::current_uid(),
-            frame: FrameLimits::default(),
-            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-        };
-        let script = if child {
-            "{ probe upper --text first; probe upper --text second; } & sleep 1"
-        } else {
-            "probe upper --text first; probe upper --text second"
-        };
-        let models = ModelScript::new([script_call(script), answer("Done.")]);
-        let mut running = Arc::into_inner(runner(broker, models, 2)).unwrap();
-        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
-        let lead = native_message(BOB, FIRST, FIRST, "Two calls.");
-        let key = routes.routes()[0].follow_key(&lead.conversation);
-        table
-            .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
-            .unwrap();
-        let old = invitation(&table, &key);
-        running.follow = Some(Arc::clone(&table));
-        let (sender, task) = start_gateway(
-            Arc::new(running),
-            CurrentGeneration::boot(routes, Arc::new(vec!["stop".into()])),
-            None,
-            Arc::new(RecordingDriver::default()),
-        );
-        send(&sender, followed(lead, old));
-        Exchange::accept(&listener)
-            .await
-            .answer(ResponseEnvelope::chat_capabilities(
-                vec![capability("cli-probe.upper")],
-                vec!["probe".into()],
-                BTreeMap::new(),
-                None,
-                Some("bob".parse().unwrap()),
-            ))
-            .await;
-        if child {
-            Exchange::accept(&listener)
-                .await
-                .answer(ResponseEnvelope::chat_capabilities(
-                    vec![capability("cli-probe.upper")],
-                    vec!["probe".into()],
-                    BTreeMap::new(),
-                    None,
-                    Some("bob".parse().unwrap()),
-                ))
-                .await;
-        }
-        let first = Exchange::accept(&listener).await;
-        send(
-            &sender,
-            followed(native_message(ALICE, STOP, STOP, "stop"), old),
-        );
-        let leave = Exchange::accept(&listener).await;
-        assert_leave(&leave.request, ALICE, STOP);
-        let mut replies = VecDeque::from([
-            (upper_proposal("first"), Vec::new()),
-            (
-                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-                Vec::new(),
-            ),
-        ]);
-        let (reply, _) =
-            dekopon_test_support::next_broker_reply(&first.request, &mut replies).unwrap();
-        first.answer(reply).await;
-        let (mut waiting, _) = tokio::time::timeout(TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        wait_for_blocked_send(&table, &key).await;
-        let mut first_byte = [0u8; 1];
-        assert_eq!(
-            waiting.try_read(&mut first_byte).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        let outcome = if authorized {
-            InvocationOutcome::Succeeded
-        } else {
-            InvocationOutcome::Denied
-        };
-        leave
-            .answer(ResponseEnvelope::invocation(
-                record_result(outcome, None),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ))
-            .await;
-        if authorized {
-            use tokio::io::AsyncReadExt as _;
-            assert_eq!(
-                tokio::time::timeout(TIMEOUT, waiting.read(&mut first_byte))
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                0
-            );
-        } else {
-            let mut peer = dekopon_broker_protocol::DescriptorStream::new(waiting);
-            let (request, _) = peer.read_frame(FrameLimits::default()).await.unwrap();
-            let second = Exchange { request, peer };
-            assert!(
-                matches!(&second.request.request, BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects.name() == &Subject::slack_user(TEAM, BOB).unwrap())
-            );
-            let mut replies = VecDeque::from([
-                (upper_proposal("second"), Vec::new()),
-                (
-                    ResponseEnvelope::invocation(
-                        record_success(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    ),
-                    Vec::new(),
-                ),
-            ]);
-            let (reply, _) =
-                dekopon_test_support::next_broker_reply(&second.request, &mut replies).unwrap();
-            second.answer(reply).await;
-            assert_eq!(invitation(&table, &key), old);
-        }
-        finish_gateway(sender, task).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
-        );
+fn served_by(socket_path: PathBuf) -> ResolvedBroker {
+    ResolvedBroker {
+        socket_path,
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     }
-}
-
-async fn wait_for_blocked_send(table: &FollowTable, key: &str) {
-    tokio::time::timeout(TIMEOUT, async {
-        while !table.waiting_for_group_stop_for_test(key) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("a send subscribed to the pending decision");
-}
-
-fn gated_client(
-    path: &Path,
-    key: &str,
-) -> (dekopon_broker_protocol::BrokerClient, Arc<FollowTable>, u64) {
-    let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
-    table
-        .stay_and_write(key, FollowHome::Memory, SystemTime::now())
-        .unwrap();
-    let id = invitation(&table, key);
-    let mut client = dekopon_broker_protocol::BrokerClient::new(
-        path,
-        crate::current_uid(),
-        FrameLimits::default(),
-    )
-    .unwrap();
-    client.set_send_gate(table.running_invitation(key.to_owned(), id).unwrap().gate);
-    (client, table, id)
 }
 
 fn listen(path: &Path) -> UnixListener {
@@ -567,211 +532,15 @@ fn listen(path: &Path) -> UnixListener {
     listener
 }
 
-#[tokio::test]
-async fn a_group_stop_releases_the_traced_send_and_turn_waits() {
-    use dekopon_broker_protocol::{ClientError, InvocationRequest};
-
-    let directory = temporary();
-    let (_, routes) = room_config(directory.path(), false).await;
-    let route = &routes.routes()[0];
-    let message = native_message(BOB, NEXT, SECOND, "Next turn.");
-    let key = route.follow_key(&message.conversation);
-    let path = directory.path().join("broker.sock");
-    let _listener = listen(&path);
-    let (client, table, id) = gated_client(&path, &key);
-    let broker = ResolvedBroker {
-        socket_path: path,
-        server_uid: crate::current_uid(),
-        frame: FrameLimits::default(),
-        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-    };
-    let mut running = runner(broker, ModelScript::new([]), 1);
-    Arc::get_mut(&mut running).unwrap().follow = Some(Arc::clone(&table));
-    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
-    let stop = table.begin_group_stop(&key, id, SystemTime::now()).unwrap();
-    let ids = dekopon_agent::IdSequence::for_session();
-    let request = InvocationRequest {
-        id: ids.next_invocation(),
-        trace_parent: ids.trace_parent(),
-        capability: "cli-probe.upper".parse().unwrap(),
-        secret_use: None,
-        input: json!({}),
-    };
-    let send = client.invoke(None, request, Default::default(), async |_| unreachable!());
-    tokio::pin!(send);
-    tokio::select! {
-        _ = &mut send => panic!("send ended before the stop"),
-        () = wait_for_blocked_send(&table, &key) => {}
-    }
-    let turn = run_settled(
-        running,
-        route.clone(),
-        followed(message, id),
-        Arc::new(RecordingDriver::default()),
-    );
-    tokio::pin!(turn);
-    tokio::time::pause();
-    assert!(futures_util::poll!(&mut turn).is_pending());
-    tokio::time::advance(Duration::from_millis(10)).await;
-    drop(stop.suspend(&table, &key).await.unwrap());
-    table.finish_group_stop(&key, id).unwrap();
-    drop(stop);
-    assert!(matches!(send.await, Err(ClientError::AdmissionEnded)));
-    tokio::time::timeout(TIMEOUT, turn).await.unwrap();
-    for name in ["room.send_pending", "follow.group_stop"] {
-        assert!(
-            spans
-                .find(
-                    "sync.wait",
-                    &[("sync.name", name), ("sync.outcome", "acquired")]
-                )
-                .is_some(),
-            "{name}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_connected_run_or_invoke_waiting_at_stop_sends_no_bytes_after_reinvitation() {
-    use dekopon_broker_protocol::{
-        ClientError, InvocationRequest, InvokeAssets, RunRequest, Streams,
-    };
-    use tokio::io::AsyncReadExt as _;
-
-    for run in [true, false] {
-        let dir = temporary();
-        let path = dir.path().join("broker.sock");
-        let (client, table, id) = gated_client(&path, ROOM);
-        let ids = dekopon_agent::IdSequence::for_session();
-        let call = async {
-            if run {
-                let request = RunRequest {
-                    invocation: ids.next_invocation(),
-                    trace_parent: ids.trace_parent(),
-                    word: "probe".into(),
-                    argv: vec![],
-                };
-                let assets = InvokeAssets {
-                    streams: Some(Streams {
-                        stdin: None,
-                        stdout: tempfile::tempfile().unwrap().into(),
-                    }),
-                    ..Default::default()
-                };
-                client
-                    .run(None, request, assets, async |_| unreachable!())
-                    .await
-                    .map(|_| ())
-            } else {
-                let request = InvocationRequest {
-                    id: ids.next_invocation(),
-                    trace_parent: ids.trace_parent(),
-                    capability: "cli-probe.upper".parse().unwrap(),
-                    secret_use: None,
-                    input: json!({}),
-                };
-                client
-                    .invoke(
-                        None,
-                        request,
-                        InvokeAssets::default(),
-                        async |_| unreachable!(),
-                    )
-                    .await
-                    .map(|_| ())
-            }
-        };
-        tokio::pin!(call);
-        let listener = listen(&path);
-        let stop = table.begin_group_stop(ROOM, id, SystemTime::now()).unwrap();
-        let mut peer = tokio::select! {
-            biased;
-            _ = &mut call => panic!("call ended before the decision"),
-            peer = async {
-                let (peer, _) = listener.accept().await.unwrap();
-                wait_for_blocked_send(&table, ROOM).await;
-                peer
-            } => peer,
-        };
-        drop(stop.suspend(&table, ROOM).await.unwrap());
-        table.finish_group_stop(ROOM, id).unwrap();
-        drop(stop);
-        table
-            .stay_and_write(ROOM, FollowHome::Memory, SystemTime::now())
-            .unwrap();
-        assert_ne!(invitation(&table, ROOM), id);
-        let result = tokio::time::timeout(TIMEOUT, call).await.unwrap();
-        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
-        assert!(matches!(result, Err(ClientError::AdmissionEnded)));
-    }
-}
-
-#[tokio::test]
-async fn stop_waits_for_the_complete_request_frame_and_finishes_before_the_reply() {
-    use dekopon_broker_protocol::{InvocationRequest, InvokeAssets};
-    let dir = temporary();
-    let path = dir.path().join("broker.sock");
-    let listener = listen(&path);
-    let (client, table, id) = gated_client(&path, ROOM);
-    let ids = dekopon_agent::IdSequence::for_session();
-    let payload = "a".repeat(FrameLimits::default().max_frame_bytes / 2);
-    let request = InvocationRequest {
-        id: ids.next_invocation(),
-        trace_parent: ids.trace_parent(),
-        capability: "cli-probe.upper".parse().unwrap(),
-        secret_use: None,
-        input: json!({"text": payload}),
-    };
-    let call = client.invoke(
-        None,
-        request,
-        InvokeAssets::default(),
-        async |_| unreachable!(),
-    );
-    tokio::pin!(call);
-    let peer = tokio::select! {
-        biased;
-        _ = &mut call => panic!("call completed before a broker response"),
-        peer = async {
-            let (peer, _) = listener.accept().await.unwrap();
-            peer.readable().await.unwrap();
-            peer
-        } => peer,
-    };
-    let stop = table.begin_group_stop(ROOM, id, SystemTime::now()).unwrap();
-    let commit = stop.suspend(&table, ROOM);
-    tokio::pin!(commit);
-    assert!(
-        futures_util::poll!(&mut commit).is_pending(),
-        "the peer has only part of the request"
-    );
-    let mut peer = DescriptorStream::new(peer);
-    let received = tokio::select! {
-        biased;
-        _ = &mut call => panic!("call completed before a broker response"),
-        frame = peer.read_frame::<RequestEnvelope>(FrameLimits::default()) => frame.unwrap().0,
-    };
-    assert!(
-        matches!(received.request, BrokerRequest::Invoke { invocation, .. } if invocation.input["text"] == payload)
-    );
-    tokio::select! {
-        biased;
-        _ = &mut call => panic!("call completed before a broker response"),
-        exclusive = &mut commit => drop(exclusive.unwrap()),
-    }
-    table.finish_group_stop(ROOM, id).unwrap();
-    assert_eq!(table.ticket(ROOM, SystemTime::now()), FollowTicket::Absent);
-    peer.write_frame(
-        &ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-        &[],
-        FrameLimits::default(),
-    )
+async fn until_left(table: &FollowTable, key: &str) {
+    tokio::time::timeout(TIMEOUT, async {
+        while table.ticket(key, SystemTime::now()) != FollowTicket::Absent {
+            tokio::task::yield_now().await;
+        }
+        table.wait_for_group_stop(key).await;
+    })
     .await
-    .unwrap();
-    assert_eq!(
-        call.await.unwrap().result.outcome,
-        InvocationOutcome::Succeeded
-    );
+    .expect("the agent left the chat");
 }
 
 fn send(
@@ -853,207 +622,46 @@ fn listing(who: &str, capabilities: Vec<AvailableCapability>) -> ResponseEnvelop
     )
 }
 
-fn assert_leave(request: &RequestEnvelope, who: &str, root: &str) {
-    let BrokerRequest::Invoke {
-        attestation: Some(claim),
-        invocation,
-        ..
-    } = &request.request
-    else {
-        panic!(
-            "expected an authenticated leave invocation, got {:?}",
-            request.request
-        );
-    };
-    assert_eq!(invocation.capability.as_str(), LEAVE);
-    assert_eq!(invocation.input, json!({}));
-    assert!(invocation.secret_use.is_none());
-    assert!(claim.binds(&invocation.id));
-    assert_eq!(
-        claim.subjects.name(),
-        &Subject::slack_user(TEAM, who).unwrap()
-    );
-    assert_eq!(claim.agent.as_str(), "reviewer");
-    let scope = claim.scope.as_ref().unwrap();
-    assert_eq!(scope.kind, ChatTransportKind::Slack);
-    assert_eq!(scope.transport.as_str(), TRANSPORT);
-    assert_eq!(
-        scope.conversation.kind,
-        ConversationKind::GroupDirectMessage
-    );
-    assert_eq!(
-        scope.conversation.container.as_deref(),
-        Some(TEAM.to_ascii_lowercase().as_str())
-    );
-    assert_eq!(scope.conversation.id, ROOM);
-    assert_eq!(scope.conversation.thread.as_deref(), Some(root));
-}
-
-#[derive(Clone, Copy)]
-enum Stop {
-    Authorized,
-    Denied,
-    Expired,
-}
-
-async fn pending_room_stop(stop: Stop) {
+#[tokio::test]
+async fn a_pending_group_stop_cannot_cancel_a_reinvitation_after_expiry() {
     let directory = temporary();
     let (_, routes) = room_config(directory.path(), false).await;
-    let socket_path = directory.path().join("broker.sock");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
-    let broker = ResolvedBroker {
-        socket_path,
-        server_uid: crate::current_uid(),
-        frame: FrameLimits::default(),
-        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-    };
-    let models = ModelScript::new([answer("First."), answer("Next."), answer("Same root.")]);
+    let path = directory.path().join("broker.sock");
+    let listener = listen(&path);
+    let models = ModelScript::new([answer("Followed.")]);
     let driver = Arc::new(RecordingDriver::default());
-    let mut running = Arc::into_inner(runner(broker, Arc::clone(&models), 1)).unwrap();
+    let mut running = Arc::into_inner(runner(served_by(path), models, 1)).unwrap();
     let now = SystemTime::now();
     let table = Arc::new(FollowTable::restored(None, Vec::new(), now));
-    let first = native_message(ALICE, FIRST, FIRST, "Start the first turn.");
+    let first = native_message(BOB, FIRST, FIRST, "After a new invitation.");
     let key = routes.routes()[0].follow_key(&first.conversation);
     table.stay_and_write(&key, FollowHome::Memory, now).unwrap();
     let old = invitation(&table, &key);
+    let later = now + Duration::from_secs(25 * 60 * 60);
+    table
+        .stay_and_write(&key, FollowHome::Memory, later)
+        .unwrap();
+    let new = invitation(&table, &key);
+    assert_ne!(old, new);
     running.follow = Some(Arc::clone(&table));
-    let _refusals_full: Vec<_> = std::iter::from_fn(|| running.gate.refusal()).collect();
-    let generation = CurrentGeneration::boot(routes, Arc::new(vec!["stop".to_owned()]));
     let (sender, task) = start_gateway(
         Arc::new(running),
-        generation,
+        CurrentGeneration::boot(routes, Arc::new(vec!["stop".into()])),
         None,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     );
-    // This case tests the denied room leave independently of a speaker stopping explicit work.
-    send(&sender, followed(first, old));
-    let lead = Exchange::accept(&listener).await;
-    assert!(matches!(
-        lead.request.request,
-        BrokerRequest::Capabilities { .. }
-    ));
     send(
         &sender,
-        followed(
-            native_message(BOB, SECOND, SECOND, "From another root."),
-            old,
-        ),
+        followed(native_message(ALICE, STOP, FIRST, "stop"), old),
     );
-    if matches!(stop, Stop::Denied) {
-        send(
-            &sender,
-            followed(
-                native_message(ALICE, NEXT, FIRST, "From the stopping author's root."),
-                old,
-            ),
-        );
-    }
-    let stop_root = match stop {
-        Stop::Authorized => STOP,
-        Stop::Denied | Stop::Expired => FIRST,
-    };
-    send(
-        &sender,
-        followed(native_message(ALICE, STOP, stop_root, "stop"), old),
-    );
-    let leave = Exchange::accept(&listener).await;
-    assert_leave(&leave.request, ALICE, stop_root);
-    lead.answer(listing("alice", vec![capability("cli-probe.upper")]))
+    send(&sender, followed(first, new));
+    Exchange::accept(&listener)
+        .await
+        .answer(listing("bob", vec![capability("cli-probe.upper")]))
         .await;
-    tokio::time::timeout(TIMEOUT, async {
-        while !table.waiting_for_group_stop_for_test(&key) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the other root must wait for the broker's leave decision");
-    assert_eq!(driver.replies(), ["First."]);
-    assert_eq!(models.requests(), 1);
-
-    let (outcome, latest) = match stop {
-        Stop::Authorized => (InvocationOutcome::Succeeded, None),
-        Stop::Denied => (InvocationOutcome::Denied, Some(old)),
-        Stop::Expired => {
-            let later = now + Duration::from_secs(25 * 60 * 60);
-            table
-                .stay_and_write(&key, FollowHome::Memory, later)
-                .unwrap();
-            let new = invitation(&table, &key);
-            assert_ne!(old, new);
-            send(
-                &sender,
-                followed(
-                    native_message(ALICE, NEXT, FIRST, "After a new invitation."),
-                    new,
-                ),
-            );
-            let next = Exchange::accept(&listener).await;
-            assert!(matches!(
-                next.request.request,
-                BrokerRequest::Capabilities { .. }
-            ));
-            leave
-                .answer(ResponseEnvelope::invocation(
-                    record_success(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                ))
-                .await;
-            next.answer(listing("alice", vec![capability("cli-probe.upper")]))
-                .await;
-            finish_gateway(sender, task).await;
-            assert_eq!(invitation(&table, &key), new);
-            assert_eq!(driver.replies(), ["First.", "Next."]);
-            return;
-        }
-    };
-    leave
-        .answer(ResponseEnvelope::invocation(
-            record_result(outcome, None),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ))
-        .await;
-    if let Some(latest) = latest {
-        for who in ["bob", "alice"] {
-            let queued = Exchange::accept(&listener).await;
-            assert!(matches!(
-                queued.request.request,
-                BrokerRequest::Capabilities { .. }
-            ));
-            queued
-                .answer(listing(who, vec![capability("cli-probe.upper")]))
-                .await;
-        }
-        assert_eq!(invitation(&table, &key), latest);
-    }
     finish_gateway(sender, task).await;
-    match stop {
-        Stop::Authorized => {
-            assert_eq!(driver.replies(), ["First."]);
-            assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
-        }
-        Stop::Denied => assert_eq!(driver.replies(), ["First.", "Next.", "Same root."]),
-        Stop::Expired => unreachable!("expiry branch checks the new invitation"),
-    }
-}
-
-#[tokio::test]
-async fn an_authorized_group_stop_precedes_waiting_work_despite_full_refusal_replies() {
-    pending_room_stop(Stop::Authorized).await;
-}
-
-#[tokio::test]
-async fn an_unauthorized_group_stop_releases_the_other_root_and_its_own_root() {
-    pending_room_stop(Stop::Denied).await;
-}
-
-#[tokio::test]
-async fn a_pending_group_stop_cannot_cancel_a_reinvitation_after_expiry() {
-    pending_room_stop(Stop::Expired).await;
+    assert_eq!(invitation(&table, &key), new);
+    assert_eq!(driver.replies(), ["Followed."]);
 }
 
 fn group_event(user: &str, ts: &str, root: Option<&str>, text: &str) -> Value {
@@ -1093,7 +701,7 @@ async fn slack_events(
 }
 
 #[tokio::test]
-async fn a_bare_room_stop_cancels_its_senders_explicit_turn_independently_of_leave() {
+async fn a_bare_room_stop_cancels_its_senders_explicit_turn_with_or_without_an_invitation() {
     for invited in [false, true] {
         let directory = temporary();
         let (_, routes) = room_config(directory.path(), false).await;
@@ -1114,7 +722,6 @@ async fn a_bare_room_stop_cancels_its_senders_explicit_turn_independently_of_lea
                 .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
                 .unwrap();
         }
-        let original = table.ticket(&key, SystemTime::now());
         let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
         running.follow = Some(Arc::clone(&table));
         let crate::session::Admit::Admitted(admission, _, _) = running.gate.admit(
@@ -1148,21 +755,9 @@ async fn a_bare_room_stop_cancels_its_senders_explicit_turn_independently_of_lea
         send(&sender, msg);
         tokio::time::timeout(TIMEOUT, admission.cancellation().cancelled())
             .await
-            .expect("a sender can cancel their explicit turn before the leave decision");
-        if invited {
-            let leave = Exchange::accept(&listener).await;
-            assert_leave(&leave.request, ALICE, FIRST);
-            leave
-                .answer(ResponseEnvelope::invocation(
-                    record_result(InvocationOutcome::Denied, None),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                ))
-                .await;
-        }
+            .expect("a sender can cancel their explicit turn");
         finish_gateway(sender, task).await;
-        assert_eq!(table.ticket(&key, SystemTime::now()), original);
+        assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
         let next = listener.accept();
         tokio::pin!(next);
         assert!(futures_util::poll!(next.as_mut()).is_pending());
@@ -1231,7 +826,7 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(reaction, TransportEvent::FollowLeave { private_thread: true, invitation, conversation, .. }
+        matches!(reaction, TransportEvent::FollowLeave { invitation, conversation, .. }
         if invitation == second && conversation.thread.as_deref() == Some(SECOND))
     );
 }
@@ -1418,7 +1013,6 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
             ),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             listing("bob", vec![capability(LEAVE)]),
-            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],
     );
     invite_restart_stop(
@@ -1431,15 +1025,13 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
         },
     )
     .await;
-    let [invite, stay, followed, stop]: [RequestEnvelope; 4] =
-        broker.recorded().try_into().unwrap();
+    let [invite, stay, followed]: [RequestEnvelope; 3] = broker.recorded().try_into().unwrap();
     assert!(matches!(invite.request, BrokerRequest::Capabilities { .. }));
     assert!(matches!(stay.request, BrokerRequest::Run { word, .. } if word == "follow"));
     assert!(matches!(
         followed.request,
         BrokerRequest::Capabilities { .. }
     ));
-    assert_leave(&stop, BOB, SECOND);
 }
 
 async fn answer_stay(listener: &UnixListener) {
@@ -1477,123 +1069,67 @@ async fn answer_stay(listener: &UnixListener) {
 }
 
 #[tokio::test]
-async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorization_and_storage() {
-    for approved in [true, false] {
-        let dir = temporary();
-        let (config, routes) = room_config(dir.path(), false).await;
-        let (store, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
-        let store = store.unwrap();
-        let table = Arc::new(FollowTable::restored(
-            Some(Arc::clone(&store)),
-            restored.follows,
-            SystemTime::now(),
-        ));
-        let previous = native_message(ALICE, FIRST, FIRST, "Earlier work.");
-        let stop = native_message(ALICE, STOP, FIRST, "stop");
-        let key = routes.routes()[0].follow_key(&stop.conversation);
-        table
-            .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
-            .unwrap();
-        let old = invitation(&table, &key);
-        let socket_path = dir.path().join("broker.sock");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
-        let broker = ResolvedBroker {
-            socket_path,
-            server_uid: crate::current_uid(),
-            frame: FrameLimits::default(),
-            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-        };
-        let driver = Arc::new(RecordingDriver::default());
-        let models = ModelScript::new([script_call("follow stay"), answer("Invited.")]);
-        let mut running = Arc::into_inner(runner(broker, Arc::clone(&models), 2)).unwrap();
-        let jobs = Arc::clone(&running.jobs);
-        running.follow = Some(Arc::clone(&table));
-        let (sender, task) = start_gateway(
-            Arc::new(running),
-            CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()])),
-            None,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        );
-        send(&sender, followed(stop, old));
-        let leave = Exchange::accept(&listener).await;
-        assert_leave(&leave.request, ALICE, FIRST);
-        // The earlier turn starts a job while the broker is deciding its stop.
-        let job = jobs
-            .admit(
-                (
-                    crate::jobs::JobOwner::of(&previous),
-                    previous.received_at.into_std(),
-                ),
-                crate::wake::Anchor::for_job(&previous, &routes.routes()[0]).unwrap(),
-                None,
-                Arc::from("pending job"),
-                &dekopon_test_support::shell_threads(),
-            )
-            .unwrap();
-        send(
-            &sender,
-            native_message(ALICE, NEXT, FIRST, "Please follow again."),
-        );
-        tokio::time::timeout(TIMEOUT, async {
-            while !table.waiting_for_group_stop_for_test(&key) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the later invite is waiting before model or broker access");
-
-        let (locked, ready) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::sync_channel(1);
-        let db = Arc::clone(&store);
-        let blocker = tokio::task::spawn_blocking(move || {
-            let _guard = db.hold_for_test();
-            locked.send(()).unwrap();
-            held.recv_timeout(TIMEOUT).unwrap();
-        });
-        ready.await.unwrap();
-        let outcome = if approved {
-            InvocationOutcome::Succeeded
-        } else {
-            InvocationOutcome::Denied
-        };
-        leave
-            .answer(ResponseEnvelope::invocation(
-                record_result(outcome, None),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ))
-            .await;
-        if approved {
-            tokio::time::timeout(TIMEOUT, async {
-                while !table.writing_for_test() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the old invitation is still being removed from storage");
-            assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
-            assert_eq!(models.requests(), 0);
+async fn an_immediate_same_sender_same_root_reinvite_waits_for_the_stop_to_be_saved() {
+    let dir = temporary();
+    let (config, routes) = room_config(dir.path(), false).await;
+    let (store, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
+    let store = store.unwrap();
+    let table = Arc::new(FollowTable::restored(
+        Some(Arc::clone(&store)),
+        restored.follows,
+        SystemTime::now(),
+    ));
+    let stop = native_message(ALICE, STOP, FIRST, "stop");
+    let key = routes.routes()[0].follow_key(&stop.conversation);
+    table
+        .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+        .unwrap();
+    let old = invitation(&table, &key);
+    let path = dir.path().join("broker.sock");
+    let listener = listen(&path);
+    let driver = Arc::new(RecordingDriver::default());
+    let models = ModelScript::new([script_call("follow stay"), answer("Invited.")]);
+    let mut running = Arc::into_inner(runner(served_by(path), Arc::clone(&models), 2)).unwrap();
+    running.follow = Some(Arc::clone(&table));
+    let (sender, task) = start_gateway(
+        Arc::new(running),
+        CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()])),
+        None,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    );
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::sync_channel(1);
+    let db = Arc::clone(&store);
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _guard = db.hold_for_test();
+        locked.send(()).unwrap();
+        held.recv_timeout(TIMEOUT).unwrap();
+    });
+    ready.await.unwrap();
+    send(&sender, followed(stop, old));
+    send(
+        &sender,
+        native_message(ALICE, NEXT, FIRST, "Please follow again."),
+    );
+    tokio::time::timeout(TIMEOUT, async {
+        while !table.waiting_for_group_stop_for_test(&key) {
+            tokio::task::yield_now().await;
         }
-        release.send(()).unwrap();
-        blocker.await.unwrap();
-        answer_stay(&listener).await;
-        assert!(
-            job.signal.is_cancelled(),
-            "the stopping sender owns the explicit parent"
-        );
-        drop(job);
-        finish_gateway(sender, task).await;
-        assert_eq!(driver.replies(), ["Invited."]);
-        assert_eq!(invitation(&table, &key) != old, approved);
-        drop(table);
-        drop(store);
-        let (_, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
-        assert!(
-            matches!(restored.follows.as_slice(), [(FollowHome::Retained, row)] if row.key == key)
-        );
-    }
+    })
+    .await
+    .expect("the invitation waits while the stop is being saved");
+    assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
+    assert_eq!(models.requests(), 0);
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    answer_stay(&listener).await;
+    finish_gateway(sender, task).await;
+    assert_eq!(driver.replies(), ["Invited."]);
+    assert_ne!(invitation(&table, &key), old);
+    drop(table);
+    drop(store);
+    let (_, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
+    assert!(matches!(restored.follows.as_slice(), [(FollowHome::Retained, row)] if row.key == key));
 }
 
 #[tokio::test]
@@ -1667,20 +1203,7 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         &sender,
         followed(native_message(ALICE, STOP, FIRST, "stop"), old),
     );
-    let leave = Exchange::accept(&listener).await;
-    assert_leave(&leave.request, ALICE, FIRST);
-    leave
-        .answer(ResponseEnvelope::invocation(
-            record_success(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ))
-        .await;
-    tokio::time::timeout(TIMEOUT, table.wait_for_group_stop(&key))
-        .await
-        .expect("the broker's stop decision was applied");
-    assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
+    until_left(&table, &key).await;
     child.answer(probe_listing()).await;
     tokio::time::timeout(TIMEOUT, async {
         while capture
@@ -1695,6 +1218,6 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         }
     })
     .await
-    .expect("approved stop cancelled the baseline probe job");
+    .expect("the stop cancelled the baseline probe job");
     finish_gateway(sender, task).await;
 }

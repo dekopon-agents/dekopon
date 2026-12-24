@@ -738,7 +738,6 @@ impl SlackTransport {
             transport: self.name.clone(),
             conversation,
             invitation,
-            private_thread: posted_in == SlackChannelKind::PrivateChannel,
             received: received.clone(),
         });
         Ok(())

@@ -370,7 +370,6 @@ pub(crate) enum TransportEvent {
         transport: String,
         conversation: Conversation,
         invitation: u64,
-        private_thread: bool,
         received: tracing::Span,
     },
 }

@@ -198,6 +198,15 @@ impl Row {
             && request.place.is(self.anchor.conversation())
     }
 
+    fn stopped(&self) -> StoppedJob {
+        StoppedJob {
+            id: self.id,
+            text: Arc::clone(&self.text),
+            anchor: self.anchor.clone(),
+            history: self.history.clone(),
+        }
+    }
+
     fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
         match self.state {
             RowState::Running { .. } => {
@@ -786,8 +795,14 @@ impl Jobs {
             .collect()
     }
 
-    pub(crate) fn cancel_invitation(&self, key: &str, invitation: u64, stop: &CancelRequest) {
+    pub(crate) fn cancel_invitation(
+        &self,
+        key: &str,
+        invitation: u64,
+        stop: &CancelRequest,
+    ) -> Vec<StoppedJob> {
         let mut table = self.table.lock();
+        let mut stopped = Vec::new();
         for row in &mut table.rows {
             if !row
                 .invitation
@@ -806,8 +821,10 @@ impl Jobs {
                 || std::mem::take(&mut row.ended_by_invitation)
             {
                 tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+                stopped.push(row.stopped());
             }
         }
+        stopped
     }
 
     pub(crate) fn cancel_owner_work(
@@ -822,12 +839,7 @@ impl Jobs {
                 && row.is_stopped_by(request)
                 && row.stop_running(Stop::Cancelled, true)
             {
-                stopped.push(StoppedJob {
-                    id: row.id,
-                    text: Arc::clone(&row.text),
-                    anchor: row.anchor.clone(),
-                    history: row.history.clone(),
-                });
+                stopped.push(row.stopped());
             }
         }
         stopped
@@ -1572,10 +1584,6 @@ impl JobContext {
                 );
             })
             .ok()?;
-        let leg = match &self.invitation {
-            Some(invitation) => leg.with_send_gate(invitation.gate.clone()),
-            None => leg,
-        };
         let leg = match &self.calls {
             Some((calls, route)) => leg.with_call_watch(calls.bound(&identifiers, route, None)),
             None => leg,
@@ -1877,11 +1885,9 @@ impl JobControl for JobContext {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use dekopon_broker_protocol::{
-        Attestation, ChatTransportKind, FrameLimits, SendDecision, SendGate,
-    };
+    use dekopon_broker_protocol::{Attestation, ChatTransportKind, FrameLimits};
     use dekopon_core::InvocationId;
     use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandProposal, Streams};
     use opentelemetry::trace::TracerProvider as _;
@@ -2028,13 +2034,6 @@ pub(crate) mod tests {
                 key: "follow".to_owned(),
                 id: 1,
                 signal,
-                gate: SendGate::new(
-                    Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
-                        "room.writes",
-                        (),
-                    )),
-                    || SendDecision::Admit,
-                ),
             };
             let job = Self::start(quiet(), |context| context.with_invitation(Some(invitation)));
             let job = job.await;
@@ -2156,33 +2155,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_jobs_call_registers_the_jobs_claim_and_its_invitation_gate() {
-        let admitted = Arc::new(AtomicUsize::new(0));
-        let gate = {
-            let admitted = Arc::clone(&admitted);
-            SendGate::new(
-                Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
-                    "room.writes",
-                    (),
-                )),
-                move || {
-                    admitted.fetch_add(1, Ordering::SeqCst);
-                    SendDecision::Admit
-                },
-            )
-        };
-        let invitation = crate::follow::RunningInvitation {
-            key: "follow".to_owned(),
-            id: 1,
-            signal: CancelSignal::never(),
-            gate,
-        };
-        let job = Job::start(quiet(), |context| {
-            context
-                .with_invitation(Some(invitation))
-                .with_participant(Some("p2"))
-        })
-        .await;
+    async fn a_jobs_call_registers_the_jobs_claim() {
+        let job = Job::start(quiet(), |context| context.with_participant(Some("p2"))).await;
         let (attestation, invocation) = job.run();
         let parent = job.parent(&attestation, &invocation);
 
@@ -2199,14 +2173,12 @@ pub(crate) mod tests {
                 timestamp: "1700000000.000200".to_owned(),
             })
         );
-        assert_eq!(admitted.load(Ordering::SeqCst), 1);
         let answer = job
             .fixture
             .children
             .run(Arc::clone(&parent), "local-qwen", task("[probe]"))
             .await;
         assert_eq!(answer.unwrap(), "child answer");
-        assert_eq!(admitted.load(Ordering::SeqCst), 2);
         job.stop().await;
     }
 
