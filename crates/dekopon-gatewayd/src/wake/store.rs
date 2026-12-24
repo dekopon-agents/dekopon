@@ -40,12 +40,24 @@ impl RepeatRow {
     fn every(&self) -> Duration {
         Duration::from_secs(self.every_seconds.get().into())
     }
+
+    fn next_after(&self, due: SystemTime, now: SystemTime) -> SystemTime {
+        let Ok(late) = now.duration_since(due) else {
+            return due;
+        };
+        let into = Duration::new(
+            late.as_secs() % u64::from(self.every_seconds.get()),
+            late.subsec_nanos(),
+        );
+        now + (self.every() - into)
+    }
 }
 
 pub(crate) enum Schedule {
     Repeat {
         probe: Option<Probe>,
         every_seconds: NonZeroU32,
+        first: Option<Duration>,
     },
     Once {
         after: Duration,
@@ -187,6 +199,7 @@ impl Wake {
         WakeSummary {
             id: self.id,
             note: self.note.clone(),
+            due_at: self.next_at,
             due_in: until(self.next_at),
             watch: match &self.kind {
                 WakeKind::Once | WakeKind::Subscription { .. } => None,
@@ -213,10 +226,9 @@ impl Wake {
     fn origin(&self, pending: &Pending) -> WakeOrigin {
         match &self.kind {
             WakeKind::Subscription { target } => WakeOrigin::Subscription(target.clone()),
-            WakeKind::Repeat(repeat) => match repeat.check.as_ref().map(|check| check.state) {
-                Some(CheckState::Ready) => WakeOrigin::Repeat,
-                Some(CheckState::Failed) | None => WakeOrigin::Scheduled,
-            },
+            WakeKind::Repeat(repeat) => {
+                WakeOrigin::Repeat(repeat.check.as_ref().map(|check| check.state))
+            }
             WakeKind::Watch { .. } if self.is_digest() => {
                 WakeOrigin::Digest(pending.delivery.digest_check)
             }
@@ -428,7 +440,7 @@ impl Fired {
                 "[gateway: daily space digest] Verify the waiting items through granted reads. Post one concise threaded digest of stale PRs, unanswered review requests and unassigned issues only if nonempty and changed. Write GitHub logins as plain text so nobody gets pinged. Otherwise call decline_chat_reply, including after read work. This turn runs as the space alone.\n{}",
                 self.text
             ),
-            WakeOrigin::Scheduled | WakeOrigin::Repeat => self.text,
+            WakeOrigin::Scheduled | WakeOrigin::Repeat(_) => self.text,
         };
         self.anchor.inbound(self.id, text, self.notice, self.origin)
     }
@@ -587,7 +599,7 @@ impl Tick {
                     }
                     WakeOrigin::Digest(CheckState::Ready)
                     | WakeOrigin::Scheduled
-                    | WakeOrigin::Repeat
+                    | WakeOrigin::Repeat(_)
                     | WakeOrigin::Subscription(_) => {
                         record_digest(self.id, WakeOperation::Fired, None);
                     }
@@ -990,6 +1002,7 @@ impl WakeStore {
             Schedule::Repeat {
                 probe,
                 every_seconds,
+                first,
             } => {
                 self.check_repeat(&anchor, every_seconds)?;
                 let repeat = RepeatRow {
@@ -1000,7 +1013,10 @@ impl WakeStore {
                         prev: probe.prev,
                     }),
                 };
-                (now + repeat.every(), WakeKind::Repeat(repeat))
+                (
+                    now + first.unwrap_or(repeat.every()),
+                    WakeKind::Repeat(repeat),
+                )
             }
             Schedule::Once { after } => (now + after, WakeKind::Once),
             Schedule::Watch {
@@ -1189,7 +1205,7 @@ impl WakeStore {
                     match &wake.kind {
                         WakeKind::Subscription { .. } => false,
                         WakeKind::Repeat(repeat) => {
-                            wake.next_at = now + repeat.every();
+                            wake.next_at = repeat.next_after(wake.next_at, now);
                             if let Some(check) = &repeat.check {
                                 ticks.push(Tick {
                                     id: wake.id,
@@ -1255,29 +1271,46 @@ impl WakeStore {
         &self,
         ticket: DeliveryTicket,
         disposition: DeliveryDisposition,
-    ) -> Result<(), StoreFailed> {
+    ) -> Result<Option<String>, StoreFailed> {
         let (conversation, delivered) = ticket.settled();
-        let done = match disposition {
-            DeliveryDisposition::Handled | DeliveryDisposition::Orphaned => true,
-            DeliveryDisposition::Rejected => false,
+        let now = SystemTime::now();
+        let lost = match disposition {
+            DeliveryDisposition::Handled => None,
+            DeliveryDisposition::Orphaned => Some("its agent no longer answers here"),
+            DeliveryDisposition::Refused => {
+                Some("the person or channel it ran for no longer has access here")
+            }
+            DeliveryDisposition::Rejected => {
+                self.reoffer(delivered, now);
+                return Ok(None);
+            }
         };
-        if !done {
-            self.reoffer(delivered, SystemTime::now());
-            return Ok(());
-        }
         match delivered {
-            Delivered::Wake(id) => self.mutate(
-                |_| WakeOperation::Fired,
-                |wakes| {
-                    if let Some(index) = wakes.iter().position(|wake| wake.id == id) {
+            Delivered::Wake(id) => {
+                let removed = self.mutate(
+                    |_| WakeOperation::Fired,
+                    |wakes| {
+                        let index = wakes.iter().position(|wake| wake.id == id)?;
                         if wakes[index].removed_once_delivered() {
                             wakes.remove(index);
-                        } else {
-                            wakes[index].pending = None;
+                            return None;
                         }
-                    }
-                },
-            ),
+                        let wake = &mut wakes[index];
+                        wake.pending = None;
+                        if let WakeKind::Repeat(repeat) = &wake.kind {
+                            if let Some(reason) = lost {
+                                return Some((wakes.remove(index).note, reason));
+                            }
+                            wake.next_at = repeat.next_after(wake.next_at, now);
+                        }
+                        None
+                    },
+                )?;
+                Ok(removed.map(|(note, reason)| {
+                    tracing::info!(event = "gateway_wake_removed", wake.id = %id, reason, "gateway.wake.removed");
+                    format!("I removed repeating wake {id}, because {reason}. Its note was:\n{note}")
+                }))
+            }
             Delivered::Job(id) => {
                 let mut state = self.state.lock();
                 let durable = state
@@ -1290,7 +1323,7 @@ impl WakeStore {
                 state
                     .jobs
                     .retain(|job| !(job.row.id == id && job.key == conversation));
-                Ok(())
+                Ok(None)
             }
         }
     }

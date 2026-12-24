@@ -1,7 +1,8 @@
 use dekopon_process::{CallBudget, Limits, TreeContext};
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandProposal, Questions, Streams};
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use time::macros::datetime;
 
 use super::{
     DECLINE_AFTER_WORK_RESULT, Item, Mutex, ReplyDisposition, ScriptedModel, SessionInputs, answer,
@@ -61,8 +62,9 @@ impl WakeRegistrar for Chat {
     }
 
     fn schedule(&self, request: WakeRequest, _: &TreeContext) -> Result<WakeSummary, WakeRefusal> {
+        let now = SystemTime::from(datetime!(2026-12-23 03:00 UTC));
         let (note, after) = match request {
-            WakeRequest::Once { note, after } => (note, after),
+            WakeRequest::Once { note, when } => (note, when.delay(now)?),
             WakeRequest::Repeat { .. } | WakeRequest::Watch { .. } | WakeRequest::Digest { .. } => {
                 panic!("only a one-shot wake should reach the registrar");
             }
@@ -74,6 +76,7 @@ impl WakeRegistrar for Chat {
         let summary = WakeSummary {
             id: WakeId(1),
             note,
+            due_at: now + after,
             due_in: after,
             watch: None,
         };
@@ -219,6 +222,53 @@ fn invalid_arguments_never_reach_the_broker() {
     }
     assert!(runtime.invoker.invoked.lock().is_empty());
     assert!(runtime.invoker.questions.take().is_none());
+}
+
+#[test]
+fn a_clock_time_is_confirmed_and_listed_in_utc_beside_how_long_it_is() {
+    use super::ScriptRuntime as _;
+    for when in [
+        "2026-12-24T09:00-0500",
+        "2026-12-24T09:00-05:00",
+        "2026-12-24T14:00Z",
+        "2026-12-24T19:45:00+05:45",
+        "'in 35h'",
+    ] {
+        let script = format!("wake at {when} 'Post the standup.'; wake list");
+        let output = runtime().run_script(&script, None).output;
+        let shown = "wake 1: due 2026-12-24T14:00:00Z, in 1day 11h\nnote: Post the standup.";
+        assert_eq!(output, format!("Scheduled.\n{shown}\n{shown}"), "{when}");
+    }
+}
+
+#[test]
+fn a_time_or_duration_that_could_be_misread_is_refused_with_what_to_type() {
+    use super::ScriptRuntime as _;
+    let letters = "end a duration in s, m, h or d, such as 30s, 5m, 2h or 1d";
+    let delay = "end a delay in s, m, h or d, such as 'in 2h', or give a date, time";
+    let offset = "give a date, time and UTC offset, such as 2026-12-24T09:00-05:00";
+    let past = "that time was 13h ago; give one still to come";
+    for (script, expected) in [
+        ("wake at 9 note", delay),
+        ("wake at 0900 note", delay),
+        ("wake every 9 note", letters),
+        ("wake when 'exit 1' --every 9 --for 1h note", letters),
+        ("wake at 09:00 note", offset),
+        ("wake at 2026-12-24 note", offset),
+        ("wake at 2026-12-24T09:00 note", offset),
+        ("wake every 1d note --from 2026-12-24T09:00", offset),
+        ("wake at 2026-12-22T09:00-05:00 note", past),
+    ] {
+        let runtime = runtime();
+        let result = runtime.run_script(script, None);
+        assert_ne!(result.exit_code, dekopon_process::ExitCode::SUCCESS);
+        assert!(result.output.contains(expected), "{script}: {result:?}");
+        assert!(
+            result.output.contains("wake --help"),
+            "{script}: {result:?}"
+        );
+        assert!(runtime.invoker.list().is_empty());
+    }
 }
 
 #[test]

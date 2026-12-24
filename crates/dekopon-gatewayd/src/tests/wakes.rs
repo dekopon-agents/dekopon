@@ -1424,6 +1424,7 @@ fn a_repeat_wakes_again_for_the_same_finding_only_after_it_clears() {
             now,
             Schedule::Repeat {
                 every_seconds: 60.try_into().unwrap(),
+                first: None,
                 probe: Some(probe),
             },
         )
@@ -1519,6 +1520,7 @@ fn repeats_require_durable_storage_and_respect_the_minimum_interval_and_whatsapp
             SystemTime::now(),
             Schedule::Repeat {
                 every_seconds: seconds.try_into().unwrap(),
+                first: None,
                 probe: None,
             },
         )
@@ -1563,6 +1565,7 @@ fn a_space_reminder_survives_long_downtime_and_retries_only_the_pending_delivery
             now - Duration::from_secs(31 * 86400),
             Schedule::Repeat {
                 every_seconds: 60.try_into().unwrap(),
+                first: None,
                 probe: None,
             },
         )
@@ -1594,9 +1597,249 @@ fn a_space_reminder_survives_long_downtime_and_retries_only_the_pending_delivery
                 .is_empty()
         );
     }
-    assert_eq!(at, now + every * 2);
+    let kept = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let kept = std::time::UNIX_EPOCH + Duration::from_millis(kept.as_millis().try_into().unwrap());
+    assert_eq!(at, kept + every * 2);
     store.cancel_for(&space, Some(&space), id).unwrap();
     assert!(store.next_at().is_none());
+}
+
+const DAY: Duration = Duration::from_secs(86400);
+
+fn daily(store: &WakeStore, anchor: Anchor, now: SystemTime, first: Duration) -> WakeId {
+    store
+        .register(
+            anchor,
+            "stretch".into(),
+            now,
+            Schedule::Repeat {
+                every_seconds: 86400.try_into().unwrap(),
+                first: Some(first),
+                probe: None,
+            },
+        )
+        .unwrap()
+        .id
+}
+
+#[test]
+fn a_daily_repeat_keeps_its_hour_however_late_it_is_picked_up_or_delivered() {
+    let nine = std::time::UNIX_EPOCH + DAY * 20_000 + Duration::from_secs(9 * 3600);
+    let late = Duration::from_secs(600);
+    for (picked_up, next) in [
+        (nine, nine + DAY),
+        (nine + late, nine + DAY),
+        (nine + DAY * 3 + late, nine + DAY * 4),
+    ] {
+        let directory = temporary();
+        daily(&wake_store(directory.path()), anchor(), nine - late, late);
+        let store = wake_store(directory.path());
+        assert_eq!(store.next_at(), Some(nine));
+        let fired = store.take_due(picked_up).unwrap().fired;
+        assert_eq!(fired.len(), 1);
+        let rows = stored_wakes(&store);
+        assert_eq!(
+            rows[0]["nextAtMs"],
+            serde_json::json!(crate::store::millis(next))
+        );
+        // The delivery settles on today's clock, long after `next` has passed too.
+        for delivery in fired {
+            let removal = delivery
+                .ticket
+                .settle(crate::wake::DeliveryDisposition::Handled)
+                .unwrap();
+            assert_eq!(removal, None);
+        }
+        let ahead = store.next_at().unwrap();
+        let wait = ahead.duration_since(SystemTime::now()).unwrap();
+        assert!(wait <= DAY, "{wait:?}");
+        assert_eq!(ahead.duration_since(nine).unwrap().as_secs() % 86400, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_starts_at_its_clock_time_and_one_past_the_horizon_is_refused() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(directory.path(), vec![probe_listing()]).await;
+    let store = wake_store_with_horizon(directory.path(), DAY);
+    let models = ModelScript::new([
+        script_call("wake at 2999-12-24T09:00-05:00 'too far'"),
+        script_call("wake every 1d 'too far' --from 2999-12-24T09:00-05:00"),
+        script_call(
+            "wake every 1d 'too late' --from 2020-12-24T09:00-05:00; wake every 1d stretch --from 'in 2h'",
+        ),
+        answer("Set."),
+    ]);
+    let before = SystemTime::now();
+    run_session(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        slack_message("every day"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    let too_far = format!(
+        "Not done: {}\nSee wake --help.\n[exit code: 1]",
+        WakeRefusal::Horizon { maximum: DAY }
+    );
+    assert_eq!(tool_message(&models, 1), too_far);
+    assert_eq!(tool_message(&models, 2), too_far);
+    let set = tool_message(&models, 3);
+    assert!(set.contains("give one still to come"), "{set}");
+    assert!(set.contains("Z, in 2h\nnote: stretch\nrepeats every 86400"));
+    let rows = stored_wakes(&store);
+    assert_eq!(rows.len(), 1);
+    let first = rows[0]["nextAtMs"].as_u64().unwrap() - crate::store::millis(before);
+    assert!((7_200_000..7_260_000).contains(&first), "{first}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeat_goes_with_one_message_only_when_its_person_or_channel_lost_access() {
+    use dekopon_broker_protocol::{ERROR_UNAUTHENTICATED, SessionRefusal};
+    let denied = SessionRefusal::AgentDenied {
+        principal: "alice".parse().unwrap(),
+    };
+    let nothing_granted = ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new());
+    for (response, removed) in [
+        (
+            Some(ResponseEnvelope::session_refused(
+                &SessionRefusal::UnmappedSubject,
+            )),
+            true,
+        ),
+        (Some(ResponseEnvelope::session_refused(&denied)), true),
+        (Some(nothing_granted), true),
+        (
+            Some(ResponseEnvelope::session_refused(&SessionRefusal::Other)),
+            false,
+        ),
+        (
+            Some(ResponseEnvelope::error(ERROR_UNAUTHENTICATED, "refused")),
+            false,
+        ),
+        (Some(probe_listing()), false),
+        (None, false),
+    ] {
+        let mut group = slack_message("group");
+        group.conversation.kind = dekopon_broker_protocol::ConversationKind::GroupDirectMessage;
+        let group = Anchor::from_inbound(&group, &journal_route()).unwrap();
+        for anchor in [anchor(), group, subscriptions::subscription_anchor()] {
+            let directory = temporary();
+            let broker = match &response {
+                Some(response) => {
+                    stub_broker(directory.path(), vec![response.clone()])
+                        .await
+                        .0
+                }
+                None => ResolvedBroker {
+                    socket_path: directory.path().join("absent.sock"),
+                    server_uid: crate::current_uid(),
+                    frame: FrameLimits::default(),
+                },
+            };
+            let store = wake_store(directory.path());
+            let id = daily(&store, anchor, SystemTime::now(), Duration::ZERO);
+            let delivery = store
+                .take_due(SystemTime::now())
+                .unwrap()
+                .fired
+                .pop()
+                .unwrap();
+            let driver = Arc::new(RecordingDriver::default());
+            crate::session::run_session_resolving(
+                runner_with_wakes(broker, ModelScript::forbidden(), &store),
+                journal_route(),
+                delivery.fired.into_inbound(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                (String::new(), None, Some(delivery.ticket)),
+                |_, _| None,
+            )
+            .await;
+            let told = format!(
+                "I removed repeating wake {id}, because the person or channel it ran for no longer has access here. Its note was:\nstretch"
+            );
+            if removed {
+                assert_eq!(driver.replies(), [told], "{response:?}");
+            } else {
+                assert!(!driver.replies().contains(&told), "{response:?}");
+            }
+            drop(store);
+            assert_eq!(
+                stored_wakes(&wake_store(directory.path())).is_empty(),
+                removed,
+                "{response:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_repeat_cancelled_before_its_refusal_settles_has_nothing_to_report() {
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let id = daily(&store, anchor(), SystemTime::now(), Duration::ZERO);
+    let delivery = store
+        .take_due(SystemTime::now())
+        .unwrap()
+        .fired
+        .pop()
+        .unwrap();
+    store.cancel(anchor().subject(), id).unwrap();
+    let removal = delivery
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Refused)
+        .unwrap();
+    assert_eq!(removal, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_whose_agent_was_removed_is_reported_once_and_gone_after_a_restart() {
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let id = daily(&store, anchor(), SystemTime::now(), Duration::ZERO);
+    let driver = Arc::new(RecordingDriver::default());
+    let drivers: BTreeMap<String, Arc<dyn ChatDriver>> =
+        BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
+    let broker = ResolvedBroker {
+        socket_path: directory.path().join("absent.sock"),
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+    };
+    let (_sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(crate::serve(
+        runner_with_wakes(broker, ModelScript::forbidden(), &store),
+        Arc::new(crate::routes::RoutingTable::default()),
+        Arc::new(BTreeMap::new()),
+        Arc::new(drivers),
+        Arc::new(Vec::new()),
+        receiver,
+        async move {
+            shutdown_rx.await.expect("shutdown signal");
+        },
+        Duration::from_secs(1),
+        crate::collection::Collector::new(&[], 4),
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while driver.replies().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the chat hears that the repeat is gone");
+    shutdown_tx.send(()).expect("serving shutdown receiver");
+    assert!(matches!(
+        serving.await.expect("serving joins"),
+        crate::ServeOutcome::Shutdown
+    ));
+    assert_eq!(
+        driver.replies(),
+        [format!(
+            "I removed repeating wake {id}, because its agent no longer answers here. Its note was:\nstretch"
+        )]
+    );
+    drop(store);
+    assert!(stored_wakes(&wake_store(directory.path())).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1624,6 +1867,7 @@ async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
             now,
             Schedule::Repeat {
                 every_seconds: 60.try_into().unwrap(),
+                first: None,
                 probe: Some(Probe::scripted_for_test("echo recovered")),
             },
         )
@@ -1644,7 +1888,7 @@ async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
     let inbound = delivery.fired.into_inbound();
     assert_eq!(
         inbound.message_id.wake_origin(),
-        Some(&WakeOrigin::Scheduled)
+        Some(&WakeOrigin::Repeat(Some(crate::store::CheckState::Failed)))
     );
     assert!(inbound.text.contains("exit 2") && inbound.text.contains("read failed"));
     let mut bound = wake_route();
@@ -1682,7 +1926,10 @@ async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
         panic!("next finding")
     };
     let inbound = hit.fired.into_inbound();
-    assert_eq!(inbound.message_id.wake_origin(), Some(&WakeOrigin::Repeat));
+    assert_eq!(
+        inbound.message_id.wake_origin(),
+        Some(&WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)))
+    );
     assert_eq!(inbound.subject.name(), space.subject());
     assert!(inbound.text.contains("recovered"));
     hit.ticket.settle(DeliveryDisposition::Handled).unwrap();

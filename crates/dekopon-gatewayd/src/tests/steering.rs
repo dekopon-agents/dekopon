@@ -755,7 +755,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     check.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
-        origin: crate::wake::WakeOrigin::Repeat,
+        origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
     };
     let Admit::Admitted(active, ..) = admit(&gate, &route, check) else {
         panic!("check admitted")
@@ -838,7 +838,7 @@ fn a_check_shares_its_turn_with_nothing() {
         check.message_id = MessageId::Wake {
             id: dekopon_agent::wake::WakeId(id),
             notice: String::new(),
-            origin: crate::wake::WakeOrigin::Repeat,
+            origin: crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
         };
         assert!(matches!(admit(&gate, &route, check), Admit::Queued));
     }

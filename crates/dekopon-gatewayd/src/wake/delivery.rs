@@ -48,6 +48,7 @@ pub(crate) struct JobNotice {
 pub(crate) enum DeliveryDisposition {
     Handled,
     Orphaned,
+    Refused,
     Rejected,
 }
 
@@ -87,10 +88,13 @@ impl DeliveryTicket {
         (self.conversation.clone(), self.delivered)
     }
 
-    pub(crate) fn settle(mut self, disposition: DeliveryDisposition) -> Result<(), StoreFailed> {
+    pub(crate) fn settle(
+        mut self,
+        disposition: DeliveryDisposition,
+    ) -> Result<Option<String>, StoreFailed> {
         match self.store.take() {
             Some(store) => store.settle(self, disposition),
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 }
@@ -109,9 +113,15 @@ impl Dispositions {
         self
     }
 
-    pub(crate) async fn settle(&mut self, disposition: DeliveryDisposition) {
+    pub(crate) async fn settle(&mut self, disposition: DeliveryDisposition) -> Vec<String> {
+        let mut removals = Vec::new();
         for ticket in self.deliveries.drain(..) {
-            drop(dekopon_concurrency::offload(move || ticket.settle(disposition)).await);
+            if let Ok(Ok(Some(removal))) =
+                dekopon_concurrency::offload(move || ticket.settle(disposition)).await
+            {
+                removals.push(removal);
+            }
         }
+        removals
     }
 }
