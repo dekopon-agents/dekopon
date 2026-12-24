@@ -80,7 +80,6 @@ impl fmt::Debug for AssetRef {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
-    deny_unknown_fields,
     tag = "kind",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
@@ -122,10 +121,21 @@ pub(crate) enum AssetSourceRef {
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Derived {
+    #[serde(deserialize_with = "StoredDerivation::deserialize")]
     derivation: Derivation,
     source_sha256: String,
+}
+
+// `Derivation` refuses unknown fields because it is part of the broker's frames; a journal may have
+// come from a newer release.
+#[derive(Deserialize)]
+#[serde(remote = "Derivation", rename_all = "camelCase")]
+struct StoredDerivation {
+    source: u64,
+    key: String,
+    stdout: String,
 }
 
 impl AssetSourceRef {
