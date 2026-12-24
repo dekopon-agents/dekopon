@@ -42,8 +42,10 @@ pub(super) enum State {
         timestamp: String,
         task: Box<Pending>,
     },
-    // Stopped while a post or an edit was on its way: whoever sent it, or the next press, edits the message.
+    // Stopped while its post was on its way or unconfirmed: whoever sent it, or the next press, edits the message.
     Stopped,
+    // Stopped while its choice was on its way: only `show_answer` may close it, or the choice's turn would start.
+    AnswerStopped,
     Closed,
 }
 
@@ -327,6 +329,7 @@ impl SlackReplier {
                             | State::Unconfirmed(_)
                             | State::Answering { .. }
                             | State::Stopped
+                            | State::AnswerStopped
                             | State::Closed => state,
                         };
                         questions.insert(key, kept);
@@ -344,6 +347,7 @@ impl SlackReplier {
                     | State::Unconfirmed(_)
                     | State::Answering { .. }
                     | State::Stopped
+                    | State::AnswerStopped
                     | State::Closed,
                 )
                 | None => {
@@ -371,7 +375,7 @@ impl SlackReplier {
                 | State::Open { task, .. }
                 | State::Answering { task, .. }
                 | State::Unconfirmed(task) => task,
-                State::Stopped | State::Closed => continue,
+                State::Stopped | State::AnswerStopped | State::Closed => continue,
             };
             if !request.is_from(&task.subject, &task.conversation)
                 || !scope.includes(task.received, false)
@@ -392,8 +396,9 @@ impl SlackReplier {
                     stop.cancel();
                     State::Stopped
                 }
-                State::Unconfirmed(_) | State::Answering { .. } => State::Stopped,
-                State::Stopped | State::Closed => continue,
+                State::Unconfirmed(_) => State::Stopped,
+                State::Answering { .. } => State::AnswerStopped,
+                State::Stopped | State::AnswerStopped | State::Closed => continue,
             };
         }
         (closed_now, edits)
@@ -411,7 +416,12 @@ impl SlackReplier {
                     *timestamp == press.timestamp && press.answers(task)
                 }
                 Some(State::Unconfirmed(task)) => press.answers(task),
-                Some(State::Posting { .. } | State::Answering { .. } | State::Closed) => false,
+                Some(
+                    State::Posting { .. }
+                    | State::Answering { .. }
+                    | State::AnswerStopped
+                    | State::Closed,
+                ) => false,
                 Some(State::Stopped) | None => true,
             };
             if !takes {
@@ -428,9 +438,13 @@ impl SlackReplier {
                         message: None,
                     });
                 }
-                Some(State::Posting { .. } | State::Answering { .. } | State::Closed) | None => {
-                    None
-                }
+                Some(
+                    State::Posting { .. }
+                    | State::Answering { .. }
+                    | State::AnswerStopped
+                    | State::Closed,
+                )
+                | None => None,
             }
         };
         let task = match known {
@@ -541,14 +555,14 @@ impl SlackReplier {
         edit: &Value,
         message: InboundMessage,
     ) -> Option<InboundMessage> {
-        let refused = self
-            .edit_question(edit)
-            .await
-            .is_err_and(|error| still_open(&error));
+        let refused = match self.edit_question(edit).await {
+            Edited::Refused => true,
+            Edited::MayShow => false,
+        };
         let stopped = {
             let mut questions = self.questions.lock();
             match (questions.take(&key), refused) {
-                (Some(State::Stopped), _) => {
+                (Some(State::Stopped | State::AnswerStopped), _) => {
                     questions.insert(key, State::Closed);
                     true
                 }
@@ -592,37 +606,60 @@ impl SlackReplier {
 
     pub(crate) async fn close_question(&self, edit: Value) {
         // `edit_question` has already reported why the edit failed.
-        drop(self.edit_question(&edit).await);
+        self.edit_question(&edit).await;
     }
 
-    async fn edit_question(&self, edit: &Value) -> Result<(), TransportError> {
+    async fn edit_question(&self, edit: &Value) -> Edited {
         const METHOD: &str = "chat.update";
-        let mut edited = self.change_message(METHOD, edit).await;
-        if edited.as_ref().is_err_and(worth_a_second_try) {
+        let mut throttled = false;
+        let mut lost = false;
+        let error = loop {
+            let Err(error) = self.change_message(METHOD, edit).await else {
+                return Edited::MayShow;
+            };
+            if unconfirmed(&error) {
+                if std::mem::replace(&mut lost, true) {
+                    break error;
+                }
+                dekopon_core::warn_event!(
+                    event: "slack_question_edit_retried",
+                    class: error.category(),
+                    error: &error
+                );
+            } else if !worth_a_second_try(&error) || std::mem::replace(&mut throttled, true) {
+                break error;
+            }
             while let Some(until) = self.pauses.until(METHOD) {
                 tokio::time::sleep_until(until).await;
             }
-            edited = self.change_message(METHOD, edit).await;
+        };
+        dekopon_core::warn_event!(
+            event: "slack_question_edit_failed",
+            class: error.category(),
+            error: &error
+        );
+        // One lost try may have taken the buttons away, whatever Slack said to the others.
+        if lost || already_gone(&error) {
+            Edited::MayShow
+        } else {
+            Edited::Refused
         }
-        edited.map(drop).inspect_err(|error| {
-            dekopon_core::warn_event!(
-                event: "slack_question_edit_failed",
-                class: error.category(),
-                error: error
-            );
-        })
     }
 }
 
-fn still_open(error: &TransportError) -> bool {
-    !already_gone(error)
-        && !matches!(
-            error,
-            TransportError::Undelivered {
-                fate: PostFate::Unconfirmed,
-                ..
-            }
-        )
+enum Edited {
+    MayShow,
+    Refused,
+}
+
+fn unconfirmed(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Undelivered {
+            fate: PostFate::Unconfirmed,
+            ..
+        }
+    )
 }
 
 pub(crate) struct Resolution {

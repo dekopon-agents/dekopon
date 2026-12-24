@@ -213,7 +213,6 @@ async fn a_press_after_a_restart_goes_on_in_the_history_that_holds_the_request()
                     vec![capability("cli-probe.upper")],
                     Vec::new(),
                     BTreeMap::new(),
-                    None,
                     Some("alice".parse().unwrap()),
                 )
             };
@@ -431,6 +430,7 @@ enum Edit {
     Refused(&'static str),
     Throttled { seconds: u8 },
     Lost,
+    Unanswered,
 }
 
 impl Edit {
@@ -444,6 +444,7 @@ impl Edit {
                 json!({"ok": false, "error": "ratelimited"}),
             ),
             Self::Lost => ("503 Service Unavailable", None, json!({"ok": false})),
+            Self::Unanswered => return Vec::new(),
         };
         let retry = retry.map_or_else(String::new, |seconds| format!("Retry-After: {seconds}\r\n"));
         let body = body.to_string();
@@ -460,6 +461,8 @@ struct Answering {
     routes: Arc<RoutingTable>,
     models: Arc<ModelScript>,
     question: Value,
+    // The question's message as Slack holds it: an edit changes it only when Slack takes the edit.
+    message: Arc<Mutex<Value>>,
     // Each edit's text, and how many model calls had been made when it arrived.
     edits: Arc<Mutex<Vec<(String, usize)>>>,
     journal: tempfile::TempDir,
@@ -474,7 +477,6 @@ impl Answering {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("alice".parse().unwrap()),
         );
         let (broker, _) = stub_broker(directory.path(), vec![grant.clone(), grant]).await;
@@ -484,6 +486,7 @@ impl Answering {
             broker,
             routes: Arc::new(any_chat("reviewer").await),
             models,
+            message: Arc::new(Mutex::new(question.clone())),
             question,
             edits: Arc::default(),
             journal,
@@ -492,10 +495,13 @@ impl Answering {
     }
 
     async fn started_gateway(&self, presses: usize, edits: &[Edit]) -> SlackTransport {
-        let frames = vec![press_frame("U1", &self.question, 1); presses];
+        let mut frame = press_frame("U1", &self.question, 1);
+        frame["payload"]["message"] = self.message.lock().clone();
+        let frames = vec![frame; presses];
         let slack = slack_handler(vec![spawn_socket_mock(frames).url]);
         let left = Mutex::new(VecDeque::from(edits.to_vec()));
         let (seen, models) = (Arc::clone(&self.edits), Arc::clone(&self.models));
+        let message = Arc::clone(&self.message);
         let base = serve_http(move |path, _, body| {
             if path != "/api/chat.update" {
                 let body = slack(path, body).to_string();
@@ -508,14 +514,27 @@ impl Answering {
             let edit: Value = serde_json::from_str(body).unwrap();
             let text = edit["text"].as_str().unwrap().to_owned();
             seen.lock().push((text, models.requests()));
-            left.lock().pop_front().unwrap_or(Edit::Shown).response()
+            let answer = left.lock().pop_front().unwrap_or(Edit::Shown);
+            if matches!(answer, Edit::Shown) {
+                message.lock()["blocks"] = edit["blocks"].clone();
+            }
+            answer.response()
         });
         let mut transport = super::slack(&base);
         transport.connect().await.unwrap();
         transport
     }
 
-    async fn press(&self, transport: &mut SlackTransport, stop_after_edits: Option<usize>) {
+    async fn press(&self, transport: &mut SlackTransport) {
+        self.press_and_stop(transport, None).await;
+    }
+
+    // A stop comes once that many edits have arrived, and another press right behind it.
+    async fn press_and_stop(
+        &self,
+        transport: &mut SlackTransport,
+        stop_after_edits: Option<usize>,
+    ) {
         let press = next_press(transport).await;
         let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 2);
         let serving = serve(
@@ -550,6 +569,10 @@ impl Answering {
                 sender
                     .try_send(TransportEvent::CancelRequested(stop))
                     .unwrap();
+                let again = next_press(transport).await;
+                sender
+                    .try_send(TransportEvent::Question(Box::new(again)))
+                    .unwrap();
             }
             drop(sender);
         };
@@ -576,16 +599,16 @@ async fn a_choice_slack_would_not_show_runs_once_across_a_restart_and_a_new_pres
         let case = format!("{refusal:?}");
         let turn = Answering::new().await;
         let mut first = turn.started_gateway(2, &refusal.repeat(2)).await;
-        turn.press(&mut first, None).await;
+        turn.press(&mut first).await;
         assert_eq!(turn.edits().len(), refusal.len(), "{case}");
-        turn.press(&mut first, None).await;
+        turn.press(&mut first).await;
         assert_eq!(turn.edits().len(), 2 * refusal.len(), "{case}: still open");
         assert_eq!(turn.models.requests(), 0, "{case}: nothing started");
 
         let mut restarted = turn.started_gateway(2, &[]).await;
-        turn.press(&mut restarted, None).await;
+        turn.press(&mut restarted).await;
         assert_eq!(turn.models.requests(), 1, "{case}");
-        turn.press(&mut restarted, None).await;
+        turn.press(&mut restarted).await;
         assert_eq!(turn.models.requests(), 1, "{case}: a second press");
         assert_eq!(turn.edits().len(), 2 * refusal.len() + 1, "{case}");
     }
@@ -597,7 +620,7 @@ async fn a_throttled_choice_waits_and_is_shown_before_its_turn_starts() {
     let mut gateway = turn
         .started_gateway(1, &[Edit::Throttled { seconds: 1 }])
         .await;
-    turn.press(&mut gateway, None).await;
+    turn.press(&mut gateway).await;
     let edits = turn.edits();
     assert_eq!(edits.len(), 2, "{edits:?}");
     for (text, model_calls) in &edits {
@@ -608,36 +631,62 @@ async fn a_throttled_choice_waits_and_is_shown_before_its_turn_starts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_choice_that_may_be_shown_or_has_no_message_left_still_starts_its_turn() {
-    for edit in [Edit::Lost, Edit::Refused("message_not_found")] {
+async fn a_choice_whose_edit_got_no_clear_answer_is_shown_again_and_runs_once_across_a_restart() {
+    for lost in [Edit::Lost, Edit::Unanswered] {
         let turn = Answering::new().await;
-        let mut gateway = turn.started_gateway(1, &[edit]).await;
-        turn.press(&mut gateway, None).await;
-        assert_eq!(turn.edits().len(), 1, "{edit:?}");
-        assert_eq!(turn.models.requests(), 1, "{edit:?}");
+        let mut first = turn.started_gateway(1, &[lost]).await;
+        turn.press(&mut first).await;
+        let edits = turn.edits();
+        assert_eq!(edits.len(), 2, "{lost:?}: {edits:?}");
+        for (text, model_calls) in &edits {
+            assert!(text.ends_with(CHOSEN), "{lost:?}: {edits:?}");
+            assert_eq!(*model_calls, 0, "{lost:?}: {edits:?}");
+        }
+        assert_eq!(turn.models.requests(), 1, "{lost:?}");
+
+        let mut restarted = turn.started_gateway(1, &[]).await;
+        turn.press(&mut restarted).await;
+        assert_eq!(turn.models.requests(), 1, "{lost:?}: after a restart");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_before_the_choice_is_shown_cancels_it() {
-    let turn = Answering::new().await;
-    let mut gateway = turn
-        .started_gateway(
-            1,
-            &[
-                Edit::Throttled { seconds: 1 },
-                Edit::Shown,
-                Edit::Throttled { seconds: 1 },
-            ],
-        )
-        .await;
-    turn.press(&mut gateway, Some(1)).await;
-    assert_eq!(turn.models.requests(), 0);
-    let edits = turn.edits();
-    assert_eq!(
-        edits.len(),
-        4,
-        "the throttled cancel is sent again: {edits:?}"
-    );
-    assert_eq!(edits.last().unwrap().0, "Question cancelled.", "{edits:?}");
+async fn a_choice_that_may_be_shown_or_has_no_message_left_still_starts_its_turn() {
+    const THROTTLED: Edit = Edit::Throttled { seconds: 0 };
+    for tries in [
+        vec![Edit::Refused("message_not_found")],
+        vec![Edit::Lost, Edit::Lost],
+        vec![Edit::Lost, Edit::Refused("cant_update_message")],
+        vec![Edit::Lost, THROTTLED, THROTTLED],
+        vec![THROTTLED, Edit::Lost, Edit::Shown],
+    ] {
+        let turn = Answering::new().await;
+        let mut gateway = turn.started_gateway(1, &tries).await;
+        turn.press(&mut gateway).await;
+        assert_eq!(turn.edits().len(), tries.len(), "{tries:?}");
+        assert_eq!(turn.models.requests(), 1, "{tries:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_choice_is_shown_cancels_it_whatever_is_pressed_next() {
+    const THROTTLED: Edit = Edit::Throttled { seconds: 1 };
+    for (tries, stop_after) in [
+        (vec![THROTTLED, Edit::Shown, THROTTLED], 1),
+        (vec![Edit::Lost, THROTTLED, Edit::Shown], 2),
+    ] {
+        let turn = Answering::new().await;
+        let mut gateway = turn.started_gateway(3, &tries).await;
+        turn.press_and_stop(&mut gateway, Some(stop_after)).await;
+        turn.press(&mut gateway).await;
+        assert_eq!(turn.models.requests(), 0, "{tries:?}");
+        let edits = turn.edits();
+        assert_eq!(edits.len(), 4, "{tries:?}: {edits:?}");
+        assert_eq!(edits[3].0, "Question cancelled.", "{tries:?}: {edits:?}");
+        let message = turn.message.lock().clone();
+        assert_eq!(
+            message["blocks"][0]["text"]["text"], "Question cancelled.",
+            "{tries:?}"
+        );
+    }
 }
