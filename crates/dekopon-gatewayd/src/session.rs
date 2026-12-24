@@ -11,9 +11,10 @@ use dekopon_agent::{
     attachment::{AssetDeliveryDisposition, ChatAssetInputs, ReplyAttachments},
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
-        ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Listener, MemoryFact,
-        MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition, ReviewProgress,
-        Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, run_prompt_session,
+        ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Limit, Listener,
+        MemoryFact, MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition,
+        ReviewProgress, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under,
+        run_prompt_session,
     },
 };
 use dekopon_broker_protocol::{
@@ -29,7 +30,7 @@ use dekopon_model::{
     blocking::BlockingModel,
     codex::CodexClient,
     inference::ModelClient,
-    model::{ChatModel, CompletionOptions, SessionConversation},
+    model::{ChatModel, CompletionOptions, LiveText, SessionConversation},
     openai::OpenAiClient,
 };
 use dekopon_process::{
@@ -1261,6 +1262,18 @@ impl SessionGate {
         self.take(key, cancellation, participants::DrainMode::SealOrTake)
     }
 
+    pub(crate) fn hold_interrupts(&self, key: &AdmissionKey, cancellation: &SessionCancellation) {
+        if let Some(Holder::Session(mailbox)) = self.in_flight.lock().get_mut(key)
+            && let Some(running) = mailbox
+                .active
+                .iter_mut()
+                .find(|running| running.owns(cancellation))
+        {
+            running.aborts = MAX_INTERRUPTS;
+            running.cancellation.rearm_model();
+        }
+    }
+
     pub(crate) fn seal(&self, key: &AdmissionKey, cancellation: &SessionCancellation) -> Seal {
         seal_locked(&self.in_flight.lock(), key, cancellation)
     }
@@ -1489,6 +1502,26 @@ struct ResolvedFollowUp<T> {
 impl SessionAdmission {
     pub(crate) fn cancellation(&self) -> SessionCancellation {
         self.lease.cancellation.clone()
+    }
+
+    fn give_back(&self, route: &BoundRoute, mut message: InboundMessage) {
+        message
+            .receive_span
+            .in_scope(|| crate::collection::record_received(&message));
+        let receipts = Dispositions::new(message.constituents.clone());
+        let plan = Plan::request(route, &mut message, &receipts);
+        if let Some(Holder::Session(mailbox)) =
+            self.lease.gate.in_flight.lock().get_mut(&self.lease.key)
+        {
+            mailbox.line.push_front(FollowUp {
+                admitted_at: tokio::time::Instant::now(),
+                plan,
+                scope: JoinScope::Owner,
+                route: route.clone(),
+                message,
+                receipts,
+            });
+        }
     }
 
     #[cfg(test)]
@@ -1969,33 +2002,6 @@ fn horizon(window: MemoryWindow) -> SystemTime {
 pub(crate) const RESTRICTED_REPLY_ASSETS_NOTE: &str = "[gateway: this chat shows only image/png and \
 image/jpeg; convert other images before `asset send`.]";
 
-fn limits_line(
-    limits: dekopon_agent::prompt::PromptLimits,
-    max_duration: Option<Duration>,
-) -> String {
-    let steps = counted(limits.max_steps.into(), "step", "steps");
-    let calls = counted(
-        limits.max_capability_calls.into(),
-        "capability call",
-        "capability calls",
-    );
-    match max_duration {
-        Some(duration) if duration.as_secs() % 60 == 0 => format!(
-            "[gateway: {steps}, {calls} and {} per message.]",
-            counted(duration.as_secs() / 60, "minute", "minutes")
-        ),
-        Some(duration) => format!(
-            "[gateway: {steps}, {calls} and {} per message.]",
-            counted(duration.as_secs(), "second", "seconds")
-        ),
-        None => format!("[gateway: {steps} and {calls} per message.]"),
-    }
-}
-
-fn counted(count: u64, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
 fn participant_label(source: &str, speaker: &SessionParticipant) -> String {
     let principal = &speaker.principal;
     match &speaker.github_login {
@@ -2463,6 +2469,14 @@ async fn run_admitted(
     .instrument(session_span)
     .await;
     let span = tracing::Span::current();
+    let given_back = match message.waiting.take() {
+        Some(waiting) if outcome == MessageOutcome::Unauthorized => Some(waiting),
+        Some(waiting) => {
+            message.tracking.absorb(waiting.tracking);
+            None
+        }
+        None => None,
+    };
     message.tracking.finished(TurnEnd {
         outcome,
         failure,
@@ -2476,6 +2490,9 @@ async fn run_admitted(
     receipts.settle(delivery).await;
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
+    if let Some(waiting) = given_back {
+        admission.give_back(route, *waiting);
+    }
     admission
 }
 
@@ -2608,6 +2625,10 @@ impl ArrivalSource for SessionSteers {
         }
     }
 
+    fn begin_last_call(&self) {
+        self.gate.hold_interrupts(&self.key, &self.cancellation);
+    }
+
     fn seal(&self) -> Seal {
         self.gate.seal(&self.key, &self.cancellation)
     }
@@ -2702,6 +2723,9 @@ impl SessionSteers {
             | MessageId::Wake { .. } => String::new(),
         };
         self.tracking.absorb(steer.tracking);
+        if let Some(waiting) = steer.waiting {
+            self.tracking.absorb(waiting.tracking);
+        }
         let seconds = steer
             .received_at
             .saturating_duration_since(self.received_at)
@@ -3247,6 +3271,9 @@ async fn session_turn(
         }
         return MessageOutcome::Unauthorized.into();
     }
+    if let Some(waiting) = &message.waiting {
+        message.tracking.absorb(waiting.tracking.clone());
+    }
     let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
@@ -3461,12 +3488,11 @@ async fn session_turn(
             .trigger_instructions
             .as_ref()
             .map(crate::transport::slack::SlackTrigger::instructions),
-        Some(limits_line(limits, route.max_duration).as_str()),
     ]
     .into_iter()
     .flatten()
-    .collect::<Vec<_>>()
-    .join("\n\n");
+    .filter(|text| !text.trim().is_empty())
+    .collect::<Vec<_>>();
     let mut remaining_models = candidates.iter().skip(start);
     let native_inputs = asset::NativeInputs {
         images: remaining_models.clone().all(|model| model.accepts_images()),
@@ -3533,12 +3559,14 @@ async fn session_turn(
     let journal_access = asset_access.clone();
     let asked_in = asset_access.clone();
     let delivery_notice = runner.assets.take_delivery_notice(&asset_access);
-    let stop_notice = runner
+    let previous_stop = runner
         .pending_notices
         .lock()
         .remove(&key)
+        .or_else(|| recalled_notice.map(PendingNotice::of));
+    let stop_notice = previous_stop
+        .as_ref()
         .map(|notice| notice.told_to(&asset_access))
-        .or(recalled_notice)
         .and_then(|notice| companion(Opening::Previous(notice)));
     let inventory = Arc::new(Mutex::new(
         "asset.inventory",
@@ -3769,22 +3797,31 @@ async fn session_turn(
     } else {
         Visibility::Normal
     };
+    let live_text = match crate::progress::active_stream(
+        driver.as_ref(),
+        settings,
+        message.liveness.as_ref(),
+    ) {
+        Some(_) => LiveText::Shown,
+        None => LiveText::Hidden,
+    };
+    let options = options.with_live_text(live_text);
     if settings.mode == crate::config::LivenessMode::Native
         && driver.slack().is_some()
         && message.liveness.is_some()
         && leg.is_granted("gateway-actions.progress")
         && leg.has_command_word("chat-progress")
     {
-        instructions.push_str("\n\n");
-        instructions.push_str(crate::transport::slack::plan::INSTRUCTIONS);
+        instructions.push(crate::transport::slack::plan::INSTRUCTIONS);
     }
     let slack_turn = !is_digest
         && driver.slack().is_some()
         && matches!(message.reply, ReplyTarget::Slack { .. });
     let can_post = slack_turn && leg.is_granted(BrokerLeg::MESSAGE_POST);
     if can_post && leg.has_command_word("chat") {
-        instructions.push_str("\n\nUse `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
+        instructions.push("Use `chat slack message post 'text'` to send a separate message now to this Slack conversation. It prints the message's ts and permalink. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
     }
+    let instructions = (!instructions.is_empty()).then(|| instructions.join("\n\n"));
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
@@ -3891,6 +3928,7 @@ async fn session_turn(
     } else {
         None
     };
+    let read_only_run = crate::jobs::ReadOnlyRun::of_turn(&runner.jobs, message);
     if let Some(anchor) = Anchor::for_job(message, route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
@@ -3900,6 +3938,7 @@ async fn session_turn(
                 runner.broker.clone(),
                 route.job_limits(),
             )
+            .within(read_only_run.as_ref())
             .with_invitation(invitation.clone())
             .with_assets(Arc::clone(&assets), thread_asset_import.clone())
             .with_participant(asker_handle.map(participants::Handle::as_str))
@@ -4414,7 +4453,7 @@ async fn session_turn(
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice)
-                .with_system(Some(&instructions))
+                .with_system(instructions.as_deref())
                 .with_skills(&skills)
                 .with_agent(&agent)
                 .with_options(&options)
@@ -4488,6 +4527,9 @@ async fn session_turn(
                 inputs = inputs.with_authorized_agent_config(&agent_config);
             }
             inputs = inputs.with_decline_offer(decline_offer);
+            if is_follow {
+                inputs = inputs.without_closing_answer();
+            }
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
             } else if is_digest && !failed_digest {
@@ -4816,17 +4858,34 @@ async fn session_turn(
     let text_answer = images.is_empty() && outcome.is_ok();
     let (terminal, completed_outcome, failure) = match &outcome {
         Ok(outcome) => {
-            let text = if !images.is_empty() {
-                bound_outbound(&outcome.answer)
-            } else if outcome.answer.is_empty() {
-                EMPTY_REPLY.to_owned()
-            } else {
-                outcome.answer.clone()
-            };
+            let limit = outcome.limit.as_ref().map(|limit| match limit {
+                Limit::Tokens(refusal) => refusal.to_string(),
+                Limit::Steps { .. } => MAX_STEPS_REPLY.to_owned(),
+            });
+            if let Some(limit) = &outcome.limit
+                && outcome.answer.is_empty()
+            {
+                remember(runner, &key, limit_notice(limit));
+            }
             let text = if is_digest {
-                crate::wake::digest_reply(&text)
+                let text = if outcome.answer.is_empty() && images.is_empty() {
+                    EMPTY_REPLY
+                } else {
+                    &outcome.answer
+                };
+                crate::wake::digest_reply(text, limit.as_deref())
             } else {
-                text
+                let text = match &limit {
+                    Some(line) => line_under(&outcome.answer, line),
+                    None => outcome.answer.clone(),
+                };
+                if !images.is_empty() {
+                    bound_outbound(&text)
+                } else if text.is_empty() {
+                    EMPTY_REPLY.to_owned()
+                } else {
+                    text
+                }
             };
             let mut reply = if is_digest || images.is_empty() {
                 OutboundReply::text(text)
@@ -4865,12 +4924,27 @@ async fn session_turn(
             };
             (terminal, MessageOutcome::Answered, None)
         }
-        Err(SessionError::Prompt(PromptError::Model(InferenceError::OverBudget(refusal)))) => {
+        Err(SessionError::Prompt(
+            error @ (PromptError::Model(InferenceError::OverBudget(refusal))
+            | PromptError::OutOfTokens(refusal)),
+        )) => {
             tracing::info!(
                 event = "gateway_session_refused",
                 category = "over-budget",
                 "gateway.session.refused"
             );
+            if matches!(error, PromptError::OutOfTokens(_)) {
+                if !is_follow {
+                    remember(runner, &key, limit_notice(&Limit::Tokens(refusal.clone())));
+                }
+            } else if let Some(notice) = previous_stop {
+                // No model saw the notice this turn took, so the next turn still needs it.
+                runner
+                    .pending_notices
+                    .lock()
+                    .entry(key.clone())
+                    .or_insert(notice);
+            }
             (
                 Terminal::Failed(bound_outbound(&refusal.to_string())),
                 MessageOutcome::Refused,
@@ -4882,6 +4956,9 @@ async fn session_turn(
                 event: "gateway_session_failed",
                 class: "unreported-capability-work"
             );
+            if !is_follow {
+                remember(runner, &key, StopCause::MaxSteps.notice());
+            }
             (
                 if (is_follow && !room_follow) || is_space_wake {
                     Terminal::Answered(OutboundReply::text(UNREPORTED_WORK_REPLY.to_owned()))
@@ -4955,6 +5032,7 @@ async fn session_turn(
                     | PromptError::MissingSkillName { .. }
                     | PromptError::UnexpectedSkillArguments { .. }
                     | PromptError::InvalidSuggestion { .. }
+                    | PromptError::OutOfTokens(_)
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };
@@ -5340,11 +5418,24 @@ fn follow_failure(line: &str) -> String {
     bound_outbound(&format!("{line}\nMention me if you still need a reply."))
 }
 
-fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause) -> Terminal {
+fn remember(runner: &SessionRunner, key: &ConversationKey, notice: PreviousTurn) {
     runner
         .pending_notices
         .lock()
-        .insert(key.clone(), PendingNotice::of(cause.notice()));
+        .insert(key.clone(), PendingNotice::of(notice));
+}
+
+fn limit_notice(limit: &Limit) -> PreviousTurn {
+    match limit {
+        Limit::Tokens(_) => PreviousTurn::Stopped {
+            reason: "it reached its token budget".to_owned(),
+        },
+        Limit::Steps { .. } => StopCause::MaxSteps.notice(),
+    }
+}
+
+fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause) -> Terminal {
+    remember(runner, key, cause.notice());
     Terminal::Stopped(cause)
 }
 

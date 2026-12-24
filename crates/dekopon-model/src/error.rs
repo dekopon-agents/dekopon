@@ -114,8 +114,6 @@ pub enum RequestError {
     InvalidApiKey(#[source] http::header::InvalidHeaderValue),
     #[error("model credential must not be blank")]
     EmptyCredential,
-    #[error("explicitPrefix requires a leading system message")]
-    CacheAnchor,
     #[error("invalid OpenRouter setting: {0}")]
     OpenRouterSetting(crate::openrouter::settings::SettingsProblem),
     #[error("model deadline exceeds the clock range")]

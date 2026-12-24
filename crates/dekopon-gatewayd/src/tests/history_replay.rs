@@ -105,52 +105,64 @@ async fn a_persistent_route_replays_the_previous_exchange_into_the_next_prompt()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_an_image_restricted_reply_adapter_gets_the_assets_note_and_limits_close_the_system_text()
- {
+async fn the_system_text_is_the_agents_instructions_and_the_chats_notes_and_never_its_limits() {
     let directory = temporary();
     let (broker, _observed) =
-        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("local"), answer("whatsapp")]);
+        stub_broker(directory.path(), listings(5, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        answer("untimed"),
+        answer("timed"),
+        answer("blank"),
+        answer("local"),
+        answer("whatsapp"),
+    ]);
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, Arc::clone(&models), 4);
-    let route = crate::routes::BoundRoute {
+    let timed = timed_route(model_config(), Duration::from_secs(300));
+    let blank = crate::routes::BoundRoute {
+        instructions: Some("\n".to_owned()),
+        ..timed.clone()
+    };
+    let silent = crate::routes::BoundRoute {
         instructions: None,
-        ..timed_route(model_config(), Duration::from_secs(300))
+        ..timed.clone()
     };
     let mut whatsapp = message("hello");
     whatsapp.reply = ReplyTarget::WhatsApp {
         recipient: "16034700182".to_owned(),
     };
 
-    for inbound in [message("hello"), whatsapp] {
+    for (route, inbound) in [
+        (route(model_config()), message("hello")),
+        (timed, message("hello")),
+        (blank, message("hello")),
+        (silent.clone(), message("hello")),
+        (silent, whatsapp),
+    ] {
         run_session(
             Arc::clone(&runner),
-            route.clone(),
+            route,
             inbound,
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
     }
 
-    let limits = "[gateway: 4 steps, 8 capability calls and 5 minutes per message.]";
+    let hello = ("user", "[gateway: unmapped participant]\nhello");
+    for index in [0, 1] {
+        assert_eq!(
+            models.prompt(index),
+            transcript(&[("system", "Answer briefly."), hello])
+        );
+    }
+    for index in [2, 3] {
+        assert_eq!(models.prompt(index), transcript(&[hello]));
+    }
     assert_eq!(
-        models.prompt(0),
+        models.prompt(4),
         transcript(&[
-            ("system", limits),
-            ("user", "[gateway: unmapped participant]\nhello")
-        ])
-    );
-    assert_eq!(
-        models.prompt(1),
-        transcript(&[
-            (
-                "system",
-                &format!(
-                    "{}\n\n{limits}",
-                    crate::session::RESTRICTED_REPLY_ASSETS_NOTE
-                )
-            ),
-            ("user", "[gateway: unmapped participant]\nhello")
+            ("system", crate::session::RESTRICTED_REPLY_ASSETS_NOTE),
+            hello
         ])
     );
 }

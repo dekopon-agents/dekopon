@@ -142,6 +142,7 @@ fn a_finished_session_clears_busy_and_closes_the_turn() {
 
     app.on_session_event(SessionEvent::Finished(Box::new(Ok(PromptOutcome {
         answer: "one issue".to_owned(),
+        limit: None,
         disposition: ReplyDisposition::Send,
         model_turns: 2,
         script_calls: 1,
@@ -175,6 +176,7 @@ fn completing_a_session_marks_the_replay_window() {
         app.transcript.open(format!("turn {index}"));
         app.on_session_event(SessionEvent::Finished(Box::new(Ok(PromptOutcome {
             answer: "ok".to_owned(),
+            limit: None,
             disposition: ReplyDisposition::Send,
             model_turns: 1,
             script_calls: 0,

@@ -4414,7 +4414,7 @@ fn refuse_route_wakes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::E
 
 fn refuse_job_timeout<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(
-        "limits.jobTimeoutMs was renamed to backgroundJobMaxRuntimeMs; register and grant gateway-actions job capabilities in Cedar to enable jobs",
+        "limits.jobTimeoutMs was renamed to backgroundJobMaxRuntimeMs",
     ))
 }
 
