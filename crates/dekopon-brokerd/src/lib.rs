@@ -2377,48 +2377,19 @@ impl BrokerdError {
 
 #[must_use]
 pub fn policy_cause(error: &PolicyBuildError) -> String {
-    let cause = match error {
-        PolicyBuildError::Parse { offsets, .. } if !offsets.is_empty() => {
-            let offsets = offsets
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!("policy source could not be parsed (byte offsets {offsets})");
-        }
-        PolicyBuildError::Parse { .. } => "policy source could not be parsed",
-        PolicyBuildError::Schema { .. } => "policy schema could not be generated",
-        PolicyBuildError::Validation { .. } => "policy set failed strict validation",
-        PolicyBuildError::InvalidRequestShapes { .. } => "invalid request policy shape",
-        PolicyBuildError::UnknownPrincipal { .. } => "policy names an undeclared principal",
-        PolicyBuildError::MalformedPrincipal { .. } => "policy names a malformed principal",
-        PolicyBuildError::UnknownSecret { .. } => "policy names an undeclared secret",
-        PolicyBuildError::MalformedSecret { .. } => "policy names a malformed secret DRN",
-        PolicyBuildError::UnknownGroup { .. } => "policy names a group with no principal members",
-        PolicyBuildError::MalformedGroup { .. } => "policy names a malformed group",
-        PolicyBuildError::UnknownProvider { .. } => "policy names an undeclared provider",
-        PolicyBuildError::UnknownAction { .. } => "policy names an undeclared action",
-        PolicyBuildError::NonCanonicalDrn { .. } => "policy compares a non-canonical DRN",
-        PolicyBuildError::NonCanonicalPattern { .. } => "policy uses a non-canonical DRN pattern",
-        PolicyBuildError::NonCanonicalSecret { .. } => "policy names a non-canonical secret",
-        PolicyBuildError::IdFormSubject { .. } => {
-            "policy compares context.subject with the id form"
-        }
-        PolicyBuildError::ReservedPolicyId { .. } => "policy identifier uses a reserved prefix",
-        PolicyBuildError::UnknownEntityType { .. } => "policy names an unknown entity type",
-        PolicyBuildError::InvalidPolicyId { .. } => "policy has an invalid @id annotation",
-        PolicyBuildError::MissingPolicyId { .. } => "policy is missing an @id annotation",
-        PolicyBuildError::DuplicatePolicyId { .. } => "policy identifier is duplicated",
-        PolicyBuildError::WorldConflicts { .. } => {
-            "policy world has conflicting actions or capabilities"
-        }
-        PolicyBuildError::Entities { .. } => "policy entity store could not be built",
-        PolicyBuildError::Digest { .. } => "policy could not be canonicalized",
-        PolicyBuildError::PolicyTooLarge { .. }
-        | PolicyBuildError::TooManyPolicies { .. }
-        | PolicyBuildError::TemplateUnsupported => return error.to_string(),
+    // Cedar's parse messages quote the policy text, so a parse failure shows only positions.
+    let PolicyBuildError::Parse { offsets, .. } = error else {
+        return error_chain(error);
     };
-    cause.to_owned()
+    if offsets.is_empty() {
+        return "policy source could not be parsed".to_owned();
+    }
+    let offsets = offsets
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("policy source could not be parsed (byte offsets {offsets})")
 }
 
 fn reload_entries(problem: &BrokerdError) -> Vec<String> {
@@ -2436,6 +2407,8 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
         problems.iter().map(ToString::to_string).collect()
     } else if let BrokerdError::Policy { source, .. } = problem {
         vec![policy_cause(source)]
+    } else if let BrokerdError::Broker(_) = problem {
+        vec![error_chain(problem)]
     } else if let BrokerdError::Config(error) = problem {
         vec![format!("{problem}: {error}")]
     } else if let BrokerdError::Secrets(error) = problem {
