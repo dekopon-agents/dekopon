@@ -452,7 +452,6 @@ async fn an_idle_finished_job_starts_a_notice_turn_with_its_output() {
             stopped.await.ok();
         },
         Duration::from_secs(2),
-        crate::collection::Collector::new(&[], 4),
     ));
     sender
         .send(TransportEvent::Message(Box::new(message("start"))))
@@ -647,7 +646,6 @@ async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_out
                 stopped.await.ok();
             },
             Duration::from_secs(2),
-            crate::collection::Collector::new(&[], 4),
         )
         .with_current_subscriber(),
     );
@@ -917,7 +915,6 @@ async fn a_job_with_no_matching_route_drops_the_notice_once() {
                 stopped.await.ok();
             },
             Duration::from_secs(2),
-            crate::collection::Collector::new(&[], 4),
         )
         .with_current_subscriber(),
     );
@@ -1882,7 +1879,6 @@ async fn a_question_no_turn_can_take_is_let_go() {
                 receiver,
                 dekopon_test_support::shutdown_on(stopped),
                 Duration::from_secs(1),
-                crate::collection::Collector::new(&[], 4),
             )
             .with_current_subscriber(),
         );
@@ -2217,7 +2213,6 @@ fn serve_shutdown_cancels_a_sleeping_job_whose_thread_exits_within_two_seconds()
                 stopped.await.ok();
             },
             Duration::from_secs(5),
-            crate::collection::Collector::new(&[], 4),
         ));
         transport
             .send(TransportEvent::Message(Box::new(message("start"))))
@@ -2890,7 +2885,6 @@ async fn a_job_started_after_shutdown_runs_in_the_turn_or_probe() {
             stopped.await.ok();
         },
         Duration::from_secs(10),
-        crate::collection::Collector::new(&[], 4),
     ));
     transport
         .send(TransportEvent::Message(Box::new(message("late"))))

@@ -207,7 +207,6 @@ async fn inbound_starts_while_reconcile_waits_for_broker_observe() {
             stopped.await.expect("shutdown sender stays alive");
         },
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     ));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(2)).await;

@@ -1216,12 +1216,7 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
             Arc::default(),
         )
         .with_durable(Some(Arc::clone(&durable)), Some(fatal), Some(replay))
-        .serve(
-            receiver,
-            std::future::pending(),
-            Duration::from_secs(2),
-            crate::collection::Collector::new(&[], 4),
-        ),
+        .serve(receiver, std::future::pending(), Duration::from_secs(2)),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
         while durable.snapshot_for_test(&anchor().key()).is_some() {
@@ -1605,7 +1600,6 @@ async fn a_restored_delivery_without_a_route_is_settled_silently() {
                 drop(shutdown_rx.await);
             },
             Duration::from_secs(1),
-            crate::collection::Collector::new(&[], 4),
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -2056,7 +2050,6 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
                 drop(shutdown_rx.await);
             },
             Duration::from_secs(1),
-            crate::collection::Collector::new(&[], 4),
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
