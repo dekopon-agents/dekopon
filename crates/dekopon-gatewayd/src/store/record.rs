@@ -1,12 +1,13 @@
 use std::{fmt, num::NonZeroU32};
 
 use dekopon_agent::wake::WakeId;
-use dekopon_broker_protocol::{ChatTransportKind, Conversation, TraceParent};
+use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind, TraceParent};
 use dekopon_core::{AgentId, Subject, TransportId};
 use dekopon_process::JobId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
+    follow::Place,
     memory::journal::FollowMarker,
     pr_subscription::PullRequestLinkTarget,
     transport::{ReplyTarget, ThreadClaim},
@@ -42,6 +43,21 @@ impl ConversationKey {
                 None => id,
             },
         ))
+    }
+
+    pub(crate) fn thread(&self) -> Option<Place> {
+        let (transport, encoded) = self.0.split_once(':')?;
+        let (container, id, thread): (Option<String>, String, Option<String>) =
+            serde_json::from_str(encoded).ok()?;
+        thread.map(|thread| Place {
+            transport: transport.to_owned(),
+            conversation: Conversation {
+                kind: ConversationKind::Thread,
+                container,
+                id,
+                thread: Some(thread),
+            },
+        })
     }
 
     pub(crate) fn transport(&self) -> Option<TransportId> {

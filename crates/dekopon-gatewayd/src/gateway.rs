@@ -41,6 +41,7 @@ use crate::{
     via_label, wake,
 };
 
+mod missed;
 mod reload;
 
 pub(crate) struct Gateway {
@@ -139,11 +140,18 @@ impl ServingGeneration {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Came {
+    Delivered,
+    Missed,
+}
+
 #[derive(Clone)]
 pub(crate) struct CurrentGeneration(
     Arc<ArcSwap<ServingGeneration>>,
     Arc<std::sync::OnceLock<Option<Arc<follow::FollowTable>>>>,
     Arc<crate::message_status::History>,
+    Arc<std::sync::OnceLock<Arc<crate::store::DurableStore>>>,
 );
 
 impl CurrentGeneration {
@@ -161,7 +169,18 @@ impl CurrentGeneration {
             })),
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         )
+    }
+
+    pub(crate) fn set_store(&self, store: Option<Arc<crate::store::DurableStore>>) {
+        if let Some(store) = store {
+            self.3.get_or_init(|| store);
+        }
+    }
+
+    pub(crate) fn store(&self) -> Option<&Arc<crate::store::DurableStore>> {
+        self.3.get()
     }
 
     pub(crate) fn messages(&self) -> &Arc<crate::message_status::History> {
@@ -487,6 +506,7 @@ impl Gateway {
             Arc::clone(&self.active),
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         ))
     }
 
@@ -563,6 +583,7 @@ impl Gateway {
             reloading.spawn(async move { match reload.run().await {} });
         }
         let mut follow_pending = follow::Debounce::default();
+        let mut missed = missed::Missed::default();
         let mut ticks = JoinSet::new();
         let mut wake_query = None;
         let mut arrivals = self.runner.jobs.take_arrivals();
@@ -585,6 +606,7 @@ impl Gateway {
         }
 
         loop {
+            self.start_missed(&mut sessions, &mut follow_pending, &mut missed);
             let deadline = collector.deadline();
             let follow_deadline = follow_pending.deadline();
             tokio::select! {
@@ -691,6 +713,7 @@ impl Gateway {
                         }
                     }
                 },
+                () = tokio::time::sleep(missed::PLACE_RETRY), if !missed.is_empty() => {},
                 Some(arrived) = arrivals.recv() => match arrived {
                     jobs::Arrived::Finished(message) => {
                         let generation = self.active.load();
@@ -715,8 +738,21 @@ impl Gateway {
                             let received = message.receive_span.clone();
                             received.in_scope(|| {
                                 self.dispatch_group_stop(&mut controls, &message);
-                                self.dispatch(&mut sessions, &mut collector, &mut follow_pending, *message);
+                                if missed.waits_before(&message) {
+                                    self.gather(&mut sessions, &mut collector, &mut follow_pending, &mut missed, *message);
+                                } else {
+                                    self.dispatch(&mut sessions, &mut collector, &mut follow_pending, *message);
+                                }
                             });
+                        }
+                        TransportEvent::Missed(messages) => {
+                            for message in messages {
+                                let received = message.receive_span.clone();
+                                received.in_scope(|| {
+                                    self.dispatch_group_stop(&mut controls, &message);
+                                    self.gather(&mut sessions, &mut collector, &mut follow_pending, &mut missed, message);
+                                });
+                            }
                         }
                         TransportEvent::LateForward(late) => {
                             if let Err(late) = self.runner.gate.enrich(late) {
@@ -841,23 +877,42 @@ impl Gateway {
         outcome
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one dispatch entry owns stop handling, addressing, and bounded collection"
-    )]
     pub(crate) fn dispatch(
         &self,
         sessions: &mut JoinSet<()>,
         collector: &mut collection::Collector,
         follow_pending: &mut follow::Debounce,
-        mut message: InboundMessage,
+        message: InboundMessage,
     ) {
+        let generation = self.active.load();
+        if let Some(message) = self.screen(
+            sessions,
+            collector,
+            follow_pending,
+            &generation,
+            (message, Came::Delivered),
+        ) {
+            self.collect(sessions, collector, follow_pending, &generation, message);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one screen owns stop handling and addressing for every message"
+    )]
+    fn screen(
+        &self,
+        sessions: &mut JoinSet<()>,
+        collector: &mut collection::Collector,
+        follow_pending: &mut follow::Debounce,
+        generation: &ServingGeneration,
+        (mut message, came): (InboundMessage, Came),
+    ) -> Option<InboundMessage> {
         // Checked before the route lookup and the addressed filter: a reload can unroute a conversation
         // whose person still owns jobs, and a channel stop word like the bot mention plus stop would
         // otherwise be dropped as unaddressed; only this sender's running or pending work may be stopped.
-        let generation = self.active.load();
         let route = generation.routes.route_index(&message);
-        let stop = self.stop_word(&generation, &message);
+        let stop = self.stop_word(generation, &message);
         let room_stop = stop.is_some()
             && (message.slack_private_follow
                 || (message.is_slack_group_dm()
@@ -877,7 +932,7 @@ impl Gateway {
             })
         {
             collection::disposition(&message.receive_span, "follow-inactive");
-            return;
+            return None;
         }
         if let Some(cause) = stop {
             let stop_reply =
@@ -924,7 +979,7 @@ impl Gateway {
                 } else {
                     message.tracking.finished(MessageOutcome::Cancelled);
                 }
-                return;
+                return None;
             }
             match active_outcome {
                 CancelOutcome::Cancelled => {
@@ -935,7 +990,7 @@ impl Gateway {
                         "gateway.session.stop.requested"
                     );
                     message.tracking.finished(MessageOutcome::Cancelled);
-                    return;
+                    return None;
                 }
                 outcome @ (CancelOutcome::AlreadyCancelled | CancelOutcome::Completing) => {
                     tracing::debug!(
@@ -945,7 +1000,7 @@ impl Gateway {
                         "gateway.session.stop.ignored"
                     );
                     message.tracking.finished(MessageOutcome::Cancelled);
-                    return;
+                    return None;
                 }
                 CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
             }
@@ -964,21 +1019,17 @@ impl Gateway {
                 } else {
                     message.tracking.finished(MessageOutcome::Cancelled);
                 }
-                return;
+                return None;
             }
             if banished
                 || (room_stop
                     && (message.addressed == Some(false)
                         || matches!(message.message_id, MessageId::Follow(..))))
             {
-                return;
+                return None;
             }
         }
-        let addressed = message.addressed.unwrap_or_else(|| {
-            self.identities
-                .get(&message.transport)
-                .is_some_and(|identity| identity.is_addressed(&message.text))
-        });
+        let addressed = self.addressed(&message);
         let Some((route_id, route)) = route else {
             let direct_message = message.conversation.kind == ConversationKind::DirectMessage;
             if addressed || direct_message {
@@ -1002,21 +1053,16 @@ impl Gateway {
                 );
             }
             message.tracking.finished(MessageOutcome::Unrouted);
-            return;
+            return None;
         };
         if !addressed && message.trigger_instructions.is_some() && route.trigger.is_none() {
             session::record_admission(&message, "ignored", 0, Some("trigger-removed"));
-            return;
+            return None;
         }
         let inherited_thread = message
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
-        let mentioned_follow = (addressed
-            && message.reaction_agent().is_none()
-            && route.supports_follow(&message.conversation)
-            && !message.is_slack_group_dm())
-        .then(|| route.follow_key(&message.conversation));
         if !matches!(message.message_id, MessageId::Follow(..))
             && message.conversation.kind != ConversationKind::DirectMessage
             && !addressed
@@ -1036,7 +1082,10 @@ impl Gateway {
                     follow::FollowTicket::Active { invitation, .. }
                         if message.transport_kind == ChatTransportKind::Slack
                             && message.conversation.kind == ConversationKind::Thread
-                            && self.runner.gate.has_session(&message)
+                            && (match came {
+                                Came::Missed => true,
+                                Came::Delivered => self.runner.gate.has_session(&message),
+                            })
                             && let MessageId::Native(id) = &mut message.message_id =>
                     {
                         message.message_id = MessageId::Follow(std::mem::take(id), invitation);
@@ -1056,7 +1105,7 @@ impl Gateway {
                                 "gateway.follow"
                             );
                         }
-                        return;
+                        return None;
                     }
                     follow::FollowTicket::Lapsed => {
                         self.leave_follow(
@@ -1066,7 +1115,7 @@ impl Gateway {
                             route_id,
                             follow::LeaveCause::Lapse,
                         );
-                        return;
+                        return None;
                     }
                     follow::FollowTicket::Absent => {}
                 }
@@ -1080,9 +1129,28 @@ impl Gateway {
                     reason = "not-addressed",
                     "gateway.message.ignored"
                 );
-                return;
+                return None;
             }
         }
+        Some(message)
+    }
+
+    fn collect(
+        &self,
+        sessions: &mut JoinSet<()>,
+        collector: &mut collection::Collector,
+        follow_pending: &mut follow::Debounce,
+        generation: &ServingGeneration,
+        message: InboundMessage,
+    ) {
+        let Some(route) = generation.routes.route(&message) else {
+            return;
+        };
+        let mentioned_follow = (self.addressed(&message)
+            && message.reaction_agent().is_none()
+            && route.supports_follow(&message.conversation)
+            && !message.is_slack_group_dm())
+        .then(|| route.follow_key(&message.conversation));
         collector.resize(self.runner.gate.max_concurrent());
         match collector.offer(RouteIdentity::of(route, &message), message) {
             collection::Offered::Pending => {}
@@ -1093,7 +1161,7 @@ impl Gateway {
                     let ticket = table.ticket(&key, SystemTime::now());
                     follow_pending.hand_over(&key, ticket, &mut message);
                 }
-                self.start_session(sessions, &generation, message);
+                self.start_session(sessions, generation, message);
             }
             collection::Offered::Refused(message, reason) => {
                 collection::disposition(&message.receive_span, reason);
@@ -1115,6 +1183,14 @@ impl Gateway {
                 }
             }
         }
+    }
+
+    fn addressed(&self, message: &InboundMessage) -> bool {
+        message.addressed.unwrap_or_else(|| {
+            self.identities
+                .get(&message.transport)
+                .is_some_and(|identity| identity.is_addressed(&message.text))
+        })
     }
 
     fn cancel_questions(
@@ -2198,6 +2274,7 @@ mod snapshot_tests {
                 listener,
                 ModelProxy::router_current(CurrentGeneration(
                     routed,
+                    Arc::default(),
                     Arc::default(),
                     Arc::default(),
                 )),

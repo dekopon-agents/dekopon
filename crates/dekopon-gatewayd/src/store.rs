@@ -19,11 +19,11 @@ use std::{
 
 use dekopon_concurrency::Mutex;
 use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior, ffi, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::oneshot;
 
-use crate::{memory::journal::FollowMarker, transport::ThreadClaim};
+use crate::{follow::Place, memory::journal::FollowMarker, transport::ThreadClaim};
 
 pub(crate) use convert::{Conversion, FollowConversion, LegacyInputs};
 pub use record::ConversationKey;
@@ -37,6 +37,7 @@ pub use schema::SchemaVersion;
 use schema::{STEPS, Step};
 
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const FOLLOW_PLACE: &str = "follow-place-";
 const FIRST_SERVED: &str = "first-served";
 
 #[derive(Debug, Error)]
@@ -215,6 +216,7 @@ pub(crate) struct Acquired {
 pub(crate) struct Restored {
     pub(crate) wakes: Vec<(ConversationKey, WakeRow)>,
     pub(crate) follows: Vec<(Option<ConversationKey>, FollowRow)>,
+    pub(crate) places: Vec<(String, Place)>,
     pub(crate) ownership: Vec<(ConversationKey, ThreadClaim)>,
     pub(crate) interrupted_jobs: Vec<(ConversationKey, JobRow)>,
 }
@@ -355,6 +357,7 @@ impl DurableStore {
         let mut restored = Restored {
             wakes: Vec::new(),
             follows: Vec::new(),
+            places: Vec::new(),
             ownership: Vec::new(),
             interrupted_jobs: Vec::new(),
         };
@@ -383,14 +386,36 @@ impl DurableStore {
             "DELETE FROM retained_follows WHERE json_extract(marker, '$.untilMs') <= ?1",
             [i64::try_from(now_ms).unwrap_or(i64::MAX)],
         )?;
-        let mut statement = transaction.prepare("SELECT key, marker FROM retained_follows")?;
+        transaction.execute(
+            "DELETE FROM meta WHERE name LIKE ?1 || '%'
+                AND substr(name, length(?1) + 1) NOT IN (SELECT key FROM retained_follows)",
+            [FOLLOW_PLACE],
+        )?;
+        let mut statement = transaction.prepare(
+            "SELECT key, marker, meta.value FROM retained_follows
+                LEFT JOIN meta ON meta.name = ?1 || key",
+        )?;
         let follows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            .query_map([FOLLOW_PLACE], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
-        for (key, marker) in follows {
+        for (key, marker, place) in follows {
+            match place.map(|place| serde_json::from_str(&place)).transpose() {
+                Ok(place) => restored
+                    .places
+                    .extend(place.map(|place| (key.clone(), place))),
+                Err(error) => dekopon_core::warn_event!(
+                    event: "gateway_follow_place_unreadable",
+                    class: "malformed",
+                    error: &error
+                ),
+            }
             if let Ok(marker) = serde_json::from_str::<FollowMarker>(&marker) {
                 restored.follows.push((None, FollowRow { key, marker }));
             }
@@ -471,16 +496,73 @@ impl DurableStore {
             }
         }
         transaction.execute("DELETE FROM retained_follows WHERE key = ?1", [follow])?;
+        transaction.execute(
+            "DELETE FROM meta WHERE name = ?1 || ?2",
+            [FOLLOW_PLACE, follow],
+        )?;
         transaction.commit()?;
         Ok(())
     }
 
     pub(crate) fn forget_retained_follow(&self, key: &str) -> Result<(), StoreFailed> {
+        let forget = || {
+            let mut connection = self.connection.lock();
+            let transaction = connection.transaction()?;
+            transaction.execute("DELETE FROM retained_follows WHERE key = ?1", [key])?;
+            transaction.execute(
+                "DELETE FROM meta WHERE name = ?1 || ?2",
+                [FOLLOW_PLACE, key],
+            )?;
+            transaction.commit()
+        };
+        let result = forget().map_err(StoreError::from);
+        result.map_err(|error| {
+            self.failed(error);
+            StoreFailed
+        })
+    }
+
+    pub(crate) fn retain_follow(
+        &self,
+        key: &str,
+        marker: FollowMarker,
+        place: Option<&Place>,
+    ) -> Result<(), StoreFailed> {
+        let retain = || {
+            let marker = serde_json::to_string(&marker).map_err(io::Error::from)?;
+            let place = place
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(io::Error::from)?;
+            let mut connection = self.connection.lock();
+            let transaction = connection.transaction()?;
+            transaction.execute(
+                "INSERT OR REPLACE INTO retained_follows (key, marker) VALUES (?1, ?2)",
+                params![key, marker],
+            )?;
+            if let Some(place) = place {
+                transaction.execute(
+                    "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
+                    params![format!("{FOLLOW_PLACE}{key}"), place],
+                )?;
+            }
+            transaction.commit()?;
+            Ok::<_, StoreError>(())
+        };
+        retain().map_err(|error| {
+            self.failed(error);
+            StoreFailed
+        })
+    }
+
+    pub(crate) fn note(&self, name: &str) -> Result<Option<String>, StoreFailed> {
         let result = self
             .connection
             .lock()
-            .execute("DELETE FROM retained_follows WHERE key = ?1", [key])
-            .map(drop)
+            .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional()
             .map_err(StoreError::from);
         result.map_err(|error| {
             self.failed(error);
@@ -488,20 +570,19 @@ impl DurableStore {
         })
     }
 
-    pub(crate) fn retain_follow(&self, key: &str, marker: FollowMarker) -> Result<(), StoreFailed> {
-        let result = serde_json::to_string(&marker)
-            .map_err(|error| StoreError::from(io::Error::from(error)))
-            .and_then(|marker| {
-                self.connection
-                    .lock()
-                    .execute(
-                        "INSERT OR REPLACE INTO retained_follows (key, marker) VALUES (?1, ?2)",
-                        params![key, marker],
-                    )
-                    .map(drop)
-                    .map_err(StoreError::from)
-            });
-        result.map_err(|error| {
+    pub(crate) fn keep_note(&self, name: &str, value: &impl Serialize) -> Result<(), StoreFailed> {
+        if self.fatal.first.lock().is_none() {
+            return Err(StoreFailed);
+        }
+        let keep = || {
+            let value = serde_json::to_string(value).map_err(io::Error::from)?;
+            self.connection.lock().execute(
+                "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
+                [name, value.as_str()],
+            )?;
+            Ok::<_, StoreError>(())
+        };
+        keep().map_err(|error| {
             self.failed(error);
             StoreFailed
         })

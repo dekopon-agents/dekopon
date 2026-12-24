@@ -54,6 +54,58 @@ pub(super) async fn record_refusal(
     record_message(runner, route, room, &Previews::default(), None).await;
 }
 
+pub(super) async fn record_waiting(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    lead: Room<'_>,
+) -> Result<Vec<String>, SessionError> {
+    let older: Vec<_> = std::iter::successors(lead.message.waiting.as_deref(), |line| {
+        line.waiting.as_deref()
+    })
+    .collect();
+    let mut unrecorded = Vec::new();
+    for line in older.into_iter().rev() {
+        let participant = if line.subject == lead.message.subject {
+            lead.participant.cloned()
+        } else {
+            speaker(runner, route, line).await?
+        };
+        let room = Room {
+            key: lead.key,
+            message: line,
+            participant: participant.as_ref(),
+        };
+        let recorded = record_message(runner, route, room, &Previews::default(), None).await;
+        if participant.is_some() && !recorded {
+            unrecorded.extend(companion(crate::follow::Overheard(&mut line.clone())));
+        }
+    }
+    Ok(unrecorded)
+}
+
+async fn speaker(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    line: &InboundMessage,
+) -> Result<Option<SessionParticipant>, SessionError> {
+    match connect(runner, route, line).await {
+        Ok(leg) => Ok(leg.participant().cloned()),
+        Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
+            refusal,
+        )))) => Ok(match refusal {
+            SessionRefusal::AgentDenied { principal } => Some(SessionParticipant {
+                principal,
+                github_login: None,
+            }),
+            SessionRefusal::UnmappedSubject | SessionRefusal::Other => None,
+        }),
+        Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::Remote {
+            code, ..
+        }))) if code == ERROR_UNAUTHENTICATED => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Room<'a> {
     pub(super) key: &'a ConversationKey,
@@ -199,7 +251,7 @@ async fn record_message(
     room: Room<'_>,
     previews: &Previews,
     delivered_reply: Option<&str>,
-) {
+) -> bool {
     let Room {
         key,
         message,
@@ -210,16 +262,16 @@ async fn record_message(
         route.memory.window(),
         source(message),
     ) else {
-        return;
+        return false;
     };
     let text = match participant {
         Some(participant) => {
             let Some(authored) = message.slack_authored() else {
-                return;
+                return false;
             };
             attributed_prompt(Some(participant), authored)
         }
-        None if message.message_id.native_id().is_none() => return,
+        None if message.message_id.native_id().is_none() => return false,
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
     let stem = key.slack_room(room_thread(route, message)).journal_stem();
@@ -261,6 +313,7 @@ async fn record_message(
         Ok(())
     })
     .await;
+    let recorded = matches!(result, Ok(Ok(())));
     match result {
         Ok(Ok(())) => {}
         Ok(Err(Failure::Append(error))) => error.report(),
@@ -277,6 +330,7 @@ async fn record_message(
             class: dekopon_core::TaskOutcome::from(error).category()
         ),
     }
+    recorded
 }
 
 // Resolving a move's source reads Slack more than a recall does; it happens once per marker.

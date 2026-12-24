@@ -1,5 +1,6 @@
 mod cell;
 mod message;
+mod missed;
 pub(crate) mod plan;
 pub(crate) mod question;
 mod reactions;
@@ -7,13 +8,14 @@ mod removal;
 mod request;
 
 pub(crate) use message::Sent;
+use missed::{CatchUp, Chat, Heard, Held, Line, Read, delivery_key};
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 use removal::{Mark, Pauses, Removals, timed_out};
 
 use dekopon_concurrency::Mutex;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,9 +29,15 @@ use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind}
 use dekopon_core::{AttestedSubject, Redacted, Subject};
 use dekopon_model_token_governor::UnixMillis;
 use dekopon_process::CancelSignal;
-use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
+use futures_util::{
+    SinkExt as _, StreamExt as _,
+    future::{BoxFuture, OptionFuture},
+};
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, sleep_until, timeout, timeout_at},
+};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
@@ -132,6 +140,15 @@ struct Observation {
     invitations: Arc<[u64]>,
 }
 
+type Frame = Option<Result<Message, tokio_tungstenite::tungstenite::Error>>;
+
+enum Pumped {
+    Frame(Result<Frame, tokio::time::error::Elapsed>),
+    Read(Option<Read>),
+    HeldTooLong,
+    Minute,
+}
+
 struct Socket {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     first_envelope: Option<UnixMillis>,
@@ -152,6 +169,10 @@ pub(crate) struct SlackTransport {
     team_id: Option<String>,
     workspace: Option<String>,
     seen: SeenIds,
+    heard: Heard,
+    catch_up: Option<CatchUp>,
+    hold: Duration,
+    waiting_since: Instant,
     receipts: Tracked<Receipt>,
     channel_kinds: Tracked<SlackChannelKind>,
     pending: VecDeque<TransportEvent>,
@@ -174,6 +195,7 @@ impl SlackTransport {
             .build()
             .map_err(super::request_failed)?;
         let thread_ownership = Arc::new(SlackThreadOwnership::new(OWNED_THREAD_CAPACITY));
+        let heard_as = name.clone();
         Ok(Self {
             name: name.clone(),
             endpoint: endpoint.clone(),
@@ -207,6 +229,10 @@ impl SlackTransport {
             team_id: None,
             workspace: None,
             seen: SeenIds::new(DEDUP_CAPACITY),
+            heard: Heard::new(&heard_as),
+            catch_up: None,
+            hold: missed::HOLD,
+            waiting_since: Instant::now(),
             receipts: Tracked::new(DEDUP_CAPACITY),
             channel_kinds: Tracked::new(MAX_TRACKED_CHANNEL_KINDS),
             pending: VecDeque::new(),
@@ -226,6 +252,12 @@ impl SlackTransport {
     #[cfg(test)]
     pub(crate) fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hold(mut self, hold: Duration) -> Self {
+        self.hold = hold;
         self
     }
 
@@ -283,9 +315,50 @@ impl SlackTransport {
     }
 
     async fn pump(&mut self) -> Result<(), TransportError> {
-        let deadline = self.deadline;
+        let silent_at = self.waiting_since + self.deadline;
+        let minute_at = self.heard.due();
+        let hold_until = self.catch_up.as_ref().and_then(CatchUp::hold_until);
         let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
-        let frame = match timeout(deadline, socket.stream.next()).await {
+        let pumped = tokio::select! {
+            frame = timeout_at(silent_at, socket.stream.next()) => Pumped::Frame(frame),
+            Some(read) = OptionFuture::from(self.catch_up.as_mut().map(CatchUp::next)) => {
+                Pumped::Read(read)
+            }
+            Some(()) = OptionFuture::from(hold_until.map(sleep_until)) => Pumped::HeldTooLong,
+            () = sleep_until(minute_at) => Pumped::Minute,
+        };
+        match pumped {
+            Pumped::Frame(frame) => {
+                let taken = self.take_frame(frame).await;
+                self.waiting_since = Instant::now();
+                taken
+            }
+            Pumped::Read(read) => self.take_read(read).await,
+            Pumped::HeldTooLong => {
+                let held = self.catch_up.as_mut().map(CatchUp::release);
+                let held = held.unwrap_or_default();
+                if !held.is_empty() {
+                    dekopon_core::warn_event!(
+                        event: "gateway_slack_catch_up_slow",
+                        class: "hold-limit",
+                        transport = %self.name,
+                        message.count = held.len()
+                    );
+                }
+                self.accept_held(held).await
+            }
+            Pumped::Minute => self.heard.minute().await.map_err(unsaved),
+        }
+    }
+
+    async fn take_frame(
+        &mut self,
+        frame: Result<Frame, tokio::time::error::Elapsed>,
+    ) -> Result<(), TransportError> {
+        if let Ok(Some(Ok(_))) = &frame {
+            self.heard.frame();
+        }
+        let frame = match frame {
             Ok(Some(Ok(Message::Text(text)))) => text,
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_)))) => {
                 return Ok(());
@@ -308,6 +381,7 @@ impl SlackTransport {
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
 
         let envelope = frame["envelope_id"].as_str();
+        let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
         let received = envelope.map_or_else(Span::none, |_| {
             let first = socket.first_envelope.get_or_insert(read_at);
             let span = receive_span(ChatTransportKind::Slack);
@@ -325,6 +399,14 @@ impl SlackTransport {
             span
         });
         let observed = self.observe_receipt(&frame, &received);
+        let waits = frame["type"] == "events_api"
+            && self
+                .catch_up
+                .as_ref()
+                .is_some_and(|catch_up| catch_up.waits_for(&frame["payload"]["event"]));
+        if !waits && let Some(line) = self.line(&frame) {
+            self.heard.received(line).await.map_err(unsaved)?;
+        }
         if let Some(envelope) = envelope {
             let ack = json!({ "envelope_id": envelope }).to_string();
             self.socket
@@ -335,6 +417,15 @@ impl SlackTransport {
                 .instrument(received.clone())
                 .await
                 .map_err(|source| TransportError::Request(Box::new(source)))?;
+        }
+        self.heard.acknowledged();
+        if waits && let Some(catch_up) = &mut self.catch_up {
+            catch_up.hold(Held {
+                frame,
+                received,
+                observed,
+            });
+            return Ok(());
         }
         if frame["type"].as_str() == Some("interactive") {
             if let Some(press) = self.question_press(&frame, &received)? {
@@ -350,6 +441,242 @@ impl SlackTransport {
         self.accept_observed(&frame, &received, observed)
             .instrument(received.clone())
             .await
+    }
+
+    fn line(&self, frame: &Value) -> Option<Line> {
+        let payload = &frame["payload"];
+        let team = payload["team_id"].as_str().or(self.team_id.as_deref())?;
+        Line::of(team, &payload["event"])
+    }
+
+    async fn catch_up(&mut self) -> Result<(), TransportError> {
+        let store = self
+            .generation
+            .as_ref()
+            .and_then(crate::gateway::CurrentGeneration::store);
+        let since = self.heard.opened(store).await.map_err(unsaved)?;
+        for key in self.heard.known() {
+            self.seen.insert(key.to_owned());
+        }
+        let held = self.catch_up.take().map(|mut last| last.release());
+        let Some(since) = since else {
+            return Ok(());
+        };
+        if since.older_left {
+            tracing::info!(
+                event = "gateway_slack_catch_up_cut",
+                transport = %self.name,
+                reason = "older-than-an-hour",
+                "gateway.slack.catch_up.cut"
+            );
+        }
+        self.catch_up = Some(CatchUp::start(
+            Arc::clone(&self.replier),
+            since.from,
+            self.unread_chats(),
+            self.hold,
+            held.unwrap_or_default(),
+        ));
+        Ok(())
+    }
+
+    fn unread_chats(&self) -> (Vec<Chat>, Vec<Chat>) {
+        let mut followed: Vec<Chat> = Vec::new();
+        if let Some(table) = self
+            .generation
+            .as_ref()
+            .and_then(crate::gateway::CurrentGeneration::follow_table)
+        {
+            let live = table.followed(&self.name, SystemTime::now());
+            if live.unplaced > 0 {
+                dekopon_core::warn_event!(
+                    event: "gateway_slack_catch_up_incomplete",
+                    class: "place-unknown",
+                    transport = %self.name,
+                    follow.count = live.unplaced
+                );
+            }
+            for Conversation {
+                kind, id, thread, ..
+            } in live.places
+            {
+                let channel = id.to_ascii_uppercase();
+                let chat = match (kind, thread) {
+                    (ConversationKind::GroupDirectMessage, thread) => {
+                        Chat::Room { channel, thread }
+                    }
+                    (ConversationKind::Thread, Some(thread)) => Chat::Thread { channel, thread },
+                    (
+                        ConversationKind::Thread
+                        | ConversationKind::Channel
+                        | ConversationKind::DirectMessage,
+                        _,
+                    ) => continue,
+                };
+                if !followed.contains(&chat) {
+                    followed.push(chat);
+                }
+            }
+        }
+        let mut owned = BTreeMap::<String, Vec<String>>::new();
+        for (channel, thread) in self.thread_ownership.threads() {
+            let channel = channel.to_ascii_uppercase();
+            if followed
+                .iter()
+                .any(|chat| chat.covers(&channel, Some(&thread)))
+            {
+                continue;
+            }
+            let threads = owned.entry(channel).or_default();
+            if !threads.contains(&thread) {
+                threads.push(thread);
+            }
+        }
+        let owned = owned
+            .into_iter()
+            .map(|(channel, threads)| Chat::Owned { channel, threads })
+            .collect();
+        (followed, owned)
+    }
+
+    async fn take_read(&mut self, read: Option<Read>) -> Result<(), TransportError> {
+        let Some(catch_up) = &mut self.catch_up else {
+            return Ok(());
+        };
+        match read {
+            Some(Read::DirectMessages(channels)) => {
+                let released = catch_up.listed(channels);
+                self.accept_held(released).await
+            }
+            Some(Read::Chat { chat, rows }) => {
+                let held = catch_up.done(&chat);
+                self.accept_missed(rows, held).await
+            }
+            None => {
+                let held = match self.catch_up.take() {
+                    Some(catch_up) => catch_up.finish().await,
+                    None => Vec::new(),
+                };
+                self.accept_held(held).await?;
+                self.heard.caught_up().await.map_err(unsaved)?;
+                tracing::info!(
+                    event = "gateway_slack_caught_up",
+                    transport = %self.name,
+                    "gateway.slack.caught_up"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn accept_held(&mut self, held: Vec<Held>) -> Result<(), TransportError> {
+        for Held {
+            frame,
+            received,
+            observed,
+        } in held
+        {
+            if let Some(line) = self.line(&frame) {
+                self.heard.received(line).await.map_err(unsaved)?;
+                self.heard.acknowledged();
+            }
+            self.accept_observed(&frame, &received, observed)
+                .instrument(received.clone())
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn accept_missed(
+        &mut self,
+        rows: Vec<Value>,
+        held: Vec<Held>,
+    ) -> Result<(), TransportError> {
+        let team = self.team_id.clone().ok_or(TransportError::Response)?;
+        let mut missed = BTreeMap::new();
+        for row in rows {
+            if let Some(line) = Line::of(&team, &row)
+                && !self.heard.knows(&line)
+                && !self.seen.contains(line.key())
+            {
+                missed.insert(line.ts().clone(), (line, row, None));
+            }
+        }
+        if missed.is_empty() {
+            return self.accept_held(held).await;
+        }
+        let read = missed.len();
+        let mut edits = Vec::new();
+        for held in held {
+            let Some(line) = self.line(&held.frame) else {
+                edits.push(held);
+                continue;
+            };
+            let event = held.event().clone();
+            missed.entry(line.ts().clone()).or_insert((
+                line,
+                event,
+                Some((held.received, held.observed)),
+            ));
+        }
+        // Saved before any turn starts, so a stop from here on leaves the lines read.
+        self.heard
+            .took(missed.values().map(|(line, ..)| line))
+            .await
+            .map_err(unsaved)?;
+        let mut conversations: Vec<Vec<InboundMessage>> = Vec::new();
+        for (_, event, receipt) in missed.into_values() {
+            let (received, observed) = receipt.unwrap_or_else(|| {
+                let received = receive_span(ChatTransportKind::Slack);
+                let observed = Observation {
+                    received_at: Instant::now(),
+                    invitation: self.group_invitation_at_receipt(Some(&team), &event),
+                    thread_invitation: self.thread_invitation_at_receipt(Some(&team), &event),
+                    invitations: Arc::default(),
+                };
+                (received, Some(observed))
+            });
+            record_attachment_shape(&event, &received);
+            let routed = self
+                .routable_observed(&team, &event, &received, observed)
+                .instrument(received.clone())
+                .await;
+            let message = match routed {
+                Ok(Some(message)) => message,
+                Ok(None) => continue,
+                Err(error) => {
+                    received.in_scope(|| {
+                        dekopon_core::warn_event!(
+                            event: "gateway_slack_missed_message_unreadable",
+                            class: error.category(),
+                            error: &error,
+                            transport = %self.name
+                        );
+                    });
+                    continue;
+                }
+            };
+            received.record("message.id", message.message_id.to_string().as_str());
+            self.remember_for_late_forward(&team, &event, &message);
+            match conversations.iter_mut().find(|lines| {
+                lines
+                    .iter()
+                    .any(|line| line.conversation == message.conversation)
+            }) {
+                Some(lines) => lines.push(message),
+                None => conversations.push(vec![message]),
+            }
+        }
+        tracing::info!(
+            event = "gateway_slack_missed_read",
+            transport = %self.name,
+            message.count = read,
+            conversation.count = conversations.len(),
+            "gateway.slack.missed.read"
+        );
+        self.pending
+            .extend(conversations.into_iter().map(TransportEvent::Missed));
+        self.accept_held(edits).await
     }
 
     async fn cancel_pressed(&mut self, frame: &Value) -> Result<(), TransportError> {
@@ -772,7 +1099,7 @@ impl SlackTransport {
         ) else {
             return Ok(None);
         };
-        let delivery_key = format!("{team}:{channel}:{ts}");
+        let delivery_key = delivery_key(team, channel, ts);
         if self.seen.contains(&delivery_key) {
             return Ok(None);
         }
@@ -1000,7 +1327,7 @@ impl SlackTransport {
             && forward_attachment(event).is_none()
         {
             self.late_forwards.insert(
-                format!("{team}:{channel}:{ts}"),
+                delivery_key(team, channel, ts),
                 LateForward::of(user, message),
             );
         }
@@ -1018,7 +1345,7 @@ impl SlackTransport {
         ) else {
             return LateEvent::Unrelated;
         };
-        let key = format!("{team}:{channel}:{ts}");
+        let key = delivery_key(team, channel, ts);
         let Some(record) = self.late_forwards.get(&key) else {
             return LateEvent::Unrelated;
         };
@@ -1299,6 +1626,15 @@ impl SlackChannelKind {
         }
     }
 
+    const fn channel_type(self) -> &'static str {
+        match self {
+            Self::Im => "im",
+            Self::Mpim => "mpim",
+            Self::Channel => "channel",
+            Self::PrivateChannel => "group",
+        }
+    }
+
     fn of_info(channel: &Value) -> Option<Self> {
         if channel["is_im"].as_bool() == Some(true) {
             return Some(Self::Im);
@@ -1323,6 +1659,10 @@ impl SlackChannelKind {
             (Self::Channel | Self::PrivateChannel, true) => ConversationKind::Thread,
         }
     }
+}
+
+fn unsaved(crate::store::StoreFailed: crate::store::StoreFailed) -> TransportError {
+    TransportError::Closed
 }
 
 async fn open_socket(url: &str) -> Result<Socket, TransportError> {
@@ -1382,6 +1722,7 @@ impl ChatTransport for SlackTransport {
             };
             self.team_id = Some(team_id);
             self.open().await?;
+            self.catch_up().await?;
             Ok(self.identity.clone())
         })
     }
@@ -1392,12 +1733,20 @@ impl ChatTransport for SlackTransport {
 
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
         Box::pin(async move {
+            self.waiting_since = Instant::now();
             loop {
                 if let Some(event) = self.pending.pop_front() {
                     return Ok(event);
                 }
                 if let Err(error) = self.pump().await {
                     self.socket = None;
+                    if let Some(catch_up) = &mut self.catch_up {
+                        catch_up.stop();
+                    }
+                    match self.heard.closed().await {
+                        // The store has reported the failure and stops the gateway.
+                        Ok(()) | Err(crate::store::StoreFailed) => {}
+                    }
                     return Err(error);
                 }
             }
@@ -3692,6 +4041,16 @@ impl SlackThreadOwnership {
         Self {
             owned: Mutex::new("slack.owned", OwnedThreads::new(capacity)),
         }
+    }
+
+    fn threads(&self) -> Vec<(String, String)> {
+        self.owned
+            .lock()
+            .order
+            .iter()
+            .rev()
+            .map(|key| (key.channel_id.clone(), key.thread_ts.clone()))
+            .collect()
     }
 
     fn owns(&self, claim: &ThreadClaim) -> bool {

@@ -459,6 +459,14 @@ impl ModelCache {
     }
 }
 
+pub(crate) fn keeps_room(route: &BoundRoute, message: &InboundMessage) -> crate::follow::KeepsRoom {
+    if slack_history::enabled(route, message) {
+        crate::follow::KeepsRoom::Yes
+    } else {
+        crate::follow::KeepsRoom::No
+    }
+}
+
 pub(crate) const MAILBOX_CAPACITY: usize = 100;
 pub(crate) const MAX_INTERRUPTS: u8 = 8;
 
@@ -1092,6 +1100,10 @@ impl SessionGate {
     pub(crate) fn resize(&self, max_concurrent: usize) {
         self.permits.resize(max_concurrent);
         self.refusals.resize(max_concurrent);
+    }
+
+    pub(crate) fn has_place(&self) -> bool {
+        self.permits.try_acquire().is_ok()
     }
 
     pub(crate) fn has_session(&self, message: &InboundMessage) -> bool {
@@ -3393,6 +3405,25 @@ async fn session_turn(
     if let (true, Some(_), Some(window)) = (message.is_slack_group_dm(), &room_message, window) {
         slack_history::carry_moves(&recall, window, &identifiers).await;
     }
+    let mut unrecorded = Vec::new();
+    if shared_room {
+        let lead = slack_history::Room {
+            key: &key,
+            message,
+            participant: participant.as_ref(),
+        };
+        unrecorded = match slack_history::record_waiting(runner, route, lead).await {
+            Ok(unrecorded) => unrecorded,
+            Err(error) => {
+                dekopon_core::error_event!(
+                    event: "gateway_session_failed",
+                    class: error.category(),
+                    error: &error
+                );
+                return Ended::failed(error.category());
+            }
+        };
+    }
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
     let mut recalled_notice = None;
@@ -4152,6 +4183,7 @@ async fn session_turn(
         },
     )
     .with_admission(invitation.as_ref().map(|invitation| invitation.id))
+    .with_place(crate::follow::Place::of(message))
     .with_subscriptions(subscriptions)
     .with_chat_actions(
         wakes,
@@ -4218,7 +4250,8 @@ async fn session_turn(
         .summaries
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
-    let mut earlier = message.earlier.clone();
+    let mut earlier = unrecorded;
+    earlier.extend(message.earlier.iter().cloned());
     earlier.extend(asker_join);
     let preceding = earlier.len();
     let room_record = room_message.map(|(source, authored)| {
@@ -5286,6 +5319,7 @@ async fn session_turn(
             let follow_key = route.follow_key(&message.conversation);
             let index = route.route_index;
             let expected = invitation.id;
+            table.locate(&follow_key, crate::follow::Place::of(message));
             match offload(move || table.refresh(&follow_key, SystemTime::now(), Some(expected)))
                 .await
             {

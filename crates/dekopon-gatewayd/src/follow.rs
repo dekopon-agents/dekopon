@@ -7,13 +7,14 @@ use std::{
 };
 
 use dekopon_agent::arrival::{Arrival, Lands, Speaker, Words, companion};
-use dekopon_broker_protocol::{SendDecision, SendGate};
+use dekopon_broker_protocol::{Conversation, SendDecision, SendGate};
 use dekopon_concurrency::{AsyncRwLock, Backpressure, Mutex};
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
@@ -68,6 +69,36 @@ fn carry(from: &mut InboundMessage, to: &mut InboundMessage) -> bool {
     to.earlier = std::mem::take(&mut from.earlier);
     to.earlier.push(line);
     true
+}
+
+pub(crate) fn gather(mut older: InboundMessage, newest: &mut InboundMessage, room: KeepsRoom) {
+    match room {
+        // The turn writes the older lines to the room's history, under their own speakers.
+        KeepsRoom::Yes => {}
+        KeepsRoom::No => {
+            let (text, earlier) = (older.text.clone(), older.earlier.clone());
+            carry(&mut older, newest);
+            (older.text, older.earlier) = (text, earlier);
+        }
+    }
+    // A follow turn may stay silent, which is no answer to this person's own request.
+    if older.subject == newest.subject
+        && let (MessageId::Native(_), MessageId::Follow(id, _)) =
+            (&older.message_id, &mut newest.message_id)
+    {
+        newest.message_id = MessageId::Native(std::mem::take(id));
+    }
+    newest.assets.splice(0..0, older.assets.iter().cloned());
+    if let Some(waiting) = &older.waiting {
+        older.tracking.absorb(waiting.tracking.clone());
+    }
+    newest.waiting = Some(Box::new(older));
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum KeepsRoom {
+    Yes,
+    No,
 }
 
 #[derive(Default)]
@@ -196,8 +227,30 @@ pub(crate) enum FollowHome {
     Memory,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Place {
+    pub(crate) transport: String,
+    pub(crate) conversation: Conversation,
+}
+
+impl Place {
+    pub(crate) fn of(message: &InboundMessage) -> Self {
+        Self {
+            transport: message.transport.clone(),
+            conversation: message.conversation.clone(),
+        }
+    }
+}
+
+pub(crate) struct Followed {
+    pub(crate) places: Vec<Conversation>,
+    pub(crate) unplaced: usize,
+}
+
 #[derive(Clone)]
 struct Marked {
+    place: Option<Place>,
     invitation: MarkerSeq,
     marker: FollowMarker,
     seq: MarkerSeq,
@@ -394,6 +447,10 @@ impl FollowTable {
             resident.insert(
                 row.key.clone(),
                 Marked {
+                    place: match &home {
+                        FollowHome::Conversation(key) => key.thread(),
+                        FollowHome::Retained | FollowHome::Memory => None,
+                    },
                     invitation: seq,
                     marker: row.marker,
                     seq,
@@ -440,7 +497,14 @@ impl FollowTable {
                 },
             )]),
             (FollowHome::Retained, Persist::Unfollow) => store.forget_retained_follow(key),
-            (FollowHome::Retained, Persist::Follow(marker)) => store.retain_follow(key, marker),
+            (FollowHome::Retained, Persist::Follow(marker)) => {
+                let place = self
+                    .resident
+                    .lock()
+                    .get(key)
+                    .and_then(|marked| marked.place.clone());
+                store.retain_follow(key, marker, place.as_ref())
+            }
         };
         result.map_err(|StoreFailed| FollowError::Store)
     }
@@ -453,6 +517,7 @@ impl FollowTable {
         let seq = MarkerSeq(self.next_seq.fetch_add(1, Ordering::Relaxed));
         let (cancel, signal) = CancelSignal::pair();
         Ok(Marked {
+            place: None,
             invitation: seq,
             marker: FollowMarker { at_ms, until_ms },
             seq,
@@ -473,6 +538,33 @@ impl FollowTable {
             Some(_) => FollowTicket::Lapsed,
             None => FollowTicket::Absent,
         }
+    }
+
+    pub(crate) fn locate(&self, key: &str, place: Place) {
+        if let Some(marked) = self.resident.lock().get_mut(key) {
+            marked.place = Some(place);
+        }
+    }
+
+    pub(crate) fn followed(&self, transport: &str, now: SystemTime) -> Followed {
+        let resident = self.resident.lock();
+        let mut followed = Followed {
+            places: Vec::new(),
+            unplaced: 0,
+        };
+        for marked in resident
+            .values()
+            .filter(|marked| millis(now) < marked.marker.until_ms)
+        {
+            match &marked.place {
+                Some(place) if place.transport == transport => {
+                    followed.places.push(place.conversation.clone());
+                }
+                Some(_) => {}
+                None => followed.unplaced += 1,
+            }
+        }
+        followed
     }
 
     pub(crate) fn running_invitation(
@@ -591,6 +683,7 @@ impl FollowTable {
             return Err(FollowError::Full);
         }
         if let Some(active) = resident.get(key) {
+            marked.place.clone_from(&active.place);
             marked.invitation = active.invitation;
             marked.writes.clone_from(&active.writes);
             marked.stopping.clone_from(&active.stopping);
@@ -623,6 +716,7 @@ impl FollowTable {
             return Err(FollowError::Absent);
         };
         let mut marked = self.mark(now, current.home)?;
+        marked.place = current.place;
         marked.invitation = current.invitation;
         marked.writes.clone_from(&current.writes);
         marked.cancel.clone_from(&current.cancel);
@@ -786,6 +880,7 @@ pub(crate) struct FollowInvoker<I> {
     inner: I,
     ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
     admission: Option<u64>,
+    place: Option<Place>,
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
     subscriptions: Option<crate::wake::ReviewSubscriptions>,
@@ -800,6 +895,7 @@ impl<I> FollowInvoker<I> {
             inner,
             ticket,
             admission: None,
+            place: None,
             leave: Arc::new(Mutex::new("follow.leave", None)),
             pending: Arc::new(Mutex::new("follow.pending", Vec::new())),
             wakes: None,
@@ -828,6 +924,11 @@ impl<I> FollowInvoker<I> {
 
     pub(crate) fn with_admission(mut self, invitation: Option<u64>) -> Self {
         self.admission = invitation;
+        self
+    }
+
+    pub(crate) fn with_place(mut self, place: Place) -> Self {
+        self.place = Some(place);
         self
     }
 
@@ -1011,6 +1112,9 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                 target.invitation().or(self.admission),
             ) {
                 Ok(pending) => {
+                    if let Some(place) = &self.place {
+                        table.locate(key, place.clone());
+                    }
                     self.pending.lock().push(pending);
                     tracing::info!(
                         audit.event = "gateway.follow",
@@ -1408,6 +1512,7 @@ mod tests {
                 invitation: seq,
                 seq,
                 home: home(),
+                place: None,
                 writes: Arc::new(AsyncRwLock::backpressure("room.writes", ())),
                 stopping: Weak::new(),
                 cancel,

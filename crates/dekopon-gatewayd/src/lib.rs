@@ -285,7 +285,13 @@ where
         durable.clone(),
         restored.follows,
     );
+    if let Some(table) = &follow {
+        for (key, place) in restored.places {
+            table.locate(&key, place);
+        }
+    }
     generation.set_follow(follow.clone());
+    generation.set_store(durable.clone());
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     let mut asset_fetchers: HashMap<String, Arc<dyn AssetFetcher>> = HashMap::new();
     let mut thread_ownership: HashMap<String, Arc<dyn ThreadOwnership>> = HashMap::new();
@@ -293,15 +299,17 @@ where
         dekopon_concurrency::Queue::backpressure("gateway.inbound", INBOUND_BUFFER);
     let mut readers = JoinSet::new();
     let refusal = StartRefusal::for_services(built_transports.len());
-    for transport in built_transports {
-        let transport = register_transport(
-            transport,
-            &mut drivers,
-            &mut asset_fetchers,
-            &mut thread_ownership,
-        );
-        readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
-    }
+    let registered: Vec<_> = built_transports
+        .into_iter()
+        .map(|transport| {
+            register_transport(
+                transport,
+                &mut drivers,
+                &mut asset_fetchers,
+                &mut thread_ownership,
+            )
+        })
+        .collect();
     for (key, claim) in restored.ownership {
         if let Some(ownership) = key
             .transport()
@@ -309,6 +317,10 @@ where
         {
             ownership.claim(claim);
         }
+    }
+    // A Slack connection lists the restored threads as it opens.
+    for transport in registered {
+        readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
     }
 
     let journal_dir = config.journal.as_ref().map(|journal| journal.dir.clone());
@@ -590,6 +602,7 @@ struct RestoredState {
     reserved: Option<dekopon_agent::wake::WakeId>,
     jobs: Vec<(store::ConversationKey, store::JobRow)>,
     follows: Vec<(follow::FollowHome, store::FollowRow)>,
+    places: Vec<(String, follow::Place)>,
     ownership: Vec<(store::ConversationKey, transport::ThreadClaim)>,
 }
 
@@ -621,6 +634,7 @@ async fn acquire_store(
         reserved: None,
         jobs: Vec::new(),
         follows: Vec::new(),
+        places: Vec::new(),
         ownership: Vec::new(),
     };
     let acquired = match persistence {
@@ -653,6 +667,7 @@ async fn acquire_store(
     let rows = offload(move || reading.restore(SystemTime::now()))
         .await
         .map_err(task)??;
+    restored.places = rows.places;
     let durable_route = |anchor: &store::AnchorRow| {
         routes
             .find(
