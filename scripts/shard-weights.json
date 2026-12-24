@@ -20,7 +20,6 @@
   "dekopon-broker:test:integration:crates/dekopon-broker/tests/integration/main.rs": 2.85,
   "dekopon-broker:test:refusal_logging:crates/dekopon-broker/tests/refusal_logging.rs": 1.04,
   "dekopon-broker:test:space_authority_records:crates/dekopon-broker/tests/space_authority_records.rs": 1.71,
-  "dekopon-broker:test:span_parenting:crates/dekopon-broker/tests/span_parenting.rs": 0.4,
   "dekopon-broker:test:span_payloads:crates/dekopon-broker/tests/span_payloads.rs": 1.54,
   "dekopon-broker:test:span_status:crates/dekopon-broker/tests/span_status.rs": 3.85,
   "dekopon-broker:test:upstream_request_id:crates/dekopon-broker/tests/upstream_request_id.rs": 4.44,
