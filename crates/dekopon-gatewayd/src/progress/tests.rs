@@ -83,6 +83,11 @@ struct Recorder {
     refuse_progress: AtomicU32,
     refuse_status: AtomicU32,
     refuse_status_text: AtomicU32,
+    refuse_reaction: AtomicU32,
+    hold_progress: AtomicU32,
+    hold_status: AtomicU32,
+    hold_status_text: AtomicU32,
+    hold_reaction: AtomicU32,
     refuse_finalize: AtomicU32,
     lose_finalize: AtomicU32,
     stall_progress: AtomicU32,
@@ -125,6 +130,13 @@ impl Recorder {
                 remaining.checked_sub(1)
             })
             .is_ok()
+    }
+
+    fn held(&self, counter: &AtomicU32) -> Result<(), TransportError> {
+        if self.counted(counter) {
+            return Err(TransportError::ProgressCooldown);
+        }
+        Ok(())
     }
 
     async fn stalled(&self, counter: &AtomicU32) {
@@ -211,6 +223,7 @@ impl NativeStatus for Surfaces {
         self.recorder
             .stalled_for(&self.recorder.stall_status, Duration::from_millis(500))
             .await;
+        self.recorder.held(&self.recorder.hold_status)?;
         self.recorder.push(Call::Status(status));
         if self.recorder.counted(&self.recorder.refuse_status) {
             return Err(TransportError::Response);
@@ -230,6 +243,7 @@ impl StatusText for Surfaces {
         _target: &LivenessTarget,
         text: &crate::progress::ProgressText,
     ) -> Result<(), TransportError> {
+        self.recorder.held(&self.recorder.hold_status_text)?;
         self.recorder
             .push(Call::StatusText(text.as_str().to_owned()));
         if self.recorder.counted(&self.recorder.refuse_status_text) {
@@ -247,8 +261,12 @@ impl StatusText for Surfaces {
 #[async_trait]
 impl InboundReaction for Surfaces {
     async fn set(&self, _target: &LivenessTarget, present: bool) -> Result<(), TransportError> {
+        self.recorder.held(&self.recorder.hold_reaction)?;
         self.recorder.push(Call::Reaction(present));
         self.recorder.stalled(&self.recorder.stall_reaction).await;
+        if self.recorder.counted(&self.recorder.refuse_reaction) {
+            return Err(TransportError::Response);
+        }
         Ok(())
     }
 }
@@ -280,6 +298,7 @@ impl ProgressMessage for Surfaces {
             .await;
         self.recorder.post_attempts.fetch_add(1, Ordering::Relaxed);
         self.recorder.stalled(&self.recorder.stall_progress).await;
+        self.recorder.held(&self.recorder.hold_progress)?;
         if self.recorder.counted(&self.recorder.refuse_progress) {
             return Err(TransportError::Response);
         }
@@ -298,6 +317,7 @@ impl ProgressMessage for Surfaces {
         _cancel: bool,
     ) -> Result<(), TransportError> {
         self.recorder.stalled(&self.recorder.stall_progress).await;
+        self.recorder.held(&self.recorder.hold_progress)?;
         if self.recorder.counted(&self.recorder.refuse_progress) {
             return Err(TransportError::Response);
         }
@@ -2303,6 +2323,136 @@ async fn two_refusals_or_one_missed_creating_deadline_stop_the_surface_for_the_s
                 && degraded[0].contains(&format!("category=\"{category}\"")),
             "the record names the rung and the cause that stopped it: {degraded:?}"
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_progress_message_goes_on_after_a_pause_however_many_updates_it_held_back() {
+    for held in [2, 61] {
+        let harness = start_with(
+            Offers::default(),
+            ProgressDetail::Plain,
+            liveness(false),
+            Duration::ZERO,
+            None,
+        );
+        harness.sink.emit(started());
+        harness
+            .recorder
+            .hold_progress
+            .store(held, Ordering::Relaxed);
+        for turn in 1..=held {
+            harness.sink.emit(answered_with_tool(turn));
+            settle().await;
+            assert_eq!(
+                harness.recorder.hold_progress.load(Ordering::Relaxed),
+                held - turn,
+                "each update is tried once"
+            );
+        }
+        assert!(harness.recorder.texts().is_empty(), "held: {held}");
+        harness.sink.emit(answered_with_tool(held + 1));
+        settle().await;
+        let writes = harness.recorder.writes();
+        assert!(
+            matches!(&writes[..], [Call::Post(_)]),
+            "held: {held}: {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_status_text_goes_on_after_a_pause_held_back_two_updates() {
+    let note = note_event("waiting", None).await;
+    tokio::time::pause();
+    let harness = status_harness(KeepAlive::default());
+    harness
+        .recorder
+        .hold_status_text
+        .store(2, Ordering::Relaxed);
+    harness.sink.emit(started());
+    harness.sink.emit(note);
+    settle().await;
+    advance(Duration::from_secs(16)).await;
+    assert_eq!(harness.recorder.hold_status_text.load(Ordering::Relaxed), 0);
+    assert_eq!(harness.recorder.calls(), [Call::Status(Status::Working)]);
+    advance(Duration::from_secs(31)).await;
+    assert_eq!(
+        harness.recorder.calls(),
+        [
+            Call::Status(Status::Working),
+            Call::StatusText("waiting…".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_back_update_between_two_refusals_neither_counts_nor_clears_the_first() {
+    let (capture, _guard) = capture();
+    let harness = start_with(
+        Offers::default(),
+        ProgressDetail::Plain,
+        liveness(false),
+        Duration::ZERO,
+        None,
+    );
+    harness.sink.emit(started());
+    let recorder = &harness.recorder;
+    for (turn, answer, degraded) in [
+        (1, &recorder.refuse_progress, 0),
+        (2, &recorder.hold_progress, 0),
+        (3, &recorder.refuse_progress, 1),
+    ] {
+        answer.store(1, Ordering::Relaxed);
+        harness.sink.emit(answered_with_tool(turn));
+        settle().await;
+        assert_eq!(answer.load(Ordering::Relaxed), 0, "turn {turn} was tried");
+        assert_eq!(
+            events_named(&capture, "gateway_progress_degraded").len(),
+            degraded,
+            "turn {turn}"
+        );
+    }
+    harness.sink.emit(answered_with_tool(4));
+    settle().await;
+    assert!(recorder.texts().is_empty(), "{:?}", recorder.calls());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_refused_status_and_reaction_calls_degrade_them() {
+    for held in [true, false] {
+        let (capture, _guard) = capture();
+        let mut harness = start(
+            Offers::default(),
+            ProgressDetail::Plain,
+            additive(liveness(false)),
+        );
+        let recorder = &harness.recorder;
+        let answers = if held {
+            [&recorder.hold_status, &recorder.hold_reaction]
+        } else {
+            [&recorder.refuse_status, &recorder.refuse_reaction]
+        };
+        for answer in answers {
+            answer.store(2, Ordering::Relaxed);
+        }
+        harness.sink.emit(started());
+        settle().await;
+        harness.policy.terminal(Terminal::Silent).await;
+        for answer in answers {
+            assert_eq!(answer.load(Ordering::Relaxed), 0, "held: {held}");
+        }
+        let degraded = events_named(&capture, "gateway_progress_degraded");
+        for primitive in ["primitive=\"status\"", "primitive=\"reaction\""] {
+            assert_eq!(
+                degraded
+                    .iter()
+                    .filter(|event| event.contains(primitive))
+                    .count(),
+                usize::from(!held),
+                "held: {held}: {degraded:?}"
+            );
+        }
     }
 }
 
