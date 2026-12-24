@@ -404,7 +404,7 @@ fn a_provider_exit_keeps_its_classification_and_carries_its_status_and_stderr() 
             Some(1)
         );
         assert_eq!(
-            provider_failure_detail(&failure),
+            provider_failure_detail(&failure, &[]),
             Some(ProviderFailureDetail {
                 code: "provider-exit".to_owned(),
                 message: expected,
@@ -643,6 +643,64 @@ async fn a_provider_exit_status_is_recorded_on_the_execution_record() {
     assert_eq!(records[0]["fields"]["process.exit.code"].as_u64(), Some(8));
 }
 
+fn sent(
+    method: &str,
+    authority: &str,
+    status: Option<u16>,
+) -> dekopon_broker_host::HttpCallEvidence {
+    dekopon_broker_host::HttpCallEvidence {
+        method: method.to_owned(),
+        authority: authority.to_owned(),
+        status,
+        request_bytes: 0,
+        response_bytes: 0,
+        upstream_request_id: None,
+        vm_session: None,
+        credential_injected: false,
+        usage: None,
+    }
+}
+
+#[test]
+fn a_call_the_broker_ended_names_each_answered_write_and_nothing_else() {
+    let timeout = BrokerHostError::Timeout {
+        operation: "invoke http-probe.fetch".to_owned(),
+        timeout_ms: 30_000,
+    };
+    let memory = BrokerHostError::MemoryBudgetExhausted {
+        requested: 2,
+        maximum: 1,
+    };
+    let get = || sent("GET", "api.example.com:443", Some(200));
+    let head = || sent("HEAD", "api.example.com:443", Some(200));
+    let post = |status| sent("POST", "api.example.com:443", status);
+    let put = || sent("PUT", "files.example.com:8443", Some(201));
+    let one = "The POST to api.example.com was sent and answered, so it may have gone through. \
+               Check before trying again.";
+    let two = "These were sent and answered, so they may have gone through. Check before trying \
+               again: POST to api.example.com, PUT to files.example.com:8443.";
+    for (calls, writes) in [
+        (vec![get(), head()], None),
+        (vec![post(None)], None),
+        (vec![get(), post(Some(200))], Some(one)),
+        (vec![post(None), post(Some(502))], Some(one)),
+        (vec![post(Some(200)), get(), put()], Some(two)),
+    ] {
+        assert_eq!(
+            provider_failure_detail(&timeout, &calls),
+            writes.map(|writes| ProviderFailureDetail::new("provider-timeout", writes))
+        );
+        let ran_out = "The broker ran out of memory for this call.";
+        assert_eq!(
+            provider_failure_detail(&memory, &calls),
+            Some(ProviderFailureDetail::new(
+                "host-memory-budget",
+                &writes.map_or(ran_out.to_owned(), |writes| format!("{ran_out} {writes}")),
+            ))
+        );
+    }
+}
+
 #[test]
 fn a_host_failure_no_provider_reported_carries_no_detail() {
     for failure in [
@@ -652,7 +710,7 @@ fn a_host_failure_no_provider_reported_carries_no_detail() {
         },
         BrokerHostError::StorageDisabled,
     ] {
-        assert_eq!(provider_failure_detail(&failure), None);
+        assert_eq!(provider_failure_detail(&failure, &[]), None);
         assert_eq!(provider_exit_status(&failure), None);
     }
 }
@@ -1149,7 +1207,7 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
         Some(&failure),
         0,
         Some(public_host_error(&failure).to_owned()),
-        provider_failure_detail(&failure),
+        provider_failure_detail(&failure, &[]),
         Vec::new(),
         None,
         None,
@@ -1180,7 +1238,7 @@ fn a_refused_workspace_queue_names_the_path_and_condition() {
             source: StorageHostError::QueueRefused(WorkspaceError::at(path, failure)),
         };
         assert_eq!(
-            provider_failure_detail(&error),
+            provider_failure_detail(&error, &[]),
             Some(ProviderFailureDetail::new(code, path))
         );
     }
@@ -1191,7 +1249,7 @@ fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
     let disk = BrokerHostError::AssetOverBudget;
     assert_eq!(public_host_error(&disk), "over-budget");
     assert_eq!(
-        provider_failure_detail(&disk),
+        provider_failure_detail(&disk, &[]),
         Some(ProviderFailureDetail::new(
             "asset-storage",
             "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space."
@@ -1204,7 +1262,7 @@ fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
     };
     assert_eq!(public_host_error(&input), "invalid-input");
     assert_eq!(
-        provider_failure_detail(&input),
+        provider_failure_detail(&input, &[]),
         Some(ProviderFailureDetail::new(
             "asset-input",
             &format!(
@@ -1245,7 +1303,7 @@ fn terminal_redirect_refusal_keeps_its_safe_label_detail_and_exit_three() {
         Some(3)
     );
     assert_eq!(
-        provider_failure_detail(&failure),
+        provider_failure_detail(&failure, &[]),
         Some(ProviderFailureDetail::new(
             "redirect-refused",
             "signed download redirect refused"
