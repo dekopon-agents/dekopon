@@ -1,3 +1,4 @@
+use crate::receipt::ReadReceipt;
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
 use dekopon_process::{JobId, SubagentId};
 use std::{
@@ -403,6 +404,7 @@ pub(crate) enum Expects {
 pub struct Shown {
     pub(crate) text: String,
     pub(crate) expects: Expects,
+    pub(crate) receipt: Option<ReadReceipt>,
 }
 
 impl Shown {
@@ -412,6 +414,7 @@ impl Shown {
         Self {
             text: Self::bounded(text),
             expects: Expects::Nothing,
+            receipt: None,
         }
     }
 
@@ -420,6 +423,10 @@ impl Shown {
             expects: Expects::Reply,
             ..Self::new(text)
         }
+    }
+
+    pub fn with_receipt(self, receipt: Option<ReadReceipt>) -> Self {
+        Self { receipt, ..self }
     }
 
     fn bounded(mut text: String) -> String {

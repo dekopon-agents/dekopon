@@ -2014,54 +2014,142 @@ async fn an_ended_subagent_takes_its_question_with_it_and_its_answer_reaches_no_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_question_is_recorded_with_where_it_landed_or_why_not() {
+async fn every_send_is_recorded_with_who_sent_it_and_why_it_was_refused() {
+    use crate::tests::{Messages, attribute, exporting_provider};
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    const TEXT: &str = "marker-7f3a";
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test")))
+        .set_default();
     let (job, parent) = crate::jobs::tests::Job::with_call().await;
     let mut questions = job.fixture.children.jobs.take_notices();
     let listener = Subagents::serve(&job.fixture).await;
-    let child = job.fixture.subagent_of(&parent);
-    let nested = job.fixture.subagent_of(&child.scope);
     let tree = job.fixture.tree(Duration::from_secs(60));
     let turn = job.fixture.register(&local_claim("writer"), &tree);
     let foreground = job.fixture.subagent_of(&turn.scope);
-    let waiting =
-        "the script that started you is waiting for you to finish; put this in your final answer";
-    let steer = "--steer reaches only a subagent; send this to 0 without it";
-    let (ask, steered) = (
-        json!({"text":"which release?"}),
-        json!({"text":"which release?", "steer":true}),
-    );
-    for (sender, body, id, delivery, refusal) in [
-        (&child.scope, &ask, Some("1"), "new-turn", None),
-        (&child.scope, &steered, Some("1"), "refused", Some(steer)),
-        (&nested.scope, &ask, Some("1"), "refused", Some(waiting)),
-        (&foreground.scope, &ask, None, "refused", Some(waiting)),
-    ] {
+    let [first, second] = [(); 2].map(|()| job.fixture.subagent_of(&parent));
+    let nested = job.fixture.subagent_of(&first.scope);
+    let Some(crate::calls::Caller::Subagent(crate::calls::Parent::Free(first_id))) = job
+        .fixture
+        .live
+        .parent(&first.scope)
+        .map(|call| call.origin.caller)
+    else {
+        panic!("a job's subagent has a number")
+    };
+    let first_address = format!("job {first_id}");
+    let unknown = format!("1.{}", first_id.number() + 100);
+
+    let next = json!({ "text": TEXT });
+    let steer = json!({"text": TEXT, "steer": true});
+    let long = json!({"text": TEXT.repeat(800)});
+    let blank = json!({"text": " "});
+    let quoted_back = json!({"text": TEXT, "steer": TEXT});
+    let cases = [
+        (&first.scope, "0", &next, "accepted"),
+        (&first.scope, "0", &steer, "steered-parent"),
+        (&first.scope, "1", &next, "parent-only"),
+        (&nested.scope, "0", &next, "parent-waiting"),
+        (&nested.scope, "1", &next, "no-jobs"),
+        (&foreground.scope, "0", &next, "parent-waiting"),
+        (&parent, "0", &next, "no-parent"),
+        (&parent, "7", &next, "not-yours"),
+        (&parent, &unknown, &next, "no-subagent"),
+        (&parent, "1", &blank, "missing-text"),
+        (&parent, "1", &long, "too-long"),
+        (&parent, "1", &quoted_back, "invalid-body"),
+        (&parent, TEXT, &next, "invalid-address"),
+        (&parent, "1", &steer, "accepted"),
+    ];
+    for (sender, address, body, outcome) in cases {
         let bytes = serde_json::to_vec(body).unwrap();
         let token = listener.token(MESSAGE_OPERATION, sender.clone(), &bytes);
         let request = Request::builder()
             .method(Method::POST)
-            .uri(format!("{MESSAGE_PATH}/0"))
+            .uri(format!("{MESSAGE_PATH}/{address}"))
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(
+                "traceparent",
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            )
             .body(Body::from(bytes))
             .unwrap();
-        let (capture, _guard) = crate::tests::capture_spans();
         let mut router = listener.router.clone();
         let answer = async {
-            if refusal.is_none() {
+            if (address, outcome) == ("0", "accepted") {
                 let question = questions.question().await;
                 question.landed.send(crate::jobs::Landed::NewTurn).unwrap();
             }
         };
         let (response, ()) =
             tokio::join!(tower_service::Service::call(&mut router, request), answer);
-        assert_eq!(response.unwrap().status().is_success(), refusal.is_none());
-        let records = capture.events_where("job", &[("message", "job.question")]);
-        assert_eq!(records.len(), 1, "{delivery} {refusal:?}");
-        assert_eq!(records[0].field("job.id"), id);
-        assert_eq!(records[0].field("job.question.delivery"), Some(delivery));
-        assert_eq!(records[0].field("job.question.refusal"), refusal);
+        assert_eq!(
+            response.unwrap().status().is_success(),
+            outcome == "accepted",
+            "{address} {outcome}"
+        );
     }
+    drop((nested, first, second));
+    provider.force_flush().unwrap();
+
+    let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
+    let recorded: Vec<_> = messages
+        .sends()
+        .into_iter()
+        .map(|send| {
+            assert_eq!(
+                send.span_context.trace_id().to_string(),
+                "0af7651916cd43dd8448eb211c80319c"
+            );
+            assert_eq!(send.parent_span_id.to_string(), "b7ad6b7169203331");
+            assert_eq!(attribute(send, "agent.message.route").unwrap(), "live");
+            [
+                "agent.message.from",
+                "agent.message.to",
+                "agent.message.bytes",
+                "agent.message.steer",
+                "agent.message.receivers",
+                "agent.message.outcome",
+            ]
+            .map(|name| attribute(send, name).unwrap_or_default())
+        })
+        .collect();
+    let asker = first_address.as_str();
+    let unknown = format!("job {unknown}");
+    assert_eq!(
+        recorded,
+        [
+            [asker, "parent", "11", "false", "1", "accepted"],
+            [asker, "parent", "11", "true", "0", "steered-parent"],
+            [asker, "job 1", "11", "false", "0", "parent-only"],
+            ["job 1", "parent", "11", "false", "0", "parent-waiting"],
+            ["job 1", "job 1", "11", "false", "0", "no-jobs"],
+            ["", "parent", "11", "false", "0", "parent-waiting"],
+            ["job 1", "parent", "11", "false", "0", "no-parent"],
+            ["job 1", "job 7", "11", "false", "0", "not-yours"],
+            ["job 1", &unknown, "11", "false", "0", "no-subagent"],
+            ["job 1", "job 1", "1", "false", "0", "missing-text"],
+            ["job 1", "job 1", "8800", "false", "0", "too-long"],
+            ["job 1", "job 1", "", "", "0", "invalid-body"],
+            ["job 1", "", "", "", "0", "invalid-address"],
+            ["job 1", "job 1", "11", "true", "3", "accepted"],
+        ]
+    );
+    let sends = messages.sends();
+    let (reached, others) = sends.split_last().unwrap();
+    for send in others {
+        assert_eq!(messages.reads(send), []);
+    }
+    assert_eq!(
+        messages.reads(reached),
+        vec![("unread".to_owned(), None); 3],
+        "each subagent that ended with it waiting"
+    );
+    messages.assert_leave_out(TEXT);
     job.stop().await;
 }
 

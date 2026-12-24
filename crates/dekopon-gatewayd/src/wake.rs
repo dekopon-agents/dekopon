@@ -6,6 +6,7 @@ use std::{
 use dekopon_agent::{
     BrokerLeg, BrokerLegError, IdSequence, current_trace_parent,
     prompt::ReviewProgress,
+    receipt::{ReadReceipt, Sent},
     wake::{CancelledWake, WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
 use dekopon_broker_protocol::{
@@ -360,20 +361,25 @@ impl Anchor {
         asker: dekopon_process::SubagentId,
         text: String,
         asked_in: Option<TraceParent>,
+        sent: Option<Sent>,
         ended: dekopon_process::CancelSignal,
     ) -> InboundMessage {
         let shown = dekopon_agent::arrival::Speaker::Subagent(asker).render(&text);
-        let message = self.inbound_message(
+        let mut message = self.inbound_message(
             MessageId::Subagent {
                 origin: self.origin.clone(),
                 asker,
                 agent: self.agent.clone(),
                 asked: std::time::SystemTime::now(),
                 ended,
+                receipt: None,
             },
             text,
             asked_in,
         );
+        if let MessageId::Subagent { receipt, .. } = &mut message.message_id {
+            *receipt = sent.map(|sent| ReadReceipt::offered(sent, message.receive_span.clone()));
+        }
         self.in_its_chat(message, shown)
     }
 

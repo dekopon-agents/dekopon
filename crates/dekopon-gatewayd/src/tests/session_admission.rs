@@ -55,13 +55,32 @@ async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
     followed.message_id = MessageId::Follow("native-id".into(), 0);
     let anchor = crate::wake::Anchor::for_job(&message(""), &journal_route()).unwrap();
     let id = dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1);
-    let question =
-        anchor.question_inbound(id, "which release?".to_owned(), None, CancelSignal::never());
+    let (capture, _subscriber) = capture_spans();
+    let sent = dekopon_agent::receipt::Sent::new(
+        dekopon_telemetry::TraceContextParts {
+            trace_id: [1; 16],
+            span_id: [2; 8],
+            flags: 1,
+        },
+        "parent".to_owned(),
+    );
+    let question = anchor.question_inbound(
+        id,
+        "which release?".to_owned(),
+        None,
+        Some(sent),
+        CancelSignal::never(),
+    );
+    let receipt = question.message_id.receipt();
+    assert!(receipt.is_some());
     let (landed, answer) = tokio::sync::oneshot::channel();
 
     for (inbound, asker) in [
         (followed, None),
-        (question, Some(crate::session::Asker::Subagent(landed))),
+        (
+            question,
+            Some(crate::session::Asker::Subagent(landed, receipt)),
+        ),
     ] {
         crate::session::run_session_serving(
             Arc::clone(&runner),
@@ -84,6 +103,16 @@ async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
     assert!(
         answer.await.is_err(),
         "the subagent hears that nobody took it"
+    );
+    assert!(
+        !capture.records().iter().any(|record| matches!(
+            record,
+            dekopon_test_support::Record::Span {
+                name: "agent.message.read",
+                ..
+            }
+        )),
+        "a refused question has no reader"
     );
     assert!(
         driver.replies().is_empty(),

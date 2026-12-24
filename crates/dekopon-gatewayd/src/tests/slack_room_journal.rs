@@ -6502,6 +6502,7 @@ async fn a_question_that_opens_a_room_turn_recalls_the_room_and_is_recorded_in_i
             dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
             "which release?".into(),
             None,
+            None,
             CancelSignal::never(),
         );
         let driver = Arc::new(RoomDriver::default());
@@ -6706,6 +6707,7 @@ fn a_jobs_question_and_its_end_sort_among_the_posts_around_them() {
     let asked = anchor.question_inbound(
         dekopon_process::SubagentId::new(job, 1),
         "which release?".into(),
+        None,
         None,
         CancelSignal::never(),
     );

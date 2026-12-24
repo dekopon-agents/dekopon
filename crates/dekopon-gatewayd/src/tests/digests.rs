@@ -88,6 +88,7 @@ fn a_jobs_end_and_a_subagents_question_are_a_channels_own_turns_but_not_a_person
                 dekopon_process::SubagentId::new(job, 1),
                 "which release?".into(),
                 None,
+                None,
                 dekopon_process::CancelSignal::never(),
             ),
         ] {
