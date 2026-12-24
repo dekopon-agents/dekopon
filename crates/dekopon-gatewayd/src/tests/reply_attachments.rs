@@ -318,6 +318,65 @@ async fn five_images_are_one_slack_share_with_the_answer() {
     assert!(dispatched(&capture, "false").is_empty());
 }
 
+fn posted_texts(slack: &SlackStandIn) -> Vec<String> {
+    slack
+        .calls_to("/api/chat.postMessage")
+        .iter()
+        .map(|body| {
+            let body: Value = serde_json::from_str(body).expect("post JSON");
+            body["text"].as_str().expect("post text").to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_slack_answer_with_files_posts_the_same_text_as_one_without() {
+    let long = format!("{}end.", "word ".repeat(2_600));
+    let mut table = "| a | b | c | d | e |\n| --- | --- | --- | --- | --- |\n".to_owned();
+    for row in 0..101 {
+        table.push_str(&format!("| row {row} {} |\n", "| a longer cell ".repeat(5)));
+    }
+    let wide = format!("Every row:\n\n{table}\nThat is all.");
+    for text in [&long, &wide] {
+        assert!(text.len() > MAX_OUTBOUND_TEXT_BYTES);
+        let alone = SlackStandIn::start(None);
+        let directory = temporary();
+        let (broker, _) =
+            stub_broker_assets(directory.path(), vec![plain_response(probe_listing())]).await;
+        run_session(
+            runner(broker, ModelScript::new([answer(text)]), 4),
+            route(model_config()),
+            slack_inbound(),
+            crate::tests::slack(&alone.mock.base).driver(),
+        )
+        .await;
+
+        let (capture, _guard) = capture_spans();
+        let slack = SlackStandIn::start(None);
+        run_five_images(&slack, five_image_models(Some(text)), slack_inbound()).await;
+
+        let posts = posted_texts(&slack);
+        assert_eq!(posts, posted_texts(&alone));
+        if *text == long {
+            assert_eq!(posts.concat(), long);
+        } else {
+            let posted = posts.concat();
+            assert!((0..101).all(|row| posted.contains(&format!("| row {row} "))));
+        }
+        let completions = slack.completions();
+        let [share] = completions.as_slice() else {
+            panic!("one share: {completions:?}")
+        };
+        assert_eq!(
+            share["files"].as_array().map(Vec::len),
+            Some(IMAGES as usize)
+        );
+        assert!(share.get("initial_comment").is_none(), "{share}");
+        assert!(share.get("blocks").is_none(), "{share}");
+        assert_eq!(dispatched(&capture, "true"), ids(1..=IMAGES));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slack_image_answer_edits_its_progress_post_and_threads_the_images_under_it() {
     let (capture, _guard) = capture_spans();
@@ -530,7 +589,10 @@ fn three_image_models(answer_text: &str) -> Arc<ModelScript> {
     ])
 }
 
-async fn run_three_images_on_telegram(accepted_photos: usize, answer_text: &str) -> CaptureLayer {
+async fn run_three_images_on_telegram(
+    accepted_photos: usize,
+    answer_text: &str,
+) -> (CaptureLayer, HttpMock) {
     let (capture, _guard) = capture_spans();
     let photos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let http = spawn_http_mock(move |path, _body| {
@@ -559,19 +621,31 @@ async fn run_three_images_on_telegram(accepted_photos: usize, answer_text: &str)
     )
     .await
     .expect("session finishes");
-    capture
+    (capture, http)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_failure_after_every_photo_still_records_each_photo_dispatched() {
-    let capture = run_three_images_on_telegram(3, &"x".repeat(1_100)).await;
+    let (capture, _) = run_three_images_on_telegram(3, &"x".repeat(1_100)).await;
     assert_eq!(dispatched(&capture, "true"), ids(1..=3));
     assert!(dispatched(&capture, "false").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_long_telegram_answer_with_photos_keeps_the_gateway_bound() {
+    let (_, http) = run_three_images_on_telegram(3, &"é".repeat(4_500)).await;
+    let calls = http.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(_, body)| body.contains("truncated by the gateway")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_photo_failure_after_an_earlier_photo_records_only_the_delivered_one() {
-    let capture = run_three_images_on_telegram(1, "Three kittens.").await;
+    let (capture, _) = run_three_images_on_telegram(1, "Three kittens.").await;
     assert_eq!(dispatched(&capture, "true"), ids([1]));
     assert_eq!(dispatched(&capture, "false"), ids([2, 3]));
 }

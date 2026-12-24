@@ -4835,7 +4835,16 @@ async fn session_turn(
     let (terminal, completed_outcome, failure) = match &outcome {
         Ok(outcome) => {
             let text = if !images.is_empty() {
-                bound_outbound(&outcome.answer)
+                match message.reply {
+                    ReplyTarget::Slack { .. } => outcome.answer.clone(),
+                    ReplyTarget::Fauxlack { .. }
+                    | ReplyTarget::Discord { .. }
+                    | ReplyTarget::Telegram { .. }
+                    | ReplyTarget::WhatsApp { .. }
+                    | ReplyTarget::GithubTrace
+                    | ReplyTarget::Check
+                    | ReplyTarget::Local { .. } => bound_outbound(&outcome.answer),
+                }
             } else if outcome.answer.is_empty() {
                 EMPTY_REPLY.to_owned()
             } else {

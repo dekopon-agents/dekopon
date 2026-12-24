@@ -2769,12 +2769,16 @@ impl SlackReplier {
             driver: self,
             reply,
         };
-        if !reply.text.trim().is_empty() {
+        let every_file = (0..files.names.len()).collect();
+        let has_text = !reply.text.trim().is_empty();
+        if has_text {
             posts(reply).send_into(target, stop, sent).await?;
         }
         if stop.is_cancelled() {
-            return Err(TransportError::AnswerStopped {
-                confirmed: reply.text.len(),
+            return Err(if has_text {
+                TransportError::AttachmentsMissing { failed: every_file }
+            } else {
+                TransportError::AnswerStopped { confirmed: 0 }
             });
         }
         let shared = self
@@ -2800,9 +2804,7 @@ impl SlackReplier {
                 error: &error
             );
         }
-        Err(TransportError::AttachmentsMissing {
-            failed: (0..files.names.len()).collect(),
-        })
+        Err(TransportError::AttachmentsMissing { failed: every_file })
     }
 
     async fn send_unattached(
@@ -7321,7 +7323,8 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_stop_after_slack_refuses_the_shared_text_sends_nothing_more() {
-        for (stopped_at, confirmed) in [(SHARE, 0), ("/api/chat.postMessage", 12)] {
+        use dekopon_agent::attachment::PostError;
+        for (stopped_at, posts) in [(SHARE, 0), ("/api/chat.postMessage", 1)] {
             let (handle, stop) = CancelSignal::pair();
             let mock = spawn_files_mock(move |path, _| {
                 if path == stopped_at {
@@ -7331,14 +7334,16 @@ mod driver_tests {
             });
             let mut sent = super::Sent::default();
             let stopped = replier(&mock.base, SlackExperience::Classic)
-                .send_reply(&answer_target(), two_kittens(), &stop, &mut sent)
+                .post_now(&answer_target(), two_kittens(), &stop, &mut sent)
                 .await
                 .unwrap_err();
-            assert!(
-                matches!(&stopped, TransportError::AnswerStopped { confirmed: bytes } if *bytes == confirmed),
-                "{stopped_at}: {stopped:?}"
-            );
-            assert_eq!(posted_texts(&mock).len(), usize::from(confirmed > 0));
+            // Only a partial post keeps its landed text in the turn's record.
+            let expected = match posts {
+                0 => matches!(&stopped, PostError::Stopped),
+                _ => matches!(&stopped, PostError::Partial { failed } if *failed == [0, 1]),
+            };
+            assert!(expected, "{stopped_at}: {stopped:?}");
+            assert_eq!(posted_texts(&mock).len(), posts, "{stopped_at}");
             assert_eq!(shares(&mock), 1, "{stopped_at}");
         }
     }
