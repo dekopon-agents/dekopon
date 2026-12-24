@@ -285,7 +285,11 @@ fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_po
         "🟣".repeat(5000),
     ];
     for text in &texts {
-        assert!(batch.offer("key".into(), 1, message(text), now));
+        let mut post = message(text);
+        if text.len() > crate::transport::MAX_INBOUND_TEXT_BYTES {
+            post.assets.push(pending("chart.png", "image/png", 3));
+        }
+        assert!(batch.offer("key".into(), 1, post, now));
     }
     for index in texts.len()..crate::session::MAILBOX_CAPACITY {
         assert!(batch.offer("key".into(), 1, message(&index.to_string()), now));
@@ -298,6 +302,7 @@ fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_po
         assert!(line.ends_with(text));
     }
     assert!(fired.earlier[3].len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(fired.earlier[3].contains("\n[posted a file: chart.png"));
     assert!(fired.earlier[3].ends_with("[message truncated by the gateway]"));
 }
 
