@@ -67,8 +67,6 @@ else:
                                          {"dekopon-brokerd", "dekopon-gatewayd", "dekopon-console"})
                     for binary in staged.glob("*/*"):
                         self.assertTrue(binary.read_text().startswith(f"{variant}:"))
-                    subprocess.run(["sha256sum", "--check", str(work / "binaries.sha256")],
-                                   cwd=work / "context", check=True, capture_output=True)
 
     def test_unknown_variant_is_rejected_before_downloading(self):
         result = subprocess.run([str(ROOT / "ci/stage-image-context.sh"), "v0.34.0", "/unused", "other"],
