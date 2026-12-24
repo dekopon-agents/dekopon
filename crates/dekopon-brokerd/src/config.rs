@@ -869,6 +869,7 @@ const MERGE_RULES: MergeRules = MergeRules {
     merged_by_name: &["principals", "agents", "capabilities", "providerSettings"],
     concatenated: &["identities", "providers"],
 };
+const MAX_NON_PUBLIC_HTTPS: usize = 8;
 const FRAGMENT_EXTENSION: &str = "yaml";
 const POLICY_EXTENSION: &str = "cedar";
 
@@ -1491,8 +1492,13 @@ async fn resolve(
     }
     let plaintext_hosts = PlaintextHosts::new(&config.http.plaintext_hosts)
         .map_err(|source| ConfigError::InvalidPlaintextHost { source })?;
-    if config.http.extra_ca_bundles.len() > 8 || config.http.non_public_https.len() > 8 {
+    if config.http.extra_ca_bundles.len() > 8 {
         return Err(ConfigError::InvalidHttpsConfiguration);
+    }
+    if config.http.non_public_https.len() > MAX_NON_PUBLIC_HTTPS {
+        return Err(ConfigError::TooManyNonPublicHttps {
+            maximum: MAX_NON_PUBLIC_HTTPS,
+        });
     }
     let mut extra_ca_bundles = Vec::new();
     for path in &config.http.extra_ca_bundles {
@@ -1520,13 +1526,19 @@ async fn resolve(
     }
     let mut non_public_https = Vec::new();
     for authority in &config.http.non_public_https {
-        let entry = NonPublicHttpsAuthority::new(authority)
-            .map_err(|_error| ConfigError::InvalidHttpsConfiguration)?;
+        let entry = NonPublicHttpsAuthority::new(authority).map_err(|reason| {
+            ConfigError::InvalidNonPublicHttps {
+                entry: authority.clone(),
+                reason,
+            }
+        })?;
         if non_public_https
             .iter()
             .any(|existing: &NonPublicHttpsAuthority| existing.authority == entry.authority)
         {
-            return Err(ConfigError::InvalidHttpsConfiguration);
+            return Err(ConfigError::DuplicateNonPublicHttps {
+                entry: authority.clone(),
+            });
         }
         non_public_https.push(entry);
     }
@@ -1838,10 +1850,14 @@ pub enum ConfigError {
         #[source]
         source: PlaintextHostError,
     },
-    #[error(
-        "http.extraCABundles requires absolute readable PEM files (64 KiB maximum); http.nonPublicHttps requires unique exact DNS authorities"
-    )]
+    #[error("http.extraCABundles requires absolute readable PEM files (64 KiB maximum)")]
     InvalidHttpsConfiguration,
+    #[error("http.nonPublicHttps has too many entries; maximum is {maximum}")]
+    TooManyNonPublicHttps { maximum: usize },
+    #[error("http.nonPublicHttps entry `{entry}` is invalid: {reason}")]
+    InvalidNonPublicHttps { entry: String, reason: &'static str },
+    #[error("http.nonPublicHttps entry `{entry}` is a duplicate")]
+    DuplicateNonPublicHttps { entry: String },
     #[error(
         "providerSettings must contain at most one bounded JSON object per provider (4 KiB each)"
     )]
