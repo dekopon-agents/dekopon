@@ -239,6 +239,16 @@ impl SlackChat {
         .await
     }
 
+    async fn cleared(&self, experience: SlackExperience) -> (usize, Value) {
+        self.call("the sign is cleared", |method, body| match experience {
+            SlackExperience::Agent => {
+                method == "agents.sessions.setStatus" && body["status"] == "active"
+            }
+            SlackExperience::Classic => method == "chat.delete",
+        })
+        .await
+    }
+
     fn posted_at(&self, post: &Value) -> String {
         let nth = self
             .http
@@ -299,14 +309,7 @@ async fn a_jobs_turn_shows_it_is_working_until_its_answer() {
                 method == "chat.postMessage" && body.to_string().contains("Done counting.")
             })
             .await;
-        let (cleared, _) = chat
-            .call("the sign is cleared", |method, body| match experience {
-                SlackExperience::Agent => {
-                    method == "agents.sessions.setStatus" && body["status"] == "active"
-                }
-                SlackExperience::Classic => method == "chat.delete",
-            })
-            .await;
+        let (cleared, _) = chat.cleared(experience).await;
         match experience {
             SlackExperience::Agent => {
                 assert!(shown < answered && answered < cleared, "{case}");
@@ -364,6 +367,8 @@ async fn a_jobs_turn_asks_with_buttons_and_a_press_answers_it() {
                 body.to_string().contains("dekopon-answer-1")
             })
             .await;
+        // A press that beats Slack's reply to the question is ignored; the turn ends after that reply.
+        chat.cleared(experience).await;
         let buttons = question["blocks"].as_array().unwrap().last().unwrap();
         chat.press(&question, &buttons["elements"][0]);
         chat.call("the press is answered", |_, body| {
@@ -426,6 +431,73 @@ async fn a_jobs_turn_shows_typing_in_discord() {
     })
     .await;
     served.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
+    use crate::wake::WakeOrigin;
+    for (origin, experience) in [
+        WakeOrigin::Digest(crate::store::CheckState::Ready),
+        WakeOrigin::Repeat,
+    ]
+    .into_iter()
+    .flat_map(|origin| EXPERIENCES.map(|experience| (origin.clone(), experience)))
+    {
+        let case = format!("{origin:?} {experience:?}");
+        let directory = temporary();
+        let (broker, _) = scripted_broker(
+            directory.path(),
+            vec![(principal_listing("alice"), vec![])],
+            &["gateway-actions.deliver-wake", "gateway-actions.progress"],
+            None,
+        )
+        .await;
+        let models =
+            InterruptibleModel::at_request([script_call("true"), answer("Checked it.")], 2);
+        let http = spawn_http_mock(slack_handler(Vec::new()));
+        let transport = slack_with(&http.base, experience, LivenessConfig::default());
+        let mut bound = route(model_config());
+        bound.transport = "scientist-slack".into();
+        bound.indicators.insert(
+            ConversationKind::Thread,
+            Arc::new(ResolvedLiveness {
+                settings: LivenessSettings {
+                    mode: LivenessMode::Native,
+                    progress: ProgressSurface::Message,
+                    ..LivenessSettings::default()
+                },
+                ..ResolvedLiveness::default()
+            }),
+        );
+        let mut person = owned_slack_message("Watch this.", false);
+        person.liveness = Some(LivenessTarget::Slack {
+            channel_id: "c0123abc".into(),
+            thread_ts: ROOT.into(),
+            message_ts: ROOT.into(),
+            initiator_user_id: ASKER.into(),
+            conversation_id: "c0123abc".into(),
+        });
+        let wake = Anchor::from_inbound(&person, &bound).unwrap().inbound(
+            dekopon_agent::wake::WakeId(1),
+            "check".into(),
+            "check".into(),
+            origin,
+        );
+        let running = runner_with(broker, Arc::new(Arc::clone(&models)), 4);
+        let turn = tokio::spawn(run_session(running, bound, wake, transport.driver()));
+        models.wait_until_entered().await;
+        assert!(http.calls().is_empty(), "{case}: {:?}", http.calls());
+        models.release();
+        turn.await.unwrap();
+        let calls = http.calls();
+        assert!(
+            calls
+                .iter()
+                .all(|(path, _)| path == "/api/chat.postMessage"),
+            "{case}: {calls:?}"
+        );
+        assert_eq!(calls.len(), 1, "{case}: {calls:?}");
+    }
 }
 
 #[test]

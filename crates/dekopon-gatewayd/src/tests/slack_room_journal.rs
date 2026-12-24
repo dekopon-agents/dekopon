@@ -6552,6 +6552,73 @@ async fn a_finished_jobs_turn_recalls_the_room_and_is_recorded_in_it() {
     }
 }
 
+fn output_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.rfind("line ").map(|at| line[at..].to_owned()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_job_result_replays_only_the_lines_its_turn_was_shown() {
+    for (room, answered) in SHARED_ROOMS
+        .into_iter()
+        .flat_map(|room| [true, false].map(|answered| (room, answered)))
+    {
+        let case = format!("{room:?} answered: {answered}");
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            ["alice", "alice", "alice", "bob"]
+                .map(|who| mapped(who, "cli-probe.upper"))
+                .into(),
+        )
+        .await;
+        let models = ModelScript::scripted([
+            Some(script_call(
+                "n=1000; while [ $n -lt 2620 ]; do echo \"line $n\"; n=$((n+1)); done &",
+            )),
+            Some(answer("Counting.")),
+            answered.then(|| answer("Two problems found.")),
+            Some(answer("Fixed.")),
+        ]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let mut notices = runner.jobs.take_notices();
+        let (mut route, [started, later]) = shared_room(
+            room,
+            [
+                upload("u1", ROOT, ROOT, "photo.png"),
+                said("u2", "1700000000.000003", ROOT, "Fix the second one."),
+            ],
+        );
+        route.background_job_max_runtime = Duration::from_secs(10);
+        let driver = Arc::new(RoomDriver::default());
+        let run = |message| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        run(started).await;
+        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let sent = output_lines(&notice.text);
+        run(notice).await;
+        run(later).await;
+
+        let shown = joined(&models.prompt(2));
+        assert_eq!(listed(&models.prompt(2)), [1001], "{case}");
+        let replayed = joined(&models.prompt(3));
+        assert!(output_lines(&shown).len() < sent.len(), "{case}");
+        assert!(output_lines(&replayed) == output_lines(&shown), "{case}");
+        assert!(replayed.contains("Warning: truncated output"), "{case}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_jobs_turn_is_remembered_outside_shared_rooms() {
     for kind in [

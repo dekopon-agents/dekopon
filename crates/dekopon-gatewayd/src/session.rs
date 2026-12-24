@@ -3630,6 +3630,9 @@ async fn session_turn(
     } else {
         (message.text.as_str(), "")
     };
+    let inbound = job.map_or(inbound, |job| {
+        &inbound[..inbound.floor_char_boundary(job.metadata)]
+    });
     let text = PromptFrame {
         inventory: Some(&inventory),
         participant: participant.as_ref(),
@@ -3637,9 +3640,7 @@ async fn session_turn(
         stop: stop_notice.as_deref(),
     }
     .inventory(
-        job.map_or(inbound, |job| {
-            &inbound[..inbound.floor_char_boundary(job.metadata)]
-        }),
+        inbound,
         &registered,
         native_inputs,
         text_reader,
@@ -3650,9 +3651,15 @@ async fn session_turn(
         },
     );
     let mut text = participants::with_handle(text, asker_handle);
-    if let Some(job) = job {
-        crate::jobs::fit_notice(&mut text, &job.result.output);
-    }
+    // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
+    let shown_notice = job.map(|job| {
+        let metadata = crate::jobs::fit_notice(&mut text, &job.result.output);
+        let mut shown = inbound.to_owned();
+        let limit = crate::transport::MAX_INBOUND_TEXT_BYTES
+            - attribution_header(participant.as_ref()).len();
+        crate::jobs::push_window(&mut shown, &text[metadata..], limit);
+        shown
+    });
     text.push_str(facts);
     if let Some(time) = companion(Opening::Time(time_reference)) {
         text.push_str("\n\n");
@@ -4242,7 +4249,8 @@ async fn session_turn(
         let text = if as_sent {
             text.clone()
         } else {
-            attributed_prompt(participant.as_ref(), authored)
+            let shown = shown_notice.as_deref().unwrap_or(authored);
+            attributed_prompt(participant.as_ref(), shown)
         };
         (source, text)
     });
