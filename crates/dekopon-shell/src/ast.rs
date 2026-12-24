@@ -164,7 +164,7 @@ pub struct CaseClause {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionDefinition {
     pub name: String,
-    pub body: Program,
+    pub body: Arc<Program>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

@@ -37,25 +37,8 @@ use thiserror::Error;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
-// macOS enforces no memory limit on a process, so a script's process limits its own allocator.
-#[cfg(target_os = "macos")]
-#[global_allocator]
-static ALLOCATOR: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
-
 #[cfg(unix)]
-fn limit_allocator(further: u64) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let further = usize::try_from(further).unwrap_or(usize::MAX);
-        ALLOCATOR
-            .set_limit(ALLOCATOR.allocated().saturating_add(further))
-            .map_err(|()| "the script's process already holds more than its limit".to_owned())
-    }
-    #[cfg(not(target_os = "macos"))]
-    Err(format!(
-        "no allocator here can stop at {further} more bytes"
-    ))
-}
+dekopon_shell::script_allocator!();
 
 #[cfg(unix)]
 const BLOCKING_EXIT_TIMEOUT: Duration = Duration::from_secs(5);

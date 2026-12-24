@@ -359,6 +359,43 @@ async fn in_bound_prefix_that_over_promises_fails_instead_of_decoding_a_short_fr
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_descriptor_waits_for_room_when_its_reader_is_behind() {
+    use std::os::fd::AsFd as _;
+    use tokio::io::AsyncReadExt as _;
+
+    let (full, _reader) = tokio::net::UnixStream::pair().expect("socketpair");
+    let mut capacity = 0;
+    while full.try_write(&[0]).is_ok() {
+        capacity += 1;
+    }
+    for room in [1, 8, 15, 16, 32] {
+        let (writer, reader) = tokio::net::UnixStream::pair().expect("socketpair");
+        let backlog = capacity - room;
+        for _ in 0..backlog {
+            writer.try_write(&[0]).expect("a backlog that leaves room");
+        }
+        let mut reader = super::DescriptorStream::new(reader);
+        let sent = writer.as_fd().try_clone_to_owned().expect("a descriptor");
+        let mut writer = super::DescriptorStream::new(writer);
+        let descriptors = [sent.as_fd()];
+        let write = writer.write_frame(&"frame", &descriptors, FrameLimits::default());
+        let read = async {
+            tokio::task::yield_now().await;
+            reader
+                .read_exact(&mut vec![0; backlog])
+                .await
+                .expect("read the backlog");
+            reader.read_frame::<String>(FrameLimits::default()).await
+        };
+        let (written, read) = tokio::join!(write, read);
+        written.unwrap_or_else(|error| panic!("{room} bytes free: {error:?}"));
+        let (frame, received) = read.expect("read the frame");
+        assert_eq!((frame.as_str(), received.len()), ("frame", 1));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_completed_request_can_wait_for_peer_disconnection() {
     let (peer, server) = tokio::net::UnixStream::pair().expect("socketpair");
     let watcher = super::DescriptorStream::new(server);

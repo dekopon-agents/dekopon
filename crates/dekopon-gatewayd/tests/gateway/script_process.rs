@@ -109,3 +109,157 @@ fn six_stages_holding_128_mib_fit_in_a_checks_memory() {
     assert_eq!(outcome.output, "134217728");
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
 }
+
+#[test]
+fn a_script_that_needs_too_much_memory_ends_alone_beside_another_chats() {
+    let lines = "awk 'BEGIN { while (1) print \"a line that is here to take memory\" }'";
+    for greedy in [
+        GROWS.to_owned(),
+        "echo said; awk 'BEGIN { text = \"aaaaaaaa\"; while (1) text = text text }'".to_owned(),
+        format!("echo said; {lines} | sort"),
+        format!("echo said; {lines} | tail -n 1000000000"),
+    ] {
+        let ended = AtomicBool::new(false);
+        let (outcome, beside) = thread::scope(|scope| {
+            let beside = scope.spawn(|| {
+                let mut outputs = Vec::new();
+                while !ended.load(Ordering::Acquire) {
+                    let script =
+                        "printf '3\\n1\\n2\\n' | sort -r | awk '{ sum += $1 } END { print sum }'; echo done";
+                    outputs.push(shell().run(script, &Meeting::default()).output);
+                }
+                outputs
+            });
+            let outcome = shell().run(&greedy, &Meeting::default());
+            ended.store(true, Ordering::Release);
+            (outcome, beside.join().unwrap())
+        });
+        assert_eq!(outcome.output, OUT_OF_MEMORY, "{greedy}");
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{greedy}");
+        assert!(!beside.is_empty(), "{greedy}");
+        assert!(
+            beside.iter().all(|output| output == "6\ndone"),
+            "{beside:?}"
+        );
+    }
+}
+
+async fn hanging_fetch() -> (tokio::net::TcpListener, String) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the hanging fetch binds");
+    let host = listener.local_addr().expect("its address").to_string();
+    (listener, host)
+}
+
+enum Ends {
+    Stop,
+    TimeLimit,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_cut_off_in_a_command_still_gives_its_finished_jobs_output_and_names_the_command()
+{
+    let audit = Audit::exclusive().await;
+    for ends in [Ends::Stop, Ends::TimeLimit] {
+        let (listener, host) = hanging_fetch().await;
+        let script = format!(
+            "echo printed; echo finished & sleep 1; httpprobe fetch --uri http://{host}/; echo never"
+        );
+        let fixture = boot_with(
+            temporary(),
+            vec![bash_tool_call("cut", &script), final_answer("Done.")],
+            "off",
+            false,
+            &Timing {
+                jobs: true,
+                fetch_host: Some(host),
+                script_timeout_ms: match ends {
+                    Ends::Stop => None,
+                    Ends::TimeLimit => Some(3_000),
+                },
+                ..Timing::default()
+            },
+        )
+        .await;
+        let socket = fixture.socket();
+        let asking = tokio::task::spawn_blocking(move || ask(&socket, MAPPED_SUBJECT, "fetch it"));
+        let (_hanging, _) = listener.accept().await.expect("the script fetches");
+        match ends {
+            Ends::Stop => {
+                let socket = fixture.socket();
+                let stop = json!({"subject": MAPPED_SUBJECT, "text": "stop"}).to_string();
+                tokio::task::spawn_blocking(move || {
+                    let mut stream = UnixStream::connect(socket).expect("a second caller");
+                    writeln!(stream, "{stop}").expect("the stop is sent");
+                })
+                .await
+                .expect("the stop is sent");
+            }
+            Ends::TimeLimit => {}
+        }
+        asking.await.expect("the turn ends");
+        let output = || {
+            let records = audit.capture.records();
+            let result = records
+                .iter()
+                .find(|record| record.field("audit.event") == Some("agent.tool.output"))?;
+            result.field("output").map(str::to_owned)
+        };
+        while output().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let closing = match ends {
+            Ends::Stop => "script cancelled",
+            Ends::TimeLimit => "script exceeded its 3000ms deadline",
+        };
+        assert_eq!(
+            output().unwrap(),
+            format!(
+                "printed\n[1]\nfinished\nhttpprobe: stopped while running; it may have completed\ndekopon-shell: {closing}"
+            )
+        );
+        audit.capture.clear();
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_reads_all_of_a_five_mebibyte_file_its_job_wrote() {
+    let _audit = Audit::unread().await;
+    let nested = format!(
+        "{}echo deep;{}",
+        "if true; then ".repeat(60),
+        " fi;".repeat(60)
+    );
+    let script = format!(
+        r#"deep() {{ {nested} }}
+say() {{ echo said; }}
+prefix=line
+{{ say; awk -v prefix="$prefix" 'BEGIN {{ for (i = 0; i < 5120; i++) printf "%s%01019d\n", prefix, i }}' > big; }} &
+wait
+cat big | wc -c
+awk '$0 != sprintf("line%01019d", NR - 1) {{ wrong++ }} END {{ print NR, wrong + 0 }}' big"#
+    );
+    let fixture = boot_with(
+        temporary(),
+        vec![bash_tool_call("big", &script), final_answer("Done.")],
+        "off",
+        false,
+        &Timing {
+            jobs: true,
+            ..Timing::default()
+        },
+    )
+    .await;
+    let socket = fixture.socket();
+    let reply = tokio::task::spawn_blocking(move || ask(&socket, MAPPED_SUBJECT, "write it"))
+        .await
+        .expect("the turn ends");
+    assert_eq!(reply, "Done.");
+    assert_eq!(
+        fixture.tool_result("big"),
+        "[1]\nsaid\n5242880\n5120 0\n[exit code: 0]"
+    );
+    fixture.shutdown().await;
+}

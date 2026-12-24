@@ -302,12 +302,12 @@ impl std::fmt::Display for LexError {
     }
 }
 
-struct PendingHereDoc {
+struct PendingHereDoc<'a> {
     delimiter: String,
     strip_tabs: bool,
     expand: bool,
     line: usize,
-    depth: parser::depth::Depth,
+    depth: parser::depth::Depth<'a>,
     body: HereDocument,
 }
 
@@ -381,8 +381,8 @@ pub(crate) struct Lexer<'a> {
     word_line: usize,
     word_offset: usize,
     token_offset: usize,
-    pending_here_docs: Vec<PendingHereDoc>,
-    depth: parser::depth::Depth,
+    pending_here_docs: Vec<PendingHereDoc<'a>>,
+    depth: parser::depth::Depth<'a>,
     position: Position,
     assignment: Option<PendingAssignment>,
     literal_is_name: bool,
@@ -392,7 +392,7 @@ pub(crate) struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    pub(crate) fn new(source: &'a str, depth: parser::depth::Depth, start_line: usize) -> Self {
+    pub(crate) fn new(source: &'a str, depth: parser::depth::Depth<'a>, start_line: usize) -> Self {
         Self {
             source,
             chars: Chars { source, offset: 0 }.peekable(),
@@ -424,7 +424,7 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 
-    pub(crate) fn set_parser_depth(&mut self, depth: parser::depth::Depth) {
+    pub(crate) fn set_parser_depth(&mut self, depth: parser::depth::Depth<'a>) {
         self.depth = depth;
     }
 
@@ -1016,7 +1016,10 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn read_here_doc_body(&mut self, specification: &PendingHereDoc) -> Result<String, ParseError> {
+    fn read_here_doc_body(
+        &mut self,
+        specification: &PendingHereDoc<'_>,
+    ) -> Result<String, ParseError> {
         let mut body = String::new();
         loop {
             let mut line = String::new();
@@ -1063,7 +1066,7 @@ impl<'a> Lexer<'a> {
     fn interpolate_here_doc_body(
         body: &str,
         line: usize,
-        depth: parser::depth::Depth,
+        depth: parser::depth::Depth<'a>,
     ) -> Result<Vec<WordPart>, ParseError> {
         let mut lexer = Lexer::new(body, depth, line);
         lexer.read_interpolated(

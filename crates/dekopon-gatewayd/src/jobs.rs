@@ -2158,6 +2158,7 @@ impl JobControl for JobContext {
             free,
             maximum: self.jobs.maximum,
             runtime,
+            calls_left: tree.calls().left(),
         }
     }
 
@@ -2393,6 +2394,7 @@ pub(crate) mod tests {
                     route,
                 ))),
             );
+            dekopon_test_support::supply_worker();
             let threads = dekopon_process::ShellThreads::new(8, tokio::runtime::Handle::current());
             let turn = tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&dispatch, || {

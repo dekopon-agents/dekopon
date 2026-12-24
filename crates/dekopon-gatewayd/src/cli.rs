@@ -21,7 +21,8 @@ pub struct Cli {
     /// Retire idle blocking threads after this duration (default: 10s).
     #[arg(long, env = "DEKOPON_BLOCKING_KEEP_ALIVE", value_name = "DURATION")]
     pub blocking_keep_alive: Option<humantime::Duration>,
-    /// Maximum native shell threads shared by the process.
+    /// Maximum shell threads in the gateway, shared by all chats: each command a script asks for
+    /// takes one. A script's own process has the same number again for its pipes.
     #[arg(
         long,
         env = "DEKOPON_SHELL_THREADS",

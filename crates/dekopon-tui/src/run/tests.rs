@@ -22,6 +22,8 @@ use crate::{
     session::{ConsoleOptions, StopFlag},
 };
 
+dekopon_test_support::script_worker!();
+
 fn stoppable() -> (StopFlag, CancelSignal) {
     let stop = StopFlag::default();
     let (handle, signal) = CancelSignal::pair();

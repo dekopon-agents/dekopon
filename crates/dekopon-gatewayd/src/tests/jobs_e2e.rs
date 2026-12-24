@@ -181,6 +181,7 @@ async fn a_job_run_seed_ends_its_nested_invoke_at_tree_deadline() {
         ..dekopon_process::Limits::default()
     };
     let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits);
+    dekopon_test_support::supply_worker();
     let threads = dekopon_process::ShellThreads::new(16, tokio::runtime::Handle::current());
     tokio::task::spawn_blocking(move || {
         dekopon_shell::Interpreter::new(limits, threads)
@@ -214,7 +215,7 @@ async fn a_job_run_seed_ends_its_nested_invoke_at_tree_deadline() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_probe_tick_ends_its_nested_invoke_at_tree_deadline() {
-    worker_executable();
+    dekopon_test_support::supply_worker();
     use dekopon_agent::BrokerLeg;
     use dekopon_broker_protocol::BrokerClient;
 
@@ -321,6 +322,7 @@ async fn a_job_a_script_waits_for_counts_toward_that_scripts_usage() {
     let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).expect("anchor");
     let limits = dekopon_process::Limits::default();
     let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits);
+    dekopon_test_support::supply_worker();
     let threads = dekopon_process::ShellThreads::new(16, tokio::runtime::Handle::current());
     let tree = dekopon_process::TreeContext::new(
         limits,
@@ -1596,16 +1598,14 @@ async fn running_results_keep_the_window_the_notice_and_the_full_wait() {
             limits,
         ));
         let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
-        let started = shell
-            .clone()
-            .with_tool_output(Default::default())
-            .run(script, &invoker);
+        let framed = shell.clone().with_tool_output(Default::default());
+        let started = tokio::task::block_in_place(|| framed.run(script, &invoker));
         assert_eq!(started.output, "[1]");
         tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
             .await
             .unwrap();
         let read = || {
-            let result = shell.run("jobs --result 1", &invoker);
+            let result = tokio::task::block_in_place(|| shell.run("jobs --result 1", &invoker));
             assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
             serde_json::from_str::<serde_json::Value>(&result.output).unwrap()
         };
@@ -1643,7 +1643,7 @@ async fn running_results_keep_the_window_the_notice_and_the_full_wait() {
             assert_eq!(live["output"], "first");
             assert!(notice.text.ends_with("first\nsecond"), "{}", notice.text);
             assert_eq!(
-                shell.run("wait 1; wait 1", &invoker).output,
+                tokio::task::block_in_place(|| shell.run("wait 1; wait 1", &invoker)).output,
                 "first\nsecond"
             );
             assert_eq!(done["output"], "first\nsecond");
@@ -2426,10 +2426,11 @@ async fn a_run_that_ended_starts_no_job_and_keeps_no_result() {
     let limits = dekopon_process::Limits::default();
     let invoker = ProbeInvoker(checking(&run, anchor, broker, limits));
     let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
-    assert_eq!(shell.run("true & wait; jobs -p", &invoker).output, "[1]\n1");
+    let shell = |script| tokio::task::block_in_place(|| shell.run(script, &invoker));
+    assert_eq!(shell("true & wait; jobs -p").output, "[1]\n1");
     drop(run);
-    assert_eq!(shell.run("jobs -p", &invoker).output, "");
-    let late = shell.run("sleep 60 & echo started", &invoker);
+    assert_eq!(shell("jobs -p").output, "");
+    let late = shell("sleep 60 & echo started");
     assert!(!late.output.contains("started"), "{late:?}");
     assert_eq!(jobs.free_permits(), 2);
 }
@@ -2626,8 +2627,8 @@ async fn an_interrupted_wait_keeps_its_deadline_when_a_finished_job_overflows_a_
         "{{ {{ for i in 1 2 3 4 5 6; do echo {}; done; }} & }} >log; echo visible & wait 1 2 3",
         "x".repeat(800)
     );
-    let outcome = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads())
-        .run(&script, &invoker);
+    let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+    let outcome = tokio::task::block_in_place(|| shell.run(&script, &invoker));
     drop(held);
     assert_eq!(outcome.exit_code, ExitCode::TIMEOUT, "{outcome:?}");
     assert!(
@@ -3390,8 +3391,8 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
                 access,
             })
             .within(run.as_ref());
-        dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads())
-            .run("sleep 3600 &", &ProbeInvoker(context));
+        let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+        tokio::task::block_in_place(|| shell.run("sleep 3600 &", &ProbeInvoker(context)));
         let stop = cancel(SUBJECT, CancelVia::Button);
         let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
@@ -3552,7 +3553,7 @@ async fn a_busy_thread_runs_the_job_here_and_sends_no_notice() {
     let (broker, _) = host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([script_call("jobs; echo here & wait"), answer("done")]);
     let mut runner = Arc::into_inner(runner_with_jobs(broker, Arc::clone(&models), 1, 1)).unwrap();
-    runner.shell_threads = dekopon_process::ShellThreads::new(1, tokio::runtime::Handle::current());
+    runner.shell_threads = dekopon_process::ShellThreads::new(2, tokio::runtime::Handle::current());
     let runner = Arc::new(runner);
     let mut notices = runner.jobs.take_notices();
     let output = tool_output_of(

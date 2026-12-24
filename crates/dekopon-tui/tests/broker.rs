@@ -33,6 +33,8 @@ use tempfile::TempDir;
 #[path = "spawn_component.rs"]
 mod spawn_component;
 
+dekopon_test_support::script_worker!();
+
 fn sink() -> Streams {
     let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     // Drain without retaining fixture output; a real stream endpoint is required by the wire.

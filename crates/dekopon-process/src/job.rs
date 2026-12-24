@@ -1,7 +1,8 @@
 use crate::ExitCode;
+use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc, time::Duration};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct JobId(u64);
 
 impl JobId {
@@ -51,7 +52,7 @@ impl fmt::Display for SubagentId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum JobOutcome {
     Succeeded,
     Failed,
@@ -79,7 +80,7 @@ impl fmt::Display for JobOutcome {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum JobState {
     Running {
         elapsed: Duration,
@@ -91,13 +92,13 @@ pub enum JobState {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SubagentSummary {
     pub model: String,
     pub remaining: Duration,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobSummary {
     pub subagents: Vec<SubagentSummary>,
     pub id: JobId,

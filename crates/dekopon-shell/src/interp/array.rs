@@ -1,4 +1,5 @@
 use dekopon_process::{LimitExceeded, RetainedBytes};
+use serde::{Deserialize, Serialize};
 
 use super::{
     ArithExpr, Budget, CommandFailure, Evaluator, ExpansionOutput, FatalError, ListItem, Number,
@@ -7,13 +8,13 @@ use super::{
 };
 use crate::ast::ArithNode;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) enum Binding {
     Scalar(String),
     Indexed(Array),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub(super) struct Array {
     pub(super) items: Vec<Option<String>>,
     count: usize,

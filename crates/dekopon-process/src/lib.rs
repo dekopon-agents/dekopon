@@ -15,7 +15,10 @@ mod threads;
 mod tree;
 mod usage;
 pub use threads::{ShellThreads, ThreadName, ThreadPermit};
-pub use tree::{CallBudget, JobAssets, Lender, RetainedBytes, TreeContext, Unused};
+pub use tree::{
+    AssetChange, CallBudget, JobAssets, Lender, ProcessLink, RetainedBytes, Shortfall, StopNotice,
+    TreeContext, Unused,
+};
 pub use usage::{UsageMeter, UsageTotal};
 
 pub const DEFAULT_MAX_STEPS: u64 = 100_000;
@@ -51,7 +54,7 @@ impl Default for Limits {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum LimitExceeded {
     Steps { maximum: u64 },
     RecursionDepth { maximum: u32 },

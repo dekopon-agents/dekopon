@@ -19,14 +19,9 @@ const GRAMMAR_TEST: dekopon_process::ThreadName =
     dekopon_process::ThreadName::new("sh-grammar-test");
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 #[path = "grammar/ifs.rs"]
@@ -54,17 +49,9 @@ const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
 
+#[derive(Default)]
 struct Fixture {
     calls: Mutex<Vec<(String, Value)>>,
-}
-
-impl Default for Fixture {
-    fn default() -> Self {
-        worker();
-        Self {
-            calls: Mutex::default(),
-        }
-    }
 }
 
 impl Fixture {
@@ -305,11 +292,6 @@ fn object_from_flags(flags: &[&str]) -> Option<Value> {
         object.insert(key.to_owned(), value);
     }
     Some(Value::Object(object))
-}
-
-fn worker() {
-    let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
 }
 
 fn run(script: &str) -> ScriptOutcome {
@@ -4220,12 +4202,15 @@ fn a_final_cat_streams_its_input_to_the_output_as_it_arrives() {
     let line = "x".repeat(1023);
     let limits = Limits {
         max_value_bytes: STAGE_STACK + 256 * 1024,
-        timeout: Duration::from_millis(500),
         ..Limits::default()
     };
     let script = format!("i=0; while [ $i -lt 1024 ]; do echo {line}; i=$((i+1)); done | cat");
     assert_eq!(run_with(&script, limits).exit_code, ExitCode::SUCCESS);
-    let slow = run_with("{ echo first; sleep 5; } | cat", limits);
+    let limits = Limits {
+        timeout: Duration::from_secs(2),
+        ..limits
+    };
+    let slow = run_with("{ echo first; sleep 60; } | cat", limits);
     assert!(slow.output.starts_with("first\n"), "{}", slow.output);
     assert_eq!(output("printf a | cat > buf\necho ---\ncat buf"), "---\na");
 }

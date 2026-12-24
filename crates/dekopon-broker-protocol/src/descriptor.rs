@@ -241,7 +241,12 @@ impl AsyncWrite for DescriptorStream {
                     &mut ancillary,
                     SendFlags::empty(),
                 )
-                .map_err(io::Error::from)
+                .map_err(|error| match error {
+                    // macOS says this, not that it would block, while the reader's backlog leaves
+                    // too little room for the descriptors.
+                    rustix::io::Errno::MSGSIZE => io::ErrorKind::WouldBlock.into(),
+                    error => io::Error::from(error),
+                })
             }) {
                 Ok(count) => {
                     if count != 0 {

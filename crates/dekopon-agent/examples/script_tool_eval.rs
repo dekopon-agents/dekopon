@@ -1049,9 +1049,14 @@ fn install_trace(path: &Path) -> Result<(), EvalError> {
         .map_err(|_already_installed| EvalError::TraceInstalled)
 }
 
+dekopon_shell::script_allocator!();
+
 fn main() -> ProcessExit {
     dekopon_core::install_panic_hook();
     if let Some(code) = dekopon_shell::run_jq_worker_if_requested() {
+        return code;
+    }
+    if let Some(code) = dekopon_shell::run_script_process_if_requested(limit_allocator) {
         return code;
     }
     let result = (|| {
@@ -1165,6 +1170,8 @@ mod tests {
     use dekopon_process::ExitCode;
     use dekopon_test_support::LoopbackServer;
     use time::format_description::well_known::Rfc3339;
+
+    dekopon_test_support::script_worker!(super::limit_allocator);
 
     fn parse(arguments: &[&str]) -> Result<Arguments, EvalError> {
         Arguments::parse_from(arguments.iter().map(|value| (*value).to_owned()))

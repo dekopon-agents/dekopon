@@ -75,6 +75,8 @@ use crate::{
     },
 };
 
+dekopon_test_support::script_worker!();
+
 mod support;
 pub(crate) use support::*;
 

@@ -795,6 +795,7 @@ mod tests {
             work: WorkSink::new(|_, _, _| {}),
         };
         let leg = Handle::ALL[1].bind(open(&inputs, &message).await.unwrap());
+        dekopon_test_support::supply_worker();
         let threads = ShellThreads::new(2, tokio::runtime::Handle::current());
         let running = tokio::task::spawn_blocking(move || {
             dekopon_shell::Interpreter::new(ShellLimits::default(), threads).run("probe", &leg)

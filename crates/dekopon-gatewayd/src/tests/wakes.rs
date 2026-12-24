@@ -55,7 +55,7 @@ pub(super) fn wake_store_with_horizon(directory: &Path, horizon: Duration) -> Ar
 }
 
 fn wake_bounds(horizon: Duration) -> WakeBounds {
-    worker_executable();
+    dekopon_test_support::supply_worker();
     WakeBounds {
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
@@ -139,7 +139,7 @@ fn runner_with_wakes(
 }
 
 fn probe_tree() -> dekopon_process::TreeContext {
-    worker_executable();
+    dekopon_test_support::supply_worker();
     let limits = dekopon_process::Limits::default();
     dekopon_process::TreeContext::new(
         limits,
@@ -151,11 +151,12 @@ fn probe_tree() -> dekopon_process::TreeContext {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_granted() {
     let page = |word: &str| {
-        let help = dekopon_shell::Interpreter::new(
+        let shell = dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
             dekopon_test_support::shell_threads(),
-        )
-        .run(&format!("{word} --help"), &NoProviders);
+        );
+        let help =
+            tokio::task::block_in_place(|| shell.run(&format!("{word} --help"), &NoProviders));
         format!("--help for `{word}`:\n{}", help.output)
     };
     let pages = [page("wake"), page("ask")];
@@ -204,11 +205,11 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
 }
 
 fn checks_example() -> String {
-    let help = dekopon_shell::Interpreter::new(
+    let shell = dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
-    )
-    .run("wake --help", &NoProviders);
+    );
+    let help = tokio::task::block_in_place(|| shell.run("wake --help", &NoProviders));
     help.output
         .lines()
         .find(|line| line.starts_with("    wake when '"))
@@ -418,7 +419,7 @@ fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
 
 #[test]
 fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
-    worker_executable();
+    dekopon_test_support::supply_worker();
     const GROWS: &str = "x=aaaaaaaa; while true; do x=\"$x$x\"; done";
     const SAID: &str = "the script needed more than 256 MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.";
     let limits = dekopon_process::Limits {
