@@ -2016,7 +2016,10 @@ impl ChatDriver for SlackReplier {
             signal: &CancelSignal::never(),
             session: None,
         };
-        self.send_and_find(target, reply, stop).await
+        let mut sent = Sent::default();
+        let result = self.send_reply(target, reply, stop, &mut sent).await;
+        self.locate_share(target, &sent).await;
+        result
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
@@ -2512,26 +2515,19 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         cancellation: &SessionCancellation,
+        sent: &mut Sent,
     ) -> Result<(), TransportError> {
         let stop = ShareStop {
             signal: &cancellation.signal(),
             session: Some(cancellation),
         };
-        self.send_and_find(target, reply, stop).await
+        self.send_reply(target, reply, stop, sent).await
     }
 
-    async fn send_and_find(
-        &self,
-        target: &ReplyTarget,
-        reply: OutboundReply,
-        stop: ShareStop<'_>,
-    ) -> Result<(), TransportError> {
-        let mut sent = Sent::default();
-        let result = self.send_reply(target, reply, stop, &mut sent).await;
+    pub(crate) async fn locate_share(&self, target: &ReplyTarget, sent: &Sent) {
         if let Some(file) = &sent.share {
             self.find_share(target, file).await;
         }
-        result
     }
 
     async fn post_message(

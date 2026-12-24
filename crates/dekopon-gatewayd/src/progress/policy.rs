@@ -440,7 +440,7 @@ impl ProgressPolicy {
         };
         #[expect(
             clippy::disallowed_methods,
-            reason = "owner: ProgressPolicy, which joins it in terminal(); bound: EVENT_QUEUE and \
+            reason = "owner: ProgressPolicy, which joins it in settle(); bound: EVENT_QUEUE and \
                       each driver call's timeout, and it ends once the terminal request, a \
                       cancellation or the end of coordination is handled"
         )]
@@ -1008,6 +1008,7 @@ struct Live {
     status_text: StatusTextState,
     reaction: Reaction,
     sent: Option<String>,
+    unlocated: Option<(ReplyTarget, Sent)>,
     sign: Option<WaitingSign>,
 }
 
@@ -1071,6 +1072,7 @@ impl Live {
             status_text: StatusTextState::Waiting,
             reaction: Reaction::Idle,
             sent: None,
+            unlocated: None,
             sign: inputs.sign,
         }
     }
@@ -1734,9 +1736,15 @@ impl Live {
         delivered
     }
 
-    // The Idle write must precede the worker's end, which admits the conversation's next turn.
+    // The worker's end admits the conversation's next turn, which must find the status idle and be
+    // able to edit the file's message.
     async fn finish(mut self) {
         self.cleanup().await;
+        if let Some((target, sent)) = &self.unlocated
+            && let Some(slack) = self.driver.slack()
+        {
+            slack.locate_share(target, sent).await;
+        }
         self.coordination.finish();
     }
 
@@ -2190,7 +2198,7 @@ impl Live {
             .map(|(index, image)| image.filename(index))
             .collect();
         let reply = OutboundReply::with_images(String::new(), images);
-        match send_answer(&*self.driver, &self.cancellation, thread, reply).await {
+        match self.send_answer(thread, reply).await {
             Delivery::Delivered => Delivery::Delivered,
             Delivery::Stopped { .. } => {
                 // The stopped line goes under the text, which is already in the chat.
@@ -2220,6 +2228,20 @@ impl Live {
                 Delivery::MissingAttachments((0..names.len()).collect())
             }
         }
+    }
+
+    async fn send_answer(&mut self, target: &ReplyTarget, reply: OutboundReply) -> Delivery {
+        let Some(slack) = self.driver.slack() else {
+            return Delivery::of(self.driver.reply(target, reply).await);
+        };
+        self.cancellation.start_delivery();
+        let mut sent = Sent::default();
+        let result = slack
+            .answer(target, reply, &self.cancellation, &mut sent)
+            .await;
+        self.cancellation.finish_delivery();
+        self.unlocated = Some((target.clone(), sent));
+        Delivery::of(result)
     }
 
     async fn discard(&mut self) {
@@ -2252,7 +2274,8 @@ impl Live {
         match finalizing {
             Finalizing::Answer => {
                 self.sent = Some(reply.text.clone());
-                send_answer(&*self.driver, &self.cancellation, &self.reply, reply).await
+                let target = self.reply.clone();
+                self.send_answer(&target, reply).await
             }
             Finalizing::Line => self.deliver(reply).await,
         }
@@ -2430,21 +2453,6 @@ fn native_status<'a>(
         IndicatorSurface::Auto => driver.status(),
         IndicatorSurface::Off => None,
     }
-}
-
-async fn send_answer(
-    driver: &dyn ChatDriver,
-    cancellation: &SessionCancellation,
-    target: &ReplyTarget,
-    reply: OutboundReply,
-) -> Delivery {
-    let Some(slack) = driver.slack() else {
-        return Delivery::of(driver.reply(target, reply).await);
-    };
-    cancellation.start_delivery();
-    let result = slack.answer(target, reply, cancellation).await;
-    cancellation.finish_delivery();
-    Delivery::of(result)
 }
 
 fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32, keep_alives: u32) {

@@ -798,7 +798,7 @@ impl Gateway {
                             }
                         }
                         TransportEvent::CancelRequested(request) => {
-                            self.stop_by_button(&mut controls, &request);
+                            self.stop_by_button(&mut controls, &mut follow_pending, &request);
                         }
                     }
                 }
@@ -1080,20 +1080,7 @@ impl Gateway {
                         message.message_id = MessageId::Follow(std::mem::take(id), invitation);
                     }
                     follow::FollowTicket::Active { invitation, .. } => {
-                        if !follow_pending.offer(
-                            key,
-                            invitation,
-                            message,
-                            tokio::time::Instant::now(),
-                        ) {
-                            tracing::info!(
-                                audit.event = "gateway.follow",
-                                operation = "refused",
-                                route = route_id,
-                                reason = "capacity",
-                                "gateway.follow"
-                            );
-                        }
+                        hold_reply(follow_pending, key, invitation, message, route_id);
                         return;
                     }
                     follow::FollowTicket::Lapsed => {
@@ -1160,8 +1147,20 @@ impl Gateway {
         self.start_session(sessions, &generation, message);
     }
 
-    pub(crate) fn stop_by_button(&self, tasks: &mut JoinSet<()>, request: &CancelRequest) {
+    pub(crate) fn stop_by_button(
+        &self,
+        tasks: &mut JoinSet<()>,
+        follow_pending: &mut follow::Debounce,
+        request: &CancelRequest,
+    ) {
         let mut stopped = self.stop(request, transport::OwnerStop::All);
+        for held in stopped
+            .dropped
+            .iter_mut()
+            .filter_map(|message| message.waiting.take())
+        {
+            self.give_back(follow_pending, *held);
+        }
         let edits = std::mem::take(&mut stopped.edits);
         if stopped.needs_answer()
             && let Some(message) = stopped.answer_under()
@@ -1169,6 +1168,24 @@ impl Gateway {
             self.say_stopped(tasks, message, edits);
         } else {
             self.say(tasks, &request.transport, Vec::new(), edits);
+        }
+    }
+
+    // The quiet time starts over, because a line that came due now would find every place still taken.
+    fn give_back(&self, follow_pending: &mut follow::Debounce, held: InboundMessage) {
+        let generation = self.active.load();
+        if let MessageId::Follow(_, invitation) = held.message_id
+            && let Some(route) = generation.routes.route(&held)
+            && route.supports_follow(&held.conversation)
+            && let Some(table) = self.runner.follow.as_ref()
+        {
+            let key = route.follow_key(&held.conversation);
+            if table
+                .ticket(&key, SystemTime::now())
+                .admits(&held.message_id)
+            {
+                hold_reply(follow_pending, key, invitation, held, route.route_index);
+            }
         }
     }
 
@@ -1817,6 +1834,24 @@ fn persist_follow_leave(
 
 fn trigger_removed(route: &crate::routes::BoundRoute, message: &InboundMessage) -> bool {
     message.trigger_instructions.is_some() && route.trigger.is_none()
+}
+
+fn hold_reply(
+    follow_pending: &mut follow::Debounce,
+    key: String,
+    invitation: u64,
+    message: InboundMessage,
+    route: usize,
+) {
+    if !follow_pending.offer(key, invitation, message, tokio::time::Instant::now()) {
+        tracing::info!(
+            audit.event = "gateway.follow",
+            operation = "refused",
+            route,
+            reason = "capacity",
+            "gateway.follow"
+        );
+    }
 }
 
 // A reload may have stopped listing what a waiting message was admitted for.

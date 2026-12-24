@@ -68,7 +68,7 @@ impl<'a> Dispatcher<'a> {
 
     pub(crate) fn press_stop(&mut self, request: &crate::transport::CancelRequest) {
         self.gateway(NO_STOP_WORDS)
-            .stop_by_button(&mut self.sessions, request);
+            .stop_by_button(&mut self.sessions, &mut self.pending, request);
     }
 
     pub(crate) fn dispatch(&mut self, stop_words: &[String], message: InboundMessage) {
