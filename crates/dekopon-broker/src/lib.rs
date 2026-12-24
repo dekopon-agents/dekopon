@@ -964,10 +964,6 @@ impl IdentityDirectory {
             .find_map(|(subject, mapped)| (mapped == principal).then(|| subject.principal_kind()))
             .unwrap_or(PrincipalKind::Service)
     }
-
-    pub fn principals(&self) -> impl Iterator<Item = &PrincipalId> {
-        self.mappings.values()
-    }
 }
 
 #[derive(Debug)]
@@ -2160,39 +2156,11 @@ impl Broker {
     }
 
     #[must_use]
-    #[allow(clippy::type_complexity, reason = "see capability_view")]
-    pub fn capability_ceiling(
-        &self,
-    ) -> (
-        Vec<AvailableCapability>,
-        Vec<String>,
-        BTreeMap<String, String>,
-    ) {
-        let mut capabilities = self
-            .constraints
-            .iter()
-            .filter_map(|(capability, _)| self.available_capability(capability))
-            .collect::<Vec<_>>();
-        capabilities.sort_by(|left, right| left.capability.id.cmp(&right.capability.id));
-        let words = self.registry.command_words();
-        let help = self.command_word_help_for(&words, &[]);
-        (capabilities, words, help)
-    }
-
-    #[must_use]
     pub fn display_principal(&self, subjects: &AttestedSubject) -> Option<PrincipalId> {
         self.identities
             .resolve_attested(subjects)
             .ok()
             .flatten()
-            .cloned()
-    }
-
-    #[must_use]
-    pub fn principal_ceiling(&self) -> Option<PrincipalId> {
-        self.identities
-            .principals()
-            .max_by_key(|principal| principal.as_str().len())
             .cloned()
     }
 
@@ -2353,7 +2321,7 @@ impl Broker {
         })
     }
 
-    pub fn workspace_isolations(
+    fn workspace_isolations(
         &self,
         capabilities: &[AvailableCapability],
     ) -> impl Iterator<Item = PoolIsolation> {
@@ -2809,18 +2777,6 @@ impl Broker {
         }
         // The hyphen keeps the id outside the Slack, Discord, Telegram and WhatsApp id grammars.
         format!("smoke-{}", hex_bytes(&hasher.finalize()))
-    }
-
-    fn available_capability(&self, capability: &CapabilityId) -> Option<AvailableCapability> {
-        let set = self.constraints.get(capability)?;
-        let (_, manifest) = self.registry.capability(capability)?;
-        let mut capability = manifest.clone();
-        capability.effect = set.effect;
-        capability.risk = set.risk;
-        Some(AvailableCapability {
-            provider: set.provider.clone(),
-            capability,
-        })
     }
 
     fn prepare_storage_grant(

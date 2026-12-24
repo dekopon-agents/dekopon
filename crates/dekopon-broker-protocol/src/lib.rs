@@ -86,6 +86,7 @@ impl SessionRefusal {
 pub const ERROR_INVALID_REQUEST: &str = "invalid-request";
 pub const ERROR_FOREIGN_CAPABILITY: &str = "foreign-capability";
 pub const ERROR_BROKER_UNAVAILABLE: &str = "broker-unavailable";
+pub const ERROR_TOOL_LIST_TOO_LONG: &str = "tool-list-too-long";
 
 pub const ERROR_STORAGE_QUOTA: &str = "storage-quota";
 pub const ERROR_STORAGE_BUSY: &str = "storage-busy";

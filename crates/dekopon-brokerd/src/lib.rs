@@ -49,9 +49,7 @@ use dekopon_broker::{
 };
 pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
-use dekopon_broker_protocol::{
-    Generation, GenerationOutcome, ResponseEnvelope, gateway_control::ConfigFile,
-};
+use dekopon_broker_protocol::{Generation, GenerationOutcome, gateway_control::ConfigFile};
 use dekopon_capability::EffectKind;
 use dekopon_concurrency::offload;
 use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
@@ -1888,8 +1886,6 @@ async fn prepare(
         .into_iter()
         .filter_map(|(id, entry)| entry.github_login.map(|login| (id, login)))
         .collect();
-    validate_capability_responses(&broker, &identities, &github_logins, max_frame_bytes)
-        .map_err(|error| vec![error])?;
     let credential_access = if secrets_unchecked {
         let access = broker.credential_access_without_bindings();
         (!access.warnings.is_empty()).then_some(access)
@@ -2113,71 +2109,6 @@ impl StartupWarning {
     }
 }
 
-fn validate_capability_responses(
-    broker: &Broker,
-    identities: &BTreeMap<u32, MappedPeer>,
-    github_logins: &GithubLogins,
-    maximum: usize,
-) -> Result<(), BrokerdError> {
-    for peer in identities.values() {
-        let (capabilities, command_words, command_word_help) =
-            broker.capability_view(&peer.context);
-        let response =
-            ResponseEnvelope::capabilities(capabilities, command_words, command_word_help);
-        let length = encoded_capability_response(&response)?;
-        if length > maximum {
-            return Err(BrokerdError::CapabilityResponseTooLarge { length, maximum });
-        }
-    }
-    // Direct peers are granted almost nothing in a gateway deployment; the real capability sets are
-    // reachable only through attested sessions that can't be enumerated at startup, so the broker
-    // bounds their worst case instead.
-    let (capabilities, command_words, command_word_help) = broker.capability_ceiling();
-    let space = capabilities
-        .iter()
-        .map(|available| available.capability.id.clone())
-        .collect();
-    let retired = broker
-        .workspace_isolations(&capabilities)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|isolation| {
-            server::retired(dekopon_storage_host::RetiredWorkspace {
-                generation: "f".repeat(dekopon_storage_host::GENERATION_CHARS),
-                at: std::time::SystemTime::now(),
-                isolation,
-                empty: false,
-            })
-        })
-        .collect();
-    let response = ResponseEnvelope::chat_capabilities(
-        capabilities,
-        command_words,
-        command_word_help,
-        broker.principal_ceiling(),
-    )
-    .with_continuity_policy(broker.chat_memory().continuity_policy)
-    .with_github_login(
-        github_logins
-            .values()
-            .max_by_key(|login| login.as_str().len())
-            .cloned(),
-    )
-    .with_space(Some(space))
-    .with_retired_workspaces(retired);
-    let length = encoded_capability_response(&response)?;
-    if length > maximum {
-        return Err(BrokerdError::CapabilityCeilingTooLarge { length, maximum });
-    }
-    Ok(())
-}
-
-fn encoded_capability_response(response: &ResponseEnvelope) -> Result<usize, BrokerdError> {
-    Ok(serde_json::to_vec(response)
-        .map_err(|source| BrokerdError::CapabilityResponse { source })?
-        .len())
-}
-
 fn validate_manifest_metadata(
     registry: &BrokerProviderRegistry,
     maximum: usize,
@@ -2239,17 +2170,6 @@ pub enum BrokerdError {
     },
     #[error("broker provider metadata is {length} bytes; maximum is {maximum}")]
     ManifestMetadataTooLarge { length: usize, maximum: usize },
-    #[error("broker capability response could not be encoded")]
-    CapabilityResponse {
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("broker capability response is {length} bytes; frame maximum is {maximum}")]
-    CapabilityResponseTooLarge { length: usize, maximum: usize },
-    #[error(
-        "broker could answer a session with a {length}-byte capability response; frame maximum is {maximum}"
-    )]
-    CapabilityCeilingTooLarge { length: usize, maximum: usize },
     #[error("broker policy could not start")]
     Broker(#[source] dekopon_broker::BrokerBuildError),
     #[error("broker policy set is invalid")]
