@@ -9,9 +9,9 @@ use std::{
 
 use dekopon_process::{CancelSignal, ExitCode, Limits, TreeContext};
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, ScriptOutcome, Streams,
+    CapabilityCallResult, CapabilityInvoker, CommandProposal, ScriptOutcome, Streams,
 };
-use dekopon_test_support::{assert_child_test_passed, shell_threads};
+use dekopon_test_support::{assert_child_test_passed, run_here};
 
 const ROW: &str = "DEKOPON_TEST_LONG_MATCH";
 const LINE: usize = 131_000;
@@ -68,6 +68,12 @@ fn absent() -> String {
         .join("\n")
 }
 
+fn shell_threads() -> dekopon_process::ShellThreads {
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
+}
+
 struct Stoppable(CancelSignal);
 
 impl CapabilityInvoker for Stoppable {
@@ -86,13 +92,10 @@ impl CapabilityInvoker for Stoppable {
 
 fn run(timeout: Duration, script: &str, stop_after: Option<Duration>) -> ScriptOutcome {
     let (stop, stopped) = CancelSignal::pair();
-    let interpreter = Interpreter::new(
-        Limits {
-            timeout,
-            ..Limits::default()
-        },
-        shell_threads(),
-    );
+    let limits = Limits {
+        timeout,
+        ..Limits::default()
+    };
     std::thread::scope(|scope| {
         if let Some(delay) = stop_after {
             scope.spawn(move || {
@@ -100,7 +103,8 @@ fn run(timeout: Duration, script: &str, stop_after: Option<Duration>) -> ScriptO
                 stop.cancel();
             });
         }
-        interpreter.run(script, &Stoppable(stopped))
+        // The gateway would kill a script's own process; here only the match's own checks end it.
+        run_here(script, limits, shell_threads(), &Stoppable(stopped))
     })
 }
 

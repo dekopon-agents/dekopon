@@ -44,3 +44,94 @@ pub(crate) async fn run_settled(
     run_session(runner, route, message, driver).await;
     owner.drain().await;
 }
+
+pub(crate) fn traced(
+    scenario: impl Future<Output = ()>,
+) -> Vec<opentelemetry_sdk::trace::SpanData> {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = exporting_provider();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test"))),
+    );
+    let _subscriber = tracing::dispatcher::set_default(&dispatch);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .on_thread_start(move || {
+            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+        })
+        .build()
+        .unwrap();
+    runtime.block_on(scenario);
+    drop(runtime);
+    provider.force_flush().unwrap();
+    std::mem::take(&mut *exported.0.lock())
+}
+
+pub(crate) fn attribute(span: &opentelemetry_sdk::trace::SpanData, name: &str) -> Option<String> {
+    span.attributes
+        .iter()
+        .find(|attribute| attribute.key.as_str() == name)
+        .map(|attribute| attribute.value.to_string())
+}
+
+pub(crate) struct Messages(Vec<opentelemetry_sdk::trace::SpanData>);
+
+impl Messages {
+    pub(crate) fn of(spans: Vec<opentelemetry_sdk::trace::SpanData>) -> Self {
+        Self(spans)
+    }
+
+    fn named(&self, name: &str) -> Vec<&opentelemetry_sdk::trace::SpanData> {
+        let mut spans: Vec<_> = self.0.iter().filter(|span| span.name == name).collect();
+        spans.sort_by_key(|span| span.start_time);
+        spans
+    }
+
+    pub(crate) fn sends(&self) -> Vec<&opentelemetry_sdk::trace::SpanData> {
+        self.named("agent.message.send")
+    }
+
+    pub(crate) fn parent(&self, span: &opentelemetry_sdk::trace::SpanData) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|parent| parent.span_context.span_id() == span.parent_span_id)
+            .map(|parent| parent.name.as_ref())
+    }
+
+    pub(crate) fn reads(
+        &self,
+        send: &opentelemetry_sdk::trace::SpanData,
+    ) -> Vec<(String, Option<&str>)> {
+        let id = attribute(send, "agent.message.id").unwrap();
+        self.named("agent.message.read")
+            .into_iter()
+            .filter(|read| attribute(read, "agent.message.id").as_ref() == Some(&id))
+            .map(|read| {
+                assert_eq!(read.links.len(), 1);
+                let linked = &read.links[0].span_context;
+                assert_eq!(linked.span_id(), send.span_context.span_id());
+                assert_eq!(linked.trace_id(), send.span_context.trace_id());
+                assert_eq!(
+                    attribute(read, "agent.message.to"),
+                    attribute(send, "agent.message.to")
+                );
+                let outcome = attribute(read, "agent.message.outcome").unwrap();
+                (outcome, self.parent(read))
+            })
+            .collect()
+    }
+
+    pub(crate) fn assert_leave_out(&self, text: &str) {
+        for span in self
+            .0
+            .iter()
+            .filter(|span| span.name.starts_with("agent.message."))
+        {
+            assert!(!format!("{span:?}").contains(text), "{span:?}");
+        }
+    }
+}

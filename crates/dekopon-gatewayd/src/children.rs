@@ -2,9 +2,12 @@ use std::{sync::Arc, time::Duration};
 
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
-    prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
+    arrival::AnswerBy,
+    prompt::{
+        PromptError, PromptLimits, PromptOutcome, SessionInputs, line_under, run_prompt_session,
+    },
 };
-use dekopon_broker_protocol::{BrokerClient, ClientError};
+use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_core::{Effort, RemoteText};
 use dekopon_model::{
     error::{FailurePhase, InferenceError, ProviderFailure},
@@ -12,11 +15,13 @@ use dekopon_model::{
 };
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{Limits as ShellLimits, ShellThreads};
+use dekopon_shell::CapabilityInvoker as _;
 
 use crate::{
-    calls::{Caller, LiveCalls, Origin, ParentCall, Watch},
+    calls::{Caller, LiveCalls, Origin, Parent, ParentCall, Watch},
     config::{ModelConfig, ResolvedBroker},
-    metering::ChatProviderGovernor,
+    jobs::MayAsk,
+    metering::{ChatProviderGovernor, Reports},
     session::{ModelCache, session_conversation},
     threads::{Owner, Ticket, Work},
 };
@@ -35,6 +40,7 @@ pub(crate) fn named(segment: &str) -> bool {
 }
 
 const CUTOFF_MARGIN: Duration = Duration::from_secs(5);
+const LAST_CALL: Duration = Duration::from_secs(45);
 const ANSWER_LIMIT: usize = 65_536;
 const ANSWER_CUT: &str = "\n[gateway: the answer was cut at the size limit]";
 
@@ -152,7 +158,7 @@ impl Children {
             .owner
             .reserve(&self.threads)
             .map_err(|_full| ChildRefusal::Busy)?;
-        let running = Subagent::start(model, cutoff.into_std());
+        let running = Subagent::start(model, cutoff.into_std(), budget);
         tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
@@ -177,15 +183,17 @@ impl Children {
         ticket: Ticket,
         running: &subagent::Running,
     ) -> Result<String, ChildRefusal> {
+        let helper = parent.origin.tally.helper();
         let mut client = self.client().map_err(failed)?;
-        if let Some(gate) = &parent.gate {
-            client.set_send_gate(gate.clone());
-        }
         if let Some(work) = &parent.work {
             client.set_work_sink(work.clone());
         }
         let calls = parent.tree.calls().clone();
-        let job = parent.origin.caller.job();
+        let caller = parent
+            .origin
+            .caller
+            .child(|job| self.jobs.number_subagent(job))
+            .ok_or(ChildRefusal::Cancelled)?;
         let leg = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
@@ -194,11 +202,18 @@ impl Children {
             .with_call_watch(Watch::child(
                 Arc::clone(&self.calls),
                 Arc::new(Origin {
-                    caller: Caller::Subagent(job),
+                    caller,
+                    tally: Arc::clone(&helper.tally),
                     ..(*parent.origin).clone()
                 }),
                 Arc::clone(&config),
             ));
+        let may_ask = match caller {
+            Caller::Subagent(Parent::Free(_)) if leg.is_granted(MESSAGE_CAPABILITY) => {
+                MayAsk::Granted(calls.clone())
+            }
+            Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
+        };
         let route = &parent.origin.route;
         let limits = PromptLimits {
             max_steps: route.limits.max_steps,
@@ -220,41 +235,53 @@ impl Children {
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
         // The child's model call names the parent's conversation, so the thread's cost includes it.
-        let mut options = CompletionOptions::default().with_effort(task.effort);
+        let mut options = CompletionOptions::default()
+            .with_effort(task.effort)
+            .with_prompt_cache_key(crate::cache_key::for_subagent().map_err(failed)?);
         if let Some(chat) = parent.claim.as_ref().and_then(|claim| claim.scope.as_ref()) {
             options = options.with_session(agent.clone(), session_conversation(&chat.conversation));
         }
         let models = Arc::clone(&self.models);
         let metering = Arc::clone(&self.metering);
         let model_runtime = tokio::runtime::Handle::current();
-        let prompt = prompt(task);
         let span = tracing::Span::current();
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
         }
+        let reports = Reports::Helping {
+            progress: parent.origin.progress.clone(),
+            tally: Arc::clone(&helper.tally),
+        };
         let jobs = Arc::clone(&self.jobs);
         let child = Arc::clone(&running.child);
         let (answer, upstream) = ticket
             .spawn(Work::Turn, move || {
+                // A stopped helper's last call reports after its caller has given up, so its thread holds this.
+                let _helper = helper;
                 span.in_scope(|| {
                     let model = models
                         .client_bound(&config, model_runtime, child.model_watch())
                         .map_err(failed)?;
-                    let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
+                    let model = ChatProviderGovernor::wrap(
+                        model,
+                        &metering,
+                        &agent,
+                        &config,
+                        Some(reports),
+                    );
                     let upstream = model.model_key().upstream().to_owned();
+                    let answers = jobs.attach(caller, &child, &may_ask);
+                    let prompt = prompt(task, answers);
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
                         .with_skills(&skills)
                         .with_steering(child.as_ref())
                         .with_cancellation(child.as_ref())
                         .with_options(&options);
-                    if let Some(id) = job {
-                        jobs.attach(id, &child);
-                    }
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     outcome
-                        .map(|outcome| (bounded(outcome.answer), upstream))
+                        .map(|outcome| (reported(outcome), upstream))
                         .map_err(|error| refusal(error, options.effort))
                 })
             })
@@ -279,8 +306,12 @@ fn failed(error: impl std::fmt::Display) -> ChildRefusal {
 }
 
 fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
-    if let PromptError::Model(InferenceError::OverBudget(refusal)) = error {
+    if let PromptError::Model(InferenceError::OverBudget(refusal))
+    | PromptError::OutOfTokens(refusal) = error
+    {
         ChildRefusal::OverBudget(refusal)
+    } else if let PromptError::OutOfTime { allowed } = error {
+        ChildRefusal::Deadline(allowed)
     } else if matches!(
         error,
         PromptError::Cancelled | PromptError::Model(InferenceError::Cancelled)
@@ -300,21 +331,42 @@ fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
     }
 }
 
-fn prompt(Task { task, input, .. }: Task) -> String {
+fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     let input = if input.is_empty() {
         String::new()
     } else {
         format!("\n\n[gateway: input]\n{input}")
     };
+    let asking = match answers {
+        AnswerBy::Message => {
+            ". The agent that started you can answer a question: `dekopon agent message 0 \"...\"`. \
+             The answer comes at one of your next steps or not at all, and your time keeps running, \
+             so carry on with what you can"
+        }
+        AnswerBy::FinalAnswer => "",
+    };
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
-         an answer over {ANSWER_LIMIT} bytes is cut]"
+         an answer over {ANSWER_LIMIT} bytes is cut. You can't see this chat's files, and a \
+         picture or file a command makes for the chat is lost, so leave those to the agent that \
+         started you{asking}]"
     )
 }
 
-fn bounded(mut answer: String) -> String {
-    if answer.len() > ANSWER_LIMIT {
-        answer.truncate(answer.floor_char_boundary(ANSWER_LIMIT - ANSWER_CUT.len()));
+fn reported(outcome: PromptOutcome) -> String {
+    match outcome.limit {
+        Some(limit) => {
+            let line = limit.to_string();
+            let room = ANSWER_LIMIT.saturating_sub(line.len() + "\n\n".len());
+            line_under(&bounded(outcome.answer, room), &line)
+        }
+        None => bounded(outcome.answer, ANSWER_LIMIT),
+    }
+}
+
+fn bounded(mut answer: String, limit: usize) -> String {
+    if answer.len() > limit {
+        answer.truncate(answer.floor_char_boundary(limit.saturating_sub(ANSWER_CUT.len())));
         answer.push_str(ANSWER_CUT);
     }
     answer
@@ -331,12 +383,12 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, IdSequence};
+    use dekopon_agent::{CallStart, CallWatch as _, IdSequence, prompt::Limit};
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
-        ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, SendDecision, SendGate,
-        Trigger, WorkPhase, WorkSink, gateway_control::Scope,
+        ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, Trigger, WorkPhase,
+        WorkSink, gateway_control::Scope,
     };
     use dekopon_config::LocalCatalog;
     use dekopon_core::{AttestedSubject, InvocationId};
@@ -530,6 +582,7 @@ pub(crate) mod tests {
         pub(crate) socket: PathBuf,
         requests: Arc<Mutex<Vec<RequestEnvelope>>>,
         workspace: Arc<AtomicBool>,
+        pub(crate) messaging: Arc<AtomicBool>,
         held: Arc<Notify>,
         pub(crate) closed: Arc<AtomicBool>,
         server: tokio::task::JoinHandle<()>,
@@ -550,8 +603,10 @@ pub(crate) mod tests {
             let held = Arc::new(Notify::new());
             let closed = Arc::new(AtomicBool::new(false));
             let workspace = Arc::new(AtomicBool::new(false));
+            let messaging = Arc::new(AtomicBool::new(false));
             let server = tokio::spawn({
                 let workspace = Arc::clone(&workspace);
+                let messaging = Arc::clone(&messaging);
                 let requests = Arc::clone(&requests);
                 let held = Arc::clone(&held);
                 let closed = Arc::clone(&closed);
@@ -561,6 +616,7 @@ pub(crate) mod tests {
                         let held = Arc::clone(&held);
                         let closed = Arc::clone(&closed);
                         let workspace = workspace.load(Ordering::Acquire);
+                        let messaging = messaging.load(Ordering::Acquire);
                         tokio::spawn(async move {
                             let mut stream = DescriptorStream::new(stream);
                             let Ok((request, _descriptors)) = stream
@@ -573,18 +629,17 @@ pub(crate) mod tests {
                             requests.lock().push(request);
                             let response = if !run {
                                 ResponseEnvelope::chat_capabilities(
-                                    if workspace {
-                                        vec![crate::tests::capability("fs.read")]
-                                    } else {
-                                        Vec::new()
-                                    },
+                                    [(workspace, "fs.read"), (messaging, MESSAGE_CAPABILITY)]
+                                        .into_iter()
+                                        .filter(|(granted, _)| *granted)
+                                        .map(|(_, id)| crate::tests::capability(id))
+                                        .collect(),
                                     if workspace {
                                         vec!["fs".to_owned()]
                                     } else {
                                         vec!["probe".to_owned()]
                                     },
                                     BTreeMap::new(),
-                                    None,
                                     Some("alice".parse().unwrap()),
                                 )
                             } else if hold {
@@ -631,6 +686,7 @@ pub(crate) mod tests {
             Self {
                 socket,
                 workspace,
+                messaging,
                 requests,
                 held,
                 closed,
@@ -663,12 +719,7 @@ pub(crate) mod tests {
                     } => Some((attestation.clone(), invocation.clone(), *trace_parent)),
                     BrokerRequest::Capabilities { .. }
                     | BrokerRequest::Invoke { .. }
-                    | BrokerRequest::RecordDeliveredTurn { .. }
                     | BrokerRequest::UpcallResult { .. }
-                    | BrokerRequest::Settle { .. }
-                    | BrokerRequest::PrepareGeneration { .. }
-                    | BrokerRequest::CommitGeneration { .. }
-                    | BrokerRequest::AbortGeneration { .. }
                     | BrokerRequest::ObserveGeneration
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
@@ -783,7 +834,7 @@ pub(crate) mod tests {
     pub(crate) struct Parent {
         pub(crate) invocation: InvocationId,
         pub(crate) identifiers: IdSequence,
-        scope: Scope,
+        pub(crate) scope: Scope,
         _registered: Box<dyn Send>,
     }
 
@@ -807,6 +858,7 @@ pub(crate) mod tests {
             let script = Arc::new(Script::default());
             let live = Arc::new(LiveCalls::default());
             let metering = Arc::new(Metering::new(budgets, Metering::system_clock()));
+            dekopon_test_support::supply_worker();
             let threads = ShellThreads::new(8, Handle::current());
             let owner = Owner::new(slots);
             let children = Arc::new(Children {
@@ -816,6 +868,7 @@ pub(crate) mod tests {
                     socket_path: broker.socket.clone(),
                     server_uid: crate::current_uid(),
                     frame: FrameLimits::default(),
+                    connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
                 },
                 models: Arc::new(ModelCache::new(Arc::new(Arc::clone(&script)))),
                 metering: Arc::clone(&metering),
@@ -870,20 +923,14 @@ pub(crate) mod tests {
             )
         }
 
-        pub(crate) fn register(
-            &self,
-            claim: &Attestation,
-            tree: &TreeContext,
-            gate: Option<&SendGate>,
-        ) -> Parent {
-            self.register_reporting(claim, tree, gate, None)
+        pub(crate) fn register(&self, claim: &Attestation, tree: &TreeContext) -> Parent {
+            self.register_reporting(claim, tree, None)
         }
 
         pub(crate) fn register_reporting(
             &self,
             claim: &Attestation,
             tree: &TreeContext,
-            gate: Option<&SendGate>,
             progress: Option<Arc<dyn dekopon_agent::ProgressSink>>,
         ) -> Parent {
             let identifiers = IdSequence::for_session();
@@ -900,7 +947,6 @@ pub(crate) mod tests {
                 tree,
                 claim: Some(claim),
                 principal: Some(&"alice".parse().unwrap()),
-                gate,
                 work: Some(&work),
             });
             Parent {
@@ -915,17 +961,58 @@ pub(crate) mod tests {
             self.live.parent(&parent.scope).unwrap()
         }
 
+        pub(crate) fn subagent_of(&self, parent: &Scope) -> Parent {
+            let call = self.live.parent(parent).unwrap();
+            let (caller, running) = attached(&self.children.jobs, call.origin.caller);
+            let origin = Origin {
+                caller,
+                ..(*call.origin).clone()
+            };
+            let identifiers = origin.identifiers.clone();
+            let invocation = identifiers.next_invocation();
+            let watch = Watch::child(
+                Arc::clone(&self.live),
+                Arc::new(origin),
+                Arc::clone(&call.model),
+            );
+            let registered = watch.begin(CallStart {
+                invocation: &invocation,
+                tree: &call.tree,
+                claim: call.claim.as_ref(),
+                principal: call.principal.as_ref(),
+                work: None,
+            });
+            Parent {
+                scope: Scope {
+                    invocation: invocation.clone(),
+                    ..parent.clone()
+                },
+                invocation,
+                identifiers,
+                _registered: Box::new((registered, running)),
+            }
+        }
+
         async fn writer(&self, timeout: Duration, task: Task) -> Result<String, ChildRefusal> {
             let tree = self.tree(timeout);
             let parent = self.register(
                 &claim("writer", ChatTransportKind::Local, direct("second"), None),
                 &tree,
-                None,
             );
             self.children
                 .run(self.call(&parent), "local-qwen", task)
                 .await
         }
+    }
+
+    pub(crate) fn attached(
+        jobs: &crate::jobs::Jobs,
+        parent: Caller,
+    ) -> (Caller, impl Send + use<>) {
+        let caller = parent.child(|job| jobs.number_subagent(job)).unwrap();
+        let running = Subagent::start("local-qwen", std::time::Instant::now() + WAIT, WAIT);
+        jobs.attach(caller, &running.child, &MayAsk::Ungranted);
+        (caller, running)
     }
 
     pub(crate) fn idle() -> (Arc<LiveCalls>, Arc<Children>) {
@@ -937,6 +1024,7 @@ pub(crate) mod tests {
                 socket_path: PathBuf::from("/nonexistent/broker.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             models: Arc::new(ModelCache::new(Arc::new(Arc::new(Script::default())))),
             metering: Arc::new(Metering::new(Vec::new(), Metering::system_clock())),
@@ -1000,6 +1088,153 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_runs_out_of_tokens_hands_its_parent_the_findings() {
+        let spends = |turn: AssistantTurn| {
+            let usage = Some(ModelUsage {
+                input_tokens: Some(1_000),
+                output_tokens: Some(989_000),
+                ..ModelUsage::default()
+            });
+            AssistantTurn::new(turn.content.clone(), turn.tool_calls.clone(), usage)
+        };
+        let budget = Budget::new(
+            "writer".parse().unwrap(),
+            None,
+            &[dekopon_model_token_governor::MeterSpec::Session {
+                limit: dekopon_model_token_governor::Tokens(1_000_000),
+                length: Duration::from_secs(3600),
+            }],
+            (Metering::system_clock())(),
+        );
+        let mut fixture = Fixture::new(false, vec![budget], 1).await;
+        let model = crate::tests::ModelScript::new([
+            spends(crate::tests::script_call("true")),
+            crate::tests::answer("two files read"),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+
+        let answer = fixture
+            .writer(Duration::from_secs(60), task("count the files"))
+            .await
+            .unwrap();
+
+        assert!(
+            answer.starts_with("two files read\n\nI'm at 99% of my token budget"),
+            "{answer}"
+        );
+        assert_eq!(model.requests(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_with_little_time_left_hands_its_parent_the_findings() {
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = crate::tests::ModelScript::new([
+            crate::tests::script_call("echo the first file"),
+            crate::tests::answer("one file read"),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&parent);
+        let config = Arc::clone(&parent.origin.routes.models["local-qwen"]);
+        let ticket = fixture.owner.reserve(&fixture.threads).ok().unwrap();
+        let running = Subagent::start(
+            "local-qwen",
+            std::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(265),
+        );
+
+        let answer = fixture
+            .children
+            .child(&parent, config, task("read the files"), ticket, &running)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            answer,
+            "one file read\n\nStopped at its limit of 265 seconds before finishing."
+        );
+        assert_eq!(model.requests(), 2);
+        let prompts = model.prompts.lock();
+        let text = |index: usize| serde_json::to_string(&prompts[index]).unwrap();
+        assert!(!text(0).contains("time limit"));
+        assert!(text(1).contains("the first file\\n[exit code: 0]"));
+        assert!(text(1).contains("You have reached your time limit of 265 seconds"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_whose_parent_has_20_seconds_left_still_runs_a_command_and_finishes() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+        let answer = fixture
+            .writer(Duration::from_secs(20), task("[probe]"))
+            .await;
+        assert_eq!(answer.unwrap(), "child answer");
+    }
+
+    #[test]
+    fn a_child_whose_last_call_failed_ends_at_its_deadline() {
+        let allowed = Duration::from_secs(265);
+        assert!(matches!(
+            refusal(PromptError::OutOfTime { allowed }, Some(Effort::Max)),
+            ChildRefusal::Deadline(after) if after == allowed
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_child_of_one_parent_keeps_its_own_cache_key_on_every_call() {
+        let fixture = Fixture::new(false, Vec::new(), 2).await;
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        for _ in 0..2 {
+            fixture
+                .children
+                .run(fixture.call(&parent), "local-qwen", task("[probe]"))
+                .await
+                .unwrap();
+            fixture.drain().await;
+        }
+
+        let seen = fixture.script.options.lock();
+        let keys: Vec<_> = seen
+            .iter()
+            .map(|options| options.prompt_cache_key().unwrap())
+            .collect();
+        let [first, first_again, second, second_again] = keys[..] else {
+            panic!("each child makes two calls: {keys:?}")
+        };
+        assert_eq!((first, second), (first_again, second_again));
+        assert_ne!(first, second);
+        assert!(keys.iter().all(|key| key.starts_with("gatewayd-subagent-")));
+        let prompts = fixture.script.prompts.lock();
+        assert!(prompts.iter().all(|prompt| !prompt.contains("last reply")));
+    }
+
+    #[test]
+    fn an_oversized_answer_is_cut_above_its_limit_line() {
+        let answer = reported(PromptOutcome {
+            answer: "€".repeat(30_000),
+            limit: Some(Limit::Steps { maximum: 8 }),
+            disposition: dekopon_agent::prompt::ReplyDisposition::Send,
+            model_turns: 9,
+            script_calls: 8,
+            capability_invocations: 8,
+            suggestions: Vec::new(),
+        });
+        assert!(answer.len() <= ANSWER_LIMIT);
+        assert!(answer.ends_with(&format!(
+            "{ANSWER_CUT}\n\nStopped at the limit of 8 steps before finishing."
+        )));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_childs_model_call_names_the_parents_thread() {
         let fixture = Fixture::new(false, Vec::new(), 2).await;
         let threads = ["1761900000.000100", "1761900000.000200"];
@@ -1014,7 +1249,6 @@ pub(crate) mod tests {
             let parent = fixture.register(
                 &claim("writer", ChatTransportKind::Local, conversation, None),
                 &tree,
-                None,
             );
             let answer = fixture
                 .children
@@ -1025,8 +1259,9 @@ pub(crate) mod tests {
         }
 
         let seen = fixture.script.options.lock().clone();
-        for thread in threads {
+        for (options, thread) in seen.iter().zip(threads) {
             let expected = CompletionOptions::default()
+                .with_prompt_cache_key(options.prompt_cache_key().unwrap())
                 .with_session(
                     "writer".parse().unwrap(),
                     SessionConversation {
@@ -1039,11 +1274,7 @@ pub(crate) mod tests {
                 .with_stable_system(1)
                 .with_instruction_prefix(1)
                 .with_stable_prefix(1);
-            assert_eq!(
-                seen.iter().filter(|options| **options == expected).count(),
-                1,
-                "thread {thread}'s child call, among {seen:?}"
-            );
+            assert_eq!(*options, expected);
         }
         assert_eq!(seen.len(), threads.len());
     }
@@ -1070,7 +1301,6 @@ pub(crate) mod tests {
                 let parent = fixture.register(
                     &claim("writer", ChatTransportKind::Local, direct("second"), None),
                     &tree,
-                    None,
                 );
                 let mut run = Box::pin(fixture.children.run(
                     fixture.call(&parent),
@@ -1125,7 +1355,6 @@ pub(crate) mod tests {
         let parent = fixture.register(
             &claim("writer", ChatTransportKind::Local, direct("second"), None),
             &tree,
-            None,
         );
         let mut run = Box::pin(fixture.children.run(
             fixture.call(&parent),
@@ -1228,7 +1457,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_childs_broker_calls_carry_the_parent_legs_claim_gate_work_sink_and_trace() {
+    async fn the_childs_broker_calls_carry_the_parent_legs_claim_work_sink_and_trace() {
         let fixture = Fixture::new(false, Vec::new(), 1).await;
         let thread = Conversation {
             kind: ConversationKind::Channel,
@@ -1245,22 +1474,8 @@ pub(crate) mod tests {
         if let Some(scope) = parent_claim.scope.as_mut() {
             scope.participant = Some("bob".to_owned());
         }
-        let admitted = Arc::new(AtomicUsize::new(0));
-        let gate = {
-            let admitted = Arc::clone(&admitted);
-            SendGate::new(
-                Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
-                    "room.writes",
-                    (),
-                )),
-                move || {
-                    admitted.fetch_add(1, Ordering::SeqCst);
-                    SendDecision::Admit
-                },
-            )
-        };
         let tree = fixture.tree(Duration::from_secs(60));
-        let parent = fixture.register(&parent_claim, &tree, Some(&gate));
+        let parent = fixture.register(&parent_claim, &tree);
 
         let answer = fixture
             .children
@@ -1284,7 +1499,6 @@ pub(crate) mod tests {
             format!("{}-2", parent.identifiers.trace())
         );
         assert_eq!(trace_parent.trace(), parent.identifiers.trace());
-        assert_eq!(admitted.load(Ordering::SeqCst), 1);
         assert!(*fixture.declared.lock() == [parent_claim.bound_to(invocation.clone())]);
     }
 

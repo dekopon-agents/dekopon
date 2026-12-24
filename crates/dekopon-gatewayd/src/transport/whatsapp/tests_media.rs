@@ -289,60 +289,6 @@ async fn signed_png_and_jpeg_captions_are_lazy_and_optional() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn six_staggered_signed_photos_form_one_lazy_batch_after_the_quiet_interval() {
-    use crate::collection::{Collector, Offered};
-    let config = serde_json::from_value(json!({
-        "name":"wa", "kind":"whatsappCloudApi", "appSecretEnv":"APP",
-        "verifyTokenEnv":"VERIFY", "accessTokenEnv":"ACCESS", "bind":"127.0.0.1:9080",
-        "callbackPath":"/wa", "wabaId":"123", "phoneNumberId":"456", "graphApiVersion":"v25.0"
-    }))
-    .unwrap();
-    let mut collector = Collector::new(&[config], 4);
-    let (state, mut receiver) = super::tests::state_and_receiver();
-    let start = tokio::time::Instant::now();
-    let mut previous = 0;
-    for (index, millis) in [0, 50, 3100, 3230, 3670, 4320].into_iter().enumerate() {
-        tokio::time::advance(Duration::from_millis(millis - previous)).await;
-        previous = millis;
-        assert!(collector.take_due(tokio::time::Instant::now()).is_empty());
-        let mut body = photo_webhook("image/jpeg", (index == 0).then_some("edit all six"));
-        body["entry"][0]["changes"][0]["value"]["messages"][0]["id"] =
-            json!(format!("wamid.photo{index}"));
-        let response = receive_webhook(
-            State(state.clone()),
-            super::tests::signed_request(body.to_string().as_bytes()),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let mut delivery = receiver.try_recv().unwrap();
-        let message = delivery.messages.pop_front().unwrap();
-        assert_eq!(message.assets[0].size, None);
-        assert!(matches!(
-            collector.offer(crate::collection::tests::route("a"), message),
-            Offered::Pending
-        ));
-    }
-    let deadline = start + Duration::from_millis(9320);
-    assert_eq!(collector.deadline(), Some(deadline));
-    assert!(
-        collector
-            .take_due(deadline - Duration::from_nanos(1))
-            .is_empty()
-    );
-    let ready = collector.take_due(deadline);
-    assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].assets.len(), 6);
-    assert_eq!(ready[0].constituents.len(), 6);
-    assert_eq!(ready[0].message_id.to_string(), "wamid.photo0");
-    assert!(ready[0].text.contains("edit all six"));
-    assert!(
-        collector
-            .take_due(deadline + Duration::from_secs(60))
-            .is_empty()
-    );
-}
-
 #[tokio::test]
 async fn png_and_jpeg_downloads_validate_metadata_signature_and_phone_scope() {
     for (mime, bytes) in [("image/png", PNG), ("image/jpeg", JPEG)] {
@@ -625,6 +571,11 @@ async fn whatsapp_retries_only_the_throttled_upload_message_or_text_part() {
         assert_eq!(messages[3], messages[4]);
         assert_eq!(messages[2]["text"]["body"], &text[..4096]);
         assert_eq!(messages[4]["text"]["body"], "tail");
+        assert_eq!(messages[4]["to"], "15550000001");
+        assert_eq!(messages[4]["text"]["preview_url"], false);
+        let headers = &requests[6].headers;
+        assert_eq!(headers["authorization"], "Bearer TOKEN_SENTINEL");
+        assert_eq!(headers["content-type"], "application/json");
     }
     peer.finish().await;
 }
@@ -826,6 +777,16 @@ async fn whatsapp_audio_and_video_upload_and_send_with_their_message_kind() {
 async fn whatsapp_gif_and_either_webp_shape_refuse_before_any_requests() {
     use dekopon_agent::attachment::{AttachmentReference, MediaSendRefusal};
     let asset = AttachmentReference::ReplyAttachment(1);
+    let accepted =
+        "image/png, image/jpeg, audio/ogg, audio/mpeg, audio/mp4, audio/aac, audio/amr, video/mp4";
+    let unsupported = MediaSendRefusal::UnsupportedType {
+        asset,
+        platform: "WhatsApp",
+        accepted: accepted.to_owned(),
+    };
+    let unsupported_text = format!(
+        "WhatsApp cannot send attachment 1 with this MIME type. Ask the user for a copy in one of these formats ({accepted})."
+    );
     for (label, bytes, reason, expected) in [
         (
             "image/gif",
@@ -845,6 +806,13 @@ async fn whatsapp_gif_and_either_webp_shape_refuse_before_any_requests() {
             MediaSendRefusal::WhatsappWebp { asset },
             "WhatsApp cannot send WebP replies. Ask the user for an MP4 copy of attachment 1.",
         ),
+        (
+            "image/heic",
+            HEIC,
+            unsupported.clone(),
+            unsupported_text.as_str(),
+        ),
+        ("image/heif", HEIC, unsupported, unsupported_text.as_str()),
     ] {
         let peer = MediaPeer::new(|_, _| panic!("preflight sends nothing")).await;
         let error = driver(&peer.origin)
@@ -859,29 +827,6 @@ async fn whatsapp_gif_and_either_webp_shape_refuse_before_any_requests() {
         assert!(peer.requests.lock().is_empty());
         peer.finish().await;
     }
-}
-
-#[tokio::test]
-async fn whatsapp_heic_and_heif_replies_are_refused_before_any_requests() {
-    use dekopon_agent::attachment::MediaSendRefusal;
-
-    let peer = MediaPeer::new(|_, _| panic!("preflight sends nothing")).await;
-    for mime in ["image/heic", "image/heif"] {
-        let result = driver(&peer.origin)
-            .reply(
-                &target(),
-                OutboundReply::with_images("Media", vec![attachment(mime, HEIC)]),
-            )
-            .await;
-        assert!(matches!(
-            result,
-            Err(TransportError::MediaSend(
-                MediaSendRefusal::UnsupportedType { .. }
-            ))
-        ));
-    }
-    assert!(peer.requests.lock().is_empty());
-    peer.finish().await;
 }
 
 #[tokio::test]
@@ -940,6 +885,24 @@ async fn oversized_whatsapp_media_names_the_cap_before_any_upload_or_text() {
     );
     assert!(peer.requests.lock().is_empty());
     peer.finish().await;
+}
+
+pub(crate) struct SignedCallback {
+    state: WebhookState,
+    receiver: dekopon_concurrency::Receiver<QueuedDelivery>,
+}
+impl SignedCallback {
+    pub fn new() -> Self {
+        let (state, receiver) = super::tests::state_and_receiver();
+        Self { state, receiver }
+    }
+    pub async fn deliver(&mut self, webhook: &Value) -> InboundMessage {
+        let request = super::tests::signed_request(webhook.to_string().as_bytes());
+        let response = receive_webhook(State(self.state.clone()), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut delivery = self.receiver.try_recv().expect("signed delivery queued");
+        delivery.messages.pop_front().expect("one message")
+    }
 }
 
 pub(crate) async fn admitted_photo(
@@ -1003,7 +966,7 @@ async fn invalid_image_envelopes_and_unsigned_photos_enqueue_nothing() {
                 value["messages"][0]["reaction"] = json!({"message_id":"wamid.x", "emoji":"👍"});
             }
             "group" => value["messages"][0]["group_id"] = json!("group"),
-            "contact" => value["contacts"] = json!([]),
+            "contact" => value["contacts"] = json!([{"wa_id":"15550000002"}]),
             "self" => value["metadata"]["display_phone_number"] = json!("+1 555 000 0001"),
             _ => {}
         }
@@ -1034,11 +997,13 @@ async fn malformed_upload_or_message_success_is_not_delivery() {
         ("upload-id", "upload-id"),
         ("upload-large", "response-too-large"),
         ("message-id", "message-acceptance"),
+        ("message-html", "not valid JSON"),
     ] {
         let peer = MediaPeer::new(move |_, index| match (case, index) {
             ("upload-id", 0) => json_reply(json!({"id":"../invalid"})),
             ("upload-large", 0) => bytes_reply(&vec![b' '; MAX_GRAPH_RESPONSE_BYTES + 1]),
-            ("message-id", 0) => json_reply(json!({"id":"987"})),
+            ("message-id" | "message-html", 0) => json_reply(json!({"id":"987"})),
+            ("message-html", 1) => bytes_reply(b"<html><body>Forbidden</body></html>"),
             ("message-id", 1) => json_reply(json!({"messaging_product":"whatsapp","messages":[]})),
             _ => panic!("must not retry malformed acceptance"),
         })
@@ -1233,34 +1198,6 @@ async fn an_unreadable_signed_document_is_marked_for_refusal_and_never_fetched()
         assert!(message.assets.is_empty(), "{case}");
         assert!(peer.requests.lock().is_empty());
         peer.finish().await;
-    }
-}
-
-#[tokio::test]
-async fn an_unsigned_or_group_message_enqueues_nothing() {
-    for (kind, content) in [
-        ("document", json!({"id":"789", "mime_type":"image/heif"})),
-        ("sticker", json!({"id":"789", "mime_type":"image/webp"})),
-        ("location", json!({"latitude":1.5, "longitude":2.5})),
-        (
-            "contacts",
-            json!([{"name":{"formatted_name":"Ada Example"}}]),
-        ),
-    ] {
-        for case in ["unsigned", "group"] {
-            let (state, mut receiver) = super::tests::state_and_receiver();
-            let mut body = message_webhook(kind, content.clone());
-            if case == "group" {
-                body["entry"][0]["changes"][0]["value"]["messages"][0]["group_id"] = json!("group");
-            }
-            let body = body.to_string();
-            let mut request = super::tests::signed_request(body.as_bytes());
-            if case == "unsigned" {
-                request.headers_mut().remove("x-hub-signature-256");
-            }
-            receive_webhook(State(state), request).await;
-            assert!(receiver.try_recv().is_err(), "{kind} {case}");
-        }
     }
 }
 

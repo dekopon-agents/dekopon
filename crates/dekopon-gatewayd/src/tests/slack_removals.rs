@@ -8,24 +8,34 @@ use dekopon_agent::{ProgressEvent, ProgressSink as _};
 
 const ROOT: &str = "1700000000.000001";
 const POSTED: &str = "1700000000.000100";
-const PAUSE: Duration = Duration::from_secs(30);
+pub(super) const PAUSE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
-enum Reply {
+#[derive(Clone)]
+pub(super) enum Reply {
     Taken,
     Throttled,
+    ThrottledOnRelease(Arc<tokio::sync::Notify>, Duration),
     Refused(&'static str),
+    Says(Value),
     Never,
 }
 
-struct ScriptedSlack {
-    base: String,
-    calls: Arc<Mutex<Vec<(String, Value)>>>,
+fn throttled(wait: Duration) -> String {
+    format!(
+        "429 Too Many Requests\r\nRetry-After: {}\r\n",
+        wait.as_secs()
+    )
+}
+
+pub(super) struct ScriptedSlack {
+    pub(super) base: String,
+    pub(super) calls: Arc<Mutex<Vec<(String, Value)>>>,
+    taken: Arc<Mutex<Vec<(String, Value, String)>>>,
 }
 
 impl ScriptedSlack {
     // `script` answers the nth call of a method, counted from one.
-    fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
+    pub(super) fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         listener
             .set_nonblocking(true)
@@ -34,10 +44,13 @@ impl ScriptedSlack {
         let listener = tokio::net::TcpListener::from_std(listener).expect("mock endpoint adopts");
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&calls);
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&taken);
         let script = Arc::new(script);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let (recorded, script) = (Arc::clone(&recorded), Arc::clone(&script));
+                let kept = Arc::clone(&kept);
                 tokio::spawn(async move {
                     use tokio::io::AsyncWriteExt as _;
                     let Some((path, _, body)) = read_http_request_parts(&mut stream).await else {
@@ -56,23 +69,28 @@ impl ScriptedSlack {
                         calls.iter().filter(|(called, _)| *called == method).count()
                     };
                     let (head, answer) = match script(&method, nth) {
-                        Reply::Taken => (
-                            "200 OK\r\n".to_owned(),
-                            json!({
-                                "ok": true, "channel": body["channel"], "ts": POSTED, "messages": []
-                            }),
-                        ),
-                        Reply::Throttled => (
-                            format!(
-                                "429 Too Many Requests\r\nRetry-After: {}\r\n",
-                                PAUSE.as_secs()
-                            ),
-                            Value::Null,
-                        ),
+                        Reply::Taken => {
+                            let second = if method == "chat.startStream" { 1 } else { 0 };
+                            let ts = format!("170000000{second}.{:06}", 99 + nth);
+                            kept.lock().push((method, body.clone(), ts.clone()));
+                            (
+                                "200 OK\r\n".to_owned(),
+                                json!({
+                                    "ok": true, "channel": body["channel"], "messages": [],
+                                    "ts": ts,
+                                }),
+                            )
+                        }
+                        Reply::Throttled => (throttled(PAUSE), Value::Null),
+                        Reply::ThrottledOnRelease(released, wait) => {
+                            released.notified().await;
+                            (throttled(wait), Value::Null)
+                        }
                         Reply::Refused(code) => (
                             "200 OK\r\n".to_owned(),
                             json!({ "ok": false, "error": code }),
                         ),
+                        Reply::Says(body) => ("200 OK\r\n".to_owned(), body),
                         Reply::Never => std::future::pending().await,
                     };
                     let answer = answer.to_string();
@@ -87,10 +105,37 @@ impl ScriptedSlack {
                 });
             }
         });
-        Self { base, calls }
+        Self { base, calls, taken }
     }
 
-    fn of(&self, method: &str) -> Vec<Value> {
+    // The thread as a reader sees it, from the calls Slack took.
+    pub(super) fn thread(&self) -> Vec<Value> {
+        let mut shown: Vec<(String, Value)> = Vec::new();
+        for (method, body, posted) in self.taken.lock().iter() {
+            let ts = body["ts"].as_str().unwrap_or_default();
+            let more = body["markdown_text"].as_str().unwrap_or_default();
+            match method.as_str() {
+                "chat.postMessage" => shown.push((posted.clone(), body.clone())),
+                "chat.startStream" => shown.push((posted.clone(), json!({ "text": more }))),
+                "chat.appendStream" | "chat.stopStream" => {
+                    for (_, message) in shown.iter_mut().filter(|(id, _)| id == ts) {
+                        let text = message["text"].as_str().unwrap_or_default();
+                        message["text"] = json!(format!("{text}{more}"));
+                    }
+                }
+                "chat.update" => {
+                    for (_, message) in shown.iter_mut().filter(|(id, _)| id == ts) {
+                        *message = body.clone();
+                    }
+                }
+                "chat.delete" => shown.retain(|(id, _)| id != ts),
+                _ => {}
+            }
+        }
+        shown.into_iter().map(|(_, message)| message).collect()
+    }
+
+    pub(super) fn of(&self, method: &str) -> Vec<Value> {
         self.calls
             .lock()
             .iter()
@@ -99,7 +144,7 @@ impl ScriptedSlack {
             .collect()
     }
 
-    async fn reached(&self, method: &str, count: usize) {
+    pub(super) async fn reached(&self, method: &str, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while self.of(method).len() < count {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -110,23 +155,24 @@ impl ScriptedSlack {
     }
 }
 
-async fn pass(time: Duration) {
+pub(super) async fn pass(time: Duration) {
     tokio::time::pause();
     tokio::time::advance(time).await;
     tokio::time::resume();
 }
 
 // Long enough for a call that was going to be made to reach the mock.
-async fn settle() {
+pub(super) async fn settle() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
-fn target(channel: &str) -> LivenessTarget {
+pub(super) fn target(channel: &str) -> LivenessTarget {
     LivenessTarget::Slack {
         channel_id: channel.to_owned(),
         thread_ts: ROOT.to_owned(),
         message_ts: ROOT.to_owned(),
         initiator_user_id: "u9xyz".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: format!("{channel}:{ROOT}"),
     }
 }
@@ -159,6 +205,8 @@ fn begin(
         cancellation: SessionCancellation::new(),
         max_duration: None,
         visibility: Visibility::Normal,
+        answer: crate::progress::AnswerPlace::Progress,
+        sign: None,
     });
     sink.emit(ProgressEvent::Started {
         agent: "tester".to_owned(),
@@ -245,6 +293,76 @@ async fn a_throttled_edit_in_one_chat_holds_back_no_other_kind_of_call_in_anothe
     );
     assert_eq!(slack_api.of("chat.update").len(), 1);
     assert_eq!(slack_api.of("conversations.replies").len(), 1);
+}
+
+#[tokio::test]
+async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
+    let short = Duration::from_secs(1);
+    for waits in [[PAUSE, short], [short, PAUSE]] {
+        let (capture, _guard) = capture_spans();
+        let refusals = waits.map(|wait| (Arc::new(tokio::sync::Notify::new()), wait));
+        let releases = refusals.clone().map(|(release, _)| release);
+        let slack_api = ScriptedSlack::start(move |_, nth| match refusals.get(nth - 1) {
+            Some((release, wait)) => Reply::ThrottledOnRelease(Arc::clone(release), *wait),
+            None => Reply::Taken,
+        });
+        let driver = slack(&slack_api.base).driver();
+        let progress = driver.progress().expect("Slack edits its progress");
+        let line = fixture_liveness()[&ConversationKind::DirectMessage]
+            .templates
+            .working(ProgressDetail::Plain, &Default::default());
+        let (first, second) = (progress_message("d0123abc"), progress_message("d0456def"));
+
+        // Both calls are out before either answer, and the first answer is handled before the second.
+        tokio::join!(
+            async {
+                progress
+                    .edit(&first, &line, false)
+                    .await
+                    .expect_err("Slack asks for a pause");
+                releases[1].notify_one();
+            },
+            async {
+                slack_api.reached("chat.update", 1).await;
+                progress
+                    .edit(&second, &line, false)
+                    .await
+                    .expect_err("Slack asks for a pause");
+            },
+            async {
+                slack_api.reached("chat.update", 2).await;
+                releases[0].notify_one();
+            },
+        );
+        let started = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("event", "gateway_slack_cooldown_started"),
+                ("slack.method", "chat.update"),
+            ],
+        );
+        assert_eq!(
+            started
+                .iter()
+                .map(|event| event.field("cooldown_ms").map(str::to_owned))
+                .collect::<Vec<_>>(),
+            waits.map(|wait| Some(wait.as_millis().to_string()))
+        );
+
+        pass(Duration::from_secs(2)).await;
+        let held = progress.edit(&first, &line, false).await;
+        assert!(
+            matches!(held, Err(TransportError::ProgressCooldown)),
+            "the longer wait holds after {waits:?}: {held:?}"
+        );
+        assert_eq!(slack_api.of("chat.update").len(), 2);
+
+        pass(PAUSE).await;
+        progress
+            .edit(&first, &line, false)
+            .await
+            .expect("the pause has ended");
+    }
 }
 
 #[tokio::test]

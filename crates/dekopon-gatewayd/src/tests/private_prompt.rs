@@ -3,13 +3,10 @@ use super::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset() {
     let directory = temporary();
-    let store = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let owner = "alice".parse().unwrap();
@@ -112,15 +109,19 @@ fn as_wake(message: &mut InboundMessage) {
         id: dekopon_agent::wake::WakeId(1),
         notice: "scheduled".into(),
         origin: crate::wake::WakeOrigin::Scheduled,
+        owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
 }
 
 fn as_job(message: &mut InboundMessage) {
     message.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&journal_route(), message),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: "reviewer".parse().unwrap(),
+        ended: SystemTime::now(),
     };
 }
 
@@ -138,11 +139,7 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
         path: directory.path().join("settings.sqlite"),
         sync: crate::store::SyncMode::Normal,
     };
-    let open_store = || {
-        crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
-            .unwrap()
-            .store
-    };
+    let open_store = || crate::store::DurableStore::acquire(&options).unwrap().store;
     let owner = "alice".parse().unwrap();
     let agent = "reviewer".parse().unwrap();
     let patch = |store: &crate::store::DurableStore, value| {
@@ -263,14 +260,15 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
         .await;
         let prompt = models.prompt(index);
         let (role, content) = &prompt[0];
-        assert_eq!(role, "system");
         if let Some(expected) = expected {
+            assert_eq!(role, "system");
             assert!(content.contains(expected), "request {index}: {content}");
         }
-        assert!(!content.contains(excluded), "request {index}: {content}");
         assert!(
-            content.contains("[gateway: 4 steps and 8 capability calls per message.]"),
-            "runtime guidance missing from {content}"
+            prompt
+                .iter()
+                .all(|(_, content)| !content.contains(excluded)),
+            "request {index}: {prompt:?}"
         );
     }
     let pins: i64 = store
@@ -295,7 +293,7 @@ async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_tur
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let _broker = BrokerFixture::scripted(root.path(), |request, _| {
-        let response = if matches!(request.request, BrokerRequest::PrepareGeneration { .. }) {
+        let response = if matches!(request.request, BrokerRequest::ObserveGeneration) {
             ResponseEnvelope {
                 api_version: ProtocolVersion::V1Alpha2,
                 response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
@@ -305,13 +303,10 @@ async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_tur
         };
         Some((response, Vec::new()))
     });
-    let store = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: root.path().join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: root.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store;
     store

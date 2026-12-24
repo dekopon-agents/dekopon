@@ -1,4 +1,4 @@
-use crate::{Interpreter, ScriptOutcome, builtins::test_support::NoCapabilities};
+use crate::{ScriptOutcome, builtins::test_support::NoCapabilities, in_place::Interpreter};
 use dekopon_process::{ExitCode, Limits};
 
 fn run(script: &str, limits: Limits) -> ScriptOutcome {

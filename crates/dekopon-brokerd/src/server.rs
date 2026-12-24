@@ -11,26 +11,26 @@ use dekopon_broker::{
     AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, OutputSpool, SpoolError,
     WorkspaceCarry,
 };
-use dekopon_broker_host::{ScriptRequest, UpcallRequest};
+use dekopon_broker_host::{BrokerHostError, CallAllowance, OpenCall, ScriptRequest, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
     ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
     ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
-    ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome, InvocationRequest,
-    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
-    UpcallExit, WorkLogin, write_frame,
+    ERROR_TOOL_LIST_TOO_LONG, ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome,
+    InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams,
+    TraceParent, UpcallExit, WorkLogin, write_frame,
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
-    SecretDrn, SecretUseProposal, retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, ProviderFailureDetail,
+    retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
 use tokio::{
     net::{UnixListener, UnixStream},
-    sync::{oneshot, watch},
+    sync::watch,
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -39,7 +39,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::{Coordination, GithubLogins, RECONCILIATION_OWNER, config::HARD_MAX_CONNECTIONS};
 
-pub(crate) fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
+fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::RetiredWorkspace {
     let RetiredWorkspace {
         generation,
         at,
@@ -55,13 +55,6 @@ pub(crate) fn retired(workspace: RetiredWorkspace) -> dekopon_broker_protocol::R
             PoolIsolation::Provider(provider) => Some(provider),
         },
         empty,
-    }
-}
-
-fn generation_response(reply: Generation) -> ResponseEnvelope {
-    ResponseEnvelope {
-        api_version: ProtocolVersion::V1Alpha3,
-        response: dekopon_broker_protocol::BrokerResponse::Generation(reply),
     }
 }
 
@@ -82,6 +75,7 @@ pub struct ServerLimits {
     pub frame: FrameLimits,
     pub max_connections: usize,
     pub shutdown_grace: Duration,
+    pub call_allowance: Duration,
 }
 
 const UNBOUNDED_GRACE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
@@ -110,12 +104,18 @@ impl ShutdownDeadline {
     }
 }
 
+struct CallLimits {
+    frame: FrameLimits,
+    allowance: CallAllowance,
+}
+
 type ConnectionTasks = JoinSet<Result<(), ConnectionError>>;
 
 pub struct BrokerServer {
     source: ServerSource,
     limits: ServerLimits,
     deadline: ShutdownDeadline,
+    allowance: CallAllowance,
     open_connections: watch::Sender<usize>,
 }
 
@@ -150,6 +150,7 @@ impl BrokerServer {
             },
             limits,
             deadline: ShutdownDeadline::default(),
+            allowance: CallAllowance::new(limits.call_allowance),
             open_connections: watch::Sender::new(0),
         })
     }
@@ -176,6 +177,10 @@ impl BrokerServer {
 
     pub(crate) fn open_connections(&self) -> watch::Receiver<usize> {
         self.open_connections.subscribe()
+    }
+
+    pub(crate) fn call_allowance(&self) -> CallAllowance {
+        self.allowance.clone()
     }
 
     pub async fn serve<F>(self, listener: UnixListener, shutdown: F) -> Result<(), ServerError>
@@ -223,6 +228,7 @@ impl BrokerServer {
             }
         }
         let deadline = self.deadline.start(self.limits.shutdown_grace);
+        self.allowance.start();
         self.admit_backlog(listener, &semaphore, &refusal, &mut tasks);
 
         let drain = async {
@@ -259,7 +265,10 @@ impl BrokerServer {
             );
             return;
         };
-        let frame = self.limits.frame;
+        let limits = CallLimits {
+            frame: self.limits.frame,
+            allowance: self.allowance.clone(),
+        };
         match &self.source {
             ServerSource::Generations(coordination) => {
                 let coordination = Arc::clone(coordination);
@@ -271,7 +280,7 @@ impl BrokerServer {
                         &generation.ready.broker,
                         &generation.ready.github_logins,
                         &generation.ready.identities,
-                        frame,
+                        limits,
                         Some(&coordination),
                     )
                     .await
@@ -287,7 +296,7 @@ impl BrokerServer {
                         &broker,
                         &GithubLogins::new(),
                         &identities,
-                        frame,
+                        limits,
                         None,
                     )
                     .await
@@ -384,7 +393,6 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
         ProtocolError::UnknownAssetIndex => "unknown-asset-index",
         ProtocolError::UnreferencedAsset => "unreferenced-asset",
         ProtocolError::DuplicateAssetRow => "duplicate-asset-row",
-        ProtocolError::InvalidGenerationDigest => "invalid-generation-digest",
     }
 }
 
@@ -476,7 +484,10 @@ async fn handle(
     broker: &Broker,
     github_logins: &GithubLogins,
     identities: &BTreeMap<u32, MappedPeer>,
-    limits: FrameLimits,
+    CallLimits {
+        frame: limits,
+        allowance,
+    }: CallLimits,
     coordination: Option<&Coordination>,
 ) -> Result<(), ConnectionError> {
     let credentials = stream
@@ -534,13 +545,10 @@ async fn handle(
             return Err(ConnectionError::InvalidRequest);
         }
     };
+    let call = allowance.begin();
     let management_request = matches!(
         request.request,
-        BrokerRequest::ManageSpools { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
-            | BrokerRequest::ObserveGeneration
+        BrokerRequest::ManageSpools { .. } | BrokerRequest::ObserveGeneration
     );
     if management_request != (request.api_version == ProtocolVersion::V1Alpha3) {
         return refuse_invalid_claim(&mut stream, limits).await;
@@ -600,7 +608,7 @@ async fn handle(
             });
             let _entered = span.as_ref().map(tracing::Span::enter);
             match broker.session_surface(context, peer.attestor.as_ref(), attestation.as_ref()) {
-                Ok((capabilities, command_words, command_word_help, chat_memory)) => {
+                Ok((capabilities, command_words, command_word_help)) => {
                     if let (Some(_), Some(claim)) = (trace_parent, &attestation) {
                         tracing::info!(
                             event = "broker_capabilities_listed",
@@ -612,7 +620,7 @@ async fn handle(
                     }
                     let policy = attestation
                         .as_ref()
-                        .map(|_| broker.chat_memory().continuity_policy())
+                        .map(|_| broker.chat_memory().continuity_policy)
                         .unwrap_or_default();
                     let principal = attestation
                         .as_ref()
@@ -666,7 +674,6 @@ async fn handle(
                                 capabilities,
                                 command_words,
                                 command_word_help,
-                                chat_memory,
                                 principal,
                             )
                             .with_continuity_policy(policy)
@@ -712,7 +719,6 @@ async fn handle(
             assets,
             sends_remaining,
             streams: _,
-            hold_commit,
         } => {
             use dekopon_broker_protocol::{Arg, RunOutcome};
             if !claim_is_valid(attestation.as_ref(), Some(&invocation)) {
@@ -747,7 +753,7 @@ async fn handle(
                     }
                 })
                 .collect::<Vec<_>>();
-            let parsed = broker
+            let parsing = broker
                 .run_command(
                     context,
                     peer.attestor.as_ref(),
@@ -758,8 +764,12 @@ async fn handle(
                         .as_ref()
                         .is_some_and(|streams| streams.stdin.is_some()),
                 )
-                .instrument(command_span.clone())
-                .await;
+                .instrument(command_span.clone());
+            let parsed = tokio::select! {
+                biased;
+                parsed = parsing => parsed,
+                () = call.spent() => Err(BrokerHostError::BrokerStopping),
+            };
             match &parsed {
                 Ok(outcome) => {
                     command_span.record("outcome", command_run_outcome(outcome));
@@ -794,9 +804,30 @@ async fn handle(
                 Ok(CommandRunOutcome::Failed { error }) => {
                     return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
                 }
-                Err(error @ dekopon_broker_host::BrokerHostError::UnknownCommandWord { .. }) => {
+                Err(error @ BrokerHostError::BrokerStopping) => {
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
+                    let ProviderFailureDetail { code, message } = dekopon_broker::broker_stopping();
+                    let error = dekopon_broker_protocol::ComponentFailure { code, message };
+                    return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
+                }
+                Err(error @ BrokerHostError::UnknownCommandWord { .. }) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(&mut stream, limits, RunOutcome::NotFound).await;
+                }
+                Err(error @ dekopon_broker_host::BrokerHostError::MemoryBudgetExhausted { .. }) => {
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
+                    return answer_run(
+                        &mut stream,
+                        limits,
+                        RunOutcome::Refused {
+                            error: dekopon_broker_protocol::ComponentFailure {
+                                code: "host-memory-budget".to_owned(),
+                                // The agent is shown the message and never the code.
+                                message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
+                            },
+                        },
+                    )
+                    .await;
                 }
                 Err(error) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
@@ -854,25 +885,6 @@ async fn handle(
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
-            let (hold, held) = if hold_commit {
-                let (held, signal) = oneshot::channel();
-                let (write, decision) = oneshot::channel();
-                (
-                    Some(dekopon_broker_host::CommitHold {
-                        held,
-                        write: decision,
-                    }),
-                    Some(HeldReply {
-                        signal,
-                        write,
-                        capability: reported.0.clone(),
-                        input: reported.1.clone(),
-                        secret_use: reported.2.clone(),
-                    }),
-                )
-            } else {
-                (None, None)
-            };
             let operation = broker
                 .invoke(
                     context,
@@ -885,19 +897,20 @@ async fn handle(
                         sends_remaining,
                         streams,
                         cancel: Some(signal),
+                        call: call.clone(),
                         upcalls: Some(upcalls),
-                        hold,
                     },
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
+                broker,
                 parent: &parent,
-                secret_use: reported.2.as_ref(),
                 span: &span,
                 limits,
+                call: &call,
             };
             let outcome = upcaller
-                .converse_holding(&mut stream, operation, requests, &cancel, held)
+                .converse(&mut stream, operation, requests, &cancel)
                 .await;
             match outcome {
                 Ok(outcome) => {
@@ -933,7 +946,6 @@ async fn handle(
             let span = invocation_span(&invocation, attestation.as_ref());
             adopt_trace_parent(&span, invocation.trace_parent);
             let parent = invocation.id.clone();
-            let secret_use = invocation.secret_use.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
             let operation = broker
@@ -948,16 +960,17 @@ async fn handle(
                         sends_remaining,
                         streams,
                         cancel: Some(signal),
+                        call: call.clone(),
                         upcalls: Some(upcalls),
-                        hold: None,
                     },
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
+                broker,
                 parent: &parent,
-                secret_use: secret_use.as_ref(),
                 span: &span,
                 limits,
+                call: &call,
             };
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
@@ -982,23 +995,18 @@ async fn handle(
             },
             Err(error) => ResponseEnvelope::error(ERROR_STORAGE_IO, error.to_string()),
         },
-        BrokerRequest::PrepareGeneration { digest } => generation_response(match coordination {
-            Some(owner) => owner.prepare(&digest, uid).await,
-            None => crate::refused_generation(&digest),
-        }),
-        BrokerRequest::CommitGeneration { digest } => generation_response(match coordination {
-            Some(owner) => owner.commit(&digest, uid),
-            None => crate::refused_generation(&digest),
-        }),
-        BrokerRequest::AbortGeneration { digest } => generation_response(match coordination {
-            Some(owner) => owner.abort(&digest, uid),
-            None => crate::refused_generation(&digest),
-        }),
-        BrokerRequest::ObserveGeneration => generation_response(match coordination {
-            Some(owner) => owner.state.lock().generation(GenerationOutcome::Active),
-            None => crate::refused_generation(""),
-        }),
-        BrokerRequest::UpcallResult { .. } | BrokerRequest::Settle { .. } => {
+        BrokerRequest::ObserveGeneration => ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha3,
+            response: dekopon_broker_protocol::BrokerResponse::Generation(match coordination {
+                Some(owner) => owner.observed(),
+                None => Generation {
+                    digest: String::new(),
+                    files: Vec::new(),
+                    outcome: GenerationOutcome::Refused,
+                },
+            }),
+        },
+        BrokerRequest::UpcallResult { .. } => {
             dekopon_core::warn_event!(
                 event: "broker_request_frame_invalid",
                 class: "unexpected-upcall-result"
@@ -1012,27 +1020,6 @@ async fn handle(
                 .await
                 .map_err(ConnectionError::Write)?;
             return Err(ConnectionError::InvalidRequest);
-        }
-        BrokerRequest::RecordDeliveredTurn { attestation, turn } => {
-            if !claim_is_valid(Some(&attestation), Some(&turn.id)) || !turn.is_bounded() {
-                return refuse_invalid_claim(&mut stream, limits).await;
-            }
-            let span = tracing::info_span!(
-                "broker.invocation",
-                invocation = %turn.id,
-                trace = %turn.trace_parent.trace(),
-                subject = %attestation.subjects,
-                agent = %attestation.agent,
-            );
-            adopt_trace_parent(&span, turn.trace_parent);
-            match broker
-                .record_delivered_turn(context, peer.attestor.as_ref(), &attestation, turn)
-                .instrument(span)
-                .await
-            {
-                Ok(result) => ResponseEnvelope::invocation(result, vec![], vec![], vec![]),
-                Err(error) => return write_broker_failure(&mut stream, limits, error).await,
-            }
         }
         BrokerRequest::CarryWorkspace {
             attestation,
@@ -1173,54 +1160,46 @@ async fn handle(
         .map(|file| file.file().as_fd())
         .chain(workspace_lease.iter().map(AsFd::as_fd))
         .collect::<Vec<_>>();
-    stream
-        .write_frame(&response, &descriptors, limits)
-        .await
-        .map_err(ConnectionError::Write)
+    match (
+        stream.write_frame(&response, &descriptors, limits).await,
+        &response.response,
+    ) {
+        (
+            Err(source @ ProtocolError::FrameTooLarge { .. }),
+            dekopon_broker_protocol::BrokerResponse::Capabilities { .. },
+        ) => {
+            let error = ConnectionError::ToolListTooLong(source);
+            stream
+                .write_frame(
+                    &ResponseEnvelope::error(ERROR_TOOL_LIST_TOO_LONG, error.to_string()),
+                    &[],
+                    limits,
+                )
+                .await
+                .map_err(ConnectionError::Write)?;
+            Err(error)
+        }
+        (written, _) => written.map_err(ConnectionError::Write),
+    }
 }
 
 struct Upcaller<'a> {
+    broker: &'a Broker,
     parent: &'a InvocationId,
-    secret_use: Option<&'a SecretUseProposal>,
     span: &'a tracing::Span,
     limits: FrameLimits,
-}
-
-fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
-    WorkLogin::Named(match proposal {
-        None => return WorkLogin::Default(secret),
-        Some(SecretUseProposal::HttpBearer { .. } | SecretUseProposal::VmPreconditions { .. }) => {
-            SecretUseProposal::HttpBearer { secret }
-        }
-        Some(SecretUseProposal::HttpBot { .. }) => SecretUseProposal::HttpBot { secret },
-        Some(SecretUseProposal::HttpBasic { username, .. }) => SecretUseProposal::HttpBasic {
-            secret,
-            username: username.clone(),
-        },
-    })
+    call: &'a OpenCall,
 }
 
 impl Upcaller<'_> {
-    async fn converse<F: Future>(
-        &self,
-        stream: &mut DescriptorStream,
-        operation: F,
-        requests: dekopon_concurrency::Receiver<UpcallRequest>,
-        cancel: &watch::Sender<bool>,
-    ) -> F::Output {
-        self.converse_holding(stream, operation, requests, cancel, None)
-            .await
-    }
-
     // The hangup detector consumes a byte, so it runs only between upcalls; while one is open the
     // reply read is what notices the gateway leaving.
-    async fn converse_holding<F: Future>(
+    async fn converse<F: Future>(
         &self,
         stream: &mut DescriptorStream,
         operation: F,
         mut requests: dekopon_concurrency::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
-        mut held: Option<HeldReply>,
     ) -> F::Output {
         tokio::pin!(operation);
         let mut finished = None;
@@ -1229,15 +1208,6 @@ impl Upcaller<'_> {
                 biased;
                 outcome = &mut operation => return outcome,
                 Some(request) = requests.recv() => request,
-                signal = held_signal(held.as_mut()) => {
-                    match (signal, held.take()) {
-                        (Ok(usage), Some(reply)) => {
-                            return Box::pin(self.hold(stream, operation.as_mut(), reply, usage))
-                                .await;
-                        }
-                        (Ok(_) | Err(_), _) => continue,
-                    }
-                }
                 () = stream.peer_disconnected() => break,
             };
             let exchanged = self
@@ -1265,74 +1235,6 @@ impl Upcaller<'_> {
         operation.await
     }
 
-    // The guest has ended and its stdio is closed; only its committed workspace writes wait here.
-    async fn hold<F: Future>(
-        &self,
-        stream: &mut DescriptorStream,
-        mut operation: Pin<&mut F>,
-        reply: HeldReply,
-        usage: Option<CallUsage>,
-    ) -> F::Output {
-        let HeldReply {
-            write,
-            capability,
-            input,
-            secret_use,
-            ..
-        } = reply;
-        let frame = ResponseEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: dekopon_broker_protocol::BrokerResponse::Ran {
-                outcome: dekopon_broker_protocol::RunOutcome::Held {
-                    capability,
-                    input,
-                    secret_use,
-                    usage,
-                },
-            },
-        };
-        if let Err(error) = stream.write_frame(&frame, &[], self.limits).await {
-            dekopon_core::warn_event!(
-                event: "broker_held_write_failed",
-                class: protocol_error_kind(&error),
-                error: &error
-            );
-            drop(write);
-            return operation.await;
-        }
-        let read = stream.read_frame_when_ready::<RequestEnvelope>(self.limits);
-        tokio::pin!(read);
-        let received = tokio::select! {
-            received = &mut read => received,
-            outcome = operation.as_mut() => return outcome,
-        };
-        match received {
-            Ok((
-                RequestEnvelope {
-                    request: BrokerRequest::Settle { write: decision },
-                    ..
-                },
-                descriptors,
-            )) if descriptors.is_empty() => drop(write.send(decision)),
-            Ok(_) => {
-                dekopon_core::warn_event!(
-                    event: "broker_request_frame_invalid",
-                    class: "unexpected-settle"
-                );
-                drop(write);
-            }
-            Err(error) => {
-                tracing::debug!(
-                    event = "broker_held_write_abandoned",
-                    error.kind = protocol_error_kind(&error),
-                    "broker.held.write.abandoned"
-                );
-                drop(write);
-            }
-        }
-        operation.await
-    }
-
     async fn upcall<F: Future>(
         &self,
         stream: &mut DescriptorStream,
@@ -1355,8 +1257,10 @@ impl Upcaller<'_> {
                 let frame = ResponseEnvelope {
                     api_version: ProtocolVersion::V1Alpha2,
                     response: dekopon_broker_protocol::BrokerResponse::LeftWork {
+                        login: login.map(|secret| {
+                            WorkLogin::Named(self.broker.stop_login(&work.capability, secret))
+                        }),
                         work,
-                        login: login.map(|secret| work_login(secret, self.secret_use)),
                     },
                 };
                 stream
@@ -1396,6 +1300,7 @@ impl Upcaller<'_> {
             tokio::select! {
                 received = &mut read => break received,
                 outcome = operation.as_mut(), if finished.is_none() => *finished = Some(outcome),
+                () = self.call.spent(), if finished.is_some() => return Ok(()),
             }
         };
         let (envelope, descriptors) = received.map_err(UpcallError::Frame)?;
@@ -1419,34 +1324,12 @@ impl Upcaller<'_> {
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
-            | BrokerRequest::Settle { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => Err(UpcallError::UnexpectedRequest),
         }
-    }
-}
-
-struct HeldReply {
-    signal: oneshot::Receiver<Option<CallUsage>>,
-    write: oneshot::Sender<dekopon_broker_protocol::HeldWrite>,
-    capability: CapabilityId,
-    input: serde_json::Value,
-    secret_use: Option<SecretUseProposal>,
-}
-
-async fn held_signal(
-    held: Option<&mut HeldReply>,
-) -> Result<Option<CallUsage>, oneshot::error::RecvError> {
-    match held {
-        Some(reply) => (&mut reply.signal).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -1512,6 +1395,10 @@ enum ConnectionError {
     },
     #[error("response write failed")]
     Write(#[source] ProtocolError),
+    #[error(
+        "the tool list is too long for one message: raise serverLimits.maxFrameBytes in the broker's settings, or grant fewer tools"
+    )]
+    ToolListTooLong(#[source] ProtocolError),
 }
 
 impl ConnectionError {
@@ -1521,6 +1408,7 @@ impl ConnectionError {
             Self::InvalidRequest => "invalid-request",
             Self::Broker { .. } => "broker",
             Self::Write(_) => "response-write",
+            Self::ToolListTooLong(_) => ERROR_TOOL_LIST_TOO_LONG,
         }
     }
 }
@@ -1599,15 +1487,10 @@ impl ReceivedRequest {
                 None
             }
             BrokerRequest::Capabilities { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => {
                 if !descriptors.is_empty() {
                     return Err(ProtocolError::UnexpectedDescriptors);
@@ -1621,22 +1504,6 @@ impl ReceivedRequest {
             streams,
         })
     }
-}
-
-#[test]
-fn vm_work_keeps_only_the_runner_login_for_stop() {
-    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
-    let proposal = SecretUseProposal::VmPreconditions {
-        secret: secret.clone(),
-        preconditions: vec![dekopon_core::VmPrecondition {
-            name: "site".into(),
-            secret: "drn:secret:farm/site".parse().unwrap(),
-        }],
-    };
-    assert_eq!(
-        work_login(secret.clone(), Some(&proposal)),
-        WorkLogin::Named(SecretUseProposal::HttpBearer { secret })
-    );
 }
 
 #[cfg(test)]
@@ -1705,7 +1572,10 @@ mod generation_tests {
             &active.ready.broker,
             &active.ready.github_logins,
             &identities,
-            limits,
+            CallLimits {
+                frame: limits,
+                allowance: CallAllowance::default(),
+            },
             Some(coordination),
         ));
         let transact = async {
@@ -1744,7 +1614,10 @@ mod generation_tests {
             &pinned.ready.broker,
             &pinned.ready.github_logins,
             &pinned.ready.identities,
-            limits,
+            CallLimits {
+                frame: limits,
+                allowance: CallAllowance::default(),
+            },
             Some(coordination),
         ));
         let transact = async {
@@ -1793,7 +1666,10 @@ mod generation_tests {
             &pinned.ready.broker,
             &pinned.ready.github_logins,
             &pinned.ready.identities,
-            limits,
+            CallLimits {
+                frame: limits,
+                allowance: CallAllowance::default(),
+            },
             Some(coordination),
         ));
         let transact = async {
@@ -1850,7 +1726,10 @@ mod generation_tests {
                 &active.ready.broker,
                 &active.ready.github_logins,
                 &active.ready.identities,
-                limits,
+                CallLimits {
+                    frame: limits,
+                    allowance: CallAllowance::default(),
+                },
                 None,
             ));
             let transact = async {
@@ -1887,25 +1766,7 @@ mod generation_tests {
             crate::tests::candidate_or_refusal(&fixture.config(), Mode::Boot).await;
         assert!(report.problems.is_empty(), "{report:?}");
         let coordination = Coordination::new(fixture.config(), active.unwrap());
-        let old = coordination.active().digest.clone();
-        write_owner_only(
-            &fixture.directory.path().join("policies.cedar"),
-            format!(
-                "{}\n@id(\"new\") permit(principal, action, resource);\n",
-                POLICIES.replace(
-                    "context.via == \"gateway\"",
-                    "context.via == \"dekopon-gatewayd\""
-                ),
-            )
-            .as_bytes(),
-        );
-        let (next, report) = crate::tests::candidate_or_refusal(
-            &fixture.config(),
-            Mode::Reload(&coordination.active()),
-        )
-        .await;
-        assert!(report.problems.is_empty(), "{report:?}");
-        let next = next.unwrap().digest;
+        let active = coordination.active().digest.clone();
         let owner = coordination.active().ready.identities[&crate::current_uid()].clone();
         let strangers = [
             peer("caller", None),
@@ -1922,40 +1783,20 @@ mod generation_tests {
                 for request in [
                     BrokerRequest::ManageSpools { action: dekopon_broker_protocol::SpoolOperation::List { before: std::time::SystemTime::now(), after: None } },
                     BrokerRequest::ManageSpools { action: dekopon_broker_protocol::SpoolOperation::Remove { id: "example".into() } },
-                    BrokerRequest::PrepareGeneration { digest: old.clone() },
-                    BrokerRequest::CommitGeneration { digest: next.clone() },
-                    BrokerRequest::AbortGeneration { digest: next.clone() },
                     BrokerRequest::ObserveGeneration,
                 ] {
                     unauthenticated(exchange(&coordination, stranger.clone(), owner.clone(), request).await);
                 }
-                assert_eq!(coordination.active().digest, old);
-                assert!(matches!(exchange(&coordination, owner.clone(), stranger.clone(),
-                    BrokerRequest::CommitGeneration { digest: next.clone() }).await,
-                    BrokerResponse::Generation(Generation { outcome: GenerationOutcome::Refused, .. })));
             }
-            assert!(matches!(exchange(&coordination, owner.clone(), strangers[0].clone(),
-                BrokerRequest::PrepareGeneration { digest: old.clone() }).await,
-                BrokerResponse::Generation(Generation { digest, outcome: GenerationOutcome::Prepared, .. }) if digest == next));
-            for stranger in &strangers {
-                unauthenticated(exchange(&coordination, stranger.clone(), owner.clone(),
-                    BrokerRequest::CommitGeneration { digest: next.clone() }).await);
-                unauthenticated(exchange(&coordination, stranger.clone(), owner.clone(),
-                    BrokerRequest::AbortGeneration { digest: next.clone() }).await);
-            }
-            assert_eq!(coordination.active().digest, old);
-            assert!(matches!(exchange(&coordination, owner.clone(), strangers[0].clone(),
-                BrokerRequest::CommitGeneration { digest: next.clone() }).await,
-                BrokerResponse::Generation(Generation { outcome: GenerationOutcome::Applied, .. })));
             assert!(matches!(exchange(&coordination, owner.clone(), strangers[0].clone(),
                 BrokerRequest::ObserveGeneration).await,
-                BrokerResponse::Generation(Generation { digest, outcome: GenerationOutcome::Active, .. }) if digest == next));
+                BrokerResponse::Generation(Generation { digest, outcome: GenerationOutcome::Active, .. }) if digest == active));
         }.with_subscriber(tracing_subscriber::registry().with(capture.clone())).await;
         let refused = capture.events_where(
             "dekopon_brokerd::server",
             &[("event", "broker_generation_refused")],
         );
-        assert_eq!(refused.len(), 16);
+        assert_eq!(refused.len(), 6);
         for record in refused {
             assert_eq!(record.field("error.type"), Some("not-reconciliation-owner"));
             assert_eq!(
@@ -2031,9 +1872,8 @@ mod generation_tests {
         assert!(report.problems.is_empty(), "{report:?}");
         let coordination = Coordination::new(fixture.config(), active.unwrap());
         let pinned = coordination.active();
-        let old_digest = pinned.digest.clone();
         let uid = crate::current_uid();
-        let sockets = (0..5)
+        let sockets = (0..2)
             .map(|_| UnixStream::pair().unwrap())
             .collect::<Vec<_>>();
 
@@ -2059,55 +1899,24 @@ mod generation_tests {
                 )
                 .as_bytes(),
         );
-        let (candidate, report) =
-            crate::tests::candidate_or_refusal(&fixture.config(), Mode::Reload(&pinned)).await;
-        assert!(report.problems.is_empty(), "{report:?}");
-        let next = candidate.unwrap().digest;
-        let owner = pinned.ready.identities[&uid].clone();
-        let stranger = peer("caller", None);
-        assert!(
-            matches!(exchange(&coordination, owner.clone(), stranger.clone(),
-            BrokerRequest::PrepareGeneration { digest: old_digest }).await,
-            BrokerResponse::Generation(Generation { digest, outcome: GenerationOutcome::Prepared, .. }) if digest == next)
-        );
-        assert!(matches!(
-            exchange(
-                &coordination,
-                owner,
-                stranger,
-                BrokerRequest::CommitGeneration {
-                    digest: next.clone()
-                }
-            )
-            .await,
-            BrokerResponse::Generation(Generation {
-                outcome: GenerationOutcome::Applied,
-                ..
-            })
-        ));
-        let committed = coordination.active();
-        assert_eq!(committed.digest, next);
-        assert!(!committed.ready.identities[&uid].is_reconciliation_owner());
+        let (next, outcome) = crate::tests::reloaded(&coordination).await;
+        assert_eq!(outcome, crate::tests::Reload::Applied);
+        let reloaded = coordination.active();
+        assert_eq!(reloaded.digest, next);
+        assert!(!reloaded.ready.identities[&uid].is_reconciliation_owner());
 
         let capture = dekopon_test_support::CaptureLayer::new();
         async {
             let mut held = sockets.into_iter();
-            for request in [
-                BrokerRequest::PrepareGeneration {
-                    digest: next.clone(),
-                },
-                BrokerRequest::CommitGeneration {
-                    digest: next.clone(),
-                },
-                BrokerRequest::AbortGeneration {
-                    digest: next.clone(),
-                },
-                BrokerRequest::ObserveGeneration,
-            ] {
-                unauthenticated(
-                    held_exchange(&coordination, &pinned, held.next().unwrap(), request).await,
-                );
-            }
+            unauthenticated(
+                held_exchange(
+                    &coordination,
+                    &pinned,
+                    held.next().unwrap(),
+                    BrokerRequest::ObserveGeneration,
+                )
+                .await,
+            );
             held_invocation(&coordination, &pinned, held.next().unwrap()).await;
         }
         .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
@@ -2116,18 +1925,11 @@ mod generation_tests {
             "dekopon_brokerd::server",
             &[("event", "broker_generation_refused")],
         );
-        assert_eq!(refused.len(), 4);
+        assert_eq!(refused.len(), 1);
         for record in refused {
             assert_eq!(record.field("error.type"), Some("not-reconciliation-owner"));
             assert_eq!(record.field("peer.uid"), Some(uid.to_string().as_str()));
         }
-        assert_eq!(
-            crate::tests::digest_outcome(coordination.prepare(&next, uid).await),
-            (next, GenerationOutcome::Refused)
-        );
-        let state = coordination.state.lock();
-        assert!(Arc::ptr_eq(&state.active, &committed));
-        assert!(state.prepared.is_none());
     }
 }
 

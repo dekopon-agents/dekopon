@@ -1,5 +1,6 @@
 use super::*;
-use dekopon_agent::prompt::ScriptRuntime;
+use crate::transport::LivenessTarget;
+use dekopon_agent::{prompt::ScriptRuntime, wake::WakeRegistrar};
 use dekopon_broker_protocol::WorkSink;
 use dekopon_concurrency::{Backpressure, Sender};
 use tokio::sync::oneshot;
@@ -33,9 +34,41 @@ impl Handle {
     ];
 }
 
+#[derive(Clone)]
+pub(super) struct Joined {
+    pub subject: Subject,
+    pub user_id: String,
+    pub received: std::time::Instant,
+}
+
+impl Joined {
+    fn of(message: &InboundMessage) -> Option<Self> {
+        match message.liveness.as_ref()? {
+            LivenessTarget::Slack {
+                initiator_user_id, ..
+            } => Some(Self {
+                subject: message.subject.name().clone(),
+                user_id: initiator_user_id.clone(),
+                received: message.received_at.into_std(),
+            }),
+            LivenessTarget::Fauxlack { .. }
+            | LivenessTarget::Discord { .. }
+            | LivenessTarget::Telegram { .. }
+            | LivenessTarget::WhatsApp { .. }
+            | LivenessTarget::Local { .. } => None,
+        }
+    }
+}
+
+pub(super) struct Asked {
+    pub question: dekopon_agent::prompt::Question,
+    pub joined: Option<Joined>,
+}
+
 struct Entry {
     subject: Subject,
     handle: Handle,
+    joined: Option<Joined>,
     leg: Arc<BrokerLeg>,
 }
 
@@ -51,11 +84,19 @@ impl Table {
             .map(|entry| (entry.handle, Arc::clone(&entry.leg)))
     }
 
+    fn joined(&self, name: &str) -> Option<Joined> {
+        self.entries
+            .iter()
+            .find(|entry| entry.handle.0 == name)
+            .and_then(|entry| entry.joined.clone())
+    }
+
     pub(super) fn new(subject: Subject, leg: Arc<BrokerLeg>) -> Self {
         Self {
             entries: vec![Entry {
                 subject,
                 handle: Handle::ASKER,
+                joined: None,
                 leg,
             }],
         }
@@ -72,6 +113,19 @@ pub(super) struct Runtime<'a, I> {
 }
 
 impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
+    pub(super) fn asked(&self) -> Option<Asked> {
+        let asked = self.asker.questions()?.take()?;
+        let joined = self
+            .table
+            .as_ref()
+            .zip(asked.participant)
+            .and_then(|(table, name)| table.lock().joined(&name));
+        Some(Asked {
+            question: asked.question,
+            joined,
+        })
+    }
+
     fn run_as(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
             return self
@@ -126,6 +180,10 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
 
     fn asset_cat_available(&self) -> bool {
         self.spool.is_granted("asset.cat") && self.spool.has_command_word("asset")
+    }
+
+    fn fs_put_available(&self) -> bool {
+        self.asker.fs_put_available()
     }
 
     fn keep_output(
@@ -221,7 +279,7 @@ impl SessionGate {
         mapped: bool,
     ) {
         let mut entries = self.in_flight.lock();
-        if let Some(Holder::Session(mailbox)) = entries.get_mut(key)
+        if let Some(Holder::Session(mailbox)) = entries.holders.get_mut(key)
             && let Some(running) = mailbox
                 .active
                 .iter_mut()
@@ -246,7 +304,7 @@ pub(super) enum Authorized {
     },
     Preview(InboundMessage, Subject),
     Speech(InboundMessage),
-    Notice(InboundMessage),
+    Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Mail,
 }
 
@@ -339,6 +397,7 @@ pub(super) struct Inputs {
     pub route: BoundRoute,
     pub gate: SessionGate,
     pub key: AdmissionKey,
+    pub conversation: ConversationKey,
     pub cancellation: SessionCancellation,
     pub asker: Subject,
     pub table: Option<Arc<Mutex<Table>>>,
@@ -350,6 +409,8 @@ pub(super) struct Inputs {
     pub calls: CallBudget,
     pub progress: Arc<dyn ProgressSink>,
     pub turn_calls: Option<TurnCalls>,
+    pub wakes: Option<Arc<SessionWakes>>,
+    pub questions: Option<Arc<dekopon_shell::Questions>>,
     pub work: WorkSink,
 }
 
@@ -425,7 +486,7 @@ async fn authorize(
     let taken = loop {
         let (message, handle) = {
             let mut entries = inputs.gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&inputs.key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&inputs.key) else {
                 return Batch::Sealed(Seal::Stopped);
             };
             let Some(turn) = mailbox
@@ -469,7 +530,7 @@ async fn authorize(
             }
         };
         let mut entries = inputs.gate.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = entries.get_mut(&inputs.key) else {
+        let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&inputs.key) else {
             return Batch::Sealed(Seal::Stopped);
         };
         let waiting = mailbox.line.iter().any(|entry| {
@@ -483,10 +544,13 @@ async fn authorize(
         let subject = message.subject.name().clone();
         if let Some(leg) = leg.filter(|_| waiting) {
             turn.joined.insert(subject.clone());
+            let joined = Joined::of(&message);
+            let leg = with_jobs(inputs, &message, handle.bind(leg), handle);
             accepted.push(Entry {
                 subject,
                 handle,
-                leg: Arc::new(with_jobs(inputs, &message, handle.bind(leg), handle)),
+                leg: Arc::new(with_chat_actions(inputs, &message, leg, joined.as_ref())),
+                joined,
             });
         } else {
             turn.refused.insert(subject);
@@ -500,8 +564,8 @@ async fn authorize(
     for queued in taken {
         let message = match queued {
             Queued::Request(message) => message,
-            Queued::Notice(notice) => {
-                messages.push(Authorized::Notice(notice));
+            Queued::Notice(notice, deliveries) => {
+                messages.push(Authorized::Notice(notice, deliveries));
                 continue;
             }
             Queued::Mail => {
@@ -600,6 +664,10 @@ fn with_jobs(
                 inputs.broker.clone(),
                 inputs.route.job_limits(),
             )
+            .with_history(crate::jobs::History {
+                key: inputs.conversation.of_speaker(message.subject.name()),
+                access: inputs.assets.access().clone(),
+            })
             .with_assets(
                 Arc::clone(&inputs.assets),
                 inputs.thread_asset_import.clone(),
@@ -614,6 +682,26 @@ fn with_jobs(
         ));
     }
     leg
+}
+
+fn with_chat_actions(
+    inputs: &Inputs,
+    message: &InboundMessage,
+    leg: BrokerLeg,
+    joined: Option<&Joined>,
+) -> BrokerLeg {
+    let wakes = inputs
+        .wakes
+        .as_ref()
+        .zip(Anchor::from_inbound(message, &inputs.route))
+        .map(|(wakes, anchor)| {
+            Arc::new(wakes.for_participant(
+                (anchor, message.received_at.into_std()),
+                leg.space_grants().is_some(),
+            )) as Arc<dyn WakeRegistrar>
+        });
+    let questions = joined.and(inputs.questions.clone());
+    leg.with_chat_actions(wakes, questions)
 }
 
 fn refusal_reason(error: &SessionError) -> &'static str {
@@ -672,12 +760,11 @@ mod tests {
         let route = route(&routes, "writer");
         let (_, message) = asked(PARTICIPANT);
         let identifiers = IdSequence::for_session();
+        let conversation =
+            ConversationKey::private(&route.agent, "dev", "second", message.subject.name());
         let assets = Arc::new(SessionAssets::new(
             Arc::new(AssetStore::new(8, crate::ONE_SHOT_ASSET_IDLE)),
-            AssetAccess::one_shot(
-                ConversationKey::private(&route.agent, "dev", "second", message.subject.name()),
-                "grant".to_owned(),
-            ),
+            AssetAccess::one_shot(conversation.clone(), "grant".to_owned()),
             None,
             tokio::runtime::Handle::current(),
             crate::asset::NativeInputs::ALL,
@@ -687,6 +774,7 @@ mod tests {
             route: route.clone(),
             gate: SessionGate::new(1),
             key: ("dev".to_owned(), "second".to_owned()),
+            conversation,
             cancellation: SessionCancellation::new(),
             asker: SUBJECT.parse().unwrap(),
             table: None,
@@ -702,9 +790,12 @@ mod tests {
             calls: CallBudget::new(4),
             progress: Arc::new(Quiet),
             turn_calls: Some(TurnCalls::new(Arc::clone(&live), routes)),
+            wakes: None,
+            questions: None,
             work: WorkSink::new(|_, _, _| {}),
         };
         let leg = Handle::ALL[1].bind(open(&inputs, &message).await.unwrap());
+        dekopon_test_support::supply_worker();
         let threads = ShellThreads::new(2, tokio::runtime::Handle::current());
         let running = tokio::task::spawn_blocking(move || {
             dekopon_shell::Interpreter::new(ShellLimits::default(), threads).run("probe", &leg)

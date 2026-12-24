@@ -2,7 +2,10 @@ use clap::Parser;
 use dekopon_concurrency::Mutex;
 use serde_json::Value;
 
-use crate::builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError};
+use crate::{
+    builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError},
+    script_process::HostWord,
+};
 
 pub(crate) const CAPABILITY: &str = "gateway-actions.ask";
 
@@ -14,7 +17,13 @@ The button they press starts your next turn. A choice holds up to 75 characters.
 
 It costs them a tap and a wait. It pays when their words fit two readings that lead to different long or billed work, a different picture or chart, or a message to somebody else. When one reply can cover both readings, or a wrong guess takes seconds to redo, answering with your assumption stated is faster for them.";
 
-pub struct Questions(Mutex<Option<Question>>);
+pub struct Questions(Mutex<Option<Asked>>);
+
+#[derive(Debug)]
+pub struct Asked {
+    pub question: Question,
+    pub participant: Option<String>,
+}
 
 impl Default for Questions {
     fn default() -> Self {
@@ -23,12 +32,12 @@ impl Default for Questions {
 }
 
 impl Questions {
-    pub fn take(&self) -> Option<Question> {
+    pub fn take(&self) -> Option<Asked> {
         self.0.lock().take()
     }
 
     pub fn text(&self) -> Option<String> {
-        self.0.lock().as_ref().map(Question::text)
+        self.0.lock().as_ref().map(|asked| asked.question.text())
     }
 }
 
@@ -37,6 +46,9 @@ pub(crate) fn ask(
     arguments: &[String],
     _: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
+    if let Some(gateway) = context.budget.gateway() {
+        return gateway.act(HostWord::Ask, arguments, context.budget.tree());
+    }
     let input = Question::try_parse_from(arguments)
         .map_err(|error| CommandFailure::usage(format!("ask: {error}See ask --help.")))?
         .validate()?;
@@ -56,7 +68,10 @@ pub(crate) fn ask(
             "ask: a question is already pending. Wait for the answer.",
         ));
     }
-    *slot = Some(input);
+    *slot = Some(Asked {
+        question: input,
+        participant: context.invoker.participant_handle().map(str::to_owned),
+    });
     Err(CommandFailure::Fatal(FatalError::Asked))
 }
 

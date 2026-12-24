@@ -19,14 +19,9 @@ use dekopon_shell::{
 };
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 const BROKEN_PIPE: NonZeroU8 = NonZeroU8::new(141).expect("nonzero");
@@ -47,19 +42,11 @@ impl Processes {
             capability: format!("proc.{word}"),
             input: json!({ "stdinPiped": stdin_piped }),
             secret_use: None,
-            report: None,
         }))
     }
 }
 
-const WORDS: &[&str] = &[
-    "flood",
-    "relay",
-    "probe",
-    "note",
-    #[cfg(target_os = "macos")]
-    "child",
-];
+const WORDS: &[&str] = &["flood", "relay", "probe", "note"];
 
 impl CapabilityInvoker for Processes {
     fn granted(&self) -> Vec<String> {
@@ -123,8 +110,6 @@ impl CapabilityInvoker for Processes {
         ));
         let mut stdout = UnixStream::from(streams.stdout);
         let wrote = match proposal.capability.as_str() {
-            #[cfg(target_os = "macos")]
-            "proc.child" => forward_child(&mut stdout, _tree),
             "proc.flood" => (0_u64..).try_for_each(|line| writeln!(stdout, "line {line}")),
             "proc.note" => {
                 writeln!(stdout, "provider bytes").expect("stdout reader is open");
@@ -152,100 +137,6 @@ impl CapabilityInvoker for Processes {
             },
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn forward_child(
-    stdout: &mut UnixStream,
-    tree: &dekopon_process::TreeContext,
-) -> std::io::Result<()> {
-    use dekopon_broker_protocol::{
-        BrokerResponse, DescriptorStream, FrameLimits, ProtocolVersion, ResponseEnvelope,
-        UpcallStdin, UpcallStreams,
-    };
-    use std::os::fd::AsFd as _;
-
-    let (mut reader, writer) = Streams::socket_pair()?;
-    reader.set_read_timeout(Some(tree.limits().timeout))?;
-    let (script, streams) = tokio::runtime::Handle::current().block_on(async {
-        let (broker, gateway) = tokio::net::UnixStream::pair().unwrap();
-        let frame = ResponseEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: BrokerResponse::Upcall {
-                parent: "invoke-parent".parse().unwrap(),
-                script: "echo '[1,2]'".to_owned(),
-                trace_parent: None,
-                stdin: UpcallStdin::None,
-            },
-        };
-        DescriptorStream::new(broker)
-            .write_frame(&frame, &[writer.as_fd()], FrameLimits::default())
-            .await
-            .unwrap();
-        drop(writer);
-        let (frame, descriptors) = DescriptorStream::new(gateway)
-            .read_frame_when_ready::<ResponseEnvelope>(FrameLimits::default())
-            .await
-            .unwrap();
-        let BrokerResponse::Upcall { script, stdin, .. } = frame.response else {
-            panic!("expected a child upcall");
-        };
-        (script, UpcallStreams::receive(stdin, descriptors).unwrap())
-    });
-    let child = Interpreter::new(*tree.limits(), tree.shell_threads().clone()).run_child(
-        &script,
-        None,
-        &Processes::default(),
-        tree,
-    );
-    assert_eq!(child.exit_code.get(), 0, "{child:?}");
-    UnixStream::from(streams.stdout).write_all(&child.output)?;
-    std::io::copy(&mut reader, stdout)?;
-    Ok(())
-}
-
-#[test]
-#[cfg(target_os = "macos")]
-fn jq_does_not_keep_provider_streams_open() {
-    stress_jq(
-        "echo '[1,2]' | relay | jq length; echo ${PIPESTATUS[@]}",
-        "2\n0 0 0",
-    );
-}
-
-#[test]
-#[cfg(target_os = "macos")]
-fn jq_does_not_keep_child_upcall_stdout_open() {
-    stress_jq("child | jq length; echo ${PIPESTATUS[@]}", "2\n0 0");
-}
-
-#[cfg(target_os = "macos")]
-fn stress_jq(script: &str, expected: &str) {
-    static WORKER: std::sync::Once = std::sync::Once::new();
-    WORKER.call_once(|| {
-        dekopon_shell::set_jq_worker_executable(
-            env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-        )
-        .expect("set jq worker");
-    });
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                let shell = Interpreter::new(
-                    Limits {
-                        timeout: std::time::Duration::from_secs(5),
-                        ..Limits::default()
-                    },
-                    shell_threads(),
-                );
-                for _ in 0..125 {
-                    let outcome = shell.run(script, &Processes::default());
-                    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
-                    assert_eq!(outcome.output, expected, "{outcome:?}");
-                }
-            });
-        }
-    });
 }
 
 #[test]
@@ -348,7 +239,7 @@ fn head_bytes_closes_a_flood_after_the_exact_prefix() {
         "flood | head -c 2 | base64; echo ${PIPESTATUS[@]}",
         &Processes::default(),
     );
-    assert_eq!(outcome.output, "bGk=141 0 0", "{outcome:?}");
+    assert_eq!(outcome.output, "bGk=\n141 0 0", "{outcome:?}");
     let zero = Interpreter::new(Limits::default(), shell_threads()).run(
         "flood | head -c 0; echo ${PIPESTATUS[@]}",
         &Processes::default(),

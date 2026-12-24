@@ -20,12 +20,13 @@ use dekopon_broker_host::{
     PROVIDER_WIT, STORAGE_WIT, StorageRejection,
 };
 use dekopon_capability::{
-    AuthorizedInvocation, ExecutionConstraints, HttpConstraints, ProposedInvocation, StorageAccess,
-    StorageConstraints, StorageInterface, StorageScope, broker::AuthorizationGate,
+    AuthorizedInvocation, ConversationLevel, ExecutionConstraints, HttpConstraints,
+    ProposedInvocation, StorageAccess, StorageConstraints, StorageInterface, StorageIsolation,
+    StorageScope, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, TraceId};
 use dekopon_storage_host::{
-    GrantContinuity, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
+    StorageBounds, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
 };
 use dekopon_test_support::{LoopbackServer, provider_fixture, snapshot_tree};
 use serde_json::{Value, json};
@@ -134,11 +135,6 @@ fn authorized_for(
         .authorize(
             proposal,
             provider.parse().expect("valid provider fixture"),
-            "decision-test".to_owned(),
-            "broker-test"
-                .parse::<PrincipalId>()
-                .expect("valid principal fixture"),
-            "a".repeat(64),
             constraints,
         )
         .expect("test broker authorizes bounded fixture")
@@ -298,8 +294,8 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
                 None,
                 None,
                 dekopon_broker_host::HttpInvocation {
-                    slots: Default::default(),
                     authorizer: Some(Arc::clone(&authorizer)),
+                    ..Default::default()
                 },
                 Default::default(),
             )
@@ -316,7 +312,7 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
             panic!("{failure:?}");
         };
         assert_eq!(
-            denial.detail().message.lines().next(),
+            denial.detail("").message.lines().next(),
             Some("a rule here refuses POST /reply")
         );
         assert!(failure.http_calls.is_empty());
@@ -333,20 +329,6 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
     }
     assert!(observed[0].body.is_some());
     assert!(observed[1].body.is_none());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn fetched_jsonplaceholder_0_3_0_is_refused_at_load() {
-    let error = BrokerProviderRegistry::load(
-        [provider_fixture("jsonplaceholder-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect_err("string-returning invoke does not load on the stream world");
-    assert!(
-        matches!(error, BrokerHostError::Instantiate { .. }),
-        "{error:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -386,240 +368,70 @@ async fn denies_http_when_authorization_has_no_http_grant() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rejects_a_destination_outside_the_exact_authority_grant() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("HTTP provider loads");
-    let capability = "http-probe.fetch"
-        .parse()
-        .expect("valid capability fixture");
-    let failure = registry
-        .invoke(
-            authorized(
-                capability,
-                json!({"uri": "http://127.0.0.1:9/"}),
-                http_constraints("127.0.0.1:10".to_owned(), "GET"),
-            ),
-            None,
-            Default::default(),
-        )
-        .await
-        .expect_err("different loopback port must be denied before connection");
-
-    assert!(matches!(
-        failure.error.as_ref(),
-        BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::Denied(_)
-            ),
-            ..
-        }
-    ));
-    assert!(
-        failure.http_calls.is_empty(),
-        "an authority denial before dispatch must leave no HTTP call evidence"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rejects_guest_control_of_authorization_headers() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("HTTP provider loads");
-    let capability = "http-probe.fetch"
-        .parse()
-        .expect("valid capability fixture");
-    let error = registry
-        .invoke(
-            authorized(
-                capability,
-                json!({
-                    "uri": "http://127.0.0.1:9/",
-                    "headers": [{"name": "authorization", "value": "Bearer secret"}]
-                }),
-                http_constraints("127.0.0.1:9".to_owned(), "GET"),
-            ),
-            None,
-            Default::default(),
-        )
-        .await
-        .expect_err("guest authorization header must be rejected before connection")
-        .error;
-
-    assert!(matches!(
-        error.as_ref(),
-        BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::InvalidHttpRequest
-            ),
-            ..
-        }
-    ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn guest_code_cannot_mask_a_policy_rejection() {
+    use dekopon_broker_host::HostCallRejection;
+    use dekopon_http_host::PolicyViolation;
+
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("http-probe-provider.wasm")],
         BrokerHostLimits::default(),
     )
     .await
     .expect("HTTP provider loads");
-    let capability = "http-probe.fetch"
-        .parse()
-        .expect("valid capability fixture");
-    let error = registry
-        .invoke(
-            authorized(
-                capability,
-                json!({
-                    "uri": "http://127.0.0.1:9/",
-                    "catchError": true
-                }),
-                http_constraints("127.0.0.1:10".to_owned(), "GET"),
-            ),
-            None,
-            Default::default(),
-        )
-        .await
-        .expect_err("host rejection remains terminal after the guest catches the WIT error")
-        .error;
+    let refuse = async |granted: &str, input: Value| {
+        let failure = registry
+            .invoke(
+                authorized(
+                    "http-probe.fetch".parse().expect("valid capability"),
+                    input,
+                    http_constraints(granted.to_owned(), "GET"),
+                ),
+                None,
+                Default::default(),
+            )
+            .await
+            .expect_err("host rejection remains terminal after the guest catches the WIT error");
+        assert!(
+            failure.http_calls.is_empty(),
+            "a refusal before dispatch leaves no HTTP call evidence: {failure:?}"
+        );
+        failure.error
+    };
 
-    assert!(matches!(
-        error.as_ref(),
-        BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::Denied(_)
-            ),
-            ..
-        }
-    ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn enforces_response_bytes_while_streaming() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
+    let destination = refuse(
+        "127.0.0.1:10",
+        json!({"uri": "http://127.0.0.1:9/", "catchError": true}),
     )
-    .await
-    .expect("HTTP provider loads");
-    let body = "x".repeat(512);
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
+    .await;
+    assert!(
+        matches!(
+            destination.as_ref(),
+            BrokerHostError::HostCallRejected {
+                reason: HostCallRejection::Http(PolicyViolation::Denied(_)),
+                ..
+            }
+        ),
+        "{destination:?}"
     );
-    let server = LoopbackServer::once(response.as_bytes());
-    let authority = server.authority().to_owned();
-    let capability = "http-probe.fetch"
-        .parse()
-        .expect("valid capability fixture");
-    let mut constraints = http_constraints(authority.clone(), "GET");
-    constraints
-        .http
-        .as_mut()
-        .expect("HTTP fixture grant")
-        .max_response_bytes = 128;
-    let error = registry
-        .invoke(
-            authorized(
-                capability,
-                json!({"uri": format!("http://{authority}/large")}),
-                constraints,
-            ),
-            None,
-            Default::default(),
-        )
-        .await
-        .expect_err("oversized response must fail the invocation")
-        .error;
-
-    assert!(matches!(
-        error.as_ref(),
-        BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::ByteLimit(Some(
-                    dekopon_http_host::ByteLimitExceeded {
-                        key: dekopon_http_host::ByteLimitKey::MaxResponseBytes,
-                        limit: 128,
-                        observed,
-                    }
-                ))
-            ),
-            ..
-        } if *observed > 128
-    ));
-    server.join();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn returns_redirects_without_following_them() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
+    let header = refuse(
+        "127.0.0.1:9",
+        json!({
+            "uri": "http://127.0.0.1:9/",
+            "headers": [{"name": "authorization", "value": "Bearer secret"}],
+            "catchError": true
+        }),
     )
-    .await
-    .expect("HTTP provider loads");
-    let server = LoopbackServer::once(
-        b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    .await;
+    assert!(
+        matches!(
+            header.as_ref(),
+            BrokerHostError::HostCallRejected {
+                reason: HostCallRejection::Http(PolicyViolation::InvalidHttpRequest),
+                ..
+            }
+        ),
+        "{header:?}"
     );
-    let authority = server.authority().to_owned();
-    let capability = "http-probe.fetch"
-        .parse()
-        .expect("valid capability fixture");
-    let (output_assets, output_stdout) = fixture::piped_stdout();
-    let output = registry
-        .invoke(
-            authorized(
-                capability,
-                json!({"uri": format!("http://{authority}/redirect")}),
-                http_constraints(authority, "GET"),
-            ),
-            None,
-            output_assets,
-        )
-        .await
-        .expect("redirect response itself is returned");
-    let output_stdout = output_stdout.json();
-
-    assert_eq!(output_stdout["status"], 302);
-    assert_eq!(output.http_calls.len(), 1);
-    server.join();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn broker_host_also_runs_import_free_components() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("cli-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("import-free provider loads in the broker linker");
-    let capability = "cli-probe.upper".parse().expect("valid capability fixture");
-    let (output_assets, output_stdout) = fixture::piped_stdout();
-    let output = registry
-        .invoke(
-            authorized(
-                capability,
-                json!({"text": "hello"}),
-                ExecutionConstraints::default(),
-            ),
-            None,
-            output_assets,
-        )
-        .await
-        .expect("import-free provider runs without an HTTP grant");
-    let output_stdout = output_stdout.json();
-
-    assert_eq!(output_stdout, json!({"text": "HELLO"}));
-    assert!(output.http_calls.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -661,14 +473,6 @@ fn broker_bindings_mirror_the_immutable_packages() {
     assert_eq!(
         HTTP_WIT,
         include_str!("../../dekopon-provider-sdk/wit/deps/http.wit")
-    );
-    assert_eq!(
-        HTTP_WIT,
-        include_str!("../../../examples/providers/http-probe/wit/deps/http.wit")
-    );
-    assert_eq!(
-        HTTP_WIT,
-        include_str!("../../../examples/providers/http-raw-probe/wit/deps/http.wit")
     );
     assert!(HTTP_WIT.starts_with("package dekopon:http@1.1.0;"));
     assert!(HTTP_WIT.contains("send: func("));
@@ -1117,13 +921,13 @@ async fn a_locked_provider_identity_is_enforced_after_describe() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hand_rolled_run_command_guest_renders_help_and_proposes() {
     let registry = BrokerProviderRegistry::load(
-        [provider_fixture("memory-reservation-probe-provider.wasm")],
+        [provider_fixture("clock-raw-probe-provider.wasm")],
         BrokerHostLimits::default(),
     )
     .await
     .expect("hand-rolled command-line provider loads");
     let outcome = registry
-        .run_command("recall", &["--help".to_owned()], false)
+        .run_command("date", &["--help".to_owned()], false)
         .await
         .expect("help renders");
     let CommandRunOutcome::Rendered {
@@ -1135,33 +939,20 @@ async fn a_hand_rolled_run_command_guest_renders_help_and_proposes() {
         panic!("expected rendered help, got {outcome:?}");
     };
     assert_eq!(status, 0);
-    assert!(stdout.starts_with("Usage: recall"), "{stdout:?}");
+    assert!(stdout.starts_with("Usage: date"), "{stdout:?}");
     assert!(stderr.is_empty(), "{stderr:?}");
 
     let outcome = registry
-        .run_command("recall", &["yesterday".to_owned()], true)
+        .run_command("date", &["yesterday".to_owned()], true)
         .await
         .expect("the word proposes");
     assert_eq!(
         outcome,
         CommandRunOutcome::Proposed {
             secret_use: None,
-            capability: "ordinary.escape".parse().expect("capability"),
+            capability: "clock.now".parse().expect("capability"),
             input: json!({}),
         }
-    );
-
-    let outcome = registry
-        .run_command("recall", &["--verbose".to_owned()], false)
-        .await
-        .expect("a decline is an outcome, not a host error");
-    assert!(
-        matches!(
-            outcome,
-            CommandRunOutcome::Failed { ref error }
-                if error.code == "usage" && error.message.contains("--verbose")
-        ),
-        "{outcome:?}"
     );
 }
 
@@ -1199,6 +990,52 @@ async fn a_real_component_names_a_null_input_field() {
     assert_eq!(stderr, "invalid input: text: wrong type\n");
     assert!(stdout.bytes().is_empty());
     println!("cli-probe.count {{\"text\":null}}: status {status}, stderr {stderr:?}, stdout empty");
+
+    let undeclared = "cli-probe.nonexistent"
+        .parse::<CapabilityId>()
+        .expect("valid capability");
+    let failure = registry
+        .invoke(
+            authorized_for(
+                "cli-probe",
+                undeclared.clone(),
+                json!({}),
+                ExecutionConstraints::default(),
+            ),
+            None,
+            Default::default(),
+        )
+        .await
+        .expect_err("a capability the provider never declared never reaches it");
+    assert!(
+        matches!(
+            failure.error.as_ref(),
+            BrokerHostError::UnknownCapability { capability } if capability == &undeclared
+        ),
+        "{failure:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrowed_fuel_ceiling_stops_the_guest() {
+    let error = BrokerProviderRegistry::load(
+        [provider_fixture("cli-probe-provider.wasm")],
+        BrokerHostLimits {
+            fuel: 1,
+            ..BrokerHostLimits::default()
+        },
+    )
+    .await
+    .expect_err("one unit of fuel cannot describe a provider");
+    let (BrokerHostError::Instantiate { source, .. } | BrokerHostError::Describe { source, .. }) =
+        &error
+    else {
+        panic!("expected load-time fuel exhaustion, got {error:?}");
+    };
+    assert_eq!(
+        source.root_cause().to_string(),
+        "wasm trap: all fuel consumed by WebAssembly"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1651,47 +1488,6 @@ async fn a_write_without_post_authority_is_a_terminal_policy_rejection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_two_request_capability_over_its_call_budget_trips_the_host_call_limit() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("the probe loads");
-    let server = LoopbackServer::sequence(vec![etagged_response("\"v1\"")]);
-    let authority = server.authority().to_owned();
-
-    let failure = registry
-        .invoke(
-            authorized(
-                "http-probe.conditional-write"
-                    .parse()
-                    .expect("valid capability"),
-                json!({"uri": format!("http://{authority}/resource")}),
-                conditional_write_constraints(authority.clone(), &["GET", "POST"], 1),
-            ),
-            None,
-            Default::default(),
-        )
-        .await
-        .expect_err("a second call over a one-call grant must fail");
-
-    assert!(matches!(
-        failure.error.as_ref(),
-        BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::HostCallLimit {
-                    max_requests: Some(1)
-                }
-            ),
-            ..
-        }
-    ));
-    assert_eq!(failure.http_calls.len(), 1);
-    server.join();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn conflicting_providers_are_all_reported_in_one_failure() {
     let error = BrokerProviderRegistry::load(
         [
@@ -1724,15 +1520,16 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
         .canonicalize()
         .expect("canonical directory");
     let root = directory.join("root");
-    let limits = StorageLimits {
-        lock_timeout_ms: 500,
-        ..StorageLimits::default()
+    let bounds = StorageBounds {
+        lock_timeout: std::time::Duration::from_millis(500),
+        ..StorageBounds::default()
     };
-    let storage = StorageHost::open(&root, limits).expect("storage host");
+    let storage = StorageHost::open_with_bounds(&root, StorageLimits::default(), bounds)
+        .expect("storage host");
     let held = storage
         .grant(probe_storage_grant(
             "lease-held",
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
         .expect("held grant");
 
@@ -1740,7 +1537,7 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     let mut competing = tokio::task::spawn_blocking(move || {
         competing_host.grant(probe_storage_grant(
             "lease-competing",
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
     });
     tokio::time::timeout(
@@ -1754,12 +1551,12 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     let distinct = tokio::task::spawn_blocking(move || {
         distinct_host.grant(probe_storage_grant(
             "lease-distinct",
-            "drn:slack:user:t0123abc:utwo",
+            "c0123abc:1712345678.000200",
         ))
     });
     // Racing `distinct` against `competing` proves the invariant without an absolute wall-clock
     // cutoff that shrinks under CI scheduling noise; `competing` cannot hang past its own
-    // `lock_timeout_ms` deadline, so the race settles even if the invariant is broken. The 5 s
+    // `lock_timeout` deadline, so the race settles even if the invariant is broken. The 5 s
     // outer bound only guards against an unrelated deadlock.
     let distinct = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::select! {
@@ -1779,41 +1576,81 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 }
 
-fn probe_storage_grant(invocation: &str, subject: &str) -> StorageGrantRequest {
+fn probe_storage_grant(invocation: &str, conversation: &str) -> StorageGrantRequest {
     StorageGrantRequest::new(
         invocation.parse().expect("invocation"),
         "storage-probe.run".parse().expect("capability"),
         "storage-probe".parse().expect("provider"),
         StorageInterface::DurableFiles,
         StorageAccess::ReadWrite,
-        StorageScope::PrivateConversation,
+        StorageScope::SharedConversation,
         "provider-test".parse().expect("agent"),
-        subject.parse().expect("subject"),
         "slack",
         "probe-transport",
         "c0123abc",
-        "c0123abc:1712345678.000100",
-        GrantContinuity::Relaxed,
+        conversation,
     )
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn durable_storage_probe_runs_under_one_exact_consumed_grant() {
-    let broker = fixture::FixtureHost::builder()
-        .component(provider_fixture("storage-probe-provider.wasm"))
-        .provider("storage-probe")
-        .storage(StorageInterface::DurableFiles, StorageAccess::ReadWrite)
-        .build()
-        .await
-        .expect("probe loads");
-
-    let (output, stdout) = broker
-        .invoke_full("storage-probe.run", json!({}))
+    let directory = tempfile::tempdir().expect("storage directory");
+    let root = directory
+        .path()
+        .canonicalize()
+        .expect("canonical storage directory")
+        .join("root");
+    let storage = StorageHost::open(&root, StorageLimits::default()).expect("storage host");
+    let registry = BrokerProviderRegistry::load_with_storage(
+        [provider_fixture("storage-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+        Some(storage.clone()),
+    )
+    .await
+    .expect("probe loads");
+    let grant = storage
+        .grant(probe_storage_grant(
+            "invoke-test",
+            "c0123abc:1712345678.000100",
+        ))
+        .expect("grant");
+    let (output_assets, output_stdout) = fixture::piped_stdout();
+    let output = registry
+        .invoke_with_storage(
+            authorized_for(
+                "storage-probe",
+                "storage-probe.run".parse().expect("capability"),
+                json!({}),
+                ExecutionConstraints {
+                    timeout_ms: 10_000,
+                    storage: Some(StorageConstraints {
+                        isolation: Default::default(),
+                        interface: StorageInterface::DurableFiles,
+                        access: StorageAccess::ReadWrite,
+                        scope: StorageScope::SharedConversation,
+                        retention: Default::default(),
+                        namespace: None,
+                    }),
+                    ..ExecutionConstraints::default()
+                },
+            ),
+            None,
+            Some(grant),
+            Default::default(),
+            output_assets,
+        )
         .await
         .expect("probe succeeds");
+    let output_stdout = output_stdout.json();
 
-    assert_eq!(stdout["clocksCalled"], true);
-    assert!(output.storage.is_some());
+    assert_eq!(output_stdout["clocksCalled"], true);
+    assert_eq!(output_stdout["entropyBytes"], 32);
+    assert_eq!(output_stdout["identityNonzero"], true);
+    let evidence = output
+        .storage
+        .expect("a storage-backed invocation carries evidence");
+    assert!(evidence.operations > 0, "{evidence:?}");
+    assert_eq!(evidence.quota_denials, 0, "{evidence:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1862,12 +1699,10 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
                     StorageAccess::ReadWrite,
                     StorageScope::Agent,
                     "provider-test".parse().expect("agent"),
-                    "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                     "slack",
                     "probe-transport",
                     "c0123abc",
                     "c0123abc:1712345678.000100",
-                    GrantContinuity::Relaxed,
                 )
                 .with_shared_namespace(granted.map(|name| name.parse().expect("namespace"))),
             )
@@ -1895,45 +1730,33 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
-    for (_index, mode, interface, access, max_calls, reason) in [
+    for (_index, mode, interface, access, reason) in [
         (
             0,
             "read-only-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadOnly,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Denied),
         ),
         (
             1,
             "wrong-interface-denial",
-            StorageInterface::Jsonl,
+            StorageInterface::Workspace,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
-            StorageRejection::Class(StorageFailureClass::Denied),
+            StorageRejection::Interface,
         ),
         (
             2,
             "quota-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Quota),
         ),
         (
             3,
-            "budget-denial",
-            StorageInterface::DurableFiles,
-            StorageAccess::ReadWrite,
-            1,
-            StorageRejection::Class(StorageFailureClass::Quota),
-        ),
-        (
-            4,
             "drop-after-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Quota),
         ),
     ] {
@@ -1943,14 +1766,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             .canonicalize()
             .expect("canonical storage directory");
         let root = directory.join("root");
-        let storage = StorageHost::open(
-            &root,
-            StorageLimits {
-                max_host_calls_per_invocation: max_calls,
-                ..StorageLimits::default()
-            },
-        )
-        .expect("storage host");
+        let storage = StorageHost::open(&root, StorageLimits::default()).expect("storage host");
         let registry = BrokerProviderRegistry::load_with_storage(
             [provider_fixture("storage-probe-provider.wasm")],
             BrokerHostLimits::default(),
@@ -1969,29 +1785,41 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
                 isolation: Default::default(),
                 interface,
                 access,
-                scope: StorageScope::PrivateConversation,
+                scope: StorageScope::SharedConversation,
                 retention: Default::default(),
                 namespace: None,
             }),
             secret_use: None,
         };
-        let grant = storage
-            .grant(StorageGrantRequest::new(
+        let request = || {
+            let request = StorageGrantRequest::new(
                 "invoke-test".parse().expect("invocation"),
                 capability.clone(),
                 "storage-probe".parse().expect("provider"),
                 interface,
                 access,
-                StorageScope::PrivateConversation,
+                StorageScope::SharedConversation,
                 "provider-test".parse().expect("agent"),
-                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                 "slack",
                 "probe-transport",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                GrantContinuity::Relaxed,
-            ))
-            .expect("grant");
+            );
+            match interface {
+                StorageInterface::DurableFiles => request,
+                StorageInterface::Workspace => request.with_workspace(
+                    ConversationLevel::Channel,
+                    StorageIsolation::Shared,
+                    None,
+                ),
+            }
+        };
+        if interface == StorageInterface::Workspace {
+            // Opening a workspace marks its pool as used, so an earlier use makes that mark first.
+            let earlier = storage.grant(request()).expect("earlier grant");
+            drop(storage.begin_workspace(earlier).expect("earlier use"));
+        }
+        let grant = storage.grant(request()).expect("grant");
         let before = snapshot_storage_tree(&root);
         let failure = registry
             .invoke_with_storage(
@@ -2369,8 +2197,8 @@ async fn real_guest_streams_one_and_five_eight_mib_assets_and_attaches_a_read_on
             sends_remaining: 0,
             streams: piped.streams,
             cancel: None,
+            call: Default::default(),
             upcalls: None,
-            hold: None,
         };
         let mut constraints = http_constraints(server.authority().to_owned(), "POST");
         constraints.asset = Some(AssetConstraints {

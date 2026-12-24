@@ -230,10 +230,24 @@ fn a_seal_excludes_everything_except_an_unexpired_timeout_for_the_same_audience(
             false,
         ),
         (
+            PreviousTurn::StoppedPartway {
+                rest: true,
+                reason: "cancelled".into(),
+            },
+            false,
+        ),
+        (
             PreviousTurn::Refused {
                 rest: false,
                 said: "refused".into(),
             },
+            false,
+        ),
+        (
+            PreviousTurn::UndeliveredFiles(dekopon_agent::arrival::UndeliveredFiles {
+                failed: Vec::new(),
+                unconfirmed: vec!["asset-1.pdf (chat-asset:1)".into()],
+            }),
             false,
         ),
         (PreviousTurn::TimedOut, true),
@@ -404,6 +418,36 @@ fn boot_resets_a_damaged_middle_even_with_a_torn_tail() {
     .unwrap();
     assert_eq!(boot.reset, 1);
     assert!(!path.exists());
+}
+
+#[test]
+fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker() {
+    let other = "reviewer/".to_owned() + &"e".repeat(64);
+    for marked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        let now = SystemTime::now();
+        append_user(&journal, STEM, now, "damaged");
+        append_user(&journal, &other, now, "good");
+        let (damaged, good) = (journal.path(STEM), journal.path(&other));
+        drop(journal);
+        fs::write(&damaged, b"{\"b\":[]}\n{broken\n").unwrap();
+        if marked {
+            fs::write(dir.path().join("loading.marker"), STEM).unwrap();
+        }
+        let (_journal, boot) = Journal::boot(
+            dir.path(),
+            Limits::of_age(RETENTION),
+            RETENTION,
+            RETENTION,
+            NonZeroUsize::MIN,
+            now,
+        )
+        .unwrap();
+        assert_eq!(boot.reset, 1, "marked: {marked}");
+        assert!(!damaged.exists(), "marked: {marked}");
+        assert_eq!(users(&good), ["good"], "marked: {marked}");
+    }
 }
 
 #[test]

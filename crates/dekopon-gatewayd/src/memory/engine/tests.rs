@@ -1055,16 +1055,50 @@ fn boot_enqueues_only_the_lowest_queued_part() {
 }
 
 #[test]
-fn a_file_that_crashed_the_last_boot_is_reset_first() {
+fn a_leftover_loading_marker_keeps_the_chat_it_names() {
+    use crate::memory::{
+        journal::{Journal, Limits, millis},
+        project::{ProjectionInput, project},
+    };
     let (dir, journal) = journal();
-    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+    let now = SystemTime::now();
+    let mut record = fixture();
+    record.at_ms = millis(now);
+    journal.append_record(STEM, &record, Vec::new()).unwrap();
+    drop(journal);
     std::fs::write(dir.path().join("loading.marker"), STEM).unwrap();
-    let boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
-    assert_eq!(boot.reset, 1);
-    assert_eq!(boot.crashed_files, 1);
-    assert!(boot.tasks.is_empty());
-    assert!(!dir.path().join(format!("{STEM}.jsonl")).exists());
-    assert!(!dir.path().join("loading.marker").exists());
+    let age = Duration::from_secs(3600);
+    let (journal, boot) = Journal::boot(
+        dir.path(),
+        Limits::of_age(age),
+        age,
+        age,
+        64.try_into().unwrap(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(boot.reset, 0);
+    let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
+    let replayed = project(&ProjectionInput {
+        thread_reader: None,
+        projection: crate::config::memory::JournalProjection::Ladder,
+        file: &snapshot.file,
+        records: &snapshot.records,
+        prior: &[],
+        hot_turns: 8,
+        max_turns: 8,
+        max_bytes: 1024 * 1024,
+        model: &record.model,
+        assets: None,
+    })
+    .unwrap()
+    .messages;
+    assert!(
+        replayed
+            .iter()
+            .any(|message| crate::tests::message_text(message).1.contains("a\n🦀\\\"z")),
+        "{replayed:?}"
+    );
 }
 
 #[tokio::test]
@@ -1858,22 +1892,25 @@ fn decided(journal: &Journal, answer: &'static str) -> Option<super::super::reco
         calls: dekopon_process::CallBudget::new(4),
         threads: dekopon_test_support::shell_threads(),
     };
-    super::super::decider::choose(
-        &runtime,
-        &crate::config::memory::Decider {
-            capability: "memory-decide.choose".to_owned(),
-            backend: "fixture".to_owned(),
-            model: "fixture".to_owned(),
-            require_probabilities: false,
-        },
-        record,
-        &super::super::project::decider_labels(record),
-        &super::super::decider::evidence(&snapshot.records, 10),
-        10,
-    )
+    let choose = || {
+        super::super::decider::choose(
+            &runtime,
+            &crate::config::memory::Decider {
+                capability: "memory-decide.choose".to_owned(),
+                backend: "fixture".to_owned(),
+                model: "fixture".to_owned(),
+                require_probabilities: false,
+            },
+            record,
+            &super::super::project::decider_labels(record),
+            &super::super::decider::evidence(&snapshot.records, 10),
+            10,
+        )
+    };
+    tokio::task::block_in_place(choose)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_decider_waits_for_final_slots() {
     let (_dir, journal) = journal();
     journal

@@ -11,7 +11,7 @@ use dekopon_capability::{
     broker::AuthorizationGate,
 };
 use dekopon_core::base64::{Engine as _, STANDARD};
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, TraceId};
 use dekopon_http_host::asset::AssetDirectory;
 use dekopon_test_support::{CaptureLayer, LoopbackServer, provider_fixture};
 use serde_json::{Value, json};
@@ -57,11 +57,6 @@ fn authorized_for(
         .authorize(
             proposal,
             provider.parse().expect("valid provider fixture"),
-            "decision-test".to_owned(),
-            "broker-test"
-                .parse::<PrincipalId>()
-                .expect("valid principal fixture"),
-            "a".repeat(64),
             constraints,
         )
         .expect("test broker authorizes bounded fixture")
@@ -122,7 +117,7 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
         }),
         ..Default::default()
     };
-    for bytes in [65536, 65537, 8 * 1024 * 1024] {
+    for (pass, bytes) in [65536, 65537, 8 * 1024 * 1024].into_iter().enumerate() {
         let (streams, stdout) = fixture::piped_stdout();
         let result = raw_registry
             .invoke(
@@ -158,15 +153,11 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
             );
             assert_eq!(stdout.json(), json!({"caught":true}));
         }
-        let summaries = capture.events_where(
-            "dekopon_broker_host::asset",
-            &[("asset.write.guest_bytes", &bytes.to_string())],
-        );
-        assert_eq!(summaries.len(), 1);
-        let summary = &summaries[0];
-        let copied = if bytes == 65536 { "65536" } else { "0" };
-        assert_eq!(summary.field("asset.write.copied_bytes"), Some(copied));
-        assert_eq!(summary.field("asset.stored_bytes"), Some(copied));
+        let summaries = capture.events_where("dekopon_broker_host::asset", &[]);
+        assert_eq!(summaries.len(), pass + 1);
+        let summary = &summaries[pass];
+        let stored = if bytes == 65536 { "65536" } else { "0" };
+        assert_eq!(summary.field("asset.stored_bytes"), Some(stored));
         if bytes > 65536 {
             assert_eq!(summary.field("outcome"), Some("failed"));
             assert_eq!(summary.field("error.offset"), Some("0"));

@@ -1,5 +1,5 @@
-//! ```
-//! use std::io::Write;
+//! ```standalone_crate
+//! use std::{io::Write, process::ExitCode};
 //!
 //! use dekopon_shell::{
 //!     CapabilityCallResult, CapabilityInvoker, Interpreter, Streams,
@@ -55,12 +55,24 @@
 //!     }
 //! }
 //!
-//! let runtime = tokio::runtime::Runtime::new().unwrap();
-//! let threads = ShellThreads::new(16, runtime.handle().clone());
-//! let outcome = Interpreter::new(Limits::default(), threads)
-//!     .run("probe upper --text hi | cat", &Fixture);
-//! assert_eq!(outcome.exit_code.get(), 0);
-//! assert_eq!(outcome.output, "HI");
+//! dekopon_shell::script_allocator!();
+//!
+//! // A script runs in a process of its own, which is this program started again.
+//! fn main() -> ExitCode {
+//!     let served = dekopon_shell::run_jq_worker_if_requested()
+//!         .or_else(|| dekopon_shell::run_script_process_if_requested(limit_allocator));
+//!     if let Some(code) = served {
+//!         return code;
+//!     }
+//!     dekopon_shell::set_worker_executable(std::env::current_exe().unwrap()).unwrap();
+//!     let runtime = tokio::runtime::Runtime::new().unwrap();
+//!     let threads = ShellThreads::new(16, runtime.handle().clone());
+//!     let outcome = Interpreter::new(Limits::default(), threads)
+//!         .run("probe upper --text hi | cat", &Fixture);
+//!     assert_eq!(outcome.exit_code.get(), 0);
+//!     assert_eq!(outcome.output, "HI");
+//!     ExitCode::SUCCESS
+//! }
 //! ```
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
@@ -77,8 +89,11 @@ use crate::interp::telemetry::StageObservation;
 use dekopon_process::{CallBudget, ExitCode, Limits, ShellThreads, TreeContext, pipe};
 use std::{collections::BTreeMap, os::unix::net::UnixStream, sync::Arc, time::Duration};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[doc(hidden)]
+pub mod allocator;
 mod ast;
 mod builtins;
 pub use builtins::{BuiltinPage, builtin_pages};
@@ -86,20 +101,22 @@ mod interp;
 mod job;
 pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
-    JobSeed, JobWait, START_JOB_CAPABILITY,
+    JobSeed, JobWait,
 };
 mod jq_worker;
 mod lexer;
-pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
+pub use jq_worker::{run_jq_worker_if_requested, set_worker_executable};
 pub mod limits;
+mod script_process;
 mod window;
 pub use limits::{JobProgress, Kept, WholeOutput};
+pub use script_process::worker::run_script_process_if_requested;
 pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
-pub use proposal::{CommandProposal, CommandReport, CommandReportOutcome};
+pub use proposal::CommandProposal;
 mod question;
-pub use question::{Question, Questions};
+pub use question::{Asked, Question, Questions};
 pub mod value;
 pub mod wake;
 
@@ -150,7 +167,7 @@ impl Streams {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum CapabilityCallResult {
     Succeeded,
     SucceededWithStderr(String),
@@ -161,11 +178,21 @@ pub enum CapabilityCallResult {
     Denied {
         reason: String,
     },
+    Unanswered {
+        reason: String,
+    },
     Failed {
         error: String,
         detail: Option<ProviderFailureDetail>,
     },
     NotFound,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostActionAnswer {
+    Allowed,
+    Denied,
+    Unanswered { cause: String },
 }
 
 #[derive(Debug)]
@@ -186,7 +213,7 @@ pub enum CommandRun {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Arg {
     Text(String),
     Asset(dekopon_core::AssetNumber),
@@ -201,69 +228,10 @@ impl std::fmt::Display for Arg {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub struct RunCall {
     pub word: String,
     pub argv: Vec<Arg>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Settle {
-    Commit,
-    Discard,
-}
-
-// Dropping it unsettled discards the write.
-pub struct HeldCommit<'a>(Box<dyn FnOnce(Settle) -> CapabilityCallResult + Send + 'a>);
-
-pub enum CommitOutcome<'a> {
-    Settled(&'a CapabilityCallResult),
-    Discarded,
-    Abandoned,
-}
-
-struct CommitObserver<F: FnOnce(CommitOutcome<'_>)>(Option<F>);
-
-impl<F: FnOnce(CommitOutcome<'_>)> CommitObserver<F> {
-    fn notify(&mut self, outcome: CommitOutcome<'_>) {
-        if let Some(observe) = self.0.take() {
-            observe(outcome);
-        }
-    }
-}
-
-impl<F: FnOnce(CommitOutcome<'_>)> Drop for CommitObserver<F> {
-    fn drop(&mut self) {
-        self.notify(CommitOutcome::Abandoned);
-    }
-}
-
-impl<'a> HeldCommit<'a> {
-    pub fn new(settle: impl FnOnce(Settle) -> CapabilityCallResult + Send + 'a) -> Self {
-        Self(Box::new(settle))
-    }
-
-    #[must_use]
-    pub fn settle(self, settle: Settle) -> CapabilityCallResult {
-        (self.0)(settle)
-    }
-
-    #[must_use]
-    pub fn observe(self, observe: impl FnOnce(CommitOutcome<'_>) + Send + 'a) -> Self {
-        let mut observer = CommitObserver(Some(observe));
-        Self::new(move |decision| {
-            let result = self.settle(decision);
-            // A successful discard acknowledges cleanup without publishing the staged write.
-            let outcome = match (decision, &result) {
-                (
-                    Settle::Discard,
-                    CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_),
-                ) => CommitOutcome::Discarded,
-                _ => CommitOutcome::Settled(&result),
-            };
-            observer.notify(outcome);
-            result
-        })
-    }
 }
 
 pub enum RunResult {
@@ -319,10 +287,19 @@ pub fn render_run(call: RunCall, parsed: Option<CommandRun>, streams: Streams) -
         None => render_command(
             streams,
             "",
-            format!("dekopon-shell: {}: command not found\n", call.word),
+            format!("{}\n", command_not_found(&call.word)),
             127,
         ),
     }
+}
+
+#[must_use]
+pub fn command_not_found(word: &str) -> String {
+    let hint = match word {
+        "nl" => "; `cat -n FILE` numbers lines",
+        _ => "",
+    };
+    format!("dekopon-shell: {word}: command not found{hint}")
 }
 
 /// Invoke an explicitly registered authorization capability before a host-owned action.
@@ -331,10 +308,17 @@ pub fn authorize_host_action(
     capability: &str,
     input: Value,
     tree: &TreeContext,
-) -> bool {
-    interp::check_host_action(invoker, capability, input, tree)
-        .inspect_err(|failure| tracing::debug!(capability, ?failure, "host action refused"))
-        .is_ok()
+) -> HostActionAnswer {
+    match interp::check_host_action(invoker, capability, input, tree) {
+        Ok(()) => HostActionAnswer::Allowed,
+        Err(interp::HostActionFailure::Denied(failure)) => {
+            tracing::debug!(capability, ?failure, "host action refused");
+            HostActionAnswer::Denied
+        }
+        Err(interp::HostActionFailure::Unanswered(failure)) => HostActionAnswer::Unanswered {
+            cause: failure.cause(),
+        },
+    }
 }
 
 pub trait CapabilityInvoker: Send + Sync {
@@ -368,15 +352,6 @@ pub trait CapabilityInvoker: Send + Sync {
 
     fn run(&self, call: RunCall, streams: Streams, _tree: &TreeContext) -> RunResult {
         render_run(call, None, streams)
-    }
-
-    fn run_holding_commit(
-        &self,
-        call: RunCall,
-        streams: Streams,
-        tree: &TreeContext,
-    ) -> (RunResult, Option<HeldCommit<'_>>) {
-        (self.run(call, streams, tree), None)
     }
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
@@ -460,15 +435,6 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
         self.as_ref().run(call, streams, tree)
     }
 
-    fn run_holding_commit(
-        &self,
-        call: RunCall,
-        streams: Streams,
-        tree: &TreeContext,
-    ) -> (RunResult, Option<HeldCommit<'_>>) {
-        self.as_ref().run_holding_commit(call, streams, tree)
-    }
-
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         self.as_ref().describe(capability)
     }
@@ -523,7 +489,9 @@ impl From<&CapabilityCallResult> for ExitCode {
             }
             CapabilityCallResult::Exited { status, .. } => Self::from(status.get()),
             CapabilityCallResult::Failed { .. } => Self::FAILURE,
-            CapabilityCallResult::Denied { .. } => Self::DENIED,
+            CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
+                Self::DENIED
+            }
             CapabilityCallResult::NotFound => Self::NOT_FOUND,
         }
     }
@@ -572,7 +540,7 @@ pub struct ChildOutcome {
 pub struct ChildStdin(pipe::PipeReader<StageObservation>);
 
 impl ChildStdin {
-    pub fn adopt(socket: std::os::unix::net::UnixStream) -> std::io::Result<Self> {
+    pub fn adopt(socket: UnixStream) -> std::io::Result<Self> {
         pipe::PipeReader::from_socket(socket, None, crate::interp::telemetry::stage_read).map(Self)
     }
 }
@@ -615,7 +583,7 @@ impl Interpreter {
         invoker: &dyn CapabilityInvoker,
         capability: &str,
         input: Value,
-    ) -> bool {
+    ) -> HostActionAnswer {
         let tree = TreeContext::new(self.limits, CallBudget::new(1), self.threads.clone())
             .with_cancel(invoker.cancel_signals());
         authorize_host_action(invoker, capability, input, &tree)
@@ -642,13 +610,14 @@ impl Interpreter {
     ) -> ScriptOutcome {
         let mut tree = tree.clone();
         tree.tool_output = self.tool_output.clone();
-        interp::run_with_tree(
-            script,
-            None,
-            None,
+        script_process::Script {
+            text: script,
+            prev: None,
             invoker,
-            limits::Budget::start_tree(self.limits, tree),
-        )
+            budget: limits::Budget::start_tree(self.limits, tree),
+            background: true,
+        }
+        .run()
     }
 
     pub fn run_child(
@@ -659,12 +628,24 @@ impl Interpreter {
         tree: &TreeContext,
     ) -> ChildOutcome {
         let stdin = stdin.map(|ChildStdin(reader)| reader);
-        interp::run_child(
-            script,
-            stdin,
-            invoker,
-            limits::Budget::start_tree(self.limits, tree.clone()),
-        )
+        let budget =
+            limits::Budget::start_tree(self.limits, tree.clone()).read_by(limits::Audience::Child);
+        match &tree.process {
+            Some(process) => {
+                let child = script_process::Script {
+                    text: script,
+                    prev: None,
+                    invoker,
+                    budget,
+                    background: true,
+                };
+                let (output, exit_code) =
+                    child.joining(process, stdin.and_then(pipe::PipeReader::into_socket));
+                output.into_child(exit_code)
+            }
+            // A background job's own scripts still run beside it, in the gateway.
+            None => interp::run_child(script, stdin, invoker, budget),
+        }
     }
 
     pub fn run_seed(
@@ -701,13 +682,83 @@ impl Interpreter {
             tree = tree.with_parent_cancel(signal);
         }
         tree.tool_output = self.tool_output.clone();
-        interp::run_with_tree(
-            script,
+        script_process::Script {
+            text: script,
             prev,
-            None,
             invoker,
-            limits::Budget::start_tree(limits, tree).internal(),
-        )
+            budget: limits::Budget::start_tree(limits, tree).read_by(limits::Audience::Internal),
+            background: false,
+        }
+        .run()
+    }
+}
+
+// These tests read the evaluator directly; what crosses to a script's process is tested in `tests/`.
+#[cfg(test)]
+pub(crate) mod in_place {
+    use super::{
+        CapabilityInvoker, ChildOutcome, ChildStdin, JobSeed, ScriptOutcome, SeedOutcome, interp,
+        limits::{Audience, Budget},
+    };
+    use dekopon_process::{CallBudget, Limits, ShellThreads, TreeContext};
+
+    pub(crate) struct Interpreter(super::Interpreter);
+
+    impl Interpreter {
+        pub(crate) fn new(limits: Limits, threads: ShellThreads) -> Self {
+            Self(super::Interpreter::new(limits, threads))
+        }
+
+        pub(crate) fn with_tool_output(
+            self,
+            strategy: std::sync::Arc<dekopon_core::tool_output::Strategy>,
+        ) -> Self {
+            Self(self.0.with_tool_output(strategy))
+        }
+
+        pub(crate) fn run(&self, script: &str, invoker: &dyn CapabilityInvoker) -> ScriptOutcome {
+            let calls = CallBudget::new(self.0.limits.max_capability_calls);
+            let tree = TreeContext::new(self.0.limits, calls, self.0.threads.clone())
+                .with_cancel(invoker.cancel_signals());
+            self.run_with_tree(script, invoker, &tree)
+        }
+
+        pub(crate) fn run_with_tree(
+            &self,
+            script: &str,
+            invoker: &dyn CapabilityInvoker,
+            tree: &TreeContext,
+        ) -> ScriptOutcome {
+            let mut tree = tree.clone();
+            tree.tool_output = self.0.tool_output.clone();
+            let budget = Budget::start_tree(self.0.limits, tree);
+            interp::run_with_tree(script, None, invoker, budget)
+        }
+
+        pub(crate) fn run_child(
+            &self,
+            script: &str,
+            stdin: Option<ChildStdin>,
+            invoker: &dyn CapabilityInvoker,
+            tree: &TreeContext,
+        ) -> ChildOutcome {
+            let budget = Budget::start_tree(self.0.limits, tree.clone()).read_by(Audience::Child);
+            interp::run_child(
+                script,
+                stdin.map(|ChildStdin(reader)| reader),
+                invoker,
+                budget,
+            )
+        }
+
+        pub(crate) fn run_seed(
+            &self,
+            seed: JobSeed,
+            invoker: &dyn CapabilityInvoker,
+            tree: &TreeContext,
+        ) -> SeedOutcome {
+            self.0.run_seed(seed, invoker, tree)
+        }
     }
 }
 
@@ -744,25 +795,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, CommitOutcome,
-        ExitCode, HeldCommit, Interpreter,
+        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, ExitCode,
+        in_place::Interpreter,
     };
     use dekopon_process::{CallBudget, Limits, TreeContext};
-
-    #[test]
-    fn an_abandoned_hold_notifies_each_observer_without_settling() {
-        let notifications = AtomicU32::new(0);
-        let observe = |outcome: CommitOutcome<'_>| {
-            assert!(matches!(outcome, CommitOutcome::Abandoned));
-            notifications.fetch_add(1, Ordering::Relaxed);
-        };
-        let held = HeldCommit::new(|_| panic!("an abandoned write must not settle"))
-            .observe(observe)
-            .observe(observe);
-        assert_eq!(notifications.load(Ordering::Relaxed), 0);
-        drop(held);
-        assert_eq!(notifications.load(Ordering::Relaxed), 2);
-    }
 
     #[derive(Default)]
     enum Completion {
@@ -806,7 +842,6 @@ mod tests {
                 capability: word.to_owned(),
                 input: json!({ "argv": argv, "stdin": stdin_piped.then_some("") }),
                 secret_use: None,
-                report: None,
             }))
         }
     }
@@ -1019,7 +1054,7 @@ mod tests {
     fn run_probe_refuses_an_already_cancelled_invoker() {
         let (handle, signal) = dekopon_process::CancelSignal::pair();
         handle.cancel();
-        let outcome = Interpreter::new(Limits::default(), crate::test_threads()).run_probe(
+        let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run_probe(
             "echo ok",
             crate::ProbeRun::Tick(""),
             &Cancellation(signal),
@@ -1136,7 +1171,7 @@ mod tests {
             &tree,
         );
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert_eq!(*invoker.retained.lock(), vec![49, 73]);
+        assert_eq!(*invoker.retained.lock(), vec![50, 74]);
         assert_eq!(tree.value_bytes(), 0);
     }
 
@@ -1230,22 +1265,22 @@ mod tests {
             (
                 128,
                 "x=$(printf abcdefgh); retained; x=a; retained; unset x; retained",
-                vec![56, 49, 32],
+                vec![57, 50, 33],
             ),
             (
                 128,
                 "printf abcdefgh > buf; retained; : > buf; retained; render >> buf; retained; : > buf; retained",
-                vec![40, 32, 40, 32],
+                vec![41, 33, 41, 33],
             ),
             (
                 128,
                 "render > buf; retained; render >> buf; retained; : > buf; retained",
-                vec![40, 48, 32],
+                vec![41, 49, 33],
             ),
             (
                 128,
                 "cat <<EOF\n$(printf abcdefgh)\nEOF\nretained",
-                vec![32],
+                vec![33],
             ),
         ] {
             let limits = Limits {
@@ -1367,7 +1402,6 @@ mod tests {
                     capability: "http-probe.fetch".to_owned(),
                     input: json!({ "argv": argv, "stdin": stdin_piped.then_some("") }),
                     secret_use: self.secret_use.clone(),
-                    report: None,
                 })
             })
         }
@@ -1477,7 +1511,6 @@ mod tests {
                     capability: "http-probe.fetch".to_owned(),
                     input: serde_json::Value::Null,
                     secret_use: None,
-                    report: None,
                 })
             })
         }
@@ -1874,7 +1907,6 @@ printf tail"#,
                     capability: "http-probe.fetch".to_owned(),
                     input: serde_json::Value::Null,
                     secret_use: None,
-                    report: None,
                 })
             })
         }

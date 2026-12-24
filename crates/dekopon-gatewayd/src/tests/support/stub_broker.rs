@@ -1,4 +1,5 @@
 use crate::tests::*;
+use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, RunOutcome};
 
 pub(crate) fn capability(id: &str) -> AvailableCapability {
     serde_json::from_value(json!({
@@ -14,33 +15,11 @@ pub(crate) fn capability(id: &str) -> AvailableCapability {
     .expect("capability fixture decodes")
 }
 
-pub(crate) fn memory_surface_response() -> ResponseEnvelope {
-    ResponseEnvelope::chat_capabilities(
-        vec![
-            capability("memory.chat.recent"),
-            capability("memory.chat.search"),
-        ],
-        vec!["memory".to_owned()],
-        BTreeMap::new(),
-        Some(ChatMemorySurface {
-            max_lookback_turns: 200,
-            prompt_note: "Durable memory is available only on demand.".to_owned(),
-        }),
-        None,
-    )
-}
-
 pub(crate) fn record_result(outcome: InvocationOutcome, error: Option<&str>) -> InvocationResult {
     serde_json::from_value(json!({
         "invocation": "record-result-fixture",
-        "decision": {
-            "decisionId": "record-result-decision",
-            "authorizedBy": "broker",
-            "policyDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        },
         "outcome": outcome,
-        "error": error,
-        "evidence": []
+        "error": error
     }))
     .expect("record result fixture decodes")
 }
@@ -57,23 +36,39 @@ pub(crate) fn probe_listing() -> ResponseEnvelope {
     )
 }
 
-pub(crate) fn refused_command(stderr: &str) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
-        stdout: String::new(),
+fn ran(outcome: RunOutcome) -> ResponseEnvelope {
+    ResponseEnvelope {
+        api_version: ProtocolVersion::V1Alpha2,
+        response: BrokerResponse::Ran { outcome },
+    }
+}
+
+pub(crate) fn rendered(stdout: &str, stderr: &str, status: u8) -> ResponseEnvelope {
+    ran(RunOutcome::Rendered {
+        stdout: stdout.to_owned(),
         stderr: stderr.to_owned(),
-        status: 127,
+        status,
     })
 }
 
+pub(crate) fn invoked(capability: &str, input: Value) -> ResponseEnvelope {
+    ran(RunOutcome::Invoked {
+        capability: capability.parse().expect("valid capability fixture"),
+        input,
+        secret_use: None,
+        result: record_success(),
+        attached: Vec::new(),
+        removed: Vec::new(),
+        sent: Vec::new(),
+    })
+}
+
+pub(crate) fn refused_command(stderr: &str) -> ResponseEnvelope {
+    rendered("", stderr, 127)
+}
+
 pub(crate) fn upper_proposal(text: &str) -> ResponseEnvelope {
-    ResponseEnvelope::command_run(
-        serde_json::from_value(json!({
-            "outcome": "proposed",
-            "capability": "cli-probe.upper",
-            "input": {"text": text}
-        }))
-        .expect("proposal fixture decodes"),
-    )
+    invoked("cli-probe.upper", json!({"text": text}))
 }
 
 #[allow(
@@ -106,14 +101,6 @@ pub(crate) async fn stub_broker_assets(
     stub_with_host_actions(directory, responses, &[]).await
 }
 
-pub(crate) const FIXTURE_JOB_ACTIONS: &[&str] = &[
-    "gateway-actions.start-job",
-    "gateway-actions.start-read-only-probe-job",
-    "gateway-actions.list-jobs",
-    "gateway-actions.wait-jobs",
-    "gateway-actions.cancel-job",
-];
-
 pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.schedule-wake",
     "gateway-actions.watch",
@@ -121,6 +108,7 @@ pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.schedule-digest",
     "gateway-actions.list-wakes",
     "gateway-actions.cancel-wake",
+    "gateway-actions.subscribe",
     "gateway-actions.list-subscriptions",
     "gateway-actions.cancel-subscription",
     "gateway-actions.check-watch",
@@ -206,9 +194,7 @@ pub(crate) async fn scripted_broker(
                 };
                 reply
             };
-            if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
-                &mut response.response
-            {
+            if let BrokerResponse::Capabilities { capabilities, .. } = &mut response.response {
                 capabilities.extend(actions.iter().map(|action| capability(action)));
             }
             use std::os::fd::AsFd;
@@ -225,6 +211,7 @@ pub(crate) async fn scripted_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         receiver,
     )
@@ -304,7 +291,6 @@ pub(crate) fn principal_listing(principal: &str) -> ResponseEnvelope {
         vec![capability("cli-probe.upper")],
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(principal.parse().expect("valid principal fixture")),
     )
 }
@@ -371,6 +357,7 @@ pub(crate) async fn parked_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         reached,
         release,
@@ -432,6 +419,7 @@ pub(crate) async fn serve_chat_broker(
         socket_path: socket,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     (broker, broker_task)
 }
@@ -476,7 +464,6 @@ pub(crate) async fn naming_broker(
                     vec![capability("cli-probe.upper")],
                     Vec::new(),
                     BTreeMap::new(),
-                    None,
                     Some(principal.parse().expect("valid principal fixture")),
                 ),
                 None => ResponseEnvelope::error(
@@ -494,6 +481,7 @@ pub(crate) async fn naming_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         asked,
     )

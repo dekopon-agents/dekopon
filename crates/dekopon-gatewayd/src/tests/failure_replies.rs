@@ -48,10 +48,8 @@ async fn an_unreachable_broker_fails_the_session_without_reaching_a_model() {
     let broker = ResolvedBroker {
         socket_path: directory.path().join("absent.sock"),
         server_uid: crate::current_uid(),
-        frame: FrameLimits {
-            io_timeout: Duration::from_millis(50),
-            ..FrameLimits::default()
-        },
+        frame: FrameLimits::default(),
+        connect_window: Duration::from_millis(50),
     };
     let models = ModelScript::forbidden();
     let driver = Arc::new(RecordingDriver::default());
@@ -304,6 +302,111 @@ async fn exhausted_provider_and_connection_retries_explain_the_stop_in_chat() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_empty_account_or_a_full_context_says_so_in_chat_over_the_operators_failure_text() {
+    const CREDIT: &str = "Stopped: my model account is out of credit. That's not something you did, and trying again won't help until my operator tops it up. Anything I already did was not undone.";
+    const TOO_LONG: &str = "Stopped: this conversation got too big for the model. Start a new one, or send less at once. Anything I already did was not undone.";
+    const WAIT: &str = "Stopped: the model provider told me to wait about 120 minutes, so I'm not going to keep you hanging. Ask again after that. Anything I already did was not undone.";
+    let resets_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 7_200;
+    let plan = json!({"type":"usage_limit_reached","resets_at":resets_at});
+    for (status, error, expected, class) in [
+        (402, json!({}), CREDIT, Some("out-of-credit")),
+        (
+            429,
+            json!({"code":"insufficient_quota"}),
+            CREDIT,
+            Some("out-of-credit"),
+        ),
+        (
+            200,
+            json!({"code":"insufficient_quota"}),
+            CREDIT,
+            Some("out-of-credit"),
+        ),
+        (413, json!({}), TOO_LONG, Some("context-too-long")),
+        (
+            400,
+            json!({"code":"context_length_exceeded"}),
+            TOO_LONG,
+            Some("context-too-long"),
+        ),
+        (
+            200,
+            json!({"code":"context_length_exceeded"}),
+            TOO_LONG,
+            Some("context-too-long"),
+        ),
+        (429, plan.clone(), WAIT, None),
+        (200, plan, WAIT, None),
+        (
+            400,
+            json!({"code":"invalid_value"}),
+            "Custom failure.",
+            None,
+        ),
+        (200, json!({"code":"server_error"}), "Custom failure.", None),
+        (
+            429,
+            json!({}),
+            crate::session::MODEL_RATE_LIMITED_REPLY,
+            None,
+        ),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let body = json!({"error":error});
+        let response = if status == 200 {
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {body}\n\n").into_bytes()
+        } else {
+            super::failover::response(status, body)
+        };
+        let base = serve_http(move |_, _, _| response.clone());
+        let model = serde_json::from_value(json!({
+            "kind": "openaiCompatible", "name": "local", "model": "fixture",
+            "endpoint": format!("{base}/v1"), "timeoutMs": 60_000
+        }))
+        .unwrap();
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver = Arc::new(RecordingDriver::default());
+        let mut session = std::pin::pin!(run_session(
+            runner_with(
+                broker,
+                Arc::new(crate::session::ConfiguredModels::default()),
+                4,
+            ),
+            failure_route(model, Some("Custom failure.".to_owned())),
+            message("answer the question"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        while futures_util::poll!(&mut session).is_pending() {
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(driver.replies(), [expected], "{status} {error}");
+        let records = capture.records();
+        let mut classes = records
+            .iter()
+            .filter_map(|record| match record {
+                dekopon_test_support::Record::Span {
+                    name: "model.complete",
+                    ..
+                } => record.field("error.class"),
+                dekopon_test_support::Record::Span { .. }
+                | dekopon_test_support::Record::Event { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        classes.dedup();
+        assert_eq!(
+            classes,
+            class.into_iter().collect::<Vec<_>>(),
+            "{status} {error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_long_provider_wait_replaces_generic_retry_advice_in_chat() {
     use dekopon_model::error::{ProtocolFailure, ProviderFailure, RateLimitError};
@@ -531,35 +634,50 @@ async fn an_empty_answer_and_max_steps_name_their_cause_in_chat() {
 
 #[tokio::test]
 async fn the_stop_notice_reaches_the_next_turn_once() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
-    let models = ModelScript::results([
-        Err(InferenceError::DeadlineExceeded),
-        Ok(answer("second answer")),
-        Ok(answer("third answer")),
-    ]);
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let route = persistent_route(model_config(), window());
-    let driver = Arc::new(RecordingDriver::default());
-    for text in ["first question", "second question", "third question"] {
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            message(text),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
+    for (stopped, cause) in [
+        (
+            vec![Err(InferenceError::DeadlineExceeded)],
+            "the model call failed (deadline-exceeded)",
+        ),
+        (
+            vec![Ok(script_call("true")), Ok(answer(""))],
+            "it reached its step limit",
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+        let next = stopped.len();
+        let models = ModelScript::results(
+            stopped
+                .into_iter()
+                .chain([Ok(answer("second answer")), Ok(answer("third answer"))]),
+        );
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = 1;
+        let driver = Arc::new(RecordingDriver::default());
+        for text in ["first question", "second question", "third question"] {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message(text),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let notice = format!(
+            "[gateway: the previous turn stopped before answering: {cause}. Capability calls already made were not undone.]"
+        );
+        assert_eq!(
+            models.prompt(next).last().unwrap().1,
+            format!("[gateway: unmapped participant]\n{notice}\nsecond question")
+        );
+        assert!(
+            models
+                .prompt(next + 1)
+                .iter()
+                .all(|(_, text)| !text.contains(&notice))
+        );
     }
-    let notice = "[gateway: the previous turn stopped before answering: the model call failed (deadline-exceeded). Capability calls already made were not undone.]";
-    assert_eq!(
-        models.prompt(1).last().unwrap().1,
-        format!("[gateway: unmapped participant]\n{notice}\nsecond question")
-    );
-    assert!(
-        models
-            .prompt(2)
-            .iter()
-            .all(|(_, text)| !text.contains(notice))
-    );
 }

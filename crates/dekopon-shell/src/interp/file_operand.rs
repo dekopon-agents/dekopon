@@ -4,7 +4,17 @@ use super::*;
 
 const WORD: &str = "fs";
 const READ: &str = "fs.read";
+const WRITE: &str = "fs.write";
 const READER_GONE: u8 = 141;
+const SEARCH_WORD: &str = "rg";
+const UNEXPANDED: &str = "file names aren't expanded here";
+const DIRECTORY_SEARCH: &str =
+    "file names aren't expanded here; `rg PATTERN DIR` searches a directory";
+const FILE_EDIT: &str = "use fs edit FILE --old TEXT --new TEXT";
+
+pub(crate) fn reads_workspace(invoker: &dyn CapabilityInvoker) -> bool {
+    invoker.has_command_word(WORD) && invoker.is_granted(READ)
+}
 
 impl Evaluator<'_> {
     pub(super) fn cat_file(&mut self, path: &str, sink: &Sink) -> Result<bool, CommandFailure> {
@@ -21,6 +31,21 @@ impl Evaluator<'_> {
         Ok(!self.reader_gone)
     }
 
+    pub(super) fn directory_search(&self) -> Option<&'static str> {
+        self.invoker
+            .has_command_word(SEARCH_WORD)
+            .then_some(DIRECTORY_SEARCH)
+    }
+
+    pub(super) fn file_edit(&self) -> Option<&'static str> {
+        (self.invoker.has_command_word(WORD) && self.invoker.is_granted(WRITE)).then_some(FILE_EDIT)
+    }
+
+    fn unexpanded(&self, path: &str) -> Option<&'static str> {
+        path.contains('*')
+            .then(|| self.directory_search().unwrap_or(UNEXPANDED))
+    }
+
     pub(super) fn run_on_file(
         &mut self,
         command: &str,
@@ -28,9 +53,13 @@ impl Evaluator<'_> {
         operation: ParsedStream<'_>,
         output: &mut StageOut,
     ) -> Result<ExitCode, CommandFailure> {
-        if !self.invoker.has_command_word(WORD) || !self.invoker.is_granted(READ) {
-            return Err(CommandFailure::failed(format!(
-                "{command}: {path}: no such buffer, nor a readable workspace file: this agent has no `{READ}`"
+        let pointer = self.unexpanded(path);
+        if !reads_workspace(self.invoker) {
+            return Err(CommandFailure::failed(pointed(
+                format!(
+                    "{command}: {path}: no such buffer, nor a readable workspace file: this agent has no `{READ}`"
+                ),
+                pointer,
             )));
         }
         self.budget.check_deadline()?;
@@ -95,17 +124,20 @@ impl Evaluator<'_> {
                 &mut |bytes| {
                     // Output computed at the end of input, such as a count, is wrong if the read failed.
                     if ended.load(atomic::Ordering::Relaxed)
-                        && let Some(failure) = read_failure(command, path, &result)
+                        && let Some(failure) = read_failure(command, (path, pointer), &result)
                     {
                         return Err(failure);
                     }
                     output.write(&mut target, bytes)
                 },
             );
-            let outcome = outcome.and_then(|status| match read_failure(command, path, &result) {
-                Some(failure) => Err(failure),
-                None => Ok(status),
-            });
+            let outcome =
+                outcome.and_then(
+                    |status| match read_failure(command, (path, pointer), &result) {
+                        Some(failure) => Err(failure),
+                        None => Ok(status),
+                    },
+                );
 
             let (_, returned) = called(&result);
             let status = ExitCode::from(returned);
@@ -137,7 +169,18 @@ fn called(result: &crate::RunResult) -> (&str, &CapabilityCallResult) {
     }
 }
 
-fn read_failure(command: &str, path: &str, result: &crate::RunResult) -> Option<CommandFailure> {
+fn pointed(message: String, pointer: Option<&str>) -> String {
+    match pointer {
+        Some(pointer) => format!("{message}; {pointer}"),
+        None => message,
+    }
+}
+
+fn read_failure(
+    command: &str,
+    (path, pointer): (&str, Option<&str>),
+    result: &crate::RunResult,
+) -> Option<CommandFailure> {
     let (capability, result) = called(result);
     let message = match result {
         CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
@@ -149,14 +192,16 @@ fn read_failure(command: &str, path: &str, result: &crate::RunResult) -> Option<
             "" => format!("{path}: `{WORD} cat` exited with status {status}"),
             stderr => stderr.to_owned(),
         },
-        CapabilityCallResult::Denied { reason } => denied(capability, reason),
+        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
+            denied(capability, reason)
+        }
         CapabilityCallResult::Failed { error, detail } => {
             call_failed(capability, error, detail.as_ref())
         }
         CapabilityCallResult::NotFound => call_not_found(capability),
     };
     Some(CommandFailure::Status {
-        message: format!("{command}: {message}"),
+        message: pointed(format!("{command}: {message}"), pointer),
         status: ExitCode::from(result),
     })
 }

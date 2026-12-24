@@ -164,7 +164,7 @@ pub struct CaseClause {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionDefinition {
     pub name: String,
-    pub body: Program,
+    pub body: Arc<Program>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -210,11 +210,16 @@ pub enum WordPart {
 pub enum Parameter {
     Named {
         name: String,
-        indices: Vec<Index>,
+        index: Option<Index>,
         modifier: Modifier,
         length: bool,
     },
     Positional(usize),
+    PositionalDefault {
+        position: usize,
+        colon: bool,
+        word: Word,
+    },
     AllPositional,
     AllPositionalJoined,
     PositionalCount,

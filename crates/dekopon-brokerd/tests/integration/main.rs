@@ -9,7 +9,11 @@ mod env_file;
 mod examples;
 mod gateway_mail;
 mod ipc_process;
+mod mail_server;
 mod probe;
 mod provider_skills;
 mod registry_ca_bundle;
+mod secrets;
 mod server;
+
+dekopon_test_support::script_worker!();

@@ -92,7 +92,6 @@ impl Check {
                 drop(stopped.await);
             },
             Duration::from_secs(5),
-            crate::collection::Collector::new(&[], 4),
         ));
         Self {
             transport,
@@ -154,10 +153,11 @@ async fn a_signed_check_answers_finished_once_the_model_replies() {
     };
     assert_eq!(claim.subjects.name().canonical(), SUBJECT);
     let scope = claim.scope.expect("chat scope");
-    let delivery = scope.delivery.as_ref().expect("a delivery identity");
-    assert!(
-        delivery.is_canonical_for(&scope),
-        "the real broker accepts the check's delivery: {delivery:?}"
+    let delivery = scope.delivery.expect("a delivery identity");
+    let records = capture.records();
+    assert_eq!(
+        records.iter().find_map(|record| record.field("message.id")),
+        Some(delivery.as_str())
     );
     check.shutdown().await;
 }

@@ -6,7 +6,7 @@
     reason = "tests spawn, join and drain freely"
 )]
 
-use dekopon_agent::{SessionInvoker, ShellRuntime, prompt::ScriptRuntime as _};
+use dekopon_agent::{ShellRuntime, prompt::ScriptRuntime as _};
 use dekopon_broker_protocol::{BrokerClient, ChatScopeClaim, FrameLimits};
 use dekopon_core::{AgentId, Subject};
 use dekopon_core::{SecretDrn, SecretUseProposal};
@@ -16,8 +16,7 @@ use dekopon_shell::{
 };
 use dekopon_tui::{
     App,
-    record::{RecordingInvoker, Sequence, SessionEvent},
-    session::{AgentSession, ConsoleOptions, LegHandle, NoDirect, connect, open_agent},
+    session::{AgentSession, ConsoleOptions, LegHandle, connect, open_agent},
 };
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
@@ -31,11 +30,10 @@ use std::{
 };
 use tempfile::TempDir;
 
-#[path = "broker/held_commit.rs"]
-mod held_commit;
-
 #[path = "spawn_component.rs"]
 mod spawn_component;
+
+dekopon_test_support::script_worker!();
 
 fn sink() -> Streams {
     let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -230,11 +228,7 @@ async fn console_shell_runs_provider_child_through_real_broker() {
         .await
         .expect("inline spawn component needs no Wasm fixture environment");
     let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
-    let mut options = ConsoleOptions::new(
-        subject,
-        "unused".into(),
-        dekopon_test_support::shell_threads(),
-    );
+    let mut options = ConsoleOptions::new(subject, dekopon_test_support::shell_threads());
     options.socket = Some(fixture.socket.clone());
     options.server_uid = Some(rustix::process::geteuid().as_raw());
     let (client, _) = connect(&options).await.expect("real broker connection");
@@ -279,11 +273,7 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
     let subject: Subject = "drn:slack:user:t0123abc:u9xyz"
         .parse()
         .expect("canonical subject");
-    let mut options = ConsoleOptions::new(
-        subject.clone(),
-        "unused".into(),
-        dekopon_test_support::shell_threads(),
-    );
+    let mut options = ConsoleOptions::new(subject.clone(), dekopon_test_support::shell_threads());
     options.socket = Some(fixture.socket.clone());
     options.server_uid = Some(uid);
     let (client, _) = connect(&options).await.expect("authenticated peer");
@@ -315,16 +305,10 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
         vec![],
         subject.to_string(),
         fixture.socket.display().to_string(),
-        "auth-file".into(),
     );
     app.profile = Some("operator".into());
     app.scope_label = "subject-only".into();
-    app.model = "test-model".into();
-    app.enter(AgentSession::new(
-        "reviewer".parse().unwrap(),
-        second,
-        Default::default(),
-    ));
+    app.enter(AgentSession::new("reviewer".parse().unwrap(), second));
     assert_eq!(app.pane, dekopon_tui::Pane::Shell);
     assert_eq!(app.mode, dekopon_tui::Mode::Composing);
     assert!(app.composer.is_empty());
@@ -342,7 +326,6 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
     for field in [
         "LIVE PROVIDERS",
         "effects are real",
-        "model (default): test-model",
         "agent: reviewer",
         "profile: operator",
         "subject: drn:slack:user:t0123abc:u9xyz",
@@ -355,9 +338,8 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
         );
     }
     tokio::task::spawn_blocking(move || {
-        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let recorded = RecordingInvoker::new(allowed, events, Sequence::default());
-        let help = Interpreter::new(Limits::default(), dekopon_test_support::shell_threads()).run("probe --help", &recorded);
+        let help = Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
+            .run("probe --help", &allowed);
         assert_eq!(
             help.exit_code.get(),
             0,
@@ -365,7 +347,8 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
             help.output
         );
         assert!(help.output.contains("Usage: probe"));
-        let read = Interpreter::new(Limits::default(), dekopon_test_support::shell_threads()).run("probe upper --text hello", &recorded);
+        let read = Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
+            .run("probe upper --text hello", &allowed);
         assert_eq!(
             read.exit_code.get(),
             0,
@@ -373,26 +356,28 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
             read.output
         );
         assert!(read.output.contains("HELLO"), "{}", read.output);
-        let refused =
-            Interpreter::new(Limits::default(), dekopon_test_support::shell_threads()).run("probe reverse --text hello", &recorded);
+        let refused = Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
+            .run("probe reverse --text hello", &allowed);
         assert_ne!(
             refused.exit_code.get(),
             0,
             "ungranted fixture capability cannot run"
         );
         let drn = SecretUseProposal::HttpBearer {
-            secret: "drn:secret:api/token"
-                .parse::<SecretDrn>()
-                .unwrap(),
+            secret: "drn:secret:api/token".parse::<SecretDrn>().unwrap(),
         };
-        let denied = recorded.invoke(CommandProposal::new("cli-probe.upper", json!({"text":"hi"}), Some(drn)), sink(), &TreeContext::new(Limits::default(), CallBudget::new(4), dekopon_test_support::shell_threads()));
+        let denied = allowed.invoke(
+            CommandProposal::new("cli-probe.upper", json!({"text":"hi"}), Some(drn)),
+            sink(),
+            &TreeContext::new(
+                Limits::default(),
+                CallBudget::new(4),
+                dekopon_test_support::shell_threads(),
+            ),
+        );
         assert!(
             matches!(denied, CapabilityCallResult::Denied { .. }),
             "secret.use cannot be dropped by a wrapper: {denied:?}"
-        );
-        assert!(
-            std::iter::from_fn(|| receiver.try_recv().ok()).any(|event| matches!(event, SessionEvent::Capability(call) if matches!(call.outcome, dekopon_tui::record::CallOutcome::Denied(_)))),
-            "secret-use refusal remains observable"
         );
     })
     .await
@@ -407,23 +392,7 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
     .expect("empty prompt granted");
     assert!(
         empty.effective_capabilities().is_empty(),
-        "no model call may follow empty surface"
-    );
-    let mut empty_app = App::new(
-        vec![],
-        subject.to_string(),
-        fixture.socket.display().to_string(),
-        "unopened".into(),
-    );
-    empty_app.enter(AgentSession::new(
-        "empty".parse().unwrap(),
-        empty,
-        Default::default(),
-    ));
-    empty_app.composer = "do not call model".into();
-    assert!(
-        empty_app.submit_turn().is_none(),
-        "empty grant gate refuses before model construction"
+        "no command may follow empty surface"
     );
     assert!(
         open_agent(
@@ -491,11 +460,7 @@ async fn executed_asset_effect_registers_descriptor_through_real_broker() {
     };
     let assets_root = fixture._dir.path().join("assets");
     let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
-    let mut options = ConsoleOptions::new(
-        subject,
-        "unused".into(),
-        dekopon_test_support::shell_threads(),
-    );
+    let mut options = ConsoleOptions::new(subject, dekopon_test_support::shell_threads());
     options.socket = Some(fixture.socket.clone());
     options.server_uid = Some(rustix::process::geteuid().as_raw());
     let (client, _) = connect(&options).await.unwrap();
@@ -525,7 +490,10 @@ async fn executed_asset_effect_registers_descriptor_through_real_broker() {
     );
     assert!(note.contains("text/plain"), "missing media type: {note}");
     assert!(note.contains("11 stored bytes"), "wrong byte size: {note}");
-    assert!(!note.contains("no asset store"), "old refusal: {note}");
+    assert!(
+        !note.contains("nothing here can keep"),
+        "old refusal: {note}"
+    );
     assert_eq!(
         fs::read_dir(&assets_root).unwrap().count(),
         0,
@@ -554,7 +522,6 @@ impl AssetFixtureCommand {
             capability: "http-probe.purge".into(),
             input: json!({"assetMode": "attach"}),
             secret_use: None,
-            report: None,
         }))
     }
 }
@@ -619,83 +586,39 @@ impl CapabilityInvoker for AssetFixtureCommand {
 }
 
 #[tokio::test]
-async fn console_shell_and_model_script_register_real_broker_asset_with_zero_exit() {
+async fn console_shell_registers_real_broker_asset_with_zero_exit() {
     let Some(fixture) = broker_with_telemetry(true, true, false, None).await else {
-        eprintln!("asset fixture env absent; shell and model-script integration not exercised");
+        eprintln!("asset fixture env absent; shell integration not exercised");
         return;
     };
     let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
-    let mut options = ConsoleOptions::new(
-        subject,
-        "unused".into(),
-        dekopon_test_support::shell_threads(),
-    );
+    let mut options = ConsoleOptions::new(subject, dekopon_test_support::shell_threads());
     options.socket = Some(fixture.socket.clone());
     options.server_uid = Some(rustix::process::geteuid().as_raw());
     let (client, _) = connect(&options).await.unwrap();
-    for model_script in [false, true] {
-        let leg = open_agent(
-            client.clone(),
-            options.subject.clone(),
-            "reviewer".parse().unwrap(),
-            None,
-        )
+    let leg = open_agent(client, options.subject, "reviewer".parse().unwrap(), None)
         .await
         .unwrap();
-        let output = tokio::task::spawn_blocking(move || {
-            let broker = AssetFixtureCommand(LegHandle(Arc::new(leg)));
-            if model_script {
-                // run_turn builds this SessionInvoker (NoDirect + LegHandle) for model scripts.
-                // The fixture parser wraps only the command-word step; invoke is unchanged.
-                ShellRuntime {
-                    invoker: SessionInvoker {
-                        direct: NoDirect,
-                        broker: Some(Box::new(broker)),
-                    },
-                    limits: Limits::default(),
-                    calls: CallBudget::new(4),
-                    threads: dekopon_test_support::shell_threads(),
-                }
-                .run_script("asset-fixture", None)
-            } else {
-                ShellRuntime {
-                    invoker: broker,
-                    limits: Limits::default(),
-                    calls: CallBudget::new(4),
-                    threads: dekopon_test_support::shell_threads(),
-                }
-                .run_script("asset-fixture", None)
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            output.exit_code.get(),
-            0,
-            "model_script={model_script}: {}",
-            output.output
-        );
-        assert!(
-            output.output.contains("chat-asset:1"),
-            "model_script={model_script}: {}",
-            output.output
-        );
-        assert!(
-            output.output.contains("text/plain"),
-            "model_script={model_script}: {}",
-            output.output
-        );
-        assert!(
-            output.output.contains("11 stored bytes"),
-            "model_script={model_script}: {}",
-            output.output
-        );
-        assert!(
-            !output.output.contains("no asset store"),
-            "model_script={model_script}: {}",
-            output.output
-        );
+    let output = tokio::task::spawn_blocking(move || {
+        ShellRuntime {
+            invoker: AssetFixtureCommand(LegHandle(Arc::new(leg))),
+            limits: Limits::default(),
+            calls: CallBudget::new(4),
+            threads: dekopon_test_support::shell_threads(),
+        }
+        .run_script("asset-fixture", None)
+    })
+    .await
+    .unwrap();
+    assert_eq!(output.exit_code.get(), 0, "{}", output.output);
+    for expected in ["chat-asset:1", "text/plain", "11 stored bytes"] {
+        assert!(output.output.contains(expected), "{}", output.output);
     }
+    assert!(
+        !output.output.contains("nothing here can keep"),
+        "{}",
+        output.output
+    );
     assert_eq!(
         fs::read_dir(fixture._dir.path().join("assets"))
             .unwrap()
@@ -712,7 +635,6 @@ async fn real_broker_rejects_unmapped_peer_uid() {
     };
     let mut options = ConsoleOptions::new(
         "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
-        "unused".into(),
         dekopon_test_support::shell_threads(),
     );
     options.socket = Some(fixture.socket.clone());

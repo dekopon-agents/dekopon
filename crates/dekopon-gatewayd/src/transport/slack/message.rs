@@ -3,8 +3,11 @@ use std::time::Duration;
 use dekopon_agent::attachment::{MessageAction, MessageError, PostedMessage};
 use serde_json::{Value, json};
 
-use super::{SlackReplier, answer_blocks, canonical_timestamp, fits_update, footer_uuid, may_pass};
-use crate::transport::{ReplyTarget, TransportError};
+use super::{
+    SlackReplier, Tables, answer_blocks, canonical_timestamp, fits_update, footer_uuid, may_pass,
+    refusal, warn_table_refused,
+};
+use crate::transport::{PostFate, ReplyTarget, TransportError};
 
 // Slack attaches a share to its message after confirming the upload.
 const SHARE_LOOKUP_DELAYS: [Duration; 4] = [
@@ -18,6 +21,7 @@ const SHARE_LOOKUP_DELAYS: [Duration; 4] = [
 pub(crate) struct Sent {
     pub(super) messages: Vec<String>,
     pub(super) share: Option<String>,
+    pub(crate) files: PostFate,
 }
 
 impl SlackReplier {
@@ -132,12 +136,22 @@ impl SlackReplier {
                 if !fits_update(text) {
                     return Err(MessageError::TooLong);
                 }
-                let blocks = answer_blocks(text, None, footer_uuid).map_err(failed)?;
-                let edit = json!({"channel": channel, "ts": ts, "text": text, "blocks": blocks});
-                let body = self
-                    .change_message("chat.update", &edit)
-                    .await
-                    .map_err(failed)?;
+                let edit = |tables| {
+                    answer_blocks(text, None, tables, footer_uuid).map(
+                        |blocks| json!({"channel": channel, "ts": ts, "text": text, "blocks": blocks}),
+                    )
+                };
+                let tables = Tables::of(text);
+                let body = edit(tables).map_err(failed)?;
+                let mut edited = self.change_message("chat.update", &body).await;
+                if tables == Tables::Wrapped
+                    && let Some(code) = edited.as_ref().err().and_then(refusal)
+                {
+                    warn_table_refused(code);
+                    let body = edit(Tables::Markdown).map_err(failed)?;
+                    edited = self.change_message("chat.update", &body).await;
+                }
+                let body = edited.map_err(failed)?;
                 self.reword_answer(channel, ts, text);
                 body
             }

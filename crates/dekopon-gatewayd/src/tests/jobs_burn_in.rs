@@ -17,7 +17,7 @@ fn capture_job_records() -> (CaptureLayer, tracing::Dispatch) {
 }
 
 async fn notices_until(
-    notices: &mut dekopon_concurrency::Receiver<InboundMessage>,
+    notices: &mut crate::jobs::tests::Notices,
     count: usize,
     within: Duration,
 ) -> Vec<InboundMessage> {
@@ -223,12 +223,7 @@ async fn each_jobs_output_reaches_only_its_own_notice_in_its_own_conversation() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jobs_write_is_proposed_on_a_leg_attested_as_job_and_its_notice_turn_too() {
     let directory = temporary();
-    let proposal = ResponseEnvelope::command_run(
-        serde_json::from_value(
-            json!({"outcome":"proposed", "capability":"cli-probe.write", "input":{"text":"x"}}),
-        )
-        .unwrap(),
-    );
+    let proposal = invoked("cli-probe.write", json!({"text":"x"}));
     let listing = || {
         ResponseEnvelope::capabilities(
             vec![capability("cli-probe.write")],
@@ -311,7 +306,12 @@ async fn a_jobs_write_is_proposed_on_a_leg_attested_as_job_and_its_notice_turn_t
 async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_job_gets_a_fresh_one()
  {
     let directory = temporary();
-    let mut responses = vec![probe_listing(), probe_listing()];
+    let mut responses = vec![
+        probe_listing(),
+        upper_proposal("turn"),
+        ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        probe_listing(),
+    ];
     for text in ["a", "b"] {
         responses.extend([
             upper_proposal(text),
@@ -332,7 +332,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
         super::jobs_e2e::host_stub_broker(directory.path(), responses).await;
     let models = ModelScript::new([
         script_call(
-            "h() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait; }\ng &",
+            "probe upper --text turn\nh() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait; }\ng &",
         ),
         answer("started"),
         script_call("probe upper --text e &"),
@@ -343,7 +343,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
     let inbound = message("start");
     let owner = JobOwner::of(&inbound);
     let mut route = job_route(Duration::from_secs(5), Duration::from_secs(10));
-    route.limits.max_capability_calls = 6;
+    route.limits.max_capability_calls = 4;
     tool_output_of(&runner, &models, route.clone(), inbound.clone()).await;
     notices_until(&mut notices, 1, Duration::from_secs(3)).await;
     let rows = settled(&runner.jobs, &owner, Duration::from_secs(3)).await;
@@ -362,7 +362,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
         .collect();
     assert_eq!(
         first,
-        ["a", "b", "c"].map(|text| vec![
+        ["turn", "a", "b", "c"].map(|text| vec![
             Arg::Text("upper".to_owned()),
             Arg::Text("--text".to_owned()),
             Arg::Text(text.to_owned())
@@ -487,7 +487,7 @@ async fn an_hour_job_timeout_is_the_deadline_a_turns_job_records() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn job_words_without_cedar_grants_are_denied_and_foreign_commands_are_refused() {
+async fn job_words_work_without_grants_and_foreign_commands_are_refused() {
     let (capture, dispatch) = capture_job_records();
     async {
         let directory = temporary();
@@ -500,8 +500,8 @@ async fn job_words_without_cedar_grants_are_denied_and_foreign_commands_are_refu
         });
         let (broker, _) = stub_broker(directory.path(), replies).await;
         let models = ModelScript::new([
-            script_call("sleep 1 &\njobs\nwait\nkill %1"),
-            answer("off"),
+            script_call("jobs\nwait\nkill %1"),
+            answer("ran"),
             script_call("fg %1"),
             answer("fg"),
             script_call("bg"),
@@ -510,25 +510,23 @@ async fn job_words_without_cedar_grants_are_denied_and_foreign_commands_are_refu
             answer("disown"),
         ]);
         let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
-        let denied = tool_output_of(&runner, &models, route(model_config()), message("try")).await;
-        assert!(denied.contains("Starting background jobs is not authorized. Run the command without `&`."), "{denied}");
-        assert_eq!(denied.matches("That background job action is not authorized. Run `cap --list` to see your grants.").count(), 3, "{denied}");
+        let ran = tool_output_of(&runner, &models, route(model_config()), message("try")).await;
+        assert!(
+            ran.ends_with(
+                "capability calls left.\nno job 1 of yours in this chat. `jobs` lists them.\n[exit code: 1]"
+            ),
+            "{ran}"
+        );
         for _ in 1..4 {
             tool_output_of(&runner, &models, route(model_config()), message("try")).await;
         }
-        assert!(runner.jobs.list(&JobOwner::of(&message("try"))).is_empty());
     }
     .with_subscriber(dispatch)
     .await;
     let records = capture.records();
-    assert!(
-        !records
-            .iter()
-            .any(|r| r.field("message") == Some("job.started"))
-    );
     for (name, kind, exit) in [
-        ("jobs", "builtin", ExitCode::FAILURE),
-        ("wait", "builtin", ExitCode::FAILURE),
+        ("jobs", "builtin", ExitCode::SUCCESS),
+        ("wait", "builtin", ExitCode::SUCCESS),
         ("kill", "builtin", ExitCode::FAILURE),
         ("fg", "rejected", ExitCode::SYNTAX),
         ("bg", "rejected", ExitCode::SYNTAX),

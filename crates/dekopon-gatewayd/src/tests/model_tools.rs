@@ -33,12 +33,16 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
             id: dekopon_agent::wake::WakeId(42),
             notice: "scheduled".into(),
             origin: crate::wake::WakeOrigin::Scheduled,
+            owed: crate::wake::Owed::Turn,
+            turn: crate::wake::WakeTurn::default(),
         },
         MessageId::Job {
+            withdrawn: dekopon_process::CancelSignal::never(),
             origin: crate::session::JobOrigin::live(&journal_route(), &message("")),
             receipt: None,
             id: dekopon_process::JobId::new(9),
             agent: "reviewer".parse().unwrap(),
+            ended: SystemTime::now(),
         },
     ] {
         let directory = temporary();
@@ -80,7 +84,12 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rendered_command_word_reaches_the_model_through_the_broker_leg() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let page = "Usage: probe <COMMAND>\n\nThis person's own lines.\n";
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![probe_listing(), rendered(page, "", 0)],
+    )
+    .await;
     let models = ModelScript::new([script_call("probe --help"), answer("done")]);
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, Arc::clone(&models), 4);
@@ -102,13 +111,19 @@ async fn a_rendered_command_word_reaches_the_model_through_the_broker_leg() {
             .request,
         BrokerRequest::Capabilities { .. }
     ));
-    assert!(
-        observed.try_recv().is_err(),
-        "literal help uses only the cached page"
+    let BrokerRequest::Run { word, argv, .. } =
+        observed.recv().await.expect("the typed help").request
+    else {
+        panic!("a typed help is a run request");
+    };
+    assert_eq!(
+        (word.as_str(), argv),
+        (
+            "probe",
+            vec![dekopon_broker_protocol::Arg::Text("--help".to_owned())]
+        )
     );
-    let tool = tool_message(&models, 1);
-    assert!(tool.contains("Usage: probe <COMMAND>"), "{tool}");
-    assert!(tool.contains("[exit code: 0]"), "{tool}");
+    assert_eq!(tool_message(&models, 1), format!("{page}[exit code: 0]"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -195,6 +210,50 @@ async fn a_final_turn_decline_after_capability_work_warns_against_blind_retry() 
         observed.try_recv().is_err(),
         "the warning is not a delivered model answer and must not be durably recorded"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_stop_that_ends_in_a_decline_after_work_is_told_to_the_next_turn() {
+    let work = || script_call("probe upper --text maybe");
+    for (last_step, runs, line) in [
+        (work(), 2, crate::session::MAX_STEPS_REPLY),
+        (decline_reply(), 1, UNREPORTED_WORK_REPLY),
+    ] {
+        let directory = temporary();
+        let run = || {
+            [
+                upper_proposal("maybe"),
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            ]
+        };
+        let responses = std::iter::once(probe_listing())
+            .chain(std::iter::repeat_with(run).take(runs).flatten())
+            .chain([probe_listing()])
+            .collect();
+        let (broker, _observed) = stub_broker(directory.path(), responses).await;
+        let models = ModelScript::new([work(), last_step, decline_reply(), answer("carried on")]);
+        let driver = Arc::new(RecordingDriver::default());
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = 2;
+        for text in ["maybe do this", "carry on"] {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                owned_slack_message(text, true),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        assert_eq!(driver.replies(), [line, "carried on"]);
+        let asked = models.prompt(3).last().unwrap().1.clone();
+        assert!(
+            asked.contains(
+                "[gateway: the previous turn stopped before answering: it reached its step limit."
+            ),
+            "{asked}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -12,8 +12,8 @@ use dekopon_broker_protocol::{
     ConversationKind, Trigger,
 };
 use dekopon_core::{
-    AgentId, AttestedSubject, CapabilityId, FileHygieneError, PrincipalId, ProviderId, Subject,
-    TransportId, error_chain,
+    AgentId, AttestedSubject, CapabilityId, FileHygieneError, PrincipalId, ProviderFailureDetail,
+    ProviderId, SecretDrn, Subject, TransportId, error_chain,
     fragments::{self, FragmentError},
     yaml::{self, YamlError},
 };
@@ -176,6 +176,12 @@ pub enum GrantRefusal {
         reason: &'static str,
         policy_ids: Vec<String>,
     },
+    Login {
+        logins: Vec<SecretDrn>,
+        reason: &'static str,
+        policy_ids: Vec<String>,
+        detail: Option<Box<ProviderFailureDetail>>,
+    },
 }
 
 #[derive(Debug)]
@@ -234,6 +240,28 @@ impl fmt::Display for Refused {
             }
             Self::Grant(GrantRefusal::Refused { reason, policy_ids }) => {
                 write!(formatter, "{reason} by {}", policy_ids.join(", "))
+            }
+            Self::Grant(GrantRefusal::Login {
+                logins,
+                reason,
+                policy_ids,
+                detail,
+            }) => {
+                let logins = logins.iter().map(SecretDrn::as_str).collect::<Vec<_>>();
+                write!(formatter, "{reason}: login {}", logins.join(", "))?;
+                match detail {
+                    Some(detail) if detail.code == *reason => {
+                        write!(formatter, ": {}", detail.message.trim_end_matches('.'))?;
+                    }
+                    Some(detail) => write!(formatter, ": {detail}")?,
+                    None => {}
+                }
+                write!(
+                    formatter,
+                    "; the secret map must bind it to this call, and the agent's credentials and \
+                     the policies must allow it (policies that matched: {})",
+                    policy_ids.join(", ")
+                )
             }
             Self::Budget { declared, maximum } => write!(
                 formatter,
@@ -371,7 +399,7 @@ async fn run_step(
     if let Some(refusal) = refusal {
         return Err(grant(refusal));
     }
-    let decision = broker
+    let mut decision = broker
         .authorize_invocation(&context, &step.capability)
         .map_err(grant)?;
     let Argv { word, arguments } = &step.argv;
@@ -393,9 +421,11 @@ async fn run_step(
         )
         .await
     {
-        Ok(CommandRunOutcome::Proposed { capability, .. }) if capability == step.capability => {
-            Ok(())
-        }
+        Ok(CommandRunOutcome::Proposed {
+            capability,
+            secret_use,
+            ..
+        }) if capability == step.capability => Ok(secret_use),
         Ok(CommandRunOutcome::Proposed { capability, .. }) => {
             Err(ParseFailure::Proposed { capability })
         }
@@ -410,7 +440,19 @@ async fn run_step(
         Ok(CommandRunOutcome::Failed { error }) => Err(ParseFailure::Failed { code: error.code }),
         Err(error) => Err(ParseFailure::Host(error)),
     };
-    proposed.map_err(parse)?;
+    let named = proposed.map_err(parse)?;
+    if !ready.secrets_unchecked {
+        broker
+            .check_login(&context, &step.capability, named, &mut decision)
+            .map_err(|refusal| {
+                Refused::Grant(GrantRefusal::Login {
+                    logins: refusal.secrets,
+                    reason: refusal.reason,
+                    policy_ids: refusal.policy_ids,
+                    detail: refusal.detail,
+                })
+            })?;
+    }
     match step.requests {
         Some(declared) => {
             let maximum = max_requests(&decision.set);

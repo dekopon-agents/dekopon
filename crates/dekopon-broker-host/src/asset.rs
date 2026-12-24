@@ -9,10 +9,11 @@ use dekopon_core::{
     AssetNumber,
     base64::{self, Validator},
 };
+#[cfg(not(test))]
+use dekopon_http_host::read_decoded;
 use dekopon_http_host::{
     CHUNK_BYTES, FilePart, Representation,
     asset::{AssetDirectory, AssetFile, AssetIoError, AssetJobs, AssetReader, DrainTimeout, Spool},
-    read_decoded,
 };
 use dekopon_provider_sdk::asset::{AssetError, AssetErrorCode};
 use sha2::{Digest as _, Sha256};
@@ -21,8 +22,10 @@ use std::{
     fs::File,
     os::{fd::OwnedFd, unix::fs::FileExt as _},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(test)]
+use tests::counting_read_decoded as read_decoded;
 use wasmtime::component::Resource;
 
 dekopon_core::wit_codes!(wit::ErrorCode => AssetErrorCode {
@@ -63,10 +66,10 @@ pub struct AssetInputs {
     pub sends_remaining: u8,
     pub streams: Option<dekopon_broker_protocol::Streams>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub call: crate::OpenCall,
     pub upcalls: Option<
         dekopon_concurrency::Sender<crate::UpcallRequest, dekopon_concurrency::Backpressure>,
     >,
-    pub hold: Option<crate::CommitHold>,
 }
 
 #[derive(Debug, Default)]
@@ -104,14 +107,7 @@ pub struct WriterResource {
 
 #[derive(Default)]
 struct WriteTrace {
-    guest: u64,
-    copied: u64,
     stored: u64,
-    decoded: u64,
-    copy_time: Duration,
-    validate_time: Duration,
-    write_time: Duration,
-    scan_time: Duration,
     failure: Option<Failure>,
     attached: Option<String>,
 }
@@ -126,25 +122,26 @@ impl Drop for WriterResource {
         };
         tracing::info!(
             "asset.content_type" = self.content_type,
-            "asset.stored" = ?self.encoding,
-            "asset.bytes" = trace.stored,
             "asset.stored_bytes" = trace.stored,
-            "asset.decoded_bytes" = trace.decoded,
-            "asset.write.guest_bytes" = trace.guest,
-            "asset.write.copied_bytes" = trace.copied,
-            "asset.chunk_limit" = CHUNK_BYTES,
-            "asset.decoded_limit" = MAX_ASSET_BYTES,
-            "asset.invocation_limit" = MAX_INVOCATION_BYTES,
-            "asset.copy_us" = trace.copy_time.as_micros() as u64,
-            "asset.validate_us" = trace.validate_time.as_micros() as u64,
-            "asset.write_us" = trace.write_time.as_micros() as u64,
-            "asset.scan_us" = trace.scan_time.as_micros() as u64,
-            "asset.sha256" = trace.attached.as_deref().filter(|_| trace.failure.is_none()),
-            "error.code" = trace.failure.map(|failure| tracing::field::debug(failure.code)),
-            "error.kind" = trace.failure.and_then(|failure| failure.kind).map(tracing::field::debug),
+            "asset.sha256" = trace
+                .attached
+                .as_deref()
+                .filter(|_| trace.failure.is_none()),
+            "error.code" = trace
+                .failure
+                .map(|failure| tracing::field::debug(failure.code)),
+            "error.kind" = trace
+                .failure
+                .and_then(|failure| failure.kind)
+                .map(tracing::field::debug),
             "error.offset" = trace.failure.map(|failure| failure.offset),
             outcome,
-            "{}", if trace.attached.is_some() { "asset.attached" } else { "asset.write" }
+            "{}",
+            if trace.attached.is_some() {
+                "asset.attached"
+            } else {
+                "asset.write"
+            }
         );
     }
 }
@@ -155,7 +152,6 @@ impl WriterResource {
         assets: &mut AssetState,
         size: usize,
     ) -> Result<(), wit::Error> {
-        self.trace.guest += size as u64;
         self.refuse(
             assets,
             too_large("asset write chunk", size as u64, CHUNK_BYTES as u64),
@@ -504,15 +500,20 @@ impl Failure {
     }
 }
 
-#[derive(Default)]
 struct ReadTrace {
-    digest: Option<String>,
-    scanned: u64,
-    scan_time: Duration,
-    returned: u64,
-    prefix: u64,
-    read_time: Duration,
+    hash: Option<Sha256>,
+    hashed: u64,
     failure: Option<Failure>,
+}
+
+impl Default for ReadTrace {
+    fn default() -> Self {
+        Self {
+            hash: Some(Sha256::new()),
+            hashed: 0,
+            failure: None,
+        }
+    }
 }
 
 impl Drop for HandleResource {
@@ -521,32 +522,39 @@ impl Drop for HandleResource {
             return;
         };
         let Source::File { len, .. } = self.source;
-        let complete = reads.prefix == len && reads.failure.is_none();
-        let outcome = match reads.failure {
-            Some(_) => "failed",
-            None if complete => "complete",
-            None => "partial",
+        let hash = reads
+            .hash
+            .clone()
+            .filter(|_| reads.hashed == len && reads.failure.is_none());
+        let outcome = match (reads.failure, &hash) {
+            (Some(_), _) => "failed",
+            (None, Some(_)) => "complete",
+            (None, None) => "partial",
         };
         tracing::info!(
             "asset.id" = self.info.id,
             "asset.content_type" = self.info.content_type,
-            "asset.stored" = ?self.info.encoding,
             "asset.stored_bytes" = self.info.stored_bytes,
-            "asset.expected_bytes" = len,
-            "asset.decoded_bytes" = reads.returned,
-            "asset.prefix_bytes" = reads.prefix,
-            "asset.scan_bytes" = reads.scanned,
-            "asset.chunk_limit" = CHUNK_BYTES,
-            "asset.scan_us" = reads.scan_time.as_micros() as u64,
-            "asset.read_us" = reads.read_time.as_micros() as u64,
-            "asset.sha256" = reads.digest.as_deref().filter(|_| complete),
-            "error.code" = reads.failure.map(|failure| tracing::field::debug(failure.code)),
-            "error.kind" = reads.failure.and_then(|failure| failure.kind).map(tracing::field::debug),
+            "asset.sha256" = hash.map(hex),
+            "error.code" = reads
+                .failure
+                .map(|failure| tracing::field::debug(failure.code)),
+            "error.kind" = reads
+                .failure
+                .and_then(|failure| failure.kind)
+                .map(tracing::field::debug),
             "error.offset" = reads.failure.map(|failure| failure.offset),
             outcome,
             "asset.consumed"
         );
     }
+}
+
+fn hex(hash: Sha256) -> String {
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Source {
@@ -570,11 +578,7 @@ impl Source {
                 cursor += bytes.len() as u64;
                 hash.update(&bytes);
             }
-            Ok(Ok(hash
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()))
+            Ok(Ok(hex(hash)))
         })
         .await
         .map_err(|failure| (0, failure))?
@@ -585,21 +589,6 @@ impl HandleResource {
     async fn read_at(&mut self, offset: u64, count: u32) -> Result<Vec<u8>, wit::Error> {
         let Source::File { fd, len, .. } = &self.source;
         let reads = self.reads.get_or_insert_default();
-        if self.info.id.is_some() && reads.digest.is_none() {
-            let started = Instant::now();
-            let result = self.source.digest(self.info.encoding).await;
-            reads.scan_time += started.elapsed();
-            match result {
-                Ok(digest) => {
-                    reads.scanned += len;
-                    reads.digest = Some(digest);
-                }
-                Err((offset, failure)) => {
-                    reads.scanned += offset;
-                    return Err(Failure::io(&mut reads.failure, offset, failure));
-                }
-            }
-        }
         let count = len
             .saturating_sub(offset)
             .min(u64::from(count))
@@ -608,18 +597,20 @@ impl HandleResource {
             return Ok(Vec::new());
         }
         let representation = representation(self.info.encoding);
-        let started = Instant::now();
-        let result = fd
-            .read(move |file| {
-                read_decoded(file, representation, offset, count).map_err(AssetIoError::from)
-            })
-            .await;
-        reads.read_time += started.elapsed();
-        let bytes = result.map_err(|cause| Failure::io(&mut reads.failure, offset, cause))?;
-        reads.returned += bytes.len() as u64;
-        if offset <= reads.prefix {
-            reads.prefix = reads.prefix.max(offset + bytes.len() as u64);
+        if offset != reads.hashed {
+            reads.hash = None;
         }
+        let hash = reads.hash.clone();
+        let (bytes, hash) = fd
+            .read(move |file| {
+                let bytes = read_decoded(file, representation, offset, count)?;
+                let hash = hash.map(|hash| hash.chain_update(&bytes));
+                Ok((bytes, hash))
+            })
+            .await
+            .map_err(|cause| Failure::io(&mut reads.failure, offset, cause))?;
+        reads.hash = hash;
+        reads.hashed += bytes.len() as u64;
         Ok(bytes)
     }
 
@@ -721,19 +712,13 @@ pub(crate) fn link_bounded_writer(
             "[method]writer.write",
             |mut store, (resource, bytes): (Resource<WriterResource>, WasmList<u8>)| {
                 Box::new(async move {
+                    let state = store.data_mut().host_call();
                     if bytes.len() > CHUNK_BYTES {
-                        let state = store.data_mut();
                         state.assets.require_active()?;
                         let writer = state.table.get_mut(&resource)?;
                         return Ok((writer.refuse_guest_list(&mut state.assets, bytes.len()),));
                     }
-                    let started = Instant::now();
                     let bytes = bytes.as_le_slice(&store).to_vec();
-                    let elapsed = started.elapsed();
-                    let trace = &mut store.data_mut().table.get_mut(&resource)?.trace;
-                    trace.guest += bytes.len() as u64;
-                    trace.copied += bytes.len() as u64;
-                    trace.copy_time += elapsed;
                     Ok((wit::HostWriter::write(store.data_mut(), resource, bytes).await?,))
                 })
             },
@@ -779,10 +764,7 @@ impl wit::HostWriter for StoreState {
             wit::Encoding::Identity => (next, bytes.len() as u64),
             wit::Encoding::Base64 => {
                 let previous = writer.validator.decoded_len();
-                let started = Instant::now();
-                let result = writer.validator.write(&bytes);
-                writer.trace.validate_time += started.elapsed();
-                if result.is_err() {
+                if writer.validator.write(&bytes).is_err() {
                     return Ok(writer.refuse(
                         &mut self.assets,
                         error(
@@ -805,13 +787,9 @@ impl wit::HostWriter for StoreState {
             writer.record_failure(failure.code);
             return Ok(Err(failure));
         }
-        let started = Instant::now();
-        let result = spool.write(bytes).await;
-        writer.trace.write_time += started.elapsed();
-        match result {
+        match spool.write(bytes).await {
             Ok(spool) => {
                 writer.trace.stored = next;
-                writer.trace.decoded = decoded;
                 writer.spool = Some(spool);
                 Ok(Ok(()))
             }
@@ -965,10 +943,7 @@ impl wit::Host for StoreState {
             Ok(handle) => handle,
             Err(failure) => return Ok(writer.refuse(&mut self.assets, failure)),
         };
-        let started = Instant::now();
-        let digest = handle.source.digest(handle.info.encoding).await;
-        writer.trace.scan_time += started.elapsed();
-        let digest = match digest {
+        let digest = match handle.source.digest(handle.info.encoding).await {
             Ok(digest) => digest,
             Err((offset, failure)) => {
                 let failure = Failure::io(&mut writer.trace.failure, offset, failure);
@@ -1095,6 +1070,36 @@ mod tests {
     };
     use std::time::Duration;
     use wit::{Host as _, HostHandle as _, HostWriter as _};
+
+    static FILE_READS: parking_lot::Mutex<Vec<(u64, u64, usize)>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    pub(super) fn counting_read_decoded(
+        file: &File,
+        representation: Representation,
+        offset: u64,
+        count: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        FILE_READS.lock().push((inode(file), offset, count));
+        dekopon_http_host::read_decoded(file, representation, offset, count)
+    }
+
+    fn inode(file: &File) -> u64 {
+        std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap())
+    }
+
+    fn field_names(record: &dekopon_test_support::Record) -> Vec<String> {
+        let dekopon_test_support::Record::Event { fields, .. } = record else {
+            panic!("expected an event, got {record:?}");
+        };
+        let mut names: Vec<_> = fields
+            .to_string()
+            .split_whitespace()
+            .map(|field| field.split_once('=').unwrap().0.to_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    }
 
     async fn state(
         directory: Option<AssetDirectory>,
@@ -1804,22 +1809,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_read_from_start_to_end_is_read_once() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let payload: Vec<u8> = (0..150_000_u32).map(|index| index as u8).collect();
+        std::fs::write(file.path(), &payload).unwrap();
+        let ours = inode(file.as_file());
+        let earlier = FILE_READS.lock().len();
+        let inputs = input(
+            File::open(file.path()).unwrap(),
+            payload.len() as u64,
+            false,
+        );
+        let mut state = state(None, AssetConstraints::default(), inputs, vec![1]).await;
+        let handle = state
+            .open("chat-asset:1".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let (capture, _guard) = trace_assets();
+        let mut returned = Vec::new();
+        loop {
+            let bytes = state
+                .read(Resource::new_borrow(handle.rep()), u32::MAX)
+                .await
+                .unwrap()
+                .unwrap();
+            if bytes.is_empty() {
+                break;
+            }
+            returned.extend(bytes);
+        }
+        wit::HostHandle::drop(&mut state, handle).await.unwrap();
+        assert!(returned == payload);
+        let reads: Vec<_> = FILE_READS.lock()[earlier..]
+            .iter()
+            .filter(|(inode, ..)| *inode == ours)
+            .map(|(_, offset, count)| (*offset, *count))
+            .collect();
+        assert_eq!(reads, [(0, 65_536), (65_536, 65_536), (131_072, 18_928)]);
+        let records = capture.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].field("asset.sha256"),
+            Some(hex(Sha256::new_with_prefix(&payload)).as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn read_trace_separates_digest_scans_and_repeated_ranges_from_consumption() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"YWJjZGVm").unwrap();
         let mut inputs = input(File::open(file.path()).unwrap(), 8, false);
         inputs.rows[0].encoding = AssetEncoding::Base64;
         let mut state = state(None, AssetConstraints::default(), inputs, vec![1]).await;
-        for (second, outcome) in [(3, "complete"), (0, "partial")] {
+        for (offsets, outcome) in [
+            (&[0, 3][..], "complete"),
+            (&[0, 0], "partial"),
+            (&[0, 2], "partial"),
+            (&[3, 0], "partial"),
+            (&[3, 0, 3], "partial"),
+            (&[0, 0, 3], "partial"),
+            (&[0, 3, 0], "partial"),
+        ] {
             let handle = state
                 .open("chat-asset:1".to_owned())
                 .await
                 .unwrap()
                 .unwrap();
             let (capture, _guard) = trace_assets();
-            for offset in [0, second] {
+            for offset in offsets {
                 state
-                    .read_at(Resource::new_borrow(handle.rep()), offset, 3)
+                    .read_at(Resource::new_borrow(handle.rep()), *offset, 3)
                     .await
                     .unwrap()
                     .unwrap();
@@ -1829,11 +1889,13 @@ mod tests {
             assert_eq!(records.len(), 1);
             let read = &records[0];
             assert_eq!(read.field("message"), Some("asset.consumed"));
-            assert_eq!(read.field("asset.scan_bytes"), Some("6"));
-            assert_eq!(read.field("asset.decoded_bytes"), Some("6"));
             assert_eq!(read.field("asset.stored_bytes"), Some("8"));
-            assert_eq!(read.field("outcome"), Some(outcome));
-            assert_eq!(read.field("asset.sha256").is_some(), outcome == "complete");
+            assert_eq!(read.field("outcome"), Some(outcome), "{offsets:?}");
+            let digest = hex(Sha256::new_with_prefix(b"abcdef"));
+            assert_eq!(
+                read.field("asset.sha256"),
+                (outcome == "complete").then_some(digest.as_str())
+            );
         }
         let handle = state
             .open("chat-asset:1".to_owned())
@@ -1862,12 +1924,22 @@ mod tests {
         let reads = capture.events_where("dekopon_broker_host::asset", &[]);
         assert_eq!(reads.len(), 1);
         let read = &reads[0];
-        assert_eq!(read.field("asset.decoded_bytes"), Some("2"));
-        assert_eq!(read.field("asset.scan_bytes"), Some("6"));
+        assert_eq!(
+            field_names(read),
+            [
+                "asset.content_type",
+                "asset.id",
+                "asset.stored_bytes",
+                "error.code",
+                "error.kind",
+                "error.offset",
+                "message",
+                "outcome",
+            ]
+        );
         assert_eq!(read.field("outcome"), Some("failed"));
         assert_eq!(read.field("error.offset"), Some("2"));
         assert_eq!(read.field("error.kind"), Some("UnexpectedEof"));
-        assert_eq!(read.field("asset.sha256"), None);
     }
 
     #[tokio::test]
@@ -1902,20 +1974,22 @@ mod tests {
             assert_eq!(records.len(), 1);
             let event = &records[0];
             assert_eq!(event.field("message"), Some("asset.attached"));
-            assert_eq!(event.field("asset.decoded_bytes"), Some("30"));
+            assert_eq!(
+                field_names(event),
+                [
+                    "asset.content_type",
+                    "asset.sha256",
+                    "asset.stored_bytes",
+                    "message",
+                    "outcome",
+                ]
+            );
             assert_eq!(event.field("asset.stored_bytes"), Some("40"));
             assert_eq!(event.field("outcome"), Some("complete"));
             assert_eq!(
                 event.field("asset.sha256"),
                 Some(state.assets.outputs.attached[0].sha256.as_str())
             );
-            assert_eq!(
-                event.field("asset.decoded_limit"),
-                Some(MAX_ASSET_BYTES.to_string().as_str())
-            );
-            for field in ["asset.validate_us", "asset.write_us", "asset.scan_us"] {
-                event.field(field).unwrap().parse::<u64>().unwrap();
-            }
         }
         let (capture, _guard) = trace_assets();
         let writer = state
@@ -1944,7 +2018,6 @@ mod tests {
         assert_eq!(records.len(), 1, "{records:?}");
         let event = &records[0];
         assert_eq!(event.field("outcome"), Some("failed"));
-        assert_eq!(event.field("asset.decoded_bytes"), Some("3"));
         assert_eq!(event.field("asset.stored_bytes"), Some("4"));
         assert_eq!(event.field("error.offset"), Some("4"));
         assert_eq!(
@@ -2257,7 +2330,6 @@ mod tests {
                 None,
                 Default::default(),
                 None,
-                None,
                 inputs,
                 Some(directory.clone()),
             ),
@@ -2309,19 +2381,27 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn a_capacity_one_channel_sink_suspends_and_resumes_the_real_guest_without_changing_wit()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let registry = crate::BrokerProviderRegistry::load(
+    async fn channel_provider() -> crate::BrokerWasmProvider {
+        crate::BrokerProviderRegistry::load(
             [dekopon_test_support::provider_fixture(
                 "http-probe-provider.wasm",
             )],
             BrokerHostLimits::default(),
         )
         .await
-        .unwrap();
-        let provider = &registry.providers[0];
+        .unwrap()
+        .providers
+        .remove(0)
+    }
+
+    async fn channel_store(
+        provider: &crate::BrokerWasmProvider,
+        root: &std::path::Path,
+        sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> (
+        wasmtime::Store<StoreState>,
+        std::thread::JoinHandle<Vec<u8>>,
+    ) {
         let http =
             HttpState::describe(provider.runtime.http_ceilings(), Duration::from_secs(5)).unwrap();
         let mut store = provider
@@ -2348,13 +2428,22 @@ mod tests {
         store.data_mut().assets = AssetState::invoke(
             AssetInputs::default(),
             AssetConstraints::default(),
-            Some(AssetDirectory::new(root.path().to_owned(), 100)),
+            Some(AssetDirectory::new(root.to_owned(), 100)),
             "provider:http-probe.fetch".to_owned(),
         )
         .await
         .unwrap();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         store.data_mut().assets.channel_sink = Some(sender);
+        (store, captured)
+    }
+
+    #[tokio::test]
+    async fn a_capacity_one_channel_sink_suspends_and_resumes_the_real_guest_without_changing_wit()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let provider = channel_provider().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (mut store, captured) = channel_store(&provider, root.path(), sender).await;
         let capability = "http-probe.fetch".parse().unwrap();
         let constraints = dekopon_capability::ExecutionConstraints::default();
         let (capture, _guard) = trace_assets();
@@ -2366,7 +2455,7 @@ mod tests {
                 None,
                 &constraints,
                 Duration::from_secs(5),
-                None,
+                crate::CallEnd::default(),
             );
             tokio::pin!(call);
             assert!(
@@ -2382,18 +2471,49 @@ mod tests {
         let events = capture.events_where("dekopon_broker_host::asset", &[]);
         assert_eq!(events.len(), 1);
         let trace = &events[0];
-        assert_eq!(trace.field("asset.write.guest_bytes"), Some("11"));
-        assert_eq!(trace.field("asset.write.copied_bytes"), Some("11"));
         assert_eq!(trace.field("asset.stored_bytes"), Some("11"));
         assert_eq!(trace.field("outcome"), Some("partial"));
         assert_eq!(trace.field("asset.sha256"), None);
-        trace
-            .field("asset.copy_us")
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
         assert_eq!(captured.join().unwrap(), b"{\"ok\":true}\n");
     }
+
+    #[tokio::test]
+    async fn an_asset_write_gives_back_the_response_the_component_already_copied() {
+        const RESPONSE: usize = 200 * 1024 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        let provider = channel_provider().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(b"held".to_vec()).unwrap();
+        let (mut store, captured) = channel_store(&provider, root.path(), sender).await;
+        let reserve = store.data().limits.body_reserve().unwrap();
+        let capability = "http-probe.fetch".parse().unwrap();
+        let constraints = dekopon_capability::ExecutionConstraints::default();
+        {
+            let call = provider.execute_in_store(
+                &mut store,
+                &capability,
+                r#"{"assetMode":"channel"}"#,
+                None,
+                &constraints,
+                Duration::from_secs(5),
+                crate::CallEnd::default(),
+            );
+            tokio::pin!(call);
+            let pause = Duration::from_millis(50);
+            assert!(tokio::time::timeout(pause, &mut call).await.is_err());
+            reserve(RESPONSE).unwrap();
+            reserve(RESPONSE).unwrap_err();
+            assert_eq!(receiver.recv().await.unwrap(), b"held");
+            while reserve(RESPONSE).is_err() {
+                assert!(tokio::time::timeout(pause, &mut call).await.is_err());
+            }
+            assert_eq!(receiver.recv().await.unwrap(), b"asset ");
+            assert_eq!(call.await.unwrap(), 0);
+        }
+        drop(store);
+        assert_eq!(captured.join().unwrap(), b"{\"ok\":true}\n");
+    }
+
     #[tokio::test]
     async fn input_rows_over_the_invocation_bound_are_refused() {
         let count = MAX_ASSET_DESCRIPTORS + 1;

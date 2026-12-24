@@ -65,16 +65,21 @@ async fn slack_delivers_the_whole_model_answer_with_one_final_footer() {
 }
 
 #[tokio::test]
-async fn slack_delivers_even_an_answer_too_large_for_a_broker_memory_record() {
+async fn slack_delivers_and_journals_an_answer_that_takes_several_messages() {
     let directory = temporary();
     let (broker, mut observed) =
-        stub_broker(directory.path(), vec![memory_surface_response()]).await;
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let text = "😸".repeat(18_000);
     let api = spawn_http_mock(slack_handler(Vec::new()));
-    let (capture, _subscriber) = capture_spans();
+    let journal = temporary();
+    let route = journal_route();
     run_session(
-        runner(broker, ModelScript::new([answer(&text)]), 4),
-        route(model_config()),
+        journaled_runner(
+            broker,
+            Arc::new(ModelScript::new([answer(&text)])),
+            journal.path(),
+        ),
+        route.clone(),
         owned_slack_message("write a lot", false),
         slack(&api.base).driver(),
     )
@@ -87,10 +92,7 @@ async fn slack_delivers_even_an_answer_too_large_for_a_broker_memory_record() {
     }
     assert_eq!(received, text);
     assert_eq!(capability_listings(&mut observed), 1);
-    let trace = capture.text();
-    assert!(trace.contains("gateway_memory_record_skipped"));
-    assert!(trace.contains("error.type=turn-too-large"));
-    assert!(trace.contains("outcome=\"answered\""));
+    assert!(only_saved_turn(journal.path(), &route).contains(&text));
 }
 
 #[tokio::test]
@@ -248,7 +250,11 @@ async fn slack_tells_the_next_turn_what_became_of_an_answer_it_could_not_confirm
         match case {
             "refused" => {
                 assert_eq!(shown, [line], "{case}");
-                assert_eq!(posts.len(), 3, "{case}: formatted, plain, then the line");
+                assert_eq!(
+                    posts.len(),
+                    4,
+                    "{case}: table block, markdown, plain, then the line"
+                );
             }
             "lost" | "internal" | "no-ts" => {
                 assert_eq!(shown, [line], "{case}");
@@ -450,6 +456,7 @@ async fn a_lost_question_is_quoted_only_to_a_turn_that_shares_its_history() {
                 thread_ts: "1700000000.000001".into(),
                 message_ts: "1700000000.000002".into(),
                 initiator_user_id: "U9XYZ".into(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: first.conversation.key(),
             });
             let mut second = owned_slack_message("second question", false);

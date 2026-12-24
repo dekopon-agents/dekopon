@@ -11,7 +11,7 @@ documentation = "https://docs.rs/dekopon-gatewayd"
 readme = "README.md"
 keywords = ["agents", "daemon", "slack", "llm", "orchestration"]
 categories = ["command-line-utilities", "network-programming"]
-include = ["src/**", "examples/access/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
+include = ["src/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
 
 [features]
 fauxlack = []
@@ -46,6 +46,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 mime = "0.3.17"
+mime_guess = { version = "2", default-features = false }
+minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "fuel", "unstable_machinery"] }
 pty-process = "0.5.4"
 reqwest = { workspace = true, features = ["multipart"] }
 rusqlite.workspace = true
@@ -59,13 +61,18 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["io-std", "signal"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vt100 = "0.18.1"
 
 [dev-dependencies]
+# The same features whichever packages a test command names, so this crate's tests build once.
+dekopon-gatewayd = { path = ".", features = ["fauxlack"] }
+dekopon-model-auth = { workspace = true, features = ["test-support"] }
+wasmtime = { workspace = true, features = ["wat"] }
+wasm-encoder = "=0.262.0"
 dekopon-concurrency = { workspace = true, features = ["test-support"] }
 dekopon-core = { workspace = true, features = ["tls"] }
 wat = "=1.262.0"
@@ -74,11 +81,10 @@ aws-smithy-types = "1.10.0"
 dekopon-model = { workspace = true, features = ["test-support"] }
 tower-service = "0.3.3"
 dekopon-broker.workspace = true
-dekopon-broker-host.workspace = true
+dekopon-broker-host = { workspace = true, features = ["native-test"] }
 dekopon-capability.workspace = true
-dekopon-http-host.workspace = true
+dekopon-http-host = { workspace = true, features = ["native-test"] }
 ring.workspace = true
-dekopon-provider-sdk.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
 opentelemetry.workspace = true
@@ -93,7 +99,3 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
-
-[[example]]
-name = "access"
-test = true

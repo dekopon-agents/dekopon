@@ -35,9 +35,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 parking_lot.workspace = true
+time.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }
 base64.workspace = true
-dekopon-capability.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 rustix.workspace = true

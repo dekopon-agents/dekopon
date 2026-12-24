@@ -1,25 +1,24 @@
 # Authorization
 
-List prompt and tool access per route.
+List what each person may do on each route, and every web call no login open to them is listed for:
 
 ```console
-cargo run --locked -p dekopon-gatewayd --example access -- gatewayd.yaml broker.yaml
+dekopon-console access gatewayd.yaml broker.yaml --store DIR
 ```
 
-Find the gateway's peer UID. Wildcards cover chats left after earlier routes and named rooms.
-Message sessions only. Wake and job grants may differ.
-[Secret](#secretuse-and-public-drns) and [HTTP checks](#each-outbound-request-is-checked-again) still apply.
+`DIR` is the folder `dekopon-brokerd check --store` filled. Wildcards cover chats left after earlier
+routes and named rooms. Reminders and jobs may differ. A login's hosts, methods and paths aren't
+compared, and each request is [checked again](#each-outbound-request-is-checked-again).
 
 ## Cedar decides who; constraint sets decide how far
 
 [Cedar](../crates/dekopon-policy) decides whether a principal may act on a resource in context.
-It cannot add hosts, raise limits or bind credentials. At startup the
-[broker](../crates/dekopon-broker) checks constraint sets against provider manifests,
-host limits and credential bindings.
+It cannot add hosts, raise limits or bind credentials.
 
-A capability without a constraint set is denied before Cedar runs. A watch probe and its jobs may
-only read because they run unattended. Storage needs a chat scope. Space storage requires a mapped
-channel. Agent and instance storage are unavailable in mapped channels and their wakes.
+A capability without a constraint set is denied before Cedar runs. Checks, digests and
+their jobs may only read because they run unattended. Storage needs a chat scope. Space storage
+requires a mapped channel. Agent and instance storage are unavailable in mapped channels and their
+wakes.
 
 The broker rejects undeclared principals, groups and secrets. The gateway owns the catalog,
 so a misspelled agent loads and matches nothing.
@@ -109,20 +108,30 @@ Replace broader permits with `:read-only`.
 ## `secret.use` and public DRNs
 
 An agent holds only the credentials its config lists, so a broad Cedar permit can't lend it
-another's account. A call no default binds goes out without one.
+another's account. The broker's own `secret.use` permit covers listed defaults alone.
 
-The broker's own `secret.use` permit covers listed defaults alone.
+List one default per host. A host none binds is refused, so a missing login never becomes an
+anonymous request. Where none is needed, list a secret-map entry with `sink: none` and no `source`.
 
 As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owner grant
-(`reader-may-select-archive`) and a binding, or the broker denies the call.
-Refusals conceal which names exist, but a public DRN can reveal its purpose.
+(`reader-may-select-archive`) and a binding. An open default always goes first; with none open, the
+only open pick goes without being named.
+Refusals conceal which unlisted names exist, but a public DRN can reveal its purpose. `--help` lists
+the speaker's own logins, and a shared chat keeps that list for everyone in it.
 
-`dekopon-brokerd check` prints who may hold each credential, even from a templated secret map.
+Custom key header:
 
-For two GitHub organizations, install the app in each. Create two `githubApp` entries with
-distinct installation IDs and DRNs. Bind both to the required GitHub capabilities. List one
-as the default and the other under `pick`, and grant `secret.use` for the pick. Select it with
-`--secret` ([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
+```yaml
+- id: search
+  capabilities: [search.web]
+  sink: httpHeader
+  header: X-Subscription-Token
+```
+
+For two GitHub organizations, install the app in each and create one `githubApp` entry per
+installation. Both reach one host, so list one as the default and the other under `pick`. While the
+default is open to the person, select the pick with `--secret`
+([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
 
 ## Message and mail agents
 
@@ -131,9 +140,11 @@ Constrain each capability, bind it to the control signing key
 [mail](../examples/providers/gateway-control/mail-bindings.yaml)) and adapt the permits
 ([message](../examples/providers/gateway-control/message.cedar),
 [mail](../examples/providers/gateway-control/mail.cedar)).
-Injected text can redirect every running subagent of that person's job in this conversation, and
-any agent reading mail, within existing grants. Without the example `forbid`, senders list
-and reach every mailbox.
+Injected text can redirect every running subagent of that person's job in this conversation, start
+a turn there as that person from a background job's subagent, and redirect any agent reading mail,
+within existing grants. Without the example `forbid`, senders list and reach every mailbox.
+A shared chat keeps what an agent reads there, mail included, for the next person's turn, so grant
+`mail.read` in direct messages only.
 
 ## Give one agent's VMs a login
 
@@ -161,12 +172,15 @@ when the request names no valid owner, as in `/repositories/<id>`. GraphQL names
 `variables`, which the query may ignore. A missing or incorrect name can leave an existing permit in
 effect, so deny `/graphql` where the owner must hold.
 
-Cedar sees the request. Upstream token scope bounds what the endpoint does.
+Fence every mail capability on `context.request.mail.to` ([example](../examples/mail-server/policies.cedar)).
+After a grant is removed, a mail server that allows a minute of clock skew still accepts the last
+signed token for about 75 seconds.
+
+Upstream token scope bounds effects.
 
 ## Example
 
-Alice may drive `reviewer`, which reads pull requests and comments on them, and its comment
-requests must name `dekopon-agents` as owner:
+Alice may drive `reviewer`, whose pull-request comments must name `dekopon-agents` as owner:
 
 ```cedar
 @id("alice-may-prompt-reviewer")

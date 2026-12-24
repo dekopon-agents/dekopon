@@ -113,6 +113,7 @@ async fn slack_progress_finalizes_with_the_rejected_batch_count_and_limit() {
         thread_ts: "1700000000.000001".into(),
         message_ts: "1700000000.000001".into(),
         initiator_user_id: "u9xyz".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     let posted = Arc::new(tokio::sync::Notify::new());

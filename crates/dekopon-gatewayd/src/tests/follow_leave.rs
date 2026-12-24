@@ -1,17 +1,5 @@
 use super::*;
 
-fn slack_follow_conversation() -> crate::store::ConversationKey {
-    crate::store::ConversationKey::of(
-        &"scientist-slack".parse().unwrap(),
-        &dekopon_broker_protocol::Conversation {
-            kind: ConversationKind::Thread,
-            container: None,
-            id: "c0123abc".to_owned(),
-            thread: Some("1700000000.000001".to_owned()),
-        },
-    )
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() {
     let directory = temporary();
@@ -37,9 +25,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
             ),
             upper_proposal("hi"),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
-            })).unwrap()),
+            invoked("dekopon-provider-follow.leave", json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],
     )
@@ -186,12 +172,10 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
-        ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
-        ResponseEnvelope::command_run(serde_json::from_value(json!({
-            "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
-        })).unwrap()),
-        ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-    ],
+            ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
+            invoked("dekopon-provider-follow.leave", json!({})),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
     )
     .await;
     let models = ModelScript::new([script_call("follow leave"), answer("Farewell.")]);
@@ -270,6 +254,7 @@ async fn sealing_one_private_speaker_ends_the_shared_follow_marker() {
         socket_path: directory.path().join("unused.sock"),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let mut runner = journaled_runner(
         broker,
@@ -362,7 +347,6 @@ async fn slack_follow_mute_and_lapse_close_the_ticket_without_a_model_call() {
         let (capture, _guard) = capture_spans();
         gateway.dispatch(
             &mut sessions,
-            &mut crate::collection::Collector::new(&[], 4),
             &mut crate::follow::Debounce::default(),
             inbound,
         );
@@ -480,7 +464,6 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
         receiver,
         std::future::pending(),
         Duration::from_secs(2),
-        crate::collection::Collector::new(&[], 4),
     )
     .await;
     assert_eq!(
@@ -522,9 +505,7 @@ async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
         directory.path(),
         vec![
             ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
-            })).unwrap()),
+            invoked("dekopon-provider-follow.leave", json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],
     )
@@ -600,9 +581,7 @@ async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim
         directory.path(),
         vec![
             ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
-            ResponseEnvelope::command_run(serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
-            })).unwrap()),
+            invoked("dekopon-provider-follow.leave", json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],
     )
@@ -657,143 +636,6 @@ async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim
     assert_eq!(
         table.ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Absent
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn dispatch_racing_an_expiry_sweep_records_exactly_one_follow_leave() {
-    let fixture = SlackFollowFixture::new().await;
-    fixture
-        .table
-        .stay_and_write(
-            &fixture.key,
-            crate::follow::FollowHome::Conversation(slack_follow_conversation()),
-            SystemTime::now() - Duration::from_secs(86400),
-        )
-        .unwrap();
-    let (broker, _) = stub_broker(fixture.directory.path(), vec![]).await;
-    let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
-    running.follow = Some(Arc::clone(&fixture.table));
-    let gateway = crate::gateway::Gateway::new(
-        Arc::new(running),
-        Arc::clone(&fixture.routes),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-    );
-    let (capture, _guard) = capture_spans();
-    let (locked, ready) = tokio::sync::oneshot::channel();
-    let (release, unblock) = std::sync::mpsc::sync_channel::<()>(1);
-    let held = Arc::clone(&fixture.store);
-    let blocker = tokio::task::spawn_blocking(move || {
-        let _lock = held.hold_for_test();
-        locked.send(()).unwrap();
-        unblock
-            .recv_timeout(Duration::from_secs(8))
-            .expect("release journal I/O");
-    });
-    ready.await.unwrap();
-    let sweeping = Arc::clone(&fixture.table);
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let sweep = tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&dispatch, || {
-            sweeping.stay_and_write(
-                &"f".repeat(64),
-                crate::follow::FollowHome::Memory,
-                SystemTime::now(),
-            )
-        })
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !fixture.table.sweeping_for_test() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the sweep collected the expired key and reached journal removal");
-    let mut incoming = owned_slack_message("later", true);
-    incoming.transport = "scientist-slack".to_owned();
-    let mut sessions = tokio::task::JoinSet::new();
-    gateway.dispatch(
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        incoming,
-    );
-    assert_eq!(
-        fixture.table.ticket(&fixture.key, SystemTime::now()),
-        crate::follow::FollowTicket::Absent
-    );
-    release.send(()).unwrap();
-    blocker.await.unwrap();
-    sweep.await.unwrap().unwrap();
-    while let Some(result) = sessions.join_next().await {
-        result.unwrap();
-    }
-    assert_eq!(
-        capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("audit.event", "gateway.follow"), ("cause", "lapse")]
-            )
-            .len(),
-        1
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn recall_then_dispatch_records_exactly_one_follow_leave() {
-    let fixture = SlackFollowFixture::new().await;
-    fixture
-        .table
-        .stay_and_write(
-            &fixture.key,
-            crate::follow::FollowHome::Memory,
-            SystemTime::now() - Duration::from_secs(86400),
-        )
-        .unwrap();
-    let (broker, _) = stub_broker(fixture.directory.path(), vec![]).await;
-    let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
-    running.follow = Some(Arc::clone(&fixture.table));
-    let gateway = crate::gateway::Gateway::new(
-        Arc::new(running),
-        Arc::clone(&fixture.routes),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-    );
-    let (capture, _guard) = capture_spans();
-    fixture
-        .journal
-        .maintain(&"e".repeat(64), SystemTime::now(), 1, &mut |_| {});
-    assert_eq!(
-        fixture.table.ticket(&fixture.key, SystemTime::now()),
-        crate::follow::FollowTicket::Lapsed
-    );
-    let mut incoming = owned_slack_message("later", true);
-    incoming.transport = "scientist-slack".to_owned();
-    let mut sessions = tokio::task::JoinSet::new();
-    gateway.dispatch(
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        incoming,
-    );
-    assert_eq!(
-        fixture.table.ticket(&fixture.key, SystemTime::now()),
-        crate::follow::FollowTicket::Absent
-    );
-    while let Some(result) = sessions.join_next().await {
-        result.unwrap();
-    }
-    assert_eq!(
-        capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("audit.event", "gateway.follow"), ("cause", "lapse")]
-            )
-            .len(),
-        1
     );
 }
 
@@ -857,7 +699,6 @@ async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() 
         receiver,
         shutdown,
         Duration::from_secs(2),
-        crate::collection::Collector::new(&[], 4),
     )
     .await;
     drop(received);

@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
-    settings::{Overrides, Patch, PatchError, PrivateThread, ThreadTurn, ValidatedPatch},
+    settings::{Overrides, Owner, Patch, PatchError, PrivateThread, ThreadTurn, ValidatedPatch},
 };
 
 use super::{DurableStore, StoreError, StoreFailed};
@@ -22,10 +22,10 @@ pub(crate) enum SettingsWriteError {
 impl DurableStore {
     pub(crate) fn settings(
         &self,
-        principal: &PrincipalId,
+        owner: impl Into<Owner>,
         agent: &AgentId,
     ) -> Result<Overrides, StoreFailed> {
-        load(&self.connection.lock(), principal, agent).map_err(|error| {
+        load(&self.connection.lock(), &owner.into(), agent).map_err(|error| {
             self.failed(error);
             StoreFailed
         })
@@ -42,7 +42,9 @@ impl DurableStore {
         }
         let connection = self.connection.lock();
         let settings = match thread.turn {
-            ThreadTurn::Opening(_) | ThreadTurn::Reply => load(&connection, principal, agent),
+            ThreadTurn::Opening(_) | ThreadTurn::Reply => {
+                load(&connection, &principal.into(), agent)
+            }
             ThreadTurn::Background => Ok(Overrides::default()),
         };
         let result = settings.and_then(|overrides| {
@@ -76,32 +78,33 @@ impl DurableStore {
 
     pub(crate) fn patch_settings(
         &self,
-        principal: &PrincipalId,
+        owner: impl Into<Owner>,
         agent: &AgentId,
         patch: Patch,
     ) -> Result<Overrides, SettingsWriteError> {
+        let owner = owner.into();
         let preview = patch.preview;
         let patch = patch.validate()?;
         if preview {
             let mut overrides = self
-                .settings(principal, agent)
+                .settings(owner, agent)
                 .map_err(|StoreFailed| SettingsWriteError::Store)?;
             overrides.apply(patch);
             return Ok(overrides);
         }
-        self.commit_settings(principal, agent, patch)
+        self.commit_settings(&owner, agent, patch)
     }
 
     fn commit_settings(
         &self,
-        principal: &PrincipalId,
+        owner: &Owner,
         agent: &AgentId,
         patch: ValidatedPatch,
     ) -> Result<Overrides, SettingsWriteError> {
         if self.fatal.first.lock().is_none() {
             return Err(SettingsWriteError::Store);
         }
-        let result = update(&mut self.connection.lock(), principal, agent, patch);
+        let result = update(&mut self.connection.lock(), owner, agent, patch);
         result.map_err(|error| {
             self.failed(error);
             SettingsWriteError::Store
@@ -109,15 +112,37 @@ impl DurableStore {
     }
 }
 
-fn load(
-    connection: &Connection,
-    principal: &PrincipalId,
-    agent: &AgentId,
-) -> Result<Overrides, StoreError> {
+struct Statements {
+    load: &'static str,
+    delete: &'static str,
+    save: &'static str,
+}
+
+impl Statements {
+    const fn of(owner: &Owner) -> Self {
+        match owner {
+            Owner::Person(_) => Self {
+                load: "SELECT overrides FROM personal_settings WHERE principal = ?1 AND agent = ?2",
+                delete: "DELETE FROM personal_settings WHERE principal = ?1 AND agent = ?2",
+                save:
+                    "INSERT INTO personal_settings (principal, agent, overrides) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (principal, agent) DO UPDATE SET overrides = excluded.overrides",
+            },
+            Owner::Room(_) => Self {
+                load: "SELECT overrides FROM room_settings WHERE room = ?1 AND agent = ?2",
+                delete: "DELETE FROM room_settings WHERE room = ?1 AND agent = ?2",
+                save: "INSERT INTO room_settings (room, agent, overrides) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (room, agent) DO UPDATE SET overrides = excluded.overrides",
+            },
+        }
+    }
+}
+
+fn load(connection: &Connection, owner: &Owner, agent: &AgentId) -> Result<Overrides, StoreError> {
     let stored: Option<String> = connection
         .query_row(
-            "SELECT overrides FROM personal_settings WHERE principal = ?1 AND agent = ?2",
-            params![principal.as_str(), agent.as_str()],
+            Statements::of(owner).load,
+            params![owner.key(), agent.as_str()],
             |row| row.get(0),
         )
         .optional()?;
@@ -132,20 +157,20 @@ fn load(
 
 fn update(
     connection: &mut Connection,
-    principal: &PrincipalId,
+    owner: &Owner,
     agent: &AgentId,
     patch: ValidatedPatch,
 ) -> Result<Overrides, StoreError> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(StoreError::from)?;
-    let mut overrides = load(&transaction, principal, agent)?;
+    let mut overrides = load(&transaction, owner, agent)?;
     overrides.apply(patch);
     if overrides.as_value().is_empty() {
         transaction
             .execute(
-                "DELETE FROM personal_settings WHERE principal = ?1 AND agent = ?2",
-                params![principal.as_str(), agent.as_str()],
+                Statements::of(owner).delete,
+                params![owner.key(), agent.as_str()],
             )
             .map_err(StoreError::from)?;
     } else {
@@ -154,9 +179,8 @@ fn update(
             .map_err(StoreError::from)?;
         transaction
             .execute(
-                "INSERT INTO personal_settings (principal, agent, overrides) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (principal, agent) DO UPDATE SET overrides = excluded.overrides",
-                params![principal.as_str(), agent.as_str(), value],
+                Statements::of(owner).save,
+                params![owner.key(), agent.as_str(), value],
             )
             .map_err(StoreError::from)?;
     }
@@ -175,15 +199,12 @@ mod tests {
 
     #[test]
     fn a_failed_thread_pin_stops_the_turn_and_reports_the_store_error() {
-        use crate::store::{DurableSettings, LegacyInputs, SyncMode};
+        use crate::store::{DurableSettings, SyncMode};
         let directory = tempfile::tempdir().unwrap();
-        let mut acquired = DurableStore::acquire(
-            &DurableSettings {
-                path: directory.path().join("state.sqlite"),
-                sync: SyncMode::Normal,
-            },
-            &LegacyInputs::default(),
-        )
+        let mut acquired = DurableStore::acquire(&DurableSettings {
+            path: directory.path().join("state.sqlite"),
+            sync: SyncMode::Normal,
+        })
         .unwrap();
         let thread = PrivateThread {
             stem: "reviewer/thread".to_owned(),
@@ -236,7 +257,7 @@ mod tests {
         assert_eq!(prior, "preserved");
 
         let alice = "alice".parse::<PrincipalId>().unwrap();
-        let bob = "bob".parse().unwrap();
+        let bob = "bob".parse::<PrincipalId>().unwrap();
         let agent = "reviewer".parse::<AgentId>().unwrap();
         db.execute(
             "INSERT INTO personal_settings VALUES (?1, ?2, ?3)",
@@ -245,10 +266,15 @@ mod tests {
         .unwrap();
         let set: Patch =
             serde_json::from_value(json!({"set": {"progressDetail": "detailed"}})).unwrap();
-        let updated = update(&mut db, &alice, &agent, set.validate().unwrap()).unwrap();
+        let updated = update(&mut db, &(&alice).into(), &agent, set.validate().unwrap()).unwrap();
         assert_eq!(updated.progress_detail(), Some(ProgressDetail::Detailed));
         assert_eq!(updated.as_value()["retired"], true);
-        assert!(load(&db, &bob, &agent).unwrap().as_value().is_empty());
+        assert!(
+            load(&db, &(&bob).into(), &agent)
+                .unwrap()
+                .as_value()
+                .is_empty()
+        );
 
         let invalid: Patch = serde_json::from_value(
             json!({"set": {"progressDetail": "off"}, "reset": ["progressDetail"]}),
@@ -259,18 +285,67 @@ mod tests {
             Err(PatchError::SetAndReset(names)) if names == ["progressDetail"]
         ));
         assert_eq!(
-            load(&db, &alice, &agent).unwrap().progress_detail(),
+            load(&db, &(&alice).into(), &agent)
+                .unwrap()
+                .progress_detail(),
             Some(ProgressDetail::Detailed)
         );
         let reset: Patch = serde_json::from_value(json!({"reset": ["progressDetail"]})).unwrap();
-        let reset = update(&mut db, &alice, &agent, reset.validate().unwrap()).unwrap();
+        let reset = update(&mut db, &(&alice).into(), &agent, reset.validate().unwrap()).unwrap();
         assert_eq!(reset.progress_detail(), None);
         assert_eq!(reset.as_value()["retired"], true);
     }
 
     #[test]
+    fn a_rooms_choice_arrives_with_its_own_step_and_leaves_a_persons_as_it_was() {
+        use crate::store::{DurableSettings, SyncMode, testing::acquire_with};
+        use dekopon_broker_protocol::{Conversation, ConversationKind};
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: SyncMode::Normal,
+        };
+        let open = |steps| acquire_with(&settings, steps);
+        let alice = "alice".parse::<PrincipalId>().unwrap();
+        let agent = "reviewer".parse::<AgentId>().unwrap();
+        let choose = |detail: &str| -> Patch {
+            serde_json::from_value(json!({"set": {"progressDetail": detail}})).unwrap()
+        };
+        let room = |thread: Option<&str>| {
+            let conversation = Conversation {
+                kind: ConversationKind::Channel,
+                container: None,
+                id: "c0123abc".to_owned(),
+                thread: thread.map(str::to_owned),
+            };
+            Owner::of("team-chat", &conversation, Some(&alice)).unwrap()
+        };
+        let before = open(&STEPS[..6]).unwrap();
+        before
+            .store
+            .patch_settings(&alice, &agent, choose("off"))
+            .unwrap();
+        drop(before);
+        let upgraded = open(STEPS).unwrap();
+        upgraded
+            .store
+            .patch_settings(room(Some("1700000000.000001")), &agent, choose("detailed"))
+            .unwrap();
+        drop(upgraded);
+
+        let restarted = open(STEPS).unwrap();
+        let saved = |owner: Owner| {
+            let saved = restarted.store.settings(owner, &agent).unwrap();
+            saved.progress_detail()
+        };
+        assert_eq!(saved((&alice).into()), Some(ProgressDetail::Off));
+        assert_eq!(saved(room(None)), Some(ProgressDetail::Detailed));
+    }
+
+    #[test]
     fn restarting_with_an_invalid_override_restores_the_authored_default() {
-        use super::super::{DurableSettings, LegacyInputs, SyncMode};
+        use super::super::{DurableSettings, SyncMode};
         use crate::settings::Defaults;
 
         let directory = tempfile::tempdir().unwrap();
@@ -281,7 +356,7 @@ mod tests {
         let owner = "alice".parse::<PrincipalId>().unwrap();
         let agent = "reviewer".parse::<AgentId>().unwrap();
         {
-            let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
+            let acquired = DurableStore::acquire(&settings).unwrap();
             acquired
                 .store
                 .connection
@@ -297,7 +372,7 @@ mod tests {
                 .unwrap();
         }
 
-        let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
+        let acquired = DurableStore::acquire(&settings).unwrap();
         let saved = acquired.store.settings(&owner, &agent).unwrap();
         let view = json!(saved.view(Defaults {
             progress_detail: ProgressDetail::Plain,
@@ -315,17 +390,14 @@ mod tests {
 
     #[test]
     fn concurrent_patches_for_two_owners_keep_separate_values() {
-        use super::super::{DurableSettings, LegacyInputs, SyncMode};
+        use super::super::{DurableSettings, SyncMode};
         use std::{sync::Barrier, thread};
 
         let directory = tempfile::tempdir().unwrap();
-        let acquired = DurableStore::acquire(
-            &DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: SyncMode::Normal,
-            },
-            &LegacyInputs::default(),
-        )
+        let acquired = DurableStore::acquire(&DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: SyncMode::Normal,
+        })
         .unwrap();
         let store = &acquired.store;
         let agent = "reviewer".parse::<AgentId>().unwrap();
@@ -371,13 +443,10 @@ mod tests {
         }
 
         let directory = tempfile::tempdir().unwrap();
-        let acquired = DurableStore::acquire(
-            &super::super::DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: super::super::SyncMode::Normal,
-            },
-            &super::super::LegacyInputs::default(),
-        )
+        let acquired = DurableStore::acquire(&super::super::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: super::super::SyncMode::Normal,
+        })
         .unwrap();
         let owner = "alice".parse::<PrincipalId>().unwrap();
         let agent = "reviewer".parse::<AgentId>().unwrap();
@@ -407,7 +476,7 @@ mod tests {
                 scope.spawn(move || {
                     let patch = ValidatedPatch::fixture(values);
                     start.wait();
-                    store.commit_settings(owner, agent, patch).unwrap();
+                    store.commit_settings(&owner.into(), agent, patch).unwrap();
                 });
             }
         });

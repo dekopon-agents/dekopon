@@ -56,7 +56,7 @@ impl Construct {
 
 pub(super) struct Nested<'p, 'a> {
     parser: &'p mut Parser<'a>,
-    saved: Depth,
+    saved: Depth<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -234,13 +234,13 @@ impl Nested<'_, '_> {
     }
 }
 
-pub(super) struct ArithmeticGroup<'p> {
-    parser: &'p mut ArithParser,
-    saved: Depth,
+pub(super) struct ArithmeticGroup<'p, 'd> {
+    parser: &'p mut ArithParser<'d>,
+    saved: Depth<'d>,
 }
 
-impl ArithParser {
-    pub(super) fn group(&mut self) -> Result<ArithmeticGroup<'_>, ParseError> {
+impl<'d> ArithParser<'d> {
+    pub(super) fn group(&mut self) -> Result<ArithmeticGroup<'_, 'd>, ParseError> {
         let saved = self.depth;
         self.depth = saved.arithmetic_group(self.line)?;
         Ok(ArithmeticGroup {
@@ -250,18 +250,18 @@ impl ArithParser {
     }
 }
 
-impl Deref for ArithmeticGroup<'_> {
-    type Target = ArithParser;
+impl<'d> Deref for ArithmeticGroup<'_, 'd> {
+    type Target = ArithParser<'d>;
     fn deref(&self) -> &Self::Target {
         self.parser
     }
 }
-impl DerefMut for ArithmeticGroup<'_> {
+impl DerefMut for ArithmeticGroup<'_, '_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.parser
     }
 }
-impl Drop for ArithmeticGroup<'_> {
+impl Drop for ArithmeticGroup<'_, '_> {
     fn drop(&mut self) {
         self.parser.depth = self.saved;
     }

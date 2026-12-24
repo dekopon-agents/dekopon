@@ -1,7 +1,10 @@
+use crate::receipt::ReadReceipt;
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
+use dekopon_process::{JobId, SubagentId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    num::NonZeroU32,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,9 +40,16 @@ pub enum Lands {
     Rides,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnswerBy {
+    Message,
+    FinalAnswer,
+}
+
 #[derive(Eq, PartialEq)]
 pub enum Speaker {
-    ParentAgent,
+    ParentAgent(AnswerBy),
+    Subagent(SubagentId),
     Person(Subject),
     PreviewOf(Subject),
 }
@@ -53,7 +63,16 @@ pub enum Words {
 impl Speaker {
     pub fn render(&self, text: &str) -> String {
         match self {
-            Self::ParentAgent => format!("[message from your parent agent]\n{text}"),
+            Self::ParentAgent(AnswerBy::Message) => format!(
+                "[message from your parent agent; answer with `dekopon agent message 0 \"...\"`]\n{text}"
+            ),
+            Self::ParentAgent(AnswerBy::FinalAnswer) => {
+                format!("[message from your parent agent]\n{text}")
+            }
+            Self::Subagent(id) => format!(
+                "[message from your subagent in job {}; answer with `dekopon agent message {id} \"...\"`]\n{text}",
+                id.job()
+            ),
             Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
             Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
         }
@@ -68,6 +87,9 @@ impl Words {
             Self::Fact(Fact::Opening(note)) => Some(note.render()),
             Self::Fact(Fact::Joined(capabilities)) => Some(joined(capabilities)),
             Self::Fact(Fact::Unread(mail)) => Some(mail.render()),
+            Self::Fact(Fact::Unanswered) => Some(
+                "[gateway: nobody answered your question; put it in your final answer]".to_owned(),
+            ),
             // GitHub facts are rendered after coalescing, inside the session span, and landed mail
             // when the turn takes it, so the notice never lists mail the turn has since read.
             Self::Fact(Fact::GithubBatch | Fact::MailLanded) => None,
@@ -80,6 +102,7 @@ pub enum Fact {
     GithubBatch,
     MailLanded,
     Unread(UnreadMail),
+    Unanswered,
     Joined(Vec<crate::meta::EffectiveCapabilityView>),
 }
 
@@ -165,12 +188,68 @@ impl UnreadMail {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub enum PreviousTurn {
     TimedOut,
     Stopped { reason: String },
+    StoppedPartway { rest: bool, reason: String },
     Refused { rest: bool, said: String },
     Unconfirmed { rest: bool, said: String },
+    UndeliveredFiles(UndeliveredFiles),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndeliveredFiles {
+    pub failed: Vec<String>,
+    pub unconfirmed: Vec<String>,
+}
+
+impl UndeliveredFiles {
+    pub fn is_empty(&self) -> bool {
+        self.failed.is_empty() && self.unconfirmed.is_empty()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        for (kept, files) in [
+            (&mut self.failed, other.failed),
+            (&mut self.unconfirmed, other.unconfirmed),
+        ] {
+            for file in files {
+                if !kept.contains(&file) {
+                    kept.push(file);
+                }
+            }
+        }
+    }
+
+    fn render(self) -> String {
+        let shown = |files: &[String]| {
+            const SHOWN: usize = 10;
+            let more = match files.len().saturating_sub(SHOWN) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!("{}{more}", files[..files.len().min(SHOWN)].join(", "))
+        };
+        let failed = (!self.failed.is_empty()).then(|| {
+            format!(
+                "[gateway: a previous asset send did not complete: {}. Sent flags remain set; no automatic retry was made.]",
+                shown(&self.failed)
+            )
+        });
+        let unconfirmed = (!self.unconfirmed.is_empty()).then(|| {
+            format!(
+                "[gateway: a previous asset send may not have arrived: {}. The person may already have it; ask before making or sending it again.]",
+                shown(&self.unconfirmed)
+            )
+        });
+        failed
+            .into_iter()
+            .chain(unconfirmed)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 impl PreviousTurn {
@@ -190,6 +269,15 @@ impl PreviousTurn {
         match self {
             Self::TimedOut => stopped("it reached its time limit"),
             Self::Stopped { reason } => stopped(&reason),
+            Self::StoppedPartway { rest: true, reason } => format!(
+                "[gateway: your previous answer was stopped partway: {reason}. The person saw only the part kept above.]"
+            ),
+            Self::StoppedPartway {
+                rest: false,
+                reason,
+            } => format!(
+                "[gateway: your previous answer was stopped before any of it was delivered: {reason}. The person has not seen it.]"
+            ),
             Self::Refused { rest, said } => format!(
                 "[gateway: {} was not delivered ({said}). The person has not seen it.]",
                 answer(rest)
@@ -198,7 +286,30 @@ impl PreviousTurn {
                 "[gateway: {} may not have been delivered ({said}). The person may have seen it.]",
                 answer(rest)
             ),
+            Self::UndeliveredFiles(files) => files.render(),
         }
+    }
+}
+
+pub struct StoppedJob {
+    pub id: JobId,
+    pub script: Option<String>,
+}
+
+impl StoppedJob {
+    fn render(&self) -> String {
+        const SHOWN: usize = 120;
+        let Self { id, script } = self;
+        let Some(script) = script else {
+            return format!("job {id}");
+        };
+        let cut = if script.chars().nth(SHOWN).is_some() {
+            "…"
+        } else {
+            ""
+        };
+        let shown: String = script.chars().take(SHOWN).collect();
+        format!("job {id} ({shown:?}{cut})")
     }
 }
 
@@ -214,9 +325,12 @@ pub enum Opening {
     },
     Switched(String),
     Previous(PreviousTurn),
-    AssetSendFailed(Vec<String>),
+    JobsStopped(Vec<StoppedJob>),
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
+    MailWaiting {
+        unread: NonZeroU32,
+    },
 }
 
 impl Arrival for Opening {
@@ -257,19 +371,27 @@ impl Opening {
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
-            Self::AssetSendFailed(files) => {
+            Self::JobsStopped(jobs) => {
                 const SHOWN: usize = 10;
-                let more = match files.len().saturating_sub(SHOWN) {
+                let more = match jobs.len().saturating_sub(SHOWN) {
                     0 => String::new(),
                     more => format!(" and {more} more"),
                 };
-                let shown = files[..files.len().min(SHOWN)].join(", ");
+                let shown = jobs
+                    .iter()
+                    .take(SHOWN)
+                    .map(StoppedJob::render)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 format!(
-                    "[gateway: a previous asset send did not complete: {shown}{more}. Sent flags remain set; no automatic retry was made.]"
+                    "[gateway: the person stopped {shown}{more}. A stopped job doesn't report back, and what it already did was not undone.]"
                 )
             }
             Self::Memory(notice) => notice.into_text(),
             Self::Reply(instruction) => instruction.to_owned(),
+            Self::MailWaiting { unread } => {
+                format!("[gateway: {unread} unread mail; see `mail list`]")
+            }
         }
     }
 }
@@ -315,10 +437,18 @@ pub fn companion(input: impl Arrival) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Expects {
+    Nothing,
+    Reply,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[must_use]
 pub struct Shown {
     pub(crate) text: String,
+    pub(crate) expects: Expects,
+    pub(crate) receipt: Option<ReadReceipt>,
 }
 
 impl Shown {
@@ -327,7 +457,20 @@ impl Shown {
     pub fn new(text: String) -> Self {
         Self {
             text: Self::bounded(text),
+            expects: Expects::Nothing,
+            receipt: None,
         }
+    }
+
+    pub fn expecting_reply(text: String) -> Self {
+        Self {
+            expects: Expects::Reply,
+            ..Self::new(text)
+        }
+    }
+
+    pub fn with_receipt(self, receipt: Option<ReadReceipt>) -> Self {
+        Self { receipt, ..self }
     }
 
     fn bounded(mut text: String) -> String {

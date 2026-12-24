@@ -1,5 +1,5 @@
 use super::*;
-use dekopon_agent::arrival::{Fact, Speaker, Words};
+use dekopon_agent::arrival::{AnswerBy, Fact, Speaker, Words};
 
 #[derive(Clone, Copy, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(from = "bool")]
@@ -23,6 +23,7 @@ pub(crate) struct FromParent {
     pub(crate) who: RunsAs,
     pub(crate) text: String,
     pub(crate) when: When,
+    pub(crate) answers: AnswerBy,
 }
 
 impl Arrival for FromParent {
@@ -35,7 +36,40 @@ impl Arrival for FromParent {
 
     fn words(self) -> Words {
         Words::Said {
-            by: Speaker::ParentAgent,
+            by: Speaker::ParentAgent(self.answers),
+            text: self.text,
+        }
+    }
+}
+
+pub(crate) struct Unanswered {
+    pub(crate) who: RunsAs,
+}
+
+impl Arrival for Unanswered {
+    fn lands(&self) -> Lands {
+        Lands::NextStep(self.who.clone())
+    }
+
+    fn words(self) -> Words {
+        Words::Fact(Fact::Unanswered)
+    }
+}
+
+struct FromSubagent {
+    who: RunsAs,
+    asker: dekopon_process::SubagentId,
+    text: String,
+}
+
+impl Arrival for FromSubagent {
+    fn lands(&self) -> Lands {
+        Lands::NextStep(self.who.clone())
+    }
+
+    fn words(self) -> Words {
+        Words::Said {
+            by: Speaker::Subagent(self.asker),
             text: self.text,
         }
     }
@@ -97,7 +131,7 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         .as_secs();
     let text = bound_inbound(&format!(
         "[gateway: Slack added a link preview to {target}, +{seconds}s]\n{}",
-        Speaker::PreviewOf(by).render(&late.text)
+        Speaker::PreviewOf(by.clone()).render(&late.text)
     ));
     let registered =
         steers
@@ -117,6 +151,7 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         0,
     );
     steers.raw_texts.lock().push(TakenSteer::Person {
+        by,
         room_text: None,
         text: late.text,
         arrived: registered.arrived,
@@ -196,6 +231,7 @@ pub(super) struct Plan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum JobOrigin {
     Live {
+        asked_at: tokio::time::Instant,
         cause: Cause,
         participation: TurnParticipation,
     },
@@ -205,6 +241,7 @@ pub(crate) enum JobOrigin {
 impl JobOrigin {
     pub(crate) fn live(route: &BoundRoute, message: &InboundMessage) -> Self {
         Self::Live {
+            asked_at: message.asked_at(),
             cause: cause(route, message),
             participation: TurnParticipation::of(message),
         }
@@ -219,8 +256,12 @@ pub(crate) enum TurnParticipation {
 }
 
 impl TurnParticipation {
-    pub(super) fn of(message: &InboundMessage) -> Self {
+    pub(crate) fn of(message: &InboundMessage) -> Self {
         if let MessageId::Job {
+            origin: JobOrigin::Live { participation, .. },
+            ..
+        }
+        | MessageId::Subagent {
             origin: JobOrigin::Live { participation, .. },
             ..
         } = &message.message_id
@@ -246,11 +287,19 @@ fn cause(route: &BoundRoute, message: &InboundMessage) -> Cause {
         MessageId::Job {
             origin: JobOrigin::Live { cause, .. },
             ..
+        }
+        | MessageId::Subagent {
+            origin: JobOrigin::Live { cause, .. },
+            ..
         } => cause.clone(),
         MessageId::Native(_)
         | MessageId::QuestionAnswer(_)
         | MessageId::Wake { .. }
         | MessageId::Job {
+            origin: JobOrigin::Restored,
+            ..
+        }
+        | MessageId::Subagent {
             origin: JobOrigin::Restored,
             ..
         } => Cause::Asked,
@@ -280,25 +329,23 @@ impl Plan {
         Self { lands, voice }
     }
 
-    pub(super) fn request(
-        route: &BoundRoute,
-        message: &mut InboundMessage,
-        receipts: &Dispositions,
-    ) -> Self {
+    pub(super) fn request(route: &BoundRoute, message: &mut InboundMessage) -> Self {
         let mut who = runs_as(route, message);
         let text = std::mem::take(&mut message.text);
         match &message.message_id {
             MessageId::Github(_) => Self::of(Delivery { who }, &mut message.text),
             MessageId::Job { agent, origin, .. } => {
                 who.agent = agent.clone();
-                if let JobOrigin::Live { .. } = origin
-                    && receipts.deliveries.is_empty()
-                    && !message.slack_private_follow
-                {
+                if let JobOrigin::Live { .. } = origin {
                     Self::of(JobFinished { who, text }, &mut message.text)
                 } else {
                     Self::of(Separate { who, text }, &mut message.text)
                 }
+            }
+            MessageId::Subagent { agent, asker, .. } => {
+                who.agent = agent.clone();
+                let asker = *asker;
+                Self::of(FromSubagent { who, asker, text }, &mut message.text)
             }
             MessageId::Wake { .. } | MessageId::QuestionAnswer(_) => {
                 Self::of(Separate { who, text }, &mut message.text)
@@ -354,11 +401,51 @@ impl Plan {
     pub(super) fn speaker(&self) -> Option<&Subject> {
         match &self.voice {
             Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
-            Voice::Said(Speaker::ParentAgent) | Voice::Result | Voice::Fact | Voice::Mail => None,
+            Voice::Said(Speaker::ParentAgent(_) | Speaker::Subagent(_))
+            | Voice::Result
+            | Voice::Fact
+            | Voice::Mail => None,
         }
     }
 
-    pub(super) fn take(self, mut message: InboundMessage) -> Queued {
+    // Its answer goes out as the turn's lead, who can message only their own jobs.
+    pub(super) fn needs_its_lead(&self) -> bool {
+        match &self.voice {
+            Voice::Said(Speaker::Subagent(_)) => true,
+            Voice::Said(Speaker::Person(_) | Speaker::PreviewOf(_) | Speaker::ParentAgent(_))
+            | Voice::Result
+            | Voice::Fact
+            | Voice::Mail => false,
+        }
+    }
+
+    pub(super) fn asks_for(&self) -> Option<&Subject> {
+        match &self.voice {
+            Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
+            Voice::Said(Speaker::Subagent(_)) => self.starts().map(|who| &who.person),
+            Voice::Said(Speaker::ParentAgent(_)) | Voice::Result | Voice::Fact | Voice::Mail => {
+                None
+            }
+        }
+    }
+
+    pub(super) fn open(&self, message: &mut InboundMessage) {
+        match &self.voice {
+            Voice::Said(by @ (Speaker::ParentAgent(_) | Speaker::Subagent(_))) => {
+                message.text = by.render(&message.text);
+            }
+            Voice::Said(Speaker::Person(_) | Speaker::PreviewOf(_))
+            | Voice::Result
+            | Voice::Fact
+            | Voice::Mail => {}
+        }
+    }
+
+    pub(super) fn take(
+        self,
+        mut message: InboundMessage,
+        deliveries: Vec<crate::wake::DeliveryTicket>,
+    ) -> Queued {
         match self.voice {
             Voice::Said(Speaker::Person(ref by)) if self.post() && by == message.subject.name() => {
                 Queued::Request(message)
@@ -368,7 +455,7 @@ impl Plan {
                 message.text = by.render(&message.text);
                 Queued::Speech(message)
             }
-            Voice::Result | Voice::Fact => Queued::Notice(message),
+            Voice::Result | Voice::Fact => Queued::Notice(message, deliveries),
             Voice::Mail => Queued::Mail,
         }
     }
@@ -382,12 +469,14 @@ pub(super) fn merge(tail: &mut FollowUp, message: &InboundMessage) -> bool {
             | MessageId::Follow(..)
             | MessageId::QuestionAnswer(_)
             | MessageId::Wake { .. }
+            | MessageId::Subagent { .. }
             | MessageId::Job { .. } => false,
         },
         MessageId::Native(_)
         | MessageId::Follow(..)
         | MessageId::QuestionAnswer(_)
         | MessageId::Wake { .. }
+        | MessageId::Subagent { .. }
         | MessageId::Job { .. } => false,
     }
 }
@@ -395,7 +484,7 @@ pub(super) fn merge(tail: &mut FollowUp, message: &InboundMessage) -> bool {
 pub(super) fn resolves(queued: &FollowUp, route: &BoundRoute) -> bool {
     match &queued.message.message_id {
         MessageId::QuestionAnswer(_) | MessageId::Wake { .. } => route.agent == queued.route.agent,
-        MessageId::Job { agent, .. } => route.agent == *agent,
+        MessageId::Job { agent, .. } | MessageId::Subagent { agent, .. } => route.agent == *agent,
         MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
     }
 }
@@ -406,14 +495,14 @@ impl SessionGate {
             return Err(late);
         };
         let mut entries = self.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = entries.get_mut(&admission_key(&late)) else {
+        let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&admission_key(&late)) else {
             return Err(late);
         };
         let waiting = mailbox.line.iter().enumerate().find(|(_, entry)| {
             entry.plan.post()
                 && entry.message.message_id.native_id() == Some(id)
                 && entry.message.subject == late.subject
-                && same_native_conversation(&entry.message.conversation, &late.conversation)
+                && same_conversation(&entry.message.conversation, &late.conversation)
         });
         let (after, route, who) = if let Some((index, post)) = waiting
             && let Some(who) = post.plan.starts()
@@ -473,7 +562,7 @@ mod tests {
         let mut other = crate::tests::owned_slack_message("overheard", false);
         {
             let mut entries = gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&key) else {
                 panic!("active")
             };
             mailbox
@@ -508,7 +597,7 @@ mod tests {
         };
         let ride = |target| {
             let mut entries = gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.get_mut(&key) else {
+            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&key) else {
                 panic!("active")
             };
             mailbox.ride(
@@ -526,10 +615,12 @@ mod tests {
         for id in [1, 2] {
             let mut receipt = message(&format!("output {id}"));
             receipt.message_id = MessageId::Job {
+                withdrawn: dekopon_process::CancelSignal::never(),
                 origin: crate::session::JobOrigin::live(&route, &receipt),
                 receipt: None,
                 id: dekopon_process::JobId::new(id),
                 agent: route.agent.clone(),
+                ended: SystemTime::now(),
             };
             assert!(matches!(admit(receipt), Admit::Steered));
         }

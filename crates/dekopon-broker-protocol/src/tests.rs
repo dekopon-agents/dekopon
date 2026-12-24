@@ -1,27 +1,23 @@
 use std::time::Duration;
 
-use dekopon_capability::DecisionReference;
 use dekopon_core::{CapabilityId, InvocationId, SecretUseProposal};
 use serde_json::json;
 use tokio::io::{AsyncWriteExt as _, duplex};
 
 use super::{
-    Attestation, BrokerRequest, ChatScopeClaim, ChatTransportKind, CommandRunOutcome,
+    Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
     ComponentFailure, Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
-    ConversationMatchProblem, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, FrameLimits,
-    InvocationOutcome, InvocationRequest, InvocationResult, PROTOCOL_VERSION, ProtocolError,
-    ProtocolVersion, ProviderFailureDetail, RequestEnvelope, ResponseEnvelope, RetiredWorkspace,
-    RouteKind, TraceParent, TraceParentError, Trigger, read_frame, write_frame,
+    ConversationMatchProblem, DeliveryIdentity, FrameLimits, InvocationOutcome, InvocationRequest,
+    InvocationResult, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, ProviderFailureDetail,
+    RequestEnvelope, ResponseEnvelope, RetiredWorkspace, RouteKind, RunOutcome, TraceParent,
+    TraceParentError, Trigger, read_frame, write_frame,
 };
 
 #[tokio::test]
 async fn generation_frames_are_versioned_bounded_and_carry_no_authority() {
-    let digest = "a".repeat(64);
     let frame = RequestEnvelope {
         api_version: ProtocolVersion::V1Alpha3,
-        request: BrokerRequest::PrepareGeneration {
-            digest: digest.clone(),
-        },
+        request: BrokerRequest::ObserveGeneration,
     };
     let bytes = serde_json::to_vec(&frame).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -29,26 +25,19 @@ async fn generation_frames_are_versioned_bounded_and_carry_no_authority() {
         value,
         json!({
             "apiVersion": "dekopon.dev/broker/v1alpha3",
-            "request": {"operation": "prepareGeneration", "digest": digest}
+            "request": {"operation": "observeGeneration"}
         })
     );
-    for invalid in [
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration"}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration", "digest": null}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "activateGeneration", "digest": digest}}),
-        json!({"apiVersion": "dekopon.dev/broker/v1alpha3", "request": {"operation": "prepareGeneration", "digest": digest, "grant": "sentinel-authority"}}),
-    ] {
-        assert!(serde_json::from_value::<RequestEnvelope>(invalid).is_err());
+    for retired in ["prepareGeneration", "commitGeneration", "abortGeneration"] {
+        assert!(
+            serde_json::from_value::<RequestEnvelope>(json!({
+                "apiVersion": "dekopon.dev/broker/v1alpha3",
+                "request": {"operation": retired, "digest": "a".repeat(64)}
+            }))
+            .is_err(),
+            "{retired}"
+        );
     }
-    let malformed: RequestEnvelope = serde_json::from_value(json!({
-        "apiVersion": "dekopon.dev/broker/v1alpha3",
-        "request": {"operation": "commitGeneration", "digest": "ABC"}
-    }))
-    .unwrap();
-    assert!(matches!(
-        malformed.request.validate(),
-        Err(ProtocolError::InvalidGenerationDigest)
-    ));
     let (mut writer, _reader) = duplex(256);
     let tiny = FrameLimits {
         max_frame_bytes: 16,
@@ -366,6 +355,43 @@ async fn in_bound_prefix_that_over_promises_fails_instead_of_decoding_a_short_fr
         matches!(&error, ProtocolError::Io { source } if source.kind() == std::io::ErrorKind::UnexpectedEof),
         "expected an unexpected-EOF failure, got {error}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_descriptor_waits_for_room_when_its_reader_is_behind() {
+    use std::os::fd::AsFd as _;
+    use tokio::io::AsyncReadExt as _;
+
+    let (full, _reader) = tokio::net::UnixStream::pair().expect("socketpair");
+    let mut capacity = 0;
+    while full.try_write(&[0]).is_ok() {
+        capacity += 1;
+    }
+    for room in [1, 8, 15, 16, 32] {
+        let (writer, reader) = tokio::net::UnixStream::pair().expect("socketpair");
+        let backlog = capacity - room;
+        for _ in 0..backlog {
+            writer.try_write(&[0]).expect("a backlog that leaves room");
+        }
+        let mut reader = super::DescriptorStream::new(reader);
+        let sent = writer.as_fd().try_clone_to_owned().expect("a descriptor");
+        let mut writer = super::DescriptorStream::new(writer);
+        let descriptors = [sent.as_fd()];
+        let write = writer.write_frame(&"frame", &descriptors, FrameLimits::default());
+        let read = async {
+            tokio::task::yield_now().await;
+            reader
+                .read_exact(&mut vec![0; backlog])
+                .await
+                .expect("read the backlog");
+            reader.read_frame::<String>(FrameLimits::default()).await
+        };
+        let (written, read) = tokio::join!(write, read);
+        written.unwrap_or_else(|error| panic!("{room} bytes free: {error:?}"));
+        let (frame, received) = read.expect("read the frame");
+        assert_eq!((frame.as_str(), received.len()), ("frame", 1));
+    }
 }
 
 #[cfg(unix)]
@@ -857,7 +883,7 @@ fn protocol_version_constant_wire_form_and_display_agree() {
 }
 
 #[test]
-fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
+fn chat_scope_and_attestation_debug_are_fully_redacted_and_bounded() {
     let scope = scope();
     let session = Attestation::for_chat(
         dekopon_core::AttestedSubject::one(
@@ -868,28 +894,15 @@ fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
         scope.clone(),
     );
     let attestation = session.bound_to("invoke-chat".parse().expect("invocation"));
-    let turn = DeliveredTurnRequest {
-        id: "invoke-chat".parse().expect("invocation"),
-        trace_parent: SAMPLE_TRACE_PARENT
-            .parse()
-            .expect("valid traceparent fixture"),
-        delivery: DeliveryIdentity::Slack {
-            channel: "c0123abc".to_owned(),
-            timestamp: "1712345678.000100".to_owned(),
-        },
-        user: "private user sentinel".to_owned(),
-        assistant: DeliveredAnswer("private assistant sentinel".to_owned()),
-    };
-    assert!(scope.is_bounded() && turn.is_bounded());
+    assert!(scope.is_bounded());
     for rendered in [
         format!("{scope:?}"),
         format!("{:?}", scope.conversation),
         format!("{session:?}"),
         format!("{attestation:?}"),
-        format!("{turn:?}"),
     ] {
         assert_eq!(rendered.matches("[REDACTED]").count(), 1);
-        for sentinel in ["c0123abc", "u9xyz", "reviewer", "private"] {
+        for sentinel in ["c0123abc", "u9xyz", "reviewer"] {
             assert!(!rendered.contains(sentinel));
         }
     }
@@ -907,12 +920,6 @@ fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
         ..scope
     };
     assert!(!oversized.is_bounded());
-    let oversized_turn = DeliveredTurnRequest {
-        user: "x".repeat(64 * 1024),
-        assistant: DeliveredAnswer("y".to_owned()),
-        ..turn
-    };
-    assert!(!oversized_turn.is_bounded());
 }
 
 #[test]
@@ -1575,331 +1582,37 @@ fn a_selector_matches_kind_container_and_id_and_a_channel_carries_its_threads() 
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "one long test scenario")]
-fn delivery_identities_are_typed_canonical_and_bound_to_scope() {
-    assert_eq!(ChatTransportKind::Fauxlack.to_string(), "fauxlack");
-    assert_eq!(
-        serde_json::to_value(ChatTransportKind::Fauxlack).unwrap(),
-        json!("fauxlack")
-    );
-    assert_eq!(
-        serde_json::from_value::<ChatTransportKind>(json!("fauxlack")).unwrap(),
-        ChatTransportKind::Fauxlack
-    );
-    let fauxlack = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "chat".parse().unwrap(),
-        kind: ChatTransportKind::Fauxlack,
-        conversation: conversation(ConversationKind::Channel, Some("acme"), "cteam", Some("m1")),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    let delivery = DeliveryIdentity::Fauxlack {
-        channel: "cteam".into(),
-        message: "m2".into(),
-    };
-    assert!(delivery.is_canonical_for(&fauxlack));
-    let wire = json!({"kind": "fauxlack", "channel": "cteam", "message": "m2"});
-    assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
-    assert_eq!(
-        serde_json::from_value::<DeliveryIdentity>(wire).unwrap(),
-        delivery
-    );
-    for (channel, message) in [
-        ("cother", "m2"),
-        ("cteam", "m0"),
-        ("cteam", "m02"),
-        ("cteam", "2"),
-        ("cteam", "m18446744073709551616"),
-    ] {
-        assert!(
-            !DeliveryIdentity::Fauxlack {
-                channel: channel.into(),
-                message: message.into()
-            }
-            .is_canonical_for(&fauxlack)
-        );
-    }
-    assert!(
-        !DeliveryIdentity::Slack {
-            channel: "cteam".into(),
-            timestamp: "1712345678.000100".into()
-        }
-        .is_canonical_for(&fauxlack)
-    );
-    assert!(!delivery.is_canonical_for(&ChatScopeClaim {
-        level: None,
-        kind: ChatTransportKind::Slack,
-        ..fauxlack
-    }));
-    let slack = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "scientist-slack".parse().expect("transport"),
-        kind: ChatTransportKind::Slack,
-        conversation: conversation(
-            ConversationKind::Channel,
-            Some("t0123abc"),
-            "c0123abc",
-            Some("1712345678.000100"),
-        ),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    assert!(
-        DeliveryIdentity::Slack {
-            channel: "c0123abc".to_owned(),
-            timestamp: "1712345678.000101".to_owned(),
-        }
-        .is_canonical_for(&slack)
-    );
-    for timestamp in ["01712345678.000101", "1712345678.1", "171234567.000101"] {
-        assert!(
-            !DeliveryIdentity::Slack {
-                channel: "c0123abc".to_owned(),
-                timestamp: timestamp.to_owned(),
-            }
-            .is_canonical_for(&slack)
-        );
-    }
-    assert!(
-        !DeliveryIdentity::Discord {
-            channel: "123".to_owned(),
-            message: "456".to_owned(),
-        }
-        .is_canonical_for(&slack)
-    );
-
-    let discord = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "discord".parse().expect("transport"),
-        kind: ChatTransportKind::Discord,
-        conversation: conversation(ConversationKind::Channel, Some("999"), "123", None),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    let discord_thread = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "discord".parse().expect("transport"),
-        kind: ChatTransportKind::Discord,
-        conversation: conversation(ConversationKind::Thread, Some("999"), "123", Some("456")),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    assert!(
-        DeliveryIdentity::Discord {
-            channel: "456".to_owned(),
-            message: "789".to_owned(),
-        }
-        .is_canonical_for(&discord_thread)
-    );
-    assert!(
-        !DeliveryIdentity::Discord {
-            channel: "123".to_owned(),
-            message: "789".to_owned(),
-        }
-        .is_canonical_for(&discord_thread)
-    );
-    for (channel, message) in [("0123", "456"), ("123", "0"), ("123", "0456")] {
-        assert!(
-            !DeliveryIdentity::Discord {
-                channel: channel.to_owned(),
-                message: message.to_owned(),
-            }
-            .is_canonical_for(&discord)
-        );
-    }
-
-    let telegram = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "tg".parse().expect("transport"),
-        kind: ChatTransportKind::Telegram,
-        conversation: conversation(ConversationKind::Thread, None, "-1001", Some("42")),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    assert!(
-        DeliveryIdentity::Telegram {
-            chat: "-1001".to_owned(),
-            topic: Some("42".to_owned()),
-            message: "7".to_owned(),
-        }
-        .is_canonical_for(&telegram)
-    );
-    assert!(
-        !DeliveryIdentity::Telegram {
-            chat: "-1001".to_owned(),
-            topic: None,
-            message: "7".to_owned(),
-        }
-        .is_canonical_for(&telegram)
-    );
-    for (chat, topic, message) in [
-        ("-01001", Some("42"), "7"),
-        ("-1001", Some("042"), "7"),
-        ("-1001", Some("42"), "07"),
-        ("-1001", Some("9223372036854775808"), "7"),
-        ("-1001", Some("42"), "9223372036854775808"),
-    ] {
-        assert!(
-            !DeliveryIdentity::Telegram {
-                chat: chat.to_owned(),
-                topic: topic.map(str::to_owned),
-                message: message.to_owned(),
-            }
-            .is_canonical_for(&telegram)
-        );
-    }
-
-    let telegram_max = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "tg".parse().expect("transport"),
-        kind: ChatTransportKind::Telegram,
-        conversation: conversation(
-            ConversationKind::Thread,
-            None,
-            &i64::MIN.to_string(),
-            Some(&i64::MAX.to_string()),
-        ),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    assert!(
-        DeliveryIdentity::Telegram {
-            chat: i64::MIN.to_string(),
-            topic: Some(i64::MAX.to_string()),
-            message: i64::MAX.to_string(),
-        }
-        .is_canonical_for(&telegram_max),
-        "every Telegram identifier representable by the gateway remains canonical"
-    );
-
-    let whatsapp = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "support-whatsapp".parse().expect("transport"),
-        kind: ChatTransportKind::Whatsapp,
-        conversation: conversation(
-            ConversationKind::DirectMessage,
-            Some("123:456"),
-            "16034700182",
-            None,
-        ),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    let whatsapp_delivery = DeliveryIdentity::Whatsapp {
-        waba: "123".to_owned(),
-        phone_number: "456".to_owned(),
-        message: "wamid.delivery/a+b=".to_owned(),
-    };
-    assert!(whatsapp_delivery.is_canonical_for(&whatsapp));
-    let wire = serde_json::to_value(&whatsapp_delivery).expect("serialize WhatsApp delivery");
-    assert_eq!(
-        serde_json::from_value::<DeliveryIdentity>(wire).expect("deserialize WhatsApp delivery"),
-        whatsapp_delivery
-    );
-    for (waba, phone_number, message) in [
-        ("0123", "456", "wamid.delivery"),
-        ("123", "0456", "wamid.delivery"),
-        ("999", "456", "wamid.delivery"),
-        ("123", "999", "wamid.delivery"),
-        ("123", "456", ""),
-    ] {
-        assert!(
-            !DeliveryIdentity::Whatsapp {
-                waba: waba.to_owned(),
-                phone_number: phone_number.to_owned(),
-                message: message.to_owned(),
-            }
-            .is_canonical_for(&whatsapp)
-        );
-    }
-
-    let local = ChatScopeClaim {
-        level: None,
-        participant: None,
-        github: None,
-        transport: "dev".parse().expect("transport"),
-        kind: ChatTransportKind::Local,
-        conversation: conversation(ConversationKind::DirectMessage, None, "conversation", None),
-        delivery: None,
-        trigger: Trigger::Message,
-    };
-    let local_identity = |boot_nonce: &str, connection, sequence| DeliveryIdentity::Local {
-        transport: "dev".parse().expect("transport"),
-        conversation: "conversation".to_owned(),
-        boot_nonce: boot_nonce.to_owned(),
-        connection,
-        sequence,
-    };
-    assert!(local_identity("0123456789abcdef0123456789abcdef", 1, 1).is_canonical_for(&local));
-    for identity in [
-        local_identity("0123456789abcdef0123456789abcdeg", 1, 1),
-        local_identity("0123456789abcdef0123456789abcdef", 0, 1),
-        local_identity("0123456789abcdef0123456789abcdef", 1, 0),
-    ] {
-        assert!(!identity.is_canonical_for(&local));
-    }
-}
-
-#[test]
-fn delivered_turn_strings_are_rejected_during_deserialization_at_their_field_bound() {
-    let document = serde_json::json!({
-        "id": "turn-bound",
-        "traceParent": "00-0000000000000000000000000000f1c7-00000000000000f1-00",
-        "delivery": {"kind": "fauxlack", "channel": "cteam", "message": "m1"},
-        "user": "question", "assistant": "answer"
-    });
-    assert!(serde_json::from_value::<DeliveredTurnRequest>(document.clone()).is_ok());
-    let mut oversized = document;
-    oversized["user"] = json!("x".repeat(64 * 1024 + 1));
-    assert!(serde_json::from_value::<DeliveredTurnRequest>(oversized).is_err());
+fn claim_strings_are_rejected_during_deserialization_at_their_field_bound() {
     let scope = serde_json::json!({
         "transport": "chat", "kind": "fauxlack", "trigger": "message",
         "conversation": {"kind": "channel", "container": "acme", "id": "cteam", "thread": "m1"}
     });
     assert!(serde_json::from_value::<ChatScopeClaim>(scope.clone()).is_ok());
-    let mut oversized = scope;
+    let mut oversized = scope.clone();
     oversized["conversation"]["id"] = json!("x".repeat(257));
     assert!(serde_json::from_value::<ChatScopeClaim>(oversized).is_err());
-    for field in ["channel", "message"] {
-        let mut delivery = json!({"kind": "fauxlack", "channel": "cteam", "message": "m1"});
-        delivery[field] = json!("x".repeat(257));
-        assert!(serde_json::from_value::<DeliveryIdentity>(delivery).is_err());
-    }
-
-    let delivery = serde_json::json!({
-        "kind": "telegram",
-        "chat": "-1001",
-        "topic": "7".repeat(257),
-        "message": "9"
-    });
-    assert!(serde_json::from_value::<DeliveryIdentity>(delivery).is_err());
-    for (topic, message) in [("9223372036854775808", "9"), ("7", "9223372036854775808")] {
-        assert!(
-            serde_json::from_value::<DeliveryIdentity>(serde_json::json!({
-                "kind": "telegram",
-                "chat": "-1001",
-                "topic": topic,
-                "message": message
-            }))
-            .is_err(),
-            "Telegram max+1 must fail during wire decoding"
+    for (delivery, decodes) in [
+        ("x".repeat(256), true),
+        ("x".repeat(257), false),
+        (String::new(), false),
+    ] {
+        let mut claim = scope.clone();
+        claim["delivery"] = json!(delivery);
+        assert_eq!(
+            serde_json::from_value::<ChatScopeClaim>(claim).is_ok(),
+            decodes,
+            "{} bytes",
+            delivery.len()
         );
     }
+}
+
+#[test]
+fn a_delivery_identity_keeps_the_text_the_service_wrote() {
+    let wire = json!("wamid.delivery/a+b=");
+    let delivery: DeliveryIdentity = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(delivery.as_str(), "wamid.delivery/a+b=");
+    assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
 }
 
 #[cfg(unix)]
@@ -1986,18 +1699,6 @@ mod broker_socket_discovery {
 
 #[test]
 fn every_verb_is_one_operation_whatever_attestation_accompanies_it() {
-    let turn = DeliveredTurnRequest {
-        id: "invoke-chat".parse().expect("valid invocation fixture"),
-        trace_parent: SAMPLE_TRACE_PARENT
-            .parse()
-            .expect("valid traceparent fixture"),
-        delivery: DeliveryIdentity::Slack {
-            channel: "c0123abc".to_owned(),
-            timestamp: "1712345678.000100".to_owned(),
-        },
-        user: "hello".to_owned(),
-        assistant: DeliveredAnswer("hi".to_owned()),
-    };
     let unattested = Attestation::for_subject(
         dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
         agent(),
@@ -2041,10 +1742,6 @@ fn every_verb_is_one_operation_whatever_attestation_accompanies_it() {
                 None,
             ),
         ),
-        (
-            "recordDeliveredTurn",
-            RequestEnvelope::record_delivered_turn(chat.bound_to(turn.id.clone()), turn),
-        ),
     ] {
         let encoded = serde_json::to_value(&envelope).expect("envelope serializes");
         assert_eq!(
@@ -2066,7 +1763,6 @@ fn a_capabilities_answer_names_a_principal_only_when_the_broker_sent_one() {
         Vec::new(),
         Vec::new(),
         std::collections::BTreeMap::new(),
-        None,
         Some("simon".parse().expect("principal")),
     );
     let encoded = serde_json::to_value(&named).expect("encodes");
@@ -2095,7 +1791,6 @@ fn github_login_is_optional_and_cannot_insert_a_prompt_line() {
         Vec::new(),
         Vec::new(),
         Default::default(),
-        None,
         Some("alice".parse().unwrap()),
     );
     let encoded = serde_json::to_value(&plain).unwrap();
@@ -2164,6 +1859,7 @@ fn the_previous_protocol_version_and_its_retired_operation_tags_both_fail_to_dec
         json!({"operation": "invokeFor", "invocation": {}, "attestation": {}}),
         json!({"operation": "invokeForChat", "invocation": {}, "attestation": {}}),
         json!({"operation": "recordDeliveredTurnForChat", "turn": {}, "attestation": {}}),
+        json!({"operation": "recordDeliveredTurn", "turn": {}, "attestation": {}}),
     ] {
         assert!(
             serde_json::from_value::<RequestEnvelope>(json!({
@@ -2227,7 +1923,7 @@ fn recording_is_reachable_only_through_its_own_operation() {
     let turn = json!({
         "id": "invoke-chat",
         "trace": "trace-chat",
-        "delivery": {"kind": "slack", "channel": "c0123abc", "timestamp": "1712345678.000100"},
+        "delivery": "1712345678.000100",
         "user": "hello",
         "assistant": "hi",
     });
@@ -2250,80 +1946,69 @@ fn recording_is_reachable_only_through_its_own_operation() {
 }
 
 #[test]
-fn a_command_run_response_round_trips_each_outcome() {
-    for (expected, result) in [
+fn a_run_answer_round_trips_each_outcome() {
+    let invoked = |secret_use| RunOutcome::Invoked {
+        capability: "cli-probe.upper"
+            .parse::<CapabilityId>()
+            .expect("valid capability fixture"),
+        input: json!({"text": "hello"}),
+        secret_use,
+        result: InvocationResult {
+            invocation: "invoke-1".parse().expect("valid invocation fixture"),
+            outcome: InvocationOutcome::Succeeded,
+            exit_status: None,
+            error: None,
+            detail: None,
+            usage: None,
+        },
+        attached: Vec::new(),
+        removed: Vec::new(),
+        sent: Vec::new(),
+    };
+    for (expected, secret_use, outcome) in [
+        ("invoked", None, invoked(None)),
         (
-            "proposed",
-            CommandRunOutcome::Proposed {
-                capability: "cli-probe.upper"
-                    .parse::<CapabilityId>()
-                    .expect("valid capability fixture"),
-                input: json!({"text": "hello"}),
-                secret_use: None,
-            },
-        ),
-        (
-            "proposed",
-            CommandRunOutcome::Proposed {
-                capability: "cli-probe.upper"
-                    .parse::<CapabilityId>()
-                    .expect("valid capability fixture"),
-                input: json!({"text": "hello"}),
-                secret_use: Some(SecretUseProposal::HttpBasic {
-                    secret: "drn:secret:api/password".parse().expect("canonical DRN"),
-                    username: "userA".to_owned(),
-                }),
-            },
+            "invoked",
+            Some(json!({
+                "kind": "httpBasic",
+                "secret": "drn:secret:api/password",
+                "username": "userA",
+            })),
+            invoked(Some(SecretUseProposal::HttpBasic {
+                secret: "drn:secret:api/password".parse().expect("canonical DRN"),
+                username: "userA".to_owned(),
+            })),
         ),
         (
             "rendered",
-            CommandRunOutcome::Rendered {
+            None,
+            RunOutcome::Rendered {
                 stdout: "Usage: probe <COMMAND>\n".to_owned(),
                 stderr: String::new(),
                 status: 0,
             },
         ),
         (
-            "failed",
-            CommandRunOutcome::Failed {
+            "refused",
+            None,
+            RunOutcome::Refused {
                 error: ComponentFailure {
                     code: "usage".to_owned(),
                     message: "no input was piped for -".to_owned(),
                 },
             },
         ),
+        ("notFound", None, RunOutcome::NotFound),
     ] {
-        let secret_use = match &result {
-            CommandRunOutcome::Proposed { secret_use, .. } => secret_use.clone(),
-            CommandRunOutcome::Rendered { .. } | CommandRunOutcome::Failed { .. } => None,
+        let envelope = ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Ran { outcome },
         };
-        let envelope = ResponseEnvelope::command_run(result);
         let encoded = serde_json::to_value(&envelope).expect("envelope serializes");
-        assert_eq!(
-            encoded["response"]["type"],
-            json!("commandRun"),
-            "{encoded}"
-        );
-        assert_eq!(
-            encoded["response"]["result"]["outcome"],
-            json!(expected),
-            "{encoded}"
-        );
-        match secret_use {
-            Some(_) => assert_eq!(
-                encoded["response"]["result"]["secretUse"],
-                json!({
-                    "kind": "httpBasic",
-                    "secret": "drn:secret:api/password",
-                    "username": "userA",
-                }),
-                "{encoded}"
-            ),
-            None => assert!(
-                encoded["response"]["result"].get("secretUse").is_none(),
-                "an outcome without a DRN carries no secretUse key: {encoded}"
-            ),
-        }
+        assert_eq!(encoded["response"]["type"], json!("ran"), "{encoded}");
+        let outcome = &encoded["response"]["outcome"];
+        assert_eq!(outcome["type"], json!(expected), "{encoded}");
+        assert_eq!(outcome.get("secret_use"), secret_use.as_ref(), "{encoded}");
         assert_eq!(
             serde_json::from_value::<ResponseEnvelope>(encoded.clone()).expect("envelope decodes"),
             envelope,
@@ -2494,11 +2179,6 @@ fn failed_with_detail() -> InvocationResult {
         invocation: "invoke-gpt-image-edit"
             .parse::<InvocationId>()
             .expect("valid invocation fixture"),
-        decision: DecisionReference {
-            decision_id: "decision-gpt-image".to_owned(),
-            authorized_by: "broker".parse().expect("valid principal fixture"),
-            policy_digest: "a".repeat(64),
-        },
         outcome: InvocationOutcome::Failed,
         exit_status: None,
         error: Some("provider-failure".to_owned()),
@@ -2506,7 +2186,6 @@ fn failed_with_detail() -> InvocationResult {
             "upstream-rejected",
             "the image route refused the request with HTTP 400 (moderation_blocked)",
         )),
-        evidence: Vec::new(),
         usage: None,
     }
 }
@@ -3016,23 +2695,6 @@ async fn a_failure_after_the_connect_is_never_retried() {
 }
 
 #[test]
-fn github_delivery_is_bound_to_its_transport_and_legacy_claims_decode() {
-    let mut scope: ChatScopeClaim = serde_json::from_value(json!({
-        "transport": "github", "kind": "github",
-        "conversation": {"kind": "thread", "container": "owner", "id": "repo", "thread": "pr-1"},
-        "trigger": "message"
-    }))
-    .expect("legacy claim");
-    assert_eq!(scope.delivery, None);
-    let delivery = DeliveryIdentity::Github {
-        delivery: "delivery-1".to_owned(),
-    };
-    assert!(delivery.is_canonical_for(&scope));
-    scope.kind = ChatTransportKind::Slack;
-    assert!(!delivery.is_canonical_for(&scope));
-}
-
-#[test]
 fn the_v051_error_shape_tolerates_an_unknown_refusal_cause() {
     #[derive(serde::Deserialize)]
     #[serde(tag = "type", deny_unknown_fields, rename_all = "camelCase")]
@@ -3222,64 +2884,9 @@ fn an_unmapped_subject_error_decodes_to_unmapped_subject() {
 }
 
 #[test]
-fn a_string_over_its_bound_is_refused_by_deserialize() {
-    let delivered = DeliveredTurnRequest::new(
-        "invoke-test".parse().expect("valid invocation fixture"),
-        sample_trace_parent(),
-        DeliveryIdentity::Github {
-            delivery: "delivery-1".to_owned(),
-        },
-        String::new(),
-        DeliveredAnswer::accepted_by_transport("a".repeat(64 * 1024 + 1)),
-    );
-    let bytes = serde_json::to_vec(&delivered).expect("request serializes");
-    assert!(serde_json::from_slice::<DeliveredTurnRequest>(&bytes).is_err());
-}
-
-#[test]
 fn a_delivery_identity_never_prints_its_contents() {
-    let delivery = DeliveryIdentity::Github {
-        delivery: "delivery-secret-1".to_owned(),
-    };
+    let delivery = DeliveryIdentity::new("delivery-secret-1");
     assert_eq!(format!("{delivery:?}"), "DeliveryIdentity([REDACTED])");
-}
-
-#[test]
-fn a_signed_service_decimal_field_keeps_its_canonical_text() {
-    let telegram = |chat: &str| {
-        serde_json::from_value::<DeliveryIdentity>(
-            json!({"kind": "telegram", "chat": chat, "message": "7"}),
-        )
-    };
-    let Ok(DeliveryIdentity::Telegram { chat, .. }) = telegram("-1001234") else {
-        panic!("a canonical negative chat id decodes");
-    };
-    assert_eq!(chat, "-1001234");
-    for refused in ["0", "+1", "01", "abc", ""] {
-        assert!(telegram(refused).is_err(), "{refused:?}");
-    }
-}
-
-#[test]
-fn a_delivered_answer_exposes_its_text() {
-    assert_eq!(
-        DeliveredAnswer::accepted_by_transport("the answer".to_owned()).as_str(),
-        "the answer"
-    );
-}
-
-#[test]
-fn a_delivered_turn_request_exposes_the_fitted_user_text() {
-    let delivered = DeliveredTurnRequest::new(
-        "invoke-test".parse().expect("valid invocation fixture"),
-        sample_trace_parent(),
-        DeliveryIdentity::Github {
-            delivery: "delivery-1".to_owned(),
-        },
-        "what the user said".to_owned(),
-        DeliveredAnswer::accepted_by_transport("the answer".to_owned()),
-    );
-    assert_eq!(delivered.user(), "what the user said");
 }
 
 #[test]
@@ -3301,40 +2908,6 @@ fn a_frame_limit_outside_the_hard_bounds_is_refused() {
             ),
             "{max_frame_bytes}"
         );
-    }
-}
-
-#[test]
-fn a_generation_digest_is_exactly_sixty_four_lowercase_hex_digits() {
-    let request = |digest: String| BrokerRequest::CommitGeneration { digest };
-    assert!(request("a1".repeat(32)).validate().is_ok());
-    for malformed in [
-        "a".repeat(63),
-        "a".repeat(65),
-        "A".repeat(64),
-        format!("{}g", "a".repeat(63)),
-        String::new(),
-    ] {
-        assert!(
-            matches!(
-                request(malformed.clone()).validate(),
-                Err(ProtocolError::InvalidGenerationDigest)
-            ),
-            "{malformed}"
-        );
-    }
-    for operation in [
-        BrokerRequest::PrepareGeneration {
-            digest: "A".repeat(64),
-        },
-        BrokerRequest::AbortGeneration {
-            digest: "A".repeat(64),
-        },
-    ] {
-        assert!(matches!(
-            operation.validate(),
-            Err(ProtocolError::InvalidGenerationDigest)
-        ));
     }
 }
 
@@ -3485,77 +3058,6 @@ async fn a_connect_failure_other_than_absent_broker_is_not_retried() {
 }
 
 #[cfg(unix)]
-async fn serve_one_generation_reply(
-    digest: &str,
-) -> (
-    tempfile::TempDir,
-    std::path::PathBuf,
-    tokio::task::JoinHandle<()>,
-) {
-    use tokio::net::UnixListener;
-
-    let directory = private_socket_directory();
-    let socket = directory.path().join("broker.sock");
-    let listener = UnixListener::bind(&socket).expect("bind broker fixture");
-    private_socket(&socket);
-    let reply = ResponseEnvelope {
-        api_version: ProtocolVersion::V1Alpha3,
-        response: super::BrokerResponse::Generation(super::Generation {
-            files: Vec::new(),
-            digest: digest.to_owned(),
-            outcome: super::GenerationOutcome::Applied,
-        }),
-    };
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept client fixture");
-        read_frame::<_, RequestEnvelope>(&mut stream, RETRY_LIMITS)
-            .await
-            .expect("server decodes the request");
-        write_frame(&mut stream, &reply, RETRY_LIMITS)
-            .await
-            .expect("answer");
-    });
-    (directory, socket, server)
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_generation_reply_for_the_expected_digest_returns_its_outcome() {
-    use super::{BrokerClient, GenerationOutcome};
-
-    let digest = "a".repeat(64);
-    let (directory, socket, server) = serve_one_generation_reply(&digest).await;
-    let client = BrokerClient::new(&socket, owner(directory.path()), RETRY_LIMITS).expect("client");
-    assert_eq!(
-        client
-            .commit_generation(digest)
-            .await
-            .expect("matching reply")
-            .outcome,
-        GenerationOutcome::Applied
-    );
-    server.await.expect("server fixture");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_generation_reply_for_another_digest_is_an_unexpected_response() {
-    use super::{BrokerClient, ClientError};
-
-    let (directory, socket, server) = serve_one_generation_reply(&"b".repeat(64)).await;
-    let client = BrokerClient::new(&socket, owner(directory.path()), RETRY_LIMITS).expect("client");
-    let error = client
-        .commit_generation("a".repeat(64))
-        .await
-        .expect_err("another digest's reply is refused");
-    assert!(
-        matches!(error, ClientError::UnexpectedResponse),
-        "{error:?}"
-    );
-    server.await.expect("server fixture");
-}
-
-#[cfg(unix)]
 fn too_many_descriptors() -> super::InvokeAssets {
     super::InvokeAssets {
         descriptors: (0..=super::MAX_ASSET_DESCRIPTORS)
@@ -3662,65 +3164,11 @@ fn a_run_with_more_asset_rows_than_the_limit_is_refused() {
         assets: vec![row; super::MAX_ASSET_DESCRIPTORS + 1],
         sends_remaining: 0,
         streams: super::StreamDescriptors { stdin: false },
-        hold_commit: false,
     };
     assert!(matches!(
         run.validate(),
         Err(ProtocolError::TooManyAssetRows)
     ));
-}
-
-#[test]
-fn a_held_commit_is_marked_on_the_wire_only_when_asked_for() {
-    let run = |hold_commit| {
-        serde_json::to_value(BrokerRequest::Run {
-            attestation: None,
-            trace_parent: sample_trace_parent(),
-            invocation: "run-test".parse().expect("valid invocation fixture"),
-            word: "put".to_owned(),
-            argv: Vec::new(),
-            assets: Vec::new(),
-            sends_remaining: 0,
-            streams: super::StreamDescriptors { stdin: true },
-            hold_commit,
-        })
-        .expect("request serializes")
-    };
-    let unmarked = run(false);
-    assert_eq!(unmarked.get("holdCommit"), None);
-    assert!(matches!(
-        serde_json::from_value(unmarked),
-        Ok(BrokerRequest::Run {
-            hold_commit: false,
-            ..
-        })
-    ));
-    assert_eq!(run(true).get("holdCommit"), Some(&json!(true)));
-    assert_eq!(
-        serde_json::from_value::<BrokerRequest>(json!({"operation": "settle", "write": "discard"}))
-            .expect("settle frame"),
-        BrokerRequest::Settle {
-            write: super::HeldWrite::Discard
-        }
-    );
-    assert_eq!(
-        serde_json::to_value(super::RunOutcome::Held {
-            capability: "fs.put".parse().expect("capability"),
-            input: json!({}),
-            secret_use: None,
-            usage: Some(super::CallUsage {
-                fuel: 9,
-                peak_memory_bytes: 65_536,
-            }),
-        })
-        .expect("outcome serializes"),
-        json!({
-            "type": "held",
-            "capability": "fs.put",
-            "input": {},
-            "usage": {"fuel": 9, "peakMemoryBytes": 65_536},
-        })
-    );
 }
 
 #[test]

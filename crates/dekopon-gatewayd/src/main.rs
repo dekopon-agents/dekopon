@@ -38,12 +38,18 @@ use thiserror::Error;
 use tokio::signal::unix::{SignalKind, signal};
 
 #[cfg(unix)]
+dekopon_shell::script_allocator!();
+
+#[cfg(unix)]
 const BLOCKING_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
 fn main() -> ExitCode {
     dekopon_core::install_panic_hook();
     if let Some(code) = dekopon_shell::run_jq_worker_if_requested() {
+        return code;
+    }
+    if let Some(code) = dekopon_shell::run_script_process_if_requested(limit_allocator) {
         return code;
     }
     let cli = match Cli::try_parse() {
@@ -86,6 +92,23 @@ fn main() -> ExitCode {
                     eprintln!("dekopon-gatewayd: {}", error_chain(&error));
                     ExitCode::FAILURE
                 }
+                Err(error) => {
+                    eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some(cli::Command::Chat(chat)) => {
+            if cli.config.is_some() {
+                eprintln!(
+                    "dekopon-gatewayd: chat talks to a running gateway and takes no --config; name its socket with --socket"
+                );
+                return ExitCode::from(2);
+            }
+            // A read of stdin cannot be cancelled, so waiting for it would outlive the answer.
+            return match bounded_runtime(builder, Duration::ZERO, dekopon_gatewayd::chat::run(chat))
+            {
+                Ok(code) => ExitCode::from(code),
                 Err(error) => {
                     eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
                     ExitCode::FAILURE
@@ -148,12 +171,12 @@ fn main() -> ExitCode {
     let executable = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("dekopon-gatewayd: could not locate jq worker executable: {error}");
+            eprintln!("dekopon-gatewayd: could not locate its own executable: {error}");
             return ExitCode::FAILURE;
         }
     };
-    if dekopon_shell::set_jq_worker_executable(executable).is_err() {
-        eprintln!("dekopon-gatewayd: jq worker executable already supplied");
+    if dekopon_shell::set_worker_executable(executable).is_err() {
+        eprintln!("dekopon-gatewayd: worker executable already supplied");
         return ExitCode::FAILURE;
     }
     let log = match cli.log.open(dekopon_gatewayd::current_uid()).transpose() {
@@ -409,7 +432,9 @@ fn catalog_diff_problem(error: &dekopon_config::ConfigError) -> String {
                 .collect::<Vec<_>>();
             format!("{path}: {}", details.join("\n"))
         }
-        ConfigError::Empty { .. } | ConfigError::NotFound { .. } => error.to_string(),
+        ConfigError::Empty { .. } | ConfigError::NotFound { .. } | ConfigError::Refused(_) => {
+            error.to_string()
+        }
         ConfigError::CurrentDirectory(source) => {
             format!(
                 "could not resolve the catalog's working directory ({})",
@@ -439,6 +464,7 @@ fn catalog_validation_problem(problem: &dekopon_config::CatalogProblem) -> Strin
                 source.kind()
             )
         }
+        CatalogProblem::InstructionsRefused { source, .. } => source.to_string(),
         CatalogProblem::InstructionsTooLarge {
             length, maximum, ..
         } => {
@@ -499,7 +525,8 @@ fn catalog_skill_problem(error: &dekopon_config::SkillError) -> String {
         SkillError::MetadataValue { path, .. } => {
             format!("{}: skill metadata must be a scalar value", path.display())
         }
-        SkillError::NotADirectory { .. }
+        SkillError::Refused(_)
+        | SkillError::NotADirectory { .. }
         | SkillError::TooLarge { .. }
         | SkillError::NotUtf8 { .. }
         | SkillError::NameNotUtf8 { .. }

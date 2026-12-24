@@ -19,7 +19,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --lock
 cargo machete
 ```
 
-The fetch installs the ignored JSONPlaceholder, memory-chat, and gh fixtures that core tests read. The complete gate list is [`ci.yml`](.github/workflows/ci.yml).
+The fetch installs the ignored provider fixtures that core tests read, building `gateway-actions` and `gateway-control` from the checkout. The complete gate list is [`ci.yml`](.github/workflows/ci.yml).
 
 Install `cargo-deny` to run the dependency policy:
 
@@ -42,7 +42,7 @@ cargo test -p dekopon-config --test examples --locked
 cargo run -p dekopon-gatewayd -- auth chatgpt --help
 ```
 
-The fixtures under `examples/providers/` are separate Cargo workspaces that root commands do not cover. They, the WIT mirrors, generated `.wasm` files, and the OpenObserve smoke test have their own validation rules: follow [Provider contract or host](docs/development.md#provider-contract-or-host) for every affected fixture, and run `examples/otel-traces/smoke-test.sh` for daemon telemetry, OpenObserve example, or observability CI changes.
+The fixtures under `examples/providers/` share a Cargo workspace that root commands do not cover. They, the WIT mirrors, generated `.wasm` files, and the OpenObserve smoke test have their own validation rules: follow [Provider contract or host](docs/development.md#provider-contract-or-host) for every affected fixture, and run `examples/otel-traces/smoke-test.sh` for daemon telemetry, OpenObserve example, or observability CI changes.
 
 ## Change guidelines
 

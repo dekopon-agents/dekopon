@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 pub(crate) mod depth;
 mod nested;
@@ -6,6 +6,7 @@ mod nested;
 use depth::Depth;
 use nested::Construct;
 mod refusal;
+mod unexpanded;
 use refusal::{Found, TooDeep};
 pub(crate) use refusal::{ParseError, Refusal};
 
@@ -33,16 +34,53 @@ thread_local! {
     static SUBSTITUTION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Two parses of one text number their jobs and functions alike, so a script's process can name one
+// to the gateway.
+#[derive(Debug, Default)]
+pub(crate) struct Definitions {
+    jobs: Vec<Arc<Statement>>,
+    functions: Vec<Arc<Program>>,
+}
+
+fn number<T>(all: &[Arc<T>], wanted: &Arc<T>) -> Option<usize> {
+    all.iter().position(|one| Arc::ptr_eq(one, wanted))
+}
+
+impl Definitions {
+    pub(crate) fn job_number(&self, wanted: &Arc<Statement>) -> Option<usize> {
+        number(&self.jobs, wanted)
+    }
+
+    pub(crate) fn job(&self, number: usize) -> Option<Arc<Statement>> {
+        self.jobs.get(number).cloned()
+    }
+
+    pub(crate) fn function_number(&self, wanted: &Arc<Program>) -> Option<usize> {
+        number(&self.functions, wanted)
+    }
+
+    pub(crate) fn function(&self, number: usize) -> Option<Arc<Program>> {
+        self.functions.get(number).cloned()
+    }
+}
+
+#[cfg(test)]
 pub fn parse(source: &str) -> Result<Program, ParseError> {
+    parse_defining(source).map(|(program, _)| program)
+}
+
+pub(crate) fn parse_defining(source: &str) -> Result<(Program, Definitions), ParseError> {
     #[cfg(test)]
     {
         SUBSTITUTION_PARSES.set(0);
         crate::lexer::VISITS.set(0);
     }
-    depth::parse(source)
+    let definitions = RefCell::default();
+    let program = parse_nested(source, Depth::top(&definitions), 1)?;
+    Ok((program, definitions.into_inner()))
 }
 
-fn parse_nested(source: &str, depth: Depth, start_line: usize) -> Result<Program, ParseError> {
+fn parse_nested(source: &str, depth: Depth<'_>, start_line: usize) -> Result<Program, ParseError> {
     let mut parser = Parser::new(source, depth, start_line);
     let result = parser
         .parse_program(&[])
@@ -66,7 +104,7 @@ pub(crate) struct Substitution {
 
 pub(crate) fn parse_substitution(
     source: &str,
-    depth: Depth,
+    depth: Depth<'_>,
     line: usize,
 ) -> Result<Substitution, ParseError> {
     #[cfg(test)]
@@ -116,7 +154,7 @@ struct Parser<'a> {
     start_line: usize,
     tokens: Vec<Token>,
     position: usize,
-    depth: Depth,
+    depth: Depth<'a>,
     lexer: Lexer<'a>,
     lex_error: Option<ParseError>,
     duplicate_here_doc: Option<ParseError>,
@@ -125,7 +163,7 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(source: &'a str, depth: Depth, start_line: usize) -> Self {
+    fn new(source: &'a str, depth: Depth<'a>, start_line: usize) -> Self {
         Self {
             source,
             start_line,
@@ -215,6 +253,35 @@ impl<'a> Parser<'a> {
                 .last()
                 .map_or(self.start_line, |token| token.line),
         }
+    }
+
+    fn as_written(&mut self) -> String {
+        let source = self.source;
+        self.peek()
+            .and_then(|token| source.get(token.offset..token.end))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn refuse_braces(&mut self, word: &Word) -> Result<(), ParseError> {
+        if !unexpanded::has_brace_expansion(word) {
+            return Ok(());
+        }
+        let refusal = Refusal::BraceExpansion {
+            word: self.as_written(),
+        };
+        Err(ParseError::refused(self.line(), refusal))
+    }
+
+    fn refuse_expansions(&mut self, word: &Word) -> Result<(), ParseError> {
+        self.refuse_braces(word)?;
+        if !unexpanded::is_file_pattern(word) {
+            return Ok(());
+        }
+        let refusal = Refusal::FilePattern {
+            word: self.as_written(),
+        };
+        Err(ParseError::refused(self.line(), refusal))
     }
 
     fn skip_newlines(&mut self) {
@@ -335,8 +402,11 @@ impl<'a> Parser<'a> {
         let end = self.peek().map_or(source_end, |token| token.offset);
         self.position += 1;
         let text = self.source.get(start..end).unwrap_or_default().trim();
+        let statement = Arc::new(statement);
+        let definitions = self.depth.definitions;
+        definitions.borrow_mut().jobs.push(Arc::clone(&statement));
         Ok(Statement::Background(Background {
-            statement: Arc::new(statement),
+            statement,
             text: Arc::from(text),
         }))
     }
@@ -434,6 +504,9 @@ impl<'a> Parser<'a> {
         }
         self.position += 1;
         self.lex_position = Position::Command;
+        let body = Arc::new(body);
+        let definitions = self.depth.definitions;
+        definitions.borrow_mut().functions.push(Arc::clone(&body));
         Ok(Some(FunctionDefinition { name, body }))
     }
 
@@ -463,6 +536,7 @@ impl<'a> Parser<'a> {
 
         let mut words = Vec::new();
         while let Some(TokenKind::Word(word)) = self.peek_kind().cloned() {
+            self.refuse_expansions(&word)?;
             self.position += 1;
             words.push(word);
         }
@@ -734,6 +808,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError::refused(line, Refusal::ExpectedRedirectBuffer));
                     };
                     let word = word.clone();
+                    self.refuse_braces(&word)?;
                     self.position += 1;
                     self.lex_position = after;
                     redirects.push(Redirect {
@@ -780,7 +855,10 @@ impl<'a> Parser<'a> {
             self.lex_position = Position::List;
             let line = self.line();
             match self.peek_kind().cloned() {
-                Some(TokenKind::Word(word)) => items.push(ListItem::Plain(word)),
+                Some(TokenKind::Word(word)) => {
+                    self.refuse_expansions(&word)?;
+                    items.push(ListItem::Plain(word));
+                }
                 Some(TokenKind::KeyedItem(item)) => items.push(item),
                 Some(TokenKind::Newline) => {}
                 Some(TokenKind::RightParen) => {
@@ -812,6 +890,7 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek_kind().cloned() {
                 Some(TokenKind::Word(word)) => {
+                    self.refuse_braces(&word)?;
                     self.position += 1;
                     self.lex_position = Position::Argument;
                     words.push(word);
@@ -1130,21 +1209,21 @@ fn tokenize_arithmetic(
     Ok(tokens)
 }
 
-struct ArithParser {
+struct ArithParser<'d> {
     tokens: Vec<(ArithToken, usize)>,
     position: usize,
     line: usize,
-    depth: Depth,
+    depth: Depth<'d>,
 }
 
 pub(crate) fn parse_subscript(source: &str) -> Result<ArithExpr, ParseError> {
-    parse_arithmetic(source, 1, depth::TOP)
+    parse_arithmetic(source, 1, Depth::top(&RefCell::default()))
 }
 
 pub(crate) fn parse_arithmetic(
     source: &str,
     line: usize,
-    depth: Depth,
+    depth: Depth<'_>,
 ) -> Result<ArithExpr, ParseError> {
     let tokens = tokenize_arithmetic(source, line)?;
     if tokens.is_empty() {
@@ -1166,7 +1245,7 @@ pub(crate) fn parse_arithmetic(
     Ok(expression)
 }
 
-impl ArithParser {
+impl ArithParser<'_> {
     fn peek_symbol(&self) -> Option<&'static str> {
         match self.tokens.get(self.position) {
             Some((ArithToken::Symbol(symbol), _)) => Some(symbol),
@@ -1535,7 +1614,7 @@ mod tests {
                 Word {
                     parts: vec![WordPart::Parameter(crate::ast::Parameter::Named {
                         name: "x".to_owned(),
-                        indices: vec![],
+                        index: None,
                         length: false,
                         modifier: crate::ast::Modifier::Default {
                             colon: true,
@@ -1559,7 +1638,7 @@ mod tests {
                     parts: vec![WordPart::DoubleQuoted(vec![WordPart::Parameter(
                         crate::ast::Parameter::Named {
                             name: "x".to_owned(),
-                            indices: vec![],
+                            index: None,
                             length: false,
                             modifier: crate::ast::Modifier::Default {
                                 colon: true,
@@ -1920,7 +1999,7 @@ mod tests {
             .as_ref()
             .and_then(crate::ast::HereDocument::body)
             .expect("a here-document");
-        assert_eq!(body.as_literal(), Some("{\"a\": 1}"));
+        assert_eq!(body.as_literal(), Some("{\"a\": 1}\n"));
     }
 
     #[test]

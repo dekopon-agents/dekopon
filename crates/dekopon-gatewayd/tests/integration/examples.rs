@@ -198,17 +198,13 @@ fn both_slack_manifests_request_canvas_read_and_follow_events_while_only_agent_e
 }
 
 #[test]
-fn whatsapp_example_uses_the_typed_default_media_collection_window() {
+fn whatsapp_example_strictly_decodes() {
     let config: GatewaydConfig =
         serde_yaml::from_str(include_str!("../../../../examples/whatsapp/gatewayd.yaml"))
             .expect("WhatsApp example strictly decodes");
     assert!(matches!(
         &config.transports[0],
-        dekopon_gatewayd::TransportConfig::WhatsappCloudApi {
-            debounce_ms: 5000,
-            debounce_max_wait_ms: 15000,
-            ..
-        }
+        dekopon_gatewayd::TransportConfig::WhatsappCloudApi { .. }
     ));
 }
 
@@ -262,6 +258,61 @@ fn gateway_check_lists_retired_memory_keys_and_their_replacements() {
             );
         }
     }
+}
+
+#[test]
+fn gateway_check_refuses_a_config_directory_whose_listeners_clash() {
+    use serde_json::json;
+
+    let temporary = tempfile::tempdir().unwrap();
+    write_gateway_fixture(
+        &temporary.path().join("dekopon.yaml"),
+        &read("dekopon.yaml"),
+    );
+    let directory = temporary.path().join("gatewayd.d");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(
+        &directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
+    config["catalogPath"] = json!(temporary.path().join("dekopon.yaml"));
+    let check = |port: u16| {
+        let mut config = config.clone();
+        config["transports"].as_array_mut().unwrap().extend([
+            json!({"kind": "githubWebhook", "name": "github", "bind": "0.0.0.0:9080",
+                "secretEnv": "GITHUB_SECRET"}),
+            json!({"kind": "checkWebhook", "name": "check", "bind": format!("0.0.0.0:{port}"),
+                "secretEnv": "CHECK_SECRET", "subject": "drn:slack:user:t0123abc:u0123abc"}),
+        ]);
+        write_gateway_fixture(&directory.join("gatewayd.yaml"), &config.to_string());
+        std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
+            .arg("check")
+            .arg(&directory)
+            .args(["--output", "json"])
+            .env_clear()
+            .output()
+            .unwrap()
+    };
+
+    let clash = check(9080);
+    assert_eq!(clash.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&clash.stdout).unwrap();
+    let problems = report["problems"].to_string();
+    assert!(
+        problems.contains("githubWebhook transport")
+            && problems.contains("checkWebhook transport")
+            && problems.contains("0.0.0.0:9080 cannot both listen"),
+        "{report}"
+    );
+
+    let apart = check(9081);
+    assert!(
+        apart.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apart.stdout)
+    );
 }
 
 fn assert_gateway_check_passes(

@@ -30,8 +30,6 @@ pub(crate) enum Display {
 
 fn room(control: &dyn crate::JobControl, tree: &dekopon_process::TreeContext) -> String {
     let room = control.room(tree);
-    let calls = tree.calls();
-    let left = calls.maximum().saturating_sub(calls.used());
     let seconds = room.runtime.as_secs();
     let time = if seconds >= 60 && seconds.is_multiple_of(60) {
         format!("{} min", seconds / 60)
@@ -41,29 +39,9 @@ fn room(control: &dyn crate::JobControl, tree: &dekopon_process::TreeContext) ->
         format!("{} ms", room.runtime.as_millis())
     };
     format!(
-        "{} of {} slots free. A job started now can run {time}. This turn has {left} capability calls left.",
-        room.free, room.maximum
+        "{} of {} slots free. A job started now can run {time}. This turn has {} capability calls left.",
+        room.free, room.maximum, room.calls_left
     )
-}
-
-fn authorize(
-    control: &dyn crate::JobControl,
-    context: &BuiltinContext<'_>,
-    capability: &str,
-) -> Result<(), CommandFailure> {
-    if control.requires_authorization()
-        && !crate::authorize_host_action(
-            context.invoker,
-            capability,
-            serde_json::json!({}),
-            context.budget.tree(),
-        )
-    {
-        return Err(CommandFailure::failed(
-            "That background job action is not authorized. Run `cap --list` to see your grants.",
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn jobs(
@@ -77,9 +55,7 @@ pub(crate) fn jobs(
         [one] if one == "-p" => true,
         [option, word] if option == "--result" => {
             let id = id(word)?;
-            let control = control(context);
-            authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
-            let result = control
+            let result = control(context)
                 .result(id)
                 .map_err(|error| CommandFailure::failed(error.to_string()))?;
             use dekopon_core::spool::CopyStatus;
@@ -120,7 +96,6 @@ pub(crate) fn jobs(
         _ => return Err(CommandFailure::usage("usage: jobs [-l | -p | --result N]")),
     };
     let control = control(context);
-    authorize(control, context, crate::job::LIST_JOBS_CAPABILITY)?;
     let lines = control
         .list()
         .into_iter()
@@ -182,7 +157,6 @@ pub(crate) fn wait(
         .iter()
         .map(|word| id(word))
         .collect::<Result<Vec<_>, _>>()?;
-    authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
     let ids = if arguments.is_empty() {
         context.jobs.targets.keys().copied().collect()
     } else {
@@ -240,7 +214,7 @@ pub(crate) fn kill(
     } else {
         Some(first)
     };
-    let ids = first_id
+    let mut ids = first_id
         .into_iter()
         .chain(words)
         .map(|word| id(word))
@@ -248,7 +222,8 @@ pub(crate) fn kill(
     if ids.is_empty() {
         return Err(CommandFailure::usage("usage: kill [-s SIG | -SIG] job ..."));
     }
-    authorize(control, context, crate::job::CANCEL_JOB_CAPABILITY)?;
+    // A job's number is above its starter's, so `kill 1 2` never finds 2 already ended by 1.
+    ids.sort_unstable_by(|left, right| right.cmp(left));
     let mut refusal = None;
     for id in ids {
         if let Err(error) = control.kill(id) {

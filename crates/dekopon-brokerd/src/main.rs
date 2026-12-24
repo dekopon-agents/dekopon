@@ -129,8 +129,8 @@ struct CheckArgs {
     /// Private directory that keeps the resolved provider lock and blob store between checks.
     #[arg(long, value_name = "DIR", requires = "provider_set")]
     store: Option<PathBuf>,
-    /// Directory of essential workflows, every *.yaml file, run against the candidate providers
-    /// and policy.
+    /// Directory of essential workflows, every *.yaml file, run against the candidate providers,
+    /// policy and logins.
     #[arg(long, value_name = "DIR", requires = "provider_set")]
     workflows: Option<PathBuf>,
     /// Report whether this hash approves the provider access changes the check finds. It changes
@@ -712,8 +712,6 @@ struct CheckOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     identity_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    continuity: Option<ContinuityOutput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     access_changes: Option<AccessOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_access: Option<dekopon_broker::CredentialAccess>,
@@ -755,43 +753,6 @@ impl AccessOutput {
             changes,
             accepted: approval.is_some() && approval.as_deref() == accept,
             approval,
-        }
-    }
-}
-
-#[cfg(unix)]
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ContinuityOutput {
-    legacy_authority_digest: String,
-    routing_dependent_policies: Vec<String>,
-    resolved_digest: String,
-    candidates: Vec<CandidateOutput>,
-}
-
-#[cfg(unix)]
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CandidateOutput {
-    configured: String,
-    resolved: String,
-}
-
-#[cfg(unix)]
-impl From<dekopon_broker::ContinuityReport> for ContinuityOutput {
-    fn from(report: dekopon_broker::ContinuityReport) -> Self {
-        Self {
-            legacy_authority_digest: report.legacy_authority_digest.to_string(),
-            routing_dependent_policies: report.routing_dependent_policies,
-            resolved_digest: report.current_resolved_digest.to_string(),
-            candidates: report
-                .candidates
-                .into_iter()
-                .map(|candidate| CandidateOutput {
-                    configured: candidate.configured.to_string(),
-                    resolved: candidate.resolved.to_string(),
-                })
-                .collect(),
         }
     }
 }
@@ -859,9 +820,6 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::Snapshot { .. }
         | BrokerdError::ManifestMetadata { .. }
         | BrokerdError::ManifestMetadataTooLarge { .. }
-        | BrokerdError::CapabilityResponse { .. }
-        | BrokerdError::CapabilityResponseTooLarge { .. }
-        | BrokerdError::CapabilityCeilingTooLarge { .. }
         | BrokerdError::Broker(_)
         | BrokerdError::Context(_)
         | BrokerdError::UnreachablePeerUids { .. }
@@ -958,7 +916,6 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
     let output = CheckOutput {
         policy_digest: report.policy_digest,
         identity_digest: report.identity_digest,
-        continuity: report.continuity.map(ContinuityOutput::from),
         access_changes: report
             .access
             .map(|access| AccessOutput::new(access, check.accept_access_change.as_deref())),
@@ -1011,28 +968,6 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
                     .as_ref()
                     .map(|digest| format!("identity.digest\t{digest}")),
             )
-            .chain(output.continuity.iter().flat_map(|continuity| {
-                [
-                    format!(
-                        "continuity.legacyAuthorityDigest\t{}",
-                        continuity.legacy_authority_digest
-                    ),
-                    format!("continuity.resolvedDigest\t{}", continuity.resolved_digest),
-                ]
-                .into_iter()
-                .chain(
-                    continuity
-                        .routing_dependent_policies
-                        .iter()
-                        .map(|policy| format!("continuity.routingDependent\t{policy}")),
-                )
-                .chain(continuity.candidates.iter().map(|candidate| {
-                    format!(
-                        "continuity.candidate\t{}\t{}",
-                        candidate.configured, candidate.resolved
-                    )
-                }))
-            }))
             .chain(output.credential_access.as_ref().map(ToString::to_string))
             .chain(
                 output
@@ -1132,8 +1067,8 @@ mod tests {
     async fn storage_copy_preserves_the_source_and_refuses_an_existing_instance() {
         use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
         use dekopon_storage_host::{
-            GrantContinuity, OpenOptions, StorageCopyError, StorageGrantRequest, StorageHost,
-            StorageHostError, StorageLimits,
+            OpenOptions, StorageCopyError, StorageGrantRequest, StorageHost, StorageHostError,
+            StorageLimits,
         };
         use std::{os::unix::fs::OpenOptionsExt as _, process::ExitCode};
 
@@ -1182,7 +1117,7 @@ mod tests {
             validate_cli(&cli).unwrap();
             cli
         };
-        let grant = |scope, access, surface: &[u8]| {
+        let grant = |scope, access| {
             StorageGrantRequest::new(
                 "storage-copy".parse().unwrap(),
                 "turso.exec".parse().unwrap(),
@@ -1191,39 +1126,29 @@ mod tests {
                 access,
                 scope,
                 "reviewer".parse().unwrap(),
-                "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
                 "slack",
                 "scientist-slack",
                 "d0123abc",
                 "d0123abc",
-                if scope == StorageScope::Agent {
-                    GrantContinuity::Paranoid {
-                        surface: surface.to_vec(),
-                    }
-                } else {
-                    GrantContinuity::Relaxed
-                },
             )
             .with_principal("alice".parse().unwrap())
         };
         let host = StorageHost::open(&root, limits.clone()).unwrap();
-        for bytes in [b"old".as_slice(), b"current".as_slice()] {
-            let request = grant(StorageScope::Agent, StorageAccess::ReadWrite, bytes);
-            let mut handle = host.begin(host.grant(request).unwrap()).unwrap();
-            let file = handle
-                .vfs_open(
-                    "main.db",
-                    OpenOptions {
-                        write: true,
-                        create_new: true,
-                        ..OpenOptions::default()
-                    },
-                )
-                .unwrap();
-            handle.vfs_write_at(file, 0, bytes).unwrap();
-            handle.vfs_close(file).unwrap();
-            handle.commit().unwrap();
-        }
+        let request = grant(StorageScope::Agent, StorageAccess::ReadWrite);
+        let mut handle = host.begin(host.grant(request).unwrap()).unwrap();
+        let file = handle
+            .vfs_open(
+                "main.db",
+                OpenOptions {
+                    write: true,
+                    create_new: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+        handle.vfs_write_at(file, 0, b"current").unwrap();
+        handle.vfs_close(file).unwrap();
+        handle.commit().unwrap();
         drop(host);
 
         assert_eq!(super::execute(command(), None).await, ExitCode::SUCCESS);
@@ -1239,7 +1164,7 @@ mod tests {
 
         let host = StorageHost::open(&root, limits).unwrap();
         for scope in [StorageScope::Agent, StorageScope::Instance] {
-            let request = grant(scope, StorageAccess::ReadOnly, b"current");
+            let request = grant(scope, StorageAccess::ReadOnly);
             let mut handle = host.begin(host.grant(request).unwrap()).unwrap();
             let file = handle
                 .vfs_open(
@@ -1377,7 +1302,6 @@ mod tests {
             let output = super::CheckOutput {
                 policy_digest: None,
                 identity_digest: None,
-                continuity: None,
                 access_changes: None,
                 credential_access: None,
                 ok: true,

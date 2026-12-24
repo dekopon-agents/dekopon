@@ -243,6 +243,17 @@ async fn an_ambient_pr_link_gains_no_forward_from_a_late_unfurl() {
     );
 }
 
+const STAY: &str = "dekopon-provider-follow.stay";
+
+fn follow_listing() -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability(STAY)],
+        vec!["follow".into()],
+        BTreeMap::new(),
+        Some("poster".parse().unwrap()),
+    )
+}
+
 #[tokio::test]
 async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
     for mapped in [false, true] {
@@ -288,12 +299,14 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
             assert!(
                 matches!(&inbound.reply, ReplyTarget::Slack { thread_ts: Some(root), .. } if root == "1700000000.000001")
             );
-            let mut broker = dekopon_test_support::BrokerFixture::answering(fixture.directory.path(), [
-                ResponseEnvelope::chat_capabilities(vec![capability("dekopon-provider-follow.stay")], vec!["follow".into()], BTreeMap::new(), None, Some("poster".parse().unwrap()))
-                    .with_space(mapped.then(|| vec!["dekopon-provider-follow.stay".parse().unwrap()])),
-                ResponseEnvelope::command_run(serde_json::from_value(json!({"outcome":"proposed", "capability":"dekopon-provider-follow.stay", "input":{}})).unwrap()),
-                ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-            ]);
+            let mut broker = dekopon_test_support::BrokerFixture::answering(
+                fixture.directory.path(),
+                [
+                    follow_listing().with_space(mapped.then(|| vec![STAY.parse().unwrap()])),
+                    invoked(STAY, json!({})),
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                ],
+            );
             let models = ModelScript::new([
                 script_call("follow stay"),
                 answer("Reviewed: https://github.com/acme/widget/pull/17#pullrequestreview-1"),
@@ -303,6 +316,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
                     socket_path: broker.socket().to_path_buf(),
                     server_uid: crate::current_uid(),
                     frame: FrameLimits::default(),
+                    connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
                 },
                 Arc::clone(&models),
                 4,
@@ -320,7 +334,6 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
             let mut sessions = tokio::task::JoinSet::new();
             gateway.dispatch(
                 &mut sessions,
-                &mut crate::collection::Collector::new(&[], 4),
                 &mut crate::follow::Debounce::default(),
                 inbound.clone(),
             );

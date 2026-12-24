@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
-use dekopon_broker_host::{BoundCredential, EgressPushHeaders};
-use dekopon_broker_protocol::{Grant, Tally};
+use dekopon_broker_host::{BoundCredential, EgressPushHeaders, HttpConfigurationError};
 use dekopon_capability::HttpPathRule;
 use dekopon_core::{
     CapabilityId, InvocationId, ProviderId, Redacted, SecretBytes, SecretDrn, SecretSinkKind,
@@ -107,7 +106,6 @@ impl EgressProfileMaterial {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EgressPush {
     pub profile: SecretDrn,
-    pub grant: Option<Grant>,
     pub material: EgressProfileMaterial,
 }
 
@@ -115,8 +113,6 @@ pub struct EgressPush {
 #[serde(rename_all = "camelCase")]
 struct PushWire<'a> {
     profile: &'a SecretDrn,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    grant: Option<&'a Grant>,
     cookies: &'a [CookieEntry],
     tokens: &'a [PushedToken],
 }
@@ -125,7 +121,6 @@ impl EgressPush {
     pub fn encode(&self) -> Result<EgressHeaderValue, EgressError> {
         let json = serde_json::to_vec(&PushWire {
             profile: &self.profile,
-            grant: self.grant.as_ref(),
             cookies: self.material.cookies.entries(),
             tokens: &self.material.tokens,
         })
@@ -155,10 +150,7 @@ impl EgressHeaderValue {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EgressReturn {
     NotApplied,
-    Applied {
-        rotations: Vec<CookieEntry>,
-        tallies: Vec<Tally>,
-    },
+    Applied { rotations: Vec<CookieEntry> },
 }
 
 #[derive(Deserialize)]
@@ -167,8 +159,6 @@ struct ReturnWire {
     applied: bool,
     #[serde(default)]
     rotations: Vec<CookieEntry>,
-    #[serde(default)]
-    tallies: Vec<Tally>,
 }
 
 impl EgressReturn {
@@ -183,7 +173,6 @@ impl EgressReturn {
         Some(if wire.applied {
             Self::Applied {
                 rotations: wire.rotations,
-                tallies: wire.tallies,
             }
         } else {
             Self::NotApplied
@@ -202,14 +191,28 @@ pub enum EgressError {
     #[error("the egress push could not be encoded")]
     Encode,
     #[error("the secret for egress profile {profile} is not one printable ASCII token")]
-    InvalidToken { profile: SecretDrn },
+    InvalidToken {
+        profile: SecretDrn,
+        #[source]
+        source: HttpConfigurationError,
+    },
+}
+
+pub(crate) fn check_egress_token(secret: &[u8]) -> Result<&str, HttpConfigurationError> {
+    std::str::from_utf8(secret)
+        .ok()
+        .map(|text| text.trim_end_matches(['\r', '\n']))
+        .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()))
+        .ok_or(HttpConfigurationError::InvalidCredential {
+            reason: "a VM login must be one printable ASCII token",
+        })
 }
 
 impl EgressError {
     #[must_use]
     pub const fn profile(&self) -> Option<&SecretDrn> {
         match self {
-            Self::PushTooLarge { profile } | Self::InvalidToken { profile } => Some(profile),
+            Self::PushTooLarge { profile } | Self::InvalidToken { profile, .. } => Some(profile),
             Self::Unbound | Self::DuplicateCookie | Self::Encode => None,
         }
     }
@@ -260,17 +263,6 @@ impl crate::Broker {
         })
     }
 
-    pub(crate) fn allowed_egress_profile<'a>(
-        &'a self,
-        context: &crate::AuthenticatedContext,
-        capability: &CapabilityId,
-        set: &'a crate::ConstraintSet,
-    ) -> Option<&'a SecretDrn> {
-        self.egress_decision(context, capability, set)
-            .filter(|egress| egress.decision.allowed)
-            .map(|egress| egress.profile)
-    }
-
     pub(crate) fn record_egress_decision(
         &self,
         context: &crate::AuthenticatedContext,
@@ -293,7 +285,7 @@ impl crate::Broker {
             via: context.via().cloned(),
             attested_subject: context.attested_subject().cloned(),
             capability: capability.clone(),
-            secret: Some(egress.profile.clone()),
+            secrets: vec![egress.profile.clone()],
             secret_sink: Some(SecretSinkKind::VmEgressProfile),
             provider: Some(egress.provider.clone()),
             authorized_by: Some(self.broker_principal.clone()),
@@ -319,7 +311,12 @@ impl crate::Broker {
             self.secrets
                 .binding_for_sink(capability, profile, SecretSinkKind::VmEgressProfile)
         else {
-            return Ok(self.secrets.resolver.egress_profile(profile).await?);
+            return self
+                .secrets
+                .resolver
+                .egress_profile(profile)
+                .await
+                .map_err(|source| crate::CredentialFailure::resolution(profile, source));
         };
         let paths = binding
             .allowed_paths
@@ -329,14 +326,18 @@ impl crate::Broker {
                 HttpPathRule::SegmentPrefix { .. } => Err(crate::CredentialFailure::Binding),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let material = self.secrets.resolver.resolve(profile).await?;
-        let token = std::str::from_utf8(material.bytes.expose())
-            .ok()
-            .map(|text| text.trim_end_matches(['\r', '\n']))
-            .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()))
-            .ok_or_else(|| EgressError::InvalidToken {
+        let material = self
+            .secrets
+            .resolver
+            .resolve(profile)
+            .await
+            .map_err(|source| crate::CredentialFailure::resolution(profile, source))?;
+        let token = check_egress_token(material.bytes.expose()).map_err(|source| {
+            EgressError::InvalidToken {
                 profile: profile.clone(),
-            })?;
+                source,
+            }
+        })?;
         Ok(EgressProfileMaterial {
             cookies: CookieSet::default(),
             tokens: vec![PushedToken {
@@ -357,25 +358,16 @@ impl crate::Broker {
         &self,
         capability: &CapabilityId,
         profile: &SecretDrn,
-        grant: Option<Grant>,
     ) -> Result<(EgressPushHeaders, Vec<SecretBytes>), crate::CredentialFailure> {
-        let mut push = EgressPush {
+        let push = EgressPush {
             profile: profile.clone(),
-            grant: None,
             material: self.egress_material(capability, profile).await?,
         };
-        let every = push.encode()?;
-        let exec = match grant {
-            Some(grant) => {
-                push.grant = Some(grant);
-                push.encode()?
-            }
-            None => every.clone(),
-        };
+        let EgressHeaderValue(value) = push.encode()?;
         Ok((
             EgressPushHeaders {
-                every: every.0,
-                exec: exec.0,
+                every: value.clone(),
+                exec: value,
             },
             push.material.pushed_secrets(),
         ))
@@ -385,14 +377,16 @@ impl crate::Broker {
         &self,
         capability: &CapabilityId,
         profile: Option<&SecretDrn>,
-        grant: Option<Grant>,
         credential: Option<BoundCredential>,
     ) -> Result<Option<BoundCredential>, crate::CredentialFailure> {
         let Some(profile) = profile else {
             return Ok(credential);
         };
-        let (headers, pushed) = self.egress_push(capability, profile, grant).await?;
+        let (headers, pushed) = self.egress_push(capability, profile).await?;
         let credential = credential.ok_or(EgressError::Unbound)?;
-        Ok(Some(credential.with_egress_push(headers, pushed)?))
+        credential
+            .with_egress_push(headers, pushed)
+            .map(Some)
+            .map_err(|source| crate::CredentialFailure::material(profile, source))
     }
 }

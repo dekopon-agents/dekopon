@@ -254,7 +254,7 @@ impl WorkScope {
             input,
         } = declared;
         let (login, secret_use) = match login {
-            Some(WorkLogin::Named(proposal)) => (Some(proposal.secret().clone()), Some(proposal)),
+            Some(WorkLogin::Named(proposal)) => (proposal.secret().cloned(), Some(proposal)),
             Some(WorkLogin::Default(secret)) => (Some(secret), None),
             None => (None, None),
         };
@@ -536,6 +536,7 @@ mod tests {
                 socket_path: PathBuf::from("/nonexistent/broker.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             IdSequence::for_session(),
             tokio::runtime::Handle::current(),

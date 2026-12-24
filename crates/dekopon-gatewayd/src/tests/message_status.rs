@@ -110,7 +110,13 @@ async fn incoming(
     )
     .with_generation(fixture.generation.clone());
     transport.connect().await.unwrap();
-    crate::message_status::listen(Arc::clone(fixture.generation.messages()), tasks).unwrap();
+    let directory = crate::message_status::directory().unwrap();
+    let history = Arc::clone(fixture.generation.messages());
+    crate::message_status::listen(directory.path(), history, tasks).unwrap();
+    tasks.spawn(async move {
+        let _directory = directory;
+        std::future::pending::<()>().await;
+    });
     transport
 }
 
@@ -186,7 +192,7 @@ async fn slack_links_track_mentions_and_follows_while_the_only_session_is_busy()
                 .unwrap(),
         )
         .unwrap();
-        assert!(runner.gate.cancel(&stop).dropped);
+        assert!(!runner.gate.cancel(&stop).dropped.is_empty());
         assert!(lookup(3).await.starts_with("finished (cancelled) since "));
         assert_eq!(model.requests(), 1);
         model.release();

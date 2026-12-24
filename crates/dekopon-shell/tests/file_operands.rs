@@ -74,19 +74,15 @@ const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
 ];
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 struct Workspace {
     word: bool,
-    granted: bool,
+    grants: &'static [&'static str],
+    rg: bool,
     proposals: Mutex<Vec<Value>>,
 }
 
@@ -94,7 +90,8 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             word: true,
-            granted: true,
+            grants: &["fs.read"],
+            rg: false,
             proposals: Mutex::default(),
         }
     }
@@ -129,6 +126,13 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
         "big.txt" => big_text(),
         "unended.txt" => "a\nb".to_owned(),
         "empty.txt" => String::new(),
+        "gaps.txt" => "a\n\n\nb\n\n".to_owned(),
+        "one.rs" => "x\nhit 1\ny\nz\nhit 2\n".to_owned(),
+        "two.rs" => "hit b\nq\n".to_owned(),
+        "none.rs" => "none\n".to_owned(),
+        "a.json" => "{\"a\":1}".to_owned(),
+        "seven" => "7".to_owned(),
+        "eight" => "8".to_owned(),
         "huge.txt" => "0123456789abcde\n".repeat(READ_LIMIT / 16 + 1),
         "cut-off.txt" => "one\ntwo\n".to_owned(),
         "big.json" => r#"{"a":2}"#.to_owned(),
@@ -179,14 +183,15 @@ fn serve(bytes: &[u8], stdout: UnixStream) -> Result<(), CapabilityCallResult> {
 
 impl CapabilityInvoker for Workspace {
     fn granted(&self) -> Vec<String> {
-        self.granted
-            .then(|| "fs.read".to_owned())
-            .into_iter()
-            .collect()
+        self.grants.iter().map(ToString::to_string).collect()
     }
 
     fn command_words(&self) -> Vec<String> {
-        self.word.then(|| "fs".to_owned()).into_iter().collect()
+        [(self.word, "fs"), (self.rg, "rg")]
+            .into_iter()
+            .filter(|(offered, _)| *offered)
+            .map(|(_, word)| word.to_owned())
+            .collect()
     }
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
@@ -238,9 +243,6 @@ impl CapabilityInvoker for Workspace {
 }
 
 fn run_in(workspace: &Workspace, script: &str) -> ScriptOutcome {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
     Interpreter::new(Limits::default(), shell_threads()).run(script, workspace)
 }
 
@@ -259,6 +261,7 @@ fn a_file_operand_prints_what_the_command_prints_over_fs_cat() {
         ("tail -n +4999", None),
         ("sed -n '2500,2502p'", None),
         ("sed 3q", None),
+        ("sed '/NEEDLE/,$!d;s/x//g;2502q'", None),
         ("grep -n NEEDLE", None),
         ("grep -q NEEDLE", Some("")),
         ("wc -l", Some("5000")),
@@ -350,13 +353,20 @@ fn an_attachment_operand_is_refused_without_a_call() {
     }
 }
 
+fn unread_status(command: &str) -> u8 {
+    match command {
+        "grep" => 2,
+        _ => 1,
+    }
+}
+
 #[test]
 fn without_the_fs_word_or_its_read_grant_the_error_says_so_and_nothing_is_called() {
-    for (word, granted) in [(false, true), (true, false), (false, false)] {
+    for (word, grants) in [(false, &["fs.read"][..]), (true, &[]), (false, &[])] {
         for command in COMMANDS {
             let workspace = Workspace {
                 word,
-                granted,
+                grants,
                 ..Workspace::default()
             };
             let outcome = run_in(&workspace, &format!("{command} big.txt"));
@@ -367,7 +377,11 @@ fn without_the_fs_word_or_its_read_grant_the_error_says_so_and_nothing_is_called
                     "{name}: big.txt: no such buffer, nor a readable workspace file: this agent has no `fs.read`"
                 )
             );
-            assert_eq!(outcome.exit_code.get(), 1, "{command}: {outcome:?}");
+            assert_eq!(
+                outcome.exit_code.get(),
+                unread_status(name),
+                "{command}: {outcome:?}"
+            );
             assert_eq!(outcome.capability_calls, 0, "{command}: {outcome:?}");
             assert!(workspace.proposals.lock().is_empty(), "{command}");
         }
@@ -379,8 +393,8 @@ fn a_file_fs_cannot_read_fails_with_its_message_and_status_and_no_result() {
     for command in COMMANDS {
         let name = command.split(' ').next().unwrap();
         for (path, message, status) in [
-            ("gone.txt", "fs: gone.txt: not found", 1),
-            ("src", "fs: src: is a directory", 1),
+            ("gone.txt", "fs: gone.txt: not found", unread_status(name)),
+            ("src", "fs: src: is a directory", unread_status(name)),
             ("../up", "fs: ../up: leaves the workspace", 2),
             (
                 "denied.txt",
@@ -410,7 +424,11 @@ fn a_read_that_fails_part_way_yields_no_result_computed_from_the_part() {
             outcome.output,
             format!("{name}: fs: cut-off.txt: read failed at byte 8")
         );
-        assert_eq!(outcome.exit_code.get(), 1, "{command}: {outcome:?}");
+        assert_eq!(
+            outcome.exit_code.get(),
+            unread_status(name),
+            "{command}: {outcome:?}"
+        );
     }
     let (outcome, _) = run("cat cut-off.txt");
     assert_eq!(
@@ -438,7 +456,7 @@ fn head_reads_the_start_of_a_file_past_the_read_limit_and_tail_relays_the_limit(
 #[test]
 fn a_file_operand_neither_consumes_nor_forwards_the_pipe_before_it() {
     let (outcome, proposals) = run("echo piped | { wc -l unended.txt; cat; }");
-    assert_eq!(outcome.output, "2\npiped", "{outcome:?}");
+    assert_eq!(outcome.output, "1\npiped", "{outcome:?}");
     assert_eq!(proposals, [json!({"path": "unended.txt"})]);
 }
 
@@ -488,8 +506,10 @@ fn sipping_commands_print_what_gnu_prints_over_a_buffer_and_a_file() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     for (index, (command, input, expected, status)) in SIPS.iter().enumerate() {
         let file = format!("sip-{index}");
-        let want = format!("{}\n{status}", STANDARD.encode(expected));
-        let exit = "s=${PIPESTATUS[0]}; echo; echo $s";
+        let encoded = STANDARD.encode(expected);
+        let end = if expected.is_empty() { "" } else { "\n" };
+        let want = format!("{encoded}{end}{status}");
+        let exit = "echo ${PIPESTATUS[0]}";
         let (named, proposals) = run(&format!("{command} {file} | base64; {exit}"));
         assert_eq!(named.output, want, "{command} on a file");
         assert_eq!(proposals, [json!({"path": file})], "{command}");
@@ -522,7 +542,7 @@ fn jq_reads_a_workspace_file_with_one_call_and_fails_like_the_others_without_the
     assert_eq!(proposals, [json!({"path": "big.json"})]);
 
     let workspace = Workspace {
-        granted: false,
+        grants: &[],
         ..Workspace::default()
     };
     let outcome = run_in(&workspace, "jq '.a' big.json");
@@ -541,4 +561,391 @@ fn cat_n_numbers_on_across_buffers_and_files_as_one_stream() {
     assert_eq!(proposals, [json!({"path": "unended.txt"})]);
     let (outcome, _) = run("printf 'x\ny\n' | cat -n");
     assert_eq!(outcome.output, "     1\tx\n     2\ty", "{outcome:?}");
+}
+
+// Every row's output and status are what GNU grep 3.12 prints and returns, but for the wording of an unreadable file.
+#[rustfmt::skip]
+const GREPS: &[(&str, &str, u8)] = &[
+    ("grep hit one.rs two.rs", "one.rs:hit 1\none.rs:hit 2\ntwo.rs:hit b", 0),
+    ("grep hit -n one.rs two.rs", "one.rs:2:hit 1\none.rs:5:hit 2\ntwo.rs:1:hit b", 0),
+    ("grep -n hit one.rs gone.rs two.rs", "one.rs:2:hit 1\none.rs:5:hit 2\ngrep: fs: gone.rs: not found\ntwo.rs:1:hit b", 2),
+    ("grep -c hit one.rs gone.rs none.rs", "one.rs:2\ngrep: fs: gone.rs: not found\nnone.rs:0", 2),
+    ("grep -c hit one.rs none.rs", "one.rs:2\nnone.rs:0", 0),
+    ("grep -l hit one.rs none.rs two.rs", "one.rs\ntwo.rs", 0),
+    ("grep -l hit one.rs", "one.rs", 0),
+    ("grep -l hit none.rs", "", 1),
+    ("grep hit gone.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep -e hit gone.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep -e 'hit 2' -e 'hit b' one.rs two.rs", "one.rs:hit 2\ntwo.rs:hit b", 0),
+    ("grep 'hit 2\\|b$' one.rs two.rs", "one.rs:hit 2\ntwo.rs:hit b", 0),
+    ("grep -l hit gone.rs", "grep: fs: gone.rs: not found", 2),
+    ("echo hit | grep -l hit", "(standard input)", 0),
+    ("grep -lc hit one.rs two.rs", "one.rs\ntwo.rs", 0),
+    ("grep -lv hit one.rs two.rs", "one.rs\ntwo.rs", 0),
+    ("grep -lq hit one.rs", "", 0),
+    ("grep -m 0 -l hit one.rs two.rs", "", 1),
+    ("grep zzz one.rs two.rs", "", 1),
+    ("grep zzz one.rs gone.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep -q hit gone.rs one.rs", "grep: fs: gone.rs: not found", 0),
+    ("grep -q zzz gone.rs one.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep -m 1 hit one.rs two.rs", "one.rs:hit 1\ntwo.rs:hit b", 0),
+    ("grep -on hit one.rs two.rs", "one.rs:2:hit\none.rs:5:hit\ntwo.rs:1:hit", 0),
+    ("grep -n -C 1 hit one.rs two.rs", "one.rs-1-x\none.rs:2:hit 1\none.rs-3-y\none.rs-4-z\none.rs:5:hit 2\n--\ntwo.rs:1:hit b\ntwo.rs-2-q", 0),
+    ("grep -A 1 hit none.rs two.rs one.rs", "two.rs:hit b\ntwo.rs-q\n--\none.rs:hit 1\none.rs-y\n--\none.rs:hit 2", 0),
+    ("grep -n -C 0 hit one.rs two.rs", "one.rs:2:hit 1\n--\none.rs:5:hit 2\n--\ntwo.rs:1:hit b", 0),
+    ("grep -A 0 hit one.rs two.rs", "one.rs:hit 1\n--\none.rs:hit 2\n--\ntwo.rs:hit b", 0),
+    ("grep -B 0 hit one.rs two.rs", "one.rs:hit 1\n--\none.rs:hit 2\n--\ntwo.rs:hit b", 0),
+    ("grep -c -C 0 hit one.rs two.rs", "one.rs:2\ntwo.rs:1", 0),
+    ("printf 'no\nhit c' > buf; grep -n hit buf two.rs", "buf:2:hit c\ntwo.rs:1:hit b", 0),
+    ("printf 'no\nhit c' > buf; grep -c hit two.rs buf", "two.rs:1\nbuf:1", 0),
+    ("echo hit | grep -c hit - two.rs", "(standard input):1\ntwo.rs:1", 0),
+];
+
+#[test]
+fn grep_over_several_files_prints_what_gnu_grep_prints() {
+    for (script, output, status) in GREPS {
+        let (outcome, _) = run(script);
+        assert_eq!(outcome.output, *output, "{script}");
+        assert_eq!(outcome.exit_code.get(), *status, "{script}");
+    }
+}
+
+#[rustfmt::skip]
+const SEVERAL: &[(&str, &str, u8)] = &[
+    ("head -n 1 one.rs gone.rs two.rs", "==> one.rs <==\nx\nhead: fs: gone.rs: not found\n\n==> two.rs <==\nhit b", 1),
+    ("head -1 gone.rs one.rs", "head: fs: gone.rs: not found\n==> one.rs <==\nx", 1),
+    ("head -c 3 two.rs none.rs", "==> two.rs <==\nhit\n==> none.rs <==\nnon", 0),
+    ("head -n 0 one.rs gone.rs two.rs", "==> one.rs <==\nhead: fs: gone.rs: not found\n\n==> two.rs <==", 1),
+    ("tail -n 1 empty.txt unended.txt one.rs", "==> empty.txt <==\n\n==> unended.txt <==\nb\n==> one.rs <==\nhit 2", 0),
+    ("echo in | tail -n 1 - two.rs", "==> standard input <==\nin\n\n==> two.rs <==\nq", 0),
+    ("wc -l one.rs two.rs", "5 one.rs\n2 two.rs\n7 total", 0),
+    ("wc -l one.rs gone.rs two.rs", "5 one.rs\nwc: fs: gone.rs: not found\n2 two.rs\n7 total", 1),
+    ("wc one.rs two.rs", "5 7 18 one.rs\n2 3 8 two.rs\n7 10 26 total", 0),
+    ("wc -c -w one.rs two.rs", "7 18 one.rs\n3 8 two.rs\n10 26 total", 0),
+    ("wc -l cut-off.txt two.rs", "wc: fs: cut-off.txt: read failed at byte 8\n2 two.rs\n2 total", 1),
+    ("wc -l gone.rs lost.rs", "wc: fs: gone.rs: not found\nwc: fs: lost.rs: not found\n0 total", 1),
+    ("cat two.rs gone.rs none.rs", "hit b\nq\ncat: fs: gone.rs: not found\nnone", 1),
+    ("cat -n two.rs gone.rs none.rs", "     1\thit b\n     2\tq\ncat: fs: gone.rs: not found\n     3\tnone", 1),
+    ("jq -c . a.json gone.json big.json", "jq: fs: gone.json: not found\n{\"a\":1}\n{\"a\":2}", 1),
+    ("jq -s -c 'map(.a)' a.json big.json", "[1,2]", 0),
+    ("jq -s length a.json gone.json big.json", "jq: fs: gone.json: not found\n2", 1),
+    ("jq -s length cut-off.txt seven", "jq: fs: cut-off.txt: read failed at byte 8\n1", 1),
+    ("jq -s length gone.json lost.json", "jq: fs: gone.json: not found\njq: fs: lost.json: not found", 1),
+    ("jq . seven eight", "7\n8", 0),
+    ("jq .a a.json --arg x y big.json", "1\n2", 0),
+    ("echo '{\"a\":3}' > buf; jq .a buf a.json", "3\n1", 0),
+];
+
+#[test]
+fn several_files_are_read_in_order_past_one_that_cannot_be_read() {
+    for (script, output, status) in SEVERAL {
+        let (outcome, _) = run(script);
+        assert_eq!(outcome.output, *output, "{script}");
+        assert_eq!(outcome.exit_code.get(), *status, "{script}");
+    }
+}
+
+#[test]
+fn an_unreadable_file_among_several_is_named_whatever_the_reason() {
+    for (command, status) in [
+        ("cat", 126),
+        ("cat -n", 126),
+        ("head", 126),
+        ("tail", 126),
+        ("wc -l", 126),
+        ("jq -s length", 126),
+        ("grep 7", 2),
+    ] {
+        let name = command.split(' ').next().unwrap();
+        let (outcome, _) = run(&format!("{command} denied.txt seven"));
+        assert!(
+            outcome.output.starts_with(&format!(
+                "{name}: denied.txt: fs.read: denied: policy refused this path\n"
+            )),
+            "{command}: {outcome:?}"
+        );
+        assert_eq!(outcome.exit_code.get(), status, "{command}: {outcome:?}");
+    }
+    let (outcome, _) = run("printf '/wo=' | base64 -d > bad; grep -c 7 bad seven");
+    assert!(
+        outcome.output.starts_with("grep: bad: ") && outcome.output.ends_with("\nseven:1"),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+}
+
+#[test]
+fn each_of_several_files_costs_one_read_and_the_call_limit_ends_the_script() {
+    for command in ["grep -c a", "cat", "cat -n", "head", "tail", "wc -l"] {
+        let (outcome, proposals) = run(&format!("{command} one.rs two.rs none.rs"));
+        assert_eq!(outcome.capability_calls, 3, "{command}: {outcome:?}");
+        let paths = proposals
+            .iter()
+            .map(|proposal| proposal["path"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, ["one.rs", "two.rs", "none.rs"], "{command}");
+
+        let workspace = Workspace::default();
+        let limits = Limits {
+            max_capability_calls: 2,
+            ..Limits::default()
+        };
+        let outcome = Interpreter::new(limits, shell_threads()).run(
+            &format!("{command} one.rs two.rs none.rs; echo unreached"),
+            &workspace,
+        );
+        assert_ne!(outcome.exit_code.get(), 0, "{command}: {outcome:?}");
+        assert!(!outcome.output.contains("unreached"), "{outcome:?}");
+        assert_eq!(workspace.proposals.lock().len(), 2, "{command}");
+    }
+    let (outcome, proposals) = run("jq -s length a.json big.json");
+    assert_eq!(outcome.capability_calls, 2, "{outcome:?}");
+    assert_eq!(proposals.len(), 2);
+    let (outcome, proposals) = run("jq -n 1 a.json big.json");
+    assert_eq!(outcome.output, "1", "{outcome:?}");
+    assert!(proposals.is_empty(), "{proposals:?}");
+}
+
+#[test]
+fn files_after_the_answer_are_not_read() {
+    for script in [
+        "grep filler big.txt one.rs | head -n 1",
+        "cat big.txt one.rs | head -n 1",
+        "cat -n big.txt one.rs | head -n 1",
+        "tail -n +1 big.txt one.rs | head -n 1",
+        "grep -q filler big.txt one.rs",
+    ] {
+        let (outcome, proposals) = run(script);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(proposals, [json!({"path": "big.txt"})], "{script}");
+    }
+}
+
+#[test]
+fn jq_holds_several_files_within_the_retained_value_budget() {
+    let run = |script: &str, max_value_bytes: usize| {
+        let limits = Limits {
+            max_value_bytes: max_value_bytes as u64,
+            ..Limits::default()
+        };
+        Interpreter::new(limits, shell_threads()).run(script, &Workspace::default())
+    };
+    let one = big_text().len();
+    let blank = format!(": > e; jq -s length{}", " e".repeat(100));
+    let cut_off = format!("jq -s length{} seven", " cut-off.txt".repeat(20));
+    for (script, limit, fits) in [
+        ("jq -s length big.txt seven", one * 3 / 2, true),
+        ("jq -s length big.txt big.txt", one * 3 / 2, false),
+        (&blank, 200, true),
+        (&blank, 100, false),
+        (&cut_off, 100, true),
+    ] {
+        let outcome = run(&format!("{script}; echo reached"), limit);
+        assert_eq!(
+            !outcome.output.contains("bytes of values"),
+            fits,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.output.ends_with("reached"),
+            fits,
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_capture_names_the_file_with_bad_bytes_and_keeps_the_next_one() {
+    for (what, bytes) in [("an invalid byte", "/w=="), ("half a character", "ww==")] {
+        for (command, kept) in [
+            ("head", "==> good <==\nok"),
+            ("head -c 1", "==> good <==\no"),
+            ("tail", "==> good <==\nok"),
+            ("cat -n", "\tok"),
+        ] {
+            let name = command.split(' ').next().unwrap();
+            let (outcome, _) = run(&format!(
+                "printf {bytes} | base64 -d > bad; echo ok > good; x=$({command} bad good); echo \"$? $x\""
+            ));
+            assert_eq!(
+                outcome.output.matches("not valid UTF-8").count(),
+                1,
+                "{command} on {what}: {outcome:?}"
+            );
+            assert!(
+                outcome.output.starts_with(&format!("{name}: bad: "))
+                    && outcome.output.contains("\n1 ")
+                    && outcome.output.ends_with(kept),
+                "{command} on {what}: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn several_files_print_the_same_into_a_buffer_a_capture_and_a_pipe() {
+    for command in [
+        "grep -n hit one.rs two.rs",
+        "head -n 1 one.rs two.rs",
+        "wc one.rs two.rs",
+        "cat one.rs two.rs",
+        "jq . seven eight",
+    ] {
+        let (terminal, _) = run(command);
+        for script in [
+            format!("{command} > out; cat out"),
+            format!("x=$({command}); echo \"$x\""),
+            format!("{command} | cat"),
+        ] {
+            assert_eq!(run(&script).0.output, terminal.output, "{script}");
+        }
+    }
+}
+
+const POINTER: &str = "file names aren't expanded here; `rg PATTERN DIR` searches a directory";
+
+#[test]
+fn a_star_that_is_no_file_points_to_rg_only_where_rg_is_offered() {
+    for command in COMMANDS {
+        let name = command.split(' ').next().unwrap();
+        for (rg, pointer) in [(true, POINTER), (false, "file names aren't expanded here")] {
+            for (grants, cause) in [
+                (&["fs.read"][..], "fs: src/*.rs: not found"),
+                (
+                    &[],
+                    "src/*.rs: no such buffer, nor a readable workspace file: this agent has no `fs.read`",
+                ),
+            ] {
+                let workspace = Workspace {
+                    rg,
+                    grants,
+                    ..Workspace::default()
+                };
+                let outcome = run_in(&workspace, &format!("{command} src/*.rs"));
+                assert_eq!(outcome.output, format!("{name}: {cause}; {pointer}"));
+                assert_eq!(
+                    outcome.exit_code.get(),
+                    unread_status(name),
+                    "{command}: {outcome:?}"
+                );
+            }
+        }
+    }
+    let (outcome, _) = run("echo hit > 'a*'; grep hit 'a*'; grep -c hit 'a*' one.rs");
+    assert_eq!(outcome.output, "hit\na*:1\none.rs:2", "{outcome:?}");
+}
+
+#[test]
+fn a_recursive_grep_points_to_rg_only_where_rg_is_offered() {
+    for (flags, refused) in [
+        ("-r", "-r"),
+        ("-R", "-R"),
+        ("-rn", "-r"),
+        ("-nR", "-R"),
+        ("--recursive", "--recursive"),
+    ] {
+        let script = format!("grep {flags} hit src");
+        let workspace = Workspace {
+            rg: true,
+            ..Workspace::default()
+        };
+        let outcome = run_in(&workspace, &script);
+        assert_eq!(
+            outcome.output,
+            format!("grep: option not yet supported: {refused}; {POINTER}")
+        );
+        assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+        assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
+
+        let (outcome, _) = run(&script);
+        assert!(
+            outcome.output.starts_with(&format!(
+                "grep: option not yet supported: {refused} (supported: -v "
+            )),
+            "{outcome:?}"
+        );
+        assert!(!outcome.output.contains("rg"), "{outcome:?}");
+    }
+}
+
+#[test]
+fn sed_in_place_names_fs_edit_only_for_an_agent_that_can_write_files() {
+    for (flags, refused) in [
+        ("-i", "-i"),
+        ("-i.bak", "-i"),
+        ("-ni", "-i"),
+        ("-E -i", "-i"),
+        ("--in-place", "--in-place"),
+        ("--in-place=.bak", "--in-place"),
+    ] {
+        for (word, grants, hint) in [
+            (
+                true,
+                &["fs.write"][..],
+                "; use fs edit FILE --old TEXT --new TEXT",
+            ),
+            (true, &["fs.read"], ""),
+            (false, &["fs.read", "fs.write"], ""),
+        ] {
+            let workspace = Workspace {
+                word,
+                grants,
+                ..Workspace::default()
+            };
+            let outcome = run_in(&workspace, &format!("sed {flags} 's/a/b/' big.txt"));
+            assert_eq!(
+                outcome.output,
+                format!("sed: {refused} is not supported{hint}")
+            );
+            assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+            assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_test_names_fs_stat_only_for_an_agent_that_can_read_files() {
+    for flag in ["-d", "-e", "-f", "-r", "-w", "-x", "-s"] {
+        for (command, script) in [
+            ("test", format!("test {flag} big.txt")),
+            ("[", format!("[ ! {flag} big.txt ]")),
+            ("[[", format!("[[ {flag} big.txt ]]")),
+        ] {
+            for (word, grants, way_on) in [
+                (true, &["fs.read"][..], "; use `fs stat PATH`"),
+                (true, &["fs.write"], ": this agent can't read a workspace"),
+                (false, &["fs.read"], ": this agent can't read a workspace"),
+            ] {
+                let workspace = Workspace {
+                    word,
+                    grants,
+                    ..Workspace::default()
+                };
+                let outcome = run_in(&workspace, &script);
+                assert_eq!(
+                    outcome.output,
+                    format!("{command}: file test {flag} is not supported{way_on}")
+                );
+                assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+                assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cat_n_numbers_a_file_with_empty_lines_as_native_nl_ba_does() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("gaps.txt");
+    std::fs::write(&path, "a\n\n\nb\n\n").unwrap();
+    let native = std::process::Command::new("nl")
+        .arg("-ba")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    let (outcome, _) = run("cat -n gaps.txt; printf end");
+    assert_eq!(
+        outcome.output,
+        format!("{}end", String::from_utf8(native.stdout).unwrap())
+    );
 }

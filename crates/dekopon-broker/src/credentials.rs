@@ -5,7 +5,7 @@ use std::{
 
 use dekopon_capability::EffectKind;
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUseProposal,
+    Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUse, SecretUseForm,
 };
 use dekopon_policy::{
     DEFAULT_SECRET_USE_POLICY_ID, SecretSelection, SecretUseEffect, SecretUsePolicy,
@@ -117,15 +117,17 @@ pub enum CredentialProblem {
         provider: ProviderId,
     },
     #[error(
-        "agents.{agent}.credentials.{provider}.default lists {}, which all bind {}; keep one default for each capability and list the others under pick",
+        "agents.{agent}.credentials.{provider}.default lists {}, which all bind {} on {}; keep one default for each capability and host and list the others under pick",
         join(.secrets),
-        join(.capabilities)
+        join(.capabilities),
+        join(.hosts)
     )]
     OverlappingDefaults {
         agent: AgentId,
         provider: ProviderId,
         secrets: Vec<SecretDrn>,
         capabilities: Vec<CapabilityId>,
+        hosts: Vec<String>,
     },
     #[error(
         "agents.{agent}.credentials.{provider} lists {secret}, which the secret map binds more than once for {}; a listed credential needs one sink for each capability",
@@ -166,6 +168,37 @@ pub enum CredentialWarning {
         "UNKNOWN AGENT: agents.{agent}.credentials is set, but no policy names that agent in agent.prompt or context.agent"
     )]
     UnknownAgent { agent: AgentId },
+    #[error("REFUSED: agents.{agent}.credentials.{provider} {}", refused_cause(.capabilities, .gap))]
+    Refused {
+        agent: AgentId,
+        provider: ProviderId,
+        capabilities: Vec<CapabilityId>,
+        gap: LoginGap,
+    },
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LoginGap {
+    EveryHost,
+    Unnamed,
+    Hosts(Vec<String>),
+}
+
+fn refused_cause(capabilities: &[CapabilityId], gap: &LoginGap) -> String {
+    let commands = join(capabilities);
+    let fix = "bind a listed login there, or list a `sink: none` entry as a default";
+    match gap {
+        LoginGap::EveryHost => format!("has no login bound for {commands}; {fix}"),
+        LoginGap::Unnamed => format!(
+            "has no default login for {commands}, only picks; a call that names none uses the one pick open to the person asking, and is refused when that is none or several: list a default or a `sink: none` entry, or permit each person one"
+        ),
+        LoginGap::Hosts(hosts) => {
+            format!(
+                "has no default login on {} for {commands}; {fix}",
+                join(hosts)
+            )
+        }
+    }
 }
 
 impl CredentialWarning {
@@ -175,13 +208,14 @@ impl CredentialWarning {
             Self::Unlisted { .. } => "unlisted-credential",
             Self::Unbound { .. } => "unbound-credential",
             Self::UnknownAgent { .. } => "unknown-agent",
+            Self::Refused { .. } => "refused-command",
         }
     }
 }
 
 const fn unbound_cause(role: CredentialRole) -> &'static str {
     match role {
-        CredentialRole::Default => "a default needs an HTTP binding in the secret map",
+        CredentialRole::Default => "a default needs an HTTP or `none` binding in the secret map",
         CredentialRole::Pick => "a pick needs an HTTP or VM persona binding in the secret map",
         CredentialRole::Egress => {
             "an egress login needs an egressProfile that names it, and a vmEgressProfile binding for that capability or a chatgptSubscription source"
@@ -226,6 +260,10 @@ pub struct CredentialRow {
 pub struct BoundCapability {
     pub capability: CapabilityId,
     pub effect: EffectKind,
+    pub sink: SecretSinkKind,
+    pub hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -242,7 +280,26 @@ pub struct CredentialListing {
 pub struct UncredentialedRow {
     pub agent: AgentId,
     pub provider: ProviderId,
+    pub unnamed: UnnamedCall,
     pub capabilities: Vec<CapabilityId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnnamedCall {
+    Anonymous,
+    NeedsName,
+    Refused,
+}
+
+impl UnnamedCall {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anonymous => "no credential",
+            Self::NeedsName => "the one pick open to the person, else refused without --secret",
+            Self::Refused => "refused, no login bound",
+        }
+    }
 }
 
 impl CredentialRow {
@@ -255,6 +312,11 @@ impl CredentialRow {
                     formatter.write_str("\twrite")?;
                 }
             }
+            write!(formatter, "\t{}", bound.sink)?;
+            if let Some(header) = &bound.header {
+                write!(formatter, " {header}")?;
+            }
+            write!(formatter, " on {}", bound.hosts.join(", "))?;
         }
         for capability in &self.egress_profiles {
             write!(formatter, "\n{indent}egress profile\t{capability}")?;
@@ -312,7 +374,7 @@ impl fmt::Display for UncredentialedRow {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "agent\t{}\t{}", self.agent, self.provider)?;
         for capability in &self.capabilities {
-            write!(formatter, "\n  {capability}: no credential")?;
+            write!(formatter, "\n  {capability}: {}", self.unnamed.as_str())?;
         }
         Ok(())
     }
@@ -383,17 +445,18 @@ impl ConstraintCatalog {
 }
 
 impl SecretCatalog {
-    fn default_binding<'a>(
+    pub(crate) fn default_bindings<'a>(
         &'a self,
         list: &ProviderCredentials,
         capability: &CapabilityId,
-    ) -> Option<&'a SecretUseBinding> {
+    ) -> Vec<&'a SecretUseBinding> {
         list.default
             .iter()
-            .find_map(|secret| self.http_binding(capability, secret))
+            .filter_map(|secret| self.http_binding(capability, secret))
+            .collect()
     }
 
-    fn http_binding(
+    pub(crate) fn http_binding(
         &self,
         capability: &CapabilityId,
         secret: &SecretDrn,
@@ -401,13 +464,48 @@ impl SecretCatalog {
         self.bindings.iter().find(|binding| {
             &binding.secret == secret
                 && binding.capabilities.contains(capability)
-                && match binding.sink {
-                    SecretSinkKind::HttpBearer
-                    | SecretSinkKind::HttpBasic
-                    | SecretSinkKind::HttpBot => true,
-                    SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
-                }
+                && binding.serves_http()
         })
+    }
+
+    pub(crate) fn unnamed_login<'a>(
+        &'a self,
+        list: &'a ProviderCredentials,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+    ) -> CommandLogin<'a> {
+        let defaults = self.default_bindings(list, capability);
+        match defaults.as_slice() {
+            [] if set.constraints.http.is_none() => CommandLogin::Anonymous,
+            [] if !list.default.is_empty() => CommandLogin::Unbound(&list.default),
+            [] if !list.pick.is_empty() => CommandLogin::NeedsName {
+                listed: &list.pick,
+                open: Vec::new(),
+            },
+            [] => CommandLogin::Anonymous,
+            [only] if !only.sends_nothing() => CommandLogin::One {
+                binding: only,
+                listed: &list.default,
+            },
+            [_, ..] => CommandLogin::ByHost {
+                bindings: defaults,
+                listed: &list.default,
+            },
+        }
+    }
+
+    pub(crate) fn sendable_picks<'a>(
+        &'a self,
+        list: &ProviderCredentials,
+        capability: &CapabilityId,
+        kind: CommandKind,
+    ) -> Vec<&'a SecretUseBinding> {
+        let defaults = self.default_bindings(list, capability);
+        list.pick
+            .iter()
+            .filter_map(|secret| self.http_binding(capability, secret))
+            .filter(|binding| kind.sends(binding) && !defaults.contains(binding))
+            .collect()
     }
 
     fn can_use(
@@ -420,7 +518,8 @@ impl SecretCatalog {
         match role {
             CredentialRole::Default => self.http_binding(capability, secret).is_some(),
             CredentialRole::Pick => {
-                self.http_binding(capability, secret).is_some()
+                self.http_binding(capability, secret)
+                    .is_some_and(|binding| !binding.sends_nothing())
                     || self
                         .binding_for_sink(capability, secret, SecretSinkKind::VmPrecondition)
                         .is_some()
@@ -450,17 +549,12 @@ impl SecretCatalog {
                     provider: provider.clone(),
                 });
             }
-            let mut overlaps = BTreeMap::<Vec<&SecretDrn>, Vec<CapabilityId>>::new();
+            let mut overlaps = BTreeMap::<(Vec<SecretDrn>, Vec<String>), Vec<CapabilityId>>::new();
             let mut ambiguous = BTreeMap::<&SecretDrn, Vec<CapabilityId>>::new();
             for (capability, _) in constraints.of_provider(provider) {
-                let defaults = list
-                    .default
-                    .iter()
-                    .filter(|secret| self.http_binding(capability, secret).is_some())
-                    .collect::<Vec<_>>();
-                if defaults.len() > 1 {
+                for overlap in shared_hosts(&self.default_bindings(list, capability)) {
                     overlaps
-                        .entry(defaults)
+                        .entry(overlap)
                         .or_default()
                         .push(capability.clone());
                 }
@@ -480,14 +574,19 @@ impl SecretCatalog {
                     }
                 }
             }
-            problems.extend(overlaps.into_iter().map(|(secrets, capabilities)| {
-                CredentialProblem::OverlappingDefaults {
-                    agent: agent.clone(),
-                    provider: provider.clone(),
-                    secrets: secrets.into_iter().cloned().collect(),
-                    capabilities,
-                }
-            }));
+            problems.extend(
+                overlaps
+                    .into_iter()
+                    .map(|((secrets, hosts), capabilities)| {
+                        CredentialProblem::OverlappingDefaults {
+                            agent: agent.clone(),
+                            provider: provider.clone(),
+                            secrets,
+                            capabilities,
+                            hosts,
+                        }
+                    }),
+            );
             problems.extend(ambiguous.into_iter().map(|(secret, capabilities)| {
                 CredentialProblem::AmbiguousCredential {
                     agent: agent.clone(),
@@ -514,33 +613,146 @@ impl SecretCatalog {
     }
 }
 
+impl SecretUseBinding {
+    pub(crate) const fn serves_http(&self) -> bool {
+        match self.sink {
+            SecretSinkKind::HttpBearer
+            | SecretSinkKind::HttpBasic
+            | SecretSinkKind::HttpBot
+            | SecretSinkKind::HttpHeader
+            | SecretSinkKind::Nothing => true,
+            SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
+        }
+    }
+}
+
+pub(crate) fn same_destination(left: &str, right: &str) -> bool {
+    fn host(authority: &str) -> &str {
+        authority.strip_suffix(":443").unwrap_or(authority)
+    }
+    host(left).eq_ignore_ascii_case(host(right))
+}
+
+fn uncovered(
+    defaults: &[&SecretUseBinding],
+    http: &dekopon_capability::HttpConstraints,
+) -> Option<LoginGap> {
+    let hosts = http
+        .allowed_hosts
+        .iter()
+        .filter(|host| !defaults.iter().any(|binding| binds_host(binding, host)))
+        .cloned()
+        .collect::<Vec<_>>();
+    (!hosts.is_empty()).then_some(LoginGap::Hosts(hosts))
+}
+
+fn binds_host(binding: &SecretUseBinding, host: &str) -> bool {
+    binding
+        .allowed_hosts
+        .iter()
+        .any(|bound| same_destination(bound, host))
+}
+
+fn shared_hosts(defaults: &[&SecretUseBinding]) -> BTreeMap<Vec<SecretDrn>, Vec<String>> {
+    let mut shared = BTreeMap::<Vec<SecretDrn>, Vec<String>>::new();
+    for host in defaults.iter().flat_map(|binding| &binding.allowed_hosts) {
+        let secrets = defaults
+            .iter()
+            .filter(|binding| binds_host(binding, host))
+            .map(|binding| binding.secret.clone())
+            .collect::<Vec<_>>();
+        if secrets.len() < 2 {
+            continue;
+        }
+        let hosts = shared.entry(secrets).or_default();
+        if !hosts.iter().any(|seen| same_destination(seen, host)) {
+            hosts.push(host.clone());
+        }
+    }
+    shared
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommandKind {
+    Http,
+    Vm,
+}
+
+impl CommandKind {
+    pub(crate) const fn of(secret_use: Option<&SecretUse>) -> Self {
+        match secret_use {
+            Some(SecretUse {
+                form: SecretUseForm::VmPreconditions { .. },
+                ..
+            }) => Self::Vm,
+            Some(SecretUse {
+                form:
+                    SecretUseForm::HttpBearer
+                    | SecretUseForm::HttpBasic { .. }
+                    | SecretUseForm::HttpBot
+                    | SecretUseForm::HttpHeader,
+                ..
+            })
+            | None => Self::Http,
+        }
+    }
+
+    pub(crate) const fn sends(self, binding: &SecretUseBinding) -> bool {
+        match binding.sink {
+            SecretSinkKind::HttpBearer => true,
+            SecretSinkKind::HttpBasic | SecretSinkKind::HttpBot | SecretSinkKind::HttpHeader => {
+                match self {
+                    Self::Http => true,
+                    Self::Vm => false,
+                }
+            }
+            SecretSinkKind::Nothing
+            | SecretSinkKind::VmPrecondition
+            | SecretSinkKind::VmEgressProfile => false,
+        }
+    }
+}
+
+pub(crate) enum CommandLogin<'a> {
+    Named,
+    Anonymous,
+    LonePick(&'a SecretUseBinding),
+    One {
+        binding: &'a SecretUseBinding,
+        listed: &'a BTreeSet<SecretDrn>,
+    },
+    ByHost {
+        bindings: Vec<&'a SecretUseBinding>,
+        listed: &'a BTreeSet<SecretDrn>,
+    },
+    Unbound(&'a BTreeSet<SecretDrn>),
+    NeedsName {
+        listed: &'a BTreeSet<SecretDrn>,
+        open: Vec<&'a SecretDrn>,
+    },
+    NeedsRunner {
+        listed: Option<&'a BTreeSet<SecretDrn>>,
+        open: Vec<&'a SecretDrn>,
+    },
+}
+
 pub(crate) struct SelectedSecret<'a> {
     pub(crate) binding: &'a SecretUseBinding,
     pub(crate) selection: SecretSelection,
 }
 
 impl Broker {
-    pub(crate) fn default_binding(
-        &self,
-        actor: &Actor,
-        capability: &CapabilityId,
-    ) -> Option<&SecretUseBinding> {
-        let set = self.constraints.get(capability)?;
-        let list = self.constraints.listed(actor, &set.provider)?;
-        self.secrets.default_binding(list, capability)
-    }
-
     pub(crate) fn select_secret(
         &self,
         actor: &Actor,
         capability: &CapabilityId,
-        proposal: &SecretUseProposal,
+        secret_use: &SecretUse,
     ) -> Option<SelectedSecret<'_>> {
         let binding = self
             .secrets
             .bindings
             .iter()
-            .find(|binding| binding.matches(capability, proposal))?;
+            .find(|binding| binding.matches(capability, secret_use))?;
         self.select_binding(actor, capability, binding)
     }
 
@@ -552,7 +764,11 @@ impl Broker {
     ) -> Option<SelectedSecret<'a>> {
         let set = self.constraints.get(capability)?;
         let list = self.constraints.listed(actor, &set.provider)?;
-        let selection = if self.secrets.default_binding(list, capability) == Some(binding) {
+        let selection = if self
+            .secrets
+            .default_bindings(list, capability)
+            .contains(&binding)
+        {
             SecretSelection::Default
         } else if list.pick.contains(&binding.secret) {
             SecretSelection::Proposed
@@ -588,19 +804,58 @@ impl Broker {
                     unbound,
                 });
             }
-            let capabilities = self
-                .constraints
-                .of_provider(provider)
-                .filter(|(capability, _)| self.secrets.default_binding(list, capability).is_none())
-                .map(|(capability, _)| capability.clone())
-                .collect::<Vec<_>>();
-            if !capabilities.is_empty() {
-                uncredentialed.push(UncredentialedRow {
+            let mut unnamed = BTreeMap::<UnnamedCall, Vec<CapabilityId>>::new();
+            let mut gaps = BTreeMap::<LoginGap, Vec<CapabilityId>>::new();
+            for (capability, set) in self.constraints.of_provider(provider) {
+                let Some(http) = &set.constraints.http else {
+                    continue;
+                };
+                let (call, gap) = match self.secrets.unnamed_login(list, capability, set) {
+                    CommandLogin::Named | CommandLogin::Anonymous => {
+                        (Some(UnnamedCall::Anonymous), None)
+                    }
+                    CommandLogin::NeedsName { .. }
+                        if !self
+                            .secrets
+                            .sendable_picks(list, capability, CommandKind::Http)
+                            .is_empty() =>
+                    {
+                        (Some(UnnamedCall::NeedsName), Some(LoginGap::Unnamed))
+                    }
+                    CommandLogin::NeedsName { .. }
+                    | CommandLogin::NeedsRunner { .. }
+                    | CommandLogin::Unbound(_) => {
+                        (Some(UnnamedCall::Refused), Some(LoginGap::EveryHost))
+                    }
+                    CommandLogin::One { binding, .. } | CommandLogin::LonePick(binding) => {
+                        (None, uncovered(&[binding], http))
+                    }
+                    CommandLogin::ByHost { bindings, .. } => (None, uncovered(&bindings, http)),
+                };
+                if let Some(call) = call {
+                    unnamed.entry(call).or_default().push(capability.clone());
+                }
+                // Cedar refuses a capability no permit names before any login matters.
+                if let Some(gap) = gap.filter(|_| self.policy.names_in_a_permit(capability)) {
+                    gaps.entry(gap).or_default().push(capability.clone());
+                }
+            }
+            uncredentialed.extend(unnamed.into_iter().map(|(unnamed, capabilities)| {
+                UncredentialedRow {
+                    agent: agent.clone(),
+                    provider: provider.clone(),
+                    unnamed,
+                    capabilities,
+                }
+            }));
+            warnings.extend(gaps.into_iter().map(|(gap, capabilities)| {
+                CredentialWarning::Refused {
                     agent: agent.clone(),
                     provider: provider.clone(),
                     capabilities,
-                });
-            }
+                    gap,
+                }
+            }));
         }
         warnings.extend(self.unknown_agents());
         let bound = self.secrets.drns().collect::<BTreeSet<_>>();
@@ -653,13 +908,25 @@ impl Broker {
             .bindings
             .iter()
             .filter(|binding| &binding.secret == secret)
-            .flat_map(|binding| &binding.capabilities)
+            .flat_map(|binding| {
+                binding.capabilities.iter().map(move |capability| {
+                    (
+                        capability,
+                        binding.sink,
+                        &binding.allowed_hosts,
+                        binding.header.as_ref(),
+                    )
+                })
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter_map(|capability| {
+            .filter_map(|(capability, sink, hosts, header)| {
                 Some(BoundCapability {
                     capability: capability.clone(),
                     effect: self.constraints.get(capability)?.effect,
+                    sink,
+                    hosts: hosts.clone(),
+                    header: header.cloned(),
                 })
             })
             .collect();

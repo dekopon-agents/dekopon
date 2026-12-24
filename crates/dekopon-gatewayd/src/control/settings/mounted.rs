@@ -1,16 +1,14 @@
 use std::{
     collections::BTreeMap,
     future::pending,
-    path::Path,
     sync::atomic::{AtomicU16, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -23,7 +21,9 @@ use dekopon_capability::{
     EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
     InvocationResult,
 };
-use dekopon_core::{Actor, AttestedSubject, CapabilityId, RiskLevel, SecretDrn, SecretSinkKind};
+use dekopon_core::{
+    Actor, AttestedSubject, CapabilityId, PrincipalId, RiskLevel, SecretDrn, SecretSinkKind,
+};
 use dekopon_http_host::LoopbackHttpsPin;
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use serde_json::{Value, json};
@@ -31,9 +31,9 @@ use serde_json::{Value, json};
 use crate::{
     control::{
         router,
-        tests::{routes_with_authored_prompt, scope, signing_fixture},
+        tests::{routes_with_authored_prompt, scope, signing_fixture, stores},
     },
-    store::{DurableSettings, LegacyInputs, SyncMode},
+    store::{DurableSettings, SyncMode},
 };
 
 use super::*;
@@ -58,14 +58,12 @@ impl SecretResolver for SettingsSigner {
             READ_SECRET => ("get", SETTINGS_READ_OPERATION),
             PATCH_SECRET => ("patch", SETTINGS_PATCH_OPERATION),
             _ => {
-                return Err(SecretResolutionError {
-                    category: "unknown-settings-fixture",
-                });
+                return Err(SecretResolutionError::permanent("unknown-settings-fixture"));
             }
         };
-        Ok(SecretMaterial::control(
+        Ok(SecretMaterial::signed(
             self.0.clone(),
-            Arc::new(BTreeMap::from([(id.into(), operation.into())])),
+            SignedLogin::Control(Arc::new(BTreeMap::from([(id.into(), operation.into())]))),
         ))
     }
 }
@@ -73,13 +71,10 @@ impl SecretResolver for SettingsSigner {
 #[tokio::test]
 async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches() {
     let directory = tempfile::tempdir().unwrap();
-    let store = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let store = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let tls = rcgen::generate_simple_self_signed(vec!["settings.test".to_owned()]).unwrap();
@@ -107,7 +102,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let app = router(
         routes_with_authored_prompt(&long_authored, true).await,
         verifier,
-        Some(Arc::clone(&store)),
+        stores(Some(Arc::clone(&store))),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     )
@@ -206,6 +201,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
         );
     }
     assert_footer_settings(&broker).await;
+    assert_footer_template(&broker).await;
     assert_thread_models(&broker).await;
     server.abort();
     let _stopped = server.await;
@@ -239,6 +235,29 @@ async fn assert_thread_models(broker: &Broker) {
         );
         assert_eq!(view["defaults"]["threadModel"], "local-qwen");
         assert_eq!(view["effective"]["threadModel"], expected);
+    }
+}
+
+async fn assert_footer_template(broker: &Broker) {
+    let bad = r#"{"set":{"footerTemplate":"{{ frist_token }}"}}"#;
+    let (result, bytes) = invoke(broker, Some(bad), 300).await;
+    assert_eq!(result.outcome, InvocationOutcome::Failed);
+    assert!(bytes.is_empty());
+    let reason = result.detail.unwrap().message;
+    println!("{reason}");
+    assert!(
+        reason.starts_with("unknown variable frist_token; use model, effort,"),
+        "{reason}"
+    );
+    let good =
+        r#"{"set":{"footerTemplate":"{% if first_token > 5 %}slow{% else %}fast{% endif %}"}}"#;
+    for (index, patch) in [Some(good), None].into_iter().enumerate() {
+        let (result, bytes) = invoke(broker, patch, index + 301).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        println!("{} bytes", bytes.len());
+        assert_eq!(view["footerTemplate"]["sample"], "fast");
+        assert_eq!(view["effective"].is_object(), patch.is_none());
     }
 }
 
@@ -283,6 +302,10 @@ fn assert_private_view(bytes: &[u8], progress_detail: &str, source: &str, hidden
             .is_none()
     );
     assert!(view["schema"]["description"].is_string());
+    assert_eq!(
+        view["reactionsOnMyAnswersHere"].is_object(),
+        view["footerTemplate"].is_object()
+    );
     let response = String::from_utf8_lossy(bytes);
     for text in hidden {
         assert!(!response.contains(text));
@@ -386,6 +409,7 @@ async fn broker(
     pin: LoopbackHttpsPin,
     signer: ConfirmedKey,
 ) -> Broker {
+    dekopon_broker_host::enable_test_component_memoization();
     let provider = "gateway-control"
         .parse::<dekopon_core::ProviderId>()
         .unwrap();
@@ -405,6 +429,7 @@ async fn broker(
             capabilities: [capability.clone()].into(),
             sink: SecretSinkKind::HttpBearer,
             basic_username: None,
+            header: None,
             allowed_hosts: vec![authority.clone()],
             allowed_methods: vec![method.to_owned()],
             allowed_paths: vec![HttpPathRule::Exact {
@@ -418,7 +443,6 @@ async fn broker(
             ConstraintSet {
                 provider: provider.clone(),
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 effect,
                 risk: RiskLevel::Low,
                 constraints: ExecutionConstraints {
@@ -449,8 +473,7 @@ async fn broker(
         loopback_https_pin: Some(pin),
         ..BrokerHostOptions::default()
     };
-    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/gateway-control-provider.wasm");
+    let artifact = dekopon_test_support::provider_fixture("gateway-control-provider.wasm");
     let registry = BrokerProviderRegistry::load_with_options(
         [artifact],
         BrokerHostLimits::default(),

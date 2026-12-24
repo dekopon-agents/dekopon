@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    num::NonZeroU64,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -9,7 +8,6 @@ use std::{
 
 use async_trait::async_trait;
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_broker_protocol::{Grant, GrantId, UsageClasses};
 use dekopon_capability::{
     EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
 };
@@ -24,10 +22,10 @@ use tracing_subscriber::prelude::*;
 
 use crate::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits,
-    CapabilityRoute, ConstraintCatalog, ConstraintSet, CookieSet, EgressError, EgressProfile,
-    EgressProfileMaterial, EgressPush, EgressReturn, IdentityDirectory, InvocationRequest,
-    PolicyEngine, PolicyWorld, PushedToken, SecretCatalog, SecretMaterial, SecretResolutionError,
-    SecretResolver, SecretUseBinding, TokenTarget,
+    ConstraintCatalog, ConstraintSet, CookieSet, EgressError, EgressProfile, EgressProfileMaterial,
+    EgressPush, EgressReturn, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
+    PushedToken, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding, TokenTarget,
 };
 
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
@@ -78,9 +76,7 @@ impl SecretResolver for ProfileResolver {
         if secret.as_str() == RUNNER {
             Ok(SecretMaterial::new(self.runner.as_bytes().to_vec()))
         } else {
-            Err(SecretResolutionError {
-                category: "missing",
-            })
+            Err(SecretResolutionError::permanent("missing"))
         }
     }
 
@@ -89,9 +85,10 @@ impl SecretResolver for ProfileResolver {
         profile: &SecretDrn,
     ) -> Result<EgressProfileMaterial, SecretResolutionError> {
         self.pushes.fetch_add(1, Ordering::SeqCst);
-        let token = self.tokens.get(profile).ok_or(SecretResolutionError {
-            category: "missing",
-        })?;
+        let token = self
+            .tokens
+            .get(profile)
+            .ok_or(SecretResolutionError::permanent("missing"))?;
         Ok(material(token))
     }
 }
@@ -152,7 +149,6 @@ fn vm_set(authority: &str) -> ConstraintSet {
         egress_profile: Some(EgressProfile {
             drn: PROFILE.parse().expect("profile DRN"),
         }),
-        route: CapabilityRoute::Generic,
         provider: "http-probe".parse().expect("provider"),
         effect: EffectKind::ReadOnly,
         risk: RiskLevel::Low,
@@ -183,6 +179,7 @@ fn runner_binding(authority: &str) -> SecretUseBinding {
         capabilities: [capability()].into(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![authority.to_owned()],
         allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
         allowed_paths: vec![HttpPathRule::SegmentPrefix {
@@ -409,7 +406,6 @@ async fn every_vm_call_under_an_egress_profile_carries_the_push() {
         );
         assert_eq!(pushed(&request)["profile"], PROFILE);
         assert_eq!(pushed(&request)["tokens"][0]["token"], token.as_str());
-        assert!(pushed(&request).get("grant").is_none());
     }
     assert!(runner.recorded().is_empty());
     runner.join();
@@ -417,11 +413,10 @@ async fn every_vm_call_under_an_egress_profile_carries_the_push() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_oversized_push_is_refused_naming_the_profile() {
+async fn an_oversized_push_is_refused_and_only_the_log_names_the_profile() {
     let profile: SecretDrn = PROFILE.parse().expect("profile DRN");
     let oversized = EgressPush {
         profile: profile.clone(),
-        grant: None,
         material: material(&generated_token("oversized").repeat(600)),
     };
     assert!(matches!(
@@ -433,6 +428,9 @@ async fn an_oversized_push_is_refused_naming_the_profile() {
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, generated_token("oversized").repeat(600))]);
     let broker = vm_broker(&authority, resolver).await;
+    let captured = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
     let (result, _) = invoke(
         &broker,
         "vm-oversized",
@@ -448,9 +446,16 @@ async fn an_oversized_push_is_refused_naming_the_profile() {
         .result
         .detail
         .as_ref()
-        .expect("the failure names its profile");
-    assert_eq!(detail.code, "egress-push-too-large");
-    assert!(detail.message.contains(PROFILE), "{detail}");
+        .expect("the failure says whether to retry");
+    assert_eq!(
+        detail.message,
+        "This login needs the operator. Trying again won't help."
+    );
+    let failures = captured.events_where(
+        "dekopon_broker",
+        &[("event", "broker_egress_push_failed"), ("profile", PROFILE)],
+    );
+    assert_eq!(failures.len(), 1, "{}", captured.text());
     assert!(
         runner.recorded().is_empty(),
         "no request reached the runner"
@@ -620,10 +625,9 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
             thread: Some("1712345678.000100".into()),
         },
         trigger: dekopon_broker_protocol::Trigger::Message,
-        delivery: Some(dekopon_broker_protocol::DeliveryIdentity::Slack {
-            channel: "c0123abc".into(),
-            timestamp: "1712345678.000101".into(),
-        }),
+        delivery: Some(dekopon_broker_protocol::DeliveryIdentity::new(
+            "1712345678.000101",
+        )),
     };
 
     let (result, _) = invoke_scoped(
@@ -662,36 +666,6 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn only_the_exec_push_carries_the_grant() {
-    let runner = LoopbackServer::stalled();
-    let authority = runner.authority().to_owned();
-    let resolver = ProfileResolver::new([(PROFILE, generated_token("vm-access"))]);
-    let broker = vm_broker(&authority, resolver).await;
-    let grant = Grant {
-        id: GrantId::new(NonZeroU64::MIN),
-        amount: NonZeroU64::new(4_096).expect("nonzero amount"),
-        weights: UsageClasses::default(),
-    };
-    let (headers, _) = broker
-        .egress_push(
-            &capability(),
-            &PROFILE.parse().expect("profile DRN"),
-            Some(grant),
-        )
-        .await
-        .expect("the push encodes");
-    let decode = |value: &Redacted<String>| -> Value {
-        let encoded = value.expose().strip_prefix("v1.").expect("versioned");
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).expect("base64url")).expect("JSON")
-    };
-    assert!(decode(&headers.every).get("grant").is_none());
-    assert_eq!(
-        decode(&headers.exec)["grant"],
-        serde_json::to_value(grant).expect("grant JSON")
-    );
-}
-
 #[test]
 fn a_return_decodes_only_from_its_versioned_shape() {
     assert_eq!(
@@ -702,7 +676,6 @@ fn a_return_decodes_only_from_its_versioned_shape() {
         EgressReturn::decode(encoded_return(true).as_bytes()),
         Some(EgressReturn::Applied {
             rotations: Vec::new(),
-            tallies: Vec::new(),
         })
     );
     let unknown = format!(

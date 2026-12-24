@@ -2,6 +2,7 @@ use dekopon_core::{
     MAX_SPOOLED_OUTPUT_BYTES,
     tool_output::{Amounts, Form, Strategy, Unit},
 };
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub(crate) fn ceiling(limits: &Amounts) -> usize {
@@ -12,7 +13,7 @@ pub(crate) fn ceiling(limits: &Amounts) -> usize {
     usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Counts {
     pub bytes: u64,
     pub chars: u64,
@@ -187,7 +188,7 @@ impl Side {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Window {
     strategy: Arc<Strategy>,
     total: Counts,
@@ -195,6 +196,7 @@ pub(crate) struct Window {
     head: String,
     tail: String,
     long: Option<u64>,
+    stopped: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -253,7 +255,13 @@ impl Window {
             head: head.into(),
             tail: tail.into(),
             long,
+            stopped: String::new(),
         }
+    }
+
+    pub(crate) fn with_stopped(mut self, calls: &str) -> Self {
+        self.stopped = calls.to_owned();
+        self
     }
 
     pub(crate) fn render(&self, path: Option<&str>) -> String {
@@ -292,7 +300,7 @@ impl Window {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.head.len() + self.tail.len()
+        self.head.len() + self.tail.len() + self.stopped.len()
     }
 
     fn render_at(&self, path: Option<&str>, width: usize) -> String {
@@ -350,6 +358,13 @@ impl Window {
         }
         if !footer.is_empty() {
             parts.push(footer.as_str());
+        }
+        // The cut may drop the end of the output, but never which command may have gone through.
+        if !self.stopped.is_empty()
+            && !head.contains(&self.stopped)
+            && !tail.contains(&self.stopped)
+        {
+            parts.push(&self.stopped);
         }
         parts.join("\n")
     }

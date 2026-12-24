@@ -140,9 +140,10 @@ broker:
       hostLimits:
         # maxMemoryBytes bounds one invocation's store (64 MiB by default). maxTotalMemoryBytes
         # bounds all of them together: each store is charged as its guest memory grows, up to its
-        # high-water mark, and released when the store drops. A grow past the remaining budget is
-        # refused and the invocation fails with host-memory-budget instead of OOM-killing the pod.
-        # 256 MiB leaves the rest of the limit below to the broker process and Cranelift.
+        # high-water mark, and released when the store drops. A buffered HTTP response body is
+        # charged too, until the component's next host call. A grow or a body past the remaining
+        # budget is refused and the invocation fails with host-memory-budget instead of OOM-killing
+        # the pod. 256 MiB leaves the rest of the limit below to the broker process and Cranelift.
         maxTotalMemoryBytes: 268435456
     existingSecret: ""
     # Key containing the complete broker.yaml document. Store bare tokens under separate keys.
@@ -465,7 +466,6 @@ gateway:
   # The gateway's wake store (dekopon-gatewayd `sessions.durable`), a directory on the state claim
   # beside the journal and never inside it: the journal adopts every *.jsonl in its directory.
   # Point `sessions.durable.path` at <mountPath>/state.sqlite, a SQLite file the gateway creates.
-  # Never name it wakes.jsonl: the gateway imports a file of that name as an old wake log.
   wakes:
     enabled: false
     subdir: gateway-wakes

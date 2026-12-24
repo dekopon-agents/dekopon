@@ -367,10 +367,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
             |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
         ),
         (
-            json!({"/sessions": {"wakes": {"maxPerSubject": 0}}}),
-            |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
-        ),
-        (
             json!({"/sessions": {"wakes": {"maxSubscriptionsPerAgent": 0, "subscriptionExpiryMs": 0}}}),
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
         ),
@@ -666,4 +662,17 @@ async fn a_leftover_improvement_suggestions_key_is_refused() {
         matches!(error, ConfigError::Decode { .. }),
         "an unknown field is a decode refusal, not a later check: {error:?}"
     );
+}
+
+#[tokio::test]
+async fn a_leftover_wake_limit_per_person_is_refused_by_name() {
+    let directory = temporary();
+    let mut document = document(directory.path());
+    document["sessions"]["wakes"] = json!({"maxPerSubject": 20});
+
+    let error = load(directory.path(), &document)
+        .await
+        .expect_err("the retired wake key is now unknown");
+    assert!(matches!(error, ConfigError::Decode { .. }), "{error:?}");
+    assert!(dekopon_core::error_chain(&error).contains("unknown field `maxPerSubject`"));
 }

@@ -15,12 +15,17 @@ use tracing_subscriber::prelude::*;
 
 use crate::{
     Candidate, CheckConfig, Mode,
-    tests::{candidate_or_refusal, generation_invocation, write_config, write_owner_only},
+    tests::{
+        Reload, candidate_or_refusal, generation_invocation, reloaded, write_config,
+        write_owner_only,
+    },
 };
 
+const RUNNER: &str = "drn:secret:vm/runner";
 const CLAUDE: &str = "drn:secret:anthropic/claude";
 const TOKEN: &str = "sk-ant-oat01-made-up-token-do-not-use";
 const RUNNER_TOKEN: &str = "made-up-runner-token";
+const OPERATOR: &str = "This login needs the operator. Trying again won't help.";
 const PUSH: &str = "x-dekopon-egress-push: ";
 const EXACT_PATHS: &str = "        allowedPaths:
           - { match: exact, path: /v1/messages }
@@ -56,7 +61,7 @@ impl VmLogin {
             ["allowPlaintextLoopback"] = json!(true);
         write_config(&login.path("broker.yaml"), &broker);
         login.write("policies.cedar", &example("policies.cedar"));
-        login.write("vm-runner", RUNNER_TOKEN);
+        login.write("vm-runner", &format!("{RUNNER_TOKEN}\n"));
         login.write("claude", &format!("{TOKEN}\n"));
         let map = example("secret-map.yaml.example")
             .replace("runner.example.internal", runner)
@@ -242,8 +247,10 @@ async fn one_agents_vm_commands_carry_the_documented_claude_login_and_anothers_d
     let (result, output) = exec(&broker, &authority, "builder", "login-malformed", None).await;
     assert_eq!(result.result.outcome, InvocationOutcome::Failed);
     assert_eq!(result.result.error.as_deref(), Some("egress-invalid-token"));
-    let detail = result.result.detail.as_ref().expect("a named profile");
-    assert!(detail.message.contains(CLAUDE), "{detail}");
+    let detail = result.result.detail.as_ref().expect("a sentence");
+    assert_eq!(detail.message, OPERATOR);
+    let named = [("event", "broker_egress_push_failed"), ("profile", CLAUDE)];
+    assert_eq!(captured.events_where("dekopon_broker", &named).len(), 1);
     seen.push_str(&format!("{result:?}{output}"));
 
     assert!(runner.recorded().is_empty(), "a refusal sends nothing");
@@ -253,6 +260,93 @@ async fn one_agents_vm_commands_carry_the_documented_claude_login_and_anothers_d
     for secret in [TOKEN, replaced, header.as_str()] {
         assert!(!seen.contains(secret), "{seen}");
     }
+}
+
+#[tokio::test]
+async fn a_failed_vm_login_names_the_secret_that_failed_and_not_the_one_beside_it() {
+    let runner = LoopbackServer::stalled();
+    let authority = runner.authority().to_owned();
+    let login = VmLogin::new(&authority);
+    let captured = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let broker = login.boot().await;
+    for (id, file, contents, event, blamed) in [
+        (
+            "profile-missing",
+            "claude",
+            None,
+            "broker_secret_resolution_failed",
+            CLAUDE,
+        ),
+        (
+            "runner-short",
+            "vm-runner",
+            Some("made-up"),
+            "broker_secret_credential_failed",
+            RUNNER,
+        ),
+    ] {
+        let before = fs::read_to_string(login.path(file)).expect("a good login");
+        match contents {
+            Some(contents) => login.write(file, contents),
+            None => fs::remove_file(login.path(file)).expect("remove the login"),
+        }
+        let (result, _) = exec(&broker, &authority, "builder", id, None).await;
+        assert_eq!(result.result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.result.detail.expect("a sentence").message, OPERATOR);
+        let events = captured.events_where("dekopon_broker", &[("event", event)]);
+        assert_eq!(events.len(), 1, "{id}: {}", captured.text());
+        assert_eq!(events[0].field("secret"), Some(blamed));
+        login.write(file, &before);
+    }
+    assert!(runner.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn a_short_vm_login_is_good_and_a_two_word_one_is_named_by_check_and_boot() {
+    let login = VmLogin::new("127.0.0.1:9");
+    let path = login.path("broker.yaml");
+    login.write("claude", "short");
+    let checked = crate::check(CheckConfig::Materialized(&path), None, None).await;
+    assert!(checked.problems.is_empty(), "{checked:?}");
+    login.write("claude", &format!("{TOKEN} second-word"));
+    let checked = crate::check(CheckConfig::Materialized(&path), None, None).await;
+    let [problem] = checked.problems.as_slice() else {
+        panic!("one bad login: {checked:?}");
+    };
+    let (candidate, booted) = candidate_or_refusal(&path, Mode::Boot).await;
+    assert!(candidate.is_some(), "a bad login still serves: {booted:?}");
+    let [crate::StartupWarning::SecretLint(warning)] = booted.warnings.as_slice() else {
+        panic!("one bad login: {booted:?}");
+    };
+    for text in [&error_chain(problem), warning] {
+        assert!(text.contains(CLAUDE), "{text}");
+        assert!(text.contains("one printable ASCII token"), "{text}");
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_reload_names_a_login_that_went_bad_once_and_still_serves() {
+    let login = VmLogin::new("127.0.0.1:9");
+    let owner = crate::Coordination::new(login.path("broker.yaml"), login.boot().await);
+    login.write("claude", &format!("{TOKEN} second-word"));
+    login.edit(
+        "secret-map.yaml",
+        "mapRevision: vm-login",
+        "mapRevision: next",
+    );
+    let captured = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let (next, outcome) = reloaded(&owner).await;
+    assert_eq!(outcome, Reload::Applied);
+    assert_eq!(reloaded(&owner).await, (next, Reload::Unchanged));
+    let warnings = captured.events_where("dekopon_brokerd::audit", &[("reason", "secret-lint")]);
+    assert_eq!(warnings.len(), 1, "{}", captured.text());
+    assert!(captured.text().contains(CLAUDE));
+    assert!(!captured.text().contains(TOKEN));
 }
 
 #[tokio::test]
@@ -301,12 +395,16 @@ permit(principal == Dekopon::Principal::"alice",
             preconditions: vec![dekopon_core::VmPrecondition {
                 name: "site".into(),
                 secret: secret.clone(),
+                site: None,
             }],
         },
         SecretUseProposal::HttpBearer {
             secret: secret.clone(),
         },
         SecretUseProposal::HttpBot {
+            secret: secret.clone(),
+        },
+        SecretUseProposal::HttpHeader {
             secret: secret.clone(),
         },
         SecretUseProposal::HttpBasic {

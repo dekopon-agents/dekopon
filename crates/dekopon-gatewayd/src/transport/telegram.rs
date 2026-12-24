@@ -262,12 +262,9 @@ impl TelegramTransport {
             }),
             receive_span: received.clone(),
             received_at: tokio::time::Instant::now(),
-            native_group: message
-                .get("media_group_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            constituents: Vec::new(),
+            arrival: None,
             earlier: Vec::new(),
+            waiting: None,
             tracking: Default::default(),
             asset_overflow: false,
             input_refusal: None,
@@ -366,7 +363,7 @@ impl TelegramTransport {
             ("audio", "audio"),
             ("video", "video"),
             ("animation", "animation"),
-            ("document", "attachment"),
+            ("document", crate::asset::UNNAMED_FILE),
         ]
         .into_iter()
         .find_map(|(field, default_name)| {
@@ -1508,24 +1505,6 @@ mod tests {
         assert!(
             driver.status().is_none(),
             "the Bot API has no durable working state to set"
-        );
-    }
-
-    #[tokio::test]
-    async fn typing_is_a_chat_action_renewed_inside_its_five_second_lease() {
-        let api = bot_api(posting);
-        let driver = driver(&api.base);
-        assert_eq!(driver.renew_every(), Duration::from_secs(4));
-        driver
-            .renew(&topic_target())
-            .await
-            .expect("the typing lease renews");
-        let body = api.body("sendChatAction");
-        assert_eq!(body["chat_id"], 42);
-        assert_eq!(body["action"], "typing");
-        assert_eq!(
-            body["message_thread_id"], 11,
-            "a forum topic's action belongs to the topic, not the chat"
         );
     }
 

@@ -13,6 +13,7 @@ pub(crate) const DISCORD_MESSAGE: &str = "333333333333333333";
 pub(crate) struct DiscordSocketMock {
     pub(crate) url: String,
     pub(crate) sent: mpsc::UnboundedReceiver<Value>,
+    pub(crate) opened: Arc<Mutex<Vec<tokio::time::Instant>>>,
 }
 
 pub(crate) fn spawn_discord_socket_mock(
@@ -22,14 +23,22 @@ pub(crate) fn spawn_discord_socket_mock(
     spawn_discord_socket_mock_with_heartbeat(frames, resume_gateway_url, 60_000, true)
 }
 
-#[allow(
-    clippy::let_underscore_must_use,
-    reason = "the observation channel is unbounded and the heartbeat acknowledgement goes back \
-              over a socket the transport under test is reading; a test that needed either one \
-              fails waiting for it"
-)]
 pub(crate) fn spawn_discord_socket_mock_with_heartbeat(
     frames: Vec<Value>,
+    resume_gateway_url: Option<String>,
+    heartbeat_interval_ms: u64,
+    acknowledge_heartbeats: bool,
+) -> DiscordSocketMock {
+    spawn_discord_connections_mock(
+        vec![frames],
+        resume_gateway_url,
+        heartbeat_interval_ms,
+        acknowledge_heartbeats,
+    )
+}
+
+pub(crate) fn spawn_discord_connections_mock(
+    connections: Vec<Vec<Value>>,
     resume_gateway_url: Option<String>,
     heartbeat_interval_ms: u64,
     acknowledge_heartbeats: bool,
@@ -43,75 +52,106 @@ pub(crate) fn spawn_discord_socket_mock_with_heartbeat(
     let url = format!("ws://{address}");
     let ready_resume_url = resume_gateway_url.unwrap_or_else(|| url.clone());
     let (sent, receiver) = mpsc::unbounded_channel();
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let accepted = Arc::clone(&opened);
     tokio::spawn(async move {
-        let Ok((stream, _)) = listener.accept().await else {
-            return;
-        };
-        let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
-            return;
-        };
-        use futures_util::{SinkExt as _, StreamExt as _};
-        use tokio_tungstenite::tungstenite::Message;
-        if socket
-            .send(Message::text(
-                json!({"op": 10, "d": {"heartbeat_interval": heartbeat_interval_ms}}).to_string(),
-            ))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let Some(Ok(Message::Text(handshake))) = socket.next().await else {
-            return;
-        };
-        let Ok(handshake) = serde_json::from_str::<Value>(&handshake) else {
-            return;
-        };
-        let _ = sent.send(handshake.clone());
-        let established = if handshake["op"] == 6 {
-            json!({"op": 0, "s": 2, "t": "RESUMED", "d": {}})
-        } else {
-            json!({
-                "op": 0,
-                "s": 1,
-                "t": "READY",
-                "d": {
-                    "session_id": "discord-session-1",
-                    "resume_gateway_url": ready_resume_url,
-                    "user": {"id": DISCORD_BOT, "username": "dekopon"}
-                }
-            })
-        };
-        if socket
-            .send(Message::text(established.to_string()))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        for frame in frames {
-            if socket.send(Message::text(frame.to_string())).await.is_err() {
+        for frames in connections {
+            let Ok((stream, _)) = listener.accept().await else {
                 return;
-            }
-        }
-        while let Some(Ok(message)) = socket.next().await {
-            let Message::Text(text) = message else {
-                continue;
             };
-            let Ok(payload) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let _ = sent.send(payload.clone());
-            if acknowledge_heartbeats && payload["op"] == 1 {
-                let _ = socket
-                    .send(Message::text(json!({"op": 11, "d": null}).to_string()))
-                    .await;
-            }
+            accepted.lock().push(tokio::time::Instant::now());
+            serve_discord_connection(
+                stream,
+                frames,
+                &ready_resume_url,
+                heartbeat_interval_ms,
+                acknowledge_heartbeats,
+                &sent,
+            )
+            .await;
         }
     });
     DiscordSocketMock {
         url,
         sent: receiver,
+        opened,
+    }
+}
+
+#[allow(
+    clippy::let_underscore_must_use,
+    reason = "the observation channel is unbounded and the heartbeat acknowledgement goes back \
+              over a socket the transport under test is reading; a test that needed either one \
+              fails waiting for it"
+)]
+async fn serve_discord_connection(
+    stream: tokio::net::TcpStream,
+    frames: Vec<Value>,
+    ready_resume_url: &str,
+    heartbeat_interval_ms: u64,
+    acknowledge_heartbeats: bool,
+    sent: &mpsc::UnboundedSender<Value>,
+) {
+    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    if socket
+        .send(Message::text(
+            json!({"op": 10, "d": {"heartbeat_interval": heartbeat_interval_ms}}).to_string(),
+        ))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let Some(Ok(Message::Text(handshake))) = socket.next().await else {
+        return;
+    };
+    let Ok(handshake) = serde_json::from_str::<Value>(&handshake) else {
+        return;
+    };
+    let _ = sent.send(handshake.clone());
+    let established = if handshake["op"] == 6 {
+        json!({"op": 0, "s": 2, "t": "RESUMED", "d": {}})
+    } else {
+        json!({
+            "op": 0,
+            "s": 1,
+            "t": "READY",
+            "d": {
+                "session_id": "discord-session-1",
+                "resume_gateway_url": ready_resume_url,
+                "user": {"id": DISCORD_BOT, "username": "dekopon"}
+            }
+        })
+    };
+    if socket
+        .send(Message::text(established.to_string()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    for frame in frames {
+        if socket.send(Message::text(frame.to_string())).await.is_err() {
+            return;
+        }
+    }
+    while let Some(Ok(message)) = socket.next().await {
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let _ = sent.send(payload.clone());
+        if acknowledge_heartbeats && payload["op"] == 1 {
+            let _ = socket
+                .send(Message::text(json!({"op": 11, "d": null}).to_string()))
+                .await;
+        }
     }
 }
 
@@ -164,6 +204,24 @@ pub(crate) fn discord_handler(
             "channel_id": DISCORD_CHANNEL,
         }),
         _ => json!({"code": 10002, "message": "Unknown Application"}),
+    }
+}
+
+pub(crate) fn discord_handler_with_logins_left(
+    gateway_url: String,
+    left: u64,
+    reset: tokio::time::Instant,
+) -> impl Fn(&str, &str) -> Value + Send + Sync + 'static {
+    let discord = discord_handler(gateway_url);
+    move |path, body| {
+        let mut answer = discord(path, body);
+        if path == "/api/v10/gateway/bot"
+            && let Some(wait) = reset.checked_duration_since(tokio::time::Instant::now())
+        {
+            answer["session_start_limit"]["remaining"] = json!(left);
+            answer["session_start_limit"]["reset_after"] = json!(wait.as_millis() as u64);
+        }
+        answer
     }
 }
 
