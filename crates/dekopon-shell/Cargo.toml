@@ -18,6 +18,7 @@ name = "dekopon-shell-jq-worker"
 path = "src/bin/dekopon-shell-jq-worker.rs"
 
 [dependencies]
+dekopon-broker-protocol.workspace = true
 dekopon-process = { workspace = true }
 clap.workspace = true
 base64.workspace = true
@@ -28,25 +29,22 @@ jaq-core.workspace = true
 jaq-json.workspace = true
 jaq-std.workspace = true
 regex-bites.workspace = true
+rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["parsing"] }
+tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 url.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix.workspace = true
 
 [dev-dependencies]
 arbitrary.workspace = true
+cap = { workspace = true, features = ["stats"] }
 parking_lot.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }
-tokio.workspace = true
-tracing-subscriber.workspace = true
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-dekopon-broker-protocol.workspace = true
 
 [lints]
 workspace = true

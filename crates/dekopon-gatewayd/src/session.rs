@@ -51,7 +51,7 @@ use crate::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
         SealedConversation, Seed, Window,
     },
-    jobs::JobContext,
+    jobs::{JobContext, TurnQuestions},
     journal::{self, Journal},
     left_work::{TurnWork, WorkScope},
     memory::{
@@ -76,7 +76,7 @@ use crate::{
 };
 
 mod arrivals;
-pub(crate) use arrivals::{FromParent, JobOrigin, TurnParticipation, When};
+pub(crate) use arrivals::{FromParent, JobOrigin, TurnParticipation, Unanswered, When};
 use arrivals::{Plan, Voice};
 use dekopon_agent::arrival::{Arrival, Cause, Lands, Opening, PreviousTurn, RunsAs, companion};
 mod failover;
@@ -1053,6 +1053,25 @@ impl MessageOutcome {
         }
     }
 
+    const fn is_answer(self) -> bool {
+        match self {
+            Self::Answered => true,
+            Self::Declined
+            | Self::Refused
+            | Self::Failed
+            | Self::ReplyFailed
+            | Self::Cancelled
+            | Self::Sealed
+            | Self::Unauthorized
+            | Self::FollowInactive
+            | Self::Steered
+            | Self::Queued
+            | Self::Busy
+            | Self::RouteLost
+            | Self::Unrouted => false,
+        }
+    }
+
     const fn is_error(self) -> bool {
         match self {
             Self::Failed | Self::ReplyFailed => true,
@@ -1566,6 +1585,7 @@ struct TurnStart {
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     calls: Option<TurnCalls>,
+    questions: Arc<TurnQuestions>,
     sign: Option<WaitingSign>,
     arriving: Vec<crate::asset::PendingAsset>,
 }
@@ -2771,6 +2791,8 @@ async fn run_admitted(
     }
     let cancellation = admission.cancellation();
     message.tracking.set(Stage::Processing);
+    let questions = Arc::new(TurnQuestions::new(Arc::clone(&runner.jobs)));
+    questions.read(&message);
     let session_span = tracing::info_span!(
         "gateway.session",
         generation.digest = serving.digest,
@@ -2806,12 +2828,16 @@ async fn run_admitted(
             cancellation,
             timing,
             calls: serving.calls.clone(),
+            questions: Arc::clone(&questions),
             sign,
             arriving,
         },
     )
     .instrument(session_span)
     .await;
+    if !outcome.is_answer() {
+        questions.tell_unanswered();
+    }
     for removal in receipts.settle(delivery).await {
         if answer(driver, &message, &removal).await {
             reply_delivered(outcome);
@@ -2956,6 +2982,7 @@ struct SessionSteers {
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
     previews: Mutex<slack_history::Previews>,
+    questions: Arc<TurnQuestions>,
 }
 
 impl ArrivalSource for SessionSteers {
@@ -3040,6 +3067,7 @@ impl SessionSteers {
                     shown.push(arrivals::stage_preview(self, late, by))
                 }
                 participants::Authorized::Speech(message) => {
+                    self.questions.read(&message);
                     self.raw_texts.lock().push(TakenSteer::Notice);
                     shown.push(Shown::new(message.text));
                 }
@@ -3051,16 +3079,16 @@ impl SessionSteers {
                             dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
                         }
                     }
-                    if let MessageId::Job {
-                        receipt: Some(receipt),
-                        ..
-                    } = &notice.message_id
-                    {
-                        self.spools.notice(&receipt.result.output.receipt);
-                    }
                     self.tracking.absorb(notice.tracking);
                     self.raw_texts.lock().push(TakenSteer::Notice);
-                    shown.push(Shown::new(notice.text));
+                    shown.push(if let MessageId::Job { receipt, .. } = &notice.message_id {
+                        if let Some(receipt) = receipt {
+                            self.spools.notice(&receipt.result.output.receipt);
+                        }
+                        Shown::expecting_reply(notice.text)
+                    } else {
+                        Shown::new(notice.text)
+                    });
                 }
                 participants::Authorized::Mail => {
                     if let Some(notice) = self.mail.as_ref().and_then(mail::TurnMail::landed) {
@@ -3141,7 +3169,7 @@ impl SessionSteers {
             text: steer.text,
             arrived: registered.arrived,
         });
-        Shown::new(prompt)
+        Shown::expecting_reply(prompt)
     }
 
     fn user_text(&self, prompt: &str) -> String {
@@ -3269,6 +3297,7 @@ async fn session_turn(
         timing,
         cancellation,
         calls: turn_calls,
+        questions,
         sign,
         arriving,
     }: TurnStart,
@@ -3307,6 +3336,7 @@ async fn session_turn(
     let is_follow = matches!(message.message_id, MessageId::Follow(..));
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
+    let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
     let is_space_wake = crate::wake::space_wake(message);
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
@@ -4149,6 +4179,7 @@ async fn session_turn(
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
+        questions,
         spools: Arc::clone(&deferred.spools),
         tracking: message.tracking.clone(),
         inventory,
@@ -4238,6 +4269,10 @@ async fn session_turn(
         settings.mode = crate::config::LivenessMode::Off;
         Visibility::Quiet
     } else {
+        if subagent_asked {
+            // Streamed text would stay in the chat when the turn ends quietly.
+            settings.stream = false;
+        }
         Visibility::Normal
     };
     let shows_card = crate::progress::shows_card(
@@ -5021,6 +5056,8 @@ async fn session_turn(
                 inputs = inputs.with_quiet_digest();
             } else if repeating_check {
                 inputs = inputs.with_quiet_repeat();
+            } else if subagent_asked {
+                inputs = inputs.with_subagent_question();
             } else if reply_optional {
                 inputs = inputs.with_optional_reply();
             }
@@ -5673,22 +5710,7 @@ async fn session_turn(
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
     });
     if delivered {
-        let answered = match completed_outcome {
-            MessageOutcome::Answered => true,
-            MessageOutcome::Declined
-            | MessageOutcome::Refused
-            | MessageOutcome::Failed
-            | MessageOutcome::ReplyFailed
-            | MessageOutcome::Cancelled
-            | MessageOutcome::Sealed
-            | MessageOutcome::Unauthorized
-            | MessageOutcome::FollowInactive
-            | MessageOutcome::Steered
-            | MessageOutcome::Queued
-            | MessageOutcome::Busy
-            | MessageOutcome::RouteLost
-            | MessageOutcome::Unrouted => false,
-        };
+        let answered = completed_outcome.is_answer();
         if let Some((table, key, target)) = leave {
             let index = route.route_index;
             let (invited, by_route) = match target {

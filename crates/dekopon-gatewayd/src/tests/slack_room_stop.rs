@@ -1638,7 +1638,7 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_the_stop_to_be_sa
 }
 
 #[tokio::test]
-async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() {
+async fn a_stop_ends_a_command_an_earlier_turns_initial_watch_probe_is_running() {
     let (capture, _guard) = capture_spans();
     let dir = temporary();
     let (_, routes) = room_config(dir.path(), true).await;
@@ -1652,7 +1652,7 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::new([
-        script_call("wake when 'true & wait $!; exit 1' --every 1m --for 1h report"),
+        script_call("wake when 'probe upper & wait $!; exit 1' --every 1m --for 1h report"),
         answer("Registered."),
     ]);
     let mut running = Arc::into_inner(runner(broker, models, 2)).unwrap();
@@ -1697,32 +1697,31 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         .await;
     let baseline = Exchange::accept(&listener).await;
     baseline.answer(probe_listing()).await;
-    let child = Exchange::accept(&listener).await;
+    let running = Exchange::accept(&listener).await;
     assert!(
-        matches!(&child.request.request, BrokerRequest::Capabilities {attestation: Some(claim), ..}
+        matches!(&running.request.request, BrokerRequest::Run {attestation: Some(claim), ..}
         if claim.scope.as_ref().is_some_and(|scope| scope.trigger == dekopon_broker_protocol::Trigger::Probe))
     );
-    let slots = jobs.free_permits();
     assert!(jobs.list(&owner).is_empty(), "the check's job is not hers");
     send(
         &sender,
         followed(native_message(ALICE, STOP, FIRST, "stop"), old),
     );
     until_left(&table, &key).await;
-    child.answer(probe_listing()).await;
     tokio::time::timeout(TIMEOUT, async {
-        while capture
-            .events_where(
-                "job",
-                &[("message", "job.finished"), ("job.outcome", "cancelled")],
-            )
-            .is_empty()
-            || jobs.free_permits() == slots
-        {
+        while !capture.records().iter().any(|record| {
+            matches!(
+                record,
+                dekopon_test_support::Record::Span {
+                    name: "shell.command",
+                    ..
+                }
+            ) && record.field("outcome") == Some("cancelled")
+        }) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the stop cancelled the baseline probe job");
+    .expect("the stop ended the command its baseline probe was running");
     finish_gateway(sender, task).await;
 }

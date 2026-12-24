@@ -46,9 +46,8 @@ impl CapabilityInvoker for Invoker {
 }
 
 fn worker() {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
 }
 
 fn filter(source: &str, input: Value) -> dekopon_shell::ScriptOutcome {

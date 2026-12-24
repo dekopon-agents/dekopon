@@ -66,7 +66,6 @@ jobs:
         with:
           version: v0.17.0
       - name: Restore Cargo registry
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -165,28 +164,6 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps
-      - name: Record Rust cache evidence
-        id: evidence
-        if: &measure-caches always() && vars.RUST_CACHE_TELEMETRY == 'true'
-        continue-on-error: true
-        env:
-          WORK_RESULT: ${{ job.status }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          RESTORE_RESULT: ${{ steps.cargo-cache.outcome }}
-          CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
-          MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
-          PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-        run: python3 .github/scripts/cache_telemetry.py record
-      - &upload-cache-evidence
-        name: Upload Rust cache evidence
-        if: always() && steps.evidence.outputs.ready == 'true'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ runner.arch }}
-          path: ${{ runner.temp }}/rust-cache.json
-          retention-days: 7
-          if-no-files-found: ignore
 
   # rust-toolchain.toml pins the MSRV, so this one suite is both the test and the MSRV check.
   # One runner compiles it, three run its whole test programs, and `test (Rust)` reconciles them.
@@ -224,7 +201,6 @@ jobs:
           version: v0.17.0
       # Match the main-branch test-dependencies warmer; PRs never save target archives.
       - name: Restore Rust test dependencies
-        id: cargo-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: workspace-tests-v1
@@ -237,7 +213,6 @@ jobs:
       - name: Compile, inventory and package workspace tests
         id: plan
         env:
-          MEASURE_CACHE_PHASES: ${{ vars.RUST_CACHE_TELEMETRY }}
           DEKOPON_TEST_PROBE_WASM: ${{ github.workspace }}/examples/providers/cli-probe-provider.wasm
           DEKOPON_TEST_ASSET_WASM: ${{ github.workspace }}/examples/providers/http-probe-provider.wasm
         run: |
@@ -280,19 +255,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
-      - name: Record Rust cache evidence
-        id: evidence
-        if: *measure-caches
-        continue-on-error: true
-        env:
-          WORK_RESULT: ${{ job.status }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          RESTORE_RESULT: ${{ steps.cargo-cache.outcome }}
-          CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
-          COMPILE_SECONDS: ${{ steps.plan.outputs.compile_seconds }}
-          GATEWAY_SECONDS: ${{ steps.plan.outputs.gateway_seconds }}
-        run: python3 .github/scripts/cache_telemetry.py record
-      - *upload-cache-evidence
 
   # A re-run of failed jobs keeps the builder's attempt, so artifacts carry the builder's attempt.
   test_shard:
@@ -534,8 +496,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test CI path classification
         run: python3 .github/scripts/test_classify_ci_changes.py
-      - name: Test Rust cache reporting offline
-        run: python3 -B .github/scripts/test_cache_telemetry.py
       - name: Test changelog validation
         run: python3 .github/scripts/test_verify_changelog.py
       - name: Test the optimized lock writer
@@ -672,6 +632,15 @@ jobs:
           status=$?
           set -e
           test "$status" -eq 1
+      - name: Press a Slack question's buttons against both daemons
+        shell: bash
+        run: |
+          set -euo pipefail
+          ci/fetch-external-provider-components.sh examples/providers gateway-actions
+          python3 -m venv "$RUNNER_TEMP/slack-questions-venv"
+          python="$RUNNER_TEMP/slack-questions-venv/bin/python"
+          "$python" -m pip install --require-hashes --no-deps -r ci/slack-questions-requirements.txt
+          "$python" -B ci/test_slack_questions.py
 
   deny:
     name: dependency policy

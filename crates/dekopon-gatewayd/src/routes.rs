@@ -12,8 +12,8 @@ use thiserror::Error;
 
 use crate::{
     config::{
-        GithubEvent, MemoryKnobs, MemoryPolicy, ModelConfig, ResolvedConfig, ResolvedLiveness,
-        ResolvedRoute, Steering, render_problems,
+        GithubEvent, GithubRunsWithoutPullRequest, MemoryKnobs, MemoryPolicy, ModelConfig,
+        ResolvedConfig, ResolvedLiveness, ResolvedRoute, Steering, render_problems,
     },
     progress::ProgressDetail,
     transport::InboundMessage,
@@ -27,6 +27,7 @@ pub(crate) struct BoundRoute {
     pub conversation: ConversationMatch,
     pub subjects: Option<Vec<Subject>>,
     pub github_events: Option<Vec<GithubEvent>>,
+    pub github_runs_without_pull_request: GithubRunsWithoutPullRequest,
     pub agent: AgentId,
     pub description: String,
     pub model_class: Option<String>,
@@ -288,13 +289,13 @@ impl RoutingTable {
                 conversation: route.conversation.clone(),
                 subjects: route.subjects.clone(),
                 github_events: route.github_events.clone(),
+                github_runs_without_pull_request: route.github_runs_without_pull_request,
                 agent: route.agent.clone(),
                 description: agent.spec.description.clone(),
                 model_class: agent.spec.model_class.clone(),
                 instructions: match (&config.system_instructions, &agent.spec.instructions) {
                     (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
-                    (Some(shared), None) => Some(shared.clone()),
-                    (None, agent) => agent.clone(),
+                    (shared, agent) => shared.as_ref().or(agent.as_ref()).cloned(),
                 },
                 private_prompt_overrides: config.private_prompt_overrides,
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),

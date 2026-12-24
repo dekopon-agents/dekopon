@@ -269,9 +269,12 @@ impl StorageState {
             session.writable(path).map_err(ws_error)?;
         }
         let charged = match charge {
-            Charge::Read(max_bytes) => session.charge_read(max_bytes),
+            Charge::Read(max_bytes) => Ok(session.charge_read(max_bytes)),
             Charge::Write(bytes) => session.charge_write(bytes).map(|()| 0),
-            Charge::Mutate | Charge::Call => session.charge_call().map(|()| 0),
+            Charge::Mutate | Charge::Call => {
+                session.note_call();
+                Ok(0)
+            }
         };
         match charged {
             Ok(allowed) => Ok(allowed),
@@ -382,7 +385,7 @@ const fn ws_limit(limit: QuotaLimit) -> ws::QuotaLimit {
         QuotaLimit::FileBytes => ws::QuotaLimit::FileBytes,
         QuotaLimit::PoolBytes => ws::QuotaLimit::PoolBytes,
         QuotaLimit::PoolFiles => ws::QuotaLimit::PoolFiles,
-        QuotaLimit::TotalBytes => ws::QuotaLimit::TotalBytes,
+        QuotaLimit::TotalBytes | QuotaLimit::ReclaimBudgetBytes => ws::QuotaLimit::TotalBytes,
         QuotaLimit::FreeDisk => ws::QuotaLimit::FreeDisk,
     }
 }
@@ -878,7 +881,8 @@ mod tests {
 
     use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
     use dekopon_storage_host::{
-        OpenOptions, StorageGrantRequest, StorageHost, StorageHostError, StorageLimits,
+        OpenOptions, StorageBounds, StorageGrantRequest, StorageHost, StorageHostError,
+        StorageLimits,
     };
 
     use super::StorageState;
@@ -944,11 +948,12 @@ mod tests {
             .canonicalize()
             .expect("canonical directory");
         let root = directory.join("root");
-        let host = StorageHost::open(
+        let host = StorageHost::open_with_bounds(
             &root,
-            StorageLimits {
-                finalization_budget_ms: 30,
-                ..StorageLimits::default()
+            StorageLimits::default(),
+            StorageBounds {
+                finalization_budget: Duration::from_millis(30),
+                ..StorageBounds::default()
             },
         )
         .expect("host");
@@ -1024,11 +1029,12 @@ mod tests {
             .canonicalize()
             .expect("canonical directory");
         let root = directory.join("root");
-        let host = StorageHost::open(
+        let host = StorageHost::open_with_bounds(
             &root,
-            StorageLimits {
-                lock_timeout_ms: 1_000,
-                ..StorageLimits::default()
+            StorageLimits::default(),
+            StorageBounds {
+                lock_timeout: Duration::from_secs(1),
+                ..StorageBounds::default()
             },
         )
         .expect("host");
@@ -1082,7 +1088,7 @@ mod workspace_tests {
     use dekopon_capability::{
         ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
     };
-    use dekopon_storage_host::{StorageGrantRequest, StorageHost, StorageLimits};
+    use dekopon_storage_host::{StorageBounds, StorageGrantRequest, StorageHost, StorageLimits};
     use wasmtime::component::Resource;
 
     use super::{StorageState, Transaction, ws};
@@ -1290,9 +1296,57 @@ mod workspace_tests {
     }
 
     #[tokio::test]
+    async fn one_run_reads_and_writes_past_the_former_run_limits() {
+        const CALLS: u64 = 2_100;
+        const CHUNK: usize = 8 * 1024 + 1;
+        let fixture = Fixture::new();
+        let mut state = fixture.state(StorageAccess::ReadWrite);
+        let staged = stage(&mut state, "clone", b"").await.rep();
+        for index in 0..CALLS {
+            state
+                .write_at(
+                    Resource::new_own(staged),
+                    index * CHUNK as u64,
+                    vec![7; CHUNK],
+                )
+                .await
+                .expect("host")
+                .expect("write");
+        }
+        for index in 0..CALLS {
+            let read = ws::HostStagedFile::read_at(
+                &mut state,
+                Resource::new_own(staged),
+                index * CHUNK as u64,
+                u32::try_from(CHUNK).expect("fits"),
+            )
+            .await
+            .expect("host")
+            .expect("read");
+            assert_eq!(read.len(), CHUNK);
+        }
+        state
+            .commit(Resource::new_own(staged), ws::Expect::Any)
+            .await
+            .expect("host")
+            .expect("commit");
+        let evidence = state
+            .storage
+            .finish(true)
+            .await
+            .expect("finish")
+            .expect("evidence");
+        let bytes = CALLS * CHUNK as u64;
+        assert!(bytes > 16 * 1024 * 1024 && evidence.operations > 4_096);
+        assert_eq!(evidence.read_bytes, bytes);
+        assert_eq!(evidence.write_bytes, bytes + "clone".len() as u64);
+        assert_eq!(fixture.read("clone").await, Some(vec![7; 1024]));
+    }
+
+    #[tokio::test]
     async fn a_staged_read_spends_the_read_budget_like_a_committed_one() {
         let fixture = Fixture::new();
-        let per_call = StorageLimits::default().max_read_bytes_per_call;
+        let per_call = StorageBounds::default().read_bytes_per_call;
         let mut state = fixture.state(StorageAccess::ReadWrite);
         let bytes = vec![7_u8; usize::try_from(per_call).expect("fits") * 2];
         let staged = stage(&mut state, "big", &bytes).await;

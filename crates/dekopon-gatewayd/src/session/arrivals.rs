@@ -42,6 +42,20 @@ impl Arrival for FromParent {
     }
 }
 
+pub(crate) struct Unanswered {
+    pub(crate) who: RunsAs,
+}
+
+impl Arrival for Unanswered {
+    fn lands(&self) -> Lands {
+        Lands::NextStep(self.who.clone())
+    }
+
+    fn words(self) -> Words {
+        Words::Fact(Fact::Unanswered)
+    }
+}
+
 struct FromSubagent {
     who: RunsAs,
     asker: dekopon_process::SubagentId,

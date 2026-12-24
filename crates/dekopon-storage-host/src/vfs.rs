@@ -47,9 +47,6 @@ impl StorageHandle {
         {
             return Err(StorageHostError::PermissionDenied);
         }
-        if self.handles.len() as u64 >= self.limits.max_handles_per_invocation {
-            return Err(StorageHostError::QuotaExceeded);
-        }
         let token = self.ensure_entry(name)?;
         let exists = self.entries[&token].exists();
         if options.create_new && exists {
@@ -94,9 +91,6 @@ impl StorageHandle {
         let call = self.note_call();
         let state = self.handles.remove(&handle);
         if state.is_some() {
-            // A drop always releases native accounting even after the host-call budget is terminal,
-            // and the budget error wins over an invalid-handle result so repeated bad drops can't
-            // bypass the ceiling.
             self.ledger.release_handle();
         }
         call?;
@@ -339,7 +333,9 @@ impl StorageHandle {
     pub fn vfs_random_bytes(&mut self, length: u32) -> Result<Vec<u8>, StorageHostError> {
         self.require_vfs()?;
         self.note_call()?;
-        self.charge_entropy(u64::from(length))?;
+        if length > self.bounds.random_bytes_per_call {
+            return Err(StorageHostError::QuotaExceeded);
+        }
         random_bytes(length as usize)
     }
 

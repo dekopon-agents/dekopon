@@ -719,6 +719,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cap"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f125eb85b84a24c36b02ed1d22c9dd8632f53b3cde6e4d23512f94021030003"
+
+[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1540,6 +1546,7 @@ dependencies = [
  "aws-smithy-types",
  "axum",
  "base64 0.23.1",
+ "cap",
  "clap",
  "dekopon-agent",
  "dekopon-broker",
@@ -1778,6 +1785,7 @@ version = "0.131.0"
 dependencies = [
  "dekopon-concurrency",
  "dekopon-core",
+ "serde",
  "tokio",
 ]
 
@@ -1840,6 +1848,7 @@ version = "0.131.0"
 dependencies = [
  "arbitrary",
  "base64 0.23.1",
+ "cap",
  "clap",
  "dekopon-broker-protocol",
  "dekopon-concurrency",
@@ -1853,6 +1862,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "regex-bites",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
