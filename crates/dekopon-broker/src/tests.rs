@@ -3037,9 +3037,10 @@ async fn reachable_providers_hides_storage_providers_outside_a_chat_scope() {
     assert_eq!(providers(&direct), ["cli-probe", "http-probe"]);
 }
 
-fn secret_proposal() -> super::SecretUseProposal {
-    super::SecretUseProposal::HttpBearer {
+fn secret_use() -> super::SecretUse {
+    super::SecretUse {
         secret: SECRET_DRN.parse().expect("secret"),
+        form: super::SecretUseForm::HttpBearer,
     }
 }
 
@@ -3073,12 +3074,7 @@ async fn a_refusal_from_authorization_carries_its_policy_evaluation() {
         .expect("the capability is permitted");
     assert!(!decision.errors_present);
     let refusal = secret_broker
-        .bind_secret_use(
-            &context,
-            &capability,
-            &mut decision,
-            Some(&secret_proposal()),
-        )
+        .bind_secret_use(&context, &capability, &mut decision, Some(&secret_use()))
         .expect_err("the secret policy errors, so the use is denied");
     assert_eq!(refusal.reason, "secret-denied");
     let evaluation = refusal

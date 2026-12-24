@@ -444,7 +444,7 @@ async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
     use crate::wake::WakeOrigin;
     for (origin, experience) in [
         WakeOrigin::Digest(crate::store::CheckState::Ready),
-        WakeOrigin::Repeat,
+        WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
     ]
     .into_iter()
     .flat_map(|origin| EXPERIENCES.map(|experience| (origin.clone(), experience)))
@@ -518,7 +518,7 @@ fn only_a_persons_turn_lends_its_jobs_a_sign() {
             dekopon_agent::wake::WakeId(1),
             "check".into(),
             ("check".into(), crate::wake::Owed::Turn),
-            crate::wake::WakeOrigin::Repeat,
+            crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
             crate::wake::WakeTurn::default(),
         )
     });

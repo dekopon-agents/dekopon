@@ -1177,7 +1177,9 @@ struct Upcaller<'a> {
 
 fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
     WorkLogin::Named(match proposal {
-        None => return WorkLogin::Default(secret),
+        None | Some(SecretUseProposal::VmPreconditionsWithDefault { .. }) => {
+            return WorkLogin::Default(secret);
+        }
         Some(SecretUseProposal::HttpBearer { .. } | SecretUseProposal::VmPreconditions { .. }) => {
             SecretUseProposal::HttpBearer { secret }
         }
@@ -1512,6 +1514,22 @@ fn vm_work_keeps_only_the_runner_login_for_stop() {
     assert_eq!(
         work_login(secret.clone(), Some(&proposal)),
         WorkLogin::Named(SecretUseProposal::HttpBearer { secret })
+    );
+}
+
+#[test]
+fn vm_work_started_with_the_default_runner_login_is_stopped_with_the_default() {
+    let secret: SecretDrn = "drn:secret:farm/runner".parse().unwrap();
+    let proposal = SecretUseProposal::VmPreconditionsWithDefault {
+        preconditions: vec![dekopon_core::VmPrecondition {
+            name: "site".into(),
+            secret: "drn:secret:farm/site".parse().unwrap(),
+            site: None,
+        }],
+    };
+    assert_eq!(
+        work_login(secret.clone(), Some(&proposal)),
+        WorkLogin::Default(secret)
     );
 }
 

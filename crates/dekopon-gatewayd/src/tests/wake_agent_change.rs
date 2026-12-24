@@ -155,6 +155,7 @@ fn repeat(store: &WakeStore) {
             Room::past() - DAY,
             Schedule::Repeat {
                 probe: None,
+                first: None,
                 every_seconds: std::num::NonZeroU32::new(86_400).unwrap(),
             },
         )

@@ -69,13 +69,19 @@ fn recorded_site(slot: &VmPrecondition) -> Option<BoundedDisplay> {
     }))
 }
 
-pub(super) fn named_sites(secret_use: Option<&SecretUseProposal>) -> Vec<(&str, BoundedDisplay)> {
-    let Some(SecretUseProposal::VmPreconditions { preconditions, .. }) = secret_use else {
+pub(super) type NamedSite = (SecretDrn, BoundedDisplay);
+
+pub(super) fn named_sites(proposal: Option<&SecretUseProposal>) -> Vec<NamedSite> {
+    let Some(
+        SecretUseProposal::VmPreconditions { preconditions, .. }
+        | SecretUseProposal::VmPreconditionsWithDefault { preconditions },
+    ) = proposal
+    else {
         return Vec::new();
     };
     preconditions
         .iter()
-        .filter_map(|slot| Some((slot.secret.as_str(), recorded_site(slot)?)))
+        .filter_map(|slot| Some((slot.secret.clone(), recorded_site(slot)?)))
         .collect()
 }
 
