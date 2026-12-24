@@ -567,14 +567,18 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
     wake.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
+        owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
         origin: crate::wake::WakeOrigin::Scheduled,
     };
     let mut job = message_in("job", "");
     job.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&route(model_config()), &job),
         receipt: None,
         id: dekopon_process::JobId::new(1),
         agent: route(model_config()).agent,
+        ended: SystemTime::now(),
     };
     let mut follow = message_in("follow", "");
     follow.message_id = MessageId::Follow("native-id".into(), 0);
@@ -756,6 +760,7 @@ fn asked_until(from: &InboundMessage, ended: CancelSignal) -> InboundMessage {
             dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
             "which release?".to_owned(),
             None,
+            None,
             ended,
         )
 }
@@ -789,8 +794,9 @@ async fn wait_with_a_question(
                 crate::session::Serving {
                     digest: Default::default(),
                     calls: None,
+                    routes: Arc::default(),
                 },
-                Some(crate::session::Asker::Subagent(landed)),
+                Some(crate::session::Asker::Subagent(landed, None)),
                 None,
             ),
             |_, _| None,

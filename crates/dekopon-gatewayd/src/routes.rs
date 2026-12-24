@@ -9,17 +9,20 @@ use dekopon_broker_protocol::{
     ChatTransportKind, Conversation, ConversationKind, ConversationMatch,
 };
 use dekopon_config::{LocalCatalog, Skill};
-use dekopon_core::{AgentId, Subject};
+use dekopon_core::{
+    AgentId, Subject,
+    github::{GithubThread, RepoFullName},
+};
 use thiserror::Error;
 
 use crate::{
     config::{
-        GithubEvent, MemoryKnobs, MemoryPolicy, ModelConfig, ResolvedConfig, ResolvedLiveness,
-        ResolvedRoute, Steering, render_problems,
+        GithubEvent, GithubRunsWithoutPullRequest, MemoryKnobs, MemoryPolicy, ModelConfig,
+        ResolvedConfig, ResolvedLiveness, ResolvedRoute, Steering, render_problems,
     },
     follow::FollowTable,
     progress::ProgressDetail,
-    transport::InboundMessage,
+    transport::{InboundMessage, github::repository_conversation},
     wake::Anchor,
 };
 
@@ -30,6 +33,7 @@ pub(crate) struct BoundRoute {
     pub conversation: ConversationMatch,
     pub subjects: Option<Vec<Subject>>,
     pub github_events: Option<Vec<GithubEvent>>,
+    pub github_runs_without_pull_request: GithubRunsWithoutPullRequest,
     pub agent: AgentId,
     pub description: String,
     pub model_class: Option<String>,
@@ -316,13 +320,13 @@ impl RoutingTable {
                 conversation: route.conversation.clone(),
                 subjects: route.subjects.clone(),
                 github_events: route.github_events.clone(),
+                github_runs_without_pull_request: route.github_runs_without_pull_request,
                 agent: route.agent.clone(),
                 description: agent.spec.description.clone(),
                 model_class: agent.spec.model_class.clone(),
                 instructions: match (&config.system_instructions, &agent.spec.instructions) {
                     (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
-                    (Some(shared), None) => Some(shared.clone()),
-                    (None, agent) => agent.clone(),
+                    (shared, agent) => shared.as_ref().or(agent.as_ref()).cloned(),
                 },
                 private_prompt_overrides: config.private_prompt_overrides,
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
@@ -412,6 +416,27 @@ impl RoutingTable {
             .filter(|route| route.lists(event))
     }
 
+    // A person can't name the repository's numeric id, so a route pinned to a subject still counts.
+    pub(crate) fn hears_runs(&self, repository: &RepoFullName) -> bool {
+        let Some(conversation) = repository_conversation(repository, GithubThread::Repository)
+        else {
+            return false;
+        };
+        let mut answered = BTreeSet::new();
+        self.routes
+            .iter()
+            .filter(|route| {
+                route.github_events.is_some() && route.conversation.matches(&conversation)
+            })
+            .any(|route| {
+                let shadowed = answered.contains(route.transport.as_str());
+                if route.subjects.is_none() {
+                    answered.insert(route.transport.as_str());
+                }
+                !shadowed && route.lists(GithubEvent::WorkflowRun)
+            })
+    }
+
     pub fn route(&self, message: &InboundMessage) -> Option<&BoundRoute> {
         self.route_index(message).map(|(_, route)| route)
     }
@@ -430,13 +455,17 @@ impl RoutingTable {
     }
 
     pub(crate) fn route_for_anchor(&self, anchor: &Anchor) -> Option<&BoundRoute> {
+        self.answering(anchor)
+            .filter(|route| &route.agent == anchor.agent())
+    }
+
+    pub(crate) fn answering(&self, anchor: &Anchor) -> Option<&BoundRoute> {
         self.find(
-            &anchor.transport().to_string(),
+            anchor.transport().as_str(),
             anchor.conversation(),
             anchor.subject(),
         )
         .map(|(_, route)| route)
-        .filter(|route| &route.agent == anchor.agent())
     }
 
     pub(crate) fn find(

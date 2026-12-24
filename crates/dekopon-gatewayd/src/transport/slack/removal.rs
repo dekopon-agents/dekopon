@@ -11,8 +11,8 @@ use dekopon_concurrency::Mutex;
 use dekopon_telemetry::TraceContextParts;
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::Value;
-use tokio::{runtime::Handle, task::JoinSet, time::Instant};
-use tracing::{Instrument as _, instrument::WithSubscriber as _};
+use tokio::{runtime::Handle, sync::oneshot, task::JoinSet, time::Instant};
+use tracing::{Instrument as _, Span, instrument::WithSubscriber as _};
 
 use super::{
     LIVENESS_REQUEST_TIMEOUT, PROGRESS_MIN_EDIT_INTERVAL, Tracked, check_ok, request, retry_after,
@@ -128,15 +128,7 @@ impl SecondTry {
             "slack.second_try",
             slack.method = self.method,
         );
-        if let Some(trace) = self.trace
-            && let Err(error) = dekopon_telemetry::parent_remote(&span, trace)
-        {
-            tracing::debug!(
-                event = "gateway_slack_second_try_trace_parent_ignored",
-                error = %error,
-                "gateway.slack.second_try.trace.parent.ignored"
-            );
-        }
+        join_trace(&span, self.trace);
         async {
             if let Err(error) = self.pauses.call(self.method, self.request).await
                 && !already_gone(&error)
@@ -154,6 +146,75 @@ impl SecondTry {
     }
 }
 
+fn join_trace(span: &Span, trace: Option<TraceContextParts>) {
+    if let Some(trace) = trace
+        && let Err(error) = dekopon_telemetry::parent_remote(span, trace)
+    {
+        tracing::debug!(
+            event = "gateway_slack_second_try_trace_parent_ignored",
+            error = %error,
+            "gateway.slack.second_try.trace.parent.ignored"
+        );
+    }
+}
+
+// Stopping a stream sets the agent's session to active, so while the turn works the stop says so.
+pub(super) struct StreamRemoval {
+    pub(super) stop_working: RequestBuilder,
+    pub(super) stop: RequestBuilder,
+    pub(super) delete: RequestBuilder,
+    pub(super) working: Mark,
+}
+
+impl StreamRemoval {
+    async fn run(self, pauses: Arc<Pauses>) -> Result<(), TransportError> {
+        let stop = || {
+            if self.working.shown.lock().get(&self.working.key).is_some() {
+                &self.stop_working
+            } else {
+                &self.stop
+            }
+        };
+        if let Err(error) = twice(&pauses, "chat.stopStream", stop).await {
+            tracing::debug!(
+                event = "gateway_slack_stream_stop_failed",
+                category = error.category(),
+                "gateway.slack.stream.stop.failed"
+            );
+        }
+        match twice(&pauses, "chat.delete", || &self.delete).await {
+            Err(error) if !already_gone(&error) => {
+                dekopon_core::warn_event!(
+                    event: "gateway_slack_mark_left",
+                    class: error.category(),
+                    error: &error,
+                    slack.method = "chat.delete"
+                );
+                Err(error)
+            }
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+}
+
+async fn twice<'a>(
+    pauses: &Pauses,
+    method: &'static str,
+    request: impl Fn() -> &'a RequestBuilder,
+) -> Result<(), TransportError> {
+    let mut again = true;
+    loop {
+        while let Some(until) = pauses.until(method) {
+            tokio::time::sleep_until(until).await;
+        }
+        let request = request().try_clone().ok_or(TransportError::Response)?;
+        match pauses.call(method, request).await {
+            Err(error) if again && worth_a_second_try(&error) => again = false,
+            called => return called.map(|_| ()),
+        }
+    }
+}
+
 // Spawns its second try when dropped unsettled, since a caller's deadline drops the first one.
 struct FirstTry<'a> {
     removals: &'a Removals,
@@ -164,7 +225,8 @@ struct FirstTry<'a> {
 impl Drop for FirstTry<'_> {
     fn drop(&mut self) {
         if let Some(second) = self.second.take() {
-            self.removals.spawn(second, &self.runtime);
+            self.removals
+                .spawn(second.method, second.run(), &self.runtime);
         }
     }
 }
@@ -203,7 +265,33 @@ impl Removals {
         called.map(|_| ())
     }
 
-    fn spawn(&self, second: SecondTry, runtime: &Handle) {
+    pub(super) fn withdraw(
+        &self,
+        pauses: &Arc<Pauses>,
+        removal: StreamRemoval,
+    ) -> oneshot::Receiver<Result<(), TransportError>> {
+        let (removed, done) = oneshot::channel();
+        let span = tracing::info_span!(parent: None, "slack.stream_removal");
+        join_trace(&span, dekopon_telemetry::current_trace_context());
+        let run = removal.run(Arc::clone(pauses));
+        let run = async move {
+            if removed.send(run.await).is_err() {
+                tracing::debug!(
+                    event = "gateway_slack_stream_removal_unobserved",
+                    "gateway.slack.stream.removal.unobserved"
+                );
+            }
+        };
+        self.spawn("chat.delete", run.instrument(span), &Handle::current());
+        done
+    }
+
+    fn spawn(
+        &self,
+        method: &'static str,
+        task: impl Future<Output = ()> + Send + 'static,
+        runtime: &Handle,
+    ) {
         let mut tasks = self.0.lock();
         while let Some(ended) = tasks.try_join_next() {
             if let Err(error) = ended {
@@ -217,11 +305,11 @@ impl Removals {
             dekopon_core::warn_event!(
                 event: "gateway_slack_mark_left",
                 class: "full",
-                slack.method = second.method
+                slack.method = method
             );
             return;
         }
-        tasks.spawn_on(second.run().with_current_subscriber(), runtime);
+        tasks.spawn_on(task.with_current_subscriber(), runtime);
     }
 }
 
@@ -240,7 +328,7 @@ impl Again {
     }
 }
 
-fn worth_a_second_try(error: &TransportError) -> bool {
+pub(super) fn worth_a_second_try(error: &TransportError) -> bool {
     if let TransportError::Service { code } = error {
         code == "ratelimited"
     } else {
@@ -258,7 +346,7 @@ pub(super) fn timed_out(error: &TransportError) -> bool {
     )
 }
 
-fn already_gone(error: &TransportError) -> bool {
+pub(super) fn already_gone(error: &TransportError) -> bool {
     matches!(
         error,
         TransportError::Service { code }

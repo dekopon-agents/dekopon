@@ -3,7 +3,6 @@ name: WIT package
 on:
   push:
     branches: [main]
-    tags: ["v*"]
     paths:
       - ".github/workflows/wit-package.yml"
       - "ci/fetch-external-provider-components.sh"
@@ -15,9 +14,6 @@ on:
       - "crates/**"
       - "examples/providers/**"
       - "wit/**"
-      - "wkg.toml"
-      - "wkg.lock"
-      - "wkg/**"
   pull_request:
     paths:
       - ".github/workflows/wit-package.yml"
@@ -30,9 +26,6 @@ on:
       - "crates/**"
       - "examples/providers/**"
       - "wit/**"
-      - "wkg.toml"
-      - "wkg.lock"
-      - "wkg/**"
   workflow_dispatch:
 
 permissions:
@@ -41,16 +34,6 @@ permissions:
 concurrency:
   group: wit-package-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  PROVIDER_WIT_PACKAGE: dekopon:provider@0.4.0
-  STDIO_WIT_PACKAGE: dekopon:stdio@0.1.0
-  HTTP_WIT_PACKAGE: dekopon:http@1.1.0
-  SIGNED_DOWNLOAD_WIT_PACKAGE: dekopon:http@0.1.0
-  STORAGE_WIT_PACKAGE: dekopon:storage@0.2.0
-  CLOCK_WIT_PACKAGE: dekopon:clock@1.1.0
-  RANDOM_WIT_PACKAGE: dekopon:random@0.1.0
-  SPAWN_WIT_PACKAGE: dekopon:spawn@0.2.0
 
 jobs:
   validate:
@@ -70,12 +53,6 @@ jobs:
           source ci/toolchain.env
           tools="$RUNNER_TEMP/component-tools"
           mkdir -p "$tools/bin" "$tools/wasm-tools"
-
-          curl --fail --location --proto '=https' --tlsv1.2 \
-            "https://github.com/bytecodealliance/wasm-pkg-tools/releases/download/v${WKG_VERSION}/wkg-x86_64-unknown-linux-gnu" \
-            --output "$tools/wkg"
-          echo "${WKG_SHA256}  $tools/wkg" | sha256sum --check --strict
-          install -m 0755 "$tools/wkg" "$tools/bin/wkg"
 
           curl --fail --location --proto '=https' --tlsv1.2 \
             "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/wasm-tools-${WASM_TOOLS_VERSION}-x86_64-linux.tar.gz" \
@@ -101,7 +78,7 @@ jobs:
             providers+=("$(basename "$(dirname "$script")")")
           done
           if [ ${#providers[@]} -eq 0 ]; then
-            echo 'no provider workspaces matched examples/providers/*/build.sh' >&2
+            echo 'no providers matched examples/providers/*/build.sh' >&2
             exit 1
           fi
           # Git holds every component except the gateway's two, and no component whose source was
@@ -137,9 +114,7 @@ jobs:
               exit 1
             fi
 
-            core=$(find "examples/providers/$provider/target/wasm32-unknown-unknown/release" \
-              -maxdepth 1 -type f -name '*.wasm' -print -quit)
-            test -n "$core"
+            core="examples/providers/target/wasm32-unknown-unknown/release/dekopon_${provider//-/_}_provider.wasm"
             wasm-tools metadata show "$core" \
               > "target/wit-package/provider-inspection/$provider.core-producers.txt"
             wasm-tools metadata show "$artifact" \
@@ -180,45 +155,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ci/fetch-external-provider-components.sh examples/providers
 
-      - name: Build the WIT packages
+      - name: Compare the WIT mirrors with their originals
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p target/wit-package "$RUNNER_TEMP/wkg-build-cache"
-          for mirror in \
-            crates/dekopon-broker-host/wit/deps/provider.wit \
-            examples/providers/cli-probe/wit/deps/provider.wit \
-            examples/providers/clock-probe/wit/deps/provider.wit \
-            examples/providers/clock-raw-probe/wit/deps/provider.wit \
-            examples/providers/http-probe/wit/deps/provider.wit \
-            examples/providers/http-raw-probe/wit/deps/provider.wit \
-            examples/providers/memory-reservation-probe/wit/deps/provider.wit \
-            examples/providers/storage-probe/wit/deps/provider.wit
-          do
-            cmp crates/dekopon-provider-sdk/wit/provider.wit "$mirror"
-          done
+          cmp crates/dekopon-provider-sdk/wit/provider.wit crates/dekopon-broker-host/wit/deps/provider.wit
           for mirror in \
             wit/http/deps/asset.wit \
             crates/dekopon-provider-sdk/wit/deps/asset.wit \
-            crates/dekopon-broker-host/wit/deps/asset.wit \
-            examples/providers/http-probe/wit/deps/asset.wit \
-            examples/providers/http-raw-probe/wit/deps/asset.wit
+            crates/dekopon-broker-host/wit/deps/asset.wit
           do
             cmp wit/asset/asset.wit "$mirror"
           done
           for mirror in \
             crates/dekopon-provider-sdk/wit/deps/http.wit \
-            crates/dekopon-broker-host/wit/deps/http.wit \
-            examples/providers/http-probe/wit/deps/http.wit \
-            examples/providers/http-raw-probe/wit/deps/http.wit
+            crates/dekopon-broker-host/wit/deps/http.wit
           do
             cmp wit/http/http.wit "$mirror"
           done
           for mirror in \
             crates/dekopon-broker-host/wit/deps/clock.wit \
-            crates/dekopon-provider-sdk/wit/deps/clock.wit \
-            examples/providers/clock-probe/wit/deps/clock.wit \
-            examples/providers/clock-raw-probe/wit/deps/clock.wit
+            crates/dekopon-provider-sdk/wit/deps/clock.wit
           do
             cmp wit/clock/clock.wit "$mirror"
           done
@@ -228,12 +185,7 @@ jobs:
           do
             cmp wit/random/random.wit "$mirror"
           done
-          for mirror in \
-            crates/dekopon-broker-host/wit/deps/storage.wit \
-            examples/providers/storage-probe/wit/deps/storage.wit
-          do
-            cmp wit/storage/storage.wit "$mirror"
-          done
+          cmp wit/storage/storage.wit crates/dekopon-broker-host/wit/deps/storage.wit
           for mirror in \
             crates/dekopon-provider-sdk/wit/deps/spawn.wit \
             crates/dekopon-broker-host/wit/deps/spawn.wit
@@ -243,694 +195,10 @@ jobs:
           for mirror in \
             wit/spawn/deps/stdio.wit \
             crates/dekopon-provider-sdk/wit/deps/stdio.wit \
-            crates/dekopon-broker-host/wit/deps/stdio.wit \
-            examples/providers/cli-probe/wit/deps/stdio.wit \
-            examples/providers/clock-probe/wit/deps/stdio.wit \
-            examples/providers/clock-raw-probe/wit/deps/stdio.wit \
-            examples/providers/http-probe/wit/deps/stdio.wit \
-            examples/providers/http-raw-probe/wit/deps/stdio.wit \
-            examples/providers/memory-reservation-probe/wit/deps/stdio.wit \
-            examples/providers/storage-probe/wit/deps/stdio.wit
+            crates/dekopon-broker-host/wit/deps/stdio.wit
           do
             cmp wit/stdio/stdio.wit "$mirror"
           done
-          # The SDK-local client worlds are not part of provider@0.4.0; wkg.toml resolves stdio locally.
-          mkdir -p "$RUNNER_TEMP/provider-publication"
-          cp crates/dekopon-provider-sdk/wit/provider.wit "$RUNNER_TEMP/provider-publication/provider.wit"
-          wkg build \
-            --wit-dir "$RUNNER_TEMP/provider-publication" \
-            --output target/wit-package/dekopon-provider.wasm \
-            --config wkg/config.toml \
-            --cache "$RUNNER_TEMP/wkg-build-cache"
-          (
-            cd wit/http
-            wkg build \
-              --wit-dir . \
-              --output ../../target/wit-package/dekopon-http.wasm \
-              --config ../../wkg/config.toml \
-              --cache "$RUNNER_TEMP/wkg-build-cache"
-          )
-          (
-            cd wit/storage
-            wkg build \
-              --wit-dir . \
-              --output ../../target/wit-package/dekopon-storage.wasm \
-              --config ../../wkg/config.toml \
-              --cache "$RUNNER_TEMP/wkg-build-cache"
-          )
-          (
-            cd wit/clock
-            wkg build \
-              --wit-dir . \
-              --output ../../target/wit-package/dekopon-clock.wasm \
-              --config ../../wkg/config.toml \
-              --cache "$RUNNER_TEMP/wkg-build-cache"
-          )
-          (
-            cd wit/random
-            wkg build \
-              --wit-dir . \
-              --output ../../target/wit-package/dekopon-random.wasm \
-              --config ../../wkg/config.toml \
-              --cache "$RUNNER_TEMP/wkg-build-cache"
-          )
-          (
-            cd wit/spawn
-            wkg build \
-              --wit-dir . \
-              --output ../../target/wit-package/dekopon-spawn.wasm \
-              --config ../../wkg/config.toml \
-              --cache "$RUNNER_TEMP/wkg-build-cache"
-          )
-          (
-            cd wit/signed-download
-            wkg build --wit-dir . --output ../../target/wit-package/dekopon-signed-download.wasm --config ../../wkg/config.toml
-          )
-          wasm-tools validate target/wit-package/dekopon-signed-download.wasm
-          wasm-tools component wit --json target/wit-package/dekopon-signed-download.wasm > target/wit-package/dekopon-signed-download.json
-          jq --exit-status --arg package "$SIGNED_DOWNLOAD_WIT_PACKAGE" '
-            ([.packages[].name] | index($package) != null) and
-            ([.interfaces[].name] | index("signed-download") != null)
-          ' target/wit-package/dekopon-signed-download.json
           cmp wit/signed-download/signed-download.wit crates/dekopon-provider-sdk/wit/deps/signed-download.wit
           cmp wit/signed-download/signed-download.wit crates/dekopon-broker-host/wit/deps/signed-download.wit
           cmp wit/asset/asset.wit wit/signed-download/deps/asset.wit
-          git diff --exit-code -- wit/signed-download/wkg.lock
-          git diff --exit-code -- wkg.lock wit/http/wkg.lock wit/storage/wkg.lock wit/clock/wkg.lock wit/random/wkg.lock wit/spawn/wkg.lock
-
-      - name: Verify provider exports and the stdio import
-        shell: bash
-        run: |
-          set -euo pipefail
-          package=target/wit-package/dekopon-provider.wasm
-          wasm-tools validate "$package"
-          wasm-tools component wit --json "$package" > target/wit-package/dekopon-provider.json
-          jq --exit-status --arg package "$PROVIDER_WIT_PACKAGE" --arg stdio "$STDIO_WIT_PACKAGE" '
-          . as $doc |
-          def kind($t): if ($t | type) == "number" then $doc.types[$t].kind else $t end;
-          (.packages == [
-            {"name": $stdio, "interfaces": {"streams": 0}, "worlds": {}},
-            {"name": $package, "interfaces": {}, "worlds": {"provider": 0, "provider-cli": 1}}
-          ]) and
-          (.interfaces | length == 1) and
-          (.interfaces[0].name == "streams") and
-          ((.interfaces[0].functions | keys) == [
-            "[method]reader.read", "[method]writer.write", "stdin", "stdout", "write-stderr"
-          ]) and
-          (.worlds | length == 2) and
-          all(.worlds[];
-            (.imports == {"interface-0": {"interface": {"id": 0}}}) and
-            (.exports.describe.function.params == []) and
-            (.exports.describe.function.result == "string") and
-            (.exports.invoke.function.params == [
-              {"name": "capability", "type": "string"},
-              {"name": "input-json", "type": "string"}
-            ]) and
-            (kind(.exports.invoke.function.result) == {"result": {"ok": null, "err": "u8"}})) and
-          (.worlds[0].name == "provider") and
-          ((.worlds[0].exports | keys) == ["describe", "invoke"]) and
-          (.worlds[1].name == "provider-cli") and
-          ((.worlds[1].exports | keys) == ["describe", "invoke", "run-command"]) and
-          (.worlds[1].exports."run-command".function.params | length == 2) and
-          (.worlds[1].exports."run-command".function.params[0].name == "argv") and
-          (kind(.worlds[1].exports."run-command".function.params[0].type) == {"list": "string"}) and
-          (.worlds[1].exports."run-command".function.params[1] == {"name": "stdin-piped", "type": "bool"}) and
-          (.worlds[1].exports."run-command".function.result == "string")
-          ' target/wit-package/dekopon-provider.json
-
-      - name: Verify buffered and streamed HTTP interfaces
-        shell: bash
-        run: |
-          set -euo pipefail
-          package=target/wit-package/dekopon-http.wasm
-          wasm-tools validate "$package"
-          wasm-tools component wit --json "$package" > target/wit-package/dekopon-http.json
-          jq --exit-status --arg package "$HTTP_WIT_PACKAGE" '
-            (.packages == [
-              {"name": "dekopon:asset@0.1.0", "interfaces": {"asset": 0}, "worlds": {}},
-              {"name": $package, "interfaces": {"client": 1}, "worlds": {}}
-            ]) and
-            (.interfaces | length == 2) and
-            (.interfaces[0].name == "asset") and
-            (.interfaces[1].name == "client") and
-            ((.interfaces[1].functions | keys) == ["send", "stream"]) and
-            (.interfaces[1].functions.send.params == [{"name": "request", "type": 12}]) and
-            (.interfaces[1].functions.send.result == 23) and
-            (.types[9].kind == {"list": "u8"}) and
-            (.types[10].kind.record.fields == [
-              {"name": "name", "type": "string"}, {"name": "value", "type": 9}
-            ]) and
-            (.types[11].kind == {"list": 10}) and
-            (.types[12].kind.record.fields | map({name, type}) == [
-              {"name": "method", "type": "string"}, {"name": "uri", "type": "string"},
-              {"name": "headers", "type": 11}, {"name": "body", "type": 9}
-            ]) and
-            (.types[13].kind.record.fields | map({name, type}) == [
-              {"name": "status", "type": "u16"},
-              {"name": "headers", "type": 11}, {"name": "body", "type": 9}
-            ]) and
-            (.types[14].kind.enum.cases | map(.name) == [
-              "invalid-method", "invalid-uri", "invalid-header", "request-too-large",
-              "denied", "host-call-limit", "dns", "connect", "tls", "timeout",
-              "protocol", "response-too-large", "internal"
-            ]) and
-            (.types[15].kind.record.fields == [
-              {"name": "code", "type": 14}, {"name": "message", "type": "string"}
-            ]) and
-            (.types[23].kind == {"result": {"ok": 13, "err": 15}}) and
-            (.types[7].kind == {"type": 5}) and
-            (.types[5].kind == "resource") and
-            (.types[8].kind == {"type": 0}) and
-            (.types[0].kind.enum.cases | map(.name) == ["identity", "base64"]) and
-            (.types[16].kind == {"handle": {"borrow": 7}}) and
-            (.types[17].kind.record.fields | map({name, type}) == [
-              {"name": "handle", "type": 16}, {"name": "encoding", "type": 8}
-            ]) and
-            (.types[18].kind.variant.cases == [
-              {"name": "literal", "type": 9}, {"name": "asset", "type": 17}
-            ]) and
-            (.types[19].kind == {"list": 18}) and
-            (.types[20].kind.record.fields == [
-              {"name": "method", "type": "string"}, {"name": "uri", "type": "string"},
-              {"name": "headers", "type": 11}, {"name": "body", "type": 19}
-            ]) and
-            (.types[21].kind == {"handle": {"own": 7}}) and
-            (.types[22].kind.record.fields == [
-              {"name": "status", "type": "u16"},
-              {"name": "headers", "type": 11}, {"name": "body", "type": 21}
-            ]) and
-            (.interfaces[1].functions.stream.params == [{"name": "request", "type": 20}]) and
-            (.interfaces[1].functions.stream.result == 24) and
-            (.types[24].kind == {"result": {"ok": 22, "err": 15}}) and
-            (.types | length == 25) and
-            (.worlds == [])
-          ' target/wit-package/dekopon-http.json
-
-      - name: Verify the child script interface
-        shell: bash
-        run: |
-          set -euo pipefail
-          package=target/wit-package/dekopon-spawn.wasm
-          wasm-tools validate "$package"
-          wasm-tools component wit --json "$package" > target/wit-package/dekopon-spawn.json
-          jq --exit-status --arg package "$SPAWN_WIT_PACKAGE" --arg stdio "$STDIO_WIT_PACKAGE" '
-            (.packages == [
-              {"name": $stdio, "interfaces": {"streams": 0}, "worlds": {}},
-              {"name": $package, "interfaces": {"run": 1}, "worlds": {}}
-            ]) and
-            (.worlds == []) and
-            (.interfaces | length == 2) and
-            (.interfaces[1].name == "run") and
-            ((.interfaces[1].functions | with_entries(.value |= {kind, params, result})) == {
-              "[static]status.wait": {"kind": {"static": 8}, "params": [{"name": "this", "type": 9}], "result": 7},
-              "run": {"kind": "freestanding", "params": [{"name": "script", "type": "string"}, {"name": "stdin", "type": 5}], "result": 11}
-            }) and
-            (.types[3].kind == {"type": 1}) and
-            (.types[4].kind == {"handle": {"own": 3}}) and
-            (.types[5].kind.variant.cases | map({name, type}) == [
-              {"name": "none", "type": null}, {"name": "inherit", "type": null}, {"name": "reader", "type": 4}
-            ]) and
-            (.types[6].kind.enum.cases | map(.name) == ["busy"]) and
-            (.types[7].kind.record.fields | map({name, type}) == [
-              {"name": "status", "type": "u8"}, {"name": "stderr", "type": "string"},
-              {"name": "wall-micros", "type": "u64"}, {"name": "fuel", "type": "u64"},
-              {"name": "peak-memory-bytes", "type": "u64"}, {"name": "calls", "type": "u32"}
-            ]) and
-            (.types[8].kind == "resource") and
-            (.types[9].kind == {"handle": {"own": 8}}) and
-            (.types[10].kind.record.fields == [{"name": "stdout", "type": 4}, {"name": "status", "type": 9}]) and
-            (.types[11].kind == {"result": {"ok": 10, "err": 6}}) and
-            (.types | length == 12)
-          ' target/wit-package/dekopon-spawn.json
-
-      - name: Verify the storage interfaces
-        shell: bash
-        run: |
-          set -euo pipefail
-          package=target/wit-package/dekopon-storage.wasm
-          wasm-tools validate "$package"
-          wasm-tools component wit --json "$package" > target/wit-package/dekopon-storage.json
-          jq --exit-status --arg package "$STORAGE_WIT_PACKAGE" '
-            def sigs: with_entries(.value |= {kind, params, result});
-            def errors: [
-              {"name":"not-found"}, {"name":"already-exists"},
-              {"name":"invalid-name"}, {"name":"invalid-argument"},
-              {"name":"permission-denied"}, {"name":"quota-exceeded"},
-              {"name":"busy"}, {"name":"timeout"}, {"name":"unsupported"},
-              {"name":"corrupt"}, {"name":"io"}
-            ];
-            (.packages == [{
-              "name": $package,
-              "interfaces": {"jsonl": 0, "durable-files": 1, "workspace": 2},
-              "worlds": {}
-            }]) and
-            (.worlds == []) and
-            (.interfaces | map({name, types, functions: (.functions | sigs), package}) == [
-              {
-                "name":"jsonl", "types":{"storage-error":0,"chunk":2}, "package":0,
-                "functions": {
-                  "size":{"kind":"freestanding","params":[{"name":"name","type":"string"}],"result":3},
-                  "read-chunk":{"kind":"freestanding","params":[{"name":"name","type":"string"},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":4},
-                  "append":{"kind":"freestanding","params":[{"name":"name","type":"string"},{"name":"expected-size","type":"u64"},{"name":"record","type":1}],"result":3},
-                  "replace":{"kind":"freestanding","params":[{"name":"name","type":"string"},{"name":"expected-size","type":"u64"},{"name":"contents","type":1}],"result":5}
-                }
-              },
-              {
-                "name":"durable-files",
-                "types":{"open-flags":6,"durability":7,"storage-error":8,"file-stat":9,"file":10},
-                "package":0,
-                "functions": {
-                  "[method]file.read-at":{"kind":{"method":10},"params":[{"name":"self","type":11},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":13},
-                  "[method]file.write-at":{"kind":{"method":10},"params":[{"name":"self","type":11},{"name":"offset","type":"u64"},{"name":"bytes","type":12}],"result":14},
-                  "[method]file.size":{"kind":{"method":10},"params":[{"name":"self","type":11}],"result":15},
-                  "[method]file.truncate":{"kind":{"method":10},"params":[{"name":"self","type":11},{"name":"size","type":"u64"}],"result":14},
-                  "[method]file.sync":{"kind":{"method":10},"params":[{"name":"self","type":11},{"name":"mode","type":7}],"result":14},
-                  "open":{"kind":"freestanding","params":[{"name":"name","type":"string"},{"name":"flags","type":6}],"result":17},
-                  "stat":{"kind":"freestanding","params":[{"name":"name","type":"string"}],"result":19},
-                  "remove":{"kind":"freestanding","params":[{"name":"name","type":"string"},{"name":"mode","type":7}],"result":14},
-                  "rename-atomic":{"kind":"freestanding","params":[{"name":"from","type":"string"},{"name":"to","type":"string"},{"name":"replace","type":"bool"},{"name":"mode","type":7}],"result":14},
-                  "random-bytes":{"kind":"freestanding","params":[{"name":"length","type":"u32"}],"result":13},
-                  "monotonic-time-ns":{"kind":"freestanding","params":[],"result":15},
-                  "wall-time-ms":{"kind":"freestanding","params":[],"result":15}
-                }
-              },
-              {
-                "name":"workspace",
-                "types":{"quota-limit":20,"quota-refusal":21,"failure":22,"storage-error":23,"entry-kind":24,"entry-stat":25,"dir-entry":26,"listing":29,"stage-from":30,"pool-usage":31,"file":32,"expect":34,"queued-write":36,"queued-remove":38,"op":39,"staged-file":40},
-                "package":0,
-                "functions": {
-                  "[method]file.read-at":{"kind":{"method":32},"params":[{"name":"self","type":33},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":41},
-                  "[method]file.stat":{"kind":{"method":32},"params":[{"name":"self","type":33}],"result":42},
-                  "[method]staged-file.write-at":{"kind":{"method":40},"params":[{"name":"self","type":43},{"name":"offset","type":"u64"},{"name":"bytes","type":35}],"result":44},
-                  "[method]staged-file.read-at":{"kind":{"method":40},"params":[{"name":"self","type":43},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":41},
-                  "[method]staged-file.stat":{"kind":{"method":40},"params":[{"name":"self","type":43}],"result":42},
-                  "[method]staged-file.publish":{"kind":{"method":40},"params":[{"name":"self","type":43}],"result":44},
-                  "[method]staged-file.commit":{"kind":{"method":40},"params":[{"name":"self","type":43},{"name":"expect","type":34}],"result":44},
-                  "[method]staged-file.discard":{"kind":{"method":40},"params":[{"name":"self","type":43}],"result":null},
-                  "queue":{"kind":"freestanding","params":[{"name":"ops","type":45}],"result":44},
-                  "open":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":47},
-                  "stage":{"kind":"freestanding","params":[{"name":"path","type":"string"},{"name":"start","type":30}],"result":49},
-                  "stat":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":51},
-                  "list":{"kind":"freestanding","params":[{"name":"dir","type":"string"},{"name":"cursor","type":28},{"name":"max-entries","type":"u32"}],"result":52},
-                  "create-directory":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":44},
-                  "remove":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":44},
-                  "rename":{"kind":"freestanding","params":[{"name":"from","type":"string"},{"name":"to","type":"string"}],"result":44},
-                  "usage":{"kind":"freestanding","params":[],"result":31}
-                }
-              }
-            ]) and
-            (.types | map({name, kind, owner}) | walk(if type == "object" then del(.docs) else . end) == [
-              {"name":"storage-error","kind":{"enum":{"cases":errors}},"owner":{"interface":0}},
-              {"name":null,"kind":{"list":"u8"},"owner":null},
-              {"name":"chunk","kind":{"record":{"fields":[{"name":"bytes","type":1},{"name":"next-offset","type":"u64"},{"name":"eof","type":"bool"}]}},"owner":{"interface":0}},
-              {"name":null,"kind":{"result":{"ok":"u64","err":0}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":2,"err":0}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":null,"err":0}},"owner":null},
-              {"name":"open-flags","kind":{"flags":{"flags":[{"name":"read"},{"name":"write"},{"name":"create"},{"name":"create-new"},{"name":"delete-on-close"}]}},"owner":{"interface":1}},
-              {"name":"durability","kind":{"enum":{"cases":[{"name":"data"},{"name":"data-and-metadata"},{"name":"full"}]}},"owner":{"interface":1}},
-              {"name":"storage-error","kind":{"enum":{"cases":errors}},"owner":{"interface":1}},
-              {"name":"file-stat","kind":{"record":{"fields":[{"name":"size","type":"u64"},{"name":"identity","type":"u64"}]}},"owner":{"interface":1}},
-              {"name":"file","kind":"resource","owner":{"interface":1}},
-              {"name":null,"kind":{"handle":{"borrow":10}},"owner":null},
-              {"name":null,"kind":{"list":"u8"},"owner":null},
-              {"name":null,"kind":{"result":{"ok":12,"err":8}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":null,"err":8}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":"u64","err":8}},"owner":null},
-              {"name":null,"kind":{"handle":{"own":10}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":16,"err":8}},"owner":null},
-              {"name":null,"kind":{"option":9},"owner":null},
-              {"name":null,"kind":{"result":{"ok":18,"err":8}},"owner":null},
-              {"name":"quota-limit","kind":{"enum":{"cases":[{"name":"file-bytes"},{"name":"pool-bytes"},{"name":"pool-files"},{"name":"total-bytes"},{"name":"free-disk"}]}},"owner":{"interface":2}},
-              {"name":"quota-refusal","kind":{"record":{"fields":[{"name":"limit","type":20},{"name":"used","type":"u64"},{"name":"cap","type":"u64"},{"name":"requested","type":"u64"}]}},"owner":{"interface":2}},
-              {"name":"failure","kind":{"variant":{"cases":[{"name":"not-found","type":null},{"name":"already-exists","type":null},{"name":"invalid-path","type":null},{"name":"name-too-long","type":null},{"name":"not-a-directory","type":null},{"name":"is-a-directory","type":null},{"name":"not-empty","type":null},{"name":"permission-denied","type":null},{"name":"quota-exceeded","type":21},{"name":"closed","type":null},{"name":"io","type":null},{"name":"changed","type":null}]}},"owner":{"interface":2}},
-              {"name":"storage-error","kind":{"record":{"fields":[{"name":"path","type":"string"},{"name":"failure","type":22}]}},"owner":{"interface":2}},
-              {"name":"entry-kind","kind":{"enum":{"cases":[{"name":"file"},{"name":"directory"}]}},"owner":{"interface":2}},
-              {"name":"entry-stat","kind":{"record":{"fields":[{"name":"kind","type":24},{"name":"size","type":"u64"},{"name":"modified-ms","type":"u64"}]}},"owner":{"interface":2}},
-              {"name":"dir-entry","kind":{"record":{"fields":[{"name":"name","type":"string"},{"name":"stat","type":25}]}},"owner":{"interface":2}},
-              {"name":null,"kind":{"list":26},"owner":null},
-              {"name":null,"kind":{"option":"string"},"owner":null},
-              {"name":"listing","kind":{"record":{"fields":[{"name":"entries","type":27},{"name":"next-cursor","type":28}]}},"owner":{"interface":2}},
-              {"name":"stage-from","kind":{"enum":{"cases":[{"name":"empty"},{"name":"current"}]}},"owner":{"interface":2}},
-              {"name":"pool-usage","kind":{"record":{"fields":[{"name":"used-bytes","type":"u64"},{"name":"max-bytes","type":"u64"},{"name":"files","type":"u64"},{"name":"max-files","type":"u64"},{"name":"max-file-bytes","type":"u64"},{"name":"broker-headroom-bytes","type":"u64"},{"name":"headroom-bytes","type":"u64"},{"name":"limiting","type":20},{"name":"max-call-bytes","type":"u64"}]}},"owner":{"interface":2}},
-              {"name":"file","kind":"resource","owner":{"interface":2}},
-              {"name":null,"kind":{"handle":{"borrow":32}},"owner":null},
-              {"name":"expect","kind":{"variant":{"cases":[{"name":"any","type":null},{"name":"absent","type":null},{"name":"unchanged","type":33}]}},"owner":{"interface":2}},
-              {"name":null,"kind":{"list":"u8"},"owner":null},
-              {"name":"queued-write","kind":{"record":{"fields":[{"name":"path","type":"string"},{"name":"bytes","type":35},{"name":"expect","type":34}]}},"owner":{"interface":2}},
-              {"name":null,"kind":{"option":33},"owner":null},
-              {"name":"queued-remove","kind":{"record":{"fields":[{"name":"path","type":"string"},{"name":"unchanged","type":37}]}},"owner":{"interface":2}},
-              {"name":"op","kind":{"variant":{"cases":[{"name":"create-directory","type":"string"},{"name":"write","type":36},{"name":"remove","type":38},{"name":"prune-directory","type":"string"}]}},"owner":{"interface":2}},
-              {"name":"staged-file","kind":"resource","owner":{"interface":2}},
-              {"name":null,"kind":{"result":{"ok":35,"err":23}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":25,"err":23}},"owner":null},
-              {"name":null,"kind":{"handle":{"borrow":40}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":null,"err":23}},"owner":null},
-              {"name":null,"kind":{"list":39},"owner":null},
-              {"name":null,"kind":{"handle":{"own":32}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":46,"err":23}},"owner":null},
-              {"name":null,"kind":{"handle":{"own":40}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":48,"err":23}},"owner":null},
-              {"name":null,"kind":{"option":25},"owner":null},
-              {"name":null,"kind":{"result":{"ok":50,"err":23}},"owner":null},
-              {"name":null,"kind":{"result":{"ok":29,"err":23}},"owner":null}
-            ])
-          ' target/wit-package/dekopon-storage.json
-
-      - name: Verify the host clock and random interfaces
-        shell: bash
-        run: |
-          set -euo pipefail
-          package=target/wit-package/dekopon-clock.wasm
-          wasm-tools validate "$package"
-          wasm-tools component wit --json "$package" > target/wit-package/dekopon-clock.json
-          jq --exit-status --arg package "$CLOCK_WIT_PACKAGE" '
-            (.packages == [{"name": $package, "interfaces": {"wall": 0, "monotonic": 1}, "worlds": {}}]) and
-            (.worlds == []) and
-            (.types == []) and
-            ((.interfaces | map({name, functions: (.functions | with_entries(.value |= {kind, params, result}))})) == [
-              {"name": "wall", "functions": {"now-unix-millis": {"kind": "freestanding", "params": [], "result": "u64"}}},
-              {"name": "monotonic", "functions": {"now-nanos": {"kind": "freestanding", "params": [], "result": "u64"}}}
-            ])
-          ' target/wit-package/dekopon-clock.json
-          package=target/wit-package/dekopon-random.wasm
-          wasm-tools validate "$package"
-          wasm-tools component wit --json "$package" > target/wit-package/dekopon-random.json
-          jq --exit-status --arg package "$RANDOM_WIT_PACKAGE" '
-            (.packages == [{"name": $package, "interfaces": {"source": 0}, "worlds": {}}]) and
-            (.worlds == []) and
-            (.types == [{"name": null, "kind": {"list": "u8"}, "owner": null}]) and
-            ((.interfaces[0].functions | with_entries(.value |= {kind, params, result})) == {
-              "get-random-bytes": {"kind": "freestanding", "params": [{"name": "length", "type": "u32"}], "result": 0}
-            })
-          ' target/wit-package/dekopon-random.json
-
-      - name: Verify the command-line provider fixture imports only stdio
-        shell: bash
-        run: |
-          set -euo pipefail
-          component=examples/providers/cli-probe-provider.wasm
-          description=target/wit-package/cli-probe.json
-          grep -Fq 'include dekopon:provider/provider-cli@0.4.0;' \
-            examples/providers/cli-probe/wit/provider.wit
-          wasm-tools validate "$component"
-          wasm-tools component wit --json "$component" > "$description"
-          jq --exit-status '
-            (.worlds | length == 1) and
-            (.packages | map(.name) == ["dekopon:stdio@0.1.0", "root:component"]) and
-            (.worlds[0].imports == {"interface-0":{"interface":{"id":0}}}) and
-            ([.interfaces[].name] == ["streams"]) and
-            ((.worlds[0].exports | keys) == ["describe", "invoke", "run-command"]) and
-            (.worlds[0].exports."run-command".function.params | map(.name) == ["argv", "stdin-piped"]) and
-            (.worlds[0].exports."run-command".function.params[1].type == "bool") and
-            (.worlds[0].exports."run-command".function.result == "string") and
-            (.types[.worlds[0].exports.invoke.function.result].kind.result == {"ok":null,"err":"u8"})
-          ' "$description"
-
-      - name: Verify the malicious memory reservation fixture imports only stdio
-        shell: bash
-        run: |
-          set -euo pipefail
-          component=examples/providers/memory-reservation-probe-provider.wasm
-          description=target/wit-package/memory-reservation-probe.json
-          grep -Fq 'include dekopon:provider/provider-cli@0.4.0;' \
-            examples/providers/memory-reservation-probe/wit/provider.wit
-          wasm-tools validate "$component"
-          wasm-tools component wit --json "$component" > "$description"
-          jq --exit-status '
-            (.packages | map(.name) == ["dekopon:stdio@0.1.0", "root:component"]) and
-            (.worlds | length == 1) and
-            (.worlds[0].imports == {"interface-0":{"interface":{"id":0}}}) and
-            ([.interfaces[].name] == ["streams"]) and
-            ((.worlds[0].exports | keys) == ["describe", "invoke", "run-command"]) and
-            (.worlds[0].exports."run-command".function.params[1].type == "bool") and
-            (.types[.worlds[0].exports.invoke.function.result].kind.result == {"ok":null,"err":"u8"})
-          ' "$description"
-
-      - name: Verify storage-importing provider fixtures
-        shell: bash
-        run: |
-          set -euo pipefail
-          for name in memory-chat storage-probe; do
-            component="examples/providers/$name-provider.wasm"
-            description="target/wit-package/$name.json"
-            wasm-tools validate "$component"
-            wasm-tools component wit --json "$component" > "$description"
-            expected=jsonl
-            package=dekopon:storage@0.1.0
-            if [ "$name" = storage-probe ]; then
-              expected=durable-files
-              package="$STORAGE_WIT_PACKAGE"
-              jq --exit-status --arg interface "$expected" --arg package "$package" '
-                (.packages | map(.name) == ["dekopon:stdio@0.1.0", $package, "root:component"]) and
-                (.worlds | length == 1) and
-                (.worlds[0].name == "root") and
-                (.worlds[0].imports == {"interface-0":{"interface":{"id":0}}, "interface-1":{"interface":{"id":1}}}) and
-                ([.interfaces[].name] == ["streams", $interface]) and
-                ((.worlds[0].exports | keys) == ["describe", "invoke", "run-command"]) and
-                (.worlds[0].exports."run-command".function.params[1].type == "bool") and
-                (.types[.worlds[0].exports.invoke.function.result].kind.result == {"ok":null,"err":"u8"})
-              ' "$description"
-            else
-              jq --exit-status --arg interface "$expected" --arg package "$package" '
-                (.packages | map(.name) == [$package, "root:component"]) and
-                (.worlds | length == 1) and
-                (.worlds[0].name == "root") and
-                (.worlds[0].imports == {"interface-0": {"interface": {"id": 0}}}) and
-                ((.worlds[0].exports | keys) == ["describe", "invoke", "run-command"]) and
-                (.interfaces | length == 1) and
-                (.interfaces[0].name == $interface)
-              ' "$description"
-            fi
-            if grep -Eqi 'wasi:|wasm-bindgen|js-sys' "$description"; then
-              echo "forbidden ambient import in $component" >&2
-              exit 1
-            fi
-          done
-
-      - name: Verify HTTP-importing provider fixtures
-        shell: bash
-        run: |
-          set -euo pipefail
-          for name in http-probe http-raw-probe jsonplaceholder; do
-            component="examples/providers/$name-provider.wasm"
-            description="target/wit-package/$name.json"
-            wasm-tools validate "$component"
-            wasm-tools component wit --json "$component" > "$description"
-            # Both answer a command word (`httpprobe`, `placeholder`) through `run-command`.
-            exports='["describe", "invoke", "run-command"]'
-            if [ "$name" != jsonplaceholder ]; then
-              jq --exit-status --argjson exports "$exports" --arg name "$name" '
-                ((.packages | map(.name) | sort) == (if $name == "http-probe" then
-                  ["dekopon:asset@0.1.0", "dekopon:http@0.1.0", "dekopon:http@1.1.0", "dekopon:stdio@0.1.0", "root:component"]
-                  else ["dekopon:asset@0.1.0", "dekopon:http@1.1.0", "dekopon:stdio@0.1.0", "root:component"] end)) and
-                (.worlds | length == 1) and
-                ((.worlds[0].imports | keys) == (if $name == "http-probe" then ["interface-0", "interface-1", "interface-2", "interface-3"] else ["interface-0", "interface-1", "interface-2"] end)) and
-                ((.worlds[0].exports | keys) == $exports) and
-                (([.interfaces[] | select(.name == "client") | .functions | keys] | .[0]) == (if $name == "http-probe" then ["send", "stream"] else ["send"] end)) and
-                ([.interfaces[] | select(.name == "signed-download") | .functions | keys] == (if $name == "http-probe" then [["download"]] else [] end))
-              ' "$description"
-            else
-              # The unchanged standalone JSONPlaceholder release remains HTTP@1.0.0 coverage.
-              jq --exit-status --argjson exports "$exports" '
-              (.packages | map(.name) == ["dekopon:http@1.0.0", "root:component"]) and
-              (.worlds | length == 1) and
-              (.worlds[0].name == "root") and
-              (.worlds[0].imports == {"interface-0": {"interface": {"id": 0}}}) and
-              ((.worlds[0].exports | keys) == $exports) and
-              (.interfaces | length == 1) and
-              (.interfaces[0].name == "client") and
-              ((.interfaces[0].functions | keys) == ["send"])
-              ' "$description"
-            fi
-          done
-
-      - name: Verify the clock-importing provider fixture
-        shell: bash
-        run: |
-          set -euo pipefail
-          component=examples/providers/clock-probe-provider.wasm
-          description=target/wit-package/clock-probe.json
-          grep -Fq 'include dekopon:provider/provider-cli@0.4.0;' \
-            examples/providers/clock-probe/wit/provider.wit
-          wasm-tools validate "$component"
-          wasm-tools component wit --json "$component" > "$description"
-          jq --exit-status '
-            (.packages | map(.name) == ["dekopon:stdio@0.1.0", "dekopon:clock@1.1.0", "dekopon:random@0.1.0", "root:component"]) and
-            (.worlds | length == 1) and
-            (.worlds[0].name == "root") and
-            (.worlds[0].imports == {"interface-0":{"interface":{"id":0}},"interface-1":{"interface":{"id":1}},"interface-2":{"interface":{"id":2}},"interface-3":{"interface":{"id":3}}}) and
-            ((.worlds[0].exports | keys) == ["describe", "invoke", "run-command"]) and
-            ([.interfaces[].name] == ["streams", "monotonic", "wall", "source"]) and
-            ((.interfaces[1].functions | keys) == ["now-nanos"]) and
-            ((.interfaces[2].functions | keys) == ["now-unix-millis"]) and
-            ((.interfaces[3].functions | keys) == ["get-random-bytes"]) and
-            (.worlds[0].exports."run-command".function.params[1].type == "bool") and
-            (.types[.worlds[0].exports.invoke.function.result].kind.result == {"ok":null,"err":"u8"})
-          ' "$description"
-          if grep -Eqi 'wasi:|wasm-bindgen|js-sys' "$description"; then
-            echo "forbidden ambient import in $component" >&2
-            exit 1
-          fi
-
-      - name: Exercise local wkg publish and fetch
-        shell: bash
-        run: |
-          set -euo pipefail
-          registry="$RUNNER_TEMP/wkg-local-registry"
-          mkdir -p "$registry/packages"
-          cat > "$registry/config.toml" <<EOF
-          [namespace_registries]
-          dekopon = "local.test"
-
-          [registry."local.test".local]
-          root = "$registry/packages"
-          EOF
-          for artifact in dekopon-provider dekopon-http dekopon-storage dekopon-clock dekopon-random dekopon-spawn dekopon-signed-download; do
-            wkg publish \
-              --config "$registry/config.toml" \
-              --cache "$registry/publish-cache" \
-              "target/wit-package/$artifact.wasm"
-          done
-          wkg get \
-            --config "$registry/config.toml" \
-            --cache "$registry/fetch-cache" \
-            --output "$registry/fetched-provider.wasm" \
-            "$PROVIDER_WIT_PACKAGE"
-          wkg get \
-            --config "$registry/config.toml" \
-            --cache "$registry/fetch-cache" \
-            --output "$registry/fetched-http.wasm" \
-            "$HTTP_WIT_PACKAGE"
-          wkg get \
-            --config "$registry/config.toml" \
-            --cache "$registry/fetch-cache" \
-            --output "$registry/fetched-storage.wasm" \
-            "$STORAGE_WIT_PACKAGE"
-          wkg get \
-            --config "$registry/config.toml" \
-            --cache "$registry/fetch-cache" \
-            --output "$registry/fetched-clock.wasm" \
-            "$CLOCK_WIT_PACKAGE"
-          wkg get --config "$registry/config.toml" --cache "$registry/fetch-cache" --output "$registry/fetched-random.wasm" "$RANDOM_WIT_PACKAGE"
-          wkg get --config "$registry/config.toml" --cache "$registry/fetch-cache" --output "$registry/fetched-spawn.wasm" "$SPAWN_WIT_PACKAGE"
-          cmp target/wit-package/dekopon-provider.wasm "$registry/fetched-provider.wasm"
-          cmp target/wit-package/dekopon-http.wasm "$registry/fetched-http.wasm"
-          cmp target/wit-package/dekopon-storage.wasm "$registry/fetched-storage.wasm"
-          cmp target/wit-package/dekopon-clock.wasm "$registry/fetched-clock.wasm"
-          cmp target/wit-package/dekopon-random.wasm "$registry/fetched-random.wasm"
-          cmp target/wit-package/dekopon-spawn.wasm "$registry/fetched-spawn.wasm"
-          wkg get --config "$registry/config.toml" --cache "$registry/fetch-cache" --output "$registry/fetched-signed-download.wasm" "$SIGNED_DOWNLOAD_WIT_PACKAGE"
-          cmp target/wit-package/dekopon-signed-download.wasm "$registry/fetched-signed-download.wasm"
-
-      - name: Upload the verified packages
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dekopon-wit-packages
-          path: |
-            target/wit-package/dekopon-provider.wasm
-            target/wit-package/dekopon-http.wasm
-            target/wit-package/dekopon-storage.wasm
-            target/wit-package/dekopon-clock.wasm
-            target/wit-package/dekopon-random.wasm
-            target/wit-package/dekopon-spawn.wasm
-            target/wit-package/dekopon-signed-download.wasm
-          if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    name: publish to GHCR
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: validate
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out registry configuration
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Download the verified package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dekopon-wit-packages
-          path: target/wit-package
-
-      - name: Install pinned wkg
-        shell: bash
-        run: |
-          set -euo pipefail
-          source ci/toolchain.env
-          tools="$RUNNER_TEMP/component-tools"
-          mkdir -p "$tools/bin"
-          curl --fail --location --proto '=https' --tlsv1.2 \
-            "https://github.com/bytecodealliance/wasm-pkg-tools/releases/download/v${WKG_VERSION}/wkg-x86_64-unknown-linux-gnu" \
-            --output "$tools/wkg"
-          echo "${WKG_SHA256}  $tools/wkg" | sha256sum --check --strict
-          install -m 0755 "$tools/wkg" "$tools/bin/wkg"
-          echo "$tools/bin" >> "$GITHUB_PATH"
-
-      - name: Log in to GHCR
-        shell: bash
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "$GHCR_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
-
-      - name: Refuse changes to published HTTP 1.1 bytes
-        shell: bash
-        run: |
-          set -euo pipefail
-          wkg get --config wkg/config.toml --cache "$RUNNER_TEMP/wkg-immutable-cache" \
-            --output "$RUNNER_TEMP/immutable-http.wasm" "$HTTP_WIT_PACKAGE"
-          cmp target/wit-package/dekopon-http.wasm "$RUNNER_TEMP/immutable-http.wasm"
-
-      - name: Publish the WIT packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          for artifact in dekopon-provider dekopon-http dekopon-storage dekopon-clock dekopon-random dekopon-spawn dekopon-signed-download; do
-            wkg publish \
-              --skip-dupes \
-              --config wkg/config.toml \
-              --cache "$RUNNER_TEMP/wkg-publish-cache" \
-              "target/wit-package/$artifact.wasm"
-          done
-
-      - name: Verify the published packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          wkg get \
-            --config wkg/config.toml \
-            --cache "$RUNNER_TEMP/wkg-verify-cache" \
-            --output "$RUNNER_TEMP/published-provider.wasm" \
-            "$PROVIDER_WIT_PACKAGE"
-          wkg get \
-            --config wkg/config.toml \
-            --cache "$RUNNER_TEMP/wkg-verify-cache" \
-            --output "$RUNNER_TEMP/published-http.wasm" \
-            "$HTTP_WIT_PACKAGE"
-          wkg get \
-            --config wkg/config.toml \
-            --cache "$RUNNER_TEMP/wkg-verify-cache" \
-            --output "$RUNNER_TEMP/published-storage.wasm" \
-            "$STORAGE_WIT_PACKAGE"
-          wkg get \
-            --config wkg/config.toml \
-            --cache "$RUNNER_TEMP/wkg-verify-cache" \
-            --output "$RUNNER_TEMP/published-clock.wasm" \
-            "$CLOCK_WIT_PACKAGE"
-          wkg get --config wkg/config.toml --cache "$RUNNER_TEMP/wkg-verify-cache" --output "$RUNNER_TEMP/published-random.wasm" "$RANDOM_WIT_PACKAGE"
-          wkg get --config wkg/config.toml --cache "$RUNNER_TEMP/wkg-verify-cache" --output "$RUNNER_TEMP/published-spawn.wasm" "$SPAWN_WIT_PACKAGE"
-          cmp target/wit-package/dekopon-provider.wasm "$RUNNER_TEMP/published-provider.wasm"
-          cmp target/wit-package/dekopon-http.wasm "$RUNNER_TEMP/published-http.wasm"
-          cmp target/wit-package/dekopon-storage.wasm "$RUNNER_TEMP/published-storage.wasm"
-          cmp target/wit-package/dekopon-clock.wasm "$RUNNER_TEMP/published-clock.wasm"
-          cmp target/wit-package/dekopon-random.wasm "$RUNNER_TEMP/published-random.wasm"
-          cmp target/wit-package/dekopon-spawn.wasm "$RUNNER_TEMP/published-spawn.wasm"
-          wkg get --config wkg/config.toml --cache "$RUNNER_TEMP/wkg-verify-cache" --output "$RUNNER_TEMP/published-signed-download.wasm" "$SIGNED_DOWNLOAD_WIT_PACKAGE"
-          cmp target/wit-package/dekopon-signed-download.wasm "$RUNNER_TEMP/published-signed-download.wasm"
-
-      - name: Log out of GHCR
-        if: always()
-        run: docker logout ghcr.io

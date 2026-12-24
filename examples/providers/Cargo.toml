@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "cli-probe",
+    "clock-probe",
+    "clock-raw-probe",
+    "gateway-actions",
+    "gateway-control",
+    "http-probe",
+    "http-raw-probe",
+    "storage-probe",
+]
+
+[workspace.dependencies]
+wit-bindgen = { version = "0.63.0", default-features = false, features = ["macros", "realloc"] }
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+# `unsafe_code` is deliberately absent: a generated `export!` expands into `unsafe extern "C"` shims
+# at the crate root, where no scoped `#[allow]` can reach, so denying it would force a crate-wide allow.
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

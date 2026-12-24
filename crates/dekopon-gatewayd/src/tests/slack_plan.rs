@@ -21,6 +21,7 @@ fn inbound() -> InboundMessage {
         thread_ts: ROOT.into(),
         message_ts: "1700000000.000002".into(),
         initiator_user_id: "u9xyz".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     inbound
@@ -94,6 +95,7 @@ impl Fixture {
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility: Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         });
         sink.emit(ProgressEvent::Started {
@@ -138,6 +140,9 @@ impl Fixture {
 async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
     let fixture = Fixture::start(SlackExperience::Classic);
     for (rendered, note) in [START, "plan: 2", "plan: 3"].into_iter().enumerate() {
+        if rendered == 2 {
+            fixture.sink.emit(ProgressEvent::Steered { turn: 1 });
+        }
         fixture.sink.emit(note_event(note, None).await);
         fixture.sink.emit(ProgressEvent::ModelTurn {
             turn: rendered as u32 + 2,
@@ -171,12 +176,14 @@ async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
         assert_eq!(body["ts"], POST);
     }
     for (_, body) in &calls[..3] {
+        assert_eq!(body["blocks"][0]["title"], "Plan");
         assert_eq!(body["blocks"][1]["elements"][0]["text"]["text"], "Stop");
     }
     assert_plan(&calls[0].1, ["in_progress", "pending", "pending"]);
     assert_plan(&calls[1].1, ["complete", "in_progress", "pending"]);
     assert_plan(&calls[2].1, ["complete", "complete", "in_progress"]);
     assert_plan(&calls[3].1, ["complete"; 3]);
+    assert_eq!(calls[3].1["blocks"][0]["title"], "Plan complete");
     assert_eq!(calls[3].1["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(calls[4].0, "/api/chat.postMessage");
     assert_eq!(calls[4].1["text"], ANSWER);
@@ -198,6 +205,7 @@ async fn an_early_done_completes_the_slack_plan_once_the_turn_answers_or_asks() 
         received: std::time::Instant::now(),
         conversation: message.conversation.clone(),
         subject: message.subject.name().clone(),
+        user_id: None,
         room: false,
         private_follow: false,
     }));
@@ -271,88 +279,18 @@ async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
             cancellation,
             ..
         } = Fixture::start(SlackExperience::Agent);
-        sink.emit(note_event(START, None).await);
-        shown(&signal).await;
-        for note in ["plan: 2", "plan: 2", "plan: done"] {
-            sink.emit(note_event(note, None).await);
-        }
-        if let Some(terminal) = ending {
-            assert!(policy.terminal(terminal).await.accepted());
-        } else {
-            assert!(cancellation.cancel(CancelSource::User {
-                via: CancelVia::NativeStop
-            }));
-            shown(&signal).await;
-            policy.terminal(Terminal::Silent).await;
-        }
-        let calls = chat_calls(&http);
-        assert_eq!(calls.len(), 3, "{calls:?}");
-        assert_eq!(calls[1].0, "/api/chat.update");
-        assert_eq!(calls[1].1["ts"], POST);
-        assert_eq!(calls[1].1["blocks"][0]["title"], "Plan stopped");
-        assert_plan(&calls[1].1, ["complete", "error", "error"]);
-        assert_eq!(calls[2].0, "/api/chat.postMessage");
-    }
-}
-
-#[tokio::test]
-async fn a_steer_leaves_a_slack_plan_running_and_the_next_step_advances_it() {
-    let fixture = Fixture::start(SlackExperience::Classic);
-    fixture.show_first_two_steps().await;
-    fixture.sink.emit(ProgressEvent::Steered { turn: 1 });
-    fixture.sink.emit(note_event("plan: 3", None).await);
-    fixture.past_edit_floor(2).await;
-    shown(&fixture.signal).await;
-    let Fixture {
-        http,
-        mut policy,
-        sink,
-        ..
-    } = fixture;
-    sink.emit(note_event("plan: done", None).await);
-    assert!(
-        policy
-            .terminal(Terminal::Answered(OutboundReply::text(ANSWER)))
-            .await
-            .accepted()
-    );
-    let calls = chat_calls(&http);
-    assert_eq!(calls.len(), 5, "{calls:?}");
-    for (path, body) in &calls[1..4] {
-        assert_eq!(path, "/api/chat.update");
-        assert_eq!(body["ts"], POST);
-    }
-    for (_, body) in &calls[1..3] {
-        assert_eq!(body["blocks"][0]["title"], "Plan");
-    }
-    assert_plan(&calls[1].1, ["complete", "in_progress", "pending"]);
-    assert_plan(&calls[2].1, ["complete", "complete", "in_progress"]);
-    assert_eq!(calls[3].1["blocks"][0]["title"], "Plan complete");
-    assert_plan(&calls[3].1, ["complete"; 3]);
-    assert_eq!(calls[4].1["text"], ANSWER);
-}
-
-#[tokio::test]
-async fn a_real_stop_after_a_steer_still_stops_the_slack_plan() {
-    for ending in [
-        None,
-        Some(Terminal::Stopped(StopCause::MaxSteps)),
-        Some(Terminal::Failed("Could not continue.".to_owned())),
-    ] {
-        let Fixture {
-            http,
-            mut policy,
-            sink,
-            signal,
-            cancellation,
-            ..
-        } = Fixture::start(SlackExperience::Agent);
-        // Built first: building a note yields, and the steer and this step must still be queued when the stop arrives.
-        let next = note_event("plan: 2", None).await;
+        // Built first: building a note yields, and the steer and these steps must still be queued when the ending arrives.
+        let queued = [
+            note_event("plan: 2", None).await,
+            note_event("plan: 2", None).await,
+            note_event("plan: done", None).await,
+        ];
         sink.emit(note_event(START, None).await);
         shown(&signal).await;
         sink.emit(ProgressEvent::Steered { turn: 1 });
-        sink.emit(next);
+        for note in queued {
+            sink.emit(note);
+        }
         if let Some(terminal) = ending {
             assert!(policy.terminal(terminal).await.accepted());
         } else {
@@ -457,39 +395,101 @@ async fn abandoning_a_slack_plan_stops_it_without_posting_an_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn short_slack_answers_skip_the_plan_and_only_granted_agents_learn_the_commands() {
-    for (grant, offered) in [("probe.upper", false), ("gateway-actions.progress", true)] {
-        let directory = temporary();
-        let listing = ResponseEnvelope::capabilities(
-            vec![capability(grant)],
-            vec!["chat-progress".into()],
-            BTreeMap::new(),
-        );
-        let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
-        let model = ModelScript::new([answer("Yes.")]);
-        let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
-        let transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        );
-        run_session(
-            runner(broker, Arc::clone(&model), 4),
-            route(model_config()),
-            inbound(),
-            transport.driver(),
-        )
-        .await;
-        assert_eq!(
-            model
-                .prompt(0)
-                .iter()
-                .any(|(_, text)| text.contains("chat-progress 'plan: done'")),
-            offered
-        );
-        let calls = chat_calls(&http);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].1["blocks"][0]["type"], "markdown");
-        assert_eq!(calls[0].1["text"], "Yes.");
+async fn a_short_slack_answer_skips_the_plan_and_the_system_prompt_is_the_operators_text() {
+    let directory = temporary();
+    let listing = ResponseEnvelope::capabilities(
+        vec![
+            capability("gateway-actions.progress"),
+            capability("chat.slack.message.post"),
+        ],
+        vec!["chat".into(), "chat-progress".into()],
+        BTreeMap::new(),
+    );
+    let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
+    let model = ModelScript::new([answer("Yes.")]);
+    let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Agent,
+        LivenessConfig::default(),
+    );
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route(model_config()),
+        inbound(),
+        transport.driver(),
+    )
+    .await;
+    let prompt = model.prompt(0);
+    assert_eq!(
+        prompt[0],
+        ("system".to_owned(), "Answer briefly.".to_owned())
+    );
+    for command in ["chat-progress", "chat slack message post"] {
+        assert!(!prompt.iter().any(|(_, text)| text.contains(command)));
+    }
+    let calls = chat_calls(&http);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["blocks"][0]["type"], "markdown");
+    assert_eq!(calls[0].1["text"], "Yes.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checklist_is_explained_once_on_its_commands_own_page() {
+    let directory = temporary();
+    let root = directory.path().canonicalize().unwrap();
+    let config = json!({
+        "providers": [dekopon_test_support::provider_fixture("gateway-actions-provider.wasm")],
+        "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
+        "capabilities": {"gateway-actions": {"constraints": {"timeoutMs": 30000},
+            "capabilities": {"gateway-actions.progress": {}}}}
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) = start_chat_broker(
+        &root,
+        r#"@id("all") permit(principal, action, resource);"#,
+        config,
+        stopped,
+    )
+    .await;
+    let model = ModelScript::new([script_call("chat-progress --help"), answer(ANSWER)]);
+    let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Agent,
+        LivenessConfig::default(),
+    );
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route(model_config()),
+        inbound(),
+        transport.driver(),
+    )
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap();
+
+    let printed = tool_message(&model, 1);
+    let (page, _) = printed
+        .split_once("\n[exit code: 0]")
+        .expect("help exits 0");
+    assert!(page.len() < 2_048, "{} bytes", page.len());
+    let tools = model.tools.lock();
+    let shell = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
+    assert!(
+        shell
+            .description
+            .contains(&format!("--help for `chat-progress`:\n{page}")),
+        "{}",
+        shell.description
+    );
+    for said in [
+        "chat-progress 'plan: Read | Compare | Write'",
+        "chat-progress 'plan: done'",
+        "Where the chat has no checklist, the plan shows as a plain note.",
+    ] {
+        assert_eq!(shell.description.matches(said).count(), 1, "{said}");
+        let prompt = model.prompt(0);
+        assert!(!prompt.iter().any(|(_, text)| text.contains(said)));
     }
 }

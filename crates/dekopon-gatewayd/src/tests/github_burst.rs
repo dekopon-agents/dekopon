@@ -52,6 +52,7 @@ where
 
 struct Fixture {
     _directory: tempfile::TempDir,
+    doc: Value,
     broker: BrokerFixture,
     transport: GithubTransport,
     gateway: Gateway,
@@ -60,14 +61,14 @@ struct Fixture {
 }
 
 async fn fixture(models: Arc<dyn ModelFactory>, maximum: usize) -> Fixture {
-    fixture_with_subscriptions(models, maximum, &[]).await
+    fixture_on(models, maximum, None).await
 }
 
-async fn fixture_with_subscriptions(
-    models: Arc<dyn ModelFactory>,
-    maximum: usize,
-    anchors: &[InboundMessage],
-) -> Fixture {
+async fn fixture_with_runs(models: Arc<dyn ModelFactory>, runs: &str) -> Fixture {
+    fixture_on(models, 1, Some(runs)).await
+}
+
+async fn fixture_on(models: Arc<dyn ModelFactory>, maximum: usize, runs: Option<&str>) -> Fixture {
     let directory = temporary();
     fs::write(
         directory.path().join("dekopon.yaml"),
@@ -87,12 +88,11 @@ async fn fixture_with_subscriptions(
         "issue_comment",
         "pull_request_review",
         "check_run",
+        "workflow_job",
         "release"
     ]);
-    if !anchors.is_empty() {
-        doc["sessions"]["wakes"] = json!({});
-        doc["transports"].as_array_mut().unwrap().push(json!({"name":"scientist-slack","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"}));
-        doc["routes"].as_array_mut().unwrap().push(json!({"transport":"scientist-slack","agent":"reviewer","conversation":{"kind":["channel"]},"memory":{"mode":"oneShot"}}));
+    if let Some(runs) = runs {
+        doc["routes"][0]["githubRunsWithoutPullRequest"] = json!(runs);
     }
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -100,6 +100,17 @@ async fn fixture_with_subscriptions(
         if matches!(request.request, BrokerRequest::Invoke { .. }) {
             return Some((
                 ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                vec![],
+            ));
+        }
+        if matches!(request.request, BrokerRequest::ObserveGeneration) {
+            return Some((
+                ResponseEnvelope {
+                    api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
+                    response: dekopon_broker_protocol::BrokerResponse::Generation(
+                        broker_generation(dekopon_broker_protocol::GenerationOutcome::Active),
+                    ),
+                },
                 vec![],
             ));
         }
@@ -111,7 +122,6 @@ async fn fixture_with_subscriptions(
                 ],
                 vec![],
                 BTreeMap::new(),
-                None,
                 Some("repo-principal".parse().unwrap()),
             ),
             Vec::new(),
@@ -128,26 +138,7 @@ async fn fixture_with_subscriptions(
         maximum,
     );
     let mut runner = Arc::into_inner(runner).expect("sole runner owner");
-    if !anchors.is_empty() {
-        let store = wakes::wake_store(directory.path());
-        let target = subscriptions::subscription_target("owner/repo", 7);
-        for message in anchors {
-            store
-                .subscribe(
-                    crate::wake::Anchor::from_inbound(
-                        message,
-                        &journal_route_for(&"reviewer".parse().unwrap()),
-                    )
-                    .unwrap()
-                    .as_space()
-                    .unwrap(),
-                    target.clone(),
-                    SystemTime::now(),
-                )
-                .unwrap();
-        }
-        runner.wakes = Some(store);
-    }
+    runner.wakes = Some(wakes::wake_store(directory.path()));
     let runner = Arc::new(runner);
     let gate = runner.gate.clone();
     let generation = CurrentGeneration::boot(routes, Arc::default());
@@ -158,13 +149,7 @@ async fn fixture_with_subscriptions(
         generation.clone(),
         None,
     );
-    let mut drivers = BTreeMap::from([("github".into(), transport.driver())]);
-    if !anchors.is_empty() {
-        drivers.insert(
-            "scientist-slack".into(),
-            Arc::new(RecordingDriver::default()),
-        );
-    }
+    let drivers = BTreeMap::from([("github".into(), transport.driver())]);
     let gateway = Gateway::serving(
         runner,
         generation.clone(),
@@ -174,6 +159,7 @@ async fn fixture_with_subscriptions(
     Fixture {
         generation,
         _directory: directory,
+        doc,
         broker,
         transport,
         gateway,
@@ -780,6 +766,7 @@ async fn a_dispatcher_ignored_delivery_keeps_its_receipt_trace() {
     let records = admissions.0.lock();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["outcome"], "ignored");
+    assert_eq!(records[0]["busy.cause"], "not-listed");
     assert_eq!(records[0]["github.deliveries"], json!(["removed-route"]));
     assert_eq!(records[0]["parent.span.id"], receipt);
 }
@@ -828,7 +815,6 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
             }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
@@ -844,98 +830,6 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["delivery"], "first");
     assert_eq!(events[1]["delivery"], "second");
-}
-
-#[tokio::test]
-async fn a_full_anchored_mailbox_returns_503_and_leaves_the_subscription_guid_retryable() {
-    use crate::{
-        collection::Dispositions,
-        session::{Admit, MAILBOX_CAPACITY},
-    };
-    let first = owned_slack_message("first anchor", false);
-    let mut second = owned_slack_message("second anchor", false);
-    second.conversation.thread = Some("1700000001.000001".into());
-    second.reply = ReplyTarget::Slack {
-        channel: second.conversation.id.clone(),
-        thread_ts: second.conversation.thread.clone(),
-    };
-    let anchors = [first, second];
-    let models = ModelScript::new([decline_reply(), decline_reply()]);
-    let mut fixture = fixture_with_subscriptions(Arc::new(Arc::clone(&models)), 4, &anchors).await;
-    let mut bound = route(model_config());
-    bound.transport = "scientist-slack".into();
-    let mut held = Vec::new();
-    for anchor in &anchors {
-        let mut message = owned_slack_message("held", false);
-        message.conversation = anchor.conversation.clone();
-        message.reply = anchor.reply.clone();
-        let Admit::Admitted(admission, ..) =
-            fixture
-                .gate
-                .admit(&bound, message, Dispositions::new(Vec::new()))
-        else {
-            panic!("anchor admitted")
-        };
-        held.push(admission);
-    }
-    for _ in 0..MAILBOX_CAPACITY {
-        assert!(matches!(
-            fixture.gate.admit(
-                &bound,
-                owned_slack_message("queued", false),
-                Dispositions::new(Vec::new())
-            ),
-            Admit::Steered
-        ));
-    }
-    let mut sessions = tokio::task::JoinSet::new();
-    let mut push = body("pull_request", 7, 1);
-    push["action"] = json!("synchronize");
-    assert_eq!(
-        post(
-            &mut fixture,
-            &mut sessions,
-            "anchored-full",
-            "pull_request",
-            &push
-        )
-        .await,
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
-    );
-    while let Some(result) = sessions.join_next().await {
-        result.unwrap();
-    }
-    assert_eq!(models.requests(), 0);
-    drop(held);
-    assert_eq!(
-        post(
-            &mut fixture,
-            &mut sessions,
-            "anchored-full",
-            "pull_request",
-            &push
-        )
-        .await,
-        axum::http::StatusCode::OK
-    );
-    while let Some(result) = sessions.join_next().await {
-        result.unwrap();
-    }
-    assert_eq!(models.requests(), 2);
-    assert_eq!(
-        fixture
-            .transport
-            .request_for_test(signed(
-                &serde_json::to_vec(&push).unwrap(),
-                b"secret",
-                "anchored-full",
-                "pull_request"
-            ))
-            .await
-            .status(),
-        axum::http::StatusCode::OK
-    );
-    assert!(fixture.transport.try_delivery_for_test().is_err());
 }
 
 #[tokio::test]
@@ -995,138 +889,254 @@ async fn an_event_a_reload_stopped_listing_is_dropped_from_the_deliveries_that_w
     assert_eq!(removed, [r#"["comment"]"#, r#"["lone-comment"]"#]);
 }
 
-#[tokio::test]
-async fn a_subscription_push_past_the_global_limit_waits_and_reaches_its_anchor() {
-    let models = ModelScript::new([decline_reply()]);
-    let mut fixture = fixture_with_subscriptions(
-        Arc::new(Arc::clone(&models)),
-        1,
-        &[owned_slack_message("anchor", false)],
-    )
-    .await;
-    let held = fixture
-        .gate
-        .admit_probe(("other".into(), "other".into()))
-        .unwrap();
-    let mut sessions = tokio::task::JoinSet::new();
-    let mut push = body("pull_request", 7, 1);
-    push["action"] = json!("synchronize");
-    assert_eq!(
-        post(
-            &mut fixture,
-            &mut sessions,
-            "waiting-push",
-            "pull_request",
-            &push
-        )
-        .await,
-        axum::http::StatusCode::OK
-    );
-    assert_eq!(fixture.broker.recorded().len(), 0);
-    assert!(
+fn finished_run(conclusion: &str) -> Value {
+    let mut run = body("workflow_run", 7, 1);
+    run["action"] = json!("completed");
+    run["workflow_run"]["conclusion"] = json!(conclusion);
+    run["workflow_run"]["path"] = json!(".github/workflows/ci.yml");
+    run["workflow_run"]["pull_requests"] =
+        json!([{"number":7,"head":{"sha":"a".repeat(40)},"base":{"repo":{"id":10}}}]);
+    run
+}
+
+fn follow(fixture: &Fixture) -> Arc<crate::wake::WakeStore> {
+    let store = Arc::clone(
         fixture
-            .gate
-            .admit_probe(("another".into(), "another".into()))
-            .is_none()
+            .gateway
+            .runner_for_test()
+            .wakes
+            .as_ref()
+            .expect("wakes are on"),
     );
-    drop(held);
-    while let Some(result) = sessions.join_next().await {
-        result.unwrap();
-    }
-    assert_eq!(models.requests(), 1);
+    store
+        .subscribe(
+            subscriptions::subscription_anchor(),
+            (
+                subscriptions::subscription_target("owner/repo", 7),
+                "note".into(),
+            ),
+            SystemTime::now(),
+            subscriptions::FOLLOWED,
+        )
+        .unwrap();
+    store
 }
 
 #[tokio::test]
-async fn a_subscription_push_past_the_waiting_line_is_refused_and_traced() {
-    let mut fixture = fixture_with_subscriptions(
-        Arc::new(ModelScript::forbidden()),
-        1,
-        &[owned_slack_message("anchor", false)],
-    )
-    .await;
-    let capture = CaptureLayer::default();
-    let _subscriber =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+async fn a_followed_run_is_saved_and_answered_while_every_place_is_taken() {
+    let mut fixture = fixture(Arc::new(ModelScript::forbidden()), 1).await;
+    let store = follow(&fixture);
     let _held = fixture
         .gate
         .admit_probe(("other".into(), "other".into()))
         .unwrap();
-    let _line = fixture.gate.wait_for_subscription_check().unwrap();
-    let mut push = body("pull_request", 7, 1);
-    push["action"] = json!("synchronize");
     let mut sessions = tokio::task::JoinSet::new();
     assert_eq!(
         post(
             &mut fixture,
             &mut sessions,
-            "refused",
-            "pull_request",
-            &push
+            "cancelled",
+            "workflow_run",
+            &finished_run("cancelled")
         )
         .await,
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
+        axum::http::StatusCode::OK
     );
-    let refused = capture.events_where(
-        "dekopon_gatewayd::audit",
-        &[
-            ("audit.event", "gateway.place.wait"),
-            ("outcome", "line-full"),
-        ],
+    assert_eq!(
+        wakes::stored_wakes(&store)[0]["kind"]["news"][0]["conclusion"],
+        "cancelled"
     );
-    assert_eq!(refused.len(), 1);
+    assert_eq!(store.take_due(SystemTime::now()).unwrap().fired.len(), 1);
 }
 
 #[tokio::test]
-async fn a_subscription_without_an_anchor_driver_is_ignored_and_commits_its_guid() {
-    let models = ModelScript::new([]);
-    let mut fixture = fixture_with_subscriptions(
-        Arc::new(Arc::clone(&models)),
-        4,
-        &[owned_slack_message("anchor", false)],
-    )
-    .await;
-    fixture.gateway = Gateway::serving(
-        Arc::clone(fixture.gateway.runner_for_test()),
-        CurrentGeneration::boot(
-            Arc::clone(&fixture.gateway.generation_for_test().routes),
-            Arc::default(),
-        ),
-        Arc::default(),
-        Arc::new(BTreeMap::from([(
-            "github".into(),
-            fixture.transport.driver(),
-        )])),
-    );
+async fn a_followed_run_the_routes_agent_also_hears_starts_that_agents_turn_too() {
+    let models = ModelScript::new([answer("report")]);
+    let mut fixture = fixture(Arc::new(Arc::clone(&models)), 1).await;
+    let store = follow(&fixture);
     let mut sessions = tokio::task::JoinSet::new();
-    let mut push = body("pull_request", 7, 1);
-    push["action"] = json!("synchronize");
     assert_eq!(
         post(
             &mut fixture,
             &mut sessions,
-            "no-anchor-driver",
-            "pull_request",
-            &push
+            "failed",
+            "workflow_run",
+            &finished_run("failure")
         )
         .await,
         axum::http::StatusCode::OK
     );
-    while let Some(result) = sessions.join_next().await {
-        result.unwrap();
-    }
-    assert_eq!(models.requests(), 0);
+    sessions.join_all().await;
+    assert_eq!(models.requests(), 1);
+    assert_eq!(opening_events(models.prompt(0))[0]["delivery"], "failed");
+    assert_eq!(store.take_due(SystemTime::now()).unwrap().fired.len(), 1);
+}
+
+#[tokio::test]
+async fn a_followed_run_that_could_not_be_saved_is_refused_so_it_can_be_sent_again() {
+    let mut fixture = fixture(Arc::new(ModelScript::forbidden()), 1).await;
+    let store = follow(&fixture);
+    let run = finished_run("cancelled");
+    store.durable_for_test().unwrap().deny_writes_for_test(true);
+    let mut sessions = tokio::task::JoinSet::new();
     assert_eq!(
-        fixture
-            .transport
-            .request_for_test(signed(
-                &serde_json::to_vec(&push).unwrap(),
-                b"secret",
-                "no-anchor-driver",
-                "pull_request"
-            ))
-            .await
-            .status(),
+        post(&mut fixture, &mut sessions, "unsaved", "workflow_run", &run).await,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(store.next_at().unwrap() > SystemTime::now());
+}
+
+#[tokio::test]
+async fn a_followed_pull_request_that_closes_starts_no_turn_for_the_routes_agent() {
+    let mut fixture = fixture(Arc::new(ModelScript::forbidden()), 1).await;
+    let store = follow(&fixture);
+    let mut closed = body("pull_request", 7, 1);
+    closed["action"] = json!("closed");
+    let mut sessions = tokio::task::JoinSet::new();
+    assert_eq!(
+        post(
+            &mut fixture,
+            &mut sessions,
+            "closed",
+            "pull_request",
+            &closed
+        )
+        .await,
         axum::http::StatusCode::OK
     );
-    assert!(fixture.transport.try_delivery_for_test().is_err());
+    sessions.join_all().await;
+    assert!(fixture.broker.recorded().is_empty());
+    assert_eq!(store.take_due(SystemTime::now()).unwrap().fired.len(), 1);
+}
+
+fn run(pull_requests: &[u64], trigger: &str, conclusion: &str) -> Value {
+    let mut body = crate::transport::github::tests::sample("workflow_run");
+    body["workflow_run"]["pull_requests"] = pull_requests
+        .iter()
+        .map(|number| json!({"number":number,"base":{"repo":{"id":10}}}))
+        .collect();
+    body["workflow_run"]["event"] = json!(trigger);
+    body["workflow_run"]["conclusion"] = json!(conclusion);
+    body
+}
+
+async fn is_delivered(fixture: &mut Fixture, id: &str, event: &str, body: &Value) -> bool {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let request = fixture
+        .transport
+        .request_for_test(signed(&bytes, b"secret", id, event));
+    tokio::pin!(request);
+    let mut sessions = tokio::task::JoinSet::new();
+    let (response, delivered) = tokio::select! {
+        biased;
+        response = &mut request => (response, false),
+        event = fixture.transport.delivery_for_test() => {
+            let TransportEvent::Delivery(message, ticket) = event else {
+                panic!("delivery")
+            };
+            fixture.gateway.dispatch_delivery(&mut sessions, *message, ticket);
+            (request.await, true)
+        }
+    };
+    assert_eq!(response.status(), axum::http::StatusCode::OK, "{id}");
+    sessions.join_all().await;
+    delivered
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_passing_run_outside_a_pull_request_is_dropped_when_a_route_wants_failed_ones() {
+    let mut unlisted = run(&[], "push", "success");
+    unlisted["workflow_run"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pull_requests");
+    let mut job = crate::transport::github::tests::sample("workflow_job");
+    job["workflow_job"]["conclusion"] = json!("success");
+    let cases = [
+        ("push-passed", run(&[], "push", "success"), false),
+        ("push-failed", run(&[], "push", "failure"), true),
+        ("no-list-passed", unlisted, false),
+        ("one-passed", run(&[7], "push", "success"), true),
+        ("one-failed", run(&[7], "push", "failure"), true),
+        ("several-passed", run(&[7, 8], "push", "success"), true),
+        ("several-failed", run(&[7, 8], "push", "failure"), true),
+        ("fork-passed", run(&[], "pull_request", "success"), true),
+        ("fork-failed", run(&[], "pull_request", "failure"), true),
+        (
+            "fork-target-passed",
+            run(&[], "pull_request_target", "success"),
+            true,
+        ),
+        ("job-passed", job, true),
+    ];
+    let models = ModelScript::new(cases.iter().map(|_| answer("report")));
+    let mut fixture = fixture_with_runs(Arc::new(Arc::clone(&models)), "failed").await;
+    let admissions = Admissions::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(admissions.clone()));
+    for (id, body, wakes) in &cases {
+        let event = if body.get("workflow_job").is_some() {
+            "workflow_job"
+        } else {
+            "workflow_run"
+        };
+        let before = models.requests();
+        assert_eq!(
+            is_delivered(&mut fixture, id, event, body).await,
+            *wakes,
+            "{id}"
+        );
+        assert_eq!(models.requests() - before, usize::from(*wakes), "{id}");
+    }
+    let records = admissions.0.lock();
+    let dropped: Vec<_> = records
+        .iter()
+        .filter(|row| row["outcome"] == "ignored")
+        .map(|row| (&row["github.deliveries"][0], &row["busy.cause"]))
+        .collect();
+    let reason = json!("passed-without-pull-request");
+    assert_eq!(
+        dropped,
+        [
+            (&json!("push-passed"), &reason),
+            (&json!("no-list-passed"), &reason)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_reload_that_wants_only_failed_runs_applies_to_the_next_delivery() {
+    let models = ModelScript::new([answer("report")]);
+    let mut fixture = fixture(Arc::new(Arc::clone(&models)), 1).await;
+    fixture.doc["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(fixture._directory.path(), &fixture.doc);
+    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    fixture.gateway = fixture
+        .gateway
+        .with_reload(path, candidate, "b".repeat(64))
+        .unwrap();
+    let passed = run(&[], "push", "success");
+    assert!(is_delivered(&mut fixture, "before", "workflow_run", &passed).await);
+    assert_eq!(models.requests(), 1);
+    assert_eq!(fixture.broker.recorded().len(), 1);
+    fixture.doc["routes"][0]["githubRunsWithoutPullRequest"] = json!("failed");
+    write_config(fixture._directory.path(), &fixture.doc);
+    reconcile_to_observe(&mut fixture.gateway, &mut fixture.broker).await;
+    assert!(!is_delivered(&mut fixture, "after", "workflow_run", &passed).await);
+    assert_eq!(models.requests(), 1);
+}
+
+#[tokio::test]
+async fn a_closed_pull_request_nobody_follows_is_ignored_and_says_so() {
+    let mut fixture = fixture(Arc::new(ModelScript::forbidden()), 4).await;
+    let admissions = Admissions::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(admissions.clone()));
+    let mut closed = body("pull_request", 7, 1);
+    closed["action"] = json!("closed");
+    assert!(is_delivered(&mut fixture, "closed", "pull_request", &closed).await);
+    let records = admissions.0.lock();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["outcome"], "ignored");
+    assert_eq!(records[0]["busy.cause"], "pull-request-closed");
 }

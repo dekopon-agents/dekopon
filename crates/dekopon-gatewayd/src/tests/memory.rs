@@ -442,7 +442,7 @@ fn with_budget(runner: Arc<SessionRunner>, limit: u64, spent: u64) -> Arc<Sessio
         dekopon_model_token_governor::Metering::system_clock(),
     );
     metering.restore(
-        now,
+        &dekopon_model_token_governor::Openings::new(),
         &[dekopon_model_token_governor::HistoryRow {
             agent,
             model: "local-qwen".to_owned(),
@@ -2165,7 +2165,7 @@ async fn a_chat_memory_with_a_field_from_a_newer_release_is_kept_at_boot_and_rem
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_memory_recent_id_explains_how_to_pin_a_conversation_record() {
+async fn a_text_record_id_explains_how_to_pin_a_conversation_record() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
@@ -2178,7 +2178,7 @@ async fn a_memory_recent_id_explains_how_to_pin_a_conversation_record() {
     };
     let model = ModelScript::new([
         answer("remembered"),
-        pin(json!("recent-id")),
+        pin(json!("first-one")),
         pin(json!(1)),
         answer("pinned"),
     ]);
@@ -2196,9 +2196,8 @@ async fn a_memory_recent_id_explains_how_to_pin_a_conversation_record() {
     let (role, guidance) = prompt.last().unwrap();
     assert_eq!(role, "tool");
     assert!(
-        guidance.contains("memory recent")
-            && guidance.contains("string IDs")
-            && guidance.contains("[memory #N")
+        guidance.contains("must be a number") && guidance.contains("[memory #N"),
+        "{guidance}"
     );
     let lines = journal_lines(&journal_path(journal.path(), &dev_stem()));
     let pins: Vec<_> = lines.iter().filter_map(|line| line.get("p")).collect();
@@ -3206,6 +3205,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
             record::GrantDigest,
         },
     };
+    let (capture, _guard) = capture_spans();
     let directory = temporary();
     let journal_dir = temporary();
     let (broker, mut frames) =
@@ -3287,7 +3287,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
     assert!(journal.record_snapshot(&stem, true).unwrap().is_none());
     drain(&runner, post(Some(plan), vec![registered.arrived], None)).await;
     for part in 0..2 {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        let generated = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let joined = counts.joined.notified();
                 let snapshot = journal.record_snapshot(&stem, true).unwrap().unwrap();
@@ -3300,8 +3300,21 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
                 joined.await;
             }
         })
-        .await
-        .unwrap();
+        .await;
+        if generated.is_err() {
+            let snapshot = journal.record_snapshot(&stem, true).unwrap().unwrap();
+            let head = &snapshot.records[0];
+            panic!(
+                "the file's part {} was not summarized\nfile: {:?}\nrecord: {:?}\nfiles enqueued: {:?}, deferred: {:?}; summaries evicted: {:?}\n{}",
+                part + 1,
+                head.header.arrived[0].join(&head.asset_lines).summaries,
+                head.slots(crate::memory::record::Subject::Record),
+                counts.asset_enqueued,
+                counts.asset_deferred,
+                counts.evicted,
+                capture.text(),
+            );
+        }
         runner.summaries.as_ref().unwrap().wait_assets().await;
         if part == 0 {
             let recalled = journal.record_snapshot(&stem, true).unwrap();

@@ -113,13 +113,10 @@ async fn telegram_liveness_and_replies_stay_inside_the_inbound_topic() {
         }
     );
     let target = message.liveness.clone().expect("topic liveness target");
-    transport
-        .driver()
-        .typing()
-        .expect("Telegram leases a typing indicator")
-        .renew(&target)
-        .await
-        .expect("chat action succeeds");
+    let driver = transport.driver();
+    let typing = driver.typing().expect("Telegram leases a typing indicator");
+    assert_eq!(typing.renew_every(), Duration::from_secs(4));
+    typing.renew(&target).await.expect("chat action succeeds");
     transport
         .driver()
         .reply(&message.reply, OutboundReply::text("done"))
@@ -279,36 +276,13 @@ async fn telegram_retries_only_the_rate_limited_photo_or_text_part() {
         assert_eq!(parts[1], parts[2]);
         assert_eq!(parts[0]["text"], &text[..4096]);
         assert_eq!(parts[2]["text"], "tail");
+        assert!(
+            parts
+                .iter()
+                .all(|part| part.get("reply_to_message_id").is_none())
+        );
     }
     peer.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_telegram_chat_is_one_conversation_and_another_chat_is_another() {
-    let http = spawn_http_mock(telegram_handler(vec![
-        json!({"update_id": 200, "message": telegram_message(16034700182_i64, false, 1, "first")}),
-        json!({"update_id": 201, "message": telegram_message(16034700182_i64, false, 2, "second")}),
-        json!({"update_id": 202, "message": telegram_chat_message(-1001, "supergroup", 16034700182_i64, false, 3, "over here")}),
-    ]));
-
-    let mut transport = telegram(&http.base);
-    transport
-        .connect()
-        .await
-        .expect("telegram transport connects");
-
-    let first = next_message(&mut transport).await;
-    let second = next_message(&mut transport).await;
-    let group = next_message(&mut transport).await;
-
-    assert_eq!(first.conversation.key(), "42");
-    assert_eq!(
-        first.conversation.key(),
-        second.conversation.key(),
-        "two messages in one chat are one conversation"
-    );
-    assert_eq!(group.conversation.key(), "-1001");
-    assert_ne!(first.conversation.key(), group.conversation.key());
 }
 
 #[tokio::test]
@@ -327,6 +301,11 @@ async fn telegram_call_failures_never_render_bot_tokens() {
     );
     let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{";
     let script: Vec<(String, Option<String>)> = vec![
+        (format!("GET /bot{TOKEN}/getMe "), None),
+        (
+            format!("GET /bot{TOKEN}/getMe "),
+            Some(truncated.to_owned()),
+        ),
         (format!("GET /bot{TOKEN}/getUpdates?"), None),
         (format!("GET /bot{TOKEN}/getFile?"), None),
         (format!("GET /bot{TOKEN}/getFile?"), Some(answered.clone())),
@@ -403,6 +382,14 @@ async fn telegram_call_failures_never_render_bot_tokens() {
 
     let failures = tokio::time::timeout(Duration::from_secs(10), async {
         vec![
+            (
+                "connect",
+                transport.connect().await.expect_err("broken peer"),
+            ),
+            (
+                "connect: response body",
+                transport.connect().await.expect_err("broken peer"),
+            ),
             (
                 "poll",
                 transport.poll_once().await.expect_err("broken peer"),

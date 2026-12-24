@@ -8,7 +8,7 @@ use crate::{
         router,
         tests::{AUDIENCE, routes, routes_with_authored_prompt, scope, signing_fixture, stores},
     },
-    store::{DurableSettings, LegacyInputs, SyncMode},
+    store::{DurableSettings, SyncMode},
 };
 
 use super::*;
@@ -58,13 +58,10 @@ pub(super) async fn json(response: Response) -> Value {
 #[tokio::test]
 async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticated_dm_ownership() {
     let directory = tempfile::tempdir().unwrap();
-    let acquired = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let acquired = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap();
     let store = acquired.store;
     let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
@@ -92,11 +89,11 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     assert_eq!(count, 0);
 
     let preview =
-        br#"{"preview":true,"set":{"footer":["queueWait","workTime","cache","effort","tokens"]}}"#;
+        br#"{"preview":true,"set":{"footer":["queueWait","workTime","cache","effort","tokens","cost"]}}"#;
     let proposed = json(patch(&router, &signer, &owner, preview).await).await;
     assert_eq!(
         proposed["effective"]["footerPreview"],
-        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens"
+        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens · $0.12, helpers $0.09"
     );
     assert_eq!(
         before["effective"]["footerPreview"],
@@ -316,7 +313,7 @@ async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer:
             channel_patch.expose(),
             "application/json",
             SET_DETAILED,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
         ),
         (
             Method::PATCH,
@@ -346,13 +343,10 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     const AUTHORED: &str = "Authored fixture instruction.";
     const SET_PROMPT: &[u8] = br#"{"set":{"promptInstructions":"Group replacement."}}"#;
     let directory = tempfile::tempdir().unwrap();
-    let store = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let store = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
@@ -388,7 +382,11 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     .await;
     assert_eq!(
         shown.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["footerTemplate", "reactionsOnMyAnswersHere"]
+        [
+            "progressDetail",
+            "footerTemplate",
+            "reactionsOnMyAnswersHere"
+        ]
     );
     let refused = send(
         &router,
@@ -458,13 +456,10 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
     const PRIVATE: &str = "Saved private fixture instruction.";
     const AUTHORED: &str = "Authored fixture instruction.";
     let directory = tempfile::tempdir().unwrap();
-    let store = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let store = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;

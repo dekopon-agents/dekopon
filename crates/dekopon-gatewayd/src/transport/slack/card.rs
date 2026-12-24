@@ -1,11 +1,11 @@
 use std::time::Duration;
 
-use dekopon_agent::{CommandWord, ProgressEvent, ProgressNote, StepOutcome};
+use dekopon_agent::{CommandWord, ProgressEvent, ProgressNote, StepCommand, StepOutcome};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::plan::Plan;
-use crate::progress::retry_line;
+use crate::progress::{ProgressDetail, retry_line};
 
 const STEPS_PER_CARD: usize = 50;
 const MAX_WORDS_CHARS: usize = 80;
@@ -15,6 +15,7 @@ const MAX_LISTED_CHARS: usize = 11_000;
 #[derive(Clone, Debug)]
 enum Words {
     Said(String),
+    Written(StepCommand),
     Command(CommandWord),
     Script,
 }
@@ -32,6 +33,7 @@ impl Words {
     fn text(&self) -> String {
         match self {
             Self::Said(words) => words.clone(),
+            Self::Written(command) => command.as_str().to_owned(),
             Self::Command(word) => format!("Running {}", word.as_str()),
             Self::Script => "Running a script".to_owned(),
         }
@@ -68,6 +70,20 @@ struct Step {
     words: Words,
     state: State,
     item: usize,
+    started: Instant,
+    took: Option<Duration>,
+}
+
+impl Step {
+    fn row(&self) -> String {
+        let words = self.words.text();
+        match (&self.words, self.took) {
+            (Words::Written(_), Some(took)) => format!("{words} · {}", clock(took)),
+            (Words::Written(_), None) | (Words::Said(_) | Words::Command(_) | Words::Script, _) => {
+                words
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +94,7 @@ struct Checklist {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Steps {
+    detail: ProgressDetail,
     taken: Vec<Step>,
     checklist: Option<Checklist>,
     failed: bool,
@@ -92,12 +109,28 @@ pub(crate) enum Phase {
 }
 
 impl Steps {
+    pub(crate) fn new(detail: ProgressDetail) -> Self {
+        Self {
+            detail,
+            ..Self::default()
+        }
+    }
+
     // Says whether the person would see a difference.
     pub(crate) fn observe(&mut self, event: &ProgressEvent) -> bool {
         match event {
-            ProgressEvent::StepStarted { doing } => {
+            ProgressEvent::StepStarted { doing, command } => {
+                let written = match self.detail {
+                    ProgressDetail::Detailed => command.clone(),
+                    ProgressDetail::Off | ProgressDetail::Plain => None,
+                };
                 self.taken.push(Step {
-                    words: doing.as_ref().map_or(Words::Script, Words::said),
+                    words: written.map_or_else(
+                        || doing.as_ref().map_or(Words::Script, Words::said),
+                        Words::Written,
+                    ),
+                    started: Instant::now(),
+                    took: None,
                     state: State::Running,
                     item: self
                         .checklist
@@ -107,6 +140,7 @@ impl Steps {
                 true
             }
             ProgressEvent::StepFinished { outcome } => self.running().is_some_and(|step| {
+                step.took = Some(step.started.elapsed());
                 step.state = match outcome {
                     StepOutcome::Finished => State::Ticked,
                     StepOutcome::Stopped | StepOutcome::TimedOut | StepOutcome::Refused => {
@@ -121,7 +155,7 @@ impl Steps {
                         step.words = Words::Command(word.clone());
                         true
                     }
-                    Words::Said(_) | Words::Command(_) => false,
+                    Words::Said(_) | Words::Written(_) | Words::Command(_) => false,
                 })
             }
             ProgressEvent::Note { text, .. } => self.note(text),
@@ -147,9 +181,12 @@ impl Steps {
 
     fn note(&mut self, note: &ProgressNote) -> bool {
         if note.checklist().is_none() {
-            return self.running().is_some_and(|step| {
-                step.words = Words::said(note);
-                true
+            return self.running().is_some_and(|step| match step.words {
+                Words::Written(_) => false,
+                Words::Said(_) | Words::Command(_) | Words::Script => {
+                    step.words = Words::said(note);
+                    true
+                }
             });
         }
         let Some(checklist) = &mut self.checklist else {
@@ -258,7 +295,7 @@ fn tasks(steps: &[Step], phase: Phase) -> Vec<Task> {
     steps
         .iter()
         .map(|step| Task {
-            title: step.words.text(),
+            title: step.row(),
             status: shown(step.state, phase).status(),
             listed: None,
         })
@@ -269,7 +306,7 @@ fn listed(steps: &[Step], item: usize, phase: Phase) -> Option<String> {
     let mut lines: Vec<_> = steps
         .iter()
         .filter(|step| step.item == item)
-        .map(|step| format!("{} {}", shown(step.state, phase).mark(), step.words.text()))
+        .map(|step| format!("{} {}", shown(step.state, phase).mark(), step.row()))
         .collect();
     let mut chars = 0;
     let kept = lines

@@ -4,11 +4,17 @@ use super::*;
 
 const WORD: &str = "fs";
 const READ: &str = "fs.read";
+const WRITE: &str = "fs.write";
 const READER_GONE: u8 = 141;
 const SEARCH_WORD: &str = "rg";
 const UNEXPANDED: &str = "file names aren't expanded here";
 const DIRECTORY_SEARCH: &str =
     "file names aren't expanded here; `rg PATTERN DIR` searches a directory";
+const FILE_EDIT: &str = "use fs edit FILE --old TEXT --new TEXT";
+
+pub(crate) fn reads_workspace(invoker: &dyn CapabilityInvoker) -> bool {
+    invoker.has_command_word(WORD) && invoker.is_granted(READ)
+}
 
 impl Evaluator<'_> {
     pub(super) fn cat_file(&mut self, path: &str, sink: &Sink) -> Result<bool, CommandFailure> {
@@ -31,6 +37,10 @@ impl Evaluator<'_> {
             .then_some(DIRECTORY_SEARCH)
     }
 
+    pub(super) fn file_edit(&self) -> Option<&'static str> {
+        (self.invoker.has_command_word(WORD) && self.invoker.is_granted(WRITE)).then_some(FILE_EDIT)
+    }
+
     fn unexpanded(&self, path: &str) -> Option<&'static str> {
         path.contains('*')
             .then(|| self.directory_search().unwrap_or(UNEXPANDED))
@@ -44,7 +54,7 @@ impl Evaluator<'_> {
         output: &mut StageOut,
     ) -> Result<ExitCode, CommandFailure> {
         let pointer = self.unexpanded(path);
-        if !self.invoker.has_command_word(WORD) || !self.invoker.is_granted(READ) {
+        if !reads_workspace(self.invoker) {
             return Err(CommandFailure::failed(pointed(
                 format!(
                     "{command}: {path}: no such buffer, nor a readable workspace file: this agent has no `{READ}`"
@@ -182,7 +192,9 @@ fn read_failure(
             "" => format!("{path}: `{WORD} cat` exited with status {status}"),
             stderr => stderr.to_owned(),
         },
-        CapabilityCallResult::Denied { reason } => denied(capability, reason),
+        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
+            denied(capability, reason)
+        }
         CapabilityCallResult::Failed { error, detail } => {
             call_failed(capability, error, detail.as_ref())
         }

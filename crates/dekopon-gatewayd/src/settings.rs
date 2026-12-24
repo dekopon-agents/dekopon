@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use dekopon_agent::meta::ReactionsView;
+use dekopon_broker_protocol::{Conversation, ConversationKind};
+use dekopon_core::PrincipalId;
 use schemars::JsonSchema;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -11,8 +13,45 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
-    progress::{FooterFields, FooterTemplate, ProgressDetail, TemplateView},
+    progress::{FooterFields, FooterTemplate, ProgressDetail, ProgressShown, TemplateView},
 };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Owner {
+    Person(PrincipalId),
+    // Names the channel or group and never the thread, so one choice covers every thread in it.
+    Room(String),
+}
+
+impl Owner {
+    pub(crate) fn of(
+        transport: &str,
+        conversation: &Conversation,
+        person: Option<&PrincipalId>,
+    ) -> Option<Self> {
+        match conversation.kind {
+            ConversationKind::DirectMessage => person.map(Self::from),
+            ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel
+            | ConversationKind::Thread => {
+                Some(Self::Room(format!("{transport}/{}", conversation.id)))
+            }
+        }
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Self::Person(principal) => principal.as_str(),
+            Self::Room(room) => room,
+        }
+    }
+}
+
+impl From<&PrincipalId> for Owner {
+    fn from(principal: &PrincipalId) -> Self {
+        Self::Person(principal.clone())
+    }
+}
 
 pub(crate) struct PrivateThread {
     pub(crate) stem: String,
@@ -32,6 +71,7 @@ const FOOTER_TEMPLATE: &str = "footerTemplate";
 const PROGRESS_DETAIL: &str = "progressDetail";
 const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
 const MAX_PROMPT_CHARS: usize = 2_000;
+const PROGRESS_DETAIL_DESCRIPTION: &str = "How much the agent shows while it works. On a progress card, plain names each step in plain words, detailed shows the command each step runs and off shows no card. Where progress is a line, detailed adds turn and call counts to it.";
 
 #[derive(Clone, Debug, Default, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,7 +131,7 @@ struct Values {
     #[schemars(
         with = "FooterFields",
         skip_serializing_if = "Option::is_none",
-        description = "One ordered line under Slack and Discord answers. Choose each field once. Cache shows 🔥 for a first-attempt hit, ☃️ for a miss and ? for unknown, with retries shown separately. Add the boolean preview alongside set or reset and set it to true to see effective.footerPreview without saving."
+        description = "One ordered line under Slack and Discord answers. Choose each field once. Cache shows 🔥 for a first-attempt hit, ☃️ for a miss and ? for unknown, with retries shown separately. Cost is dollars, + when a call had no price. Add the boolean preview alongside set or reset and set it to true to see effective.footerPreview without saving."
     )]
     footer: Option<FooterFields>,
     #[serde(default, deserialize_with = "present_template")]
@@ -105,7 +145,7 @@ struct Values {
     #[schemars(
         with = "ProgressDetail",
         skip_serializing_if = "Option::is_none",
-        description = "Choose how much progress the agent shows while working."
+        description = PROGRESS_DETAIL_DESCRIPTION
     )]
     progress_detail: Option<ProgressDetail>,
     #[serde(default, deserialize_with = "present_prompt_instructions")]
@@ -224,6 +264,36 @@ impl Patch {
 
     pub(crate) fn touches_prompt(&self) -> bool {
         self.set.prompt_instructions.is_some() || self.reset.contains(&Property::PromptInstructions)
+    }
+
+    pub(crate) fn personal(&self) -> Vec<&'static str> {
+        self.set
+            .names()
+            .chain(self.reset.iter().map(|property| property.key()))
+            .filter(|name| *name != PROGRESS_DETAIL && *name != FOOTER_TEMPLATE)
+            .collect()
+    }
+
+    pub(crate) fn note(&self, shown: ProgressShown) -> Option<String> {
+        let set = self.set.progress_detail;
+        if set.is_none() && !self.reset.contains(&Property::ProgressDetail) {
+            return None;
+        }
+        let line = match (shown, set) {
+            (ProgressShown::Nothing, _) => {
+                "This chat shows no progress card, so nothing changes here."
+            }
+            (ProgressShown::Line, Some(ProgressDetail::Detailed)) => {
+                "This chat shows no progress card, so commands don't show here. When it shows a progress line, detailed adds turn and call counts to it."
+            }
+            (ProgressShown::Line, Some(ProgressDetail::Off | ProgressDetail::Plain) | None)
+            | (ProgressShown::Card, _) => return None,
+        };
+        Some(if self.preview {
+            line.to_owned()
+        } else {
+            format!("Saved. {line}")
+        })
     }
 
     pub(crate) fn touches_saved(&self) -> bool {
@@ -438,8 +508,10 @@ impl Overrides {
                 (name, StoredOverride { value, status })
             })
             .collect();
+        let mut schema = crate::control::inline_schema::<Values>();
+        schema.remove("$schema");
         View {
-            schema: schemars::schema_for!(Values),
+            schema,
             defaults,
             effective,
             overrides,
@@ -447,11 +519,17 @@ impl Overrides {
     }
 }
 
-#[derive(Debug, JsonSchema, Serialize)]
+#[derive(Debug, Default, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Reply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "What a saved progressDetail does not change in this chat.")]
+    pub(crate) note: Option<String>,
     #[serde(flatten)]
     pub(crate) saved: Option<View>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "In a channel or group direct message, its one choice for everyone.")]
+    pub(crate) progress_detail: Option<RoomProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
         description = "The line template for this conversation, kept until the gateway restarts."
@@ -463,6 +541,36 @@ pub(crate) struct Reply {
         description = "What a reaction on the agent's answers does in this conversation, by reaction. A change's reply leaves it out."
     )]
     pub(crate) reactions_on_my_answers_here: Option<ReactionsView>,
+}
+
+#[derive(Debug, JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RoomProgress {
+    value: ProgressDetail,
+    default: ProgressDetail,
+    applies_to: &'static str,
+    choices: [ProgressDetail; 3],
+    description: &'static str,
+}
+
+impl RoomProgress {
+    pub(crate) fn new(
+        saved: Option<ProgressDetail>,
+        default: ProgressDetail,
+        applies_to: &'static str,
+    ) -> Self {
+        Self {
+            value: saved.unwrap_or(default),
+            default,
+            applies_to,
+            choices: [
+                ProgressDetail::Off,
+                ProgressDetail::Plain,
+                ProgressDetail::Detailed,
+            ],
+            description: PROGRESS_DETAIL_DESCRIPTION,
+        }
+    }
 }
 
 #[derive(Debug, JsonSchema, Serialize)]
@@ -496,6 +604,39 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_saved_progress_detail_says_when_the_chat_draws_no_card() {
+        use crate::config::{LivenessMode, LivenessSettings, ProgressSurface};
+        let nothing = "This chat shows no progress card, so nothing changes here.";
+        let line = "This chat shows no progress card, so commands don't show here. When it shows a progress line, detailed adds turn and call counts to it.";
+        let (off, native) = (LivenessMode::Off, LivenessMode::Native);
+        for (mode, progress, detailed, plain) in [
+            (off, ProgressSurface::Card, Some(nothing), Some(nothing)),
+            (native, ProgressSurface::Card, None, None),
+            (native, ProgressSurface::Auto, Some(line), None),
+            (native, ProgressSurface::Message, Some(line), None),
+            (native, ProgressSurface::Off, Some(line), None),
+        ] {
+            let shown = ProgressShown::of(&LivenessSettings {
+                mode,
+                progress,
+                ..Default::default()
+            });
+            for (change, expected) in [
+                (json!({"set": {"progressDetail": "detailed"}}), detailed),
+                (json!({"set": {"progressDetail": "off"}}), plain),
+                (json!({"reset": ["progressDetail"]}), plain),
+                (json!({"set": {"footer": ["steps"]}}), None),
+            ] {
+                let mut patch: Patch = serde_json::from_value(change).unwrap();
+                let saved = expected.map(|line| format!("Saved. {line}"));
+                assert_eq!(patch.note(shown), saved);
+                patch.preview = true;
+                assert_eq!(patch.note(shown).as_deref(), expected);
+            }
+        }
+    }
 
     #[test]
     fn typed_patch_refuses_bad_inputs_and_reset_inherits_the_authored_default() {

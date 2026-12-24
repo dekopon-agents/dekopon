@@ -65,6 +65,7 @@ impl<'a> WriteTarget<'a> {
                     buffers: &mut evaluator.buffers,
                     charges: &mut evaluator.buffer_charges,
                     shared_charges: &mut evaluator.shared_charges,
+                    written: &mut evaluator.jobs.written,
                 },
             },
         )
@@ -240,6 +241,11 @@ impl StageOut {
         id: JobId,
         result: &Arc<crate::JobResult>,
     ) -> Result<(), FatalError> {
+        if let Destination::Buffer(name, _) = &self.destination
+            && evaluator.jobs.last_command_outranks_output(name, id)
+        {
+            return Ok(());
+        }
         if self.terminal()
             && let Some(bytes) = evaluator
                 .output
@@ -465,6 +471,7 @@ impl StageOut {
                         buffers: evaluator.storage.buffers,
                         charges: evaluator.storage.charges,
                         shared_charges: evaluator.storage.shared_charges,
+                        written: evaluator.storage.written,
                     },
                     name,
                     bytes,

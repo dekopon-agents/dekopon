@@ -4,7 +4,7 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{
         AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError,
-        RequestError, TransportFailure,
+        RequestError, TransportFailure, Upstream, WireError,
     },
     inference::{Attempt, AttemptTiming, StreamEvent},
     model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
@@ -138,6 +138,7 @@ impl InferenceHttp {
             parallel_tool_calls = tracing::field::Empty,
             model.returned = tracing::field::Empty,
             model.upstream = tracing::field::Empty,
+            model.upstream_code = tracing::field::Empty,
             gen_ai.response.id = tracing::field::Empty,
             timing.total_ms = tracing::field::Empty,
             http.request.body.size = tracing::field::Empty,
@@ -172,9 +173,11 @@ impl InferenceHttp {
             otel.status_code = tracing::field::Empty,
             otel.status_description = tracing::field::Empty,
             error.type = tracing::field::Empty,
+            error.class = tracing::field::Empty,
             error.phase = tracing::field::Empty,
             http.status = tracing::field::Empty,
             provider.code = tracing::field::Empty,
+            provider.error_type = tracing::field::Empty,
             provider.request_id = tracing::field::Empty,
             finish.reason = tracing::field::Empty,
             stream.events = tracing::field::Empty,
@@ -227,13 +230,17 @@ impl InferenceHttp {
                     | InferenceError::Attachment(_)
                     | InferenceError::InvalidRequest(_)
                     | InferenceError::DeadlineExceeded
-                    | InferenceError::OverBudget(_) => {
+                    | InferenceError::OverBudget(_)
+                    | InferenceError::Unsaved(_) => {
                         span.record("otel.status_code", "error");
                         None
                     }
                 };
                 span.record("outcome", "failed");
                 span.record("error.type", kind);
+                if let Some(class) = error.class() {
+                    span.record("error.class", class.as_str());
+                }
                 if matches!(
                     error,
                     InferenceError::InvalidRequest(_)
@@ -287,6 +294,16 @@ fn record_provider_failure(span: &tracing::Span, context: &ProviderFailure) {
     }
     if let Some(id) = &context.request_id {
         span.record("provider.request_id", id);
+    }
+    let upstream = context.upstream_fields();
+    for (field, name) in [
+        ("model.upstream", upstream.provider),
+        ("model.upstream_code", upstream.code),
+        ("provider.error_type", upstream.error_type),
+    ] {
+        if let Some(name) = name {
+            span.record(field, name);
+        }
     }
 }
 
@@ -375,9 +392,18 @@ impl InferenceResponse {
     }
 
     pub(crate) async fn check(
+        self,
+        control: &TurnControl,
+        secrets: DiagnosticSecrets<'_>,
+    ) -> Result<Self, InferenceError> {
+        self.check_upstream(control, secrets, |_| None).await
+    }
+
+    pub(crate) async fn check_upstream(
         mut self,
         control: &TurnControl,
         secrets: DiagnosticSecrets<'_>,
+        upstream: impl FnOnce(&[u8]) -> Option<Upstream> + Send,
     ) -> Result<Self, InferenceError> {
         if self.response.status().is_success() {
             return Ok(self);
@@ -423,22 +449,16 @@ impl InferenceResponse {
         .into();
         #[derive(serde::Deserialize)]
         struct Envelope {
-            error: Detail,
+            error: WireError,
         }
-        #[derive(serde::Deserialize)]
-        struct Detail {
-            code: Option<crate::error::ProviderCode>,
-            message: Option<String>,
-        }
-        if !truncated && let Ok(detail) = serde_json::from_slice::<Envelope>(&bytes) {
-            self.context.code = detail
-                .error
-                .code
-                .as_ref()
-                .map(|value| value.sanitized(secrets));
-            if let Some(message) = detail.error.message {
+        if !truncated && let Ok(Envelope { error }) = serde_json::from_slice(&bytes) {
+            error.describe(&mut self.context, secrets);
+            if let Some(message) = error.message {
                 self.context.diagnostic = secrets.sanitize(&message).into();
             }
+        }
+        if let Some(upstream) = upstream(&bytes) {
+            self.context = self.context.with_upstream(upstream);
         }
         Err(match self.status() {
             401 | 403 => AuthError::Provider(self.context).into(),
@@ -487,7 +507,7 @@ fn response_context(error: InferenceError, metadata: ProviderFailure) -> Inferen
         InferenceError::Provider(mut context) => {
             context.status = metadata.status;
             context.request_id = metadata.request_id;
-            context.retry_after = metadata.retry_after;
+            context.retry_after = context.retry_after.or(metadata.retry_after);
             context.into()
         }
         InferenceError::Transport(TransportFailure::Http {
