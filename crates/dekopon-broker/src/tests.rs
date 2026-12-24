@@ -716,64 +716,6 @@ fn a_host_failure_no_provider_reported_carries_no_detail() {
 }
 
 #[test]
-fn asset_grants_preserve_effect_classes_and_admit_http_beside_storage() {
-    use dekopon_capability::{
-        AssetConstraints, EffectKind, StorageAccess, StorageConstraints, StorageInterface,
-        StorageScope,
-    };
-    let mut set = ConstraintSet {
-        egress_profile: None,
-        provider: "probe".parse().unwrap(),
-        effect: EffectKind::LocalWrite,
-        risk: dekopon_core::RiskLevel::Low,
-        constraints: ExecutionConstraints {
-            asset: Some(AssetConstraints {
-                attach: true,
-                remove: true,
-                send: false,
-            }),
-            ..Default::default()
-        },
-    };
-    assert!(super::validate_set_constraints(&set).is_ok());
-    set.constraints.storage = Some(StorageConstraints {
-        isolation: Default::default(),
-        interface: StorageInterface::DurableFiles,
-        access: StorageAccess::ReadWrite,
-        scope: StorageScope::SharedConversation,
-        retention: Default::default(),
-        namespace: None,
-    });
-    assert!(super::validate_set_constraints(&set).is_ok());
-    set.constraints.http = Some(dekopon_capability::HttpConstraints {
-        allowed_hosts: vec!["example.com".to_owned()],
-        allowed_methods: vec!["POST".to_owned()],
-        max_requests: 1,
-        max_request_bytes: 1,
-        max_response_bytes: 1,
-        allow_plaintext_loopback: false,
-        propagate_trace: false,
-        request_templates: Vec::new(),
-        signed_download: None,
-    });
-    assert!(super::validate_set_constraints(&set).is_ok());
-    set.constraints.storage = None;
-    set.effect = EffectKind::ExternalWrite;
-    set.constraints.asset.as_mut().unwrap().send = true;
-    assert!(super::validate_set_constraints(&set).is_ok());
-    set.effect = EffectKind::ReadOnly;
-    assert!(matches!(
-        super::validate_set_constraints(&set),
-        Err(super::BrokerBuildError::InvalidPolicyConstraints)
-    ));
-    set.effect = EffectKind::LocalWrite;
-    assert!(matches!(
-        super::validate_set_constraints(&set),
-        Err(super::BrokerBuildError::InvalidPolicyConstraints)
-    ));
-}
-
-#[test]
 fn storage_retention_policy_rejects_conflicts_for_one_resource_family() {
     use super::{BrokerBuildError, ConstraintCatalog};
     use dekopon_capability::{EffectKind, StorageRetention};

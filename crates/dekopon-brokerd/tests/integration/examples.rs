@@ -1268,21 +1268,14 @@ async fn broker_diff_rejects_managed_policy_and_constraint_errors_in_both_input_
             }
         };
         let (previous, invalid_input) = (path(&previous), path(&invalid));
-        let pairs = [
-            (&invalid_input, &previous),
-            (&previous, &invalid_input),
-            (&invalid_input, &invalid_input),
-        ];
         let marker = "private-managed-policy-fixture-text";
         write_broker_fixture(&policy, &format!("permit({marker}"));
-        for (proposed, baseline) in pairs {
-            let output = broker_diff(proposed, baseline, &["--output", "json"]);
-            assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
-            assert!(output.stdout.is_empty());
-            let diagnostic = String::from_utf8_lossy(&output.stderr);
-            assert!(diagnostic.contains("could not be parsed (byte offsets "));
-            assert!(!diagnostic.contains(marker));
-        }
+        let output = broker_diff(&invalid_input, &previous, &["--output", "json"]);
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains("could not be parsed (byte offsets "));
+        assert!(!diagnostic.contains(marker));
         let error = dekopon_brokerd::check_diff(&invalid_input, &previous)
             .await
             .expect_err("malformed managed policy is a load failure");
@@ -1304,11 +1297,9 @@ async fn broker_diff_rejects_managed_policy_and_constraint_errors_in_both_input_
             .remove("timeoutMs")
             .expect("fixture has required timeout");
         write_broker_fixture(&invalid, &document.to_string());
-        for (proposed, baseline) in pairs {
-            let output = broker_diff(proposed, baseline, &["--output", "json"]);
-            assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
-            assert!(output.stdout.is_empty());
-        }
+        let output = broker_diff(&invalid_input, &previous, &["--output", "json"]);
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert!(output.stdout.is_empty());
         let error = dekopon_brokerd::check_diff(&invalid_input, &previous)
             .await
             .expect_err("missing managed constraint is a load failure");

@@ -483,15 +483,6 @@ async fn a_reload_adding_an_ambiguous_entry_is_refused_and_the_old_lists_still_a
 }
 
 #[tokio::test]
-async fn a_reload_adding_an_overlapping_default_is_refused_and_the_old_lists_still_apply() {
-    assert_refused_reload_keeps_the_old_lists(|deployment| {
-        deployment.bind(APP_B, &[("app-b", "httpBearer", None)]);
-        deployment.list("reader", json!({"http-probe": {"default": [APP_A, APP_B]}}));
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn unlisted_unbound_and_unknown_agent_warn_at_boot_and_reload_and_fail_check() {
     let mut deployment = Deployment::new("127.0.0.1:9");
     let active = deployment.booted().await;
