@@ -57,9 +57,7 @@ impl SecretResolver for SettingsSigner {
             READ_SECRET => ("get", SETTINGS_READ_OPERATION),
             PATCH_SECRET => ("patch", SETTINGS_PATCH_OPERATION),
             _ => {
-                return Err(SecretResolutionError {
-                    category: "unknown-settings-fixture",
-                });
+                return Err(SecretResolutionError::permanent("unknown-settings-fixture"));
             }
         };
         Ok(SecretMaterial::control(

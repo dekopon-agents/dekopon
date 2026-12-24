@@ -685,7 +685,6 @@ pub(crate) mod tests {
                     BrokerRequest::Capabilities { .. }
                     | BrokerRequest::Invoke { .. }
                     | BrokerRequest::UpcallResult { .. }
-                    | BrokerRequest::Settle { .. }
                     | BrokerRequest::PrepareGeneration { .. }
                     | BrokerRequest::CommitGeneration { .. }
                     | BrokerRequest::AbortGeneration { .. }

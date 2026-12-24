@@ -1272,11 +1272,19 @@ async fn an_unusable_bearer_and_failed_logins_reach_the_caller_together() {
     let directory = tempfile::tempdir().unwrap();
     let (broker, transport) = vm_broker(directory.path(), UNREACHABLE_JWKS, "").await;
     write(&directory.path().join("runner"), b"short").await;
-    let (result, output) = boot(&broker, "u123", RUNNER_DRN, |_| {}).await;
+    let captured = CaptureLayer::new();
+    let (result, output) = boot(&broker, "u123", RUNNER_DRN, |_| {})
+        .with_subscriber(tracing_subscriber::registry().with(captured.clone()))
+        .await;
+    let malformed = [
+        ("event", "broker_secret_credential_failed"),
+        ("secret", RUNNER_DRN),
+    ];
+    assert_eq!(captured.events_where("dekopon_broker", &malformed).len(), 1);
     assert_eq!(result.outcome, InvocationOutcome::Failed);
     assert_eq!(
         result.detail.unwrap().message,
-        "runner bearer: bound credential is invalid: token secret is shorter than the 16-byte minimum (retryable=false); site, admin: jwks-unreachable (retryable=true)"
+        "runner bearer: This login needs the operator. Trying again won't help.; site, admin: jwks-unreachable (retryable=true)"
     );
     assert!(output.is_empty());
     assert!(transport.requests().is_empty());

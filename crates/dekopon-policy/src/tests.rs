@@ -4,8 +4,9 @@ use serde_json::json;
 
 use super::{
     AGENT_PROMPT_ACTION, DEFAULT_SECRET_USE_POLICY_ID, HttpRequestFacts, MAX_POLICY_BYTES,
-    OpaqueBody, PolicyBuildError, PolicyContext, PolicyDecision, PolicyEngine, PolicyRequest,
-    PolicyTarget, PolicyWorld, RequestBody, SECRET_USE_ACTION, SecretSelection, UnresolvedKind,
+    MailFact, OpaqueBody, OpaqueMail, PolicyBuildError, PolicyContext, PolicyDecision,
+    PolicyEngine, PolicyRequest, PolicyTarget, PolicyWorld, RequestBody, SECRET_USE_ACTION,
+    SecretSelection, UnresolvedKind,
 };
 
 fn world() -> PolicyWorld {
@@ -615,6 +616,156 @@ fn a_github_fence_holds_however_the_request_spells_the_name() {
     assert!(decide(only, "api.github.com", "/repos/Acme-HQ/Widgets"));
     assert!(!decide(only, "api.github.com", "/repos/other/x"));
     assert!(!decide(only, "api.github.com", "/repositories/123"));
+}
+
+fn jmap_request(body: &serde_json::Value) -> HttpRequestFacts {
+    HttpRequestFacts {
+        path: "/jmap".into(),
+        ..facts(Some(body.to_string().as_bytes()))
+    }
+}
+
+fn mail_fact(input: HttpRequestFacts) -> Option<serde_json::Value> {
+    request_json(input).get("mail").cloned()
+}
+
+fn mail_send(to: &str, delivery: &str) -> serde_json::Value {
+    json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+                  "urn:ietf:params:jmap:submission"],
+        "methodCalls": [
+            ["Email/set", {"accountId": "a", "create": {"draft": {
+                "mailboxIds": {"d": true},
+                "keywords": {"$seen": true},
+                "from": [{"email": "planner@alice.agents.example.test"}],
+                "to": [{"email": to}],
+                "subject": "héllo",
+                "textBody": [{"partId": "text", "type": "text/plain"}],
+                "bodyValues": {"text": {"value": "héllo\nthere"}},
+            }}}, "0"],
+            ["EmailSubmission/set", {"accountId": "a", "create": {"send": {
+                "emailId": "#draft",
+                "identityId": "i",
+                "envelope": {
+                    "mailFrom": {"email": "planner@alice.agents.example.test"},
+                    "rcptTo": [{"email": delivery}],
+                },
+            }}}, "1"],
+            ["EmailSubmission/get",
+             {"accountId": "a", "ids": ["#send"], "properties": ["deliveryStatus"]}, "2"],
+        ],
+    })
+}
+
+#[test]
+fn a_jmap_send_names_its_one_reader_in_lowercase_and_the_size_of_its_text() {
+    let input = jmap_request(&mail_send(
+        "Reviewer@Bob.agents.example.test",
+        "reviewer@bob.Agents.example.test",
+    ));
+    let to = "reviewer@bob.agents.example.test";
+    assert_eq!(
+        input.mail(),
+        Some(MailFact::To {
+            address: to.into(),
+            bytes: "héllo\nthere".len()
+        })
+    );
+    assert_eq!(mail_fact(input), Some(json!({"to": to})));
+}
+
+#[test]
+fn a_jmap_lookup_or_mark_as_read_has_no_mail_fact() {
+    let using = json!([
+        "urn:ietf:params:jmap:core",
+        "urn:ietf:params:jmap:mail",
+        "urn:ietf:params:jmap:submission"
+    ]);
+    for calls in [
+        json!([
+            ["Mailbox/get", {"accountId": "a", "ids": null, "properties": ["id", "role"]}, "0"],
+            ["Identity/get", {"accountId": "a", "ids": null, "properties": ["id", "email"]}, "1"],
+        ]),
+        json!([
+            ["Email/query", {
+                "accountId": "a",
+                "filter": {"notKeyword": "$seen"},
+                "sort": [{"property": "receivedAt", "isAscending": true}],
+                "limit": 100,
+            }, "0"],
+            ["Email/get", {
+                "accountId": "a",
+                "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+                "properties": ["id", "from", "receivedAt", "subject"],
+            }, "1"],
+        ]),
+        json!([
+            ["Email/get", {
+                "accountId": "a",
+                "ids": ["m"],
+                "properties": ["id", "from", "receivedAt", "textBody", "bodyValues"],
+                "fetchTextBodyValues": true,
+            }, "0"],
+            ["Email/set", {"accountId": "a", "update": {"m": {"keywords/$seen": true}}}, "1"],
+        ]),
+    ] {
+        let input = jmap_request(&json!({"using": using, "methodCalls": calls}));
+        assert_eq!(mail_fact(input), None, "{calls}");
+    }
+}
+
+#[test]
+fn a_jmap_body_the_policy_cannot_read_is_an_opaque_mail_and_never_a_missing_one() {
+    let to = "reviewer@bob.agents.example.test";
+    let plain = jmap_request(&mail_send(to, to));
+    let with = |body: RequestBody| HttpRequestFacts {
+        body,
+        ..plain.clone()
+    };
+    let buffered = |body: &str| with(RequestBody::Buffered(body.as_bytes().to_vec()));
+    let mut large = mail_send(to, to);
+    large["methodCalls"][0][1]["create"]["draft"]["bodyValues"]["text"]["value"] =
+        json!("a".repeat(super::request::MAX_BODY_BYTES));
+    let mut text = plain.clone();
+    text.content_type = Some("text/plain".into());
+    let mut untyped = plain.clone();
+    untyped.content_type = None;
+    for (input, reason) in [
+        (with(RequestBody::Streamed), "streamed"),
+        (buffered(""), "malformed"),
+        (buffered("not json"), "malformed"),
+        (buffered("[]"), "unrepresentable"),
+        (
+            buffered(r#"{"methodCalls":[],"methodCalls":[]}"#),
+            "unrepresentable",
+        ),
+        (buffered("{}"), "not-one-plain-mail"),
+        (jmap_request(&large), "too-large"),
+        (text, "media-type"),
+        (untyped, "media-type"),
+    ] {
+        let mail = input.mail().expect("a fact");
+        assert_eq!(mail.opaque().map(OpaqueMail::label), Some(reason));
+        assert_eq!(mail.bytes(), None, "{reason}");
+        assert_eq!(mail_fact(input), Some(json!({"to": "opaque"})), "{reason}");
+    }
+}
+
+#[test]
+fn every_path_a_server_may_route_to_jmap_carries_the_fact() {
+    let to = "reviewer@bob.agents.example.test";
+    let at = |method: &str, path: &str| {
+        mail_fact(HttpRequestFacts {
+            method: method.into(),
+            path: path.into(),
+            ..jmap_request(&mail_send(to, to))
+        })
+    };
+    for path in ["/jmap", "/jmap/", "/jmap//x", "//jmap", "/%6Amap", "/JMAP"] {
+        assert_eq!(at("POST", path), Some(json!({"to": to})), "{path}");
+    }
+    assert_eq!(at("GET", "/jmap/session"), None);
+    assert_eq!(at("POST", "/v1/mail"), None);
 }
 
 #[test]

@@ -3148,64 +3148,6 @@ fn published(root: &Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: FrameLimits) {
-    use dekopon_broker_protocol::{RunOutcome, StreamDescriptors};
-    use std::os::fd::AsFd as _;
-
-    for invalid_frame in [false, true] {
-        let mut stream = DescriptorStream::new(UnixStream::connect(socket).await.unwrap());
-        let (stdout, _read) = UnixStream::pair().unwrap();
-        let invocation: InvocationId = format!("abandon-held-{invalid_frame}").parse().unwrap();
-        let request = RequestEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::Run {
-                attestation: Some(claim.clone().bound_to(invocation.clone())),
-                trace_parent: TRACE_PARENT.parse().unwrap(),
-                invocation,
-                word: workspace_component::WORD.to_owned(),
-                argv: Vec::new(),
-                assets: Vec::new(),
-                sends_remaining: 0,
-                streams: StreamDescriptors { stdin: false },
-                hold_commit: true,
-            },
-        };
-        stream
-            .write_frame(&request, &[stdout.as_fd()], limits)
-            .await
-            .unwrap();
-        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
-        assert!(descriptors.is_empty());
-        let BrokerResponse::Ran {
-            outcome: RunOutcome::Held {
-                usage: Some(held), ..
-            },
-        } = reply.response
-        else {
-            panic!("expected a held write with its cost, received {reply:?}");
-        };
-        if invalid_frame {
-            stream
-                .write_frame(&RequestEnvelope::capabilities(None, None), &[], limits)
-                .await
-                .unwrap();
-        } else {
-            stream.shutdown().await.unwrap();
-        }
-        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
-        assert!(descriptors.is_empty());
-        let BrokerResponse::Ran {
-            outcome: RunOutcome::Invoked { result, .. },
-        } = reply.response
-        else {
-            panic!("expected a failed invocation, received {reply:?}");
-        };
-        assert_eq!(result.outcome, InvocationOutcome::Failed);
-        assert_eq!(result.error.as_deref(), Some("peer-disconnected"));
-        assert_eq!(result.usage, Some(held));
-    }
-}
-
 async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
     let seeded = client
         .invoke(
@@ -3213,7 +3155,7 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
             InvocationRequest {
                 capability: workspace_component::CAPABILITY.parse().unwrap(),
                 input: json!({"text": "old"}),
-                ..request("seed-held-workspace")
+                ..request("seed-workspace")
             },
             Default::default(),
             async |_| panic!("workspace writer does not upcall"),
@@ -3224,7 +3166,7 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
+async fn a_workspace_write_ending_a_pipeline_lands_when_an_earlier_command_fails() {
     use workspace_component::Writes;
     dekopon_broker_host::enable_test_component_memoization();
     for (writes, files) in [
@@ -3237,8 +3179,6 @@ async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_su
 
 struct WorkspaceServer {
     root: PathBuf,
-    socket: PathBuf,
-    limits: FrameLimits,
     claim: Attestation,
     client: BrokerClient,
     stop: oneshot::Sender<()>,
@@ -3328,7 +3268,7 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     install_capture();
     let broker = Broker::new(
         registry,
-        "broker-held-commit".parse().unwrap(),
+        "broker-workspace-commit".parse().unwrap(),
         PolicyEngine::new(&policy, &world).unwrap(),
         ConstraintCatalog::new([(CAPABILITY.parse().unwrap(), set)]).unwrap(),
         identities(),
@@ -3368,8 +3308,6 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     WorkspaceServer {
         root,
         client: BrokerClient::new(&socket, uid, limits.frame).unwrap(),
-        socket,
-        limits: limits.frame,
         claim,
         stop,
         task,
@@ -3378,19 +3316,14 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
 }
 
 async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize) {
-    use workspace_component::CAPABILITY;
     let WorkspaceServer {
         root,
-        socket,
-        limits,
         claim,
         client,
         stop,
         task,
         _directory,
     } = serve_workspace(writes, dekopon_capability::StorageInterface::Workspace).await;
-    abandon_workspace_write(&socket, &claim, limits).await;
-    assert!(published(&root).is_empty());
     seed_workspace_write(&client, &claim).await;
     let paths = published(&root);
     assert_eq!(paths.len(), files);
@@ -3400,7 +3333,11 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
         }
     };
     assert_contents(br#"{"text":"old"}"#);
-    let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
+    let leg = Arc::new(
+        BrokerLeg::connect(client.clone(), Some(claim.clone()))
+            .await
+            .unwrap(),
+    );
     let prompt = leg.system_instructions(None).unwrap();
     assert!(prompt.contains("including unpushed changes"));
     let run = |script| spawn_script(&leg, script);
@@ -3409,10 +3346,21 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
         run("set -o pipefail; : | { echo first; exit 7; } | put; echo ${PIPESTATUS[@]} $?")
             .await
             .unwrap();
-    assert_eq!(
-        failed.output,
-        format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n0 7 0 7")
-    );
+    assert_eq!(failed.output, "0 7 0 7");
+    assert_eq!(published(&root), paths);
+    assert_contents(br#"{"text":"new"}"#);
+
+    seed_workspace_write(&client, &claim).await;
+    assert_contents(br#"{"text":"old"}"#);
+
+    let limited = run("recurse() { recurse; }; { echo first; recurse; } | put")
+        .await
+        .unwrap();
+    assert_eq!(limited.exit_code, ExitCode::SYNTAX, "{}", limited.output);
+    assert_eq!(published(&root), paths);
+    assert_contents(br#"{"text":"new"}"#);
+
+    seed_workspace_write(&client, &claim).await;
     assert_contents(br#"{"text":"old"}"#);
 
     let succeeded = run("echo first | put; echo ${PIPESTATUS[@]}")
