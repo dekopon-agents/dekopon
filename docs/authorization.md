@@ -105,12 +105,13 @@ person, path and host, with its port unless 443. A DRN, or Dekopon resource name
 of a secret or chat sender.
 
 1. As the broker's account, in the folder that holds `broker.yaml`, paste and run this. When it
-   prints `Key:`, paste the key and press Enter. It never overwrites a file; if you have a secret
-   map, add the entry there.
+   prints `Key:`, paste the key and press Enter. It overwrites nothing. If you have a secret map, add
+   the entry there with a new file name, and set that as `file` in the last script to write it.
 
    ```sh
    (
    set -Ce; umask 077
+   [ -e secret-map.yaml ] && { echo 'secret-map.yaml exists'; exit 1; }
    printf 'Key: '; read -rs key
    printf %s "${key:?none}" > api-key
    cat > secret-map.yaml <<END
@@ -180,20 +181,27 @@ of a secret or chat sender.
 To change the key, run this in the same folder; the next call uses it:
 
 ```sh
-(printf 'New key: '; read -rs key; printf %s "${key:?none}" >| api-key)
+(
+set -e; file=api-key
+printf 'New key: '; read -rs key; : "${key:?none}"
+new=$(mktemp "$file.XXXXXX")
+printf %s "$key" >| "$new"
+mv -f "$new" "$file"
+)
 ```
 
 To take the login back, delete the permit first, or requests go out without a key; keep it if the
-agent has another `http-probe` login. Then remove the DRN from the agent. Once none lists it,
-`check` fails until you delete `api-key` and its map entry. If that empties the map, delete it and
-the `secretMapPath` line. Revoke the key.
+agent has another `http-probe` login. Then remove the DRN from the agent. A list's first login is
+the default and the rest are picks, so if you remove the first, write the rest as `{pick: [...]}`.
+With the DRN unlisted, `check` fails until you delete its map entry. If that empties the map, delete
+it and the `secretMapPath` line. Delete `api-key` and revoke the key.
 
 ## `secret.use` and public DRNs
 
 The broker's own `secret.use` permit covers listed defaults alone.
 
-List one default per host. A host none binds is refused, so a missing login never becomes an
-anonymous request. Where none is needed, list a secret-map entry with `sink: none` and no `source`.
+List one default per host. Once an agent lists a login, a host none binds is refused. Where none is
+needed, list a secret-map entry with `sink: none` and no `source`.
 
 As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owner grant
 (`reader-may-select-archive`) and a binding.

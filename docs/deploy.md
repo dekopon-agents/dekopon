@@ -20,7 +20,6 @@ For each limit, raise for wiggle room, lower to tighten the leash.
 For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`. The default
 `maxTokens` uses the field Ollama accepts.
 
-`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime.
 Nested jobs inherit their root deadline and share its budgets.
 
 ## Configure chat actions
@@ -94,9 +93,9 @@ The pin keeps `brew upgrade` away from running services. Anything running as you
 Homebrew's binaries; the release archives can be installed root-owned instead. Dekopon creates no
 accounts or services. Start each daemon with `--log-file`, since launchd never rotates stdout, and
 keep the Mac awake. The broker applies an edited secret map, policy file, or `broker.yaml` peers,
-people, agents, capabilities or `strict` within seconds. Any other edit needs a restart: providers,
-their settings, lock and compilation, CA bundles, the socket path, and HTTP, limit, asset, storage,
-chat memory and telemetry settings.
+people, agents, capabilities or `strict` within seconds. Any other edit needs a restart, and blocks
+these until then: providers, their settings, lock and compilation, CA bundles, the socket path, and
+HTTP, limit, asset, storage, chat memory and telemetry settings.
 
 ### One account
 

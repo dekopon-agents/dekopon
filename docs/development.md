@@ -1,7 +1,6 @@
 # Development
 
-[`ci.yml`](../.github/workflows/ci.yml) is the gate list; run its steps for what you touched. This
-page holds what CI and the code don't tell you.
+[`ci.yml`](../.github/workflows/ci.yml) is the gate list; run its steps for what you touched.
 
 ## Validation
 
@@ -35,8 +34,7 @@ cargo --config .cargo/wasmtime-optimization.toml build --release --locked \
 ```
 
 To save runner time, the optional [Wasmtime check](../.github/workflows/wasmtime-optimization.yml)
-stops after the ARM64 broker tests on Rust pull requests. Merge groups also build the release CLIs
-on ARM64. Main and manual runs test and build on both ARM64 and x86-64.
+stops after the ARM64 broker tests on Rust pull requests.
 
 ## Releases
 
@@ -74,8 +72,7 @@ token from an organization App. Set it up once:
 3. Install the App on `homebrew-tap` and `dekopon-agents.github.io`.
 4. Add repository secrets `TAP_APP_ID` and `TAP_APP_PRIVATE_KEY`, the whole `.pem`.
 
-Until then both jobs warn and skip; the release publishes and the website pins it daily. Each
-token expires within the hour, reaches one repository, and is the organization's.
+Each token expires within the hour, reaches one repository, and is the organization's.
 
 ## Before opening a pull request
 

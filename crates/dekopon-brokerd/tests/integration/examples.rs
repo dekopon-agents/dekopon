@@ -584,6 +584,11 @@ fn the_login_section_works_as_printed_and_overwrites_nothing() {
             .expect("type the key");
         shell.wait_with_output().expect("the script ends")
     };
+    let mode = |path: &std::path::Path| {
+        let metadata = fs::symlink_metadata(path).expect("written file");
+        assert!(metadata.is_file(), "{}", path.display());
+        metadata.permissions().mode() & 0o777
+    };
     let written = ["api-key", "secret-map.yaml"].map(|name| root.join(name));
     let blank = run(&install, "\n");
     assert!(!blank.status.success());
@@ -591,11 +596,7 @@ fn the_login_section_works_as_printed_and_overwrites_nothing() {
     let first = run(&install, "made-up-fixture-key\n");
     assert!(first.status.success(), "{first:?}");
     let before = written.each_ref().map(|path| {
-        let mode = fs::metadata(path)
-            .expect("written file")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        assert_eq!(mode(path), 0o600, "{}", path.display());
         read_file(path)
     });
     assert_eq!(before[0], "made-up-fixture-key");
@@ -635,11 +636,34 @@ principals:
     assert!(!run(&install, "another-made-up-key\n").status.success());
     assert!(!map.exists(), "the old key was bound to the new host");
     assert_eq!(read_file(key), before[0]);
+    fs::remove_file(key).expect("leave only the map");
+    write_broker_fixture(map, &before[1]);
+    assert!(!run(&install, "another-made-up-key\n").status.success());
+    assert!(!key.exists(), "the old map sent the new key to its host");
+    assert_eq!(read_file(map), before[1]);
 
-    assert!(!run(&change, "\n").status.success());
-    assert_eq!(read_file(key), before[0]);
-    assert!(run(&change, "another-made-up-key\n").status.success());
-    assert_eq!(read_file(key), "another-made-up-key");
+    let umask = format!("umask 022\n{change}");
+    assert!(run(&umask, "made-up-fixture-key\n").status.success());
+    assert_eq!((mode(key), read_file(key)), (0o600, before[0].clone()));
+    for refused in ["\n", "", "cut-off-key"] {
+        assert!(!run(&change, refused).status.success(), "{refused:?}");
+        assert_eq!(read_file(key), before[0], "{refused:?}");
+    }
+    let elsewhere = tempfile::NamedTempFile::new().expect("a file outside the folder");
+    fs::remove_file(key).expect("make way for a link");
+    std::os::unix::fs::symlink(elsewhere.path(), key).expect("link the key elsewhere");
+    assert!(run(&umask, "another-made-up-key\n").status.success());
+    assert_eq!(
+        (mode(key), read_file(key).as_str()),
+        (0o600, "another-made-up-key")
+    );
+    assert_eq!(read_file(elsewhere.path()), "");
+    let left = fs::read_dir(&root)
+        .expect("list the folder")
+        .map(|entry| entry.expect("folder entry").file_name())
+        .filter(|name| name.to_string_lossy().starts_with("api-key"))
+        .count();
+    assert_eq!(left, 1, "a refused or finished change leaves no copy");
 }
 
 fn chart_values(name: &str) -> serde_json::Value {

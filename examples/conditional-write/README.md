@@ -14,7 +14,7 @@ capabilities to the sender and agent.
      dekopon-gatewayd --config gatewayd.yaml
    ```
 
-5. DM a record URL and the requested state. Check broker logs for the decision, not for the token.
+5. DM a record URL and the requested state.
 
 Use the chart for separate UIDs. For conversation follow on supported surfaces,
 [register and grant stay and leave](../slack/follow.md) explicitly.
