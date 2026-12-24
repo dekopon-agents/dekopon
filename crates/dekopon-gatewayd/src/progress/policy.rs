@@ -38,6 +38,7 @@ use crate::{
         slack::{
             Sent,
             card::{Phase, Steps},
+            may_not_have_attached,
             plan::Plan,
         },
     },
@@ -2100,7 +2101,7 @@ impl Live {
                     },
                 ..
             } => {
-                let line = format!("I may not have attached: {}.", names.join(", "));
+                let line = may_not_have_attached(&names.join(", "));
                 Delivery::of(self.driver.reply(thread, OutboundReply::text(line)).await);
                 Delivery::MissingAttachments((0..names.len()).collect())
             }
