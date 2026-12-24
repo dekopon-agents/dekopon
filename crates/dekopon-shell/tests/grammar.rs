@@ -1948,6 +1948,31 @@ fn xargs_charges_a_word_that_continues_over_lines() {
 }
 
 #[test]
+fn xargs_pays_a_step_for_each_call_whether_or_not_the_input_ends_its_last_line() {
+    let steps = |input: &str| {
+        let outcome = run_with(&format!("printf '{input}' | xargs echo"), Limits::default());
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        outcome.steps
+    };
+    for input in ["a", "a b", "a b c", "a\\n\"b c\" d"] {
+        assert_eq!(steps(input), steps(&format!("{input}\\n")), "{input}");
+    }
+
+    let outcome = run_with(
+        "printf 'a b' | xargs echo",
+        Limits {
+            max_steps: steps("a b") - 1,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(
+        !outcome.output.lines().any(|line| line == "b"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn xargs_maps_a_command_over_a_list() {
     let fixture = Fixture::default();
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
@@ -2547,6 +2572,26 @@ fn a_here_document_keeps_the_newline_that_was_typed() {
         ("sort <<EOF\nb\na\nEOF\necho c", "a\nb\nc"),
         ("awk '{ print NR, $0 }' <<EOF\na\nb\nEOF", "1 a\n2 b"),
         ("x=$(cat <<EOF\na\nb\nEOF\n); echo \"[$x]\"", "[a\nb]"),
+    ] {
+        assert_eq!(output(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn a_here_document_joins_a_continued_line_before_it_looks_for_the_delimiter() {
+    for (script, expected) in [
+        ("cat <<true | wc -l\nflag=\\\ntrue\necho more\ntrue", "2"),
+        ("cat <<EOF\na\\\nEOF\nb\nEOF\necho c", "aEOF\nb\nc"),
+        ("cat <<EOF\na\nE\\\nOF\necho c", "a\nc"),
+        ("cat <<EOF\na\\\\\nEOF\necho c", "a\\\nc"),
+        ("cat <<EOF\na\\\\\\\nEOF\nEOF\necho c", "a\\EOF\nc"),
+        ("v=7; cat <<EOF\n$\\\n{v}\nEOF", "7"),
+        (
+            "cat <<-EOF\n\ta\\\n\tb\n\t\\\n\tc\n\tx\\\n\tEOF\n\tE\\\nOF\necho d",
+            "a\tb\nc\nx\tEOF\nd",
+        ),
+        ("cat <<'EOF'\na\\\nEOF\necho c", "a\\\nc"),
+        ("cat <<-'EOF'\n\ta\\\n\tEOF\necho c", "a\\\nc"),
     ] {
         assert_eq!(output(script), expected, "{script}");
     }

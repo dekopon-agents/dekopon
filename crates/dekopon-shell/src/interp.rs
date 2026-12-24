@@ -3741,6 +3741,7 @@ impl<'a> Evaluator<'a> {
         let mut status = ExitCode::SUCCESS;
         let mut pieces = template.pieces();
         let mut open_charge = self.budget.charge_value_bytes(0)?;
+        let mut calls_on_line = 0_usize;
         loop {
             let line = match piped.as_mut().or_else(|| self.stdin.last_mut()) {
                 Some(reader) => reader.read_line(self.budget.tree())?,
@@ -3750,6 +3751,7 @@ impl<'a> Evaluator<'a> {
             let (bytes, _charges) = match line {
                 Some(line) => {
                     self.budget.charge_step()?;
+                    calls_on_line = 0;
                     line.into_parts()
                 }
                 None => (b"\n".to_vec(), Vec::new()),
@@ -3761,7 +3763,7 @@ impl<'a> Evaluator<'a> {
                 break;
             };
             let mut rest = text.chars();
-            for calls_on_line in 0_usize.. {
+            loop {
                 let piece = match pieces.next(&mut rest) {
                     Ok(Some(piece)) => piece,
                     Ok(None) => break,
@@ -3773,6 +3775,7 @@ impl<'a> Evaluator<'a> {
                 if calls_on_line > 0 {
                     self.budget.charge_step()?;
                 }
+                calls_on_line += 1;
                 let Some(bytes) = template.expanded_bytes(&piece) else {
                     let status = self.absorb(CommandFailure::failed(
                         "xargs: expanded arguments exceed the retained budget",

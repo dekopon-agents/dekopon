@@ -708,8 +708,8 @@ mod tests {
         );
         assert_eq!(run("progress --help").output, "progress: --eta");
         assert_eq!(
-            run(&format!("{} --help", xargs::NAME)).output,
-            format!("xargs: {}", xargs::HELP)
+            run("xargs --help").output,
+            "xargs: -I R -n 1\nMakes one call at a time, one for each word of the input: `echo a b | xargs echo` prints two lines. Bash without -n joins the words into one call; this never does, so a provider command spends one capability call a word.\nWords end at blanks and newlines; quotes and backslashes are read as in GNU xargs.\nWith -I each line is one call, and R in the command becomes the line as it is, quotes included: `echo \"it's here\" | xargs -I {} echo '<{}>'`"
         );
         assert_eq!(
             run("[ --help").output,

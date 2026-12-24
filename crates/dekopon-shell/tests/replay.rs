@@ -171,7 +171,7 @@ fn recipes_1_to_5() -> [Recipe; 6] {
         },
         Recipe {
             name: "R3 browse here-doc",
-            script: "ssh --secret drn:secret:vm-runner/bob-token travel -- browse <<'BROWSE'\nopen https://www.google.com/travel/flights\nsnapshot\nBROWSE",
+            script: "ssh --secret drn:secret:vm-runner/bob-token travel -- browse <<'BROWSE'\nopen https://example.org/flights\nsnapshot\nBROWSE",
             calls: vec![call(
                 "ssh",
                 &[
@@ -181,7 +181,7 @@ fn recipes_1_to_5() -> [Recipe; 6] {
                     "--",
                     "browse",
                 ],
-                Some("open https://www.google.com/travel/flights\nsnapshot\n"),
+                Some("open https://example.org/flights\nsnapshot\n"),
             )],
             output: "ok",
         },
@@ -272,7 +272,7 @@ fn recipes_11_to_16() -> [Recipe; 6] {
     [
         Recipe {
             name: "R11 browse",
-            script: "ssh --secret drn:secret:vm-runner/alice-token travel -- browse <<'BROWSE'\nopen https://www.google.com/travel/flights\nsnapshot\nBROWSE",
+            script: "ssh --secret drn:secret:vm-runner/alice-token travel -- browse <<'BROWSE'\nopen https://example.org/flights\nsnapshot\nBROWSE",
             calls: vec![call(
                 "ssh",
                 &[
@@ -282,7 +282,7 @@ fn recipes_11_to_16() -> [Recipe; 6] {
                     "--",
                     "browse",
                 ],
-                Some("open https://www.google.com/travel/flights\nsnapshot\n"),
+                Some("open https://example.org/flights\nsnapshot\n"),
             )],
             output: "ok",
         },

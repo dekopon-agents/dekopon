@@ -554,7 +554,7 @@ fn whole(number: &Num) -> Option<i64> {
                 && float.abs() <= 1e17
                 && !(*float == 0.0 && float.is_sign_negative()) =>
         {
-            Some(*float as i64)
+            float.to_string().parse().ok()
         }
         Num::Float(_) | Num::Int(_) | Num::BigInt(_) | Num::Dec(_) => None,
     }

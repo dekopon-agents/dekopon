@@ -1008,15 +1008,20 @@ impl<'a> Lexer<'a> {
         loop {
             let mut line = String::new();
             let mut terminated = false;
+            let mut escaped = false;
             for (_, character) in self.chars.by_ref() {
                 if character == '\n' {
+                    self.line += 1;
+                    if escaped {
+                        line.pop();
+                        escaped = false;
+                        continue;
+                    }
                     terminated = true;
                     break;
                 }
+                escaped = specification.expand && character == '\\' && !escaped;
                 line.push(character);
-            }
-            if terminated {
-                self.line += 1;
             }
 
             // The <<- form strips leading tabs only, never spaces, from both body lines and the
