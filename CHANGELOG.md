@@ -51,7 +51,6 @@ All notable changes to Dekopon are documented here. The format is based on
 - Files that anyone posts in a group direct message or a followed private thread stay usable by their chat number after a quiet spell or a restart.
 - When somebody without access mentions the agent, messages already waiting in that chat still get their turn.
 - A renewed ChatGPT or Claude login that could not be written to disk is saved on its next use, so a restart no longer loses it.
-- When a running broker refuses a policy or secret map edit, `broker.reload.refused` names the policy, login, binding or capability at fault, as `check` and boot do.
 - A gateway killed while it was starting no longer deletes the memory of the chat it was reading at the next start.
 - The trace shows the method, host and address of web requests that were refused or failed, and the JSON console no longer prints the `http.request` span that carried successful ones.
 - When Slack throttles two calls of the same kind at once, the gateway waits out the longer of the two waits instead of the latest one.
