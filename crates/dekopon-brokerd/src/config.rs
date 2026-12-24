@@ -1002,43 +1002,25 @@ pub async fn load_telemetry(
     let projection = Projection::is_root(&path)
         .then(|| resolve_directory_projection(&path, expected_uid))
         .transpose()?;
-    let (source, owner, selection) = match &projection {
-        Some(mount) => (mount.target(), mount.owner(), Selection::VisibleMatching),
-        None => (path.as_path(), expected_uid, Selection::Matching),
-    };
-    let [fragments] = fragments::scan_entries(source, owner, [FRAGMENT_EXTENSION], selection)?;
+    let folder = ConfigFolder::scan(&path, projection.as_ref(), expected_uid)?;
     let mut sections = Vec::new();
-    let mut unread = None;
-    for file in fragments {
-        let read = read_owner_only(&file, owner, HARD_MAX_CONFIG_BYTES)
-            .await
-            .and_then(|bytes| {
-                yaml::from_slice::<serde_yaml::Mapping>(&bytes)
-                    .map_err(|error| ConfigError::refused(&file, error, None))
-            });
-        match read {
-            Ok(mut document) => {
-                sections.extend(document.remove("telemetry").map(|section| (file, section)));
-            }
-            Err(error) => unread = unread.or(Some(error)),
+    // The exporter's credentials come from the environment, so a guess at which collector was
+    // meant could hand them to the wrong one.
+    for file in folder.fragments {
+        let bytes = read_owner_only(&file, folder.owner, HARD_MAX_CONFIG_BYTES).await?;
+        let mut document = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
+            .map_err(|error| ConfigError::refused(&file, error, None))?;
+        let known = |key: &serde_yaml::Value| key.as_str().and_then(known_key).is_some();
+        if !document.keys().all(known) {
+            return Ok(None);
         }
+        sections.extend(document.remove("telemetry").map(|section| (file, section)));
     }
     if let Some(mount) = projection {
         mount.confirm()?;
     }
-    // The exporter's credentials come from the environment, so a guess between two destinations
-    // could hand them to the wrong one.
-    if sections.len() > 1 {
-        return Err(ConfigError::Conflicts {
-            conflicts: vec![FragmentConflict {
-                key: "telemetry".to_owned(),
-                files: sections.into_iter().map(|(file, _)| file).collect(),
-            }],
-            names: WrittenNames::Withheld,
-        });
-    }
-    let Some((file, section)) = sections.pop() else {
-        return unread.map_or(Ok(None), Err);
+    let Ok([(file, section)]) = <[_; 1]>::try_from(sections) else {
+        return Ok(None);
     };
     serde_yaml::from_value::<Option<TelemetryConfig>>(section)
         .map_err(|error| ConfigError::Decode {
@@ -1058,6 +1040,38 @@ const MERGE_RULES: MergeRules = MergeRules {
 };
 const FRAGMENT_EXTENSION: &str = "yaml";
 const POLICY_EXTENSION: &str = "cedar";
+
+struct ConfigFolder<'a> {
+    source: &'a Path,
+    owner: u32,
+    fragments: Vec<PathBuf>,
+    policy_files: Vec<PathBuf>,
+}
+
+impl<'a> ConfigFolder<'a> {
+    fn scan(
+        directory: &'a Path,
+        projection: Option<&'a Projection>,
+        expected_uid: u32,
+    ) -> Result<Self, FragmentError> {
+        let (source, owner, selection) = match projection {
+            Some(mount) => (mount.target(), mount.owner(), Selection::VisibleMatching),
+            None => (directory, expected_uid, Selection::Strict),
+        };
+        let [fragments, policy_files] = fragments::scan_entries(
+            source,
+            owner,
+            [FRAGMENT_EXTENSION, POLICY_EXTENSION],
+            selection,
+        )?;
+        Ok(Self {
+            source,
+            owner,
+            fragments,
+            policy_files,
+        })
+    }
+}
 
 fn resolve_directory_projection(
     root: &Path,
@@ -1080,16 +1094,12 @@ async fn load_directory(
     expected_uid: u32,
     mode: LoadMode<'_>,
 ) -> Result<(ResolvedConfig, Option<ConfigError>), ConfigError> {
-    let (source, owner, selection) = match &projection {
-        Some(mount) => (mount.target(), mount.owner(), Selection::VisibleMatching),
-        None => (directory.as_path(), expected_uid, Selection::Strict),
-    };
-    let [fragments, policy_files] = fragments::scan_entries(
+    let ConfigFolder {
         source,
         owner,
-        [FRAGMENT_EXTENSION, POLICY_EXTENSION],
-        selection,
-    )?;
+        fragments,
+        policy_files,
+    } = ConfigFolder::scan(&directory, projection.as_ref(), expected_uid)?;
     if projection.is_some()
         && fragments.contains(&source.join("peers@chart.yaml"))
         && fragments.contains(&source.join("peers.yaml"))

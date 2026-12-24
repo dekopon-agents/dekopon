@@ -110,78 +110,138 @@ fn a_refused_start_reaches_the_collector_with_the_cause_the_console_shows() {
     }
 }
 
+struct RefusedFolder {
+    name: &'static str,
+    contents: String,
+    beside_telemetry: Value,
+    expected: &'static str,
+}
+
+impl RefusedFolder {
+    fn start(&self, logs_to_file: bool) -> (LoopbackServer, String) {
+        let directory = private_directory();
+        let collector = collector();
+        let mut base = json!({
+            "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
+            "socketPath": directory.path().join("broker.sock"),
+            "telemetry": telemetry(&collector.url(), 10_000),
+        });
+        base.as_object_mut()
+            .unwrap()
+            .extend(self.beside_telemetry.as_object().unwrap().clone());
+        let folder = broker_folder(
+            directory.path(),
+            &[
+                ("broker.yaml", base.to_string()),
+                ("policies.cedar", String::new()),
+                (self.name, self.contents.clone()),
+            ],
+        );
+        let log = directory.path().join("broker.log");
+        let mut command = broker();
+        command
+            .env("OTEL_EXPORTER_OTLP_HEADERS", "authorization=made-up")
+            .arg("--config")
+            .arg(&folder);
+        if logs_to_file {
+            command.arg("--log-file").arg(&log);
+        }
+        let output = finished(&mut command);
+        let text = output_text(&output);
+        let cause = if logs_to_file {
+            let logged = fs::read_to_string(&log).unwrap();
+            assert!(!logged.contains(MISSPELLED), "{logged}");
+            assert!(!logged.contains("broker_telemetry_unavailable"), "{logged}");
+            let cause = exit_cause(&logged);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!("dekopon-brokerd: {cause}\n")
+            );
+            cause
+        } else {
+            assert!(!text.contains("broker_telemetry_unavailable"), "{text}");
+            assert_refused(&output)
+        };
+        assert_eq!(output.status.code(), Some(1));
+        assert!(cause.contains(self.expected), "{cause}");
+        assert!(!text.contains(MISSPELLED));
+        (collector, cause)
+    }
+}
+
 #[test]
 fn a_refused_folder_still_reaches_the_collector_its_telemetry_section_names() {
-    for (name, contents, beside_telemetry, expected) in [
-        (
-            "capabilities.yaml",
-            format!("hostLimits: {{{MISSPELLED}: 1}}"),
-            json!({}),
-            "broker configuration in capabilities.yaml, under hostLimits: a key dekopon doesn't know",
-        ),
-        (
-            "capabilities.yaml",
-            format!("hostLimits: \"{MISSPELLED}\n"),
-            json!({}),
-            "broker configuration in capabilities.yaml, line 2, column 1: not strict valid YAML/JSON",
-        ),
-        (
-            "capabilities.yaml",
-            format!("{MISSPELLED}: 1\nagents: {{{MISSPELLED}: {{}}}}\n"),
-            json!({MISSPELLED: 1, "agents": {MISSPELLED: {}}}),
-            "an entry under agents is set in broker.yaml, capabilities.yaml; a key dekopon doesn't know is set in broker.yaml, capabilities.yaml",
-        ),
-        (
-            "capabilities.yaml",
-            format!("agents: {{{MISSPELLED}: {{secrets: {{}}}}}}\n"),
-            json!({}),
-            "agents.<id>.secrets is retired",
-        ),
-        (
-            "notes.txt",
-            String::new(),
-            json!({}),
-            "unrecognised entries",
-        ),
+    for refused in [
+        RefusedFolder {
+            name: "capabilities.yaml",
+            contents: format!("hostLimits: {{{MISSPELLED}: 1}}"),
+            beside_telemetry: json!({}),
+            expected: "broker configuration in capabilities.yaml, under hostLimits: a key dekopon doesn't know",
+        },
+        RefusedFolder {
+            name: "capabilities.yaml",
+            contents: format!("agents: {{{MISSPELLED}: {{}}}}\n"),
+            beside_telemetry: json!({"agents": {MISSPELLED: {}}}),
+            expected: "an entry under agents is set in broker.yaml, capabilities.yaml",
+        },
+        RefusedFolder {
+            name: "capabilities.yaml",
+            contents: format!("agents: {{{MISSPELLED}: {{secrets: {{}}}}}}\n"),
+            beside_telemetry: json!({}),
+            expected: "agents.<id>.secrets is retired",
+        },
     ] {
         for logs_to_file in [false, true] {
-            let directory = private_directory();
-            let collector = collector();
-            let mut base = json!({
-                "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
-                "socketPath": directory.path().join("broker.sock"),
-                "telemetry": telemetry(&collector.url(), 10_000),
-            });
-            base.as_object_mut()
-                .unwrap()
-                .extend(beside_telemetry.as_object().unwrap().clone());
-            let folder = broker_folder(
-                directory.path(),
-                &[("broker.yaml", base.to_string()), (name, contents.clone())],
-            );
-            let log = directory.path().join("broker.log");
-            let mut command = broker();
-            command.arg("--config").arg(&folder);
-            if logs_to_file {
-                command.arg("--log-file").arg(&log);
-            }
-            let output = finished(&mut command);
-            let cause = if logs_to_file {
-                let logged = fs::read_to_string(&log).unwrap();
-                assert!(!logged.contains(MISSPELLED), "{logged}");
-                let cause = exit_cause(&logged);
-                assert_eq!(
-                    String::from_utf8_lossy(&output.stderr),
-                    format!("dekopon-brokerd: {cause}\n")
-                );
-                cause
-            } else {
-                assert_refused(&output)
-            };
-            assert_eq!(output.status.code(), Some(1));
-            assert!(cause.contains(expected), "{cause}");
-            assert!(!output_text(&output).contains(MISSPELLED));
+            let (collector, cause) = refused.start(logs_to_file);
             assert_collected(collector, &cause);
+        }
+    }
+}
+
+#[test]
+fn a_refused_folder_the_broker_cannot_account_for_reaches_no_collector() {
+    let newer = r#"{endpoint: "http://127.0.0.1:1", serviceName: broker-test}"#;
+    for refused in [
+        RefusedFolder {
+            name: "capabilities.yaml",
+            contents: format!("hostLimits: \"{MISSPELLED}\n"),
+            beside_telemetry: json!({}),
+            expected: "broker configuration in capabilities.yaml, line 2, column 1: not strict valid YAML/JSON",
+        },
+        RefusedFolder {
+            name: "capabilities.yaml",
+            contents: format!("{MISSPELLED}: 1\nagents: {{{MISSPELLED}: {{}}}}\n"),
+            beside_telemetry: json!({MISSPELLED: 1, "agents": {MISSPELLED: {}}}),
+            expected: "an entry under agents is set in broker.yaml, capabilities.yaml; a key dekopon doesn't know is set in broker.yaml, capabilities.yaml",
+        },
+        RefusedFolder {
+            name: "notes.txt",
+            contents: String::new(),
+            beside_telemetry: json!({}),
+            expected: "unrecognised entries",
+        },
+        RefusedFolder {
+            name: "telemetry.yaml",
+            contents: format!("telemetry: {newer}\nstrict: \"{MISSPELLED}\n"),
+            beside_telemetry: json!({}),
+            expected: "broker configuration in telemetry.yaml, line 3, column 1: not strict valid YAML/JSON",
+        },
+        RefusedFolder {
+            name: "telemetry.yml",
+            contents: format!("telemetry: {newer}\n"),
+            beside_telemetry: json!({}),
+            expected: "unrecognised entries",
+        },
+        RefusedFolder {
+            name: "telemetry.yaml",
+            contents: format!("{MISSPELLED}: {newer}\n"),
+            beside_telemetry: json!({}),
+            expected: "broker configuration in telemetry.yaml, at the top level: a key dekopon doesn't know",
+        },
+    ] {
+        for logs_to_file in [false, true] {
+            let (collector, cause) = refused.start(logs_to_file);
+            assert_eq!(collector.stop().len(), 0, "{cause}");
         }
     }
 }

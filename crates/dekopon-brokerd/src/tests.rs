@@ -3428,6 +3428,38 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
 }
 
 #[tokio::test]
+async fn a_refused_mounted_folder_finds_its_collector_past_what_the_server_ignores() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap().join("broker.d");
+    let generation = root.join("..initial");
+    fs::create_dir_all(&generation).unwrap();
+    symlink("..initial", root.join("..data")).unwrap();
+    for (name, body) in [
+        (
+            "host.yaml",
+            "telemetry: {endpoint: \"http://127.0.0.1:1\", serviceName: broker-test, exportTimeoutMs: 1000}\nhostLimits: {typo: 1}\n",
+        ),
+        ("grant.cedar", ""),
+        ("ignored.yml", "telemetry: {}\n"),
+    ] {
+        fs::write(generation.join(name), body).unwrap();
+        fs::set_permissions(generation.join(name), fs::Permissions::from_mode(0o444)).unwrap();
+        symlink(Path::new("..data").join(name), root.join(name)).unwrap();
+    }
+    READ_ONLY_MOUNT.set(Some(root.clone()));
+    let refused = config::load(&root, current_uid()).await.unwrap_err();
+    let telemetry = config::load_telemetry(&root, current_uid()).await.unwrap();
+    READ_ONLY_MOUNT.set(None);
+    assert!(
+        matches!(refused, config::ConfigError::Decode { .. }),
+        "{refused:?}"
+    );
+    assert!(telemetry.is_some());
+}
+
+#[tokio::test]
 async fn a_refused_live_edit_names_what_boot_names_and_the_old_settings_keep_serving() {
     use dekopon_broker_protocol::{Attestation, BrokerClient, FrameLimits};
     use tracing_subscriber::prelude::*;
