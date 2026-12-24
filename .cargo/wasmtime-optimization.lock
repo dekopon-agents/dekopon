@@ -1537,6 +1537,7 @@ dependencies = [
  "dekopon-concurrency",
  "dekopon-config",
  "dekopon-core",
+ "dekopon-gatewayd",
  "dekopon-http-host",
  "dekopon-model",
  "dekopon-model-auth",
@@ -1585,6 +1586,8 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "vt100",
+ "wasm-encoder 0.262.0",
+ "wasmtime",
  "wat",
 ]
 
