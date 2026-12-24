@@ -35,6 +35,7 @@ All notable changes to Dekopon are documented here. The format is based on
 - A sent file with a chat number is named after it on every chat service, such as `asset-1007.csv`, so two files sent in one chat no longer share a name.
 - The example in `wake --help` checks every 10 minutes, and the help says a chat may set a shortest interval.
 - A path with `*` that can't be read says file names aren't expanded, and, like `grep -r`, points to `rg` where the agent has it.
+- A job that reaches its token budget or step limit partway makes one last model call and answers with what it found and what is left, above the limit line, instead of sending only that line.
 
 ### Removed
 
@@ -57,6 +58,8 @@ All notable changes to Dekopon are documented here. The format is based on
 - A Slack question whose post Slack never confirmed keeps working buttons: the first press carries on the task instead of saying the question has lapsed.
 - A local socket client that closes its sending side still receives its answer.
 - The first check of a new watch, repeat or digest continues the turn's call numbers, so the audit no longer mixes its requests with another command's.
+- After a token budget stops a job without an answer, the agent's next turn is told that the last one stopped and why.
+- Mail to an agent that is no longer in the configuration is refused with "nobody reads mail at NAME", where the sender used to be told it was stored.
 
 ## [dekopon-chart-0.99.19] - 2026-12-24
 
