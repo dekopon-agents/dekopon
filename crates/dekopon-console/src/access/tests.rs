@@ -99,7 +99,7 @@ routes:
         CheckedRoutes::load(&gateway, None)
             .await
             .expect("gateway routes"),
-        dekopon_brokerd::check_access(&broker)
+        dekopon_brokerd::check_access(&broker, None)
             .await
             .expect("broker policy"),
     )

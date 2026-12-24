@@ -1500,8 +1500,11 @@ name = "dekopon-console"
 version = "0.131.0"
 dependencies = [
  "clap",
+ "dekopon-broker",
+ "dekopon-brokerd",
  "dekopon-config",
  "dekopon-core",
+ "dekopon-gatewayd",
  "dekopon-process",
  "dekopon-telemetry",
  "dekopon-test-support",
@@ -1512,6 +1515,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",

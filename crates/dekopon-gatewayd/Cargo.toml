@@ -11,7 +11,7 @@ documentation = "https://docs.rs/dekopon-gatewayd"
 readme = "README.md"
 keywords = ["agents", "daemon", "slack", "llm", "orchestration"]
 categories = ["command-line-utilities", "network-programming"]
-include = ["src/**", "examples/access/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
+include = ["src/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
 
 [features]
 fauxlack = []
@@ -103,7 +103,3 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
-
-[[example]]
-name = "access"
-test = true
