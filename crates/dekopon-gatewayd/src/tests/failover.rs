@@ -224,6 +224,88 @@ async fn failover_stops_on_client_and_policy_errors_and_reports_only_the_last_ca
     }
 }
 
+async fn assert_failed_renewal(token_base: &str, steps: Value, backup_calls: usize, reply: &str) {
+    let backup = spawn_http_mock(
+        |_, _| json!({"choices":[{"message":answer("done"),"finish_reason":"stop"}]}),
+    );
+    let directory = temporary();
+    let auth_file = directory.path().join("auth.json");
+    let mut config = settings(&backup.base);
+    config["models"][0] = json!({
+        "kind":"chatgptSubscription", "name":"first", "model":"first",
+        "authFile":auth_file, "timeoutMs":60_000
+    });
+    if steps.as_array().unwrap().len() == 1 {
+        config["routes"][0]["failoverSticky"] = Value::Null;
+    }
+    config["routes"][0]["failover"] = steps;
+    let models = ConfiguredModels::default();
+    let login = json!({
+        "version":1, "access":"synthetic", "refresh":"synthetic",
+        "expiresAt":0, "accountId":"synthetic"
+    });
+    models.insert_credential_for_test(
+        dekopon_model_auth::chatgpt::CredentialFile::from_document_at_local_endpoints(
+            &auth_file,
+            login.to_string().as_bytes(),
+            token_base,
+        )
+        .unwrap(),
+    );
+    let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let runner = runner_with(broker, Arc::new(models), 4);
+    let driver = Arc::new(RecordingDriver::default());
+    turn(
+        &runner,
+        &chain(config),
+        message("question"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), [reply]);
+    assert_eq!(backup.calls().len(), backup_calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_renewal_that_never_connects_goes_to_the_backup_model() {
+    let closed = "http://127.0.0.1:1";
+    let both = json!([{"model":"first"},{"model":"second"}]);
+    assert_failed_renewal(closed, both, 1, "done").await;
+    let alone = json!([{"model":"first"}]);
+    assert_failed_renewal(closed, alone, 0, session::MODEL_PROVIDER_REPLY).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_renewal_the_service_received_is_sent_once() {
+    let cut_short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_vec();
+    for (response, failover, backup_calls, reply) in [
+        (Vec::new(), true, 1, "done"),
+        (cut_short.clone(), true, 1, "done"),
+        (Vec::new(), false, 0, session::MODEL_PROVIDER_REPLY),
+        (cut_short, false, 0, session::MODEL_PROVIDER_REPLY),
+        (
+            response(401, json!({"error":"invalid_grant"})),
+            true,
+            0,
+            session::MODEL_AUTHENTICATION_REPLY,
+        ),
+    ] {
+        let renewals = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&renewals);
+        let base = serve_http(move |path, _, _| {
+            observed.lock().push(path.to_owned());
+            response.clone()
+        });
+        let steps = if failover {
+            json!([{"model":"first"},{"model":"second"}])
+        } else {
+            json!([{"model":"first"}])
+        };
+        assert_failed_renewal(&base, steps, backup_calls, reply).await;
+        assert_eq!(*renewals.lock(), ["/token"]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_route() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -711,8 +793,9 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
                         .inbound(
                             dekopon_agent::wake::WakeId(1),
                             "reminder".into(),
-                            "scheduled".into(),
+                            ("scheduled".into(), crate::wake::Owed::Turn),
                             crate::wake::WakeOrigin::Scheduled,
+                            crate::wake::WakeTurn::default(),
                         ),
                 ),
                 _ => None,

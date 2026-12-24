@@ -608,7 +608,7 @@ async fn handle(
             });
             let _entered = span.as_ref().map(tracing::Span::enter);
             match broker.session_surface(context, peer.attestor.as_ref(), attestation.as_ref()) {
-                Ok((capabilities, command_words, command_word_help, chat_memory)) => {
+                Ok((capabilities, command_words, command_word_help)) => {
                     if let (Some(_), Some(claim)) = (trace_parent, &attestation) {
                         tracing::info!(
                             event = "broker_capabilities_listed",
@@ -620,7 +620,7 @@ async fn handle(
                     }
                     let policy = attestation
                         .as_ref()
-                        .map(|_| broker.chat_memory().continuity_policy())
+                        .map(|_| broker.chat_memory().continuity_policy)
                         .unwrap_or_default();
                     let principal = attestation
                         .as_ref()
@@ -674,7 +674,6 @@ async fn handle(
                                 capabilities,
                                 command_words,
                                 command_word_help,
-                                chat_memory,
                                 principal,
                             )
                             .with_continuity_policy(policy)
@@ -814,6 +813,21 @@ async fn handle(
                 Err(error @ BrokerHostError::UnknownCommandWord { .. }) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(&mut stream, limits, RunOutcome::NotFound).await;
+                }
+                Err(error @ dekopon_broker_host::BrokerHostError::MemoryBudgetExhausted { .. }) => {
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
+                    return answer_run(
+                        &mut stream,
+                        limits,
+                        RunOutcome::Refused {
+                            error: dekopon_broker_protocol::ComponentFailure {
+                                code: "host-memory-budget".to_owned(),
+                                // The agent is shown the message and never the code.
+                                message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
+                            },
+                        },
+                    )
+                    .await;
                 }
                 Err(error) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
@@ -1007,27 +1021,6 @@ async fn handle(
                 .await
                 .map_err(ConnectionError::Write)?;
             return Err(ConnectionError::InvalidRequest);
-        }
-        BrokerRequest::RecordDeliveredTurn { attestation, turn } => {
-            if !claim_is_valid(Some(&attestation), Some(&turn.id)) || !turn.is_bounded() {
-                return refuse_invalid_claim(&mut stream, limits).await;
-            }
-            let span = tracing::info_span!(
-                "broker.invocation",
-                invocation = %turn.id,
-                trace = %turn.trace_parent.trace(),
-                subject = %attestation.subjects,
-                agent = %attestation.agent,
-            );
-            adopt_trace_parent(&span, turn.trace_parent);
-            match broker
-                .record_delivered_turn(context, peer.attestor.as_ref(), &attestation, turn, call)
-                .instrument(span)
-                .await
-            {
-                Ok(result) => ResponseEnvelope::invocation(result, vec![], vec![], vec![]),
-                Err(error) => return write_broker_failure(&mut stream, limits, error).await,
-            }
         }
         BrokerRequest::CarryWorkspace {
             attestation,
@@ -1328,7 +1321,6 @@ impl Upcaller<'_> {
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
@@ -1487,7 +1479,6 @@ impl ReceivedRequest {
                 None
             }
             BrokerRequest::Capabilities { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::WouldPass { .. }

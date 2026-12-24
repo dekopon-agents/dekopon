@@ -20,16 +20,12 @@ use clap::{CommandFactory as _, Parser, error::ErrorKind};
 use dekopon_config::load_discovered;
 use dekopon_core::{AgentId, Subject};
 use dekopon_process::ShellThreads;
-use dekopon_tui::OperatorProfile;
-use dekopon_tui::{
-    App, ConsoleOptions, ModelChoice,
-    session::{connect, resolve_console_credential},
-};
+use dekopon_tui::{App, ConsoleOptions, OperatorProfile, session::connect};
 use serde::Deserialize;
 use thiserror::Error;
 mod telemetry;
 
-/// Connection, identity, and model settings for the console.
+/// Connection and identity settings for the console.
 ///
 /// Every one of these has a resolved default except the subject, so `dekopon-console` with no flags
 /// is the ordinary invocation; each flag exists for the deployment that is not the local
@@ -111,44 +107,20 @@ struct Cli {
     )]
     profile: Option<String>,
 
-    /// Model override; otherwise profile model, then the console default.
-    #[arg(long, value_name = "MODEL")]
-    model: Option<String>,
-
     /// Optional OTLP YAML configuration; ignored by --idle.
     ///
     /// Without it, OTEL_EXPORTER_OTLP_ENDPOINT (when set) exports as dekopon-console over HTTP.
     #[arg(long, value_name = "PATH")]
     telemetry: Option<PathBuf>,
 
-    /// Idle container PID1: wait for termination; no catalog, broker or model setup.
+    /// Idle container PID1: wait for termination; no catalog or broker setup.
     ///
     /// Settings that read the environment are not in this list: a container sets them once for
     /// `kubectl exec` sessions, and PID1 inherits the same environment.
-    #[arg(long, conflicts_with_all = ["config", "socket", "agent", "profile", "profiles", "model", "endpoint", "api_key_env", "auth_file", "max_steps", "max_capability_calls", "smoke_conversation"])]
+    #[arg(long, conflicts_with_all = ["config", "socket", "agent", "profile", "profiles", "max_capability_calls", "smoke_conversation"])]
     idle: bool,
 
-    /// ChatGPT credential file.
-    ///
-    /// Defaults to the console's own `chatgpt-auth.console.json` rather than the file every other
-    /// surface resolves to, because the refresh token rotates and sharing it would invalidate the
-    /// gateway's copy. Passing this explicitly accepts whatever it points at.
-    #[arg(long, value_name = "PATH", conflicts_with = "endpoint")]
-    auth_file: Option<PathBuf>,
-
-    /// OpenAI-compatible endpoint to use instead of the ChatGPT subscription.
-    #[arg(long, value_name = "URL")]
-    endpoint: Option<String>,
-
-    /// Name of the environment variable holding the endpoint's bearer token.
-    #[arg(long, value_name = "NAME", requires = "endpoint")]
-    api_key_env: Option<String>,
-
-    /// Maximum model turns one session may take.
-    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..=64))]
-    max_steps: Option<u32>,
-
-    /// Capability invocations one session may drive in total.
+    /// Capability invocations one command may drive in total.
     #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..=256))]
     max_capability_calls: Option<u32>,
 
@@ -209,10 +181,6 @@ fn main() -> ExitCode {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the existing startup sequence validates CLI modes before creating any broker or model client"
-)]
 fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleError> {
     let document = match &cli.profiles {
         Some(path) => read_profiles(path)?,
@@ -299,65 +267,31 @@ fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleEr
     }
     let agents = catalog.agents().cloned().collect();
 
-    let (model, model_source) = dekopon_tui::session::selected_model(
-        cli.model.as_deref(),
-        initial.and_then(|p| p.model.as_deref()),
-    );
     let mut options = ConsoleOptions::new(
         subject.clone(),
-        model,
         ShellThreads::new(cli.shell_threads.get(), runtime.handle().clone()),
     );
-    options.model_source = model_source;
     options.scope = cli
         .smoke_conversation
         .then(dekopon_tui::session::smoke_claim);
     options.smoke_conversation = cli.smoke_conversation;
     options.profiles = document.profiles.clone();
-    options.skills = catalog
-        .agents()
-        .filter_map(|agent| {
-            let id = agent.metadata.name.parse::<AgentId>().ok()?;
-            Some((id.clone(), catalog.agent_skills(&id).to_vec()))
-        })
-        .collect();
     options.fixed_profile = cli.profile.clone();
     options.initial_agent = cli.agent.clone().or_else(|| {
         cli.profile
             .as_ref()
             .and_then(|_| initial.map(|p| p.agent.clone()))
     });
-    options.model_override = cli.model.clone();
     options.catalog = cli.config.clone();
     options.socket = cli.socket.clone();
     options.server_uid = cli.server_uid;
-    options.prompt_limits.max_steps = cli
-        .max_steps
-        .or_else(|| initial.and_then(|p| p.max_steps))
-        .unwrap_or(8);
-    options.prompt_limits.max_capability_calls = cli
+    options.calls_override = cli.max_capability_calls;
+    if let Some(calls) = cli
         .max_capability_calls
         .or_else(|| initial.and_then(|p| p.max_capability_calls))
-        .unwrap_or(16);
-    options.steps_override = cli.max_steps;
-    options.calls_override = cli.max_capability_calls;
-    options.model_choice = match &cli.endpoint {
-        Some(endpoint) => ModelChoice::OpenAiCompatible {
-            endpoint: endpoint.clone(),
-            api_key_env: cli.api_key_env.clone(),
-        },
-        None => ModelChoice::ChatGptSubscription {
-            auth_file: cli.auth_file.clone(),
-        },
-    };
-    let credential = match &options.model_choice {
-        ModelChoice::ChatGptSubscription { auth_file } => {
-            resolve_console_credential(auth_file.as_deref())?
-                .display()
-                .to_string()
-        }
-        ModelChoice::OpenAiCompatible { endpoint, .. } => endpoint.clone(),
-    };
+    {
+        options.shell_limits.max_capability_calls = calls;
+    }
 
     // The runtime comes up before the screen does, because connecting proves a broker is actually
     // answering and that refusal has to reach a plain terminal rather than a frame the operator
@@ -373,7 +307,6 @@ fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleEr
         agents,
         subject.to_string(),
         socket.path().display().to_string(),
-        credential,
     );
     if let Some(agent) = &options.initial_agent {
         app.selected_agent = app
@@ -388,8 +321,6 @@ fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleEr
         .as_ref()
         .map(|s| serde_json::to_string(s).expect("typed scope serializes"))
         .unwrap_or_else(|| "subject-only".into());
-    app.model = options.model.clone();
-    app.model_source = options.model_source;
     if cli.structured {
         runtime.block_on(dekopon_tui::structured::run(app, client, options))?;
     } else {
@@ -498,16 +429,11 @@ fn read_profiles(path: &Path) -> Result<ProfilesDocument, ConsoleError> {
             )));
         }
         if profile
-            .model
-            .as_ref()
-            .is_some_and(|model| model.trim().is_empty())
-            || profile.max_steps.is_some_and(|n| !(1..=64).contains(&n))
-            || profile
-                .max_capability_calls
-                .is_some_and(|n| !(1..=256).contains(&n))
+            .max_capability_calls
+            .is_some_and(|n| !(1..=256).contains(&n))
         {
             return Err(ConsoleError::Profile(format!(
-                "invalid model or bounds in profile {}",
+                "invalid bounds in profile {}",
                 profile.name
             )));
         }

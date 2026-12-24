@@ -1863,3 +1863,134 @@ async fn asset_ls_keeps_a_restored_filename_on_one_line_and_uses_the_turns_reade
         ]
     );
 }
+
+#[test]
+fn a_file_is_typed_by_its_bytes_before_its_name() {
+    for (name, head, mime) in [
+        ("diff.txt", &b"--- a\n+++ b\n"[..], "text/plain"),
+        ("main.ts", b"export {}", "text/plain"),
+        ("notes.md", b"# hi", "text/markdown"),
+        ("rows.csv", b"a,b", "text/csv"),
+        ("logo.svg", b"<svg/>", "image/svg+xml"),
+        ("Makefile", b"all:\n", "text/plain"),
+        ("lies.txt", b"\x89PNG\r\n\x1a\n", "image/png"),
+        ("lies.txt", b"\x00\x01", "application/octet-stream"),
+        ("clip.mp3", b"ID3\x04\x00", "audio/mpeg"),
+        (
+            "fix.diff",
+            "--- a\n+++ b\n+an em dash — here\n".as_bytes(),
+            "text/plain",
+        ),
+        ("job.py", b"print()", "text/plain"),
+        ("noise.bin", b"\x9c\xff\x13\xfe", "application/octet-stream"),
+        ("cut.txt", "é".as_bytes().split_at(1).0, "text/plain"),
+    ] {
+        assert_eq!(media_type(name, head), mime, "{name}");
+    }
+}
+
+fn register_slack(store: &AssetStore, access: &AssetAccess, name: &str, mime: &str) -> u64 {
+    store
+        .assets_for_access(
+            access,
+            vec![PendingAsset {
+                name: name.into(),
+                mime: mime.into(),
+                size: None,
+                source: Some(AssetSourceRef::Slack {
+                    file_id: "F0123".into(),
+                    url: "https://files.example.internal/file".into(),
+                }),
+            }],
+            Instant::now(),
+        )
+        .arrived[0]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_chat_gave_no_type_is_typed_by_its_first_download() {
+    for mime in [
+        "",
+        "application/octet-stream",
+        "Application/Octet-Stream; x=y",
+    ] {
+        let store = store(1024);
+        let access = access("untyped");
+        let read = register_slack(&store, &access, "notes.txt", mime);
+        let viewed = register_slack(&store, &access, "notes.txt", mime);
+        let gate = Gate::open("one — two".as_bytes());
+        let session = Arc::new(session(&store, &access, &gate));
+        let input = session.resolve_input(read).await.unwrap();
+        assert_eq!(input.row.content_type, "text/plain", "{mime}");
+        let viewer = Arc::clone(&session);
+        let shown = tokio::task::spawn_blocking(move || viewer.fetch(viewed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.mime, "text/plain", "{mime}");
+        assert_eq!(shown.data.read().unwrap(), "one — two".as_bytes());
+        assert_eq!(gate.fetches(), 2);
+        assert_eq!(
+            session.list(TextReader::AssetCat).collect::<Vec<_>>(),
+            [viewed, read].map(|id| format!("chat-asset:{id} — notes.txt (text/plain, 11 B)"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_the_chat_gave_no_type_can_be_heard() {
+    let store = store(1024);
+    let access = access("untyped-audio");
+    let id = register_slack(&store, &access, "clip.mp3", "application/octet-stream");
+    let gate = Gate::open(b"ID3\x04\x00");
+    let mut session = session(&store, &access, &gate);
+    session.native_inputs.listener = AudioFormats::ALL;
+    let heard = tokio::task::spawn_blocking(move || session.listen(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard.format, AudioFormat::Mp3);
+    assert_eq!(gate.fetches(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_file_and_a_type_the_chat_knows_keep_their_refusal() {
+    for (name, mime, bytes, fetches) in [
+        (
+            "noise.bin",
+            "application/octet-stream",
+            &b"\x9c\xff\x13\xfe"[..],
+            1,
+        ),
+        ("notes.txt", "application/zip", b"plain text", 0),
+    ] {
+        let store = store(1024);
+        let access = access("refused");
+        let id = register_slack(&store, &access, name, mime);
+        let gate = Gate::open(bytes);
+        let session = Arc::new(session(&store, &access, &gate));
+        let viewer = Arc::clone(&session);
+        let refusal = tokio::task::spawn_blocking(move || viewer.fetch(id).unwrap_err())
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal,
+            format!("chat-asset:{id} cannot be opened: not a type the gateway can show you.")
+        );
+        assert_eq!(gate.fetches(), fetches, "{name}");
+        let input = session.resolve_input(id).await.unwrap();
+        assert_eq!(input.row.content_type, mime);
+    }
+}
+
+#[tokio::test]
+async fn a_provider_output_keeps_the_type_it_declared() {
+    let store = store(1024);
+    let access = access("generated");
+    let session = session(&store, &access, &Gate::open(b""));
+    let (fd, mut metadata) = received(b"plain text", AssetEncoding::Identity);
+    metadata.content_type = "application/octet-stream".into();
+    let id = session.register(fd, &metadata, "file.make", "one").unwrap();
+    let input = session.resolve_input(id).await.unwrap();
+    assert_eq!(input.row.content_type, "application/octet-stream");
+}

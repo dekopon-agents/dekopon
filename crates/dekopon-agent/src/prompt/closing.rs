@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, ops::ControlFlow, sync::Arc};
+use std::{collections::VecDeque, ops::ControlFlow, sync::Arc, time::Duration};
 
 use dekopon_model::{
     TurnEvent,
@@ -12,9 +12,10 @@ use dekopon_model_token_governor::{MeterKind, Refusal, Retry, Tokens};
 use serde_json::json;
 
 use super::{
-    CapturedTurn, DECLINE_REPLY_TOOL_NAME, DeclineOffer, Item, Mutex, PromptError, PromptOutcome,
-    QueuedSteers, RecordingRuntime, ReplyDisposition, ReviewProgress, SCRIPT_TOOL_NAME,
-    SessionInputs, answer, decline, exchanges, limits, run_prompt_session, script_call,
+    CancellationProbe, CapturedTurn, DECLINE_REPLY_TOOL_NAME, DeclineOffer, Item, Mutex,
+    PromptError, PromptOutcome, QueuedSteers, RecordingRuntime, ReplyDisposition, ReviewProgress,
+    SCRIPT_TOOL_NAME, SessionInputs, answer, decline, exchanges, limits, run_prompt_session,
+    script_call,
 };
 
 use crate::prompt::Limit;
@@ -75,6 +76,23 @@ impl ChatModel for Model {
     }
 }
 
+const ALLOWED: Duration = Duration::from_secs(265);
+
+struct Clock<'a> {
+    runtime: &'a RecordingRuntime,
+    out_after: usize,
+}
+
+impl CancellationProbe for Clock<'_> {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    fn out_of_time(&self) -> Option<Duration> {
+        (self.runtime.scripts.lock().len() >= self.out_after).then_some(ALLOWED)
+    }
+}
+
 fn refusal() -> Refusal {
     Refusal {
         agent: "reviewer".parse().unwrap(),
@@ -108,27 +126,40 @@ fn run(
 }
 
 #[test]
-fn either_limit_reached_mid_job_makes_one_more_call_that_answers_with_the_findings() {
-    for (results, max_steps, limit, said) in [
+fn any_limit_reached_mid_job_makes_one_more_call_that_answers_with_the_findings() {
+    for (results, max_steps, out_after, limit, said) in [
         (
             vec![work("one"), work("two"), refused(), Ok(answer("found it"))],
             8,
+            usize::MAX,
             Limit::Tokens(refusal()),
             "your token budget",
         ),
         (
             vec![work("one"), work("two"), Ok(answer("found it"))],
             2,
+            usize::MAX,
             Limit::Steps { maximum: 2 },
             "the limit of 2 steps",
+        ),
+        (
+            vec![work("one"), work("two"), Ok(answer("found it"))],
+            8,
+            2,
+            Limit::Time { allowed: ALLOWED },
+            "your time limit of 265 seconds",
         ),
     ] {
         let model = Model::new(results);
         let runtime = RecordingRuntime::new(1);
+        let clock = Clock {
+            runtime: &runtime,
+            out_after,
+        };
         let (result, captured) = run(
             &model,
             &runtime,
-            SessionInputs::new("review", limits(max_steps, 8)),
+            SessionInputs::new("review", limits(max_steps, 8)).with_cancellation(&clock),
         );
         let outcome = result.unwrap();
         assert_eq!(outcome.answer, "found it");
@@ -189,6 +220,20 @@ fn a_refused_first_call_is_not_followed_by_another() {
 }
 
 #[test]
+fn a_session_already_out_of_time_still_gets_a_first_call() {
+    let model = Model::new([Ok(answer("hello"))]);
+    let runtime = RecordingRuntime::new(0);
+    let clock = Clock {
+        runtime: &runtime,
+        out_after: 0,
+    };
+    let inputs = SessionInputs::new("review", limits(8, 8)).with_cancellation(&clock);
+    let (result, _) = run(&model, &runtime, inputs);
+    assert_eq!(result.unwrap().limit, None);
+    assert_eq!(model.closing_note(), "review");
+}
+
+#[test]
 fn a_command_in_the_last_reply_does_not_run_and_its_text_is_kept() {
     let asks = AssistantTurn::new(
         Some("half done".to_owned()),
@@ -225,6 +270,20 @@ fn a_last_call_that_brings_no_answer_ends_as_the_limit_without_another_call() {
         let runtime = RecordingRuntime::new(1);
         let (result, _) = run(&model, &runtime, SessionInputs::new("review", limits(1, 8)));
         assert!(matches!(result, Err(PromptError::MaxSteps { maximum: 1 })));
+        assert_eq!((model.requests(), runtime.scripts.lock().len()), (2, 1));
+
+        let model = Model::new([work("one"), ending()]);
+        let runtime = RecordingRuntime::new(1);
+        let clock = Clock {
+            runtime: &runtime,
+            out_after: 1,
+        };
+        let inputs = SessionInputs::new("review", limits(8, 8)).with_cancellation(&clock);
+        let (result, _) = run(&model, &runtime, inputs);
+        assert!(matches!(
+            result,
+            Err(PromptError::OutOfTime { allowed: ALLOWED })
+        ));
         assert_eq!((model.requests(), runtime.scripts.lock().len()), (2, 1));
     }
 }

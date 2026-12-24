@@ -9,7 +9,10 @@ use super::{
 };
 use crate::{
     ShellRuntime,
-    wake::{WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{
+        CancelledWake, ListedWake, WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest,
+        WakeSummary,
+    },
 };
 
 #[derive(Default)]
@@ -82,14 +85,15 @@ impl WakeRegistrar for Chat {
     }
 
     fn list(&self) -> WakeList {
-        WakeList::AllChats(self.pending.lock().iter().cloned().collect())
+        let pending = self.pending.lock();
+        WakeList::AllChats(pending.iter().cloned().map(ListedWake::Ahead).collect())
     }
 
-    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
+    fn cancel(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal> {
         let mut pending = self.pending.lock();
         if pending.as_ref().is_some_and(|wake| wake.id == id) {
             *pending = None;
-            Ok(())
+            Ok(CancelledWake::BeforeItsTurn)
         } else {
             Err(WakeRefusal::NotFound)
         }
@@ -142,7 +146,7 @@ fn asking_stops_even_a_nested_script_but_sibling_calls_finish_before_the_turn_en
             2
         );
         assert_eq!(
-            runtime.invoker.questions.take().unwrap().choices,
+            runtime.invoker.questions.take().unwrap().question.choices,
             ["Text", "JSON", "CSV", "XML"]
         );
     }
@@ -273,7 +277,7 @@ fn a_second_question_cannot_replace_the_first() {
     assert_eq!(duplicate.exit_code, dekopon_process::ExitCode::SYNTAX);
     assert!(duplicate.output.contains("a question is already pending"));
     assert_eq!(
-        runtime.invoker.questions.take().unwrap().choices,
+        runtime.invoker.questions.take().unwrap().question.choices,
         ["November", "December so far"]
     );
 }

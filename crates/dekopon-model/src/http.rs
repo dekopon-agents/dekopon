@@ -229,7 +229,8 @@ impl InferenceHttp {
                     | InferenceError::Attachment(_)
                     | InferenceError::InvalidRequest(_)
                     | InferenceError::DeadlineExceeded
-                    | InferenceError::OverBudget(_) => {
+                    | InferenceError::OverBudget(_)
+                    | InferenceError::Unsaved(_) => {
                         span.record("otel.status_code", "error");
                         None
                     }

@@ -289,7 +289,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
                 matches!(&inbound.reply, ReplyTarget::Slack { thread_ts: Some(root), .. } if root == "1700000000.000001")
             );
             let mut broker = dekopon_test_support::BrokerFixture::answering(fixture.directory.path(), [
-                ResponseEnvelope::chat_capabilities(vec![capability("dekopon-provider-follow.stay")], vec!["follow".into()], BTreeMap::new(), None, Some("poster".parse().unwrap()))
+                ResponseEnvelope::chat_capabilities(vec![capability("dekopon-provider-follow.stay")], vec!["follow".into()], BTreeMap::new(), Some("poster".parse().unwrap()))
                     .with_space(mapped.then(|| vec!["dekopon-provider-follow.stay".parse().unwrap()])),
                 ResponseEnvelope::command_run(serde_json::from_value(json!({"outcome":"proposed", "capability":"dekopon-provider-follow.stay", "input":{}})).unwrap()),
                 ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),

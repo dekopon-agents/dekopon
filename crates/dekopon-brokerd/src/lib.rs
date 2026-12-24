@@ -60,8 +60,8 @@ use thiserror::Error;
 pub use config::{
     AgentBindingConfig, AssetsConfig, BrokerChanges, BrokerdConfig, CONFIG_API_VERSION,
     ConfigApiVersion, ConfigError, HostLimitsConfig, ManagedProviderSetConfig, PeerIdentity,
-    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredCredentialKey, ServerLimitsConfig,
-    StorageConfig, TelemetryConfig,
+    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredKey, RetiredRemedy,
+    ServerLimitsConfig, StorageConfig, TelemetryConfig,
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
@@ -357,7 +357,6 @@ pub struct CheckReport {
     pub warnings: Vec<StartupWarning>,
     pub policy_digest: Option<String>,
     pub identity_digest: Option<String>,
-    pub continuity: Option<dekopon_broker::ContinuityReport>,
     pub access: Option<AccessComparison>,
     pub credential_access: Option<CredentialAccess>,
     private_sources: Vec<PathBuf>,
@@ -1130,13 +1129,27 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         (Err(_), Some(_)) => report.skipped(Stage::Workflows),
         (Ok(_) | Err(_), None) => {}
     }
-    report.problems.extend(
-        report
-            .credential_access
-            .iter()
-            .flat_map(|access| access.warnings.iter().cloned())
-            .map(BrokerdError::CredentialAccess),
-    );
+    let found = report
+        .credential_access
+        .iter()
+        .flat_map(|access| access.warnings.iter().cloned())
+        .collect::<Vec<_>>();
+    for warning in found {
+        match warning {
+            CredentialWarning::Refused { .. } => {
+                report
+                    .warnings
+                    .push(StartupWarning::RefusedCommand(warning));
+            }
+            CredentialWarning::Unlisted { .. }
+            | CredentialWarning::Unbound { .. }
+            | CredentialWarning::UnknownAgent { .. } => {
+                report
+                    .problems
+                    .push(BrokerdError::CredentialAccess(warning));
+            }
+        }
+    }
     match prepared {
         Ok(ready) if report.problems.is_empty() => {
             let digest = match digest {
@@ -1918,16 +1931,7 @@ async fn prepare(
                 BrokerdError::Broker(error)
             }]
         })?;
-    let broker = match config.chat_memory {
-        Some(memory) => broker
-            .with_chat_memory(memory)
-            .map_err(|error| vec![BrokerdError::Broker(error)])?,
-        None => broker,
-    };
-    report.continuity = broker
-        .continuity_report()
-        .filter(|_| !secrets_unchecked)
-        .cloned();
+    let broker = broker.with_chat_memory(config.chat_memory);
     let mut identities = BTreeMap::new();
     for identity in config.identities {
         identities.insert(
@@ -2089,6 +2093,8 @@ pub enum StartupWarning {
     SecretRequired { policy: String, secret: String },
     #[error("{0}")]
     SecretLint(String),
+    #[error("{0}")]
+    RefusedCommand(CredentialWarning),
     #[error("no identities; boot requires them, from a fragment or the chart's peers.yaml")]
     IdentitiesRequired,
     #[error("{stage} not checked: a stage it needs failed")]
@@ -2138,6 +2144,11 @@ impl StartupWarning {
             Self::SecretLint(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "secret-lint" },
+                "{warning}"
+            ),
+            Self::RefusedCommand(warning) => dekopon_core::warn_event!(
+                target: "dekopon_brokerd::audit",
+                { audit.event = "config.startup.warning", reason = warning.reason() },
                 "{warning}"
             ),
             Self::ScopeKinds { .. } => dekopon_core::warn_event!(
@@ -2204,10 +2215,9 @@ fn validate_capability_responses(
         capabilities,
         command_words,
         command_word_help,
-        broker.chat_memory_ceiling(),
         broker.principal_ceiling(),
     )
-    .with_continuity_policy(broker.chat_memory().continuity_policy())
+    .with_continuity_policy(broker.chat_memory().continuity_policy)
     .with_github_login(
         github_logins
             .values()
@@ -2377,48 +2387,19 @@ impl BrokerdError {
 
 #[must_use]
 pub fn policy_cause(error: &PolicyBuildError) -> String {
-    let cause = match error {
-        PolicyBuildError::Parse { offsets, .. } if !offsets.is_empty() => {
-            let offsets = offsets
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!("policy source could not be parsed (byte offsets {offsets})");
-        }
-        PolicyBuildError::Parse { .. } => "policy source could not be parsed",
-        PolicyBuildError::Schema { .. } => "policy schema could not be generated",
-        PolicyBuildError::Validation { .. } => "policy set failed strict validation",
-        PolicyBuildError::InvalidRequestShapes { .. } => "invalid request policy shape",
-        PolicyBuildError::UnknownPrincipal { .. } => "policy names an undeclared principal",
-        PolicyBuildError::MalformedPrincipal { .. } => "policy names a malformed principal",
-        PolicyBuildError::UnknownSecret { .. } => "policy names an undeclared secret",
-        PolicyBuildError::MalformedSecret { .. } => "policy names a malformed secret DRN",
-        PolicyBuildError::UnknownGroup { .. } => "policy names a group with no principal members",
-        PolicyBuildError::MalformedGroup { .. } => "policy names a malformed group",
-        PolicyBuildError::UnknownProvider { .. } => "policy names an undeclared provider",
-        PolicyBuildError::UnknownAction { .. } => "policy names an undeclared action",
-        PolicyBuildError::NonCanonicalDrn { .. } => "policy compares a non-canonical DRN",
-        PolicyBuildError::NonCanonicalPattern { .. } => "policy uses a non-canonical DRN pattern",
-        PolicyBuildError::NonCanonicalSecret { .. } => "policy names a non-canonical secret",
-        PolicyBuildError::IdFormSubject { .. } => {
-            "policy compares context.subject with the id form"
-        }
-        PolicyBuildError::ReservedPolicyId { .. } => "policy identifier uses a reserved prefix",
-        PolicyBuildError::UnknownEntityType { .. } => "policy names an unknown entity type",
-        PolicyBuildError::InvalidPolicyId { .. } => "policy has an invalid @id annotation",
-        PolicyBuildError::MissingPolicyId { .. } => "policy is missing an @id annotation",
-        PolicyBuildError::DuplicatePolicyId { .. } => "policy identifier is duplicated",
-        PolicyBuildError::WorldConflicts { .. } => {
-            "policy world has conflicting actions or capabilities"
-        }
-        PolicyBuildError::Entities { .. } => "policy entity store could not be built",
-        PolicyBuildError::Digest { .. } => "policy could not be canonicalized",
-        PolicyBuildError::PolicyTooLarge { .. }
-        | PolicyBuildError::TooManyPolicies { .. }
-        | PolicyBuildError::TemplateUnsupported => return error.to_string(),
+    // Cedar's parse messages quote the policy text, so a parse failure shows only positions.
+    let PolicyBuildError::Parse { offsets, .. } = error else {
+        return error_chain(error);
     };
-    cause.to_owned()
+    if offsets.is_empty() {
+        return "policy source could not be parsed".to_owned();
+    }
+    let offsets = offsets
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("policy source could not be parsed (byte offsets {offsets})")
 }
 
 fn reload_entries(problem: &BrokerdError) -> Vec<String> {
@@ -2436,6 +2417,8 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
         problems.iter().map(ToString::to_string).collect()
     } else if let BrokerdError::Policy { source, .. } = problem {
         vec![policy_cause(source)]
+    } else if let BrokerdError::Broker(_) = problem {
+        vec![error_chain(problem)]
     } else if let BrokerdError::Config(error) = problem {
         vec![format!("{problem}: {error}")]
     } else if let BrokerdError::Secrets(error) = problem {
@@ -2457,6 +2440,8 @@ fn render_errors(problems: &[BrokerdError]) -> String {
 mod control_reload_tests;
 #[cfg(test)]
 mod credential_tests;
+#[cfg(test)]
+mod login_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]

@@ -424,7 +424,7 @@ async fn who_answers_only_a_live_call_and_never_guesses() {
         None,
     );
     let tree = fixture.tree(std::time::Duration::from_secs(5));
-    let parent = fixture.register(&claim, &tree, None);
+    let parent = fixture.register(&claim, &tree);
     let live = Scope {
         provider: Some("mail".parse().unwrap()),
         ..crate::children::tests::scope_of(&claim, "alice", &parent.invocation)

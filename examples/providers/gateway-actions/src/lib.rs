@@ -11,10 +11,13 @@ struct GatewayActions;
 #[derive(Parser)]
 #[command(
     name = "chat-progress",
-    about = "Send a short note to the current chat"
+    about = "Send a short note to the current chat",
+    after_help = "Checklist: a note that starts with plan: shows a checklist, so people watching a long task see where it is. A short task doesn't need one.\n  chat-progress 'plan: Read | Compare | Write'  # start the first item, with your own titles\n  chat-progress 'plan: 2'  # the first is finished, start the second\n  chat-progress 'plan: 3'\n  chat-progress 'plan: done'  # only after finishing the last item\nUse a few items, not one per command, and go in order, one number at a time.\nKeep the whole note under 100 characters. A longer one is cut, and its last items are lost.\nGive the full answer separately, never as an item.\nWhere a live card lists your bash calls, they go under the item you are on.\nWhere the chat has no checklist, the plan shows as a plain note."
 )]
 struct ProgressArgs {
+    /// What you are doing now, in a few words. People in the chat see it while you work.
     text: String,
+    /// Seconds you expect this to take, 1 to 3600
     #[arg(long, value_parser = dekopon_provider_sdk::clap::value_parser!(u32).range(1..=3600))]
     eta: Option<u32>,
 }
@@ -216,5 +219,29 @@ mod tests {
             command::<GatewayActions>(&["--post".into(), "hello".into()], false),
             CommandRunOutcome::Rendered { status: 2, .. }
         ));
+    }
+
+    #[test]
+    fn the_help_page_explains_the_note_the_eta_and_the_checklist_within_its_bound() {
+        let CommandRunOutcome::Rendered {
+            stdout, status: 0, ..
+        } = command::<GatewayActions>(&["--help".into()], false)
+        else {
+            panic!("help prints a page")
+        };
+        assert!(stdout.len() < 2_048, "{} bytes", stdout.len());
+        for said in [
+            "What you are doing now",
+            "Seconds you expect this to take, 1 to 3600",
+            "people watching a long task see where it is",
+            "A short task doesn't need one",
+            "chat-progress 'plan: Read | Compare | Write'",
+            "chat-progress 'plan: 2'",
+            "chat-progress 'plan: done'",
+            "under 100 characters",
+            "Where the chat has no checklist, the plan shows as a plain note.",
+        ] {
+            assert_eq!(stdout.matches(said).count(), 1, "{said}:\n{stdout}");
+        }
     }
 }

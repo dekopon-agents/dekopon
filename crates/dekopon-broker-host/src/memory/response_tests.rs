@@ -116,7 +116,6 @@ impl Host {
                     None,
                     Default::default(),
                     None,
-                    None,
                     inputs,
                     None,
                 )
@@ -402,7 +401,6 @@ async fn a_signed_download_answer_that_does_not_fit_ends_the_call() {
                 &constraints,
                 Some(credential),
                 Default::default(),
-                None,
                 None,
                 discarded(),
                 Some(dekopon_http_host::asset::AssetDirectory::new(

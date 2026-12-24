@@ -211,7 +211,12 @@ pub(crate) struct MockServer {
 
 impl MockServer {
     pub(crate) fn start(responses: Vec<MockResponse>) -> Self {
+        Self::start_at("127.0.0.1:0", responses)
+    }
+
+    pub(crate) fn start_at(address: &str, responses: Vec<MockResponse>) -> Self {
         Self::start_with(
+            address,
             "http",
             responses
                 .into_iter()
@@ -222,6 +227,7 @@ impl MockServer {
 
     pub(crate) fn start_tls(responses: Vec<(MockResponse, Arc<rustls::ServerConfig>)>) -> Self {
         Self::start_with(
+            "127.0.0.1:0",
             "https",
             responses
                 .into_iter()
@@ -231,10 +237,11 @@ impl MockServer {
     }
 
     fn start_with(
+        address: &str,
         scheme: &'static str,
         responses: Vec<(MockResponse, Option<Arc<rustls::ServerConfig>>)>,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock endpoint");
+        let listener = TcpListener::bind(address).expect("bind mock endpoint");
         let address = listener
             .local_addr()
             .expect("mock endpoint address")

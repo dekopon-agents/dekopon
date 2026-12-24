@@ -29,6 +29,11 @@ impl fmt::Display for EventMessage {
 }
 
 #[macro_export]
+macro_rules! info_event {
+    ($($event:tt)+) => { $crate::__event!(INFO, $($event)+) };
+}
+
+#[macro_export]
 macro_rules! warn_event {
     ($($event:tt)+) => { $crate::__event!(WARN, $($event)+) };
 }

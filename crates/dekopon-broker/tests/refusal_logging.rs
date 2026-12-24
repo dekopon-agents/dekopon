@@ -1,16 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation,
-    ConversationKind, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ChatScopeClaim,
+    ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation, ConversationKind,
+    IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
 use dekopon_core::{
     Actor, AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject, TransportId,
 };
-use dekopon_test_support::{CaptureLayer, provider_fixture};
+use dekopon_test_support::{CaptureLayer, Record, provider_fixture};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
@@ -63,7 +63,6 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
             .expect("valid capability fixture"),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider: "cli-probe"
                 .parse::<ProviderId>()
                 .expect("valid provider fixture"),
@@ -443,5 +442,114 @@ async fn omitted_namespaces_allow_the_unmapped_refusal_cause() {
     assert_eq!(
         serde_json::to_value(response).unwrap(),
         serde_json::to_value(expected).unwrap()
+    );
+}
+
+fn inspect(broker: &Broker, canonical: &str, agent_id: &str) {
+    broker
+        .session_surface(
+            &gateway(),
+            Some(&grant()),
+            Some(&chat_claim(canonical, agent_id)),
+        )
+        .expect_err("inspection is refused");
+}
+
+fn refusal_levels(captured: &CaptureLayer, canonical: &str) -> Vec<&'static str> {
+    captured
+        .events_where(
+            "dekopon_broker",
+            &[
+                ("event", "broker_capabilities_refused"),
+                ("subject", canonical),
+            ],
+        )
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Event { level, .. } => Some(level),
+            Record::Span { .. } => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unmapped_subject_warns_once_whichever_call_met_it() {
+    const SECOND: &str = "drn:slack:user:t0123abc:usecond";
+    let captured = CaptureLayer::workspace();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let broker = broker().await;
+
+    inspect(&broker, UNMAPPED_SUBJECT, "some-agent");
+    broker
+        .run_command(
+            &gateway(),
+            Some(&grant()),
+            Some(&chat_claim(UNMAPPED_SUBJECT, "some-agent")),
+            "probe",
+            &[],
+            false,
+        )
+        .await
+        .expect_err("the command is refused");
+    inspect(&broker, SECOND, "some-agent");
+    assert_eq!(
+        refusal_levels(&captured, UNMAPPED_SUBJECT),
+        ["WARN", "INFO"]
+    );
+    assert_eq!(refusal_levels(&captured, SECOND), ["WARN"]);
+
+    let refusals = captured.events_where(
+        "dekopon_broker",
+        &[
+            ("event", "broker_capabilities_refused"),
+            ("subject", UNMAPPED_SUBJECT),
+        ],
+    );
+    for (name, value) in [
+        ("error.type", "unmapped-subject"),
+        ("policy_ids", "[]"),
+        ("agent", "some-agent"),
+        ("via", "gateway"),
+    ] {
+        for refusal in &refusals {
+            assert_eq!(refusal.field(name), Some(value), "{name}");
+        }
+    }
+
+    for _ in 0..2 {
+        inspect(&broker, MAPPED_SUBJECT, "other-agent");
+    }
+    assert_eq!(refusal_levels(&captured, MAPPED_SUBJECT), ["WARN", "WARN"]);
+
+    let reloaded = self::broker().await;
+    inspect(&reloaded, UNMAPPED_SUBJECT, "some-agent");
+    assert_eq!(
+        refusal_levels(&captured, UNMAPPED_SUBJECT),
+        ["WARN", "INFO", "WARN"]
+    );
+}
+
+#[tokio::test]
+async fn a_full_set_of_unmapped_subjects_is_emptied_and_warns_again() {
+    let captured = CaptureLayer::workspace();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let broker = broker().await;
+
+    inspect(&broker, UNMAPPED_SUBJECT, "some-agent");
+    for other in 1..1024 {
+        inspect(
+            &broker,
+            &format!("drn:slack:user:t0123abc:uother{other}"),
+            "some-agent",
+        );
+    }
+    inspect(&broker, UNMAPPED_SUBJECT, "some-agent");
+    inspect(&broker, "drn:slack:user:t0123abc:uother1024", "some-agent");
+    inspect(&broker, UNMAPPED_SUBJECT, "some-agent");
+    assert_eq!(
+        refusal_levels(&captured, UNMAPPED_SUBJECT),
+        ["WARN", "INFO", "WARN"]
     );
 }
