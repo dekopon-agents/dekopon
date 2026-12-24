@@ -48,6 +48,7 @@ impl Logins {
             capabilities: ALL.iter().map(|id| id.parse().unwrap()).collect(),
             sink: SecretSinkKind::HttpBearer,
             basic_username: None,
+            header: None,
             allowed_hosts: vec![authority.to_owned()],
             allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
             allowed_paths: vec![HttpPathRule::SegmentPrefix {

@@ -111,6 +111,12 @@ pub(crate) enum AssetSourceRef {
     Telegram {
         file_id: String,
     },
+    Local {
+        // Registration moves this into the store: a copy left here would pin the file against
+        // eviction.
+        #[serde(skip)]
+        arriving: Option<DiskBlob>,
+    },
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -123,6 +129,18 @@ pub(crate) struct Derived {
 impl AssetSourceRef {
     fn refill(&self) -> storage::Refill {
         storage::Refill::of(self)
+    }
+
+    fn arriving(&mut self) -> Option<DiskBlob> {
+        match self {
+            Self::Local { arriving } => arriving.take(),
+            Self::Fauxlack { .. }
+            | Self::Generated { .. }
+            | Self::Slack { .. }
+            | Self::Discord { .. }
+            | Self::WhatsApp { .. }
+            | Self::Telegram { .. } => None,
+        }
     }
 }
 
@@ -151,6 +169,7 @@ impl fmt::Debug for AssetSourceRef {
                 .debug_struct("Telegram")
                 .field("file_id", file_id)
                 .finish(),
+            Self::Local { .. } => formatter.write_str("Local"),
         }
     }
 }
@@ -557,16 +576,24 @@ impl AssetStore {
                         .entry(state_key.clone())
                         .or_insert_with(|| ConversationAssets::new(access.weak_fence(), now));
                     entry.touched = now;
-                    for pending in arriving {
+                    for mut pending in arriving {
+                        let bytes = pending.source.as_mut().and_then(AssetSourceRef::arriving);
                         let asset = pending.registered(
                             access.allocate_id(&self.next_one_shot_id),
                             SystemTime::now(),
                         );
                         arrived.push(asset.id);
-                        entry.assets.push(Row {
-                            asset,
-                            state: Attachment::Registered,
-                        });
+                        let state = match bytes {
+                            None => Attachment::Registered,
+                            Some(bytes) => match retention
+                                .check_size(asset.id, bytes.len())
+                                .and_then(|()| retention.store(state_key, &asset, bytes))
+                            {
+                                Ok(digest) => Attachment::Resident(digest),
+                                Err(error) => retention.record_failure(state_key, &asset, error),
+                            },
+                        };
+                        entry.assets.push(Row { asset, state });
                     }
                 }
 
@@ -1112,7 +1139,8 @@ impl AssetRef {
                 | AssetSourceRef::Slack { .. }
                 | AssetSourceRef::Discord { .. }
                 | AssetSourceRef::WhatsApp { .. }
-                | AssetSourceRef::Telegram { .. },
+                | AssetSourceRef::Telegram { .. }
+                | AssetSourceRef::Local { .. },
             ) => true,
             Some(AssetSourceRef::Generated { .. }) | None => false,
         }
@@ -1179,7 +1207,8 @@ impl AssetRef {
                     | AssetSourceRef::Slack { .. }
                     | AssetSourceRef::Discord { .. }
                     | AssetSourceRef::WhatsApp { .. }
-                    | AssetSourceRef::Telegram { .. },
+                    | AssetSourceRef::Telegram { .. }
+                    | AssetSourceRef::Local { .. },
                 )
                 | None => "chat".to_owned(),
             },
@@ -1223,7 +1252,7 @@ impl Registered {
 
 const MAX_VIEWED_IMAGE_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
 
-fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
+pub(crate) fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
     let top = mime.split_once('/').map_or(mime, |(top, _)| top).trim();
     let gateway_media = match source {
         Some(AssetSourceRef::WhatsApp { .. } | AssetSourceRef::Telegram { .. }) => {
@@ -1233,7 +1262,8 @@ fn byte_limit(mime: &str, source: Option<&AssetSourceRef>) -> u64 {
             AssetSourceRef::Fauxlack { .. }
             | AssetSourceRef::Slack { .. }
             | AssetSourceRef::Discord { .. }
-            | AssetSourceRef::Generated { .. },
+            | AssetSourceRef::Generated { .. }
+            | AssetSourceRef::Local { .. },
         )
         | None => false,
     };

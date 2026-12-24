@@ -1557,6 +1557,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "mime",
+ "mime_guess",
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",
