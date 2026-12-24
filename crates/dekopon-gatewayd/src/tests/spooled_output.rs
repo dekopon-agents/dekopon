@@ -337,6 +337,7 @@ async fn recording_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         received,
     )
