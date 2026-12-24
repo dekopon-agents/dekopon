@@ -1440,10 +1440,7 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
         vec![
             (
                 "system",
-                concat!(
-                    "Answer in one short sentence. You have no authority of your own.\n\n",
-                    "[gateway: 4 steps, 4 capability calls and 30 minutes per message.]"
-                )
+                "Answer in one short sentence. You have no authority of your own."
             ),
             (
                 "user",
@@ -1516,11 +1513,7 @@ async fn a_thread_replays_attributed_history_across_two_principals() {
         vec![
             (
                 "system".to_owned(),
-                concat!(
-                    "Answer in one short sentence. You have no authority of your own.\n\n",
-                    "[gateway: 4 steps, 4 capability calls and 30 minutes per message.]"
-                )
-                .to_owned(),
+                "Answer in one short sentence. You have no authority of your own.".to_owned(),
             ),
             ("user".to_owned(), first_prompt),
             ("assistant".to_owned(), "Two things broke.".to_owned()),
