@@ -8,7 +8,7 @@ pub(crate) enum Footer {
     Custom(String),
 }
 
-const DISCORD_MARK: char = '\u{2063}';
+pub(super) const DISCORD_MARK: char = '\u{2063}';
 
 impl Footer {
     pub(crate) fn new(models: &[String], turns: u32, elapsed: Duration) -> Self {

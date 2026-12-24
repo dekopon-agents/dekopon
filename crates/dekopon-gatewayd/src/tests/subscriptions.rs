@@ -98,7 +98,6 @@ async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
             vec![capability("cli-probe.upper")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -127,6 +126,8 @@ pub(super) fn subscription_wake() -> InboundMessage {
         id: dekopon_agent::wake::WakeId(1),
         notice: "review".into(),
         origin: crate::wake::WakeOrigin::Subscription(subscription_target("acme/widget", 17)),
+        owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     message.thread_continuation = None;
     message
@@ -201,7 +202,6 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 Vec::new(),
                 Vec::new(),
                 BTreeMap::new(),
-                None,
                 Some("channel-space".parse().unwrap()),
             )),
             "gateway_session_rejected",
@@ -218,6 +218,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 socket_path: directory.path().join("absent.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             }
         };
         let models = ModelScript::new([]);

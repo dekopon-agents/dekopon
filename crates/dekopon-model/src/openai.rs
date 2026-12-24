@@ -162,7 +162,9 @@ impl OpenAiClient {
             )
             .header("content-type", JSON_CONTENT_TYPE)
             .body(reqwest::Body::wrap(
-                crate::body::SliceBody::new(&encoded).map_err(TransportFailure::Body)?,
+                crate::body::SliceBody::new(&encoded)
+                    .map_err(TransportFailure::Body)?
+                    .marking(&progress.request),
             ));
         if let Some(token) = &self.bearer_token {
             builder = builder.bearer_auth(token.expose());
@@ -314,13 +316,13 @@ pub(crate) fn complete_turn(
     AssistantTurn::new(content, calls, usage)
 }
 
-pub(crate) fn stream_failure(error: ChunkError, secrets: DiagnosticSecrets<'_>) -> InferenceError {
+pub(crate) fn stream_failure(error: ChunkError, secrets: DiagnosticSecrets<'_>) -> ProviderFailure {
     let mut failure = ProviderFailure::new(
         200,
         &secrets.sanitize(error.message.as_deref().unwrap_or("no message")),
     );
     failure.code = error.code.as_ref().map(|code| code.sanitized(secrets));
-    failure.into()
+    failure
 }
 
 fn record_model(id: Option<&str>, model: Option<&str>, secrets: DiagnosticSecrets<'_>) {
@@ -337,7 +339,7 @@ fn turn_from_response(
 ) -> Result<AssistantTurn, InferenceError> {
     record_model(response.id.as_deref(), response.model.as_deref(), secrets);
     if let Some(error) = response.error {
-        return Err(stream_failure(error, secrets));
+        return Err(stream_failure(error, secrets).into());
     }
     let choice = response
         .choices
@@ -866,6 +868,15 @@ pub(crate) fn has_output(value: &Value) -> bool {
     }
 }
 
+pub(crate) fn reasoned(details: &[Value]) -> bool {
+    details.iter().any(|detail| {
+        ["text", "summary"]
+            .into_iter()
+            .filter_map(|field| detail.get(field))
+            .any(has_output)
+    })
+}
+
 impl ChatStream {
     fn apply(
         &mut self,
@@ -885,7 +896,7 @@ impl ChatStream {
             }
         }
         if let Some(error) = chunk.error {
-            return Err(stream_failure(error, secrets));
+            return Err(stream_failure(error, secrets).into());
         }
         // Overwrite, not accumulate: some endpoints send one final usage chunk, others repeat a
         // running total each chunk.
@@ -907,17 +918,17 @@ impl ChatStream {
                 }
             }
             let calls = delta.tool_calls.unwrap_or_default();
-            if (!calls.is_empty()
-                || [
-                    delta.reasoning,
-                    delta.reasoning_content,
-                    delta.reasoning_details,
-                    delta.refusal,
-                ]
-                .iter()
-                .flatten()
-                .any(has_output))
-                && on_event(StreamEvent::NonText).is_break()
+            let details = delta.reasoning_details.filter(has_output);
+            let content = !calls.is_empty()
+                || details
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .is_some_and(|details| reasoned(details))
+                || [delta.reasoning, delta.reasoning_content, delta.refusal]
+                    .iter()
+                    .flatten()
+                    .any(has_output);
+            if (content || details.is_some()) && on_event(StreamEvent::non_text(content)).is_break()
             {
                 return Ok(ControlFlow::Break(()));
             }

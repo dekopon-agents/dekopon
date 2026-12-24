@@ -198,17 +198,13 @@ fn both_slack_manifests_request_canvas_read_and_follow_events_while_only_agent_e
 }
 
 #[test]
-fn whatsapp_example_uses_the_typed_default_media_collection_window() {
+fn whatsapp_example_strictly_decodes() {
     let config: GatewaydConfig =
         serde_yaml::from_str(include_str!("../../../../examples/whatsapp/gatewayd.yaml"))
             .expect("WhatsApp example strictly decodes");
     assert!(matches!(
         &config.transports[0],
-        dekopon_gatewayd::TransportConfig::WhatsappCloudApi {
-            debounce_ms: 5000,
-            debounce_max_wait_ms: 15000,
-            ..
-        }
+        dekopon_gatewayd::TransportConfig::WhatsappCloudApi { .. }
     ));
 }
 

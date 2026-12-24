@@ -250,9 +250,8 @@ impl CapabilityInvoker for Workspace {
 }
 
 fn run_in(workspace: &Workspace, script: &str) -> ScriptOutcome {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     Interpreter::new(Limits::default(), shell_threads()).run(script, workspace)
 }
 
@@ -362,6 +361,13 @@ fn an_attachment_operand_is_refused_without_a_call() {
     }
 }
 
+fn unread_status(command: &str) -> u8 {
+    match command {
+        "grep" => 2,
+        _ => 1,
+    }
+}
+
 #[test]
 fn without_the_fs_word_or_its_read_grant_the_error_says_so_and_nothing_is_called() {
     for (word, granted) in [(false, true), (true, false), (false, false)] {
@@ -379,7 +385,11 @@ fn without_the_fs_word_or_its_read_grant_the_error_says_so_and_nothing_is_called
                     "{name}: big.txt: no such buffer, nor a readable workspace file: this agent has no `fs.read`"
                 )
             );
-            assert_eq!(outcome.exit_code.get(), 1, "{command}: {outcome:?}");
+            assert_eq!(
+                outcome.exit_code.get(),
+                unread_status(name),
+                "{command}: {outcome:?}"
+            );
             assert_eq!(outcome.capability_calls, 0, "{command}: {outcome:?}");
             assert!(workspace.proposals.lock().is_empty(), "{command}");
         }
@@ -391,8 +401,8 @@ fn a_file_fs_cannot_read_fails_with_its_message_and_status_and_no_result() {
     for command in COMMANDS {
         let name = command.split(' ').next().unwrap();
         for (path, message, status) in [
-            ("gone.txt", "fs: gone.txt: not found", 1),
-            ("src", "fs: src: is a directory", 1),
+            ("gone.txt", "fs: gone.txt: not found", unread_status(name)),
+            ("src", "fs: src: is a directory", unread_status(name)),
             ("../up", "fs: ../up: leaves the workspace", 2),
             (
                 "denied.txt",
@@ -422,7 +432,11 @@ fn a_read_that_fails_part_way_yields_no_result_computed_from_the_part() {
             outcome.output,
             format!("{name}: fs: cut-off.txt: read failed at byte 8")
         );
-        assert_eq!(outcome.exit_code.get(), 1, "{command}: {outcome:?}");
+        assert_eq!(
+            outcome.exit_code.get(),
+            unread_status(name),
+            "{command}: {outcome:?}"
+        );
     }
     let (outcome, _) = run("cat cut-off.txt");
     assert_eq!(
@@ -450,7 +464,7 @@ fn head_reads_the_start_of_a_file_past_the_read_limit_and_tail_relays_the_limit(
 #[test]
 fn a_file_operand_neither_consumes_nor_forwards_the_pipe_before_it() {
     let (outcome, proposals) = run("echo piped | { wc -l unended.txt; cat; }");
-    assert_eq!(outcome.output, "2\npiped", "{outcome:?}");
+    assert_eq!(outcome.output, "1\npiped", "{outcome:?}");
     assert_eq!(proposals, [json!({"path": "unended.txt"})]);
 }
 
@@ -500,8 +514,10 @@ fn sipping_commands_print_what_gnu_prints_over_a_buffer_and_a_file() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     for (index, (command, input, expected, status)) in SIPS.iter().enumerate() {
         let file = format!("sip-{index}");
-        let want = format!("{}\n{status}", STANDARD.encode(expected));
-        let exit = "s=${PIPESTATUS[0]}; echo; echo $s";
+        let encoded = STANDARD.encode(expected);
+        let end = if expected.is_empty() { "" } else { "\n" };
+        let want = format!("{encoded}{end}{status}");
+        let exit = "echo ${PIPESTATUS[0]}";
         let (named, proposals) = run(&format!("{command} {file} | base64; {exit}"));
         assert_eq!(named.output, want, "{command} on a file");
         assert_eq!(proposals, [json!({"path": file})], "{command}");
@@ -566,6 +582,10 @@ const GREPS: &[(&str, &str, u8)] = &[
     ("grep -l hit one.rs none.rs two.rs", "one.rs\ntwo.rs", 0),
     ("grep -l hit one.rs", "one.rs", 0),
     ("grep -l hit none.rs", "", 1),
+    ("grep hit gone.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep -e hit gone.rs", "grep: fs: gone.rs: not found", 2),
+    ("grep -e 'hit 2' -e 'hit b' one.rs two.rs", "one.rs:hit 2\ntwo.rs:hit b", 0),
+    ("grep 'hit 2\\|b$' one.rs two.rs", "one.rs:hit 2\ntwo.rs:hit b", 0),
     ("grep -l hit gone.rs", "grep: fs: gone.rs: not found", 2),
     ("echo hit | grep -l hit", "(standard input)", 0),
     ("grep -lc hit one.rs two.rs", "one.rs\ntwo.rs", 0),
@@ -811,7 +831,11 @@ fn a_star_that_is_no_file_points_to_rg_only_where_rg_is_offered() {
                 };
                 let outcome = run_in(&workspace, &format!("{command} src/*.rs"));
                 assert_eq!(outcome.output, format!("{name}: {cause}; {pointer}"));
-                assert_eq!(outcome.exit_code.get(), 1, "{command}: {outcome:?}");
+                assert_eq!(
+                    outcome.exit_code.get(),
+                    unread_status(name),
+                    "{command}: {outcome:?}"
+                );
             }
         }
     }

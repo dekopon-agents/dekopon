@@ -111,9 +111,8 @@ fn peak_growth(collector: &str) -> (ScriptOutcome, usize) {
 
 #[test]
 fn collectors_charge_each_held_entry_for_its_bookkeeping() {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     let (streamed, _growth) = peak_growth("wc -c");
     assert_eq!(streamed.exit_code, ExitCode::SUCCESS, "{streamed:?}");
     assert_eq!(streamed.output, (2usize << LINES).to_string());

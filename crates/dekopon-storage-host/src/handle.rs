@@ -1,9 +1,9 @@
 use crate::{
-    StorageEvidence, StorageGrant, StorageHostError, StorageLimits,
-    key::{DOMAIN_OPERATION_EVIDENCE, commitment, logical_path_token},
+    StorageBounds, StorageEvidence, StorageGrant, StorageHostError, StorageLimits,
+    key::logical_path_token,
     layout::{ENTRY_CHARGE, EntryKind, Usage, scan_usage, usage_with_directory_entry},
     namespace::{Namespace, lease_error, logical_file},
-    quota::{QuotaLedger, Reservation},
+    quota::QuotaLedger,
 };
 use dekopon_capability::{StorageAccess, StorageInterface};
 use dekopon_concurrency::{FileLock, FileLockGuard};
@@ -15,8 +15,6 @@ use std::{
 };
 #[derive(Clone, Debug)]
 pub(crate) struct FileEntry {
-    pub(crate) data: Option<Vec<u8>>,
-    pub(crate) loaded: bool,
     exists: bool,
     size: u64,
     pub(crate) identity: u64,
@@ -34,23 +32,12 @@ impl FileEntry {
     pub(crate) fn present(&mut self, size: u64) {
         self.exists = true;
         self.size = size;
-        self.data = None;
-        self.loaded = false;
-    }
-
-    pub(crate) fn mirrored(&mut self, bytes: Vec<u8>) {
-        self.exists = true;
-        self.size = bytes.len() as u64;
-        self.data = Some(bytes);
-        self.loaded = true;
     }
 
     pub(crate) fn absent(&mut self) {
         self.exists = false;
         self.size = 0;
         self.identity = 0;
-        self.data = None;
-        self.loaded = true;
     }
 }
 
@@ -72,37 +59,24 @@ struct PlannedChange {
 #[derive(Debug)]
 pub(crate) struct PlannedMutation {
     changes: Vec<PlannedChange>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct OperationEvidence {
-    pub(crate) operations: u64,
-    pub(crate) syncs: u64,
-    pub(crate) quota_denials: u64,
-    pub(crate) read_bytes: u64,
-    pub(crate) write_bytes: u64,
+    usage: Usage,
+    counted_bytes: u64,
 }
 
 pub struct StorageHandle {
     pub(crate) interface: StorageInterface,
     pub(crate) access: StorageAccess,
     pub(crate) namespace: Namespace,
-    pub(crate) limits: crate::StorageLimits,
+    limits: StorageLimits,
+    pub(crate) bounds: StorageBounds,
     pub(crate) ledger: Arc<QuotaLedger>,
     pub(crate) entries: BTreeMap<String, FileEntry>,
     usage: Usage,
-    pub(crate) baseline_files: BTreeSet<String>,
     pub(crate) handles: BTreeMap<u64, HandleState>,
     pub(crate) pending_delete: BTreeSet<String>,
     pub(crate) next_handle: u64,
     pub(crate) next_file_identity: u64,
-    pub(crate) host_calls: u64,
-    pub(crate) read_bytes: u64,
-    native_loaded_bytes: u64,
-    pub(crate) write_bytes: u64,
-    pub(crate) entropy_bytes: u64,
-    pub(crate) evidence: OperationEvidence,
-    reservation: Option<Reservation>,
+    pub(crate) evidence: StorageEvidence,
     lease: Option<FileLockGuard>,
     finalized: bool,
     failed: bool,
@@ -118,47 +92,36 @@ impl std::fmt::Debug for StorageHandle {
 impl StorageHandle {
     pub(crate) fn begin(
         grant: StorageGrant,
+        limits: StorageLimits,
+        bounds: StorageBounds,
         ledger: Arc<QuotaLedger>,
         writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
     ) -> Result<Self, StorageHostError> {
         let crate::GrantTarget::Namespace(namespace) = grant.target else {
             return Err(StorageHostError::InvalidArgument);
         };
-        let (lease, usage, baseline_files) = Self::open_generation(&namespace, &grant.limits)
-            .map_err(|error| {
+        let (lease, usage) =
+            Self::open_generation(&namespace, &limits, bounds).map_err(|error| {
                 error.in_namespace(&namespace.base_token, Some(&namespace.generation_token))
             })?;
-        if baseline_files.len() as u64 > grant.limits.max_files_per_namespace {
+        if usage.bytes > limits.max_namespace_bytes {
             return Err(StorageHostError::QuotaExceeded);
         }
-        if usage.bytes > grant.limits.max_namespace_bytes {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        let reservation = ledger.begin(
-            format!("{}/{}", namespace.base_token, namespace.generation_token),
-            usage,
-        )?;
         Ok(Self {
             _writer_lock: writer_lock,
             interface: grant.interface,
             access: grant.access,
             namespace,
-            limits: grant.limits,
+            limits,
+            bounds,
             ledger,
             entries: BTreeMap::new(),
             usage,
-            baseline_files,
             handles: BTreeMap::new(),
             pending_delete: BTreeSet::new(),
             next_handle: 1,
             next_file_identity: 1,
-            host_calls: 0,
-            read_bytes: 0,
-            native_loaded_bytes: 0,
-            write_bytes: 0,
-            entropy_bytes: 0,
-            evidence: OperationEvidence::default(),
-            reservation: Some(reservation),
+            evidence: StorageEvidence::default(),
             lease: Some(lease),
             finalized: false,
             failed: false,
@@ -168,31 +131,24 @@ impl StorageHandle {
     fn open_generation(
         namespace: &Namespace,
         limits: &StorageLimits,
-    ) -> Result<(FileLockGuard, Usage, BTreeSet<String>), StorageHostError> {
+        bounds: StorageBounds,
+    ) -> Result<(FileLockGuard, Usage), StorageHostError> {
         // This is the one defined lock order: `Namespace::resolve` already holds the base lease
         // before the generation lease is taken here.
         let lease = namespace.directory.open_private("lease.lock", false)?;
-        let lease = FileLock::new(
-            "storage.generation_lease",
-            Duration::from_millis(limits.lock_timeout_ms),
-            None,
-        )
-        .acquire_blocking(lease, None)
-        .map_err(lease_error)?;
+        let lease = FileLock::new("storage.generation_lease", bounds.lock_timeout, None)
+            .acquire_blocking(lease, None)
+            .map_err(lease_error)?;
 
-        let usage = usage_with_directory_entry(scan_usage(
-            &namespace.directory,
-            limits.startup_max_entries,
-        )?)?;
+        let usage =
+            usage_with_directory_entry(scan_usage(&namespace.directory, limits.max_entries())?)?;
         let data = &namespace.data_directory;
-        let mut baseline_files = BTreeSet::new();
-        for token in data.entries_bounded(limits.max_files_per_namespace)? {
+        for token in data.entries_bounded(limits.max_entries())? {
             if logical_file(data, &token)?.len > limits.max_file_bytes {
                 return Err(StorageHostError::QuotaExceeded);
             }
-            baseline_files.insert(token);
         }
-        Ok((lease, usage, baseline_files))
+        Ok((lease, usage))
     }
 
     #[must_use]
@@ -212,34 +168,23 @@ impl StorageHandle {
         if self.failed {
             return Err(StorageHostError::Io);
         }
-        self.host_calls = self
-            .host_calls
-            .checked_add(1)
-            .ok_or(StorageHostError::Arithmetic)?;
         self.evidence.operations = self
             .evidence
             .operations
             .checked_add(1)
             .ok_or(StorageHostError::Arithmetic)?;
-        if self.host_calls > self.limits.max_host_calls_per_invocation {
-            return Err(StorageHostError::QuotaExceeded);
-        }
         Ok(())
     }
 
     pub(crate) fn charge_read(&mut self, bytes: u64) -> Result<(), StorageHostError> {
-        if bytes > self.limits.max_read_bytes_per_call {
+        if bytes > self.bounds.read_bytes_per_call {
             return Err(StorageHostError::QuotaExceeded);
         }
-        let total = self
+        self.evidence.read_bytes = self
+            .evidence
             .read_bytes
             .checked_add(bytes)
             .ok_or(StorageHostError::Arithmetic)?;
-        if total > self.limits.max_read_bytes_per_invocation {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        self.read_bytes = total;
-        self.evidence.read_bytes = total;
         Ok(())
     }
 
@@ -247,33 +192,14 @@ impl StorageHandle {
         if self.access != StorageAccess::ReadWrite {
             return Err(StorageHostError::PermissionDenied);
         }
-        if bytes > self.limits.max_write_bytes_per_call {
+        if bytes > self.bounds.write_bytes_per_call {
             return Err(StorageHostError::QuotaExceeded);
         }
-        let total = self
+        self.evidence.write_bytes = self
+            .evidence
             .write_bytes
             .checked_add(bytes)
             .ok_or(StorageHostError::Arithmetic)?;
-        if total > self.limits.max_write_bytes_per_invocation {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        self.write_bytes = total;
-        self.evidence.write_bytes = total;
-        Ok(())
-    }
-
-    pub(crate) fn charge_entropy(&mut self, bytes: u64) -> Result<(), StorageHostError> {
-        if bytes > self.limits.max_entropy_bytes_per_call {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        let total = self
-            .entropy_bytes
-            .checked_add(bytes)
-            .ok_or(StorageHostError::Arithmetic)?;
-        if total > self.limits.max_entropy_bytes_per_invocation {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        self.entropy_bytes = total;
         Ok(())
     }
 
@@ -336,8 +262,6 @@ impl StorageHandle {
             self.entries.insert(
                 token.clone(),
                 FileEntry {
-                    data: None,
-                    loaded: !exists,
                     exists,
                     size,
                     identity,
@@ -345,45 +269,6 @@ impl StorageHandle {
             );
         }
         Ok(token)
-    }
-
-    pub(crate) fn ensure_loaded(&mut self, name: &str) -> Result<String, StorageHostError> {
-        let token = self.ensure_entry(name)?;
-        self.load_token(&token)?;
-        Ok(token)
-    }
-
-    pub(crate) fn load_token(&mut self, token: &str) -> Result<(), StorageHostError> {
-        let entry = self
-            .entries
-            .get(token)
-            .ok_or(StorageHostError::corrupt("logical-entry"))?;
-        if entry.loaded {
-            return Ok(());
-        }
-        let loaded = self
-            .native_loaded_bytes
-            .checked_add(entry.size)
-            .ok_or(StorageHostError::Arithmetic)?;
-        if loaded > self.limits.max_read_bytes_per_invocation {
-            self.note_quota_denial();
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        let bytes = self
-            .namespace
-            .data_directory
-            .read_bounded(token, self.limits.max_file_bytes)?;
-        if bytes.len() as u64 != entry.size {
-            return Err(self
-                .namespace
-                .data_directory
-                .corrupt(token, "logical-size-race"));
-        }
-        let entry = self.entries.get_mut(token).expect("entry checked above");
-        entry.data = Some(bytes);
-        entry.loaded = true;
-        self.native_loaded_bytes = loaded;
-        Ok(())
     }
 
     pub(crate) fn allocate_file_identity(&mut self) -> Result<u64, StorageHostError> {
@@ -395,64 +280,42 @@ impl StorageHandle {
         Ok(identity)
     }
 
-    // Growth must be reserved before private data is touched, or concurrent root users could
+    // Growth must be counted before private data is touched, or concurrent root users could
     // overrun the accounted quota.
     pub(crate) fn reserve_candidate(
         &mut self,
         changes: &[(&str, Option<u64>)],
     ) -> Result<PlannedMutation, StorageHostError> {
-        let mut files = self.baseline_files.clone();
-        let mut growth = 0u64;
-        let mut entries = 0u64;
         let mut planned = Vec::with_capacity(changes.len());
-        for (token, length) in changes {
+        for (token, after) in changes {
+            if after.is_some_and(|length| length > self.limits.max_file_bytes) {
+                return Err(StorageHostError::QuotaExceeded);
+            }
             let before = self
                 .namespace
                 .data_directory
                 .metadata(token)?
                 .map(|metadata| metadata.len);
-            let after = match *length {
-                Some(length) => {
-                    if length > self.limits.max_file_bytes {
-                        return Err(StorageHostError::QuotaExceeded);
-                    }
-                    files.insert((*token).to_owned());
-                    let added = length.saturating_sub(before.unwrap_or(0));
-                    growth = growth
-                        .checked_add(added)
-                        .ok_or(StorageHostError::Arithmetic)?;
-                    if before.is_none() {
-                        entries += 1;
-                        growth = growth
-                            .checked_add(ENTRY_CHARGE)
-                            .ok_or(StorageHostError::Arithmetic)?;
-                    }
-                    Some(length)
-                }
-                None => {
-                    files.remove(*token);
-                    None
-                }
-            };
             planned.push(PlannedChange {
                 token: (*token).to_owned(),
                 before,
-                after,
+                after: *after,
             });
         }
-        if files.len() as u64 > self.limits.max_files_per_namespace {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        let result = self
-            .reservation
-            .as_mut()
-            .ok_or(StorageHostError::Io)?
-            .reserve_to(growth, entries);
-        if matches!(result, Err(StorageHostError::QuotaExceeded)) {
+        let usage = self.usage_after(planned.iter().map(|change| (change.before, change.after)))?;
+        let counted_bytes = usage.bytes.max(self.usage.bytes);
+        let grown = self
+            .ledger
+            .grow(counted_bytes, counted_bytes - self.usage.bytes);
+        if matches!(grown, Err(StorageHostError::QuotaExceeded)) {
             self.note_quota_denial();
         }
-        result?;
-        Ok(PlannedMutation { changes: planned })
+        grown?;
+        Ok(PlannedMutation {
+            changes: planned,
+            usage,
+            counted_bytes,
+        })
     }
 
     pub(crate) fn write_direct(
@@ -473,73 +336,6 @@ impl StorageHandle {
             None => directory.remove_file(token),
         };
         self.after_mutation(result, planned)
-    }
-
-    pub(crate) fn append_direct(
-        &mut self,
-        token: &str,
-        before: Option<u64>,
-        bytes: &[u8],
-        planned: PlannedMutation,
-    ) -> Result<(), StorageHostError> {
-        use std::os::unix::fs::FileExt as _;
-        let directory = &self.namespace.data_directory;
-        let result = (|| {
-            let file = directory.open_private(token, before.is_none())?;
-            file.write_all_at(bytes, before.unwrap_or(0))
-                .map_err(|source| directory.io_error(source))
-                .inspect_err(|_| {
-                    let rollback = match before {
-                        Some(length) => file
-                            .set_len(length)
-                            .map_err(|source| directory.io_error(source)),
-                        None => directory.remove_file(token),
-                    };
-                    if let Err(error) = rollback {
-                        dekopon_core::warn_event!(
-                            event: "storage_append_rollback",
-                            class: error.class(),
-                            error: &error
-                        );
-                    }
-                })
-        })();
-        self.after_mutation(result, planned)
-    }
-
-    pub(crate) fn replace_direct(
-        &mut self,
-        token: &str,
-        before: Option<u64>,
-        bytes: &[u8],
-        mut planned: PlannedMutation,
-    ) -> Result<(), StorageHostError> {
-        // A kill can leave the old file beside a whole temporary, and that root must still open
-        // within its limits; `planned` covers only the growth that outlives the rename.
-        let (peak_bytes, peak_entries) = match before {
-            Some(length) => (ENTRY_CHARGE + length.min(bytes.len() as u64), 1),
-            None => (0, 0),
-        };
-        let peak = self.ledger.reserve_root(peak_bytes, peak_entries);
-        if matches!(peak, Err(StorageHostError::QuotaExceeded)) {
-            self.note_quota_denial();
-        }
-        let peak = peak?;
-        let directory = &self.namespace.data_directory;
-        let temporary = directory.unique_temporary_name()?;
-        let result = directory.replace_unsynced(&temporary, token, bytes);
-        // A temporary that could not be removed still occupies the namespace, so it is observed
-        // with the target.
-        planned.changes.push(PlannedChange {
-            token: temporary,
-            before: None,
-            after: None,
-        });
-        let result = self.after_mutation(result, planned);
-        if self.reservation.is_none() {
-            peak.retain();
-        }
-        result
     }
 
     pub(crate) fn write_range(
@@ -580,53 +376,45 @@ impl StorageHandle {
         result: Result<(), StorageHostError>,
         planned: PlannedMutation,
     ) -> Result<(), StorageHostError> {
-        let accounting = if result.is_ok() {
-            self.account_planned(&planned)
-        } else {
-            self.account_observed(&planned)
+        let measured = match &result {
+            Ok(()) => Ok(planned.usage),
+            Err(_) => self
+                .observed_usage(&planned)
+                .inspect_err(StorageHostError::trace_io_failure),
         };
-        if accounting.is_err()
-            && let Some(reservation) = self.reservation.take()
-        {
-            reservation.retain_after_unknown();
-        }
-        let result = result.and(accounting);
+        // An unmeasured result leaves the planned growth counted, so the total is never too low.
+        let settled = measured.and_then(|usage| {
+            self.ledger.settle(planned.counted_bytes, usage.bytes)?;
+            self.usage = usage;
+            Ok(())
+        });
+        let result = result.and(settled);
         if result.is_err() {
             self.failed = true;
         }
         result
     }
 
-    fn account_planned(&mut self, planned: &PlannedMutation) -> Result<(), StorageHostError> {
-        let final_sizes = planned
-            .changes
-            .iter()
-            .map(|change| change.after)
-            .collect::<Vec<_>>();
-        self.account_final_sizes(planned, &final_sizes)
-    }
-
-    fn account_observed(&mut self, planned: &PlannedMutation) -> Result<(), StorageHostError> {
-        let mut final_sizes = Vec::with_capacity(planned.changes.len());
+    fn observed_usage(&self, planned: &PlannedMutation) -> Result<Usage, StorageHostError> {
+        let mut sizes = Vec::with_capacity(planned.changes.len());
         for change in &planned.changes {
-            final_sizes.push(
-                self.namespace
-                    .data_directory
-                    .metadata(&change.token)?
-                    .map(|metadata| metadata.len),
-            );
+            let after = self
+                .namespace
+                .data_directory
+                .metadata(&change.token)?
+                .map(|metadata| metadata.len);
+            sizes.push((change.before, after));
         }
-        self.account_final_sizes(planned, &final_sizes)
+        self.usage_after(sizes)
     }
 
-    fn account_final_sizes(
-        &mut self,
-        planned: &PlannedMutation,
-        final_sizes: &[Option<u64>],
-    ) -> Result<(), StorageHostError> {
+    fn usage_after(
+        &self,
+        sizes: impl IntoIterator<Item = (Option<u64>, Option<u64>)>,
+    ) -> Result<Usage, StorageHostError> {
         let mut usage = self.usage;
-        for (change, after) in planned.changes.iter().zip(final_sizes) {
-            match (change.before, *after) {
+        for sizes in sizes {
+            match sizes {
                 (None, None) => {}
                 (None, Some(length)) => {
                     usage.entries = usage
@@ -667,28 +455,14 @@ impl StorageHandle {
                 }
             }
         }
-        self.usage = usage;
-        for (change, after) in planned.changes.iter().zip(final_sizes) {
-            if after.is_some() {
-                self.baseline_files.insert(change.token.clone());
-            } else {
-                self.baseline_files.remove(&change.token);
-            }
-        }
-        self.reservation
-            .as_mut()
-            .ok_or(StorageHostError::Io)?
-            .observe_direct(usage)
+        Ok(usage)
     }
 
     pub fn abort(mut self) -> StorageEvidence {
         self.close_all_handles();
-        if let Some(reservation) = self.reservation.take() {
-            reservation.abort();
-        }
         self.finalized = true;
         self.lease.take();
-        self.make_evidence()
+        std::mem::take(&mut self.evidence)
     }
     pub fn finish_read(self) -> Result<StorageEvidence, StorageHostError> {
         if self.failed {
@@ -701,7 +475,7 @@ impl StorageHandle {
     }
     #[must_use]
     pub fn finalization_budget(&self) -> Duration {
-        Duration::from_millis(self.limits.finalization_budget_ms)
+        self.bounds.finalization_budget
     }
     pub fn commit(self) -> Result<StorageEvidence, StorageHostError> {
         self.finish_read()
@@ -719,28 +493,6 @@ impl StorageHandle {
             self.ledger.release_handle();
         }
     }
-
-    fn make_evidence(&self) -> StorageEvidence {
-        let operations = self.evidence.operations.to_be_bytes();
-        let syncs = self.evidence.syncs.to_be_bytes();
-        let denials = self.evidence.quota_denials.to_be_bytes();
-        StorageEvidence {
-            operations: self.evidence.operations,
-            syncs: self.evidence.syncs,
-            quota_denials: self.evidence.quota_denials,
-            read_bytes: self.evidence.read_bytes,
-            write_bytes: self.evidence.write_bytes,
-            evidence_commitment: commitment(
-                DOMAIN_OPERATION_EVIDENCE,
-                &[
-                    self.namespace.scope_commitment.as_bytes(),
-                    &operations,
-                    &syncs,
-                    &denials,
-                ],
-            ),
-        }
-    }
 }
 
 impl Drop for StorageHandle {
@@ -749,9 +501,6 @@ impl Drop for StorageHandle {
             return;
         }
         self.close_all_handles();
-        if let Some(reservation) = self.reservation.take() {
-            reservation.abort();
-        }
         self.lease.take();
         self.finalized = true;
     }
@@ -775,9 +524,9 @@ pub(crate) fn wall_ms() -> Result<u64, StorageHostError> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Durability, GrantContinuity, OpenOptions, StorageGrantRequest, StorageHandle, StorageHost,
+        Durability, OpenOptions, StorageGrantRequest, StorageHandle, StorageHost, StorageHostError,
         StorageLimits,
-        layout::{scan_usage, usage_with_directory_entry},
+        layout::{scan_root_usage, scan_usage, usage_with_directory_entry},
     };
     use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 
@@ -797,14 +546,12 @@ mod tests {
                 "storage-probe".parse().expect("provider"),
                 StorageInterface::DurableFiles,
                 StorageAccess::ReadWrite,
-                StorageScope::PrivateConversation,
+                StorageScope::SharedConversation,
                 "reviewer".parse().expect("agent"),
-                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                 "slack",
                 "scientist-slack",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                GrantContinuity::Relaxed,
             ))
             .expect("grant");
         host.begin(grant).expect("transaction")
@@ -918,7 +665,7 @@ mod tests {
         let walked = usage_with_directory_entry(
             scan_usage(
                 &transaction.namespace.directory,
-                transaction.limits.startup_max_entries,
+                transaction.limits.max_entries(),
             )
             .expect("ground truth"),
         )
@@ -931,6 +678,52 @@ mod tests {
 
         transaction.vfs_close(handles[0]).expect("close");
         transaction.commit().expect("finish");
+    }
+
+    #[test]
+    fn growth_whose_result_cannot_be_measured_stays_counted() {
+        const MAX: u64 = 1024 * 1024;
+        const GROWTH: u64 = 64 * 1024;
+        let (_temporary, host) = probe_host(StorageLimits {
+            max_root_bytes: MAX,
+            max_namespace_bytes: MAX,
+            max_file_bytes: MAX,
+            ..StorageLimits::default()
+        });
+        let mut writer = vfs_transaction(&host, "unknown-outcome");
+        let handle = writer
+            .vfs_open(
+                "main.db",
+                OpenOptions {
+                    write: true,
+                    create: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .expect("open");
+        let (used, _) = scan_root_usage(&host.inner.layout, MAX).expect("usage");
+        let token = writer.logical_token("main.db").expect("token");
+        let mut planned = writer
+            .reserve_candidate(&[(&token, Some(GROWTH))])
+            .expect("the growth fits");
+        "not/a/name".clone_into(&mut planned.changes[0].token);
+        assert!(matches!(
+            writer.after_mutation(Err(StorageHostError::Io), planned),
+            Err(StorageHostError::Io)
+        ));
+        assert!(matches!(writer.vfs_size(handle), Err(StorageHostError::Io)));
+        drop(writer);
+
+        let free = MAX - used.bytes - GROWTH;
+        assert!(matches!(
+            host.inner.ledger.grow(0, free + 1),
+            Err(StorageHostError::QuotaExceeded)
+        ));
+        host.inner
+            .ledger
+            .grow(0, free)
+            .expect("only the growth is held");
+        vfs_transaction(&host, "next").commit().expect("next visit");
     }
 
     #[test]

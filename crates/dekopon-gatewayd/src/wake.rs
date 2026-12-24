@@ -4,32 +4,36 @@ use std::{
 };
 
 use dekopon_agent::{
-    BrokerLeg, IdSequence, current_trace_parent,
+    BrokerLeg, BrokerLegError, IdSequence, current_trace_parent,
     prompt::ReviewProgress,
-    wake::{WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{CancelledWake, WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
 use dekopon_broker_protocol::{
-    Attestation, ChatScopeClaim, ChatTransportKind, Conversation, TraceParent, Trigger,
+    Attestation, ChatScopeClaim, ChatTransportKind, ClientError, Conversation,
+    ERROR_UNAUTHENTICATED, TraceParent, Trigger,
 };
 use dekopon_core::{AgentId, AttestedSubject, Subject, SubjectKind, TransportId};
 use dekopon_process::Limits as ShellLimits;
-use dekopon_process::{ExitCode, TreeContext};
-use dekopon_shell::{CapabilityInvoker, Interpreter, ProbeRun, ScriptOutcome};
+use dekopon_process::{CancelSignal, ExitCode, TreeContext};
+use dekopon_shell::{CapabilityInvoker, HostActionAnswer, Interpreter, ProbeRun, ScriptOutcome};
 
 use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
+    message_status::Tracking,
     routes::BoundRoute,
     session::TurnParticipation,
     store::{CheckOutput, CheckState, Durability},
-    transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
+    transport::{InboundMessage, LivenessTarget, MessageId, ReplyTarget, receive_span},
 };
 
 mod delivery;
 pub(crate) mod store;
 
+pub(crate) use crate::store::Owed;
 pub(crate) use delivery::{
-    Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, Replay, TickEnd, TickResult,
+    Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, JobReport, Replay, TickEnd,
+    TickResult, WakeTurn,
 };
 pub(crate) use store::{Fired, Resolved, Tick, WakeStore};
 
@@ -55,7 +59,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WakeOrigin {
     Scheduled,
-    Repeat,
+    Repeat(Option<CheckState>),
     Subscription(crate::pr_subscription::PullRequestLinkTarget),
     Digest(CheckState),
 }
@@ -64,14 +68,21 @@ impl WakeOrigin {
     pub(crate) const fn is_digest(&self) -> bool {
         match self {
             Self::Digest(_) => true,
-            Self::Scheduled | Self::Repeat | Self::Subscription(_) => false,
+            Self::Scheduled | Self::Repeat(_) | Self::Subscription(_) => false,
+        }
+    }
+
+    pub(crate) const fn repeats(&self) -> bool {
+        match self {
+            Self::Repeat(_) => true,
+            Self::Scheduled | Self::Subscription(_) | Self::Digest(_) => false,
         }
     }
 
     pub(crate) const fn admission_trigger(&self) -> Option<&'static str> {
         match self {
-            Self::Scheduled => None,
-            Self::Repeat => Some("repeat"),
+            Self::Scheduled | Self::Repeat(None | Some(CheckState::Failed)) => None,
+            Self::Repeat(Some(CheckState::Ready)) => Some("repeat"),
             Self::Subscription(_) => Some("pr-subscription"),
             Self::Digest(_) => Some("digest"),
         }
@@ -165,6 +176,7 @@ pub(crate) struct Anchor {
     durability: Durability,
     level: Option<dekopon_broker_protocol::ConversationLevel>,
     room: SlackRoom,
+    liveness: Option<LivenessTarget>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,13 +252,13 @@ impl Anchor {
         self.same_channel(other) && self.conversation.thread == other.conversation.thread
     }
     pub(crate) fn from_inbound(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
-        if matches!(
-            message.reply,
-            ReplyTarget::Local { .. } | ReplyTarget::Check
-        ) {
+        if message.reply == ReplyTarget::Check {
             return None;
         }
-        Self::for_job(message, route)
+        Some(Self {
+            liveness: None,
+            ..Self::for_job(message, route)?
+        })
     }
 
     pub(crate) fn for_job(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
@@ -259,13 +271,17 @@ impl Anchor {
             reply: message.reply.clone(),
             agent: route.agent.clone(),
             scheduled_in: current_trace_parent(),
-            durability: if route.stores_memory() {
+            // A local connection is gone after a restart, and so is what it was owed.
+            durability: if route.stores_memory()
+                && !matches!(message.reply, ReplyTarget::Local { .. })
+            {
                 Durability::Durable
             } else {
                 Durability::Memory
             },
             level: route.claim_level(),
             room: SlackRoom::of(message),
+            liveness: message.liveness.clone(),
         })
     }
 
@@ -294,6 +310,12 @@ impl Anchor {
         &self.transport
     }
 
+    pub(crate) fn is_stopped_by(&self, request: &crate::transport::CancelRequest) -> bool {
+        self.transport.as_str() == request.transport
+            && self.subject().canonical() == request.subject
+            && request.place.is(&self.conversation)
+    }
+
     pub(crate) fn claim(&self, trigger: Trigger) -> Attestation {
         Attestation::for_chat(
             self.subject.clone(),
@@ -317,44 +339,51 @@ impl Anchor {
         text: String,
         job: Option<TraceParent>,
     ) -> InboundMessage {
-        self.inbound_message(
+        let shown = text.clone();
+        let message = self.inbound_message(
             MessageId::Job {
                 origin: self.origin.clone(),
                 receipt: None,
                 id,
                 agent: self.agent.clone(),
+                ended: std::time::SystemTime::now(),
+                withdrawn: dekopon_process::CancelSignal::never(),
             },
             text,
             job,
-        )
+        );
+        self.in_its_chat(message, shown)
     }
 
     pub(crate) fn question_inbound(
         &self,
-        job: dekopon_process::JobId,
+        asker: dekopon_process::SubagentId,
         text: String,
         asked_in: Option<TraceParent>,
-        stopped: dekopon_process::CancelSignal,
+        ended: dekopon_process::CancelSignal,
     ) -> InboundMessage {
-        let mut message = self.inbound_message(
+        let shown = dekopon_agent::arrival::Speaker::Subagent(asker).render(&text);
+        let message = self.inbound_message(
             MessageId::Subagent {
                 origin: self.origin.clone(),
-                job,
+                asker,
                 agent: self.agent.clone(),
                 asked: std::time::SystemTime::now(),
-                stopped,
+                ended,
             },
             text,
             asked_in,
         );
-        let recorded = || {
-            let shown = dekopon_agent::arrival::Speaker::Subagent(job).render(&message.text);
-            Some(crate::transport::SlackRoomText::Authored(shown))
-        };
+        self.in_its_chat(message, shown)
+    }
+
+    fn in_its_chat(&self, mut message: InboundMessage, shown: String) -> InboundMessage {
+        message.liveness.clone_from(&self.liveness);
+        let recorded = Some(crate::transport::SlackRoomText::Authored(shown));
         (message.slack_private_follow, message.slack_room_text) = match self.room {
             SlackRoom::Outside => (false, None),
-            SlackRoom::Recorded => (false, recorded()),
-            SlackRoom::Followed => (true, recorded()),
+            SlackRoom::Recorded => (false, recorded),
+            SlackRoom::Followed => (true, recorded),
         };
         message
     }
@@ -363,11 +392,18 @@ impl Anchor {
         &self,
         id: WakeId,
         text: String,
-        notice: String,
+        (notice, owed): (String, Owed),
         origin: WakeOrigin,
+        turn: WakeTurn,
     ) -> InboundMessage {
         self.inbound_message(
-            MessageId::Wake { id, notice, origin },
+            MessageId::Wake {
+                id,
+                notice,
+                origin,
+                owed,
+                turn,
+            },
             text,
             self.scheduled_in,
         )
@@ -410,40 +446,68 @@ impl Anchor {
             liveness: None,
             receive_span: span,
             received_at: tokio::time::Instant::now(),
-            native_group: None,
-            constituents: Vec::new(),
+            arrival: None,
             earlier: Vec::new(),
             waiting: None,
-            tracking: Default::default(),
+            tracking: Tracking::owing(self.owe()),
         }
+    }
+
+    pub(crate) fn owe(&self) -> Option<crate::transport::local::Owed> {
+        self.reply.owe()
     }
 
     fn probe_leg(
         &self,
         broker: &ResolvedBroker,
         runtime: &tokio::runtime::Handle,
-    ) -> Option<BrokerLeg> {
-        let client = broker
-            .leg_client()
-            .inspect_err(|error| {
-                dekopon_core::warn_event!(
-                    event: "gateway_wake_probe_unavailable",
-                    class: "broker-client",
-                    error: error
-                );
-            })
-            .ok()?;
+        stopping: &CancelSignal,
+    ) -> Result<BrokerLeg, ProbeLegError> {
+        let client = broker.leg_client().map_err(|error| {
+            dekopon_core::warn_event!(
+                event: "gateway_wake_probe_unavailable",
+                class: "broker-client",
+                error: &error
+            );
+            ProbeLegError::Unavailable
+        })?;
         runtime
-            .block_on(BrokerLeg::connect(client, Some(self.claim(Trigger::Probe))))
-            .inspect_err(|error| {
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => None,
+                    leg = BrokerLeg::connect(client, Some(self.claim(Trigger::Probe))) => Some(leg),
+                }
+            })
+            .ok_or(ProbeLegError::Unavailable)?
+            .map(|leg| leg.with_cancel_signal(stopping.clone()))
+            .map_err(|error| {
                 dekopon_core::warn_event!(
                     event: "gateway_wake_probe_unavailable",
                     class: "broker-leg",
-                    error: error
+                    error: &error
                 );
+                match error {
+                    BrokerLegError::Client(ClientError::SessionRefused(_)) => {
+                        ProbeLegError::Refused
+                    }
+                    BrokerLegError::Client(ClientError::Remote { code, .. })
+                        if code == ERROR_UNAUTHENTICATED =>
+                    {
+                        ProbeLegError::Refused
+                    }
+                    BrokerLegError::Client(_) | BrokerLegError::DuplicateCapabilities { .. } => {
+                        ProbeLegError::Unavailable
+                    }
+                }
             })
-            .ok()
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeLegError {
+    Refused,
+    Unavailable,
 }
 
 #[derive(Clone, Debug)]
@@ -574,6 +638,7 @@ impl From<ScriptOutcome> for Verdict {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SessionWakes {
     anchor: Anchor,
     turn_received_at: std::time::Instant,
@@ -616,6 +681,20 @@ impl SessionWakes {
         }
     }
 
+    pub(crate) fn for_participant(
+        &self,
+        (anchor, turn_received_at): (Anchor, std::time::Instant),
+        space_access: bool,
+    ) -> Self {
+        Self {
+            anchor,
+            turn_received_at,
+            started: SystemTime::now(),
+            space_access,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn with_space_access(mut self, allowed: bool) -> Self {
         self.space_access = allowed;
         self
@@ -649,13 +728,13 @@ impl SessionWakes {
         tree: &TreeContext,
     ) -> Result<Probe, WakeRefusal> {
         let mut leg = anchor
-            .probe_leg(&self.broker, &self.runtime)
-            .ok_or(WakeRefusal::Unavailable)?
+            .probe_leg(&self.broker, &self.runtime, &CancelSignal::never())
+            .map_err(|error| match error {
+                ProbeLegError::Refused | ProbeLegError::Unavailable => WakeRefusal::Unavailable,
+            })?
             .with_identifiers(self.identifiers.clone());
         if let Some(invitation) = &self.invitation {
-            leg = leg
-                .with_cancel_signal(invitation.signal.clone())
-                .with_send_gate(invitation.gate.clone());
+            leg = leg.with_cancel_signal(invitation.signal.clone());
         }
         let run = self
             .job_control
@@ -740,9 +819,11 @@ impl WakeRegistrar for SessionWakes {
                 note,
                 script,
                 every_seconds,
+                from,
             } => {
                 self.store.check_repeat(&anchor, every_seconds)?;
-                self.check(&note, Duration::ZERO)?;
+                let first = from.map(|from| from.delay(now)).transpose()?;
+                self.check(&note, first.unwrap_or_default())?;
                 let probe = script
                     .map(|script| self.baseline(&anchor, script, Baseline::Recurring, tree))
                     .transpose()?;
@@ -753,10 +834,12 @@ impl WakeRegistrar for SessionWakes {
                     store::Schedule::Repeat {
                         probe,
                         every_seconds,
+                        first,
                     },
                 )?
             }
-            WakeRequest::Once { note, after } => {
+            WakeRequest::Once { note, when } => {
+                let after = when.delay(now)?;
                 self.check(&note, after)?;
                 self.store
                     .register(anchor, note, now, store::Schedule::Once { after })?
@@ -833,8 +916,8 @@ impl WakeRegistrar for SessionWakes {
         }
     }
 
-    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
-        self.store.cancel_for(
+    fn cancel(&self, id: WakeId) -> Result<CancelledWake, WakeRefusal> {
+        let cancelled = self.store.cancel_for(
             &self.anchor,
             self.space_access
                 .then(|| self.anchor.as_space())
@@ -843,8 +926,26 @@ impl WakeRegistrar for SessionWakes {
             id,
         )?;
         tracing::info!(event = "gateway_wake_cancelled", wake.id = %id, "gateway.wake.cancelled");
-        Ok(())
+        Ok(cancelled)
     }
+}
+
+pub(crate) fn record_skipped_tick(wake: WakeId, reason: &'static str, cause: &str) {
+    tracing::info!(
+        event = "gateway_wake_tick_skipped",
+        wake.id = %wake,
+        reason,
+        cause,
+        "gateway.wake.tick.skipped"
+    );
+}
+
+pub(crate) fn skipped_tick(store: &WakeStore, wake: WakeId, again: SystemTime) -> TickEnd {
+    let result = match store.put_back(wake, again) {
+        Ok(()) => TickResult::Skipped,
+        Err(crate::store::StoreFailed) => TickResult::Gone,
+    };
+    TickEnd { wake, result }
 }
 
 pub(crate) fn run_tick(
@@ -856,31 +957,45 @@ pub(crate) fn run_tick(
     job_control: Option<crate::jobs::JobContext>,
 ) -> TickEnd {
     let wake = tick.id();
+    let refused = |output: &str| Verdict::Failed {
+        exit: ExitCode::DENIED,
+        output: output.to_owned(),
+    };
+    let unauthorized = "[gateway: this watch is no longer authorized]";
     let verdict = match shell {
-        None => Verdict::Failed {
-            exit: ExitCode::DENIED,
-            output: "[gateway: no route answers this chat as its scheduled agent]".to_owned(),
-        },
-        Some(shell) => match tick.anchor().probe_leg(broker, runtime) {
-            Some(mut leg) => {
+        None => Ok(refused(
+            "[gateway: no route answers this chat as its scheduled agent]",
+        )),
+        Some(shell) => match tick.anchor().probe_leg(broker, runtime, store.stopping()) {
+            Ok(mut leg) => {
                 if let Some(jobs) = job_control {
                     leg = leg.with_job_control(Arc::new(jobs));
                 }
                 let authorization = "gateway-actions.check-watch";
-                if shell.authorize_host_action(&leg, authorization, serde_json::json!({})) {
-                    tick.run(&leg, &shell)
-                } else {
-                    Verdict::Failed {
-                        exit: ExitCode::DENIED,
-                        output: "[gateway: this watch is no longer authorized]".to_owned(),
-                    }
+                match shell.authorize_host_action(&leg, authorization, serde_json::json!({})) {
+                    HostActionAnswer::Allowed => Ok(tick.run(&leg, &shell)),
+                    HostActionAnswer::Denied => Ok(refused(unauthorized)),
+                    HostActionAnswer::Unanswered { cause } => Err(("unanswered", cause)),
                 }
             }
-            None => Verdict::Failed {
-                exit: ExitCode::DENIED,
-                output: "[gateway: the broker could not be reached to run the probe]".to_owned(),
-            },
+            Err(ProbeLegError::Refused) => Ok(refused(unauthorized)),
+            Err(ProbeLegError::Unavailable) => Err((
+                "broker-unavailable",
+                "the broker could not be reached".to_owned(),
+            )),
         },
+    };
+    // A cut script can still exit 0 or 1, so no verdict is trusted once the gateway is stopping.
+    if store.stopping().is_cancelled() {
+        record_skipped_tick(wake, "stopping", "the gateway is stopping");
+        return skipped_tick(store, wake, tick.due());
+    }
+    let verdict = match verdict {
+        Ok(verdict) => verdict,
+        Err((reason, cause)) => {
+            record_skipped_tick(wake, reason, &cause);
+            return skipped_tick(store, wake, SystemTime::now() + store.reoffer_after());
+        }
     };
     let failed = match verdict {
         Verdict::Failed { .. } => true,
@@ -920,6 +1035,10 @@ fn digest_text(text: &str, maximum: usize, marker: &str) -> String {
     }
     let end = escaped.floor_char_boundary(maximum.saturating_sub(marker.len()));
     format!("{}{marker}", &escaped[..end])
+}
+
+pub(crate) fn reminder_text(note: &str, reason: &str) -> String {
+    crate::transport::bound_outbound(&format!("Reminder: {note}\n\n{reason}"))
 }
 
 pub(crate) fn fired_text(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> String {

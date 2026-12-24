@@ -92,7 +92,6 @@ impl Check {
                 drop(stopped.await);
             },
             Duration::from_secs(5),
-            crate::collection::Collector::new(&[], 4),
         ));
         Self {
             transport,

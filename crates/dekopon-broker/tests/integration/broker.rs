@@ -5,10 +5,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use dekopon_broker::{
     AgentCredentials, AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext,
-    Broker, BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, InvocationRequest, Leniency, LoginFailure, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding, StartupWarning,
+    Broker, BrokerBuildError, BrokerError, BrokerLimits, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, InvocationRequest, Leniency, LoginFailure, PolicyEngine, PolicyWorld,
+    SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
@@ -168,7 +168,6 @@ pub(super) fn set_with_metadata(
 ) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: provider
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
@@ -514,9 +513,6 @@ async fn policy_authorizes_and_audits_no_payloads() {
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Succeeded
     );
-    assert_eq!(result.result.decision.decision_id, "allow-invoke-once");
-    assert_eq!(result.result.decision.policy_digest.len(), 64);
-    assert_eq!(result.result.evidence.len(), 1);
 
     let records = audit_records(&capture, ("invocation.id", "invoke-once"));
     assert_eq!(records.len(), 2);
@@ -578,7 +574,6 @@ async fn unmatched_identity_is_denied_before_provider_execution() {
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Denied
     );
-    assert_eq!(result.result.decision.decision_id, "deny-invoke-denied");
     assert_eq!(result.result.error.as_deref(), Some("policy-denied"));
     let records = audit_records(&capture, ("invocation.id", "invoke-denied"));
     assert_eq!(records.len(), 1);
@@ -1424,6 +1419,165 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
     server.join();
 }
 
+const MIB: usize = 1024 * 1024;
+
+async fn broker_with_total_memory(bytes: usize, authority: &str) -> Broker {
+    dekopon_broker_host::enable_test_component_memoization();
+    let limits = BrokerHostLimits {
+        max_memory_bytes: bytes,
+        max_http_response_bytes: 16 * MIB as u64,
+        ..BrokerHostLimits::default()
+    };
+    let options = dekopon_broker_host::BrokerHostOptions {
+        max_total_memory_bytes: Some(bytes),
+        ..Default::default()
+    };
+    let registry = BrokerProviderRegistry::load_with_options(
+        [provider_fixture("http-probe-provider.wasm")],
+        limits,
+        None,
+        &options,
+    )
+    .await
+    .expect("HTTP provider fixture loads");
+    let mut constraints = loopback_constraints(authority);
+    constraints.timeout_ms = 30_000;
+    let http = constraints.http.as_mut().expect("HTTP grant");
+    http.allowed_methods.push("POST".to_owned());
+    http.max_requests = 2;
+    http.max_response_bytes = 16 * MIB as u64;
+    TestBroker::new(
+        "broker-memory-budget",
+        registry,
+        http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
+        catalog([("http-probe.fetch", set("http-probe", constraints))]),
+    )
+    .build()
+    .expect("HTTP constraints match the provider and host ceilings")
+}
+
+async fn accept_request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, Vec<u8>) {
+    use tokio::io::AsyncReadExt as _;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"note-body") {
+            assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+        }
+        (stream, request)
+    })
+    .await
+    .expect("the call sends its request")
+}
+
+fn note(id: &str, method: &str, authority: &str) -> InvocationRequest {
+    request(
+        id,
+        "http-probe.fetch",
+        json!({
+            "uri": format!("http://{authority}/private-path?token=query-secret"),
+            "method": method,
+            "body": "note-body"
+        }),
+    )
+}
+
+fn ran_out_of_memory(result: &AssetInvocationResult) -> &str {
+    assert_eq!(result.result.error.as_deref(), Some("host-memory-budget"));
+    let detail = result.result.detail.as_ref().expect("what ran out");
+    assert_eq!(detail.code, "host-memory-budget");
+    &detail.message
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let broker = broker_with_total_memory(8 * MIB, &authority).await;
+    for (method, expected) in [
+        (
+            "POST",
+            format!(
+                "The broker ran out of memory for this call. The POST to {authority} was sent and \
+                 answered, so it may have gone through. Check before trying again."
+            ),
+        ),
+        (
+            "GET",
+            "The broker ran out of memory for this call.".to_owned(),
+        ),
+    ] {
+        let serve = async {
+            let (mut stream, request) = accept_request(&listener).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 12 * MIB);
+            stream.write_all(head.as_bytes()).await.unwrap();
+            // A refused call hangs up before the whole body is sent.
+            stream.write_all(&vec![b'x'; 12 * MIB]).await.ok();
+            request
+        };
+        let (result, sent) = tokio::join!(
+            invoke_as(
+                &broker,
+                "caller",
+                "provider-test",
+                note(
+                    &format!("invoke-{}", method.to_lowercase()),
+                    method,
+                    &authority,
+                ),
+            ),
+            serve
+        );
+        assert!(sent.starts_with(format!("{method} /private-path").as_bytes()));
+        assert_eq!(ran_out_of_memory(&result.unwrap()), expected);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the {method} is sent once"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let broker = broker_with_total_memory(3 * MIB, &authority).await;
+    let call = |id| {
+        invoke_as(
+            &broker,
+            "caller",
+            "provider-test",
+            note(id, "POST", &authority),
+        )
+    };
+    // Each running component holds over 1 MiB, so a third doesn't fit beside two waiting ones.
+    let third = async {
+        let held = [
+            accept_request(&listener).await,
+            accept_request(&listener).await,
+        ];
+        let refused = call("invoke-refused").await.unwrap();
+        drop(held);
+        refused
+    };
+    let (_, _, refused) = tokio::join!(call("invoke-first"), call("invoke-second"), third);
+    assert_eq!(
+        ran_out_of_memory(&refused),
+        "The broker ran out of memory for this call. This command sent no request itself."
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "the refused call reaches no server"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
     let registry = BrokerProviderRegistry::load(
@@ -1585,23 +1739,21 @@ async fn http_audit_contains_only_sanitized_call_metadata() {
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Succeeded
     );
-    assert_eq!(result.result.evidence.len(), 2);
-    assert!(
-        result
-            .result
-            .evidence
-            .iter()
-            .any(|item| item.kind == "http-calls")
-    );
     let wire = server.request();
     assert!(wire.ends_with(b"\r\n\r\nbody-secret"));
     server.join();
 
     let records = audit_records(&audit, ("invocation.id", "invoke-http"));
     assert_eq!(records.len(), 3);
+    assert_eq!(records[2].field("audit.event"), Some("broker.execution"));
+    let calls: serde_json::Value =
+        serde_json::from_str(records[2].field("http.calls").expect("http calls"))
+            .expect("http calls are JSON");
+    assert_eq!(calls.as_array().map(Vec::len), Some(1));
+    assert_eq!(calls[0]["method"], "POST");
+    assert_eq!(calls[0]["authority"], authority);
+    assert_eq!(calls[0]["status"], 200);
     let serialized = format!("{records:?}");
-    assert!(serialized.contains(&authority));
-    assert!(serialized.contains("POST"));
     for secret in [
         "private-path",
         "query-secret",
@@ -1887,14 +2039,6 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
                     "protocol: HTTP transport failed\n"
                 )),
                 "a typed provider failure carries the provider's own code and message on the wire"
-            );
-            assert!(
-                result
-                    .result
-                    .evidence
-                    .iter()
-                    .any(|evidence| evidence.kind == "http-calls"),
-                "a failure that dispatched HTTP must return http-call evidence"
             );
             assert_eq!(records.len(), 3);
             let execution = &records[2];
@@ -3251,10 +3395,6 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one peer exercises four refusal routes and mapped/unmapped subjects"
-)]
 async fn authenticated_console_cannot_attest_a_real_scope() {
     let (audit, _guard) = audit_capture();
     let broker = attested_broker(
@@ -3381,50 +3521,15 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
         .expect("unmapped denial is accounted");
     assert_eq!(unmapped_invoke.result.error, result.result.error);
 
-    let turn = dekopon_broker_protocol::DeliveredTurnRequest::new(
-        "console-real-record".parse().expect("id"),
-        TRACE_PARENT.parse().expect("trace"),
-        dekopon_broker_protocol::DeliveryIdentity::Local {
-            transport: "local-dev".parse().expect("transport"),
-            conversation: "placeholder".to_owned(),
-            boot_nonce: "0123456789abcdef0123456789abcdef".to_owned(),
-            connection: 1,
-            sequence: 1,
-        },
-        "synthetic".to_owned(),
-        dekopon_broker_protocol::DeliveredAnswer::accepted_by_transport("answer".to_owned()),
-    );
-    let unmapped_turn = turn.clone();
-    let result = broker
-        .record_delivered_turn(
-            &console,
-            Some(&grant),
-            &real.bound_to("console-real-record".parse().expect("id")),
-            turn,
-        )
-        .await
-        .expect("record refusal accounted");
-    let refused_record = result.outcome == dekopon_capability::InvocationOutcome::Denied
-        && result.error.as_deref() == Some(dekopon_broker::CONSOLE_REAL_SCOPE_REFUSAL);
-    let unmapped_record = broker
-        .record_delivered_turn(
-            &console,
-            Some(&grant),
-            &unknown.bound_to("console-real-record".parse().expect("id")),
-            unmapped_turn,
-        )
-        .await
-        .expect("unmapped record denial is accounted");
-    assert_eq!(unmapped_record.error, result.error);
     assert!(
-        refused_capabilities && refused_run_command && refused_invoke && refused_record,
-        "console boundary (capabilities, run-command, invoke, record): \
-         {refused_capabilities}, {refused_run_command}, {refused_invoke}, {refused_record}"
+        refused_capabilities && refused_run_command && refused_invoke,
+        "console boundary (capabilities, run-command, invoke): \
+         {refused_capabilities}, {refused_run_command}, {refused_invoke}"
     );
     let records = audit_records(&audit, ("authorized.by", "broker-console-attest"));
     assert_eq!(
         records.len(),
-        4,
+        2,
         "denials audit decisions but never execute"
     );
     for record in records {
@@ -3710,10 +3815,9 @@ async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
     )
     .await
     .expect("the allowed invocation is accounted");
-    assert_eq!(result.result.decision.decision_id, "allow-invoke-explained");
     assert_eq!(
-        result.result.decision.policy_digest,
-        digest["sha256:".len()..]
+        result.result.outcome,
+        dekopon_capability::InvocationOutcome::Succeeded
     );
     let result = invoke_as(
         &broker,
@@ -3728,12 +3832,8 @@ async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
     .await
     .expect("the denial is accounted");
     assert_eq!(
-        result.result.decision.decision_id,
-        "deny-invoke-unexplained"
-    );
-    assert_eq!(
-        result.result.decision.policy_digest,
-        digest["sha256:".len()..]
+        result.result.outcome,
+        dekopon_capability::InvocationOutcome::Denied
     );
 
     let explained = audit_records(&audit, ("invocation.id", "invoke-explained"));

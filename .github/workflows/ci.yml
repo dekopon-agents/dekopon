@@ -22,12 +22,9 @@ jobs:
     name: classify CI changes
     runs-on: ubuntu-24.04
     outputs:
-      run_expensive: ${{ steps.classify.outputs.run_expensive }}
       run_rust: ${{ steps.classify.outputs.run_rust }}
       run_otel: ${{ steps.classify.outputs.run_otel }}
-      run_package: ${{ steps.classify.outputs.run_package }}
-      run_dependencies: ${{ steps.classify.outputs.run_dependencies }}
-      run_release_metadata: ${{ steps.classify.outputs.run_release_metadata }}
+      run_build: ${{ steps.classify.outputs.run_build }}
       run_chart: ${{ steps.classify.outputs.run_chart }}
       run_docs: ${{ steps.classify.outputs.run_docs }}
     steps:
@@ -43,10 +40,8 @@ jobs:
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" \
-            | python3 .github/scripts/classify_ci_changes.py \
-                --github-output "$GITHUB_OUTPUT" \
-                --summary "$GITHUB_STEP_SUMMARY"
+          git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" >"$RUNNER_TEMP/changed-paths"
+          python3 .github/scripts/classify_ci_changes.py <"$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_OUTPUT"
 
   # Missing classifier output is not false, so classification failures fall back to full CI.
   quality_checks:
@@ -71,7 +66,6 @@ jobs:
         with:
           version: v0.17.0
       - name: Restore Cargo registry
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -170,28 +164,6 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps
-      - name: Record Rust cache evidence
-        id: evidence
-        if: &measure-caches always() && vars.RUST_CACHE_TELEMETRY == 'true'
-        continue-on-error: true
-        env:
-          WORK_RESULT: ${{ job.status }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          RESTORE_RESULT: ${{ steps.cargo-cache.outcome }}
-          CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
-          MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
-          PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-        run: python3 .github/scripts/cache_telemetry.py record
-      - &upload-cache-evidence
-        name: Upload Rust cache evidence
-        if: always() && steps.evidence.outputs.ready == 'true'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ runner.arch }}
-          path: ${{ runner.temp }}/rust-cache.json
-          retention-days: 7
-          if-no-files-found: ignore
 
   # rust-toolchain.toml pins the MSRV, so this one suite is both the test and the MSRV check.
   # One runner compiles it, three run its whole test programs, and `test (Rust)` reconciles them.
@@ -229,20 +201,18 @@ jobs:
           version: v0.17.0
       # Match the main-branch test-dependencies warmer; PRs never save target archives.
       - name: Restore Rust test dependencies
-        id: cargo-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: workspace-tests-v1
           cache-bin: "false"
           save-if: "false"
-      - name: Fetch exact JSONPlaceholder, memory-chat, gh, and follow test fixtures
+      - name: Fetch released provider fixtures and build the gateway's two
         run: ci/fetch-external-provider-components.sh examples/providers
       # Retain Cargo's harness: process-per-test nextest scheduling regressed these tests. Whole
       # programs keep their shared setup; the gateway harness runs here, in Cargo's own build tree.
       - name: Compile, inventory and package workspace tests
         id: plan
         env:
-          MEASURE_CACHE_PHASES: ${{ vars.RUST_CACHE_TELEMETRY }}
           DEKOPON_TEST_PROBE_WASM: ${{ github.workspace }}/examples/providers/cli-probe-provider.wasm
           DEKOPON_TEST_ASSET_WASM: ${{ github.workspace }}/examples/providers/http-probe-provider.wasm
         run: |
@@ -285,19 +255,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
-      - name: Record Rust cache evidence
-        id: evidence
-        if: *measure-caches
-        continue-on-error: true
-        env:
-          WORK_RESULT: ${{ job.status }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          RESTORE_RESULT: ${{ steps.cargo-cache.outcome }}
-          CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
-          COMPILE_SECONDS: ${{ steps.plan.outputs.compile_seconds }}
-          GATEWAY_SECONDS: ${{ steps.plan.outputs.gateway_seconds }}
-        run: python3 .github/scripts/cache_telemetry.py record
-      - *upload-cache-evidence
 
   # A re-run of failed jobs keeps the builder's attempt, so artifacts carry the builder's attempt.
   test_shard:
@@ -407,8 +364,8 @@ jobs:
           bash -c '[[ ${BASH_VERSINFO[0]} == 5 && ${BASH_VERSINFO[1]} == 2 ]]'
       - name: Install Rust
         run: rustup toolchain install
-      - name: Fetch exact JSONPlaceholder, memory-chat, gh, and follow test fixtures
-        run: ci/fetch-external-provider-components.sh examples/providers
+      - name: Fetch the JSONPlaceholder fixture, the only untracked one this test reads
+        run: ci/fetch-external-provider-components.sh examples/providers jsonplaceholder
       - name: Test broker-host component boundaries
         run: cargo test -p dekopon-broker-host --test host --all-features --locked
 
@@ -532,17 +489,17 @@ jobs:
   package:
     name: package crates
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_package != 'false' || needs.changes.outputs.run_release_metadata != 'false') }}
+    if: ${{ !cancelled() && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_build != 'false' || needs.changes.outputs.run_chart != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test CI path classification
         run: python3 .github/scripts/test_classify_ci_changes.py
-      - name: Test Rust cache reporting offline
-        run: python3 -B .github/scripts/test_cache_telemetry.py
       - name: Test changelog validation
         run: python3 .github/scripts/test_verify_changelog.py
+      - name: Test the optimized lock writer
+        run: python3 -B .github/scripts/test_optimized_lock.py
       - name: Test release prep
         run: |
           python3 -B .github/scripts/test_release_prep.py
@@ -556,14 +513,13 @@ jobs:
       - name: Test workspace test sharding
         run: python3 -B -m unittest discover -s scripts -p "test_*tests.py"
       - name: Check package shell scripts
-        if: ${{ needs.changes.outputs.run_package != 'false' }}
         run: shellcheck .github/scripts/prepare-package-cache.sh ci/stage-image-context.sh
       - name: Install Rust
         run: rustup toolchain install
       # Package verification recompiles unpacked sources under target/package, so its paths do not
       # match the main-workspace compiler cache. Avoid hashing thousands of guaranteed misses.
       - name: Restore Cargo registry
-        if: ${{ needs.changes.outputs.run_package != 'false' }}
+        if: ${{ needs.changes.outputs.run_build != 'false' }}
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -586,7 +542,7 @@ jobs:
       # Archive contents and metadata only. The test lane already builds these sources, so PRs skip
       # the cold verify rebuild; release.yml still verifies before publishing.
       - name: Package every publishable crate
-        if: ${{ needs.changes.outputs.run_package != 'false' }}
+        if: ${{ needs.changes.outputs.run_build != 'false' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -597,7 +553,7 @@ jobs:
           done
           cargo package --locked --no-verify "${args[@]}"
       - name: Test package-cache cleanup
-        if: ${{ needs.changes.outputs.run_package != 'false' }}
+        if: ${{ needs.changes.outputs.run_build != 'false' }}
         run: .github/scripts/prepare-package-cache.sh
 
   cli-smoke:
@@ -676,11 +632,20 @@ jobs:
           status=$?
           set -e
           test "$status" -eq 1
+      - name: Press a Slack question's buttons against both daemons
+        shell: bash
+        run: |
+          set -euo pipefail
+          ci/fetch-external-provider-components.sh examples/providers gateway-actions
+          python3 -m venv "$RUNNER_TEMP/slack-questions-venv"
+          python="$RUNNER_TEMP/slack-questions-venv/bin/python"
+          "$python" -m pip install --require-hashes --no-deps -r ci/slack-questions-requirements.txt
+          "$python" -B ci/test_slack_questions.py
 
   deny:
     name: dependency policy
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_dependencies != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.run_build != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -692,11 +657,18 @@ jobs:
           arguments: --all-features
       # cargo-deny matches no advisory to a git crate, so the forked Wasmtime is covered only while
       # it has the stock lock's version.
-      - name: Check that both locks name the same Wasmtime version
+      - name: Check that the Wasmtime fork fits Cargo.lock
         if: ${{ !cancelled() }}
-        env:
-          PYTHONPATH: .github/scripts
-        run: python3 -B -c 'import release_prep; release_prep.check_wasmtime_locks()'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          python3 -B .github/scripts/optimized_lock.py
+          cp .cargo/wasmtime-optimization.lock Cargo.lock
+          if ! cargo --config .cargo/wasmtime-optimization.toml tree --locked >/dev/null; then
+            echo "::error::Cargo refused Cargo.lock with the Wasmtime fork. If Wasmtime moved, move the fork too: rebase it onto the version in Cargo.lock and set its rev in .cargo/wasmtime-optimization.toml."
+            exit 1
+          fi
 
   chart:
     name: helm chart

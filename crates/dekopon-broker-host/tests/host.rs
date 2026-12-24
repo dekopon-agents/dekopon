@@ -20,12 +20,13 @@ use dekopon_broker_host::{
     PROVIDER_WIT, STORAGE_WIT, StorageRejection,
 };
 use dekopon_capability::{
-    AuthorizedInvocation, ExecutionConstraints, HttpConstraints, ProposedInvocation, StorageAccess,
-    StorageConstraints, StorageInterface, StorageScope, broker::AuthorizationGate,
+    AuthorizedInvocation, ConversationLevel, ExecutionConstraints, HttpConstraints,
+    ProposedInvocation, StorageAccess, StorageConstraints, StorageInterface, StorageIsolation,
+    StorageScope, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, TraceId};
 use dekopon_storage_host::{
-    GrantContinuity, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
+    StorageBounds, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
 };
 use dekopon_test_support::{LoopbackServer, provider_fixture, snapshot_tree};
 use serde_json::{Value, json};
@@ -134,11 +135,6 @@ fn authorized_for(
         .authorize(
             proposal,
             provider.parse().expect("valid provider fixture"),
-            "decision-test".to_owned(),
-            "broker-test"
-                .parse::<PrincipalId>()
-                .expect("valid principal fixture"),
-            "a".repeat(64),
             constraints,
         )
         .expect("test broker authorizes bounded fixture")
@@ -298,8 +294,8 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
                 None,
                 None,
                 dekopon_broker_host::HttpInvocation {
-                    slots: Default::default(),
                     authorizer: Some(Arc::clone(&authorizer)),
+                    ..Default::default()
                 },
                 Default::default(),
             )
@@ -1724,15 +1720,16 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
         .canonicalize()
         .expect("canonical directory");
     let root = directory.join("root");
-    let limits = StorageLimits {
-        lock_timeout_ms: 500,
-        ..StorageLimits::default()
+    let bounds = StorageBounds {
+        lock_timeout: std::time::Duration::from_millis(500),
+        ..StorageBounds::default()
     };
-    let storage = StorageHost::open(&root, limits).expect("storage host");
+    let storage = StorageHost::open_with_bounds(&root, StorageLimits::default(), bounds)
+        .expect("storage host");
     let held = storage
         .grant(probe_storage_grant(
             "lease-held",
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
         .expect("held grant");
 
@@ -1740,7 +1737,7 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     let mut competing = tokio::task::spawn_blocking(move || {
         competing_host.grant(probe_storage_grant(
             "lease-competing",
-            "drn:slack:user:t0123abc:uone",
+            "c0123abc:1712345678.000100",
         ))
     });
     tokio::time::timeout(
@@ -1754,12 +1751,12 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     let distinct = tokio::task::spawn_blocking(move || {
         distinct_host.grant(probe_storage_grant(
             "lease-distinct",
-            "drn:slack:user:t0123abc:utwo",
+            "c0123abc:1712345678.000200",
         ))
     });
     // Racing `distinct` against `competing` proves the invariant without an absolute wall-clock
     // cutoff that shrinks under CI scheduling noise; `competing` cannot hang past its own
-    // `lock_timeout_ms` deadline, so the race settles even if the invariant is broken. The 5 s
+    // `lock_timeout` deadline, so the race settles even if the invariant is broken. The 5 s
     // outer bound only guards against an unrelated deadlock.
     let distinct = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::select! {
@@ -1779,21 +1776,19 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 }
 
-fn probe_storage_grant(invocation: &str, subject: &str) -> StorageGrantRequest {
+fn probe_storage_grant(invocation: &str, conversation: &str) -> StorageGrantRequest {
     StorageGrantRequest::new(
         invocation.parse().expect("invocation"),
         "storage-probe.run".parse().expect("capability"),
         "storage-probe".parse().expect("provider"),
         StorageInterface::DurableFiles,
         StorageAccess::ReadWrite,
-        StorageScope::PrivateConversation,
+        StorageScope::SharedConversation,
         "provider-test".parse().expect("agent"),
-        subject.parse().expect("subject"),
         "slack",
         "probe-transport",
         "c0123abc",
-        "c0123abc:1712345678.000100",
-        GrantContinuity::Relaxed,
+        conversation,
     )
 }
 
@@ -1862,12 +1857,10 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
                     StorageAccess::ReadWrite,
                     StorageScope::Agent,
                     "provider-test".parse().expect("agent"),
-                    "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                     "slack",
                     "probe-transport",
                     "c0123abc",
                     "c0123abc:1712345678.000100",
-                    GrantContinuity::Relaxed,
                 )
                 .with_shared_namespace(granted.map(|name| name.parse().expect("namespace"))),
             )
@@ -1895,45 +1888,33 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
-    for (_index, mode, interface, access, max_calls, reason) in [
+    for (_index, mode, interface, access, reason) in [
         (
             0,
             "read-only-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadOnly,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Denied),
         ),
         (
             1,
             "wrong-interface-denial",
-            StorageInterface::Jsonl,
+            StorageInterface::Workspace,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
-            StorageRejection::Class(StorageFailureClass::Denied),
+            StorageRejection::Interface,
         ),
         (
             2,
             "quota-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Quota),
         ),
         (
             3,
-            "budget-denial",
-            StorageInterface::DurableFiles,
-            StorageAccess::ReadWrite,
-            1,
-            StorageRejection::Class(StorageFailureClass::Quota),
-        ),
-        (
-            4,
             "drop-after-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Quota),
         ),
     ] {
@@ -1943,14 +1924,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             .canonicalize()
             .expect("canonical storage directory");
         let root = directory.join("root");
-        let storage = StorageHost::open(
-            &root,
-            StorageLimits {
-                max_host_calls_per_invocation: max_calls,
-                ..StorageLimits::default()
-            },
-        )
-        .expect("storage host");
+        let storage = StorageHost::open(&root, StorageLimits::default()).expect("storage host");
         let registry = BrokerProviderRegistry::load_with_storage(
             [provider_fixture("storage-probe-provider.wasm")],
             BrokerHostLimits::default(),
@@ -1969,29 +1943,41 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
                 isolation: Default::default(),
                 interface,
                 access,
-                scope: StorageScope::PrivateConversation,
+                scope: StorageScope::SharedConversation,
                 retention: Default::default(),
                 namespace: None,
             }),
             secret_use: None,
         };
-        let grant = storage
-            .grant(StorageGrantRequest::new(
+        let request = || {
+            let request = StorageGrantRequest::new(
                 "invoke-test".parse().expect("invocation"),
                 capability.clone(),
                 "storage-probe".parse().expect("provider"),
                 interface,
                 access,
-                StorageScope::PrivateConversation,
+                StorageScope::SharedConversation,
                 "provider-test".parse().expect("agent"),
-                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                 "slack",
                 "probe-transport",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                GrantContinuity::Relaxed,
-            ))
-            .expect("grant");
+            );
+            match interface {
+                StorageInterface::DurableFiles => request,
+                StorageInterface::Workspace => request.with_workspace(
+                    ConversationLevel::Channel,
+                    StorageIsolation::Shared,
+                    None,
+                ),
+            }
+        };
+        if interface == StorageInterface::Workspace {
+            // Opening a workspace marks its pool as used, so an earlier use makes that mark first.
+            let earlier = storage.grant(request()).expect("earlier grant");
+            drop(storage.begin_workspace(earlier).expect("earlier use"));
+        }
+        let grant = storage.grant(request()).expect("grant");
         let before = snapshot_storage_tree(&root);
         let failure = registry
             .invoke_with_storage(
@@ -2369,6 +2355,7 @@ async fn real_guest_streams_one_and_five_eight_mib_assets_and_attaches_a_read_on
             sends_remaining: 0,
             streams: piped.streams,
             cancel: None,
+            call: Default::default(),
             upcalls: None,
         };
         let mut constraints = http_constraints(server.authority().to_owned(), "POST");

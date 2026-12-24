@@ -180,7 +180,6 @@ pub(super) fn chat_listing(grant: &str, principal: &str) -> ResponseEnvelope {
         vec![capability(grant)],
         vec!["chat".to_owned()],
         BTreeMap::new(),
-        None,
         Some(principal.parse().unwrap()),
     )
 }

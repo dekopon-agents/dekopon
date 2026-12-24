@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 use dekopon_broker::{
-    AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ChatScopeClaim, ChatTransportKind,
+    AuthenticatedContext, Broker, BrokerLimits, ChatScopeClaim, ChatTransportKind,
     ConstraintCatalog, ConstraintSet, Conversation, ConversationKind, IdentityDirectory,
     InvocationRequest, PolicyEngine, PolicyWorld, Trigger,
 };
@@ -37,7 +37,6 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
             .expect("valid capability fixture"),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider: "cli-probe"
                 .parse::<ProviderId>()
                 .expect("valid provider fixture"),

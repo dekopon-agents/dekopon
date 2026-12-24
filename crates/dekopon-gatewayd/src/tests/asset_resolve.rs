@@ -73,12 +73,22 @@ fn store(budget: usize) -> Arc<AssetStore> {
 }
 
 fn register(store: &AssetStore, access: &AssetAccess, size: Option<u64>) -> u64 {
+    register_as(store, access, "input.png", "image/png", size)
+}
+
+fn register_as(
+    store: &AssetStore,
+    access: &AssetAccess,
+    name: &str,
+    mime: &str,
+    size: Option<u64>,
+) -> u64 {
     store
         .assets_for_access(
             access,
             vec![PendingAsset {
-                name: "input.png".into(),
-                mime: "image/png".into(),
+                name: name.into(),
+                mime: mime.into(),
                 size,
                 source: Some(AssetSourceRef::Telegram {
                     file_id: "file".into(),
@@ -1637,6 +1647,59 @@ async fn a_picture_too_large_to_look_at_still_reaches_a_command() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gif_is_refused_for_looking_before_any_download_and_still_reaches_a_command() {
+    const GIF: &[u8] = include_bytes!("../../tests/fixtures/media/cat-gallop-animated.gif");
+    let document = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
+    for (reported, size) in [
+        (Some(GIF.len() as u64), kibibytes(GIF.len() as u64)),
+        (Some(MAX_VIEWED_IMAGE_BYTES + 1), "8.0 MB".to_owned()),
+        (None, "size unknown".to_owned()),
+    ] {
+        let store = store(1 << 30);
+        let access = access("gif");
+        let id = register_as(&store, &access, "input.gif", "image/gif", reported);
+        let gate = Gate::open(GIF);
+        let session = Arc::new(session(&store, &access, &gate));
+        let look = || {
+            let viewer = Arc::clone(&session);
+            tokio::task::spawn_blocking(move || viewer.fetch(id).unwrap_err())
+        };
+        let refused = format!(
+            "chat-asset:{id} cannot be opened: a GIF can't be looked at while it moves. Have a command make a still of its frames, then open that."
+        );
+        assert_eq!(look().await.unwrap(), refused);
+        assert_eq!(gate.fetches(), 0);
+        assert_eq!(
+            session.list(TextReader::Absent).collect::<Vec<_>>(),
+            [format!(
+                "chat-asset:{id} — input.gif (image/gif, {size}) — a GIF can't be looked at while it moves; a command can take it as chat-asset:{id}"
+            )]
+        );
+        let input = session.resolve_input(id).await.unwrap();
+        assert_eq!(input.blob.read().unwrap(), GIF);
+        assert_eq!(gate.fetches(), 1);
+        assert_eq!(look().await.unwrap(), refused);
+    }
+    let store = store(1 << 30);
+    let access = access("gif-no-command-can-take");
+    let id = register_as(
+        &store,
+        &access,
+        "input.gif",
+        "image/gif",
+        Some(document + 1),
+    );
+    let gate = Gate::open(GIF);
+    let session = session(&store, &access, &gate);
+    let input = session.resolve_input(id).await.err().unwrap().note();
+    let looked = tokio::task::spawn_blocking(move || session.fetch(id).unwrap_err())
+        .await
+        .unwrap();
+    assert_eq!(looked, input);
+    assert_eq!(gate.fetches(), 0);
+}
+
 #[test]
 fn a_command_can_take_any_picture_or_document_up_to_the_document_ceiling() {
     let document = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
@@ -1799,4 +1862,336 @@ async fn asset_ls_keeps_a_restored_filename_on_one_line_and_uses_the_turns_reade
             "chat-asset:7 — a b.py (text/x-python, size unknown) — read with `asset cat chat-asset:7`"
         ]
     );
+}
+
+#[test]
+fn a_file_is_typed_by_its_bytes_before_its_name() {
+    for (name, head, mime) in [
+        ("diff.txt", &b"--- a\n+++ b\n"[..], "text/plain"),
+        ("main.ts", b"export {}", "text/plain"),
+        ("notes.md", b"# hi", "text/markdown"),
+        ("rows.csv", b"a,b", "text/csv"),
+        ("logo.svg", b"<svg/>", "image/svg+xml"),
+        ("Makefile", b"all:\n", "text/plain"),
+        ("lies.txt", b"\x89PNG\r\n\x1a\n", "image/png"),
+        ("lies.txt", b"\x00\x01", "application/octet-stream"),
+        ("clip.mp3", b"ID3\x04\x00", "audio/mpeg"),
+        (
+            "fix.diff",
+            "--- a\n+++ b\n+an em dash — here\n".as_bytes(),
+            "text/plain",
+        ),
+        ("job.py", b"print()", "text/plain"),
+        ("noise.bin", b"\x9c\xff\x13\xfe", "application/octet-stream"),
+        ("cut.txt", "é".as_bytes().split_at(1).0, "text/plain"),
+    ] {
+        assert_eq!(media_type(name, head), mime, "{name}");
+    }
+}
+
+fn register_slack(store: &AssetStore, access: &AssetAccess, name: &str, mime: &str) -> u64 {
+    store
+        .assets_for_access(
+            access,
+            vec![PendingAsset {
+                name: name.into(),
+                mime: mime.into(),
+                size: None,
+                source: Some(AssetSourceRef::Slack {
+                    file_id: "F0123".into(),
+                    url: "https://files.example.internal/file".into(),
+                }),
+            }],
+            Instant::now(),
+        )
+        .arrived[0]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_chat_gave_no_type_is_typed_by_its_first_download() {
+    for mime in [
+        "",
+        "application/octet-stream",
+        "Application/Octet-Stream; x=y",
+    ] {
+        let store = store(1024);
+        let access = access("untyped");
+        let read = register_slack(&store, &access, "notes.txt", mime);
+        let viewed = register_slack(&store, &access, "notes.txt", mime);
+        let gate = Gate::open("one — two".as_bytes());
+        let session = Arc::new(session(&store, &access, &gate));
+        let input = session.resolve_input(read).await.unwrap();
+        assert_eq!(input.row.content_type, "text/plain", "{mime}");
+        let viewer = Arc::clone(&session);
+        let shown = tokio::task::spawn_blocking(move || viewer.fetch(viewed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.mime, "text/plain", "{mime}");
+        assert_eq!(shown.data.read().unwrap(), "one — two".as_bytes());
+        assert_eq!(gate.fetches(), 2);
+        assert_eq!(
+            session.list(TextReader::AssetCat).collect::<Vec<_>>(),
+            [viewed, read].map(|id| format!("chat-asset:{id} — notes.txt (text/plain, 11 B)"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_the_chat_gave_no_type_can_be_heard() {
+    let store = store(1024);
+    let access = access("untyped-audio");
+    let id = register_slack(&store, &access, "clip.mp3", "application/octet-stream");
+    let gate = Gate::open(b"ID3\x04\x00");
+    let mut session = session(&store, &access, &gate);
+    session.native_inputs.listener = AudioFormats::ALL;
+    let heard = tokio::task::spawn_blocking(move || session.listen(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heard.format, AudioFormat::Mp3);
+    assert_eq!(gate.fetches(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_file_and_a_type_the_chat_knows_keep_their_refusal() {
+    for (name, mime, bytes, fetches) in [
+        (
+            "noise.bin",
+            "application/octet-stream",
+            &b"\x9c\xff\x13\xfe"[..],
+            1,
+        ),
+        ("notes.txt", "application/zip", b"plain text", 0),
+    ] {
+        let store = store(1024);
+        let access = access("refused");
+        let id = register_slack(&store, &access, name, mime);
+        let gate = Gate::open(bytes);
+        let session = Arc::new(session(&store, &access, &gate));
+        let viewer = Arc::clone(&session);
+        let refusal = tokio::task::spawn_blocking(move || viewer.fetch(id).unwrap_err())
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal,
+            format!("chat-asset:{id} cannot be opened: not a type the gateway can show you.")
+        );
+        assert_eq!(gate.fetches(), fetches, "{name}");
+        let input = session.resolve_input(id).await.unwrap();
+        assert_eq!(input.row.content_type, mime);
+    }
+}
+
+#[tokio::test]
+async fn a_provider_output_keeps_the_type_it_declared() {
+    let store = store(1024);
+    let access = access("generated");
+    let session = session(&store, &access, &Gate::open(b""));
+    let (fd, mut metadata) = received(b"plain text", AssetEncoding::Identity);
+    metadata.content_type = "application/octet-stream".into();
+    let id = session.register(fd, &metadata, "file.make", "one").unwrap();
+    let input = session.resolve_input(id).await.unwrap();
+    assert_eq!(input.row.content_type, "application/octet-stream");
+}
+
+struct Slow {
+    entered: tokio::sync::Notify,
+    takes: Duration,
+}
+
+impl Slow {
+    fn taking(seconds: u64) -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            takes: Duration::from_secs(seconds),
+        })
+    }
+}
+
+impl AssetFetcher for Slow {
+    fn fetch(&self, _: &AssetSourceRef, _: u64) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+        Box::pin(async {
+            self.entered.notify_one();
+            tokio::time::sleep(self.takes).await;
+            Ok(b"aaa".to_vec())
+        })
+    }
+}
+
+fn slow_session(store: &Arc<AssetStore>, access: &AssetAccess, slow: &Arc<Slow>) -> SessionAssets {
+    SessionAssets::new(
+        Arc::clone(store),
+        access.clone(),
+        Some(Arc::clone(slow) as Arc<dyn AssetFetcher>),
+        Handle::current(),
+        NativeInputs::ALL,
+    )
+}
+
+fn evicted(store: &AssetStore, access: &AssetAccess, bytes: &[u8]) -> u64 {
+    let id = register(store, access, Some(3));
+    drop(store.admit(access, id, bytes).unwrap());
+    let mut entries = store.entries.lock();
+    let row = row_mut(&mut entries, &access.key, id).unwrap();
+    store
+        .retention
+        .lock()
+        .evict((access.key.clone(), id), row)
+        .unwrap();
+    id
+}
+
+fn history(session: &SessionAssets, ids: &[u64]) -> Vec<dekopon_model::model::ModelMessage> {
+    vec![dekopon_model::model::ModelMessage::user_with_parts(
+        ids.iter()
+            .map(|&id| dekopon_model::model::ContentPart::Image {
+                mime: "image/png".into(),
+                data: session.reference(id, 3),
+            })
+            .collect(),
+    )]
+}
+
+async fn hold_both_places(store: &Arc<AssetStore>, slow: &Arc<Slow>) -> JoinSet<()> {
+    let mut others = JoinSet::new();
+    for name in ["other-one", "other-two"] {
+        let access = access(name);
+        let id = register(store, &access, None);
+        let session = slow_session(store, &access, slow);
+        others.spawn(async move { drop(session.resolve_input(id).await) });
+        slow.entered.notified().await;
+    }
+    others
+}
+
+async fn until_downloading(store: &AssetStore, count: usize) {
+    while downloading(store) != count {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_place_does_not_spend_a_history_files_download_time() {
+    let store = store(1024);
+    let _others = hold_both_places(&store, &Slow::taking(50)).await;
+    let access = access("third");
+    let id = evicted(&store, &access, b"aaa");
+    let slow = Slow::taking(20);
+    let session = slow_session(&store, &access, &slow);
+    let mut messages = history(&session, &[id]);
+    let prepare = tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
+    until_downloading(&store, 3).await;
+    tokio::time::advance(Duration::from_secs(50)).await;
+    slow.entered.notified().await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(prepare.await.unwrap().pins.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_never_gets_a_place_says_others_were_ahead_after_sixty_seconds() {
+    use dekopon_model::model::ContentPart;
+    const QUEUED: &str = "is unavailable: queued: other files were ahead of it and its wait for a download ran out; ask for it again, it does not need to be resent.";
+    let store = store(1024);
+    let _held = store
+        .downloads
+        .permits
+        .acquire_many(MAX_CONCURRENT_DOWNLOADS as u32)
+        .await
+        .unwrap();
+    let access = access("third");
+    let id = evicted(&store, &access, b"aaa");
+    let session = slow_session(&store, &access, &Slow::taking(0));
+    let mut messages = history(&session, &[id]);
+    let start = tokio::time::Instant::now();
+    let prepare = tokio::task::spawn_blocking(move || {
+        session.prepare_request(&mut messages, 0);
+        messages
+    });
+    until_downloading(&store, 1).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let messages = prepare.await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(60));
+    assert!(
+        matches!(&messages[0].parts().unwrap()[0], ContentPart::Text(text) if *text == format!("chat-asset:{id} {QUEUED}"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_file_gives_up_its_wait_for_a_place_after_sixty_seconds() {
+    let store = store(1024);
+    let _held = store
+        .downloads
+        .permits
+        .acquire_many(MAX_CONCURRENT_DOWNLOADS as u32)
+        .await
+        .unwrap();
+    let access = access("third");
+    let id = register(&store, &access, None);
+    let session = slow_session(&store, &access, &Slow::taking(0));
+    let start = tokio::time::Instant::now();
+    let refusal = session.resolve_input(id).await.err().unwrap();
+    assert_eq!(refusal, ChatAssetRefusal::Queued);
+    assert_eq!(start.elapsed(), Duration::from_secs(60));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_requests_files_share_a_minute_of_waiting_and_a_minute_of_downloading() {
+    for (takes, downloading_for, second_waits, pins) in [(20, 20, 10, 1), (3600, 60, 0, 0)] {
+        let store = store(1024);
+        let permits = Arc::clone(&store.downloads.permits);
+        let _held = permits.acquire().await.unwrap();
+        let ahead = permits.acquire().await.unwrap();
+        let access = access("shared-wait");
+        let ids = [
+            evicted(&store, &access, b"aaa"),
+            evicted(&store, &access, b"bbb"),
+        ];
+        let slow = Slow::taking(takes);
+        let session = slow_session(&store, &access, &slow);
+        let mut messages = history(&session, &ids);
+        let start = tokio::time::Instant::now();
+        let prepare =
+            tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
+        until_downloading(&store, 1).await;
+        tokio::time::advance(Duration::from_secs(50)).await;
+        drop(ahead);
+        slow.entered.notified().await;
+        let mut behind = std::pin::pin!(permits.acquire());
+        assert!(futures_util::poll!(behind.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(downloading_for)).await;
+        let _behind = behind.await.unwrap();
+        if second_waits > 0 {
+            until_downloading(&store, 1).await;
+            tokio::time::advance(Duration::from_secs(second_waits)).await;
+        }
+        assert_eq!(prepare.await.unwrap().pins.len(), pins);
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(50 + downloading_for + second_waits)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_ends_a_history_files_wait_for_a_place_at_once() {
+    let store = store(1024);
+    let _held = store
+        .downloads
+        .permits
+        .acquire_many(MAX_CONCURRENT_DOWNLOADS as u32)
+        .await
+        .unwrap();
+    let access = access("stopped");
+    let id = evicted(&store, &access, b"aaa");
+    let (stop, signal) = CancelSignal::pair();
+    let session = slow_session(&store, &access, &Slow::taking(0)).stopped_by(signal);
+    let mut messages = history(&session, &[id]);
+    let start = tokio::time::Instant::now();
+    let prepare = tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
+    until_downloading(&store, 1).await;
+    stop.cancel();
+    assert!(prepare.await.unwrap().pins.is_empty());
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    settle(&store, MAX_CONCURRENT_DOWNLOADS).await;
 }

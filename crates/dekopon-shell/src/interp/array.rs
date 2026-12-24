@@ -69,6 +69,7 @@ struct Write {
 pub(super) enum TextAccess {
     Read,
     Write,
+    Remove,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +104,12 @@ impl TextIndex<'_> {
                 "change",
                 format!(
                     "To set a JSON field: {variable}=$(echo \"${variable}\" | jq '{write} = \"value\"')"
+                ),
+            ),
+            TextAccess::Remove => (
+                "remove",
+                format!(
+                    "To remove a JSON field: {variable}=$(echo \"${variable}\" | jq 'del({write})')"
                 ),
             ),
         };
@@ -290,6 +297,22 @@ impl Array {
             next = index.saturating_add(1);
         }
         Ok(())
+    }
+
+    pub(super) fn clear(&mut self, index: usize, charges: &mut Vec<RetainedBytes>) {
+        let Some(text) = self.items.get_mut(index).and_then(Option::take) else {
+            return;
+        };
+        self.count -= 1;
+        // An append goes after the last slot, so empty slots at the end must go.
+        let kept = self
+            .items
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |last| last + 1);
+        let dropped = (self.items.len() - kept) as u64;
+        self.items.truncate(kept);
+        refund_charge(charges, text.len() as u64 + dropped * VALUE_NODE_BYTES);
     }
 
     pub(super) fn put(

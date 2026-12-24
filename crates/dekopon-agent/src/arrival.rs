@@ -1,5 +1,5 @@
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
-use dekopon_process::JobId;
+use dekopon_process::{JobId, SubagentId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -48,7 +48,7 @@ pub enum AnswerBy {
 #[derive(Eq, PartialEq)]
 pub enum Speaker {
     ParentAgent(AnswerBy),
-    Subagent(JobId),
+    Subagent(SubagentId),
     Person(Subject),
     PreviewOf(Subject),
 }
@@ -68,8 +68,9 @@ impl Speaker {
             Self::ParentAgent(AnswerBy::FinalAnswer) => {
                 format!("[message from your parent agent]\n{text}")
             }
-            Self::Subagent(job) => format!(
-                "[message from your subagent in job {job}; answer with `dekopon agent message {job} \"...\"`]\n{text}"
+            Self::Subagent(id) => format!(
+                "[message from your subagent in job {}; answer with `dekopon agent message {id} \"...\"`]\n{text}",
+                id.job()
             ),
             Self::Person(by) => format!("[message from {}]\n{text}", by.id()),
             Self::PreviewOf(by) => format!("[preview of a message from {}]\n{text}", by.id()),
@@ -85,6 +86,9 @@ impl Words {
             Self::Fact(Fact::Opening(note)) => Some(note.render()),
             Self::Fact(Fact::Joined(capabilities)) => Some(joined(capabilities)),
             Self::Fact(Fact::Unread(mail)) => Some(mail.render()),
+            Self::Fact(Fact::Unanswered) => Some(
+                "[gateway: nobody answered your question; put it in your final answer]".to_owned(),
+            ),
             // GitHub facts are rendered after coalescing, inside the session span, and landed mail
             // when the turn takes it, so the notice never lists mail the turn has since read.
             Self::Fact(Fact::GithubBatch | Fact::MailLanded) => None,
@@ -97,6 +101,7 @@ pub enum Fact {
     GithubBatch,
     MailLanded,
     Unread(UnreadMail),
+    Unanswered,
     Joined(Vec<crate::meta::EffectiveCapabilityView>),
 }
 
@@ -182,7 +187,7 @@ impl UnreadMail {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub enum PreviousTurn {
     TimedOut,
     Stopped { reason: String },
@@ -229,6 +234,28 @@ impl PreviousTurn {
     }
 }
 
+pub struct StoppedJob {
+    pub id: JobId,
+    pub script: Option<String>,
+}
+
+impl StoppedJob {
+    fn render(&self) -> String {
+        const SHOWN: usize = 120;
+        let Self { id, script } = self;
+        let Some(script) = script else {
+            return format!("job {id}");
+        };
+        let cut = if script.chars().nth(SHOWN).is_some() {
+            "…"
+        } else {
+            ""
+        };
+        let shown: String = script.chars().take(SHOWN).collect();
+        format!("job {id} ({shown:?}{cut})")
+    }
+}
+
 pub enum Opening {
     Time(String),
     Resumed {
@@ -241,6 +268,7 @@ pub enum Opening {
     },
     Switched(String),
     Previous(PreviousTurn),
+    JobsStopped(Vec<StoppedJob>),
     AssetSendFailed(Vec<String>),
     Memory(crate::prompt::MemoryNotice),
     Reply(&'static str),
@@ -287,6 +315,22 @@ impl Opening {
             }
             Self::Switched(change) => format!("[gateway: {change}]"),
             Self::Previous(outcome) => outcome.render(),
+            Self::JobsStopped(jobs) => {
+                const SHOWN: usize = 10;
+                let more = match jobs.len().saturating_sub(SHOWN) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let shown = jobs
+                    .iter()
+                    .take(SHOWN)
+                    .map(StoppedJob::render)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "[gateway: the person stopped {shown}{more}. A stopped job doesn't report back, and what it already did was not undone.]"
+                )
+            }
             Self::AssetSendFailed(files) => {
                 const SHOWN: usize = 10;
                 let more = match files.len().saturating_sub(SHOWN) {
@@ -348,10 +392,17 @@ pub fn companion(input: impl Arrival) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Expects {
+    Nothing,
+    Reply,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[must_use]
 pub struct Shown {
     pub(crate) text: String,
+    pub(crate) expects: Expects,
 }
 
 impl Shown {
@@ -360,6 +411,14 @@ impl Shown {
     pub fn new(text: String) -> Self {
         Self {
             text: Self::bounded(text),
+            expects: Expects::Nothing,
+        }
+    }
+
+    pub fn expecting_reply(text: String) -> Self {
+        Self {
+            expects: Expects::Reply,
+            ..Self::new(text)
         }
     }
 

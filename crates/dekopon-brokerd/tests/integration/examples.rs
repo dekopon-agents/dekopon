@@ -5,12 +5,17 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use dekopon_broker::{ConstraintSet, PolicyEngine, PolicyWorld};
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_brokerd::{BrokerdConfig, capabilities};
-use dekopon_capability::EffectKind;
+use dekopon_broker_protocol::{
+    Arg, Attestation, BrokerClient, FrameLimits, RunOutcome, RunRequest,
+};
+use dekopon_brokerd::{BrokerdConfig, ShutdownDeadline, capabilities};
+use dekopon_capability::{EffectKind, InvocationOutcome};
 use dekopon_core::{AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel};
 use dekopon_policy::{PolicyContext, PolicyRequest, PolicyTarget};
-use dekopon_test_support::provider_fixture;
+use dekopon_test_support::{LoopbackServer, provider_fixture, shutdown_on};
 use serde::Deserialize;
+
+use crate::server::{TRACE_PARENT, stdio, wait_for_socket};
 
 const GRANTED: [&str; 2] = ["http-probe.conditional-write", "http-probe.fetch"];
 const UNGRANTED: [&str; 1] = ["http-probe.purge"];
@@ -535,14 +540,46 @@ fn copied_broker_examples_pass_check() {
     }
 }
 
+fn chart_values(name: &str) -> serde_json::Value {
+    serde_yaml::from_str(&read_file(
+        &repository_root().join("charts/dekopon").join(name),
+    ))
+    .expect("chart values")
+}
+
+fn write_chart_sample_broker(
+    root: &std::path::Path,
+    sample: &serde_json::Value,
+    adjust: impl FnOnce(&mut serde_json::Value),
+) -> PathBuf {
+    let inline = |file: &str| {
+        sample["broker"][file]["inline"]
+            .as_str()
+            .expect("the sample writes this file inline")
+    };
+    let directory = root.to_str().expect("UTF-8 fixture root");
+    let mut config: serde_json::Value = serde_yaml::from_str(
+        &inline("config")
+            .replace("/etc/dekopon", directory)
+            .replace("/run/dekopon", directory),
+    )
+    .expect("the sample is a mapping");
+    // Checking a provider set resolves it from its registry, so the fetched component stands in.
+    config
+        .as_object_mut()
+        .expect("the sample is a mapping")
+        .remove("providerSet");
+    config["providers"] = serde_json::json!([provider_fixture("gh-provider.wasm")]);
+    adjust(&mut config);
+    write_broker_fixture(&root.join("policies.cedar"), inline("policies"));
+    let path = root.join("broker.yaml");
+    write_broker_fixture(&path, &config.to_string());
+    path
+}
+
 #[test]
 fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
-    let chart = repository_root().join("charts/dekopon");
-    let load = |name: &str| {
-        serde_yaml::from_str::<serde_json::Value>(&read_file(&chart.join(name)))
-            .expect("chart values")
-    };
-    let sample = load("values-pr-summarizer-linter.yaml");
+    let sample = chart_values("values-pr-summarizer-linter.yaml");
     let inline = |file: &str| {
         sample["broker"][file]["inline"]
             .as_str()
@@ -558,7 +595,7 @@ fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
     let set = decoded
         .provider_set
         .expect("the sample names a provider set");
-    let mount = load("values.yaml")["broker"]["providerSet"]["mountPath"]
+    let mount = chart_values("values.yaml")["broker"]["providerSet"]["mountPath"]
         .as_str()
         .map(PathBuf::from)
         .expect("the chart mounts the provider set");
@@ -568,24 +605,222 @@ fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
         assert_eq!(sample["broker"][hook]["enabled"], true, "{hook}");
     }
 
-    // Checking a provider set resolves it from its registry, so the fetched component stands in.
     let temporary = tempfile::tempdir().expect("fixture root");
-    let root = temporary.path().to_str().expect("UTF-8 fixture root");
-    let mut config: serde_json::Value = serde_yaml::from_str(
-        &inline("config")
-            .replace("/etc/dekopon", root)
-            .replace("/run/dekopon", root),
-    )
-    .expect("the sample is a mapping");
-    config
-        .as_object_mut()
-        .expect("the sample is a mapping")
-        .remove("providerSet");
-    config["providers"] = serde_json::json!([provider_fixture("gh-provider.wasm")]);
-    write_broker_fixture(&temporary.path().join("policies.cedar"), inline("policies"));
-    let path = temporary.path().join("broker.yaml");
-    write_broker_fixture(&path, &config.to_string());
+    let path = write_chart_sample_broker(temporary.path(), &sample, |_| {});
     assert_broker_check_passes("charts/dekopon/values-pr-summarizer-linter.yaml", &path);
+}
+
+fn github_stand_in(head: &'static str) -> LoopbackServer {
+    LoopbackServer::answering(64, move |request| {
+        let request = String::from_utf8_lossy(request);
+        let target = request.split(' ').nth(1).unwrap_or_default();
+        let body = if target.contains("/contents/") {
+            serde_json::json!({
+                "type": "file", "encoding": "base64", "content": "aGk=", "size": 2, "sha": head,
+                "name": "README.md", "path": "README.md",
+            })
+        } else if target.contains("/check-runs") {
+            serde_json::json!({ "total_count": 1, "check_runs": [{
+                "id": 1, "name": "test", "status": "completed", "conclusion": "success",
+                "head_sha": head,
+            }] })
+        } else if target.contains("/status") {
+            serde_json::json!({ "state": "success", "sha": head, "total_count": 0, "statuses": [] })
+        } else if target.contains("/actions/runs") {
+            serde_json::json!({ "total_count": 0, "workflow_runs": [] })
+        } else if target.ends_with("/reviews") {
+            serde_json::json!({ "id": 1, "state": "COMMENTED", "commit_id": head })
+        } else {
+            serde_json::json!({
+                "number": 7, "title": "Add a flag", "body": "", "state": "open", "draft": false,
+                "merged": false, "mergeable": true, "user": { "login": "alice" },
+                "html_url": "https://github.com/example-org/app/pull/7",
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                "head": { "sha": head, "ref": "flag" }, "base": { "sha": head, "ref": "main" },
+            })
+        }
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    })
+}
+
+fn chart_sample_secret_map(gh: &serde_json::Value, authority: &str, token: &str) -> String {
+    let shared = &gh["constraints"]["http"];
+    let bindings: Vec<_> = gh["capabilities"]
+        .as_object()
+        .expect("the sample lists its capabilities")
+        .iter()
+        .map(|(capability, own)| {
+            let limit = |key: &str| {
+                own.pointer(&format!("/constraints/http/{key}"))
+                    .unwrap_or(&shared[key])
+            };
+            serde_json::json!({
+                "id": capability,
+                "capabilities": [capability],
+                "sink": "httpBearer",
+                "allowedHosts": [authority],
+                "allowedMethods": limit("allowedMethods"),
+                "allowedPaths": [{ "match": "segmentPrefix", "path": "/" }],
+                "allowQuery": true,
+                "maxInjections": limit("maxRequests"),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+        "mapRevision": "chart-sample",
+        "secrets": [{
+            "drn": "drn:secret:github/pat",
+            "source": { "kind": "secureFile", "path": token },
+            "destinations": [authority],
+            "bindings": bindings,
+        }],
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chart_sample_works_in_its_own_organization_and_is_refused_in_another() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const PULL: &str = "GET pulls/7";
+    let file = format!("GET contents/README.md?ref={HEAD}");
+    let check_runs = format!("GET commits/{HEAD}/check-runs?filter=all&page=1&per_page=100");
+    let statuses = format!("GET commits/{HEAD}/status?page=1&per_page=100");
+    let runs = format!("GET actions/runs?head_sha={HEAD}&page=1&per_page=100");
+    let read = format!("repo read-file README.md --ref {HEAD}");
+    let comment = format!("pr review 7 --comment --body Summary --match-head-commit {HEAD}");
+    let checks: [&str; 4] = [PULL, &check_runs, &statuses, &runs];
+    let commands: [(&str, &str, &[&str]); 5] = [
+        (
+            "gh.pull-request.comment",
+            &comment,
+            &[PULL, "POST pulls/7/reviews"],
+        ),
+        ("gh.content.read", &read, &[&file]),
+        ("gh.pull-request.read", "pr view 7", &[PULL]),
+        ("gh.pull-request.diff", "pr diff 7", &[PULL]),
+        ("gh.pull-request.status", "pr checks 7", &checks),
+    ];
+
+    let sample = chart_values("values-pr-summarizer-linter.yaml");
+    let github = github_stand_in(HEAD);
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let root = temporary.path();
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
+        .expect("private fixture root");
+    let token = root.join("token");
+    write_broker_fixture(&token, "stand-in-token-value");
+    let uid = dekopon_brokerd::current_uid();
+    let config = write_chart_sample_broker(root, &sample, |config| {
+        // The broker refuses a peer whose UID cannot reach its socket, so only the gateway's row stays.
+        config["identities"]
+            .as_array_mut()
+            .expect("the sample lists its peers")
+            .truncate(1);
+        config["identities"][0]["uid"] = uid.into();
+        config["providerSettings"] = serde_json::json!({ "gh": { "baseUrl": github.url() } });
+        let gh = &mut config["capabilities"]["gh"];
+        gh["constraints"]["http"]["allowedHosts"] = serde_json::json!([github.authority()]);
+        gh["constraints"]["http"]["allowPlaintextLoopback"] = true.into();
+        write_broker_fixture(
+            &root.join("secret-map.yaml"),
+            &chart_sample_secret_map(gh, github.authority(), token.to_str().expect("UTF-8 path")),
+        );
+    });
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut service = tokio::spawn(dekopon_brokerd::run(
+        config,
+        shutdown_on(stopped),
+        ShutdownDeadline::default(),
+    ));
+    let socket = root.join("broker.sock");
+    wait_for_socket(&socket, &mut service).await;
+    let client = BrokerClient::new(&socket, uid, FrameLimits::default()).expect("client");
+    let maintainer = Attestation::for_subject(
+        dekopon_core::AttestedSubject::one(
+            "drn:slack:user:t0123abcd:u0123abcd"
+                .parse()
+                .expect("subject"),
+        )
+        .expect("one-form subject"),
+        "pr-summarizer-linter".parse().expect("agent"),
+    );
+
+    for (organization, outcome) in [
+        ("example-org", InvocationOutcome::Succeeded),
+        ("other-org", InvocationOutcome::Denied),
+    ] {
+        for (capability, command, requests) in commands {
+            let (streams, stdout) = stdio(None);
+            let repository = format!("{organization}/app");
+            let response = client
+                .run(
+                    Some(maintainer.clone()),
+                    RunRequest {
+                        invocation: format!("{organization}-{capability}")
+                            .parse()
+                            .expect("invocation"),
+                        trace_parent: TRACE_PARENT.parse().expect("traceparent"),
+                        word: "gh".to_owned(),
+                        argv: command
+                            .split(' ')
+                            .chain(["--repo", &repository])
+                            .map(|argument| Arg::Text(argument.to_owned()))
+                            .collect(),
+                    },
+                    streams,
+                    async |_| panic!("gh asks the gateway for nothing"),
+                )
+                .await
+                .expect("the broker answers");
+            stdout.join().expect("the command's output ends");
+            let RunOutcome::Invoked {
+                capability: ran,
+                result,
+                ..
+            } = response.outcome
+            else {
+                panic!("gh {command} runs a capability");
+            };
+            assert_eq!(ran.as_str(), capability);
+            assert_eq!(
+                result.outcome, outcome,
+                "{repository}: gh {command}: {result:?}"
+            );
+
+            let sent: Vec<_> = github
+                .recorded()
+                .iter()
+                .map(|request| {
+                    let request = String::from_utf8_lossy(request);
+                    request.lines().next().unwrap_or_default().to_owned()
+                })
+                .collect();
+            let expected: Vec<_> = requests
+                .iter()
+                .filter(|_| outcome == InvocationOutcome::Succeeded)
+                .map(|request| {
+                    let (method, path) = request.split_once(' ').expect("a method and a path");
+                    format!("{method} /repos/{repository}/{path} HTTP/1.1")
+                })
+                .collect();
+            assert_eq!(sent, expected, "{repository}: gh {command}");
+        }
+    }
+
+    stop.send(()).expect("the broker is running");
+    service
+        .await
+        .expect("the broker joins")
+        .expect("the broker stops cleanly");
 }
 
 #[test]
@@ -687,11 +922,11 @@ async fn access_requires_the_managed_lock_and_store() {
     let root = tempfile::tempdir().expect("fixture root");
     let config = managed_broker_diff_config(root.path(), false);
     assert!(matches!(
-        dekopon_brokerd::check_access(&config).await,
+        dekopon_brokerd::check_access(&config, None).await,
         Err(dekopon_brokerd::BrokerdError::MissingProviderArtifacts)
     ));
     write_managed_diff_lock(root.path(), &["http-probe"]);
-    dekopon_brokerd::check_access(&config)
+    dekopon_brokerd::check_access(&config, None)
         .await
         .expect("synced providers");
 }

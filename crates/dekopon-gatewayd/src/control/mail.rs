@@ -19,8 +19,8 @@ use crate::store::{Delivery, Listed, MailAddress, MailText, Message, StoreFailed
 
 use super::{
     Control, inline_schema,
-    subagents::{decode, plain, signed_body, text, usage},
-    verify_get,
+    subagents::{decode, plain, signed_body, usage},
+    text, verify_get,
 };
 
 pub(super) mod who;

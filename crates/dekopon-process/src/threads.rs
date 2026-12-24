@@ -28,6 +28,16 @@ impl ShellThreads {
         }
     }
 
+    #[must_use]
+    pub const fn maximum(&self) -> u32 {
+        self.maximum
+    }
+
+    #[must_use]
+    pub const fn runtime(&self) -> &Handle {
+        &self.runtime
+    }
+
     pub fn has_capacity(&self) -> bool {
         self.permits.available_permits() > 0
     }
