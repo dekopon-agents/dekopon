@@ -232,7 +232,6 @@ async fn a_channels_choice_reaches_everyone_in_every_thread_and_outlives_a_resta
 
     let gateway = Gateway::start(directory.path()).await;
     let shown = gateway.show(&other_thread).await;
-    println!("{shown}");
     assert_eq!(shown["progressDetail"]["value"], "detailed");
     assert_eq!(shown["progressDetail"]["default"], "plain");
     assert_eq!(
@@ -281,7 +280,10 @@ async fn a_room_refuses_every_personal_setting_by_name_and_saves_nothing() {
     let directory = temporary();
     let gateway = Gateway::start(directory.path()).await;
     let group = place(ConversationKind::GroupDirectMessage, "first", "1.1");
-    for room in [channel("1700000000.000001"), group] {
+    for (room, everyone) in [
+        (channel("1700000000.000001"), "for everyone in this channel"),
+        (group, "for everyone in this group"),
+    ] {
         for (body, named) in [
             (json!({"set":{"footer":["steps"]}}), "footer"),
             (json!({"set":{"threadModel":"second-model"}}), "threadModel"),
@@ -305,6 +307,7 @@ async fn a_room_refuses_every_personal_setting_by_name_and_saves_nothing() {
         }
         let shown = gateway.show(&room).await;
         assert_eq!(shown["progressDetail"]["value"], "plain");
+        assert_eq!(shown["progressDetail"]["appliesTo"], everyone);
         assert!(shown["footerTemplate"].get("template").is_none());
     }
     let saved: u32 = gateway
