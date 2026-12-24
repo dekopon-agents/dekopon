@@ -1680,7 +1680,6 @@ async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
             vec![capability("cli-probe.upper")],
             vec![],
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -1876,7 +1875,6 @@ async fn only_a_direct_message_lists_the_reminders_set_in_other_chats() {
             vec![],
             vec![],
             BTreeMap::new(),
-            None,
             Some("alice".parse().unwrap()),
         );
         let (broker, _observed) = host_stub_broker(directory.path(), vec![listing]).await;

@@ -42,7 +42,6 @@ fn mapped(principal: &str, grant: &str) -> ResponseEnvelope {
         vec![capability(grant)],
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(principal.parse().unwrap()),
     )
 }
@@ -1139,7 +1138,6 @@ fn owner_grant() -> ResponseEnvelope {
         vec![capability("cli-probe.upper")],
         vec!["probe".into()],
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     )
 }
@@ -1472,7 +1470,6 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
                 attestation: None, ..
             }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
@@ -3258,7 +3255,6 @@ async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
                 vec![capability(grant)],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some(principal.parse().unwrap()),
             )
         };
@@ -3584,7 +3580,6 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
                 vec![capability(stay)],
                 vec!["follow".to_owned()],
                 BTreeMap::new(),
-                None,
                 Some("alice".parse().unwrap()),
             ),
             ResponseEnvelope::command_run(
@@ -4803,7 +4798,6 @@ fn editor(principal: &str, distinct: &str) -> Reply {
         vec![capability("gpt-image.edit"), capability(distinct)],
         vec!["gpt-image".to_owned()],
         BTreeMap::new(),
-        None,
         Some(principal.parse().unwrap()),
     ))
 }
@@ -5478,7 +5472,6 @@ async fn a_thread_import_hands_a_command_the_bytes_of_an_older_document() {
             ],
             vec!["gpt-image".to_owned(), "chat".to_owned()],
             BTreeMap::new(),
-            None,
             Some("alice".parse().unwrap()),
         ))]
         .into_iter()
