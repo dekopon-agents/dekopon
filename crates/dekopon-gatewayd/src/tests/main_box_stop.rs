@@ -1,4 +1,5 @@
 use super::jobs_e2e::{runner_with_jobs, settled, until};
+use super::reply_attachments::{post_listing, post_proposal};
 use super::*;
 use crate::jobs::JobOwner;
 use crate::session::{Admit, NOTHING_RUNNING_REPLY, STOPPED_REPLY};
@@ -268,6 +269,198 @@ async fn each_thread_counts_once_and_only_one_whose_turn_cannot_say_so_gets_a_li
                 STOP,
                 "Stopped 2 answers. Anything I already did was not undone."
             ),
+        ]
+    );
+}
+
+fn posts(http: &HttpMock) -> Vec<(String, String)> {
+    http.calls()
+        .into_iter()
+        .filter(|(path, _)| path == "/api/chat.postMessage")
+        .map(|(_, body)| {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let field = |name| body[name].as_str().unwrap().to_owned();
+            (field("thread_ts"), field("text"))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_that_already_holds_a_post_still_hears_a_main_box_stop() {
+    for (root, said) in [
+        (
+            STOP,
+            vec![
+                (FIRST, "first batch"),
+                (
+                    STOP,
+                    "Stopped 1 answer. Anything I already did was not undone.",
+                ),
+                (FIRST, STOPPED_REPLY),
+            ],
+        ),
+        (FIRST, vec![(FIRST, "first batch")]),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(post_listing()),
+                plain_response(post_proposal("first batch")),
+                plain_response(ResponseEnvelope::invocation(
+                    record_success(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )),
+            ],
+        )
+        .await;
+        let model = InterruptibleModel::at_request(
+            [script_call("chat slack message post 'first batch'")],
+            2,
+        );
+        let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 1);
+        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let http = spawn_http_mock(
+            |_, _| json!({"ok": true, "channel": ALICE.1, "ts": "1700000000.000100"}),
+        );
+        let drivers = BTreeMap::from([(TRANSPORT.to_owned(), slack(&http.base).driver())]);
+        let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+        dispatcher.dispatch(&stop_words(), direct(ALICE, FIRST, FIRST, "send both"));
+        model.wait_until_entered().await;
+        dispatcher.dispatch(&stop_words(), direct(ALICE, STOP, root, "stop"));
+        while let Some(ended) = tokio::time::timeout(TIMEOUT, dispatcher.sessions.join_next())
+            .await
+            .expect("the tasks end")
+        {
+            ended.unwrap();
+        }
+        let mut posts = posts(&http);
+        posts.sort();
+        let mut said: Vec<_> = said
+            .into_iter()
+            .map(|(thread, text)| (thread.to_owned(), text.to_owned()))
+            .collect();
+        said.sort();
+        assert_eq!(posts, said, "stopped in {root}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_cut_off_after_a_post_says_so_only_when_the_stop_came_from_the_main_box() {
+    for (via, told) in [(CancelVia::MainBox, true), (CancelVia::NativeStop, false)] {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(post_listing()),
+                plain_response(post_proposal("first batch")),
+                plain_response(ResponseEnvelope::invocation(
+                    record_success(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("chat slack message post 'first batch'"),
+            answer(&"word ".repeat(2_600)),
+        ]);
+        let runner = runner(broker, models, 1);
+        let gate = runner.gate.clone();
+        let posted = AtomicUsize::new(0);
+        let http = spawn_http_mock(move |path, _| {
+            if path == "/api/chat.postMessage" && posted.fetch_add(1, Ordering::SeqCst) == 1 {
+                let stopped = gate.cancel(&cancel(SUBJECT, via)).running;
+                assert_eq!(stopped, CancelOutcome::Cancelled);
+            }
+            json!({"ok": true, "channel": ALICE.1, "ts": "1700000000.000100"})
+        });
+        let mut inbound = message("send both");
+        inbound.reply = ReplyTarget::Slack {
+            channel: ALICE.1.to_owned(),
+            thread_ts: Some(FIRST.to_owned()),
+        };
+        run_session(
+            runner,
+            route(model_config()),
+            inbound,
+            slack(&http.base).driver(),
+        )
+        .await;
+        let posts = posts(&http);
+        assert_eq!(posts.len(), 2 + usize::from(told), "{via:?}: {posts:?}");
+        assert_eq!(
+            posts.last().unwrap().1 == STOPPED_REPLY,
+            told,
+            "{via:?}: {posts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_choice_pressed_while_a_turn_runs_does_not_start_after_the_stop() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let admit = |message| {
+        let receipts = crate::collection::Dispositions::new(Vec::new());
+        runner.gate.admit(&route(model_config()), message, receipts)
+    };
+    let Admit::Admitted(turn, ..) = admit(direct(ALICE, FIRST, FIRST, "review")) else {
+        panic!("the turn is admitted");
+    };
+    let mut choice = direct(ALICE, SECOND, FIRST, "Selected: Text");
+    choice.message_id = MessageId::QuestionAnswer(SECOND.to_owned());
+    assert!(matches!(admit(choice), Admit::Queued));
+
+    let mut desk = Desk::new(&runner, &routes);
+    desk.hear(direct(ALICE, STOP, STOP, "stop"));
+    desk.end(1).await;
+    assert!(
+        turn.next_or_release().is_none(),
+        "the choice starts no turn"
+    );
+}
+
+#[tokio::test]
+async fn a_job_already_ending_is_not_counted_or_told_again() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let started = direct(ALICE, FIRST, FIRST, "start a job");
+    let job = runner
+        .jobs
+        .admit(
+            (JobOwner::of(&started), started.received_at.into_std()),
+            crate::wake::Anchor::for_job(&started, &journal_route()).unwrap(),
+            None,
+            Arc::from("sleep 3600"),
+            &runner.shell_threads,
+        )
+        .expect("a free slot");
+    let mut desk = Desk::new(&runner, &routes);
+    for ts in [STOP, "1700000000.000010"] {
+        desk.hear(direct(ALICE, ts, ts, "stop"));
+        desk.end(1).await;
+    }
+    assert!(job.signal.is_cancelled());
+    let me = ALICE.1;
+    assert_eq!(
+        desk.driver.said(),
+        [
+            line(me, FIRST, STOPPED_REPLY),
+            line(
+                me,
+                STOP,
+                "Stopped 1 job. Anything I already did was not undone."
+            ),
+            line(me, "1700000000.000010", NOTHING_RUNNING_REPLY),
         ]
     );
 }

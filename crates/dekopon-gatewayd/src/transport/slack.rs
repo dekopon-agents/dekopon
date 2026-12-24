@@ -6339,7 +6339,7 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_stop_in_the_main_box_closes_the_question_waiting_in_another_thread() {
+    async fn one_reply_permit_tells_the_count_every_thread_and_the_closed_question() {
         let directory = crate::tests::temporary();
         let mut doc = crate::tests::document(directory.path());
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
@@ -6347,12 +6347,40 @@ mod driver_tests {
         doc["routes"][0] = json!({"transport": "scientist-slack", "conversation": {"kind": "any"},
             "agent": "reviewer", "memory": {"mode": "oneShot"}});
         let (runner, routes) = crate::tests::idle_routing_loop_from(directory.path(), doc).await;
+        runner.gate.resize(1);
         let mock = spawn_slack_mock(accepting);
         let mut transport = transport(&mock.base, SlackExperience::Agent);
         let mut question = which_format();
         question.conversation.kind = ConversationKind::DirectMessage;
         question.conversation.id = DIRECT_CHANNEL.to_ascii_lowercase();
-        transport.replier.ask(&target(), question).await.unwrap();
+        let direct = LivenessTarget::Slack {
+            channel_id: DIRECT_CHANNEL.to_owned(),
+            thread_ts: INBOUND_TS.to_owned(),
+            message_ts: INBOUND_TS.to_owned(),
+            initiator_user_id: USER.to_owned(),
+            conversation_id: question.conversation.key(),
+        };
+        transport.replier.ask(&direct, question).await.unwrap();
+        let build = json!({"type": "message", "channel": DIRECT_CHANNEL, "channel_type": "im",
+            "user": USER, "ts": "1700000000.000800", "text": "build"});
+        let build = transport
+            .routable(TEAM, &build, &Span::none())
+            .await
+            .unwrap()
+            .expect("a direct message is routable");
+        let job = runner
+            .jobs
+            .admit(
+                (
+                    crate::jobs::JobOwner::of(&build),
+                    build.received_at.into_std(),
+                ),
+                crate::wake::Anchor::for_job(&build, &crate::tests::journal_route()).unwrap(),
+                None,
+                Arc::from("sleep 3600"),
+                &runner.shell_threads,
+            )
+            .expect("a free slot");
         let stop = json!({"type": "message", "channel": DIRECT_CHANNEL, "channel_type": "im",
             "user": USER, "ts": "1700000000.000900", "text": "stop"});
         let stop = transport
@@ -6370,10 +6398,32 @@ mod driver_tests {
         while let Some(ended) = dispatcher.sessions.join_next().await {
             ended.unwrap();
         }
-        assert_eq!(mock.body("/api/chat.update")["text"], "Question cancelled.");
-        let reply = answer_posts(&mock).pop().unwrap();
-        assert_eq!(reply["text"], "Closed 1 question.");
-        assert_eq!(reply["thread_ts"], "1700000000.000900");
+        assert!(job.signal.is_cancelled());
+        let edit = mock.body("/api/chat.update");
+        assert_eq!(
+            [&edit["channel"], &edit["ts"], &edit["text"]],
+            [DIRECT_CHANNEL, POSTED_TS, "Question cancelled."]
+        );
+        let replies: Vec<_> = answer_posts(&mock)
+            .into_iter()
+            .skip(1)
+            .map(|post| (post["thread_ts"].clone(), post["text"].clone()))
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                (
+                    json!("1700000000.000900"),
+                    json!(
+                        "Stopped 1 job. Closed 1 question. Anything I already did was not undone."
+                    )
+                ),
+                (
+                    json!("1700000000.000800"),
+                    json!(crate::session::STOPPED_REPLY)
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

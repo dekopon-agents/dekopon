@@ -1375,12 +1375,15 @@ impl Mailbox {
         let mut keep = true;
         for mut followup in std::mem::take(&mut self.line) {
             if followup.scope != JoinScope::WithPost {
-                keep = followup.plan.asks_for().is_none_or(|by| {
-                    !scope.includes(
-                        followup.message.received_at.into_std(),
-                        followup.plan.following(),
-                    ) || !request.is_from(by, &followup.message.conversation)
-                });
+                keep = followup
+                    .plan
+                    .asks_for(&followup.message.message_id)
+                    .is_none_or(|by| {
+                        !scope.includes(
+                            followup.message.received_at.into_std(),
+                            followup.plan.following(),
+                        ) || !request.is_from(by, &followup.message.conversation)
+                    });
             }
             if !keep {
                 followup.message.tracking.finished(TurnEnd {

@@ -61,6 +61,7 @@ struct Stopped {
     dropped: Vec<InboundMessage>,
     jobs: Vec<jobs::StoppedJob>,
     questions: usize,
+    edits: Vec<serde_json::Value>,
 }
 
 impl Stopped {
@@ -88,8 +89,9 @@ impl Stopped {
             }
         }
         let answers = self.cancelled.len() + quiet.len();
-        let jobs = self.jobs.len();
-        for job in self.jobs {
+        let mut jobs = 0;
+        for job in self.jobs.into_iter().filter(|job| !job.was_ending) {
+            jobs += 1;
             let message = job.into_message();
             let thread = message.conversation.key();
             if !self.cancelled.contains(&thread) {
@@ -934,6 +936,7 @@ impl Gateway {
                 opens_thread && message.conversation.kind == ConversationKind::DirectMessage;
             let mut request = CancelRequest::of(&message);
             if main_box {
+                request.via = dekopon_agent::CancelVia::MainBox;
                 request.place = StopPlace::DirectMessages {
                     container: message.conversation.container.clone(),
                     id: message.conversation.id.clone(),
@@ -944,7 +947,8 @@ impl Gateway {
             } else {
                 transport::OwnerStop::All
             };
-            let stopped = self.stop(sessions, &request, scope);
+            let mut stopped = self.stop(&request, scope);
+            let edits = std::mem::take(&mut stopped.edits);
             if main_box {
                 if let Some((count, quiet)) = stopped.by_thread() {
                     let lines = quiet.into_iter().map(|quiet| {
@@ -952,14 +956,15 @@ impl Gateway {
                         (quiet, reply.to_owned())
                     });
                     let lines = std::iter::once((message, count)).chain(lines).collect();
-                    self.say(sessions, lines);
+                    self.say(sessions, &request.transport, lines, edits);
                     return;
                 }
             } else {
                 if stopped.needs_answer() {
-                    self.say_stopped(sessions, message);
+                    self.say_stopped(sessions, message, edits);
                     return;
                 }
+                self.say(sessions, &request.transport, Vec::new(), edits);
                 match stopped.running {
                     CancelOutcome::Cancelled
                     | CancelOutcome::AlreadyCancelled
@@ -980,7 +985,9 @@ impl Gateway {
             if opens_thread && route.is_some() {
                 self.say(
                     sessions,
+                    &request.transport,
                     vec![(message, session::NOTHING_RUNNING_REPLY.to_owned())],
+                    Vec::new(),
                 );
                 return;
             }
@@ -1121,20 +1128,18 @@ impl Gateway {
     }
 
     pub(crate) fn stop_by_button(&self, tasks: &mut JoinSet<()>, request: &CancelRequest) {
-        let stopped = self.stop(tasks, request, transport::OwnerStop::All);
+        let mut stopped = self.stop(request, transport::OwnerStop::All);
+        let edits = std::mem::take(&mut stopped.edits);
         if stopped.needs_answer()
             && let Some(message) = stopped.answer_under()
         {
-            self.say_stopped(tasks, message);
+            self.say_stopped(tasks, message, edits);
+        } else {
+            self.say(tasks, &request.transport, Vec::new(), edits);
         }
     }
 
-    fn stop(
-        &self,
-        tasks: &mut JoinSet<()>,
-        request: &CancelRequest,
-        scope: transport::OwnerStop,
-    ) -> Stopped {
+    fn stop(&self, request: &CancelRequest, scope: transport::OwnerStop) -> Stopped {
         // The turn goes first: once it's cancelled it starts no more jobs, so the jobs found next are all of them.
         let session::StopOutcome {
             running,
@@ -1144,7 +1149,12 @@ impl Gateway {
         let dropped = dropped.into_iter().map(|queued| queued.message).collect();
         let jobs = self.runner.jobs.cancel_owner_work(request, scope);
         self.runner.jobs.tell_agent(&jobs);
-        let questions = self.cancel_questions(tasks, request, scope);
+        let (questions, edits) = self
+            .drivers
+            .get(&request.transport)
+            .and_then(|driver| driver.slack())
+            .map(|slack| slack.cancel_questions(request, scope))
+            .unwrap_or_default();
         let (transport, via) = (&request.transport, via_label(request.via));
         match running.ignored_reason() {
             None => tracing::info!(
@@ -1166,59 +1176,44 @@ impl Gateway {
             dropped,
             jobs,
             questions,
+            edits,
         }
     }
 
-    fn say_stopped(&self, tasks: &mut JoinSet<()>, message: InboundMessage) {
-        let generation = self.active.load();
-        let reply = session::stopped_reply(generation.routes.route(&message), &message).to_owned();
-        self.say(tasks, vec![(message, reply)]);
-    }
-
-    // One stop takes one permit however many threads it ended, so a small pool still tells them all.
-    fn say(&self, tasks: &mut JoinSet<()>, lines: Vec<(InboundMessage, String)>) {
-        let driver = lines
-            .first()
-            .and_then(|(message, _)| self.drivers.get(&message.transport))
-            .cloned();
-        if let Some(driver) = driver
-            && let Some(permit) = self.runner.gate.refusal()
-        {
-            tasks.spawn(async move {
-                let _permit = permit;
-                for (message, reply) in lines {
-                    session::answer_outside_session(&driver, &message, &reply)
-                        .instrument(message.receive_span.clone())
-                        .await;
-                }
-            });
-        } else {
-            for (message, _) in lines {
-                message.tracking.finished(MessageOutcome::Cancelled);
-            }
-        }
-    }
-
-    fn cancel_questions(
+    fn say_stopped(
         &self,
         tasks: &mut JoinSet<()>,
-        request: &CancelRequest,
-        scope: transport::OwnerStop,
-    ) -> usize {
-        let Some(driver) = self.drivers.get(&request.transport).cloned() else {
-            return 0;
-        };
-        let Some(slack) = driver.slack() else {
-            return 0;
-        };
-        let (closed, edits) = slack.cancel_questions(request, scope);
-        if edits.is_empty() {
-            return closed;
+        message: InboundMessage,
+        edits: Vec<serde_json::Value>,
+    ) {
+        let generation = self.active.load();
+        let reply = session::stopped_reply(generation.routes.route(&message), &message).to_owned();
+        let transport = message.transport.clone();
+        self.say(tasks, &transport, vec![(message, reply)], edits);
+    }
+
+    // One stop takes one permit whatever it ended, so a small pool still tells every thread.
+    fn say(
+        &self,
+        tasks: &mut JoinSet<()>,
+        transport: &str,
+        lines: Vec<(InboundMessage, String)>,
+        edits: Vec<serde_json::Value>,
+    ) {
+        if lines.is_empty() && edits.is_empty() {
+            return;
         }
-        if let Some(permit) = self.runner.gate.refusal() {
+        if let Some(driver) = self.drivers.get(transport).cloned()
+            && let Some(permit) = self.runner.gate.refusal()
+        {
             tasks.spawn(
                 async move {
                     let _permit = permit;
+                    for (message, reply) in lines {
+                        session::answer_outside_session(&driver, &message, &reply)
+                            .instrument(message.receive_span.clone())
+                            .await;
+                    }
                     if let Some(slack) = driver.slack() {
                         for edit in edits {
                             slack.close_question(edit).await;
@@ -1228,9 +1223,13 @@ impl Gateway {
                 .instrument(tracing::Span::current()),
             );
         } else {
-            dekopon_core::warn_event!(event: "slack_question_edit_failed", class: "busy");
+            for (message, _) in lines {
+                message.tracking.finished(MessageOutcome::Cancelled);
+            }
+            if !edits.is_empty() {
+                dekopon_core::warn_event!(event: "slack_question_edit_failed", class: "busy");
+            }
         }
-        closed
     }
 
     fn stop_word(

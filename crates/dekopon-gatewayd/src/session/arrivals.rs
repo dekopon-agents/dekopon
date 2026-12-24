@@ -409,13 +409,21 @@ impl Plan {
         }
     }
 
-    pub(super) fn asks_for(&self) -> Option<&Subject> {
-        match &self.voice {
-            Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)) => Some(by),
-            Voice::Said(Speaker::Subagent(_)) => self.starts().map(|who| &who.person),
-            Voice::Said(Speaker::ParentAgent(_)) | Voice::Result | Voice::Fact | Voice::Mail => {
-                None
-            }
+    pub(super) fn asks_for(&self, id: &MessageId) -> Option<&Subject> {
+        match (&self.voice, id) {
+            (Voice::Said(Speaker::Person(by) | Speaker::PreviewOf(by)), _) => Some(by),
+            (Voice::Said(Speaker::Subagent(_)), _)
+            | (Voice::Result, MessageId::QuestionAnswer(_)) => self.starts().map(|who| &who.person),
+            (
+                Voice::Result,
+                MessageId::Native(_)
+                | MessageId::Follow(..)
+                | MessageId::Github(_)
+                | MessageId::Wake { .. }
+                | MessageId::Job { .. }
+                | MessageId::Subagent { .. },
+            )
+            | (Voice::Said(Speaker::ParentAgent(_)) | Voice::Fact | Voice::Mail, _) => None,
         }
     }
 
