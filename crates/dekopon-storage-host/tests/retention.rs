@@ -323,11 +323,7 @@ fn an_old_private_folder_is_kept_quietly_and_still_counts() {
 fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_reused() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap().join("storage");
-    let limits = StorageLimits {
-        max_namespaces: 1,
-        ..StorageLimits::default()
-    };
-    let host = StorageHost::open(&root, limits).unwrap();
+    let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
     let first = request(StorageScope::Agent, "reviewer", "storage-probe", "thread-1");
     let token = host
         .prepare_grant(request(
@@ -343,6 +339,26 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
         .unwrap()
         .commit()
         .unwrap();
+    drop(host);
+    let limits = StorageLimits {
+        max_root_bytes: logical_usage(&root).0 + 4 * 4_096,
+        max_namespace_bytes: 32 * 1024,
+        max_file_bytes: 4_096,
+        ..StorageLimits::default()
+    };
+    let host = StorageHost::open(&root, limits).unwrap();
+    let second = || {
+        host.grant(request(
+            StorageScope::SharedConversation,
+            "reviewer",
+            "storage-probe",
+            "thread-2",
+        ))
+    };
+    assert!(matches!(
+        second(),
+        Err(dekopon_storage_host::StorageHostError::QuotaExceeded)
+    ));
     old_marker(&base(&root, &token).join("last-used"));
     assert_eq!(host.sweep(&RetentionPolicies::new()).unwrap().deleted, 0);
     assert_eq!(
@@ -360,16 +376,7 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
         1
     );
     assert!(!base(&root, &token).exists());
-    let second = request(
-        StorageScope::SharedConversation,
-        "reviewer",
-        "storage-probe",
-        "thread-2",
-    );
-    host.begin(host.grant(second).unwrap())
-        .unwrap()
-        .commit()
-        .unwrap();
+    host.begin(second().unwrap()).unwrap().commit().unwrap();
     let shared_base = fs::read_dir(root.join("namespaces"))
         .unwrap()
         .next()
@@ -391,18 +398,10 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
         0
     );
     assert!(shared_base.exists());
-    host.begin(
-        host.grant(request(
-            StorageScope::SharedConversation,
-            "reviewer",
-            "storage-probe",
-            "thread-2",
-        ))
-        .unwrap(),
-    )
-    .unwrap()
-    .finish_read()
-    .unwrap();
+    host.begin(second().unwrap())
+        .unwrap()
+        .finish_read()
+        .unwrap();
     assert!(shared_base.join("identity").exists());
     assert!(shared_base.join("last-used").exists());
 }
@@ -625,9 +624,8 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
     enum Ceiling {
         Namespaces,
         Bytes,
-        Entries,
     }
-    for ceiling in [Ceiling::Namespaces, Ceiling::Bytes, Ceiling::Entries] {
+    for ceiling in [Ceiling::Namespaces, Ceiling::Bytes] {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap().join("storage");
         let seed = StorageHost::open(&root, StorageLimits::default()).unwrap();
@@ -655,7 +653,7 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
                 let other = path.join("f".repeat(64));
                 (other.clone(), other)
             }
-            Ceiling::Bytes | Ceiling::Entries => (path.join("0".repeat(64)), current),
+            Ceiling::Bytes => (path.join("0".repeat(64)), current),
         };
         for directory in [&other, &other.join("data")] {
             fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
@@ -670,26 +668,15 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
             } else {
                 StorageLimits::default().max_root_bytes
             },
-            startup_max_entries: if matches!(ceiling, Ceiling::Entries) {
-                baseline.1
-            } else {
-                StorageLimits::default().startup_max_entries
-            },
-            max_namespaces: if matches!(ceiling, Ceiling::Namespaces) {
-                1
-            } else {
-                2
-            },
             max_namespace_bytes: 32 * 1024,
             max_file_bytes: 4096,
-            max_files_per_namespace: 4,
             ..StorageLimits::default()
         };
         drop(seed);
         let host = StorageHost::open(&root, limits).unwrap();
         match ceiling {
             Ceiling::Namespaces => {}
-            Ceiling::Bytes | Ceiling::Entries => {
+            Ceiling::Bytes => {
                 let mut before = host.begin(host.grant(make()).unwrap()).unwrap();
                 assert!(
                     matches!(
@@ -720,7 +707,7 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
                 assert_eq!(size(&mut after, "kept.db"), None);
                 after.finish_read().unwrap();
             }
-            Ceiling::Bytes | Ceiling::Entries => {
+            Ceiling::Bytes => {
                 let after_partial = logical_usage(&root);
                 assert!(
                     after_partial.0 < baseline.0 && after_partial.1 < baseline.1,

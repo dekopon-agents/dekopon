@@ -25,7 +25,9 @@ use dekopon_capability::{
     StorageScope, broker::AuthorizationGate,
 };
 use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, TraceId};
-use dekopon_storage_host::{StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits};
+use dekopon_storage_host::{
+    StorageBounds, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
+};
 use dekopon_test_support::{LoopbackServer, provider_fixture, snapshot_tree};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -1718,11 +1720,12 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
         .canonicalize()
         .expect("canonical directory");
     let root = directory.join("root");
-    let limits = StorageLimits {
-        lock_timeout_ms: 500,
-        ..StorageLimits::default()
+    let bounds = StorageBounds {
+        lock_timeout: std::time::Duration::from_millis(500),
+        ..StorageBounds::default()
     };
-    let storage = StorageHost::open(&root, limits).expect("storage host");
+    let storage = StorageHost::open_with_bounds(&root, StorageLimits::default(), bounds)
+        .expect("storage host");
     let held = storage
         .grant(probe_storage_grant(
             "lease-held",
@@ -1753,7 +1756,7 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     });
     // Racing `distinct` against `competing` proves the invariant without an absolute wall-clock
     // cutoff that shrinks under CI scheduling noise; `competing` cannot hang past its own
-    // `lock_timeout_ms` deadline, so the race settles even if the invariant is broken. The 5 s
+    // `lock_timeout` deadline, so the race settles even if the invariant is broken. The 5 s
     // outer bound only guards against an unrelated deadlock.
     let distinct = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::select! {
@@ -1885,13 +1888,12 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
-    for (_index, mode, interface, access, max_calls, reason) in [
+    for (_index, mode, interface, access, reason) in [
         (
             0,
             "read-only-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadOnly,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Denied),
         ),
         (
@@ -1899,7 +1901,6 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             "wrong-interface-denial",
             StorageInterface::Workspace,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Interface,
         ),
         (
@@ -1907,23 +1908,13 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             "quota-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Quota),
         ),
         (
             3,
-            "budget-denial",
-            StorageInterface::DurableFiles,
-            StorageAccess::ReadWrite,
-            1,
-            StorageRejection::Class(StorageFailureClass::Quota),
-        ),
-        (
-            4,
             "drop-after-denial",
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
-            StorageLimits::default().max_host_calls_per_invocation,
             StorageRejection::Class(StorageFailureClass::Quota),
         ),
     ] {
@@ -1933,14 +1924,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             .canonicalize()
             .expect("canonical storage directory");
         let root = directory.join("root");
-        let storage = StorageHost::open(
-            &root,
-            StorageLimits {
-                max_host_calls_per_invocation: max_calls,
-                ..StorageLimits::default()
-            },
-        )
-        .expect("storage host");
+        let storage = StorageHost::open(&root, StorageLimits::default()).expect("storage host");
         let registry = BrokerProviderRegistry::load_with_storage(
             [provider_fixture("storage-probe-provider.wasm")],
             BrokerHostLimits::default(),

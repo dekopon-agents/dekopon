@@ -157,7 +157,7 @@ fn a_folder_whose_first_file_is_cut_off_is_finished_by_the_next_grant() {
         assert!(output.status.success(), "{output:?}");
         return;
     };
-    let host = StorageHost::open(root, StorageLimits::default()).expect("host");
+    let host = StorageHost::open(root, limits_filled_by(b"kept")).expect("host");
     limit_file_size(Some(4));
     let failed = host.grant(file_request("cut-off"));
     limit_file_size(None);
@@ -171,6 +171,30 @@ fn a_folder_whose_first_file_is_cut_off_is_finished_by_the_next_grant() {
     let mut reader = file_writer(&host, "read");
     assert_eq!(size(&mut reader, "history.db"), Some(4));
     reader.finish_read().expect("finish");
+}
+
+#[test]
+fn a_folder_cut_off_before_its_lock_is_counted_once() {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let _turn = SPAWNING.lock();
+    let (_temporary, root) = fixture();
+    let limits = limits_filled_by(b"kept");
+    let host = StorageHost::open(&root, limits.clone()).expect("host");
+    let token = host
+        .prepare_grant(file_request("name"))
+        .expect("prepared")
+        .namespace()
+        .to_owned();
+    drop(host);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("namespaces").join(token))
+        .expect("the folder alone");
+    let host = StorageHost::open(&root, limits).expect("reopen");
+    let mut writer = file_writer(&host, "next");
+    save(&mut writer, "history.db", 0, b"kept").expect("usage is not overcounted");
+    writer.commit().expect("commit");
 }
 
 #[test]

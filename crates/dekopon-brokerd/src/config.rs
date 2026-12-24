@@ -28,7 +28,7 @@ use dekopon_core::{
     read_trusted_file,
     yaml::{self, YamlError},
 };
-use dekopon_storage_host::StorageLimits;
+use dekopon_storage_host::{StorageBounds, StorageLimits};
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
@@ -1614,19 +1614,18 @@ async fn resolve(
         .io_timeout
         .checked_mul(2)
         .ok_or(ConfigError::InvalidServerLimits)?;
-    if let Some(storage) = &storage {
+    if storage.is_some() {
+        let bounds = StorageBounds::default();
         set_aside = set_aside
-            .checked_add(Duration::from_millis(storage.limits.lock_timeout_ms))
-            .and_then(|duration| {
-                duration.checked_add(Duration::from_millis(storage.limits.finalization_budget_ms))
-            })
+            .checked_add(bounds.lock_timeout)
+            .and_then(|duration| duration.checked_add(bounds.finalization_budget))
             .ok_or(ConfigError::InvalidServerLimits)?;
     }
     let call_allowance = server_limits
         .shutdown_grace()
         .checked_sub(set_aside)
         .filter(|allowance| !allowance.is_zero())
-        .ok_or(ConfigError::ShortShutdownGrace)?;
+        .ok_or(ConfigError::ShortShutdownGrace { set_aside })?;
 
     let telemetry = config
         .telemetry
@@ -1881,9 +1880,10 @@ pub enum ConfigError {
     #[error("response frame maximum must be at least {minimum} bytes for configured host output")]
     SmallResponseFrame { minimum: usize },
     #[error(
-        "serverLimits.shutdownGraceMs must be more than twice serverLimits.ioTimeoutMs plus storage.lockTimeoutMs and storage.finalizationBudgetMs"
+        "serverLimits.shutdownGraceMs must be more than {}: twice serverLimits.ioTimeoutMs, plus the fixed waits of provider storage when it is configured",
+        set_aside.as_millis()
     )]
-    ShortShutdownGrace,
+    ShortShutdownGrace { set_aside: Duration },
     #[error("invalid broker telemetry configuration")]
     Telemetry {
         #[source]
