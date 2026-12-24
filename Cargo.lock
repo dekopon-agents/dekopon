@@ -1569,7 +1569,6 @@ dependencies = [
  "dekopon-model-proxy",
  "dekopon-model-token-governor",
  "dekopon-process",
- "dekopon-provider-sdk",
  "dekopon-shell",
  "dekopon-storage-host",
  "dekopon-telemetry",

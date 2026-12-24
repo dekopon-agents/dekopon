@@ -139,6 +139,9 @@ impl Fixture {
 async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
     let fixture = Fixture::start(SlackExperience::Classic);
     for (rendered, note) in [START, "plan: 2", "plan: 3"].into_iter().enumerate() {
+        if rendered == 2 {
+            fixture.sink.emit(ProgressEvent::Steered { turn: 1 });
+        }
         fixture.sink.emit(note_event(note, None).await);
         fixture.sink.emit(ProgressEvent::ModelTurn {
             turn: rendered as u32 + 2,
@@ -172,12 +175,14 @@ async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
         assert_eq!(body["ts"], POST);
     }
     for (_, body) in &calls[..3] {
+        assert_eq!(body["blocks"][0]["title"], "Plan");
         assert_eq!(body["blocks"][1]["elements"][0]["text"]["text"], "Stop");
     }
     assert_plan(&calls[0].1, ["in_progress", "pending", "pending"]);
     assert_plan(&calls[1].1, ["complete", "in_progress", "pending"]);
     assert_plan(&calls[2].1, ["complete", "complete", "in_progress"]);
     assert_plan(&calls[3].1, ["complete"; 3]);
+    assert_eq!(calls[3].1["blocks"][0]["title"], "Plan complete");
     assert_eq!(calls[3].1["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(calls[4].0, "/api/chat.postMessage");
     assert_eq!(calls[4].1["text"], ANSWER);
@@ -273,88 +278,18 @@ async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
             cancellation,
             ..
         } = Fixture::start(SlackExperience::Agent);
-        sink.emit(note_event(START, None).await);
-        shown(&signal).await;
-        for note in ["plan: 2", "plan: 2", "plan: done"] {
-            sink.emit(note_event(note, None).await);
-        }
-        if let Some(terminal) = ending {
-            assert!(policy.terminal(terminal).await.accepted());
-        } else {
-            assert!(cancellation.cancel(CancelSource::User {
-                via: CancelVia::NativeStop
-            }));
-            shown(&signal).await;
-            policy.terminal(Terminal::Silent).await;
-        }
-        let calls = chat_calls(&http);
-        assert_eq!(calls.len(), 3, "{calls:?}");
-        assert_eq!(calls[1].0, "/api/chat.update");
-        assert_eq!(calls[1].1["ts"], POST);
-        assert_eq!(calls[1].1["blocks"][0]["title"], "Plan stopped");
-        assert_plan(&calls[1].1, ["complete", "error", "error"]);
-        assert_eq!(calls[2].0, "/api/chat.postMessage");
-    }
-}
-
-#[tokio::test]
-async fn a_steer_leaves_a_slack_plan_running_and_the_next_step_advances_it() {
-    let fixture = Fixture::start(SlackExperience::Classic);
-    fixture.show_first_two_steps().await;
-    fixture.sink.emit(ProgressEvent::Steered { turn: 1 });
-    fixture.sink.emit(note_event("plan: 3", None).await);
-    fixture.past_edit_floor(2).await;
-    shown(&fixture.signal).await;
-    let Fixture {
-        http,
-        mut policy,
-        sink,
-        ..
-    } = fixture;
-    sink.emit(note_event("plan: done", None).await);
-    assert!(
-        policy
-            .terminal(Terminal::Answered(OutboundReply::text(ANSWER)))
-            .await
-            .accepted()
-    );
-    let calls = chat_calls(&http);
-    assert_eq!(calls.len(), 5, "{calls:?}");
-    for (path, body) in &calls[1..4] {
-        assert_eq!(path, "/api/chat.update");
-        assert_eq!(body["ts"], POST);
-    }
-    for (_, body) in &calls[1..3] {
-        assert_eq!(body["blocks"][0]["title"], "Plan");
-    }
-    assert_plan(&calls[1].1, ["complete", "in_progress", "pending"]);
-    assert_plan(&calls[2].1, ["complete", "complete", "in_progress"]);
-    assert_eq!(calls[3].1["blocks"][0]["title"], "Plan complete");
-    assert_plan(&calls[3].1, ["complete"; 3]);
-    assert_eq!(calls[4].1["text"], ANSWER);
-}
-
-#[tokio::test]
-async fn a_real_stop_after_a_steer_still_stops_the_slack_plan() {
-    for ending in [
-        None,
-        Some(Terminal::Stopped(StopCause::MaxSteps)),
-        Some(Terminal::Failed("Could not continue.".to_owned())),
-    ] {
-        let Fixture {
-            http,
-            mut policy,
-            sink,
-            signal,
-            cancellation,
-            ..
-        } = Fixture::start(SlackExperience::Agent);
-        // Built first: building a note yields, and the steer and this step must still be queued when the stop arrives.
-        let next = note_event("plan: 2", None).await;
+        // Built first: building a note yields, and the steer and these steps must still be queued when the ending arrives.
+        let queued = [
+            note_event("plan: 2", None).await,
+            note_event("plan: 2", None).await,
+            note_event("plan: done", None).await,
+        ];
         sink.emit(note_event(START, None).await);
         shown(&signal).await;
         sink.emit(ProgressEvent::Steered { turn: 1 });
-        sink.emit(next);
+        for note in queued {
+            sink.emit(note);
+        }
         if let Some(terminal) = ending {
             assert!(policy.terminal(terminal).await.accepted());
         } else {

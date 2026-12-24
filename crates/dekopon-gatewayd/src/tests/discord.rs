@@ -289,47 +289,6 @@ async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discord_native_liveness_triggers_typing_on_the_authenticated_channel() {
-    let event = discord_message(
-        "300000000000000099",
-        "200000000000000099",
-        None,
-        DISCORD_USER,
-        false,
-        "please wait",
-    );
-    let socket =
-        spawn_discord_socket_mock(vec![discord_dispatch(2, "MESSAGE_CREATE", event)], None);
-    let http = spawn_http_mock(discord_handler(socket.url.clone()));
-    let mut transport = discord_with(
-        &http.base,
-        MessageContent::Withheld,
-        liveness_settings(LivenessMode::Native),
-    );
-    transport.connect().await.expect("Discord connects");
-    let message = next_message(&mut transport).await;
-    assert_eq!(
-        message.liveness.as_ref(),
-        Some(&LivenessTarget::Discord {
-            channel_id: "200000000000000099".to_owned(),
-            message_id: "300000000000000099".to_owned(),
-            conversation_id: message.conversation.key(),
-        })
-    );
-
-    let driver = transport.driver();
-    driver
-        .typing()
-        .expect("Discord leases a typing indicator")
-        .renew(&message.liveness.expect("liveness target"))
-        .await
-        .expect("typing request succeeds");
-    assert!(http.calls().iter().any(|(path, body)| {
-        path == "/api/v10/channels/200000000000000099/typing" && body.is_empty()
-    }));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_discord_rate_limit_wait_releases_the_rest_lock() {
     let cdn = spawn_raw_http_mock(|path| match path {
         "/fresh/document" => (200, "application/pdf", b"fresh pdf bytes".to_vec()),

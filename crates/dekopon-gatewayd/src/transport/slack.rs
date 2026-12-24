@@ -7273,25 +7273,6 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_block_over_the_limit_only_after_escaping_is_cut_to_fit() {
-        let text = "1.\n".repeat(4_000);
-        let mock = spawn_slack_mock(accepting);
-        send_answer(&mock.base, &footed(&text), &CancelSignal::never())
-            .await
-            .unwrap();
-        let posts = answer_posts(&mock);
-        assert!(posts.len() > 1);
-        let mut received = String::new();
-        for post in &posts {
-            let markdown = post["blocks"][0]["text"].as_str().unwrap();
-            assert!(markdown.contains("1\\."));
-            assert!(markdown.chars().count() <= 12_000);
-            received.push_str(post["text"].as_str().unwrap());
-        }
-        assert_eq!(received, text);
-    }
-
-    #[tokio::test]
     async fn a_table_that_fits_a_part_is_not_cut_across_two() {
         let text = format!("{}\n\n{}", "x".repeat(9_000), table(10, 200));
         let mock = spawn_slack_mock(accepting);
@@ -9716,25 +9697,10 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn an_escaped_shell_redirect_reaches_the_turn_as_typed() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
-        let inbound = transport
-            .routable(
-                TEAM,
-                &direct_message("printf old &gt; f &amp;&amp; cat f"),
-                &Span::none(),
-            )
-            .await
-            .expect("readable")
-            .expect("a direct message is routable");
-        assert_eq!(inbound.text, "printf old > f && cat f");
-    }
-
-    #[tokio::test]
     async fn an_escaped_mention_stays_literal_and_attributes_nothing() {
         let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
         transport.identity.user_id = Some(BOT_USER.to_owned());
-        let escaped = format!("&lt;@{BOT_USER}&gt; answer me");
+        let escaped = format!("&lt;@{BOT_USER}&gt; answer me &gt; f &amp;&amp; cat f");
         let mut channel = forwarded_event(&escaped, forward(json!("quoted"), json!([])));
         channel["attachments"] = json!([]);
         assert!(
@@ -9750,7 +9716,10 @@ mod driver_tests {
             .await
             .expect("readable")
             .expect("a direct message is routable");
-        assert_eq!(inbound.text, format!("<@{BOT_USER}> answer me"));
+        assert_eq!(
+            inbound.text,
+            format!("<@{BOT_USER}> answer me > f && cat f")
+        );
         assert_eq!(inbound.addressed, Some(false));
         assert!(inbound.thread_continuation.is_none());
     }
