@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{OPAQUE, OpaqueBody};
+use super::{OPAQUE, OpaqueBody, json_object, opaque_body};
 
 const MAX_ADDRESS_BYTES: usize = 254;
 const LOOKUP_FIELDS: [&str; 17] = [
@@ -25,7 +25,12 @@ const LOOKUP_FIELDS: [&str; 17] = [
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MailFact {
-    To { address: String, bytes: usize },
+    To {
+        address: String,
+        bytes: usize,
+        from: String,
+        envelope_from: String,
+    },
     Opaque(OpaqueMail),
 }
 
@@ -70,7 +75,17 @@ impl MailFact {
         }
     }
 
-    pub(super) fn sent_by(request: &Value) -> Option<Self> {
+    #[must_use]
+    pub fn posted(content_type: Option<&str>, body: &[u8]) -> Option<Self> {
+        let request = json_object(body, content_type)
+            .and_then(|_| serde_json::from_slice(body).map_err(|error| opaque_body(&error)));
+        match request {
+            Ok(request) => Self::sent_by(&request),
+            Err(kind) => Some(Self::Opaque(OpaqueMail::Body(kind))),
+        }
+    }
+
+    fn sent_by(request: &Value) -> Option<Self> {
         let Some(calls) = calls(request) else {
             return Some(Self::Opaque(OpaqueMail::NotOnePlainMail));
         };
@@ -86,6 +101,8 @@ impl MailFact {
                 Self::To {
                     address: draft.to.clone(),
                     bytes: draft.bytes,
+                    from: draft.from.clone(),
+                    envelope_from: submission.from.clone(),
                 }
             }
             _ => Self::Opaque(OpaqueMail::NotOnePlainMail),
@@ -102,6 +119,7 @@ enum Call<'a> {
 struct Draft<'a> {
     account: &'a str,
     id: &'a str,
+    from: String,
     to: String,
     bytes: usize,
 }
@@ -109,6 +127,7 @@ struct Draft<'a> {
 struct Submission<'a> {
     account: &'a str,
     draft: &'a str,
+    from: String,
     to: String,
 }
 
@@ -182,7 +201,6 @@ fn email_set(arguments: &Value) -> Option<Call<'_>> {
             "bodyValues",
         ],
     )?;
-    only_address(from)?;
     // A line break here could write a header of its own into the mail.
     if subject.as_str()?.contains(['\r', '\n']) {
         return None;
@@ -196,6 +214,7 @@ fn email_set(arguments: &Value) -> Option<Call<'_>> {
     Some(Call::Drafts(Draft {
         account: account.as_str()?,
         id,
+        from: only_address(from)?,
         to: only_address(to)?,
         bytes: body.as_str()?.len(),
     }))
@@ -206,10 +225,10 @@ fn submission(arguments: &Value) -> Option<Submission<'_>> {
     let (_id, created) = only_entry(create)?;
     let [email, _identity, envelope] = fields(created, ["emailId", "identityId", "envelope"])?;
     let [from, to] = fields(envelope, ["mailFrom", "rcptTo"])?;
-    address(from)?;
     Some(Submission {
         account: account.as_str()?,
         draft: email.as_str()?.strip_prefix('#')?,
+        from: address(from)?,
         to: only_address(to)?,
     })
 }

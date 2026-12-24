@@ -211,6 +211,7 @@ permit(principal == Dekopon::Principal::"cpetersen",
     assert_eq!(execution["provider"], "cli-probe");
     assert!(execution.get("output.digest").is_none(), "{execution}");
     assert!(execution.get("policy.revision").is_none(), "{execution}");
+    assert_eq!(execution["policy.ids"], "cpetersen-upper");
     assert_eq!(execution["policy.digest"], decision["policy.digest"]);
 
     assert_eq!(decision["trace_id"], CLIENT_TRACE_HEX, "{decision}");

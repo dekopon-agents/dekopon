@@ -19,14 +19,9 @@ use dekopon_shell::{
 };
 
 fn shell_threads() -> dekopon_process::ShellThreads {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
 }
 
 const BROKEN_PIPE: NonZeroU8 = NonZeroU8::new(141).expect("nonzero");
@@ -47,7 +42,6 @@ impl Processes {
             capability: format!("proc.{word}"),
             input: json!({ "stdinPiped": stdin_piped }),
             secret_use: None,
-            report: None,
         }))
     }
 }
@@ -245,7 +239,7 @@ fn head_bytes_closes_a_flood_after_the_exact_prefix() {
         "flood | head -c 2 | base64; echo ${PIPESTATUS[@]}",
         &Processes::default(),
     );
-    assert_eq!(outcome.output, "bGk=141 0 0", "{outcome:?}");
+    assert_eq!(outcome.output, "bGk=\n141 0 0", "{outcome:?}");
     let zero = Interpreter::new(Limits::default(), shell_threads()).run(
         "flood | head -c 0; echo ${PIPESTATUS[@]}",
         &Processes::default(),

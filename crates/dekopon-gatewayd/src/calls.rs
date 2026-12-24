@@ -1,13 +1,14 @@
 use std::{collections::HashMap, sync::Arc};
 
 use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
-use dekopon_broker_protocol::{Attestation, SendGate, WorkSink, gateway_control::Scope};
+use dekopon_broker_protocol::{Attestation, WorkSink, gateway_control::Scope};
 use dekopon_concurrency::Mutex;
 use dekopon_core::{InvocationId, PrincipalId};
-use dekopon_process::{JobId, TreeContext};
+use dekopon_process::{JobId, SubagentId, TreeContext};
 
 use crate::{
     config::ModelConfig,
+    progress::Tally,
     routes::{BoundRoute, RoutingTable},
 };
 
@@ -43,7 +44,7 @@ pub(crate) enum Caller {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Parent {
-    Free(JobId),
+    Free(SubagentId),
     Blocked(Option<JobId>),
 }
 
@@ -51,17 +52,25 @@ impl Caller {
     pub(crate) const fn job(self) -> Option<JobId> {
         match self {
             Self::Turn => None,
-            Self::Job(id) | Self::Subagent(Parent::Free(id)) => Some(id),
+            Self::Job(id) => Some(id),
+            Self::Subagent(Parent::Free(id)) => Some(id.job()),
             Self::Subagent(Parent::Blocked(job)) => job,
         }
     }
 
+    pub(crate) const fn subagent(self) -> Option<SubagentId> {
+        match self {
+            Self::Subagent(Parent::Free(id)) => Some(id),
+            Self::Turn | Self::Job(_) | Self::Subagent(Parent::Blocked(_)) => None,
+        }
+    }
+
     // A subagent cannot start jobs, so its own spawn blocks it, as a turn's does.
-    pub(crate) const fn child(self) -> Self {
-        Self::Subagent(match self {
-            Self::Job(id) => Parent::Free(id),
+    pub(crate) fn child(self, number: impl FnOnce(JobId) -> Option<SubagentId>) -> Option<Self> {
+        Some(Self::Subagent(match self {
+            Self::Job(id) => Parent::Free(number(id)?),
             Self::Turn | Self::Subagent(_) => Parent::Blocked(self.job()),
-        })
+        }))
     }
 }
 
@@ -72,12 +81,12 @@ pub(crate) struct Origin {
     pub(crate) route: BoundRoute,
     pub(crate) routes: Arc<RoutingTable>,
     pub(crate) progress: Option<Arc<dyn ProgressSink>>,
+    pub(crate) tally: Arc<Tally>,
 }
 
 pub(crate) struct ParentCall {
     pub(crate) claim: Option<Attestation>,
     pub(crate) principal: Option<PrincipalId>,
-    pub(crate) gate: Option<SendGate>,
     pub(crate) work: Option<WorkSink>,
     pub(crate) tree: TreeContext,
     pub(crate) origin: Arc<Origin>,
@@ -146,7 +155,6 @@ impl CallWatch for Watch {
             model,
             claim: call.claim.cloned(),
             principal: call.principal.cloned(),
-            gate: call.gate.cloned(),
             work: call.work.cloned(),
             tree: call.tree.clone(),
             origin: Arc::clone(&self.origin),
@@ -189,16 +197,22 @@ pub(crate) struct TurnCalls {
     routes: Arc<RoutingTable>,
     running: Running,
     caller: Caller,
+    tally: Arc<Tally>,
 }
 
 impl TurnCalls {
-    pub(crate) const fn new(live: Arc<LiveCalls>, routes: Arc<RoutingTable>) -> Self {
+    pub(crate) fn new(live: Arc<LiveCalls>, routes: Arc<RoutingTable>) -> Self {
         Self {
             live,
             routes,
             running: Running::Configured,
             caller: Caller::Turn,
+            tally: Arc::default(),
         }
+    }
+
+    pub(crate) fn tally(&self) -> Arc<Tally> {
+        Arc::clone(&self.tally)
     }
 
     pub(crate) fn select(&mut self, model: &Arc<ModelConfig>) {
@@ -237,6 +251,7 @@ impl TurnCalls {
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),
                 progress: progress.cloned(),
+                tally: Arc::clone(&self.tally),
             }),
         })
     }
@@ -248,8 +263,8 @@ mod tests {
 
     use dekopon_agent::BrokerLeg;
     use dekopon_broker_protocol::{
-        BrokerClient, BrokerRequest, ChatTransportKind, CommandRunOutcome, ConversationLevel,
-        FrameLimits, ResponseEnvelope, SendDecision,
+        BrokerClient, BrokerRequest, ChatTransportKind, ConversationLevel, FrameLimits,
+        ResponseEnvelope,
     };
     use dekopon_process::{CallBudget, CancelSignal, Limits, ShellThreads};
     use dekopon_test_support::{BrokerFixture, next_broker_reply};
@@ -291,19 +306,11 @@ mod tests {
                     Vec::new(),
                     vec!["probe".to_owned()],
                     std::collections::BTreeMap::new(),
-                    None,
                     Some("speaker".parse().unwrap()),
                 ),
                 Vec::new(),
             ),
-            (
-                ResponseEnvelope::command_run(CommandRunOutcome::Rendered {
-                    stdout: "probed\n".to_owned(),
-                    stderr: String::new(),
-                    status: 0,
-                }),
-                Vec::new(),
-            ),
+            (crate::tests::rendered("probed\n", "", 0), Vec::new()),
         ]);
         let broker = BrokerFixture::scripted(directory.path(), {
             let live = Arc::clone(&live);
@@ -337,14 +344,8 @@ mod tests {
         .unwrap()
         .with_identifiers(identifiers)
         .with_participant("bob")
-        .with_send_gate(SendGate::new(
-            Arc::new(dekopon_concurrency::AsyncRwLock::backpressure(
-                "room.writes",
-                (),
-            )),
-            || SendDecision::Admit,
-        ))
         .with_call_watch(watch);
+        dekopon_test_support::supply_worker();
         let threads = ShellThreads::new(4, tokio::runtime::Handle::current());
         let (nested, nested_signal) = CancelSignal::pair();
         let tree = TreeContext::new(
@@ -396,7 +397,6 @@ mod tests {
             parent.principal.as_ref().map(PrincipalId::as_str),
             Some("speaker")
         );
-        assert!(parent.gate.is_some());
         assert!(parent.origin.progress.is_some());
         assert!(live.calls.lock().is_empty());
     }
@@ -450,7 +450,6 @@ mod tests {
                 tree: &tree,
                 claim: Some(&claim),
                 principal: Some(&"alice".parse().unwrap()),
-                gate: None,
                 work: None,
             });
             (scope_of(&claim, "alice", &invocation), registered)

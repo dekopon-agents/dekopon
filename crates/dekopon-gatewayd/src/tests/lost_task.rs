@@ -80,14 +80,7 @@ async fn cold_asset_turn(command: Option<&str>) {
     )];
     let first = match command {
         Some(command) => {
-            responses.push(ResponseEnvelope::command_run(
-                serde_json::from_value(json!({
-                    "outcome": "proposed",
-                    "capability": "image.edit",
-                    "input": {"image": "chat-asset:1"}
-                }))
-                .unwrap(),
-            ));
+            responses.push(invoked("image.edit", json!({"image": "chat-asset:1"})));
             responses.push(ResponseEnvelope::invocation(
                 record_success(),
                 Vec::new(),
@@ -181,12 +174,7 @@ pub(super) fn python_responses() -> Vec<ResponseEnvelope> {
             vec!["python".into()],
             BTreeMap::new(),
         ),
-        ResponseEnvelope::command_run(
-            serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "python.eval", "input": {}
-            }))
-            .unwrap(),
-        ),
+        invoked("python.eval", json!({})),
         ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
     ]
 }

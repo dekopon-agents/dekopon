@@ -1,11 +1,22 @@
 mod bindings {
     wit_bindgen::generate!({
-        path: "wit",
-        world: "provider",
+        path: "../../../crates/dekopon-provider-sdk/wit",
+        inline: r#"
+            package dekopon:clock-raw-probe@0.1.0;
+
+            world provider {
+                include dekopon:provider/provider-cli@0.4.0;
+                import dekopon:clock/wall@1.1.0;
+            }
+        "#,
+        world: "dekopon:clock-raw-probe/provider",
         generate_all,
         pub_export_macro: true,
     });
 }
+
+const HELP: &str =
+    "Usage: date [--help]\n\nProposes `clock.now`, which prints the broker host's wall clock.\n";
 
 struct RawClock;
 impl bindings::Guest for RawClock {
@@ -34,6 +45,10 @@ impl bindings::Guest for RawClock {
     }
 
     fn run_command(argv: Vec<String>, _: bool) -> String {
+        if argv.iter().any(|arg| arg == "--help") {
+            return serde_json::json!({"outcome":"rendered","stdout":HELP,"stderr":"","status":0})
+                .to_string();
+        }
         if argv.iter().any(|arg| arg == "--clock-in-run-command") {
             let _ = bindings::dekopon::clock::wall::now_unix_millis();
         }

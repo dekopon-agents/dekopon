@@ -12,16 +12,15 @@ use dekopon_broker_protocol::{
 };
 use dekopon_core::SecretUseProposal;
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker as _, CommandProposal, Streams};
-use dekopon_tui::{
-    record::{CallOutcome, RecordingInvoker, Sequence, SessionEvent},
-    session::{LegHandle, assets::ConsoleAssets, open_agent, open_agent_with_assets},
-};
+use dekopon_tui::session::{LegHandle, assets::ConsoleAssets, open_agent, open_agent_with_assets};
 use serde_json::{Value, json};
 use std::{
     io::{Read as _, Write as _},
     os::unix::{fs::PermissionsExt as _, net::UnixStream},
     sync::Arc,
 };
+
+dekopon_test_support::script_worker!();
 
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
@@ -330,9 +329,8 @@ async fn console_forwards_attestation_secret_intent_and_descriptors_not_inline_s
     )
     .await
     .unwrap();
-    let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     tokio::task::spawn_blocking(move || {
-        let invoker = RecordingInvoker::new(LegHandle(Arc::new(leg)), events, Sequence::default());
+        let invoker = LegHandle(Arc::new(leg));
         assert_eq!(invoker.command_word_help()["probe"], "probe upper");
         let (stdin, mut writer) = UnixStream::pair().unwrap();
         writer.write_all(b"hello from stdin\n").unwrap();
@@ -342,18 +340,7 @@ async fn console_forwards_attestation_secret_intent_and_descriptors_not_inline_s
         assert!(matches!(result, dekopon_shell::RunResult::Invoked { secret_use: Some(ref received), result: CapabilityCallResult::Exited { status, ref stderr }, .. } if *received == secret && status.get() == 141 && stderr.is_empty()));
         let mut output = String::new();
         reader.read_to_string(&mut output).unwrap();
-        assert_eq!(output, "HELLO FROM STDIN\n", "observation must not consume provider stdout");
+        assert_eq!(output, "HELLO FROM STDIN\n");
     }).await.unwrap();
     server.await.unwrap();
-    let SessionEvent::Capability(call) = receiver.try_recv().unwrap() else {
-        panic!("expected recorded terminal result")
-    };
-    assert_eq!(
-        call.outcome,
-        CallOutcome::Exited {
-            status: 141,
-            stderr: String::new()
-        }
-    );
-    assert_eq!(call.payloads().len(), 1);
 }

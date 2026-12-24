@@ -1,0 +1,601 @@
+use std::io::Write as _;
+use std::process::ExitCode as ProcessExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dekopon_concurrency::{Backpressure, Mutex};
+use dekopon_process::{CallBudget, Lender, ShellThreads, Shortfall, StopNotice, pipe::PipeReader};
+use tokio::{runtime::Handle, sync::oneshot, task::JoinSet};
+use tracing_subscriber::layer::SubscriberExt as _;
+
+use super::*;
+use crate::{
+    CapabilityDescription, CommandProposal, JobControl, interp,
+    interp::telemetry::{relay::RelayLayer, stage_read},
+    parser::parse_defining,
+};
+
+const SCRIPT_THREAD: ThreadName = ThreadName::new("sh-script");
+
+#[derive(Debug)]
+struct TooLarge {
+    maximum: usize,
+}
+
+pub(crate) struct Control {
+    stream: AsyncMutex<DescriptorStream, Backpressure>,
+    borrowing: AsyncMutex<(), Backpressure>,
+    runtime: Handle,
+    stop: StopNotice,
+    ended: AtomicBool,
+    // Sent with the end itself: a process killed between the two would have the gateway say it twice.
+    closing: Mutex<Option<Vec<Printed>>>,
+}
+
+impl std::fmt::Debug for Control {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Control")
+    }
+}
+
+fn current_span() -> Option<u64> {
+    tracing::Span::current().id().map(|id| id.into_u64())
+}
+
+impl Control {
+    fn new(socket: UnixStream, runtime: Handle) -> std::io::Result<Self> {
+        Ok(Self {
+            stream: AsyncMutex::backpressure("shell.script_process", framed(socket)?),
+            borrowing: AsyncMutex::backpressure("shell.script_process.borrowing", ()),
+            runtime,
+            stop: StopNotice::default(),
+            ended: AtomicBool::new(false),
+            closing: Mutex::new("shell.script_process.closing", None),
+        })
+    }
+
+    fn end(&self, exit: ExitCode) {
+        self.ended.store(true, Ordering::Release);
+        let closing = self.closing.lock().take().unwrap_or_default();
+        let exit = exit.get();
+        let ended = Message::Ended { closing, exit };
+        let sent = self.runtime.block_on(self.send(&ended, &[]));
+        if let (Err(TooLarge { .. }), Message::Ended { closing, .. }) = (sent, ended) {
+            for printed in closing {
+                self.tell(&Message::Print(printed));
+            }
+            let closing = Vec::new();
+            self.tell(&Message::Ended { closing, exit });
+        }
+    }
+
+    pub(crate) fn hold_closing(&self) {
+        self.closing.lock().get_or_insert_default();
+    }
+
+    pub(crate) fn print(&self, printed: Printed) {
+        if let Some(closing) = &mut *self.closing.lock() {
+            return closing.push(printed);
+        }
+        self.tell(&Message::Print(printed));
+    }
+
+    pub(crate) fn act(
+        &self,
+        word: HostWord,
+        argv: &[String],
+        tree: &TreeContext,
+    ) -> Result<CommandResult, CommandFailure> {
+        let act = Message::Act {
+            span: current_span(),
+            in_job: tree.job_assets.is_some(),
+            word,
+            argv: argv.to_vec(),
+        };
+        // What it runs in the gateway draws on the same turn.
+        self.tell(&Message::Return(tree.take_unused()));
+        match self.ask::<Acted>(&act, &[]) {
+            Ok(Ok((Acted::Said(text), _))) => Ok(CommandResult::value(text.into())),
+            Ok(Ok((Acted::Asked, _))) => Err(CommandFailure::Fatal(FatalError::Asked)),
+            Ok(Ok((Acted::Limit(limit), _))) => Err(limit.into()),
+            Ok(Ok((Acted::Failed { message, status }, _))) => Err(CommandFailure::Status {
+                message,
+                status: status.into(),
+            }),
+            Ok(Err(TooLarge { maximum })) => Err(CommandFailure::usage(format!(
+                "its arguments are over the {maximum}-byte limit for one command, so it did not run"
+            ))),
+            Err(error) => {
+                Streams::open_failed(&error);
+                Err(CommandFailure::failed(
+                    "its answer stream could not be opened",
+                ))
+            }
+        }
+    }
+
+    pub(super) fn jobs(
+        &self,
+        bytes: u64,
+        request: &File,
+        spool: Option<&File>,
+    ) -> std::io::Result<(jobs::Served, Option<OwnedFd>)> {
+        let message = Message::Jobs {
+            span: current_span(),
+            bytes,
+        };
+        let files: Vec<_> = std::iter::once(request)
+            .chain(spool)
+            .map(|file| file.as_fd())
+            .collect();
+        match self.ask(&message, &files)? {
+            Ok((served, files)) => Ok((served, files.into_iter().next())),
+            Err(TooLarge { maximum }) => Err(std::io::Error::other(format!(
+                "a job request was over {maximum} bytes"
+            ))),
+        }
+    }
+
+    async fn send(
+        &self,
+        message: &Message,
+        descriptors: &[BorrowedFd<'_>],
+    ) -> Result<(), TooLarge> {
+        let mut stream = self.stream.lock().await;
+        let sent = stream
+            .write_frame(message, descriptors, FrameLimits::default())
+            .await;
+        match sent {
+            Ok(()) => Ok(()),
+            Err(ProtocolError::FrameTooLarge { maximum, .. }) => Err(TooLarge { maximum }),
+            Err(error) => gateway_gone(&error),
+        }
+    }
+
+    fn tell(&self, message: &Message) {
+        if let Err(TooLarge { maximum }) = self.runtime.block_on(self.send(message, &[])) {
+            eprintln!("a message over {maximum} bytes was not sent");
+        }
+    }
+
+    fn ask<T: DeserializeOwned>(
+        &self,
+        message: &Message,
+        sending: &[BorrowedFd<'_>],
+    ) -> std::io::Result<Result<(T, Vec<OwnedFd>), TooLarge>> {
+        self.runtime.block_on(self.asked(message, sending))
+    }
+
+    async fn asked<T: DeserializeOwned>(
+        &self,
+        message: &Message,
+        sending: &[BorrowedFd<'_>],
+    ) -> std::io::Result<Result<(T, Vec<OwnedFd>), TooLarge>> {
+        let (ours, theirs) = Streams::socket_pair()?;
+        let mut descriptors = vec![theirs.as_fd()];
+        descriptors.extend(sending);
+        if let Err(too_large) = self.send(message, &descriptors).await {
+            return Ok(Err(too_large));
+        }
+        // macOS can drop what a descriptor holds while it is in flight, so `theirs` and what the
+        // caller sent stay open here until the answer.
+        match framed(ours)?
+            .read_frame_when_ready::<Reply<T>>(FrameLimits::default())
+            .await
+        {
+            Ok((Reply { stop, value }, received)) => {
+                if let Some(limit) = stop {
+                    self.stop.give(limit);
+                }
+                Ok(Ok((value, received)))
+            }
+            Err(error) => gateway_gone(&error),
+        }
+    }
+
+    async fn borrow(&self, kind: Borrowed, shortfall: Shortfall<'_>) -> bool {
+        let _turn = self.borrowing.lock().await;
+        let Some(short) = shortfall.now() else {
+            return true;
+        };
+        let borrow = Message::Borrow {
+            kind,
+            short: short.get(),
+        };
+        match self.asked::<Option<u64>>(&borrow, &[]).await {
+            Ok(Ok((Some(granted), _))) => {
+                shortfall.give(granted);
+                true
+            }
+            Ok(Ok((None, _)) | Err(TooLarge { .. })) => false,
+            Err(error) => {
+                Streams::open_failed(&error);
+                false
+            }
+        }
+    }
+}
+
+// This process leads its group, so a `jq` it started goes too. Its stderr went with the gateway, so
+// only the exit status can carry a failure.
+fn end_group() -> ! {
+    match rustix::process::kill_current_process_group(rustix::process::Signal::KILL) {
+        Ok(()) => std::process::exit(1),
+        Err(error) => std::process::exit(error.raw_os_error()),
+    }
+}
+
+fn gateway_gone(error: &ProtocolError) -> ! {
+    let said = writeln!(
+        std::io::stderr(),
+        "the gateway stopped answering: {}",
+        error_chain(error)
+    );
+    match said {
+        Ok(()) => std::process::exit(1),
+        Err(_unread) => end_group(),
+    }
+}
+
+struct Gateway {
+    control: Arc<Control>,
+    participant: Option<String>,
+    granted: Vec<String>,
+    command_words: Vec<String>,
+    local_progress: bool,
+    jobs: jobs::RemoteJobs,
+}
+
+impl CapabilityInvoker for Gateway {
+    fn participant_handle(&self) -> Option<&str> {
+        self.participant.as_deref()
+    }
+
+    fn granted(&self) -> Vec<String> {
+        self.granted.clone()
+    }
+
+    fn command_words(&self) -> Vec<String> {
+        self.command_words.clone()
+    }
+
+    fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
+        let description = match self
+            .control
+            .ask(&Message::Describe(capability.to_owned()), &[])
+        {
+            Ok(Ok((description, _))) => description,
+            Ok(Err(TooLarge { .. })) => None,
+            Err(error) => {
+                Streams::open_failed(&error);
+                None
+            }
+        };
+        description.map(|description| CapabilityDescription {
+            capability: capability.to_owned(),
+            description,
+        })
+    }
+
+    fn has_local_progress(&self) -> bool {
+        self.local_progress
+    }
+
+    fn note(&self, text: &str, eta: Option<Duration>) {
+        self.control.tell(&Message::Note {
+            text: text.to_owned(),
+            eta,
+        });
+    }
+
+    fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
+        let word = call.word.clone();
+        // A script that this command's provider starts draws on the same turn.
+        self.control.tell(&Message::Return(tree.take_unused()));
+        let message = Message::Run {
+            span: current_span(),
+            in_job: tree.job_assets.is_some(),
+            call,
+        };
+        let mut sending = vec![streams.stdout.as_fd()];
+        sending.extend(streams.stdin.as_ref().map(|stdin| stdin.as_fd()));
+        match self.control.ask::<Answer>(&message, &sending) {
+            Ok(Ok((
+                Answer {
+                    ran,
+                    result,
+                    assets,
+                },
+                _,
+            ))) => {
+                if let Some(job) = &tree.job_assets {
+                    job.apply(assets);
+                }
+                match ran {
+                    Ran::Invoked { capability } => RunResult::Invoked {
+                        capability,
+                        input: serde_json::Value::Null,
+                        secret_use: None,
+                        result,
+                    },
+                    Ran::Returned => RunResult::Returned(result),
+                    Ran::Uncertain => RunResult::Uncertain(result),
+                }
+            }
+            // Bash's status for an argument list that is too long; 1 would read as "not yet" in a check.
+            Ok(Err(TooLarge { maximum })) => RunResult::Returned(CapabilityCallResult::Exited {
+                status: std::num::NonZeroU8::MIN.saturating_add(125),
+                stderr: format!(
+                    "{word}: its arguments are over the {maximum}-byte limit for one command, so it did not run. Send long text through a pipe instead."
+                ),
+            }),
+            Err(error) => {
+                Streams::open_failed(&error);
+                RunResult::Returned(CapabilityCallResult::Denied {
+                    reason: "its answer stream could not be opened".to_owned(),
+                })
+            }
+        }
+    }
+
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        Some(&self.jobs)
+    }
+
+    // Only `wake` and `ask` invoke directly, and the gateway runs those whole.
+    fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
+        CapabilityCallResult::NotFound
+    }
+}
+
+pub fn run_script_process_if_requested(
+    limit_allocator: impl FnOnce(u64) -> Result<(), String>,
+) -> Option<ProcessExitCode> {
+    std::env::var_os(SCRIPT_PROCESS_MARKER)?;
+    Some(match serve(limit_allocator) {
+        Ok(()) => ProcessExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ProcessExitCode::FAILURE
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn limit_memory(_: impl FnOnce(u64) -> Result<(), String>) -> Result<(), String> {
+    use rustix::process::{Resource, Rlimit, setrlimit};
+    let none = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    setrlimit(Resource::Core, none)
+        .map_err(|error| format!("could not turn core dumps off: {error}"))?;
+    // Each thread reserves addresses it never uses, so a limit on addresses would refuse them.
+    jq_worker::limit_memory(Resource::Data, "VmData:")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn limit_memory(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), String> {
+    limit_allocator(jq_worker::MEMORY_HEADROOM)
+}
+
+fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: this process, which ends with it; bound: the main thread alone drives it"
+    )]
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not start a runtime: {error}"))?;
+    let socket = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|error| format!("could not open the gateway's socket: {error}"))?;
+    let gateway = socket
+        .try_clone()
+        .map_err(|error| format!("could not watch the gateway's socket: {error}"))?;
+    let _reactor = runtime.enter();
+    let mut incoming = framed(UnixStream::from(gateway))
+        .map_err(|error| format!("could not watch the gateway's socket: {error}"))?;
+    let (start, _) = runtime
+        .block_on(incoming.read_frame::<Start>(to_process()))
+        .map_err(|error| format!("could not read the script: {}", error_chain(&error)))?;
+    limit_memory(limit_allocator)?;
+    jq_worker::set_worker_executable(start.executable.clone())
+        .map_err(|_already| "a worker executable was already supplied".to_owned())?;
+    let control = Control::new(UnixStream::from(socket), runtime.handle().clone())
+        .map_err(|error| format!("could not open the gateway's socket: {error}"))?;
+
+    // One thread more than the scripts may use, for the first script itself.
+    let threads = ShellThreads::new(
+        start.shell_threads.saturating_add(1),
+        runtime.handle().clone(),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: this process, which joins its scripts before it ends; bound: one ShellThreads permit each"
+    )]
+    thread::scope(|scope| {
+        let first = Script {
+            start,
+            control: Arc::new(control),
+            stdin: None,
+        };
+        let stop = first.control.stop.clone();
+        let mut finished = first
+            .spawn(scope, &threads)
+            .map_err(|(_, cause)| interp::fatal_message(&cause))?;
+        // Every other thread's socket waits are driven from here.
+        runtime.block_on(async {
+            let mut children = JoinSet::new();
+            loop {
+                while children.try_join_next().is_some() {}
+                let told = tokio::select! {
+                    _ = &mut finished => return Ok(()),
+                    told = incoming.read_frame_when_ready::<ToProcess>(to_process()) => told,
+                };
+                match told {
+                    Ok((ToProcess::Stop(limit), _)) => stop.give(limit),
+                    Ok((ToProcess::Child(start), sockets)) => {
+                        let child = Script::child(*start, sockets, runtime.handle())
+                            .map_err(|error| format!("could not open a child's socket: {error}"))?;
+                        let (script, listening) = child;
+                        let control = Arc::clone(&script.control);
+                        match script.spawn(scope, &threads) {
+                            Ok(finished) => {
+                                children.spawn(listen(listening, control, finished));
+                            }
+                            Err((control, cause)) => {
+                                children.spawn(refuse(control, cause));
+                            }
+                        }
+                    }
+                    Err(_gone) => end_group(),
+                }
+            }
+        })
+    })
+}
+
+async fn listen(
+    mut gateway: DescriptorStream,
+    control: Arc<Control>,
+    mut finished: oneshot::Receiver<()>,
+) {
+    loop {
+        let told = tokio::select! {
+            _ = &mut finished => return,
+            told = gateway.read_frame_when_ready::<ToProcess>(to_process()) => told,
+        };
+        match told {
+            Ok((ToProcess::Stop(limit), _)) => control.stop.give(limit),
+            // The gateway also hangs up once the script has said that it ended.
+            Err(_gone) if control.ended.load(Ordering::Acquire) => return,
+            Ok((ToProcess::Child(_), _)) | Err(_) => end_group(),
+        }
+    }
+}
+
+async fn refuse(control: Arc<Control>, cause: FatalError) {
+    let message = format!("{}\n", interp::fatal_message(&cause)).into_bytes();
+    let ended = Message::Ended {
+        closing: vec![Printed::Bytes(message)],
+        exit: fatal_exit_code(&cause).get(),
+    };
+    let mut stream = control.stream.lock().await;
+    sent(
+        stream
+            .write_frame(&ended, &[], FrameLimits::default())
+            .await,
+    );
+}
+
+fn lender(control: &Arc<Control>, kind: Borrowed) -> Lender {
+    let control = Arc::clone(control);
+    Box::new(move |shortfall| control.runtime.block_on(control.borrow(kind, shortfall)))
+}
+
+struct Script {
+    start: Start,
+    control: Arc<Control>,
+    stdin: Option<UnixStream>,
+}
+
+impl Script {
+    fn child(
+        start: Start,
+        sockets: Vec<OwnedFd>,
+        runtime: &Handle,
+    ) -> std::io::Result<(Self, DescriptorStream)> {
+        let mut sockets = sockets.into_iter().map(UnixStream::from);
+        let socket = sockets
+            .next()
+            .ok_or_else(|| std::io::Error::other("it came without one"))?;
+        let listening = framed(socket.try_clone()?)?;
+        let control = Arc::new(Control::new(socket, runtime.clone())?);
+        let stdin = sockets.next();
+        Ok((
+            Self {
+                start,
+                control,
+                stdin,
+            },
+            listening,
+        ))
+    }
+
+    fn spawn<'scope>(
+        self,
+        scope: &'scope Scope<'scope, '_>,
+        threads: &ShellThreads,
+    ) -> Result<oneshot::Receiver<()>, (Arc<Control>, FatalError)> {
+        let control = Arc::clone(&self.control);
+        let [permit] = match threads.reserve() {
+            Ok(permit) => permit,
+            Err(limit) => return Err((control, FatalError::Limit(limit))),
+        };
+        let (done, finished) = oneshot::channel();
+        let threads = threads.clone();
+        let started = permit.spawn(scope, SCRIPT_THREAD, move || {
+            let _done = done;
+            let relay = Arc::clone(&self.control);
+            let relayed = tracing_subscriber::registry()
+                .with(RelayLayer(move |event| relay.tell(&Message::Trace(event))));
+            tracing::subscriber::with_default(relayed, || self.interpret(threads));
+        });
+        match started {
+            Ok(_joined_by_the_scope) => Ok(finished),
+            Err(error) => {
+                let cause = ProcessError::Unstarted(error_chain(&error));
+                Err((control, FatalError::Process(cause)))
+            }
+        }
+    }
+
+    fn interpret(self, threads: ShellThreads) {
+        let Self {
+            start,
+            control,
+            stdin,
+        } = self;
+        let mut tree = TreeContext::new(
+            start.tree_limits,
+            CallBudget::resume(start.calls_used, start.calls_maximum),
+            threads,
+        )
+        .ending_after(start.remaining, control.stop.clone())
+        .borrowing(
+            lender(&control, Borrowed::Steps),
+            lender(&control, Borrowed::ValueBytes),
+        );
+        tree.tool_output = start.tool_output.map(Arc::new);
+        let budget = Budget::start_tree(start.limits, tree.clone())
+            .read_by(start.audience)
+            .through(Arc::clone(&control));
+        let stdin = stdin.map(|socket| PipeReader::from_timed_socket(socket, None, stage_read));
+        let exit = match parse_defining(&start.script) {
+            Ok((program, definitions)) => {
+                let gateway = Gateway {
+                    jobs: jobs::RemoteJobs::new(
+                        Arc::clone(&control),
+                        start.background,
+                        tree.clone(),
+                        definitions,
+                    ),
+                    control: Arc::clone(&control),
+                    participant: start.participant,
+                    granted: start.granted,
+                    command_words: start.command_words,
+                    local_progress: start.local_progress,
+                };
+                interp::execute(&program, start.prev.as_deref(), stdin, &gateway, budget).1
+            }
+            Err(error) => {
+                budget.output().push_fragment(&interp::syntax_error(error));
+                ExitCode::SYNTAX
+            }
+        };
+        control.tell(&Message::Return(tree.take_unused()));
+        control.end(exit);
+    }
+}

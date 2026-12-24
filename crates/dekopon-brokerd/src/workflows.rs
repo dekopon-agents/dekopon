@@ -177,7 +177,7 @@ pub enum GrantRefusal {
         policy_ids: Vec<String>,
     },
     Login {
-        login: SecretDrn,
+        logins: Vec<SecretDrn>,
         reason: &'static str,
         policy_ids: Vec<String>,
         detail: Option<Box<ProviderFailureDetail>>,
@@ -242,14 +242,19 @@ impl fmt::Display for Refused {
                 write!(formatter, "{reason} by {}", policy_ids.join(", "))
             }
             Self::Grant(GrantRefusal::Login {
-                login,
+                logins,
                 reason,
                 policy_ids,
                 detail,
             }) => {
-                write!(formatter, "{reason}: login {login}")?;
-                if let Some(detail) = detail {
-                    write!(formatter, ": {detail}")?;
+                let logins = logins.iter().map(SecretDrn::as_str).collect::<Vec<_>>();
+                write!(formatter, "{reason}: login {}", logins.join(", "))?;
+                match detail {
+                    Some(detail) if detail.code == *reason => {
+                        write!(formatter, ": {}", detail.message.trim_end_matches('.'))?;
+                    }
+                    Some(detail) => write!(formatter, ": {detail}")?,
+                    None => {}
                 }
                 write!(
                     formatter,
@@ -436,14 +441,12 @@ async fn run_step(
         Err(error) => Err(ParseFailure::Host(error)),
     };
     let named = proposed.map_err(parse)?;
-    if !ready.secrets_unchecked
-        && let Some(login) = broker.secret_use_or_default(context.actor(), &step.capability, named)
-    {
+    if !ready.secrets_unchecked {
         broker
-            .bind_secret_use(&context, &step.capability, &mut decision, Some(&login))
+            .check_login(&context, &step.capability, named, &mut decision)
             .map_err(|refusal| {
                 Refused::Grant(GrantRefusal::Login {
-                    login: login.secret().clone(),
+                    logins: refusal.secrets,
                     reason: refusal.reason,
                     policy_ids: refusal.policy_ids,
                     detail: refusal.detail,

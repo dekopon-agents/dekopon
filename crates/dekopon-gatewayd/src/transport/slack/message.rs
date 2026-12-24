@@ -7,7 +7,7 @@ use super::{
     SlackReplier, Tables, answer_blocks, canonical_timestamp, fits_update, footer_uuid, may_pass,
     refusal, warn_table_refused,
 };
-use crate::transport::{ReplyTarget, TransportError};
+use crate::transport::{PostFate, ReplyTarget, TransportError};
 
 // Slack attaches a share to its message after confirming the upload.
 const SHARE_LOOKUP_DELAYS: [Duration; 4] = [
@@ -21,6 +21,7 @@ const SHARE_LOOKUP_DELAYS: [Duration; 4] = [
 pub(crate) struct Sent {
     pub(super) messages: Vec<String>,
     pub(super) share: Option<String>,
+    pub(crate) files: PostFate,
 }
 
 impl SlackReplier {

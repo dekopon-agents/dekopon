@@ -342,7 +342,7 @@ async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn steer_seen_targets_only_the_second_authenticated_inbound_on_supported_drivers() {
+async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers() {
     use dekopon_test_support::DriverCall;
 
     for transport in ["slack", "discord", "whatsapp"] {
@@ -382,6 +382,7 @@ async fn steer_seen_targets_only_the_second_authenticated_inbound_on_supported_d
                 thread_ts: "1700000000.000001".to_owned(),
                 message_ts: id.to_owned(),
                 initiator_user_id: "U123".to_owned(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: "dev".to_owned(),
             },
             "discord" => LivenessTarget::Discord {
@@ -397,6 +398,13 @@ async fn steer_seen_targets_only_the_second_authenticated_inbound_on_supported_d
         };
         let mut first = message("first");
         first.liveness = Some(target("inbound-1"));
+        let anchor = crate::wake::Anchor::for_job(&first, &route).unwrap();
+        let job = dekopon_process::JobId::new(1);
+        let asker = dekopon_process::SubagentId::new(job, 1);
+        let from_jobs = [
+            anchor.job_inbound(job, "finished".into(), None),
+            anchor.question_inbound(asker, "which?".into(), None, None, CancelSignal::never()),
+        ];
         let running = tokio::spawn(run_session(
             Arc::clone(&runner),
             route.clone(),
@@ -407,13 +415,15 @@ async fn steer_seen_targets_only_the_second_authenticated_inbound_on_supported_d
         let mut second = message("second");
         second.message_id = MessageId::Native("0123456789abcdef0123456789abcdef-2-2".to_owned());
         second.liveness = Some(target("inbound-2"));
-        run_session(
-            runner,
-            route,
-            second,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
+        for joining in [second].into_iter().chain(from_jobs) {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                joining,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
         assert_eq!(
             driver
                 .calls()

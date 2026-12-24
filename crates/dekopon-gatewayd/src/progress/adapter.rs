@@ -1,16 +1,16 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
-use dekopon_agent::{ProgressEvent, ProgressSink, SessionOutcome};
+use dekopon_agent::{ProgressEvent, ProgressNote, ProgressSink, SessionOutcome};
 use dekopon_concurrency::{Mutex, Refuse, Sender};
 
-use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
+use super::{CustomFooter, Footer, line::Meter};
 use dekopon_model::ModelText;
 use tokio::sync::{mpsc, watch};
 
-use crate::transport::StreamedText;
+use crate::transport::{CallLine, ChatDriver, ReplyTarget, StreamedText, slack::card::Steps};
 
 pub(crate) const EVENT_QUEUE: usize = 64;
 
@@ -25,8 +25,11 @@ pub(crate) struct ProgressCounters {
     pub dropped: AtomicU32,
     pub notes_dropped: AtomicU32,
     pub deltas: AtomicU32,
+    pub answered: AtomicBool,
     pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
+    pub steps: Option<watch::Sender<Steps>>,
+    pub live_answer: bool,
 }
 
 pub(crate) struct QueuedEvent {
@@ -36,7 +39,7 @@ pub(crate) struct QueuedEvent {
 
 #[derive(Default)]
 struct Models {
-    custom: Option<CustomFooter>,
+    meter: Option<Meter>,
     switched: Option<Switch>,
     children: Vec<String>,
 }
@@ -46,9 +49,16 @@ struct Switch {
     to: String,
 }
 
+pub(super) struct CallLines {
+    pub driver: Arc<dyn ChatDriver>,
+    pub reply: ReplyTarget,
+    pub trace: dekopon_core::TraceId,
+}
+
 pub(crate) struct ProgressAdapter {
     tracking: crate::message_status::Tracking,
     transport: String,
+    calls: CallLines,
     events: Sender<QueuedEvent, Refuse>,
     text: watch::Sender<StreamedText>,
     turn: AtomicU32,
@@ -59,9 +69,10 @@ pub(crate) struct ProgressAdapter {
 }
 
 impl ProgressAdapter {
-    pub(crate) fn new(
+    pub(super) fn new(
         tracking: crate::message_status::Tracking,
         transport: String,
+        calls: CallLines,
         events: Sender<QueuedEvent, Refuse>,
         text: watch::Sender<StreamedText>,
         counters: Arc<ProgressCounters>,
@@ -69,6 +80,7 @@ impl ProgressAdapter {
         Self {
             tracking,
             transport,
+            calls,
             events,
             text,
             turn: AtomicU32::new(NO_TURN),
@@ -82,6 +94,9 @@ impl ProgressAdapter {
 
 impl ProgressAdapter {
     fn update_card(&self, event: &ProgressEvent) {
+        if let Some(steps) = &self.counters.steps {
+            steps.send_if_modified(|steps| steps.observe(event));
+        }
         if let ProgressEvent::Started { .. } = event {
             self.text.send_if_modified(|stream| stream.card.is_some());
         }
@@ -100,18 +115,29 @@ impl ProgressAdapter {
         }
     }
 
-    pub(crate) fn custom_footer(&self, fields: FooterFields, timing: TurnTiming) {
-        self.models.lock().custom = Some(CustomFooter::new(fields, timing));
+    pub(crate) fn custom_footer(&self, footer: CustomFooter) {
+        self.models.lock().meter = Some(Meter::new(footer));
     }
 
     pub(crate) fn attempt(
         &self,
         outcome: dekopon_model::inference::AttemptOutcome,
+        timing: dekopon_model::inference::AttemptTiming,
         wait: Option<std::time::Duration>,
         effort: Option<dekopon_core::Effort>,
     ) {
-        if let Some(custom) = &mut self.models.lock().custom {
-            custom.attempt(outcome, wait, effort);
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.attempt(outcome, timing, wait, effort);
+        }
+    }
+
+    pub(crate) fn listened(
+        &self,
+        outcome: dekopon_model::inference::AttemptOutcome,
+        timing: dekopon_model::inference::AttemptTiming,
+    ) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.listened(outcome, timing);
         }
     }
 
@@ -128,16 +154,21 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
-    fn text_overflow(&self, turn: u32, text: &ModelText) {
+    fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
         self.text.send_if_modified(|stream| {
-            let Some(card) = &mut stream.card else {
+            let live_answer = self.counters.live_answer;
+            if stream.card.is_none() && !live_answer {
                 return false;
-            };
-            if self.turn.swap(turn, Ordering::Relaxed) != turn {
-                stream.generation += 1;
-                stream.text = ModelText::default();
             }
-            card.overflow(text);
+            if self.turn.swap(turn, Ordering::Relaxed) != turn {
+                stream.restart();
+            }
+            if live_answer {
+                stream.text.push(delta);
+            }
+            if let Some(card) = &mut stream.card {
+                card.overflow(text);
+            }
             true
         });
     }
@@ -147,7 +178,7 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn child_started(&self, model: &str) {
-        if self.counters.session_renewal.is_some() {
+        if self.counters.session_renewal.is_some() || self.counters.steps.is_some() {
             self.work_started();
         } else {
             self.emit(ProgressEvent::Note {
@@ -161,8 +192,37 @@ impl ProgressSink for ProgressAdapter {
         self.models.lock().children.push(upstream.to_owned());
     }
 
+    fn helper_model(&self, duration: std::time::Duration) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.model_time(duration);
+        }
+    }
+
+    fn tools_done(&self) {
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.tools_done();
+        }
+    }
+
     fn emit(&self, mut event: ProgressEvent) {
         self.tracking.progress(&event);
+        if let Some(call) = CallLine::of(&event) {
+            let CallLines {
+                driver,
+                reply,
+                trace,
+            } = &self.calls;
+            driver.call_line(reply, &call, *trace);
+        }
+        if let Some(meter) = &mut self.models.lock().meter {
+            meter.observe(&event);
+        }
+        if matches!(
+            event,
+            ProgressEvent::Answered { .. } | ProgressEvent::TextDelta { .. }
+        ) {
+            self.counters.answered.store(true, Ordering::Release);
+        }
         if matches!(
             event,
             ProgressEvent::Note { .. }
@@ -184,7 +244,7 @@ impl ProgressSink for ProgressAdapter {
             let Models {
                 switched,
                 children,
-                custom,
+                meter,
             } = std::mem::take(&mut *self.models.lock());
             let mut labels = switched.as_ref().map(|change| {
                 if !models.contains(&change.to) {
@@ -206,15 +266,16 @@ impl ProgressSink for ProgressAdapter {
             *self.footer.lock() = match outcome {
                 SessionOutcome::Answered => {
                     let names = labels.as_deref().unwrap_or(models);
-                    Some(match custom {
-                        Some(line) => line.finish(names, *turns),
-                        None => Footer::new(names, *turns, *elapsed),
-                    })
+                    match meter {
+                        Some(meter) => meter.finish(names, *turns, *elapsed),
+                        None => Some(Footer::new(names, *turns, *elapsed)),
+                    }
                 }
                 SessionOutcome::Declined => None,
             };
         }
-        if matches!(event, ProgressEvent::Note { .. })
+        if let ProgressEvent::Note { text, .. } = &event
+            && text.checklist().is_none()
             && self
                 .notes
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -252,6 +313,19 @@ impl ProgressSink for ProgressAdapter {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
             self.text.send_modify(StreamedText::restart);
             self.turn.store(NO_TURN, Ordering::Relaxed);
+        }
+        // Text that led to a command was not the answer, so the message it was written in goes.
+        if self.counters.live_answer
+            && let ProgressEvent::Answered { tool_calls, .. } = event
+            && tool_calls > 0
+        {
+            self.text.send_modify(StreamedText::restart);
+        }
+        if let ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } = event {
+            if self.counters.steps.is_some() {
+                record(&event);
+            }
+            return;
         }
         record(&event);
         if let Err(error) = self.events.try_send(QueuedEvent {
@@ -323,6 +397,7 @@ pub(crate) fn record(event: &ProgressEvent) {
             argument_count,
             calls_used,
             calls_max,
+            ..
         } => tracing::info!(
             target: "dekopon_gatewayd::audit",
             {
@@ -339,6 +414,7 @@ pub(crate) fn record(event: &ProgressEvent) {
             word,
             outcome,
             duration,
+            ..
         } => tracing::info!(
             target: "dekopon_gatewayd::audit",
             {
@@ -348,6 +424,16 @@ pub(crate) fn record(event: &ProgressEvent) {
                 outcome = outcome.label(),
                 elapsed_ms = duration.as_millis() as u64,
             },
+            "gateway.progress"
+        ),
+        ProgressEvent::StepStarted { doing, .. } => tracing::info!(
+            target: "dekopon_gatewayd::audit",
+            { audit.event = "gateway.progress", kind = "step_started", doing = doing.as_ref().map(ProgressNote::as_str) },
+            "gateway.progress"
+        ),
+        ProgressEvent::StepFinished { outcome } => tracing::info!(
+            target: "dekopon_gatewayd::audit",
+            { audit.event = "gateway.progress", kind = "step_finished", outcome = outcome.label() },
             "gateway.progress"
         ),
         ProgressEvent::Attachment {

@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation,
-    ConversationKind, DeliveryIdentity, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, Trigger,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ChatScopeClaim,
+    ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation, ConversationKind,
+    DeliveryIdentity, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, Trigger,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints};
@@ -69,7 +68,6 @@ async fn broker_fixture(broker: &str) -> Broker {
             "cli-probe.reverse".parse().expect("capability"),
             ConstraintSet {
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 provider: "cli-probe".parse().expect("provider"),
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,
@@ -97,10 +95,7 @@ fn slack_scope() -> ChatScopeClaim {
             thread: Some("1712345678.000100".into()),
         },
         trigger: Trigger::Message,
-        delivery: Some(DeliveryIdentity::Slack {
-            channel: "channel".into(),
-            timestamp: "1712345678.000101".into(),
-        }),
+        delivery: Some(DeliveryIdentity::new("1712345678.000101")),
     }
 }
 
@@ -114,10 +109,7 @@ fn fauxlack_scope() -> ChatScopeClaim {
             id: "cchannel".into(),
             thread: Some("m1".into()),
         },
-        delivery: Some(DeliveryIdentity::Fauxlack {
-            channel: "cchannel".into(),
-            message: "m2".into(),
-        }),
+        delivery: Some(DeliveryIdentity::new("m2")),
         ..slack_scope()
     }
 }
@@ -193,9 +185,7 @@ async fn decisions_record_both_principals_and_attested_coordinates() {
             thread: Some("7".into()),
         },
         trigger: Trigger::Message,
-        delivery: Some(DeliveryIdentity::Github {
-            delivery: "delivery-1".into(),
-        }),
+        delivery: Some(DeliveryIdentity::new("delivery-1")),
     };
 
     for (id, form, scope) in [
@@ -263,6 +253,8 @@ async fn decisions_record_both_principals_and_attested_coordinates() {
     let repository = only(&captured, "repository-denial");
     assert_eq!(repository.field("principal.kind"), Some("repository"));
     assert_eq!(repository.field("turn.started_by"), Some("message"));
+    assert_eq!(repository.field("delivery.kind"), Some("github"));
+    assert_eq!(repository.field("delivery.id"), Some("delivery-1"));
     for field in [
         "space.id",
         "space.allowed",
@@ -271,44 +263,6 @@ async fn decisions_record_both_principals_and_attested_coordinates() {
         "asker.allowed",
     ] {
         assert_eq!(repository.field(field), None);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_delivery_for_another_transport_is_refused() {
-    let captured = CaptureLayer::workspace();
-    let _subscriber =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
-    let broker = broker_fixture("broker-foreign-delivery").await;
-    for (id, subject, mut scope, delivery) in [
-        (
-            "invalid-delivery",
-            "drn:slack:user:team:user",
-            slack_scope(),
-            DeliveryIdentity::Github {
-                delivery: "delivery-1".into(),
-            },
-        ),
-        (
-            "fauxlack-wrong-delivery",
-            "drn:fauxlack:user:team:uasker",
-            fauxlack_scope(),
-            slack_scope().delivery.unwrap(),
-        ),
-        (
-            "slack-fauxlack-delivery",
-            "drn:slack:user:team:user",
-            slack_scope(),
-            fauxlack_scope().delivery.unwrap(),
-        ),
-    ] {
-        scope.delivery = Some(delivery);
-        let claim = Attestation::for_chat(
-            dekopon_core::AttestedSubject::one(subject.parse().expect("subject")).expect("subject"),
-            "test-agent".parse().expect("agent"),
-            scope,
-        );
-        assert_refused(&broker, &captured, id, claim, "attestation-denied").await;
     }
 }
 

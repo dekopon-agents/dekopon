@@ -20,10 +20,14 @@ use serde::Deserialize;
 use serde_yaml::Value;
 use thiserror::Error;
 
+use source::Unchecked;
+
 pub mod skill;
+mod source;
 
 pub use dekopon_core::projection::{Projection, ProjectionError};
 pub use skill::{Skill, SkillError, SkillResource, load_skill};
+pub use source::{SkillMount, SourceError, SourceReader, SourceRefusal};
 
 pub const CONFIG_ENV: &str = "DEKOPON_CONFIG";
 pub const MAX_INSTRUCTIONS_BYTES: usize = 256 * 1024;
@@ -38,52 +42,49 @@ pub struct LocalCatalog {
 
 impl LocalCatalog {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::load_with(path, &mut Unchecked)
+    }
+
+    pub fn load_with(
+        path: impl AsRef<Path>,
+        reader: &mut impl SourceReader,
+    ) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let read = |file: &Path| {
-            fs::read_to_string(file).map_err(|source| ConfigError::Read {
-                path: file.display().to_string(),
-                source,
-            })
+        let files = if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            reader
+                .yaml_files(path)
+                .map_err(|error| ConfigError::source(path, error))?
+        } else {
+            vec![path.to_path_buf()]
         };
-        if !fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
-            return Self::from_str(path, &read(path)?);
-        }
-        let entries = fs::read_dir(path).map_err(|source| ConfigError::Read {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let mut files = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|source| ConfigError::Read {
-                path: path.display().to_string(),
-                source,
-            })?;
-            let file = entry.path();
-            if file
-                .extension()
-                .is_some_and(|extension| extension == "yaml")
-            {
-                files.push(file);
-            }
-        }
-        files.sort();
         let sources = files
-            .iter()
-            .map(|file| Ok((file.clone(), read(file)?)))
+            .into_iter()
+            .map(|file| match read_text(reader, &file) {
+                Ok(text) => Ok((file, text)),
+                Err(error) => Err(ConfigError::source(&file, error)),
+            })
             .collect::<Result<Vec<_>, ConfigError>>()?;
-        Self::from_sources(path, sources)
+        Self::from_sources(path, sources, reader)
     }
 
     pub fn from_str(source: impl AsRef<Path>, contents: &str) -> Result<Self, ConfigError> {
         let source = source.as_ref();
-        Self::from_sources(source, vec![(source.to_path_buf(), contents.to_owned())])
+        Self::from_sources(
+            source,
+            vec![(source.to_path_buf(), contents.to_owned())],
+            &mut Unchecked,
+        )
     }
 
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    fn from_sources(source: &Path, files: Vec<(PathBuf, String)>) -> Result<Self, ConfigError> {
+    fn from_sources(
+        source: &Path,
+        files: Vec<(PathBuf, String)>,
+        reader: &mut impl SourceReader,
+    ) -> Result<Self, ConfigError> {
         let source = source.to_path_buf();
         let source_name = source.display().to_string();
         let many = files.len() > 1;
@@ -156,7 +157,7 @@ impl LocalCatalog {
         } else {
             source.parent().map(Path::to_path_buf).unwrap_or_default()
         };
-        let skills = load_agent_skills(&agents, &base, &mut problems);
+        let skills = load_agent_skills(&agents, &base, reader, &mut problems);
         let mut agents = agents.into_map();
         for (id, agent) in &mut agents {
             let Some(file) = agent.spec.instructions_file.clone() else {
@@ -173,8 +174,7 @@ impl LocalCatalog {
             } else {
                 base.join(&file)
             };
-            // Read like the catalog yaml beside it: a ConfigMap mount makes every key a symlink.
-            match fs::read_to_string(&resolved) {
+            match read_text(reader, &resolved) {
                 Ok(text) if text.len() > MAX_INSTRUCTIONS_BYTES => {
                     problems.push(CatalogProblem::InstructionsTooLarge {
                         agent: id.to_string(),
@@ -183,11 +183,17 @@ impl LocalCatalog {
                     });
                 }
                 Ok(text) => agent.spec.instructions = Some(text),
-                Err(source) => problems.push(CatalogProblem::Instructions {
+                Err(SourceError::Read(source)) => problems.push(CatalogProblem::Instructions {
                     agent: id.to_string(),
                     path: file.display().to_string(),
                     source,
                 }),
+                Err(SourceError::Refused(source)) => {
+                    problems.push(CatalogProblem::InstructionsRefused {
+                        agent: id.to_string(),
+                        source,
+                    });
+                }
             }
         }
 
@@ -229,6 +235,11 @@ impl LocalCatalog {
     pub fn files(&self) -> &[(PathBuf, String)] {
         &self.files
     }
+}
+
+fn read_text(reader: &mut impl SourceReader, file: &Path) -> Result<String, SourceError> {
+    String::from_utf8(reader.read(file, file)?)
+        .map_err(|error| SourceError::Read(io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 
 fn string_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
@@ -292,6 +303,7 @@ impl Agents {
 fn load_agent_skills(
     agents: &Agents,
     base: &Path,
+    reader: &mut impl SourceReader,
     problems: &mut Vec<CatalogProblem>,
 ) -> BTreeMap<AgentId, Vec<Skill>> {
     let mut mounted = BTreeMap::new();
@@ -310,7 +322,7 @@ fn load_agent_skills(
             } else {
                 base.join(path)
             };
-            let mut skill = match skill::load_skill(&resolved) {
+            let mut skill = match skill::load_skill_from(&resolved, reader) {
                 Ok(skill) => skill,
                 Err(source) => {
                     problems.push(CatalogProblem::Skill {
@@ -448,6 +460,8 @@ pub enum ConfigError {
         #[source]
         source: io::Error,
     },
+    #[error("refused a catalog source: {0}")]
+    Refused(#[source] SourceRefusal),
     #[error("{path}: {origin}: invalid YAML or JSON: {source}")]
     Parse {
         path: String,
@@ -472,6 +486,18 @@ pub enum ConfigError {
     NotFound { searched: String },
     #[error("could not resolve the current directory: {0}")]
     CurrentDirectory(#[source] io::Error),
+}
+
+impl ConfigError {
+    fn source(path: &Path, error: SourceError) -> Self {
+        match error {
+            SourceError::Read(source) => Self::Read {
+                path: path.display().to_string(),
+                source,
+            },
+            SourceError::Refused(refusal) => Self::Refused(refusal),
+        }
+    }
 }
 
 fn render_problems(problems: &[CatalogProblem]) -> String {
@@ -501,6 +527,12 @@ pub enum CatalogProblem {
         path: String,
         #[source]
         source: io::Error,
+    },
+    #[error("agent {agent} instructionsFile is refused: {source}")]
+    InstructionsRefused {
+        agent: String,
+        #[source]
+        source: SourceRefusal,
     },
     #[error("agent {agent} instructionsFile is {length} bytes; maximum is {maximum}")]
     InstructionsTooLarge {

@@ -1,22 +1,20 @@
 use crate::{
+    body::RequestStart,
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
     error::{
         AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError,
-        RequestError, TransportFailure,
+        RequestError, TransportFailure, Upstream, WireError,
     },
-    inference::{Attempt, StreamEvent},
+    inference::{Attempt, AttemptTiming, StreamEvent},
     model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
     sse::{SseEvent, SseFramer, read_async_stream},
 };
 pub(crate) use dekopon_model_auth::http::MAX_BUFFERED_BYTES;
 use dekopon_model_auth::http::retry_after;
 use dekopon_telemetry::egress::{Timeout, client_builder};
-use std::{
-    future::Future,
-    ops::ControlFlow,
-    time::{Duration, Instant},
-};
+use std::{future::Future, ops::ControlFlow, time::Duration};
+use tokio::time::Instant;
 use tracing::Instrument as _;
 
 pub(crate) fn record_phase(phase: FailurePhase) {
@@ -140,6 +138,7 @@ impl InferenceHttp {
             parallel_tool_calls = tracing::field::Empty,
             model.returned = tracing::field::Empty,
             model.upstream = tracing::field::Empty,
+            model.upstream_code = tracing::field::Empty,
             gen_ai.response.id = tracing::field::Empty,
             timing.total_ms = tracing::field::Empty,
             http.request.body.size = tracing::field::Empty,
@@ -147,6 +146,7 @@ impl InferenceHttp {
             timing.body_sent_ms = tracing::field::Empty,
             timing.headers_ms = tracing::field::Empty,
             timing.first_event_ms = tracing::field::Empty,
+            timing.first_content_ms = tracing::field::Empty,
             stream.first_delta_ms = tracing::field::Empty,
             stream.deltas = tracing::field::Empty,
             response.bytes = tracing::field::Empty,
@@ -173,9 +173,11 @@ impl InferenceHttp {
             otel.status_code = tracing::field::Empty,
             otel.status_description = tracing::field::Empty,
             error.type = tracing::field::Empty,
+            error.class = tracing::field::Empty,
             error.phase = tracing::field::Empty,
             http.status = tracing::field::Empty,
             provider.code = tracing::field::Empty,
+            provider.error_type = tracing::field::Empty,
             provider.request_id = tracing::field::Empty,
             finish.reason = tracing::field::Empty,
             stream.events = tracing::field::Empty,
@@ -186,7 +188,8 @@ impl InferenceHttp {
         );
         let started = Instant::now();
         let (result, progress) = operation.instrument(span.clone()).await;
-        span.record("timing.total_ms", millis(started.elapsed()));
+        let elapsed = started.elapsed();
+        span.record("timing.total_ms", millis(elapsed));
         match &result {
             Ok(turn) => {
                 span.record("outcome", "succeeded");
@@ -227,13 +230,17 @@ impl InferenceHttp {
                     | InferenceError::Attachment(_)
                     | InferenceError::InvalidRequest(_)
                     | InferenceError::DeadlineExceeded
-                    | InferenceError::OverBudget(_) => {
+                    | InferenceError::OverBudget(_)
+                    | InferenceError::Unsaved(_) => {
                         span.record("otel.status_code", "error");
                         None
                     }
                 };
                 span.record("outcome", "failed");
                 span.record("error.type", kind);
+                if let Some(class) = error.class() {
+                    span.record("error.class", class.as_str());
+                }
                 if matches!(
                     error,
                     InferenceError::InvalidRequest(_)
@@ -255,7 +262,7 @@ impl InferenceHttp {
                 }
             }
         }
-        progress.finish(&span, result)
+        progress.finish(&span, result, elapsed)
     }
 }
 
@@ -287,6 +294,16 @@ fn record_provider_failure(span: &tracing::Span, context: &ProviderFailure) {
     }
     if let Some(id) = &context.request_id {
         span.record("provider.request_id", id);
+    }
+    let upstream = context.upstream_fields();
+    for (field, name) in [
+        ("model.upstream", upstream.provider),
+        ("model.upstream_code", upstream.code),
+        ("provider.error_type", upstream.error_type),
+    ] {
+        if let Some(name) = name {
+            span.record(field, name);
+        }
     }
 }
 
@@ -375,9 +392,18 @@ impl InferenceResponse {
     }
 
     pub(crate) async fn check(
+        self,
+        control: &TurnControl,
+        secrets: DiagnosticSecrets<'_>,
+    ) -> Result<Self, InferenceError> {
+        self.check_upstream(control, secrets, |_| None).await
+    }
+
+    pub(crate) async fn check_upstream(
         mut self,
         control: &TurnControl,
         secrets: DiagnosticSecrets<'_>,
+        upstream: impl FnOnce(&[u8]) -> Option<Upstream> + Send,
     ) -> Result<Self, InferenceError> {
         if self.response.status().is_success() {
             return Ok(self);
@@ -423,22 +449,16 @@ impl InferenceResponse {
         .into();
         #[derive(serde::Deserialize)]
         struct Envelope {
-            error: Detail,
+            error: WireError,
         }
-        #[derive(serde::Deserialize)]
-        struct Detail {
-            code: Option<crate::error::ProviderCode>,
-            message: Option<String>,
-        }
-        if !truncated && let Ok(detail) = serde_json::from_slice::<Envelope>(&bytes) {
-            self.context.code = detail
-                .error
-                .code
-                .as_ref()
-                .map(|value| value.sanitized(secrets));
-            if let Some(message) = detail.error.message {
+        if !truncated && let Ok(Envelope { error }) = serde_json::from_slice(&bytes) {
+            error.describe(&mut self.context, secrets);
+            if let Some(message) = error.message {
                 self.context.diagnostic = secrets.sanitize(&message).into();
             }
+        }
+        if let Some(upstream) = upstream(&bytes) {
+            self.context = self.context.with_upstream(upstream);
         }
         Err(match self.status() {
             401 | 403 => AuthError::Provider(self.context).into(),
@@ -487,7 +507,7 @@ fn response_context(error: InferenceError, metadata: ProviderFailure) -> Inferen
         InferenceError::Provider(mut context) => {
             context.status = metadata.status;
             context.request_id = metadata.request_id;
-            context.retry_after = metadata.retry_after;
+            context.retry_after = context.retry_after.or(metadata.retry_after);
             context.into()
         }
         InferenceError::Transport(TransportFailure::Http {
@@ -538,6 +558,8 @@ pub(crate) enum StreamEnd {
 pub(crate) struct Progress {
     stream: StreamEnd,
     pub(crate) usage: Option<dekopon_model_token_governor::ModelUsage>,
+    pub(crate) request: RequestStart,
+    first_content: Option<Instant>,
     started: Instant,
     events: u64,
     deltas: u64,
@@ -548,6 +570,8 @@ impl Progress {
         Self {
             stream: StreamEnd::Read(None),
             usage: None,
+            request: RequestStart::default(),
+            first_content: None,
             started: Instant::now(),
             events: 0,
             deltas: 0,
@@ -565,19 +589,40 @@ impl Progress {
         event: StreamEvent,
         observer: &mut (dyn FnMut(StreamEvent) -> ControlFlow<()> + Send),
     ) -> ControlFlow<()> {
-        if let StreamEvent::Text(_) = &event {
-            if self.deltas == 0 {
-                tracing::Span::current()
-                    .record("stream.first_delta_ms", millis(self.started.elapsed()));
+        match &event {
+            StreamEvent::Text(_) => {
+                let now = self.content();
+                if self.deltas == 0 {
+                    tracing::Span::current().record(
+                        "stream.first_delta_ms",
+                        millis(now.duration_since(self.started)),
+                    );
+                }
+                self.deltas += 1;
             }
-            self.deltas += 1;
+            StreamEvent::NonText => {
+                self.content();
+            }
+            StreamEvent::ModelVerified | StreamEvent::Framing => {}
         }
         observer(event)
+    }
+    fn content(&mut self) -> Instant {
+        let now = Instant::now();
+        if self.first_content.is_none() {
+            self.first_content = Some(now);
+            tracing::Span::current().record(
+                "timing.first_content_ms",
+                millis(now.duration_since(self.started)),
+            );
+        }
+        now
     }
     fn finish(
         self,
         span: &tracing::Span,
         result: Result<AssistantTurn, InferenceError>,
+        duration: Duration,
     ) -> Attempt {
         span.record("stream.events", self.events);
         if self.deltas > 0 {
@@ -592,6 +637,11 @@ impl Progress {
             result,
             stream: self.stream,
             usage: self.usage,
+            timing: AttemptTiming {
+                request_started: self.request.at(),
+                first_content: self.first_content,
+                duration,
+            },
         }
     }
 }
@@ -874,6 +924,7 @@ mod tests {
                 capture.field("http.request.body.size").as_deref(),
                 Some("2")
             );
+            assert!(attempt.timing.first_content.is_none());
             for field in ["timing.body_started_ms", "timing.body_sent_ms"] {
                 assert_eq!(
                     capture.field(field).is_some(),

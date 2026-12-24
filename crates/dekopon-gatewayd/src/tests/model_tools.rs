@@ -33,12 +33,16 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
             id: dekopon_agent::wake::WakeId(42),
             notice: "scheduled".into(),
             origin: crate::wake::WakeOrigin::Scheduled,
+            owed: crate::wake::Owed::Turn,
+            turn: crate::wake::WakeTurn::default(),
         },
         MessageId::Job {
+            withdrawn: dekopon_process::CancelSignal::never(),
             origin: crate::session::JobOrigin::live(&journal_route(), &message("")),
             receipt: None,
             id: dekopon_process::JobId::new(9),
             agent: "reviewer".parse().unwrap(),
+            ended: SystemTime::now(),
         },
     ] {
         let directory = temporary();
@@ -80,7 +84,12 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rendered_command_word_reaches_the_model_through_the_broker_leg() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let page = "Usage: probe <COMMAND>\n\nThis person's own lines.\n";
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![probe_listing(), rendered(page, "", 0)],
+    )
+    .await;
     let models = ModelScript::new([script_call("probe --help"), answer("done")]);
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, Arc::clone(&models), 4);
@@ -102,13 +111,19 @@ async fn a_rendered_command_word_reaches_the_model_through_the_broker_leg() {
             .request,
         BrokerRequest::Capabilities { .. }
     ));
-    assert!(
-        observed.try_recv().is_err(),
-        "literal help uses only the cached page"
+    let BrokerRequest::Run { word, argv, .. } =
+        observed.recv().await.expect("the typed help").request
+    else {
+        panic!("a typed help is a run request");
+    };
+    assert_eq!(
+        (word.as_str(), argv),
+        (
+            "probe",
+            vec![dekopon_broker_protocol::Arg::Text("--help".to_owned())]
+        )
     );
-    let tool = tool_message(&models, 1);
-    assert!(tool.contains("Usage: probe <COMMAND>"), "{tool}");
-    assert!(tool.contains("[exit code: 0]"), "{tool}");
+    assert_eq!(tool_message(&models, 1), format!("{page}[exit code: 0]"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

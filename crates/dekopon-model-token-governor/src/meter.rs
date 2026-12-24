@@ -4,6 +4,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Tokens(pub u64);
 
@@ -40,7 +42,9 @@ pub(crate) fn grouped(value: i128) -> String {
     out
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
 pub struct UnixMillis(pub i64);
 
 impl UnixMillis {
@@ -190,6 +194,21 @@ enum State {
     },
 }
 
+// The rows a budget still keeps can't say when a session opened or what credit stood before them.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Opening {
+    Session {
+        length_ms: i64,
+        opened_ms: UnixMillis,
+    },
+    Credit {
+        at_ms: UnixMillis,
+        per_ms: i128,
+        short_token_ms: i128,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct Meter {
     spec: MeterSpec,
@@ -243,6 +262,93 @@ impl Meter {
             state,
             last_seen: since.0,
         }
+    }
+
+    pub(crate) fn unrecorded(spec: MeterSpec, now: UnixMillis) -> Self {
+        let since = match spec {
+            // Credit configured now opens now: earlier rows would refill or drain `initial`.
+            MeterSpec::Credit { .. } => now,
+            MeterSpec::Fixed { .. } | MeterSpec::Rolling { .. } | MeterSpec::Session { .. } => {
+                UnixMillis(i64::MIN)
+            }
+        };
+        Self::new(spec, since)
+    }
+
+    pub(crate) fn resumed(spec: MeterSpec, opening: Opening) -> Option<Self> {
+        match (spec, opening) {
+            (
+                MeterSpec::Session { length, .. },
+                Opening::Session {
+                    length_ms,
+                    opened_ms,
+                },
+            ) if positive_millis(length) == length_ms => {
+                let mut meter = Self::new(spec, opened_ms);
+                meter.state = State::Session {
+                    length: length_ms,
+                    open: Some((opened_ms.0, 0)),
+                };
+                Some(meter)
+            }
+            (
+                MeterSpec::Credit {
+                    capacity,
+                    refill,
+                    per,
+                    ..
+                },
+                Opening::Credit {
+                    at_ms,
+                    per_ms,
+                    short_token_ms,
+                },
+            ) => {
+                let per = i128::from(positive_millis(per));
+                let short = short_token_ms.saturating_mul(per) / per_ms.max(1);
+                let mut meter = Self::new(spec, at_ms);
+                meter.state = State::Credit {
+                    capacity: capacity.0,
+                    refill: refill.0,
+                    per,
+                    scaled: i128::from(capacity.0) * per - short,
+                    at: at_ms.0,
+                };
+                Some(meter)
+            }
+            (
+                MeterSpec::Fixed { .. }
+                | MeterSpec::Rolling { .. }
+                | MeterSpec::Session { .. }
+                | MeterSpec::Credit { .. },
+                Opening::Session { .. } | Opening::Credit { .. },
+            ) => None,
+        }
+    }
+
+    pub(crate) fn opening(&self) -> Option<Opening> {
+        match &self.state {
+            State::Fixed { .. } | State::Rolling { .. } => None,
+            State::Session { length, open } => open.map(|(opened, _)| Opening::Session {
+                length_ms: *length,
+                opened_ms: UnixMillis(opened),
+            }),
+            State::Credit {
+                capacity,
+                per,
+                scaled,
+                at,
+                ..
+            } => Some(Opening::Credit {
+                at_ms: UnixMillis(*at),
+                per_ms: *per,
+                short_token_ms: i128::from(*capacity) * *per - *scaled,
+            }),
+        }
+    }
+
+    pub(crate) const fn last_seen(&self) -> UnixMillis {
+        UnixMillis(self.last_seen)
     }
 
     #[must_use]

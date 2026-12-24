@@ -6,10 +6,9 @@ use std::{
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -104,7 +103,10 @@ pub(super) async fn routes_with_authored_prompt(
     let mut model = document["models"][0].clone();
     model["name"] = json!("second-model");
     document["models"].as_array_mut().unwrap().push(model);
-    document["routes"][0]["conversation"]["ids"] = json!(["first"]);
+    document["routes"][0]["conversation"] = json!({
+        "kind": ["directMessage", "groupDirectMessage", "channel"], "ids": ["first"]
+    });
+    document["routes"][0]["wakeOnThumbsUp"] = json!(true);
     document["routes"].as_array_mut().unwrap().push(json!({
         "transport": "dev",
         "conversation": {"kind": ["directMessage"], "ids": ["second"]},
@@ -165,6 +167,13 @@ async fn response(router: &Router, token: &str, target: &str, duplicate: bool) -
         .unwrap()
 }
 
+pub(crate) fn stores(durable: Option<Arc<crate::store::DurableStore>>) -> Stores {
+    Stores {
+        durable,
+        templates: Arc::new(crate::progress::FooterTemplates::new(8)),
+    }
+}
+
 pub(crate) async fn inspect_config(
     root: &Path,
     generation: CurrentGeneration,
@@ -173,7 +182,7 @@ pub(crate) async fn inspect_config(
     let router = router(
         generation,
         verifier,
-        None,
+        stores(None),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
@@ -205,7 +214,7 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
     let router = router(
         routes().await,
         verifier,
-        None,
+        stores(None),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
@@ -342,20 +351,19 @@ impl std::fmt::Debug for FixtureResolver {
 impl SecretResolver for FixtureResolver {
     async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
         assert_eq!(secret.as_str(), SECRET);
-        Ok(SecretMaterial::control(
+        Ok(SecretMaterial::signed(
             self.0.clone(),
-            Arc::new(BTreeMap::from([(
+            SignedLogin::Control(Arc::new(BTreeMap::from([(
                 "control".into(),
                 INSPECT_OPERATION.into(),
-            )])),
+            )]))),
         ))
     }
 }
 
 #[tokio::test]
 async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_gateway_route() {
-    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/providers/gateway-control-provider.wasm");
+    let artifact = dekopon_test_support::provider_fixture("gateway-control-provider.wasm");
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -655,7 +663,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
     let app = router(
         routes().await,
         verifier,
-        None,
+        stores(None),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     )
@@ -760,7 +768,6 @@ async fn mounted_broker(
         capability.clone(),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider,
             effect: dekopon_capability::EffectKind::ReadOnly,
             risk: dekopon_core::RiskLevel::Low,
@@ -860,7 +867,7 @@ impl Subagents {
         let router = router(
             routes().await,
             verifier,
-            None,
+            stores(None),
             crate::session::MailRoom::idle(),
             (Arc::clone(&fixture.live), Arc::clone(&fixture.children)),
         );
@@ -959,7 +966,7 @@ async fn the_spawn_command_accepts_the_same_effort_levels_as_the_listener() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 2).await;
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
-    let parent = fixture.register(&local_claim("writer"), &tree, None);
+    let parent = fixture.register(&local_claim("writer"), &tree);
     let scope = parent_scope("writer", &parent);
     for level in levels.into_iter().chain(["default", "", "HIGH", "unknown"]) {
         let args = [
@@ -1037,7 +1044,7 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
         .set_default();
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
-    let parent = fixture.register(&local_claim("writer"), &tree, None);
+    let parent = fixture.register(&local_claim("writer"), &tree);
     let scope = parent_scope("writer", &parent);
     let advice = "; if that is about the level, try another or leave out --effort";
     for effort in ["none", "max"] {
@@ -1114,7 +1121,7 @@ async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
     let fixture = crate::children::tests::Fixture::new(false, vec![budget], 1).await;
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
-    let reviewer = fixture.register(&local_claim("reviewer"), &tree, None);
+    let reviewer = fixture.register(&local_claim("reviewer"), &tree);
     let scope = parent_scope("reviewer", &reviewer);
     let url = format!("{}{SUBAGENTS_PATH}", listener.origin);
     let request = |method, operation: &str, hash| {
@@ -1209,9 +1216,9 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
     let subagents = Subagents::serve(&fixture).await;
     let long = fixture.tree(Duration::from_secs(60));
     let short = fixture.tree(Duration::from_secs(5));
-    let writer = fixture.register(&local_claim("writer"), &long, None);
-    let reviewer = fixture.register(&local_claim("reviewer"), &long, None);
-    let late = fixture.register(&local_claim("writer"), &short, None);
+    let writer = fixture.register(&local_claim("writer"), &long);
+    let reviewer = fixture.register(&local_claim("reviewer"), &long);
+    let late = fixture.register(&local_claim("writer"), &short);
     let writer_scope = parent_scope("writer", &writer);
 
     assert_eq!(
@@ -1353,7 +1360,7 @@ async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent
     let tree = fixture
         .tree(Duration::from_secs(60))
         .with_cancel(vec![signal]);
-    let writer = fixture.register(&local_claim("writer"), &tree, None);
+    let writer = fixture.register(&local_claim("writer"), &tree);
     let scope = parent_scope("writer", &writer);
 
     let waiting = subagents.spawn(scope.clone(), "local-qwen", "[wait]");
@@ -1398,7 +1405,7 @@ async fn check_and_control_start_accept_an_issuer_path_without_contacting_the_ke
         .unwrap()
         .listen(
             routes().await,
-            None,
+            stores(None),
             crate::session::MailRoom::idle(),
             crate::children::tests::idle(),
             &mut tasks,
@@ -1837,7 +1844,7 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
     let child = job.fixture.subagent_of(&parent);
     let nested = job.fixture.subagent_of(&child.scope);
     let tree = job.fixture.tree(Duration::from_secs(60));
-    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
+    let turn = job.fixture.register(&local_claim("writer"), &tree);
     let foreground = job.fixture.subagent_of(&turn.scope);
 
     for (landed, report) in [
@@ -1860,8 +1867,8 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
             assert_eq!(question.message.subject.name(), &child.scope.subject);
             assert!(matches!(
                 &question.message.message_id,
-                MessageId::Subagent { job, agent, .. }
-                    if job.get() == 1 && *agent == child.scope.agent
+                MessageId::Subagent { asker, agent, .. }
+                    if asker.job().get() == 1 && *agent == child.scope.agent
             ));
             question.landed.send(landed).unwrap();
         });
@@ -1927,54 +1934,223 @@ async fn a_question_reports_where_it_landed_and_each_dead_end_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_question_is_recorded_with_where_it_landed_or_why_not() {
+async fn an_ended_subagent_takes_its_question_with_it_and_its_answer_reaches_no_other() {
+    use crate::transport::MessageId;
+
     let (job, parent) = crate::jobs::tests::Job::with_call().await;
     let mut questions = job.fixture.children.jobs.take_notices();
     let listener = Subagents::serve(&job.fixture).await;
-    let child = job.fixture.subagent_of(&parent);
-    let nested = job.fixture.subagent_of(&child.scope);
-    let tree = job.fixture.tree(Duration::from_secs(60));
-    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
-    let foreground = job.fixture.subagent_of(&turn.scope);
-    let waiting =
-        "the script that started you is waiting for you to finish; put this in your final answer";
-    let steer = "--steer reaches only a subagent; send this to 0 without it";
-    let (ask, steered) = (
-        json!({"text":"which release?"}),
-        json!({"text":"which release?", "steer":true}),
+    let sender = scope("writer", "second");
+    let (first, second) = (
+        job.fixture.subagent_of(&parent),
+        job.fixture.subagent_of(&parent),
     );
-    for (sender, body, id, delivery, refusal) in [
-        (&child.scope, &ask, Some("1"), "new-turn", None),
-        (&child.scope, &steered, Some("1"), "refused", Some(steer)),
-        (&nested.scope, &ask, Some("1"), "refused", Some(waiting)),
-        (&foreground.scope, &ask, None, "refused", Some(waiting)),
+    let mut asked = Vec::new();
+    for child in [&first, &second] {
+        let ask = json!({"text":"which release?"});
+        let (reply, question) = tokio::join!(listener.message(&child.scope, "0", ask), async {
+            let question = questions.question().await;
+            question.landed.send(crate::jobs::Landed::NextTurn).unwrap();
+            question.message.message_id
+        });
+        assert_eq!(reply.0, 200);
+        asked.push(question);
+    }
+    let [first_id, second_id] = [0, 1].map(|index| {
+        let MessageId::Subagent { asker, .. } = &asked[index] else {
+            panic!("{} is not a question", asked[index])
+        };
+        *asker
+    });
+    let unknown = dekopon_process::SubagentId::new(second_id.job(), second_id.number() + 1);
+    let withdrawn = || asked.iter().map(|id| id.withdrawn()).collect::<Vec<_>>();
+    assert_eq!(withdrawn(), [false, false]);
+    drop(first);
+    assert_eq!(withdrawn(), [true, false]);
+
+    let answer = json!({"text":"r-7313"});
+    for (to, status, report) in [
+        (
+            first_id,
+            409,
+            format!(
+                "subagent {first_id} has finished or is writing its last reply; job 1 is still running"
+            ),
+        ),
+        (
+            unknown,
+            404,
+            format!(
+                "job 1 has no subagent {unknown}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now"
+            ),
+        ),
     ] {
+        assert_eq!(
+            listener
+                .message(&sender, &to.to_string(), answer.clone())
+                .await,
+            (status, report)
+        );
+    }
+    let second_address = second_id.to_string();
+    for _ in 0..crate::session::MAILBOX_CAPACITY {
+        assert_eq!(
+            listener
+                .message(&sender, &second_address, answer.clone())
+                .await,
+            (200, format!("subagent {second_id} accepted the message"))
+        );
+    }
+    assert_eq!(
+        listener.message(&sender, &second_address, answer).await,
+        (
+            429,
+            format!(
+                "subagent {second_id} has too many messages waiting; send this again in a moment"
+            )
+        )
+    );
+    drop(second);
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_send_is_recorded_with_who_sent_it_and_why_it_was_refused() {
+    use crate::tests::{Messages, attribute, exporting_provider};
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    const TEXT: &str = "marker-7f3a";
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test")))
+        .set_default();
+    let (job, parent) = crate::jobs::tests::Job::with_call().await;
+    let mut questions = job.fixture.children.jobs.take_notices();
+    let listener = Subagents::serve(&job.fixture).await;
+    let tree = job.fixture.tree(Duration::from_secs(60));
+    let turn = job.fixture.register(&local_claim("writer"), &tree);
+    let foreground = job.fixture.subagent_of(&turn.scope);
+    let [first, second] = [(); 2].map(|()| job.fixture.subagent_of(&parent));
+    let nested = job.fixture.subagent_of(&first.scope);
+    let Some(crate::calls::Caller::Subagent(crate::calls::Parent::Free(first_id))) = job
+        .fixture
+        .live
+        .parent(&first.scope)
+        .map(|call| call.origin.caller)
+    else {
+        panic!("a job's subagent has a number")
+    };
+    let first_address = format!("job {first_id}");
+    let unknown = format!("1.{}", first_id.number() + 100);
+
+    let next = json!({ "text": TEXT });
+    let steer = json!({"text": TEXT, "steer": true});
+    let long = json!({"text": TEXT.repeat(800)});
+    let blank = json!({"text": " "});
+    let quoted_back = json!({"text": TEXT, "steer": TEXT});
+    let cases = [
+        (&first.scope, "0", &next, "accepted"),
+        (&first.scope, "0", &steer, "steered-parent"),
+        (&first.scope, "1", &next, "parent-only"),
+        (&nested.scope, "0", &next, "parent-waiting"),
+        (&nested.scope, "1", &next, "no-jobs"),
+        (&foreground.scope, "0", &next, "parent-waiting"),
+        (&parent, "0", &next, "no-parent"),
+        (&parent, "7", &next, "not-yours"),
+        (&parent, &unknown, &next, "no-subagent"),
+        (&parent, "1", &blank, "missing-text"),
+        (&parent, "1", &long, "too-long"),
+        (&parent, "1", &quoted_back, "invalid-body"),
+        (&parent, TEXT, &next, "invalid-address"),
+        (&parent, "1", &steer, "accepted"),
+    ];
+    for (sender, address, body, outcome) in cases {
         let bytes = serde_json::to_vec(body).unwrap();
         let token = listener.token(MESSAGE_OPERATION, sender.clone(), &bytes);
         let request = Request::builder()
             .method(Method::POST)
-            .uri(format!("{MESSAGE_PATH}/0"))
+            .uri(format!("{MESSAGE_PATH}/{address}"))
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(
+                "traceparent",
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            )
             .body(Body::from(bytes))
             .unwrap();
-        let (capture, _guard) = crate::tests::capture_spans();
         let mut router = listener.router.clone();
         let answer = async {
-            if refusal.is_none() {
+            if (address, outcome) == ("0", "accepted") {
                 let question = questions.question().await;
                 question.landed.send(crate::jobs::Landed::NewTurn).unwrap();
             }
         };
         let (response, ()) =
             tokio::join!(tower_service::Service::call(&mut router, request), answer);
-        assert_eq!(response.unwrap().status().is_success(), refusal.is_none());
-        let records = capture.events_where("job", &[("message", "job.question")]);
-        assert_eq!(records.len(), 1, "{delivery} {refusal:?}");
-        assert_eq!(records[0].field("job.id"), id);
-        assert_eq!(records[0].field("job.question.delivery"), Some(delivery));
-        assert_eq!(records[0].field("job.question.refusal"), refusal);
+        assert_eq!(
+            response.unwrap().status().is_success(),
+            outcome == "accepted",
+            "{address} {outcome}"
+        );
     }
+    drop((nested, first, second));
+    provider.force_flush().unwrap();
+
+    let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
+    let recorded: Vec<_> = messages
+        .sends()
+        .into_iter()
+        .map(|send| {
+            assert_eq!(
+                send.span_context.trace_id().to_string(),
+                "0af7651916cd43dd8448eb211c80319c"
+            );
+            assert_eq!(send.parent_span_id.to_string(), "b7ad6b7169203331");
+            assert_eq!(attribute(send, "agent.message.route").unwrap(), "live");
+            [
+                "agent.message.from",
+                "agent.message.to",
+                "agent.message.bytes",
+                "agent.message.steer",
+                "agent.message.receivers",
+                "agent.message.outcome",
+            ]
+            .map(|name| attribute(send, name).unwrap_or_default())
+        })
+        .collect();
+    let asker = first_address.as_str();
+    let unknown = format!("job {unknown}");
+    assert_eq!(
+        recorded,
+        [
+            [asker, "parent", "11", "false", "1", "accepted"],
+            [asker, "parent", "11", "true", "0", "steered-parent"],
+            [asker, "job 1", "11", "false", "0", "parent-only"],
+            ["job 1", "parent", "11", "false", "0", "parent-waiting"],
+            ["job 1", "job 1", "11", "false", "0", "no-jobs"],
+            ["", "parent", "11", "false", "0", "parent-waiting"],
+            ["job 1", "parent", "11", "false", "0", "no-parent"],
+            ["job 1", "job 7", "11", "false", "0", "not-yours"],
+            ["job 1", &unknown, "11", "false", "0", "no-subagent"],
+            ["job 1", "job 1", "1", "false", "0", "missing-text"],
+            ["job 1", "job 1", "8800", "false", "0", "too-long"],
+            ["job 1", "job 1", "", "", "0", "invalid-body"],
+            ["job 1", "", "", "", "0", "invalid-address"],
+            ["job 1", "job 1", "11", "true", "3", "accepted"],
+        ]
+    );
+    let sends = messages.sends();
+    let (reached, others) = sends.split_last().unwrap();
+    for send in others {
+        assert_eq!(messages.reads(send), []);
+    }
+    assert_eq!(
+        messages.reads(reached),
+        vec![("unread".to_owned(), None); 3],
+        "each subagent that ended with it waiting"
+    );
+    messages.assert_leave_out(TEXT);
     job.stop().await;
 }
 
@@ -2003,7 +2179,7 @@ async fn the_opening_note_offers_a_question_only_while_an_answer_can_come() {
     let listener = Subagents::serve(&job.fixture).await;
     let child = job.fixture.subagent_of(&parent);
     let tree = job.fixture.tree(Duration::from_secs(60));
-    let turn = job.fixture.register(&local_claim("writer"), &tree, None);
+    let turn = job.fixture.register(&local_claim("writer"), &tree);
     let offered = async |sender: &Scope| {
         assert_eq!(
             listener.spawn(sender.clone(), "local-qwen", "say hi").await,
@@ -2069,7 +2245,9 @@ async fn a_message_requires_its_own_signature_one_job_and_bounded_json_text() {
             .unwrap();
         assert_eq!(result.status().as_u16(), status);
     }
-    for id in ["00", "01", "%30", "%31", "+1", "invalid"] {
+    for id in [
+        "00", "01", "%30", "%31", "+1", "invalid", "0.1", "1.", ".1", "1.0", "1.01", "1.1.1",
+    ] {
         assert_eq!(
             listener
                 .message(&sender, id, json!({"text":"test"}))

@@ -13,8 +13,13 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, Kept, RunCall,
     RunResult, Streams,
 };
-use dekopon_test_support::shell_threads;
 use parking_lot::Mutex;
+
+fn shell_threads() -> dekopon_process::ShellThreads {
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+    dekopon_test_support::shell_threads()
+}
 
 struct StopDuringCall {
     stop: CancelHandle,
@@ -88,6 +93,9 @@ impl CapabilityInvoker for StopDuringCall {
                 detail: None,
             },
             "refused" => denied("policy"),
+            "unanswered" => CapabilityCallResult::Unanswered {
+                reason: "script-cancelled".to_owned(),
+            },
             "warned" => CapabilityCallResult::SucceededWithStderr("rate limit near\n".to_owned()),
             _ => CapabilityCallResult::Succeeded,
         };
@@ -113,6 +121,10 @@ fn a_call_that_ends_as_the_script_is_stopped_says_how_it_ended() {
         ("gh exited", "gh.issues.comment: exited 1: HTTP 422: locked"),
         ("gh failed", "gh.issues.comment: failed: provider trapped"),
         ("gh refused", "gh.issues.comment: denied: policy"),
+        (
+            "gh unanswered",
+            "gh.issues.comment: denied: script-cancelled",
+        ),
         ("gh warned", "gh.issues.comment: completed: rate limit near"),
         ("gh post", "gh.issues.comment: completed"),
         (

@@ -8,13 +8,15 @@ use dekopon_agent::{ProgressEvent, ProgressSink as _};
 
 const ROOT: &str = "1700000000.000001";
 const POSTED: &str = "1700000000.000100";
-const PAUSE: Duration = Duration::from_secs(30);
+pub(super) const PAUSE: Duration = Duration::from_secs(30);
 
-enum Reply {
+#[derive(Clone)]
+pub(super) enum Reply {
     Taken,
     Throttled,
     ThrottledOnRelease(Arc<tokio::sync::Notify>, Duration),
     Refused(&'static str),
+    Says(Value),
     Never,
 }
 
@@ -25,14 +27,15 @@ fn throttled(wait: Duration) -> String {
     )
 }
 
-struct ScriptedSlack {
-    base: String,
-    calls: Arc<Mutex<Vec<(String, Value)>>>,
+pub(super) struct ScriptedSlack {
+    pub(super) base: String,
+    pub(super) calls: Arc<Mutex<Vec<(String, Value)>>>,
+    taken: Arc<Mutex<Vec<(String, Value, String)>>>,
 }
 
 impl ScriptedSlack {
     // `script` answers the nth call of a method, counted from one.
-    fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
+    pub(super) fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         listener
             .set_nonblocking(true)
@@ -41,10 +44,13 @@ impl ScriptedSlack {
         let listener = tokio::net::TcpListener::from_std(listener).expect("mock endpoint adopts");
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&calls);
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&taken);
         let script = Arc::new(script);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let (recorded, script) = (Arc::clone(&recorded), Arc::clone(&script));
+                let kept = Arc::clone(&kept);
                 tokio::spawn(async move {
                     use tokio::io::AsyncWriteExt as _;
                     let Some((path, _, body)) = read_http_request_parts(&mut stream).await else {
@@ -63,12 +69,18 @@ impl ScriptedSlack {
                         calls.iter().filter(|(called, _)| *called == method).count()
                     };
                     let (head, answer) = match script(&method, nth) {
-                        Reply::Taken => (
-                            "200 OK\r\n".to_owned(),
-                            json!({
-                                "ok": true, "channel": body["channel"], "ts": POSTED, "messages": []
-                            }),
-                        ),
+                        Reply::Taken => {
+                            let second = if method == "chat.startStream" { 1 } else { 0 };
+                            let ts = format!("170000000{second}.{:06}", 99 + nth);
+                            kept.lock().push((method, body.clone(), ts.clone()));
+                            (
+                                "200 OK\r\n".to_owned(),
+                                json!({
+                                    "ok": true, "channel": body["channel"], "messages": [],
+                                    "ts": ts,
+                                }),
+                            )
+                        }
                         Reply::Throttled => (throttled(PAUSE), Value::Null),
                         Reply::ThrottledOnRelease(released, wait) => {
                             released.notified().await;
@@ -78,6 +90,7 @@ impl ScriptedSlack {
                             "200 OK\r\n".to_owned(),
                             json!({ "ok": false, "error": code }),
                         ),
+                        Reply::Says(body) => ("200 OK\r\n".to_owned(), body),
                         Reply::Never => std::future::pending().await,
                     };
                     let answer = answer.to_string();
@@ -92,10 +105,37 @@ impl ScriptedSlack {
                 });
             }
         });
-        Self { base, calls }
+        Self { base, calls, taken }
     }
 
-    fn of(&self, method: &str) -> Vec<Value> {
+    // The thread as a reader sees it, from the calls Slack took.
+    pub(super) fn thread(&self) -> Vec<Value> {
+        let mut shown: Vec<(String, Value)> = Vec::new();
+        for (method, body, posted) in self.taken.lock().iter() {
+            let ts = body["ts"].as_str().unwrap_or_default();
+            let more = body["markdown_text"].as_str().unwrap_or_default();
+            match method.as_str() {
+                "chat.postMessage" => shown.push((posted.clone(), body.clone())),
+                "chat.startStream" => shown.push((posted.clone(), json!({ "text": more }))),
+                "chat.appendStream" | "chat.stopStream" => {
+                    for (_, message) in shown.iter_mut().filter(|(id, _)| id == ts) {
+                        let text = message["text"].as_str().unwrap_or_default();
+                        message["text"] = json!(format!("{text}{more}"));
+                    }
+                }
+                "chat.update" => {
+                    for (_, message) in shown.iter_mut().filter(|(id, _)| id == ts) {
+                        *message = body.clone();
+                    }
+                }
+                "chat.delete" => shown.retain(|(id, _)| id != ts),
+                _ => {}
+            }
+        }
+        shown.into_iter().map(|(_, message)| message).collect()
+    }
+
+    pub(super) fn of(&self, method: &str) -> Vec<Value> {
         self.calls
             .lock()
             .iter()
@@ -104,7 +144,7 @@ impl ScriptedSlack {
             .collect()
     }
 
-    async fn reached(&self, method: &str, count: usize) {
+    pub(super) async fn reached(&self, method: &str, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while self.of(method).len() < count {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -115,23 +155,24 @@ impl ScriptedSlack {
     }
 }
 
-async fn pass(time: Duration) {
+pub(super) async fn pass(time: Duration) {
     tokio::time::pause();
     tokio::time::advance(time).await;
     tokio::time::resume();
 }
 
 // Long enough for a call that was going to be made to reach the mock.
-async fn settle() {
+pub(super) async fn settle() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
-fn target(channel: &str) -> LivenessTarget {
+pub(super) fn target(channel: &str) -> LivenessTarget {
     LivenessTarget::Slack {
         channel_id: channel.to_owned(),
         thread_ts: ROOT.to_owned(),
         message_ts: ROOT.to_owned(),
         initiator_user_id: "u9xyz".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: format!("{channel}:{ROOT}"),
     }
 }
@@ -164,6 +205,8 @@ fn begin(
         cancellation: SessionCancellation::new(),
         max_duration: None,
         visibility: Visibility::Normal,
+        answer: crate::progress::AnswerPlace::Progress,
+        sign: None,
     });
     sink.emit(ProgressEvent::Started {
         agent: "tester".to_owned(),

@@ -1,3 +1,4 @@
+use crate::arrival::UndeliveredFiles;
 use dekopon_broker_protocol::{
     AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
 };
@@ -205,13 +206,14 @@ pub trait GeneratedAssetStore: Send + Sync {
     ) -> Result<u64, BlobError>;
     fn remove(&self, id: u64) -> Result<(), BlobError>;
     fn send(&self, id: u64) -> Result<Option<GeneratedImage>, BlobError>;
-    fn delivery_failed(&self, files: Vec<String>);
+    fn delivery_failed(&self, files: UndeliveredFiles);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AssetDeliveryDisposition {
     Abandoned,
     Failed,
+    Unconfirmed,
     Delivered,
     Partial { failed: Vec<usize> },
 }
@@ -298,6 +300,13 @@ enum SendOutcome {
     AlreadyMarkedSent,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PostFate {
+    #[default]
+    Refused,
+    Unconfirmed,
+}
+
 #[derive(Debug, Error)]
 pub enum PostError {
     #[error("posting is unavailable in this conversation")]
@@ -311,11 +320,18 @@ pub enum PostError {
     #[error("Slack refused the post ({code})")]
     Refused { code: String },
     #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
-    Unclear { cause: &'static str },
+    Unclear {
+        cause: &'static str,
+        files: PostFate,
+    },
     #[error(
         "Slack confirmed the post except for file indices {failed:?} (zero-based). Do not repeat the post."
     )]
     Partial { failed: Vec<usize> },
+    #[error(
+        "Slack confirmed the post's text but gave no clear answer about its files. Do not repeat the post or its files."
+    )]
+    FilesUnclear,
 }
 
 #[derive(Debug, Serialize)]
@@ -374,6 +390,11 @@ type Messages = dyn Fn(MessageAction<'_>, &dekopon_process::TreeContext) -> Resu
     + Send
     + Sync;
 
+struct Posting {
+    max_text_bytes: usize,
+    send: Box<Post>,
+}
+
 struct QueuedFile {
     id: u64,
     name: String,
@@ -393,7 +414,7 @@ pub struct ReplyAttachments {
     registrar: Arc<dyn GeneratedAssetStore>,
     transport: String,
     preflight: Option<AttachmentPreflight>,
-    post: Option<Box<Post>>,
+    post: Option<Posting>,
     messages: Option<Box<Messages>>,
 }
 impl ReplyAttachments {
@@ -412,8 +433,18 @@ impl ReplyAttachments {
             queued: Mutex::new("attachment.queued", Default::default()),
         }
     }
-    pub fn with_post(mut self, post: Box<Post>) -> Self {
-        self.post = Some(post);
+    pub fn with_post(
+        mut self,
+        max_text_bytes: usize,
+        send: impl Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> PostReport
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.post = Some(Posting {
+            max_text_bytes,
+            send: Box::new(send),
+        });
         self
     }
     pub fn with_messages(mut self, messages: Box<Messages>) -> Self {
@@ -432,18 +463,31 @@ impl ReplyAttachments {
         let Some(post) = &self.post else {
             return PostError::Unavailable.into();
         };
+        if text.len() > post.max_text_bytes {
+            return PostError::TooLong.into();
+        }
         let batch = std::mem::take(&mut *self.queued.lock());
         if batch.images.is_empty() && text.trim().is_empty() {
             return PostError::Empty.into();
         }
-        let report = post(text, batch.images, tree);
+        let report = (post.send)(text, batch.images, tree);
         let disposition = match &report.outcome {
             Ok(()) => AssetDeliveryDisposition::Delivered,
             Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
                 failed: failed.clone(),
             },
             Err(
-                PostError::Unclear { .. }
+                PostError::Unclear {
+                    files: PostFate::Unconfirmed,
+                    ..
+                }
+                | PostError::FilesUnclear,
+            ) => AssetDeliveryDisposition::Unconfirmed,
+            Err(
+                PostError::Unclear {
+                    files: PostFate::Refused,
+                    ..
+                }
                 | PostError::Refused { .. }
                 | PostError::Stopped
                 | PostError::TooLong
@@ -548,8 +592,10 @@ impl ReplyAttachments {
                     note.push_str(&format!(
                         "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
                     ));
-                    self.registrar
-                        .delivery_failed(vec![format!("chat-asset:{id}")]);
+                    self.registrar.delivery_failed(UndeliveredFiles {
+                        failed: vec![format!("chat-asset:{id}")],
+                        unconfirmed: Vec::new(),
+                    });
                 }
             }
         }
@@ -578,19 +624,27 @@ impl ReplyAttachments {
         self.record(&queued.files, disposition);
     }
     fn record(&self, files: &[QueuedFile], disposition: AssetDeliveryDisposition) {
-        let mut undelivered = Vec::new();
+        let mut undelivered = UndeliveredFiles::default();
         for (index, QueuedFile { id, name }) in files.iter().enumerate() {
             let error = match &disposition {
-                AssetDeliveryDisposition::Abandoned => Some("turn ended before reply"),
-                AssetDeliveryDisposition::Failed => Some("delivery failed"),
-                AssetDeliveryDisposition::Delivered => None,
-                AssetDeliveryDisposition::Partial { failed } => {
-                    failed.contains(&index).then_some("upload failed")
+                AssetDeliveryDisposition::Abandoned => {
+                    Some((&mut undelivered.failed, "turn ended before reply"))
                 }
-            };
-            if error.is_some() {
-                undelivered.push(format!("{name} (chat-asset:{id})"));
+                AssetDeliveryDisposition::Failed => {
+                    Some((&mut undelivered.failed, "delivery failed"))
+                }
+                AssetDeliveryDisposition::Unconfirmed => {
+                    Some((&mut undelivered.unconfirmed, "delivery unconfirmed"))
+                }
+                AssetDeliveryDisposition::Delivered => None,
+                AssetDeliveryDisposition::Partial { failed } => failed
+                    .contains(&index)
+                    .then_some((&mut undelivered.failed, "upload failed")),
             }
+            .map(|(files, error)| {
+                files.push(format!("{name} (chat-asset:{id})"));
+                error
+            });
             tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = error.is_none(), error }, "agent.asset.send");
         }
         if !undelivered.is_empty() {
@@ -612,6 +666,10 @@ pub enum ChatAssetRefusal {
     Evicted,
     #[error("platform-gone: the platform no longer allows this attachment to be downloaded")]
     PlatformGone,
+    #[error(
+        "queued: other files were ahead of it and its wait for a download ran out; ask for it again, it does not need to be resent"
+    )]
+    Queued,
     #[error("store-failed: the attachment could not be retained; ask for another attachment")]
     StoreFailed,
     #[error("revoked: the asset is unavailable in this conversation generation")]
@@ -641,6 +699,7 @@ impl ChatAssetRefusal {
             Self::Storage(_) => "storage",
             Self::Evicted => "evicted",
             Self::PlatformGone => "platform-gone",
+            Self::Queued => "queued",
             Self::StoreFailed => "store-failed",
             Self::Revoked => "revoked",
             Self::UnknownAsset => "unknown-asset",
@@ -1095,7 +1154,7 @@ mod tests {
                     AssetEncoding::Identity,
                 )))
             }
-            fn delivery_failed(&self, _: Vec<String>) {}
+            fn delivery_failed(&self, _: UndeliveredFiles) {}
         }
         let capture = CaptureLayer::workspace();
         let _guard = tracing_subscriber::registry()
@@ -1187,7 +1246,7 @@ mod tests {
             fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
                 GeneratedImage::from_png(b"sixsix".to_vec()).map(Some)
             }
-            fn delivery_failed(&self, _: Vec<String>) {}
+            fn delivery_failed(&self, _: UndeliveredFiles) {}
         }
         let queue = ReplyAttachments::new(
             AttachmentLimit::new(10, Holding::AllAtOnce { bytes: 10 }),

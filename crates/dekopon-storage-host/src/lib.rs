@@ -33,29 +33,24 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-use dekopon_concurrency::Mutex;
 use dekopon_concurrency::{KeyedLock, Refused};
 use std::{
-    collections::BTreeSet,
     fmt,
     fs::File,
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
-pub use dekopon_capability::ContinuityPolicy;
 use dekopon_capability::{
     ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
 };
-use dekopon_core::{AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject};
+use dekopon_core::{AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod config;
 mod fs_quota;
 mod handle;
-mod jsonl;
 mod key;
 mod layout;
 mod namespace;
@@ -66,28 +61,24 @@ mod vfs;
 mod workspace;
 mod workspace_path;
 
-pub use config::{StorageConfigError, StorageLimits};
+pub use config::{StorageBounds, StorageConfigError, StorageLimits};
 pub use fs_quota::{
     FsConfig, OverrideMatch, PoolLimits, PoolOverride, PoolUsage, QuotaLimit, QuotaRefusal,
 };
 pub use handle::StorageHandle;
-pub use jsonl::JsonlChunk;
 pub use namespace::{StorageCopyError, copy_agent_database};
 pub use pool_identity::{AttestedConversation, PoolCarry, PoolIdentity, PoolIsolation};
 pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
 pub use workspace::{
-    Carried, CommitRefusal, DirEntry, EntryKind, EntryStat, Expect, Failure, GENERATION_CHARS,
-    Listing, MAX_LIST_ENTRIES, Op, Pool, QueueError, RetiredWorkspace, StageFrom, StagedFile,
+    Carried, CommitRefusal, DirEntry, EntryKind, EntryStat, Expect, Failure, Listing,
+    MAX_LIST_ENTRIES, Op, Pool, QueueError, RetiredWorkspace, StageFrom, StagedFile,
     WorkspaceError, WorkspaceFile, WorkspaceSession,
 };
 
-use key::{
-    DOMAIN_AUDIT_SCOPE, DOMAIN_CONTENT, DOMAIN_NAMESPACE_PATH, DOMAIN_RECORD_ID, commitment,
-    random_bytes, token,
-};
-use layout::{Layout, scan_root_usage, scan_usage, usage_with_directory_entry};
-use namespace::{ContinuityOutcome, Namespace, NamespacePlan, Reset, deadline_after};
+use key::{DOMAIN_AUDIT_SCOPE, DOMAIN_NAMESPACE_PATH, commitment, random_bytes, token};
+use layout::{Layout, Usage, scan_root_usage, scan_usage, usage_with_directory_entry};
+use namespace::{Namespace, NamespacePlan, Reset, deadline_after};
 use quota::QuotaLedger;
 
 const AGENT_SCOPE_VERSION: &str = "agent-v1";
@@ -110,58 +101,6 @@ fn instance_values(provider: String, agent: String, principal: String) -> Vec<St
 fn namespace_token(values: &[String]) -> String {
     let fields = values.iter().map(String::as_bytes).collect::<Vec<_>>();
     token(DOMAIN_NAMESPACE_PATH, &fields)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContinuityCheck {
-    Absent,
-    DigestMismatch,
-    SpaceBound,
-    RoutingDependent,
-    IdOnlySubject,
-    NoCandidate,
-}
-
-impl ContinuityCheck {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::DigestMismatch => "digest-mismatch",
-            Self::SpaceBound => "space-bound",
-            Self::RoutingDependent => "routing-dependent",
-            Self::IdOnlySubject => "id-only-subject",
-            Self::NoCandidate => "no-candidate",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UnprovenDisposition {
-    #[default]
-    Refuse,
-    FreshEpoch,
-}
-
-pub enum LegacyContinuity {
-    Unproven(ContinuityCheck),
-    Candidates(Vec<Vec<u8>>),
-}
-
-pub enum MemoryContinuity {
-    Relaxed,
-    Paranoid {
-        surface: Vec<u8>,
-        legacy: LegacyContinuity,
-        on_unproven: UnprovenDisposition,
-    },
-}
-
-pub enum GrantContinuity {
-    Relaxed,
-    Paranoid { surface: Vec<u8> },
-    Memory(MemoryContinuity),
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -199,12 +138,10 @@ pub struct StorageGrantRequest {
     access: StorageAccess,
     scope: StorageScope,
     agent: AgentId,
-    subject: Subject,
     transport_kind: String,
     transport: String,
     channel: String,
     conversation: String,
-    continuity: GrantContinuity,
     shared_namespace: Option<ProviderId>,
     space_key: Option<dekopon_core::SpaceKey>,
     principal: Option<PrincipalId>,
@@ -232,12 +169,10 @@ impl StorageGrantRequest {
         access: StorageAccess,
         scope: StorageScope,
         agent: AgentId,
-        subject: Subject,
         transport_kind: impl Into<String>,
         transport: impl Into<String>,
         channel: impl Into<String>,
         conversation: impl Into<String>,
-        continuity: GrantContinuity,
     ) -> Self {
         Self {
             invocation,
@@ -247,12 +182,10 @@ impl StorageGrantRequest {
             access,
             scope,
             agent,
-            subject,
             transport_kind: transport_kind.into(),
             transport: transport.into(),
             channel: channel.into(),
             conversation: conversation.into(),
-            continuity,
             shared_namespace: None,
             space_key: None,
             principal: None,
@@ -321,15 +254,6 @@ impl StorageGrantRequest {
             .to_string();
         let agent = self.agent.to_string();
         match self.scope {
-            StorageScope::PrivateConversation => vec![
-                provider,
-                agent,
-                self.subject.canonical(),
-                self.transport_kind.clone(),
-                self.transport.clone(),
-                self.channel.clone(),
-                self.conversation.clone(),
-            ],
             StorageScope::SharedConversation => vec![
                 "shared-conversation-v1".to_owned(),
                 provider,
@@ -362,9 +286,6 @@ impl StorageGrantRequest {
     pub(crate) fn scope(&self) -> StorageScope {
         self.scope
     }
-    pub(crate) const fn continuity(&self) -> &GrantContinuity {
-        &self.continuity
-    }
 }
 
 pub struct StorageGrantPreparation {
@@ -391,16 +312,6 @@ impl StorageGrantPreparation {
         &self.base_token
     }
 
-    #[must_use]
-    pub fn record_id(&self, delivery: &[u8]) -> String {
-        record_id(&self.base_token, delivery)
-    }
-
-    #[must_use]
-    pub fn content_commitment(&self, user: &str, assistant: &str) -> String {
-        content_commitment(&self.base_token, user, assistant)
-    }
-
     pub fn materialize(self) -> Result<StorageGrant, StorageHostError> {
         self.host.materialize_grant(self.request, self.base_token)
     }
@@ -416,26 +327,17 @@ pub struct StorageGrant {
     access: StorageAccess,
     scope_kind: StorageScope,
     target: GrantTarget,
-    limits: StorageLimits,
 }
 
 enum GrantTarget {
     Namespace(Namespace),
     Pool {
         pool: Arc<Pool>,
-        base_token: String,
         scope_commitment: String,
     },
 }
 
 impl GrantTarget {
-    fn base_token(&self) -> &str {
-        match self {
-            Self::Namespace(namespace) => &namespace.base_token,
-            Self::Pool { base_token, .. } => base_token,
-        }
-    }
-
     fn scope_commitment(&self) -> &str {
         match self {
             Self::Namespace(namespace) => &namespace.scope_commitment,
@@ -485,26 +387,6 @@ impl StorageGrant {
     pub fn scope_commitment(&self) -> StorageScopeCommitment {
         StorageScopeCommitment(self.target.scope_commitment().to_owned())
     }
-    #[must_use]
-    pub fn record_id(&self, delivery: &[u8]) -> String {
-        record_id(self.target.base_token(), delivery)
-    }
-
-    #[must_use]
-    pub fn content_commitment(&self, user: &str, assistant: &str) -> String {
-        content_commitment(self.target.base_token(), user, assistant)
-    }
-}
-
-fn record_id(base_token: &str, delivery: &[u8]) -> String {
-    commitment(DOMAIN_RECORD_ID, &[base_token.as_bytes(), delivery])
-}
-
-fn content_commitment(base_token: &str, user: &str, assistant: &str) -> String {
-    commitment(
-        DOMAIN_CONTENT,
-        &[base_token.as_bytes(), user.as_bytes(), assistant.as_bytes()],
-    )
 }
 
 #[derive(Debug)]
@@ -513,8 +395,8 @@ struct HostInner {
     layout: Layout,
     ledger: Arc<QuotaLedger>,
     limits: StorageLimits,
+    bounds: StorageBounds,
     namespace_locks: KeyedLock<String>,
-    namespace_observation_lock: Mutex<()>,
     workspace: Arc<workspace::Workspace>,
 }
 
@@ -531,26 +413,34 @@ impl fmt::Debug for StorageHost {
 
 impl StorageHost {
     pub fn open(root: impl AsRef<Path>, limits: StorageLimits) -> Result<Self, StorageHostError> {
+        Self::open_with_bounds(root, limits, StorageBounds::default())
+    }
+
+    pub fn open_with_bounds(
+        root: impl AsRef<Path>,
+        limits: StorageLimits,
+        bounds: StorageBounds,
+    ) -> Result<Self, StorageHostError> {
         limits.validate()?;
         let root = resolve_storage_root_path(root.as_ref())?;
         Self::validate_layout_capacity(&root, &limits)?;
         let layout = Layout::open(&root)?;
-        let (usage, namespace_count) = scan_root_usage(&layout, limits.startup_max_entries)?;
+        let (usage, namespace_count) = scan_root_usage(&layout, limits.max_entries())?;
         if usage.bytes > limits.max_root_bytes {
             return Err(StorageHostError::QuotaExceeded);
         }
         tracing::info!(
             event = "storage_namespace_capacity",
             storage.namespace.count = namespace_count,
-            storage.namespace.limit = limits.max_namespaces,
             "storage.namespace.capacity"
         );
-        let workspace = workspace::Workspace::boot(
+        let workspace = workspace::Workspace::boot_with_bounds(
             &root.join(layout::WORKSPACE),
             &limits,
+            bounds,
             Arc::clone(&layout.writer_lock),
         )?;
-        let ledger = QuotaLedger::new(limits.clone(), usage);
+        let ledger = QuotaLedger::new(&limits, usage.bytes);
         #[allow(
             clippy::map_err_ignore,
             reason = "the discarded value is the rejected raw-entropy Vec<u8> itself, whose only \
@@ -564,12 +454,9 @@ impl StorageHost {
                 id,
                 layout,
                 ledger,
-                namespace_locks: KeyedLock::new(
-                    "storage.namespaces",
-                    Duration::from_millis(limits.lock_timeout_ms),
-                ),
+                namespace_locks: KeyedLock::new("storage.namespaces", bounds.lock_timeout),
                 limits,
-                namespace_observation_lock: Mutex::new("storage.namespace_observation", ()),
+                bounds,
                 workspace,
             }),
         })
@@ -619,136 +506,57 @@ impl StorageHost {
     ) -> Result<StorageGrant, StorageHostError> {
         debug_assert_eq!(base, namespace_token(&request.scope_values()));
         if request.interface == StorageInterface::Workspace {
-            return self.materialize_pool(request, base);
+            return self.materialize_pool(request);
         }
         // One deadline covers all of a grant's waits; per-wait timeouts would let the k-th
         // contender behind the lease wait k times as long.
-        let deadline = deadline_after(self.inner.limits.lock_timeout_ms)?;
+        let deadline = deadline_after(self.inner.bounds.lock_timeout)?;
         let _namespace = self
             .inner
             .namespace_locks
             .lock([base.clone()], Some(deadline))
             .map_err(|Refused { .. }| StorageHostError::Timeout)?;
-        let mut namespace_reservation = Some({
-            // The observation lock is dropped before any base lease wait, preserving concurrency
-            // between distinct namespaces.
-            let _observation = self.inner.namespace_observation_lock.lock();
-            let observed_namespaces = self
-                .inner
-                .layout
-                .namespaces()
-                .entries_bounded(self.inner.limits.startup_max_entries)?
-                .into_iter()
-                .collect::<BTreeSet<_>>();
-            self.inner
-                .ledger
-                .reserve_namespace(base.clone(), observed_namespaces)?
-        });
-        // Rescanning here would race another namespace's commit, publishing a stale lower total
-        // after that commit releases its reservation.
+        let namespaces = self.inner.layout.namespaces();
         let mut plan = NamespacePlan::prepare(
-            self.inner.layout.namespaces(),
+            namespaces,
             &request,
             deadline,
-            self.inner.limits.startup_max_entries,
+            self.inner.limits.max_entries(),
         )?;
         let reset = plan.take_reset();
-        let continuity = plan.take_continuity();
-        if plan.maximum_generation_peak_bytes() > self.inner.limits.max_namespace_bytes {
-            return Err(StorageHostError::QuotaExceeded);
-        }
-        let before_namespace = plan.before_usage();
-        let housekeeping_reservation = self
-            .inner
+        let counted_bytes = plan
+            .before_usage()
+            .bytes
+            .checked_add(plan.growth_bytes())
+            .ok_or(StorageHostError::Arithmetic)?;
+        self.inner
             .ledger
-            .reserve_root(plan.reserved_bytes(), plan.reserved_entries())?;
-        // This critical section must stay free of lease waits, or it would serialize an unrelated
-        // namespace behind a blocked lease.
-        let _observation = self.inner.namespace_observation_lock.lock();
-        self.inner.ledger.observe_namespaces(
-            self.inner
-                .layout
-                .namespaces()
-                .entries_bounded(self.inner.limits.startup_max_entries)?,
-        );
-        let namespace = match plan.apply(self.inner.layout.namespaces(), deadline) {
+            .grow(plan.generation_bytes(), plan.growth_bytes())?;
+        let applied = plan.apply(namespaces, deadline);
+        // A folder that can't be measured leaves its growth counted, so the total is never too low.
+        let settled = (|| {
+            let after = if namespaces.exists(&base)? {
+                usage_with_directory_entry(scan_usage(
+                    &namespaces.open_directory(&base)?,
+                    self.inner.limits.max_entries(),
+                )?)?
+            } else {
+                Usage::default()
+            };
+            self.inner.ledger.settle(counted_bytes, after.bytes)
+        })();
+        let namespace = match applied {
             Ok(namespace) => namespace,
             Err(error) => {
-                // A namespace mutation may partially complete before failing, so a physically
-                // present base still owns its slot afterward.
-                if self.inner.layout.namespaces().exists(&base).unwrap_or(true) {
-                    namespace_reservation
-                        .take()
-                        .expect("namespace reservation")
-                        .commit();
+                if let Err(unmeasured) = &settled {
+                    unmeasured.trace_io_failure();
                 }
-                housekeeping_reservation.retain();
                 return Err(error);
             }
         };
-        let base_directory = match self.inner.layout.namespaces().open_directory(&base) {
-            Ok(directory) => directory,
-            Err(error) => {
-                namespace_reservation
-                    .take()
-                    .expect("namespace reservation")
-                    .commit();
-                housekeeping_reservation.retain();
-                return Err(error);
-            }
-        };
-        let scanned = match scan_usage(&base_directory, self.inner.limits.startup_max_entries) {
-            Ok(usage) => usage,
-            Err(error) => {
-                namespace_reservation
-                    .take()
-                    .expect("namespace reservation")
-                    .commit();
-                housekeeping_reservation.retain();
-                return Err(error);
-            }
-        };
-        let after_namespace = match usage_with_directory_entry(scanned) {
-            Ok(usage) => usage,
-            Err(error) => {
-                namespace_reservation
-                    .take()
-                    .expect("namespace reservation")
-                    .commit();
-                housekeeping_reservation.retain();
-                return Err(error);
-            }
-        };
-        if let Err(error) = housekeeping_reservation.commit(before_namespace, after_namespace) {
-            namespace_reservation
-                .take()
-                .expect("namespace reservation")
-                .commit();
-            return Err(error);
-        }
-        namespace_reservation
-            .take()
-            .expect("namespace reservation")
-            .commit();
+        settled?;
         if let Some(cause) = reset {
             return Err(report_namespace_reset(cause, &namespace));
-        }
-        match continuity {
-            Some(ContinuityOutcome::Migrated) => tracing::info!(
-                event = "storage_continuity_migrated",
-                category = "storage",
-                storage.namespace = %namespace.base_token,
-                storage.generation = %namespace.generation_token,
-                "storage.continuity.migrated"
-            ),
-            Some(ContinuityOutcome::FreshEpoch { check }) => dekopon_core::warn_event!(
-                event: "storage_continuity_fresh_epoch",
-                class: check.label(),
-                category = "storage",
-                storage.namespace = %namespace.base_token,
-                storage.generation = %namespace.generation_token
-            ),
-            None => {}
         }
         Ok(StorageGrant {
             host_id: self.inner.id,
@@ -760,14 +568,12 @@ impl StorageHost {
             access: request.access,
             scope_kind: request.scope,
             target: GrantTarget::Namespace(namespace),
-            limits: self.inner.limits.clone(),
         })
     }
 
     fn materialize_pool(
         &self,
         request: StorageGrantRequest,
-        base: String,
     ) -> Result<StorageGrant, StorageHostError> {
         let pool = self.inner.workspace.pool(&request.pool_identity())?;
         let values = request.scope_values();
@@ -783,10 +589,8 @@ impl StorageHost {
             scope_kind: request.scope,
             target: GrantTarget::Pool {
                 pool,
-                base_token: base,
                 scope_commitment: commitment(DOMAIN_AUDIT_SCOPE, &fields),
             },
-            limits: self.inner.limits.clone(),
         })
     }
 
@@ -796,6 +600,8 @@ impl StorageHost {
         }
         StorageHandle::begin(
             grant,
+            self.inner.limits.clone(),
+            self.inner.bounds,
             Arc::clone(&self.inner.ledger),
             Arc::clone(&self.inner.layout.writer_lock),
         )
@@ -815,7 +621,6 @@ impl StorageHost {
             pool,
             grant.invocation,
             grant.access,
-            grant.limits,
         ))
     }
 
@@ -858,8 +663,7 @@ impl StorageHost {
         root: &Path,
         limits: &StorageLimits,
     ) -> Result<(), StorageHostError> {
-        let minimum = Layout::minimum_usage(root)?;
-        if minimum.bytes > limits.max_root_bytes || minimum.entries > limits.startup_max_entries {
+        if Layout::minimum_bytes(root)? > limits.max_root_bytes {
             return Err(StorageHostError::QuotaExceeded);
         }
         Ok(())
@@ -1041,12 +845,8 @@ pub enum StorageHostError {
     EntropyLength,
     #[error("storage clock failed")]
     Clock,
-    #[error("storage startup scan saw {count} entries, above {maximum}")]
-    StartupEntryLimit { count: u64, maximum: u64 },
     #[error("storage grant belongs to another host instance")]
     GrantHostMismatch,
-    #[error("broker memory continuity could not be proved: {}", check.label())]
-    ContinuityUnproven { check: ContinuityCheck },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1143,9 +943,7 @@ impl StorageHostError {
             Self::QuotaExceeded | Self::Arithmetic => StorageFailureClass::Quota,
             Self::Timeout => StorageFailureClass::Timeout,
             Self::Corrupt { .. } | Self::CorruptLayout { .. } => StorageFailureClass::Corrupt,
-            Self::PermissionDenied | Self::GrantHostMismatch | Self::ContinuityUnproven { .. } => {
-                StorageFailureClass::Denied
-            }
+            Self::PermissionDenied | Self::GrantHostMismatch => StorageFailureClass::Denied,
             _ => StorageFailureClass::Io,
         }
     }

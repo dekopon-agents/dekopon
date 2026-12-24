@@ -18,7 +18,6 @@ pub(super) fn mail_listing(grants: &[&str]) -> ResponseEnvelope {
         grants.iter().map(|grant| capability(grant)).collect(),
         vec!["mail".to_owned()],
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     )
 }

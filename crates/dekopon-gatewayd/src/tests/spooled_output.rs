@@ -62,7 +62,6 @@ impl Workspace {
                 grants,
                 words,
                 BTreeMap::new(),
-                None,
                 Some(principal.parse().unwrap()),
             )
             .with_space(
@@ -170,7 +169,7 @@ fn pool(
     claim: &Attestation,
 ) -> Arc<dekopon_storage_host::Pool> {
     use dekopon_capability::{StorageAccess, StorageInterface, StorageIsolation, StorageScope};
-    use dekopon_storage_host::{GrantContinuity, StorageGrantRequest};
+    use dekopon_storage_host::StorageGrantRequest;
     let scope = claim.scope.as_ref().unwrap();
     let request = StorageGrantRequest::new(
         "read".parse().unwrap(),
@@ -180,12 +179,10 @@ fn pool(
         StorageAccess::ReadOnly,
         StorageScope::SharedConversation,
         claim.agent.clone(),
-        claim.subjects.name().clone(),
         scope.kind.to_string(),
         scope.transport.to_string(),
         scope.conversation.id.clone(),
         scope.conversation.key(),
-        GrantContinuity::Relaxed,
     )
     .with_workspace(
         scope.level.unwrap_or_default(),
@@ -307,7 +304,6 @@ async fn recording_broker(
                 }
                 other @ (BrokerRequest::Run { .. }
                 | BrokerRequest::Invoke { .. }
-                | BrokerRequest::RecordDeliveredTurn { .. }
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
                 | BrokerRequest::WouldPass { .. }
@@ -534,8 +530,8 @@ async fn deferred_redirects_transfer_their_bytes_to_the_spool_once() {
     }
     check_copy(
         &format!("{source} | base64 >&2"),
-        &STANDARD.encode(&input),
-        "21,845,336 bytes, 1 lines; the first 16,777,216 bytes are in",
+        &(STANDARD.encode(&input) + "\n"),
+        "21,845,337 bytes, 1 lines; the first 16,777,216 bytes are in",
     )
     .await;
 }

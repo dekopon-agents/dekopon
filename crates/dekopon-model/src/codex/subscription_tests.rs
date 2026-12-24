@@ -671,6 +671,7 @@ fn parses_text_tool_calls_and_encrypted_reasoning() {
             output_tokens: Some(30),
             reasoning_output_tokens: Some(7),
             total_tokens: Some(150),
+            cost: None,
         })
     );
 }
@@ -909,6 +910,64 @@ async fn subscription_model_refreshes_expired_credentials_before_inference() {
     let requests = server.requests.lock();
     assert!(requests[0].contains("grant_type=refresh_token"));
     assert!(requests[1].contains("chatgpt-account-id: acct-refreshed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewal_that_never_connected_is_sent_when_the_port_opens() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let model_server = MockServer::start(vec![MockResponse::sse(&completion_stream("hello"))]);
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    save_credentials(&path, &credential_fixture("acct-old", "refresh-old", 0)).unwrap();
+    let model = CodexClient::with_endpoints(
+        "gpt-test",
+        Some(&path),
+        Duration::from_secs(10),
+        ChatGptEndpoints::local(&format!("http://{closed}")),
+        format!("{}/responses", model_server.base_url()),
+        &[],
+    )
+    .unwrap();
+    let control = TurnControl::new(
+        tokio::sync::watch::channel(false).1,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let mut call = crate::mock::ModelCall::default();
+    let trace = call.trace.clone();
+    let client = crate::inference::ModelClient::Codex(model);
+    let runnable = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let (turn, token_server) = tokio::join!(call.generate(&client, &control), async {
+        while trace.field("error.type").is_none() {
+            tokio::task::yield_now().await;
+        }
+        let server = MockServer::start_at(
+            &closed,
+            vec![MockResponse::json(json!({
+                "access_token": fake_access("acct-new"),
+                "refresh_token": "refresh-new",
+                "expires_in": 3600,
+            }))],
+        );
+        tokio::time::advance(Duration::from_secs(3)).await;
+        server
+    });
+    runnable.abort();
+    assert_eq!(call.retries.len(), 1);
+    assert_eq!(turn.unwrap().content.as_deref(), Some("hello"));
+    assert_eq!(
+        token_server.request_uris(),
+        [format!("{}/token", token_server.base_url())]
+    );
+    assert_eq!(model_server.connections(), 1);
 }
 
 fn credential_fixture(account: &str, refresh: &str, expires_at: u64) -> ChatGptCredentials {

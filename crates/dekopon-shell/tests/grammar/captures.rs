@@ -140,7 +140,6 @@ fn an_unset_name_in_an_index_on_text_stops_the_script() {
 
 #[test]
 fn the_text_index_refusal_recommends_commands_that_run() {
-    super::worker();
     let text = r#"x='{"created-at":"noon","isDraft":true}'"#;
     for (index, read, set) in [
         (
@@ -272,7 +271,6 @@ fn a_bound_or_skipped_name_in_a_subscript_passes_nounset_as_in_bash() {
 
 #[test]
 fn the_declare_refusal_recommends_forms_that_run() {
-    super::worker();
     for script in ["declare -A m", "declare -a a"] {
         let refusal = output(script);
         let quoted: Vec<_> = refusal.split('`').skip(1).step_by(2).collect();

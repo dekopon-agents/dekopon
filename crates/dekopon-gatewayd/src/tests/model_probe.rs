@@ -347,33 +347,6 @@ async fn changed_model_probe_refusal_or_outage_never_prepares_a_candidate_and_re
             .0
             .contains_key(&root.path().join("dekopon.yaml"))
     );
-    assert!(
-        prepared
-            .sources
-            .still_current(&path, &prepared.config.catalog_path, crate::current_uid())
-            .await
-            .unwrap()
-    );
-    fs::write(root.path().join("dekopon.yaml"), "changed while preparing").unwrap();
-    assert!(
-        !prepared
-            .sources
-            .still_current(&path, &prepared.config.catalog_path, crate::current_uid())
-            .await
-            .unwrap()
-    );
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
-    assert!(
-        prepared
-            .sources
-            .still_current(&path, &prepared.config.catalog_path, crate::current_uid())
-            .await
-            .unwrap()
-    );
     assert!(report.warnings.iter().any(|warning| matches!(warning,
         crate::CheckWarning::NotProbed { model, reason: crate::NotProbed::SubscriptionAuth }
             if model == "subscription"

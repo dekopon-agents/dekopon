@@ -1,4 +1,5 @@
 use super::*;
+use crate::ListenerOwner;
 
 #[tokio::test]
 async fn slack_liveness_and_experience_are_explicit_and_strict() {
@@ -125,7 +126,17 @@ async fn webhook_mounts_are_distinct_by_bind_and_path() {
     ]);
     assert!(reports(
         &load(directory.path(), &doc).await.unwrap_err(),
-        |problem| matches!(problem, ConfigProblem::ConflictingWebhookMount { name } if name == "wa2")
+        |problem| matches!(problem, ConfigProblem::ListenerClash { first, second }
+            if matches!(&first.owner, ListenerOwner::WhatsappCloudApi { name, .. } if name == "wa1")
+                && matches!(&second.owner, ListenerOwner::WhatsappCloudApi { name, .. } if name == "wa2"))
+    ));
+
+    let mut on_github_path = whatsapp("wa1", 9080);
+    on_github_path["callbackPath"] = json!("/webhooks/github");
+    doc["transports"] = json!([doc["transports"][0], github(9080), on_github_path]);
+    assert!(reports(
+        &load(directory.path(), &doc).await.unwrap_err(),
+        |problem| matches!(problem, ConfigProblem::ConflictingWebhookMount { name } if name == "wa1")
     ));
 }
 
@@ -150,10 +161,172 @@ async fn distinct_whatsapp_paths_on_one_bind_refuse_duplicate_github_mount() {
     let error = load(directory.path(), &doc)
         .await
         .expect_err("two listener-owning WhatsApp transports may not claim one bind");
-    assert!(reports(&error, |problem| matches!(problem,
-        ConfigProblem::SharedWhatsappBind { bind, transports }
-            if bind.port() == 9080 && transports == &["wa1", "wa2"])));
-    assert!(!reports(&error, |problem| matches!(problem,
-        ConfigProblem::GithubBindNotShared { name }
-        | ConfigProblem::ConflictingWebhookMount { name } if name == "github")));
+    assert_eq!(
+        clashes(&error),
+        [
+            r#"whatsappCloudApi transport "wa1" on 127.0.0.1:9080 and whatsappCloudApi transport "wa2" on 127.0.0.1:9080 cannot both listen; give one of them another port"#
+        ]
+    );
+    assert!(!reports(&error, |problem| matches!(
+        problem,
+        ConfigProblem::GithubBindNotShared { .. } | ConfigProblem::ConflictingWebhookMount { .. }
+    )));
+}
+
+fn clashes(error: &ConfigError) -> Vec<String> {
+    let ConfigError::Invalid { problems, .. } = error else {
+        panic!("semantic errors: {error:?}")
+    };
+    problems
+        .iter()
+        .filter(|problem| matches!(problem, ConfigProblem::ListenerClash { .. }))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn webhook(kind: &str, name: &str, bind: &str) -> Value {
+    let mut transport = json!({"kind": kind, "name": name, "bind": bind});
+    let extra = match kind {
+        "githubWebhook" => json!({"secretEnv": "PATH"}),
+        "checkWebhook" => {
+            json!({"secretEnv": "PATH", "subject": "drn:slack:user:t0123abc:u0123abc"})
+        }
+        "whatsappCloudApi" => json!({
+            "callbackPath": "/webhooks/whatsapp", "appSecretEnv": "PATH",
+            "verifyTokenEnv": "PATH", "accessTokenEnv": "PATH", "wabaId": "123",
+            "phoneNumberId": "456", "graphApiVersion": "v23.0"
+        }),
+        other => panic!("{other} opens no listener"),
+    };
+    transport
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    transport
+}
+
+fn proxy(bind: &str) -> Value {
+    json!({
+        "bind": bind, "jailIdentity": crate::proxy::tests::JAIL, "guests": {},
+        "tls": {"certFile": "tls.crt", "keyFile": "tls.key", "clientCaFile": "ca.crt"}
+    })
+}
+
+fn control(bind: &str) -> Value {
+    json!({
+        "bind": bind, "certFile": "tls.crt", "keyFile": "tls.key",
+        "issuer": "https://issuer.example", "audience": "https://gateway.example",
+        "jwksUri": "https://issuer.example/jwks"
+    })
+}
+
+#[tokio::test]
+async fn a_check_webhook_on_the_shared_github_and_whatsapp_bind_is_refused() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["transports"] = json!([
+        doc["transports"][0],
+        webhook("githubWebhook", "github", "0.0.0.0:9080"),
+        webhook("whatsappCloudApi", "whatsapp", "0.0.0.0:9080"),
+    ]);
+    load(directory.path(), &doc)
+        .await
+        .expect("GitHub and WhatsApp share one listener");
+
+    doc["transports"].as_array_mut().unwrap().push(webhook(
+        "checkWebhook",
+        "check",
+        "0.0.0.0:9080",
+    ));
+    assert_eq!(
+        clashes(&load(directory.path(), &doc).await.unwrap_err()),
+        [
+            r#"githubWebhook transport "github" on 0.0.0.0:9080 and checkWebhook transport "check" on 0.0.0.0:9080 cannot both listen; give one of them another port"#,
+            r#"whatsappCloudApi transport "whatsapp" on 0.0.0.0:9080 and checkWebhook transport "check" on 0.0.0.0:9080 cannot both listen; give one of them another port"#,
+        ]
+    );
+
+    doc["transports"][3] = webhook("githubWebhook", "github2", "0.0.0.0:9080");
+    assert_eq!(
+        clashes(&load(directory.path(), &doc).await.unwrap_err()),
+        [
+            r#"githubWebhook transport "github" on 0.0.0.0:9080 and githubWebhook transport "github2" on 0.0.0.0:9080 cannot both listen; give one of them another port"#
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_proxy_and_control_endpoint_clash_with_a_transport_and_each_other() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["transports"] = json!([
+        doc["transports"][0],
+        webhook("checkWebhook", "check", "127.0.0.1:9080")
+    ]);
+    doc["proxy"] = proxy("127.0.0.1:9080");
+    doc["controlApi"] = control("127.0.0.1:9080");
+    let error = load(directory.path(), &doc).await.unwrap_err();
+    assert_eq!(
+        clashes(&error),
+        [
+            r#"checkWebhook transport "check" on 127.0.0.1:9080 and proxy on 127.0.0.1:9080 cannot both listen; give one of them another port"#,
+            r#"checkWebhook transport "check" on 127.0.0.1:9080 and controlApi on 127.0.0.1:9080 cannot both listen; give one of them another port"#,
+            "proxy on 127.0.0.1:9080 and controlApi on 127.0.0.1:9080 cannot both listen; give one of them another port",
+        ]
+    );
+    assert!(
+        reports(&error, |problem| matches!(
+            problem,
+            ConfigProblem::ControlApi(_)
+        )),
+        "the unreadable certificate is reported in the same pass"
+    );
+}
+
+#[tokio::test]
+async fn listeners_on_three_ports_load() {
+    let pki = crate::proxy::tests::pki();
+    let mut doc = document(pki.directory.path());
+    doc["transports"] = json!([
+        doc["transports"][0],
+        webhook("githubWebhook", "github", "0.0.0.0:9080"),
+        webhook("whatsappCloudApi", "whatsapp", "0.0.0.0:9080"),
+        webhook("checkWebhook", "check", "0.0.0.0:9081"),
+    ]);
+    doc["proxy"] = proxy("0.0.0.0:9082");
+    doc["controlApi"] = control("127.0.0.1:9083");
+    load(pki.directory.path(), &doc)
+        .await
+        .expect("each listener has a port of its own");
+}
+
+#[tokio::test]
+async fn a_wildcard_address_clashes_with_every_address_it_covers() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    for (first, second, clash) in [
+        ("0.0.0.0:9080", "127.0.0.1:9080", true),
+        ("127.0.0.1:9080", "0.0.0.0:9080", true),
+        ("[::]:9080", "127.0.0.1:9080", true),
+        ("0.0.0.0:9080", "[::]:9080", true),
+        ("[::]:9080", "[::1]:9080", true),
+        ("0.0.0.0:9080", "[::ffff:127.0.0.1]:9080", true),
+        ("0.0.0.0:9080", "[::1]:9080", false),
+        ("127.0.0.1:9080", "127.0.0.2:9080", false),
+        ("0.0.0.0:9080", "127.0.0.1:9081", false),
+        ("127.0.0.1:0", "127.0.0.1:0", false),
+    ] {
+        doc["transports"] = json!([
+            doc["transports"][0],
+            webhook("checkWebhook", "one", first),
+            webhook("checkWebhook", "two", second)
+        ]);
+        match load(directory.path(), &doc).await {
+            Ok(_) => assert!(!clash, "{first} and {second}"),
+            Err(error) => {
+                assert!(clash, "{first} and {second}: {error}");
+                assert_eq!(clashes(&error).len(), 1, "{first} and {second}: {error}");
+            }
+        }
+    }
 }

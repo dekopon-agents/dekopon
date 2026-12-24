@@ -3,7 +3,6 @@ import datetime
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -14,8 +13,6 @@ from verify_changelog import CATEGORIES, verify_changelog
 
 MANIFEST = Path("Cargo.toml")
 LOCK = Path("Cargo.lock")
-OPTIMIZED_LOCK = Path(".cargo/wasmtime-optimization.lock")
-OPTIMIZED_CONFIG = OPTIMIZED_LOCK.with_suffix(".toml")
 CHART = Path("charts/dekopon/Chart.yaml")
 CHANGELOG = Path("CHANGELOG.md")
 UNRELEASED = "## [Unreleased]"
@@ -30,23 +27,6 @@ def version_arg(value):
     if not re.fullmatch(VERSION, value):
         raise argparse.ArgumentTypeError(f"expected X.Y.Z, got {value!r}")
     return value
-
-
-def check_wasmtime_locks():
-    versions = {
-        lock: [
-            package["version"]
-            for package in tomllib.loads(lock.read_text(encoding="utf-8")).get("package", [])
-            if package["name"] == "wasmtime"
-        ]
-        for lock in (LOCK, OPTIMIZED_LOCK)
-    }
-    if len(versions[LOCK]) != 1 or versions[LOCK] != versions[OPTIMIZED_LOCK]:
-        found = "; ".join(f"{lock} has {', '.join(names) or 'none'}" for lock, names in versions.items())
-        raise ValueError(
-            f"expected the same single Wasmtime version in both locks: {found}. "
-            f"Rebase the Wasmtime fork onto the stock version, then move {OPTIMIZED_CONFIG} and its lock."
-        )
 
 
 def replace_value(text, pattern, value):
@@ -147,9 +127,27 @@ def parse_trailers(*messages):
     return entries
 
 
-def commit_messages(commit_range, *paths):
-    log = git("log", "-z", "--format=%B", commit_range, "--", *paths)
-    return [message for message in log.split("\0") if message.strip()]
+def read_commits(commit_range, *paths):
+    """Return the author name and message of each commit, newest first."""
+    log = git("log", "-z", "--format=%an%n%B", commit_range, "--", *paths)
+    return [tuple(commit.split("\n", 1)) for commit in log.split("\0") if commit]
+
+
+def dependency_updates(commits):
+    """Return the Changed entry for a range that holds only Dependabot commits, else nothing."""
+    if any(author != "dependabot[bot]" for author, _ in commits):
+        return []
+    updates = []
+    for _, message in reversed(commits):
+        subject = message.partition("\n")[0]
+        # Some one-package group titles leave the versions out, so the body comes first.
+        found = re.findall(r"(?m)^Updates `([^`\n]+)` from (\S+) to (\S+)$", message) or re.findall(
+            r"\bbump (\S+) from (\S+) to (\S+)", subject,
+        )
+        if not found:
+            raise ValueError(f"no package versions in the Dependabot commit {subject!r}")
+        updates += [f"`{name}` from {old} to {new}" for name, old, new in found]
+    return [f"Dependency updates: {', '.join(dict.fromkeys(updates))}."] if updates else []
 
 
 def release_section(changelog, anchor, name, release_date, entries):
@@ -178,7 +176,7 @@ def release_section(changelog, anchor, name, release_date, entries):
 
 
 def chart_entries(commit_range, version, chart_version):
-    entries = parse_trailers(*commit_messages(commit_range, str(CHART.parent)))
+    entries = parse_trailers(*(message for _, message in read_commits(commit_range, str(CHART.parent))))
     entries["Changed"].insert(
         0, f"Chart {chart_version} targets core v{version} and renders the `v{version}` image tag.",
     )
@@ -225,7 +223,10 @@ def prepare_changelog(version, chart_version, head, *, release_date=None, correc
     if re.search(rf"(?m)^version:[ \t]*{re.escape(chart_version)}(?=[ \t]*(?:#|$))", previous_chart):
         raise ValueError(f"chart version {chart_version} matches the chart at {previous}. Supply a new chart version.")
     commit_range = f"{base}..{head}"
-    entries = parse_trailers(*commit_messages(commit_range))
+    commits = read_commits(commit_range)
+    entries = parse_trailers(*(message for _, message in commits))
+    if not any(entries.values()):
+        entries["Changed"] = dependency_updates(commits)
     changelog = CHANGELOG.read_text(encoding="utf-8")
     if tagged != base and f"## [{previous[1:]}] - " not in changelog:
         if changelog != git("show", f"{base}:{CHANGELOG}"):
@@ -273,20 +274,25 @@ def fixture_builds(workspace_manifest):
     packages = {
         Path(member).name for member in tomllib.loads(workspace_manifest)["workspace"]["members"]
     }
-    for name in git(
-        "ls-files", "-z", "--", "examples/providers/*/build.sh", "crates/*/tests/fixture/*/build.sh",
-    ).split("\0"):
-        if not name:
+    tracked = git(
+        "ls-files", "-z", "--", "examples/providers/*.wasm", "examples/providers/*/build.sh",
+        "crates/*/tests/fixture/*.wasm", "crates/*/tests/fixture/*/build.sh",
+    ).split("\0")
+    for name in tracked:
+        if not name.endswith("/build.sh"):
             continue
         script = Path(name)
-        lock = script.with_name("Cargo.lock")
+        # The providers' workspace and its lock sit one folder up.
+        lock = next(
+            path for path in (script.with_name("Cargo.lock"), script.parent.with_name("Cargo.lock")) if path.exists()
+        )
         component = script.parent.with_name(script.parent.name + "-provider.wasm")
         with lock.open("rb") as stream:
             depends_on_workspace = any(
                 package["name"] in packages and "source" not in package
                 for package in tomllib.load(stream)["package"]
             )
-        yield script, lock, component, depends_on_workspace
+        yield script, lock, component if str(component) in tracked else None, depends_on_workspace
 
 
 def changed_paths():
@@ -319,28 +325,19 @@ def detached_checkout(head):
             git("worktree", "remove", "--force", checkout)
 
 
-def regenerate_locks(cargo, env, head, fetch):
+def regenerate_locks(cargo, env):
     # A full resolve can upgrade unrelated registry packages from the local index.
-    update = ["update", "--workspace", "--offline"]
-    subprocess.run([*cargo, *update], check=True, env=env)
-    with detached_checkout(head) as checkout:
-        shutil.copyfile(OPTIMIZED_LOCK, checkout / LOCK)
-        optimized = [*cargo, "--config", str(OPTIMIZED_CONFIG)]
-        if fetch:
-            subprocess.run([*optimized, "fetch", "--locked"], cwd=checkout, check=True)
-        shutil.copyfile(MANIFEST, checkout / MANIFEST)
-        subprocess.run([*optimized, *update], cwd=checkout, check=True, env=env)
-        write_if_changed(OPTIMIZED_LOCK, (checkout / LOCK).read_bytes())
+    subprocess.run([*cargo, "update", "--workspace", "--offline"], check=True, env=env)
 
 
 def rebuild_fixtures(cargo, fixtures, env):
-    for script, lock, _, depends_on_workspace in fixtures:
-        if depends_on_workspace:
-            subprocess.run(
-                [*cargo, "update", "--workspace", "--offline", "--manifest-path",
-                 str(lock.with_name("Cargo.toml"))],
-                check=True, env=env,
-            )
+    for lock in {lock: None for _, lock, _, depends_on_workspace in fixtures if depends_on_workspace}:
+        subprocess.run(
+            [*cargo, "update", "--workspace", "--offline", "--manifest-path",
+             str(lock.with_name("Cargo.toml"))],
+            check=True, env=env,
+        )
+    for script, *_ in fixtures:
         subprocess.run([str(script.resolve())], check=True, env=env)
 
 
@@ -350,7 +347,7 @@ def prepare_cargo(fixtures, fetch):
     cargo = ["rustup", "run", toolchain, "cargo"]
     if fetch:
         subprocess.run(["rustup", "toolchain", "install", toolchain, "--target", "wasm32-unknown-unknown"], check=True)
-        for path in [MANIFEST, *(script.with_name("Cargo.toml") for script, *_ in fixtures)]:
+        for path in [MANIFEST, *{lock.with_name("Cargo.toml"): None for _, lock, *_ in fixtures}]:
             subprocess.run([*cargo, "fetch", "--locked", "--manifest-path", path], check=True)
     targets = subprocess.check_output(
         ["rustup", "target", "list", "--toolchain", toolchain, "--installed"], text=True,
@@ -366,12 +363,13 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
     head = git("rev-parse", "HEAD").strip()
     manifest = MANIFEST.read_text(encoding="utf-8")
     fixtures = list(fixture_builds(manifest))
-    allowed = {MANIFEST, LOCK, OPTIMIZED_LOCK, CHART, CHANGELOG}
+    allowed = {MANIFEST, LOCK, CHART, CHANGELOG}
     for _, lock, component, depends_on_workspace in fixtures:
         if depends_on_workspace:
-            allowed.update((lock, component))
+            allowed.add(lock)
+            if component is not None:
+                allowed.add(component)
     check_paths(changed_paths(), allowed)
-    check_wasmtime_locks()
 
     versions = {
         MANIFEST: edit_workspace(manifest, version),
@@ -382,15 +380,15 @@ def prepare(version, chart_version, *, release_date=None, correction=None, fetch
     )
     cargo = prepare_cargo(fixtures, fetch)
     env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
-    # The pinned build scripts read their outputs from each fixture's own target directory.
+    # The pinned build scripts read their outputs from the target directory they name.
     env.pop("CARGO_TARGET_DIR", None)
     env.pop("CARGO_BUILD_TARGET_DIR", None)
-    outputs = allowed | {component for _, _, component, _ in fixtures}
+    outputs = allowed | {component for _, _, component, _ in fixtures if component is not None}
     original = {path: path.read_bytes() for path in outputs}
     try:
         for path, content in versions.items():
             write_if_changed(path, content.encode("utf-8"))
-        regenerate_locks(cargo, env, head, fetch)
+        regenerate_locks(cargo, env)
         rebuild_fixtures(cargo, fixtures, env)
         changed = changed_paths()
         print(f"Changed files relative to {head}")

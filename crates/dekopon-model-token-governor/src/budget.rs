@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, fmt, time::Duration};
 
 use dekopon_core::AgentId;
 
-use crate::meter::{Meter, MeterKind, MeterSpec, Tokens, UnixMillis, Verdict, grouped};
+use crate::meter::{Meter, MeterKind, MeterSpec, Opening, Tokens, UnixMillis, Verdict, grouped};
 
 #[derive(Clone, Debug)]
 pub struct Budget {
@@ -10,32 +10,12 @@ pub struct Budget {
     models: Option<BTreeSet<String>>,
     meters: Vec<Meter>,
     reserved: Tokens,
-    restoring: Option<Restore>,
-}
-
-#[derive(Clone, Debug)]
-struct Restore {
-    initial: Vec<MeterSpec>,
-    live: Vec<(UnixMillis, Change)>,
-}
-
-#[derive(Clone, Debug)]
-enum Change {
-    Charge(Tokens),
-    Limits(Vec<MeterSpec>),
 }
 
 #[must_use]
 #[derive(Debug)]
 pub struct Reservation {
     tokens: Tokens,
-}
-
-impl Reservation {
-    #[must_use]
-    pub const fn tokens(&self) -> Tokens {
-        self.tokens
-    }
 }
 
 impl Budget {
@@ -51,7 +31,6 @@ impl Budget {
             models,
             meters: specs.iter().map(|spec| Meter::new(*spec, now)).collect(),
             reserved: Tokens(0),
-            restoring: None,
         }
     }
 
@@ -79,53 +58,22 @@ impl Budget {
         Reservation { tokens: estimate }
     }
 
-    pub fn reserve_up_to(&mut self, now: UnixMillis, want: Tokens) -> Result<Reservation, Refusal> {
-        let reserved = i64::try_from(self.reserved.0).unwrap_or(i64::MAX);
-        let tightest = self
-            .meters
-            .iter()
-            .map(|meter| {
-                let status = meter.status(now);
-                (
-                    meter.spec().kind(),
-                    status.limit,
-                    status.remaining.saturating_sub(reserved),
-                )
-            })
-            .min_by_key(|(_, _, headroom)| *headroom);
-        let Some((meter, limit, headroom)) = tightest else {
-            return self.reserve(now, want);
-        };
-        if want.0 == 0 {
-            return Err(Refusal {
-                agent: self.agent.clone(),
-                meter,
-                limit,
-                remaining: headroom,
-                requested: want,
-                retry: Retry::Never,
-            });
-        }
-        match want.0.min(u64::try_from(headroom).unwrap_or(0)) {
-            0 => self.reserve(now, want),
-            size => self.reserve(now, Tokens(size)),
-        }
-    }
-
-    pub fn settle(&mut self, reservation: Reservation, at: UnixMillis, actual: Tokens) {
+    pub fn settle(
+        &mut self,
+        reservation: Reservation,
+        at: UnixMillis,
+        actual: Tokens,
+    ) -> UnixMillis {
         self.reserved = Tokens(self.reserved.0.saturating_sub(reservation.tokens.0));
-        self.charge(at, actual);
+        self.charge(at, actual)
     }
 
-    pub(crate) fn charge(&mut self, at: UnixMillis, actual: Tokens) {
-        for meter in &mut self.meters {
+    // The time returned is the one charged, which a clock set back does not move back.
+    pub(crate) fn charge(&mut self, at: UnixMillis, actual: Tokens) -> UnixMillis {
+        self.meters.iter_mut().fold(at, |charged, meter| {
             meter.charge(at, actual);
-        }
-        if actual.0 > 0
-            && let Some(restore) = &mut self.restoring
-        {
-            restore.live.push((at, Change::Charge(actual)));
-        }
+            charged.max(meter.last_seen())
+        })
     }
 
     pub(crate) fn reload_limits(&mut self, now: UnixMillis, specs: &[MeterSpec]) {
@@ -134,9 +82,6 @@ impl Budget {
         }
         for (meter, spec) in self.meters.iter_mut().zip(specs) {
             meter.reload_limits(now, *spec);
-        }
-        if let Some(restore) = &mut self.restoring {
-            restore.live.push((now, Change::Limits(specs.to_vec())));
         }
     }
 
@@ -191,46 +136,58 @@ impl Budget {
             .unwrap_or_default()
     }
 
-    fn restore_snapshot(&self) -> Restore {
-        Restore {
-            initial: self.meters.iter().map(|meter| *meter.spec()).collect(),
-            live: Vec::new(),
-        }
-    }
-
-    pub(crate) fn begin_restore(&mut self) {
-        self.restoring = Some(self.restore_snapshot());
-    }
-
-    pub(crate) fn abandon_restore(&mut self) {
-        self.restoring = None;
-    }
-
     pub fn restore(
         &mut self,
-        since: UnixMillis,
-        history: impl Iterator<Item = (UnixMillis, Tokens)>,
+        now: UnixMillis,
+        openings: &[Opening],
+        history: &[(UnixMillis, Tokens)],
     ) {
-        let mut charges = history.collect::<Vec<_>>();
-        charges.sort_by_key(|(at, _)| *at);
-        let restore = self
-            .restoring
-            .take()
-            .unwrap_or_else(|| self.restore_snapshot());
-        self.meters = restore
-            .initial
-            .into_iter()
-            .map(|spec| Meter::new(spec, since))
-            .collect();
-        for (at, spent) in charges {
-            self.charge(at, spent);
-        }
-        for (at, change) in restore.live {
-            match change {
-                Change::Charge(spent) => self.charge(at, spent),
-                Change::Limits(specs) => self.reload_limits(at, &specs),
-            }
-        }
+        self.meters = self.replayed(now, openings, history);
+    }
+
+    #[must_use]
+    pub fn openings_after(
+        &self,
+        now: UnixMillis,
+        openings: &[Opening],
+        history: &[(UnixMillis, Tokens)],
+    ) -> Vec<Opening> {
+        self.replayed(now, openings, history)
+            .iter()
+            .filter_map(Meter::opening)
+            .collect()
+    }
+
+    fn replayed(
+        &self,
+        now: UnixMillis,
+        openings: &[Opening],
+        history: &[(UnixMillis, Tokens)],
+    ) -> Vec<Meter> {
+        let mut openings = openings.to_vec();
+        let mut history = history.to_vec();
+        history.sort_by_key(|(at, _)| *at);
+        self.meters
+            .iter()
+            .map(|meter| {
+                let spec = *meter.spec();
+                let resumed = openings.iter().enumerate().find_map(|(index, opening)| {
+                    Meter::resumed(spec, *opening).map(|meter| (index, meter))
+                });
+                let mut meter = match resumed {
+                    Some((index, meter)) => {
+                        openings.remove(index);
+                        meter
+                    }
+                    None => Meter::unrecorded(spec, now),
+                };
+                let opened = meter.last_seen();
+                for (at, spent) in history.iter().filter(|(at, _)| *at >= opened) {
+                    meter.charge(*at, *spent);
+                }
+                meter
+            })
+            .collect()
     }
 }
 
@@ -256,14 +213,6 @@ impl Refusal {
         match self.retry {
             Retry::After(wait) => Some(wait),
             Retry::Never => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn fits_ever(&self) -> bool {
-        match self.retry {
-            Retry::After(_) => true,
-            Retry::Never => false,
         }
     }
 }

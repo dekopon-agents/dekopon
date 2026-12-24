@@ -32,7 +32,6 @@ fn console(agents: Vec<Agent>) -> App {
         agents,
         "drn:slack:user:t0123abc:u9xyz".to_owned(),
         "/run/dekopon/broker.sock".to_owned(),
-        "/config/dekopon/chatgpt-auth.console.json".to_owned(),
     )
 }
 
@@ -65,17 +64,12 @@ fn every_pane_draws_without_panicking_on_an_empty_console() {
 }
 
 #[test]
-fn the_status_line_shows_the_subject_and_the_credential_file() {
-    // Both are resolved rather than typed, and both decide what a session may do and whose token it
-    // spends. An operator must never have to guess either.
+fn the_status_line_shows_the_subject() {
     let drawn = frame(&console(Vec::new()));
+    let status = &drawn[drawn.find("? for keys").expect("status line")..];
     assert!(
-        drawn.contains("drn:slack:user:t0123abc:u9xyz"),
+        status.contains("drn:slack:user:t0123abc:u9xyz"),
         "the subject is missing"
-    );
-    assert!(
-        drawn.contains("chatgpt-auth.console.json"),
-        "the credential file is missing"
     );
 }
 
@@ -157,38 +151,16 @@ fn a_refusal_is_drawn_on_the_status_line() {
 }
 
 #[test]
-fn selected_model_provenance_is_persistent_at_ordinary_widths() {
-    use dekopon_tui::session::{ModelSource, selected_model};
+fn the_live_warning_is_persistent_at_ordinary_widths() {
     let mut app = console(Vec::new());
     for width in [80, 100, 120] {
-        for (cli, profile, source) in [
-            (
-                Some("cli-model"),
-                Some("distinct-profile-model"),
-                ModelSource::CliOverride,
-            ),
-            (None, Some("profile-model"), ModelSource::Profile),
-            (None, None, ModelSource::Default),
-        ] {
-            (app.model, app.model_source) = selected_model(cli, profile);
-            for pane in Pane::ORDER {
-                app.pane = pane;
-                let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-                terminal.draw(|f| ui::draw(f, &app)).unwrap();
-                let drawn: String = terminal
-                    .backend()
-                    .buffer()
-                    .content()
-                    .iter()
-                    .map(ratatui::buffer::Cell::symbol)
-                    .collect();
-                assert!(
-                    drawn.contains(&format!("model ({}): {}", source.label(), app.model)),
-                    "{width}: {drawn}"
-                );
-                assert!(drawn.contains("LIVE PROVIDERS — effects are real"));
-                assert!(!drawn.contains("distinct-profile-model"));
-            }
+        for pane in Pane::ORDER {
+            app.pane = pane;
+            let drawn = shell_rows(&app, width, 24).join("\n");
+            assert!(
+                drawn.contains("LIVE PROVIDERS — effects are real"),
+                "{width}: {drawn}"
+            );
         }
     }
 }

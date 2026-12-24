@@ -40,8 +40,5 @@ tempfile.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 parking_lot = { workspace = true, optional = true }
 
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
-
 [lints]
 workspace = true

@@ -49,9 +49,7 @@ use dekopon_broker::{
 };
 pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
-use dekopon_broker_protocol::{
-    Generation, GenerationOutcome, ResponseEnvelope, gateway_control::ConfigFile,
-};
+use dekopon_broker_protocol::{Generation, GenerationOutcome, gateway_control::ConfigFile};
 use dekopon_capability::EffectKind;
 use dekopon_concurrency::offload;
 use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
@@ -60,8 +58,8 @@ use thiserror::Error;
 pub use config::{
     AgentBindingConfig, AssetsConfig, BrokerChanges, BrokerdConfig, CONFIG_API_VERSION,
     ConfigApiVersion, ConfigError, HostLimitsConfig, ManagedProviderSetConfig, PeerIdentity,
-    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredCredentialKey, ServerLimitsConfig,
-    StorageConfig, TelemetryConfig,
+    PrincipalConfig, ResolvedConfig, ResolvedTelemetry, RetiredKey, RetiredRemedy,
+    ServerLimitsConfig, StorageConfig, TelemetryConfig,
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
@@ -80,62 +78,7 @@ pub use socket::{SocketError, SocketGuard, current_uid};
 
 pub const HARD_MAX_PROVIDERS: usize = 64;
 
-#[derive(Debug, PartialEq, Eq)]
-struct FdBudget {
-    spools_per_invocation: usize,
-    wasm_providers: usize,
-    nominal_in_flight: usize,
-    max_concurrent_invocations: usize,
-    worst_case_in_flight: usize,
-    in_flight_saturated: bool,
-    fd_soft_limit: u64,
-    fd_hard_limit: u64,
-    fd_soft_unlimited: bool,
-    fd_hard_unlimited: bool,
-}
-
-impl FdBudget {
-    fn new(
-        spools_per_invocation: usize,
-        wasm_providers: usize,
-        max_concurrent_invocations: usize,
-        limits: rustix::process::Rlimit,
-    ) -> Self {
-        let nominal = wasm_providers.checked_mul(spools_per_invocation);
-        let worst_case = max_concurrent_invocations.checked_mul(spools_per_invocation);
-        Self {
-            spools_per_invocation,
-            wasm_providers,
-            nominal_in_flight: nominal.unwrap_or(usize::MAX),
-            max_concurrent_invocations,
-            worst_case_in_flight: worst_case.unwrap_or(usize::MAX),
-            in_flight_saturated: nominal.is_none() || worst_case.is_none(),
-            fd_soft_limit: limits.current.unwrap_or(u64::MAX),
-            fd_hard_limit: limits.maximum.unwrap_or(u64::MAX),
-            fd_soft_unlimited: limits.current.is_none(),
-            fd_hard_unlimited: limits.maximum.is_none(),
-        }
-    }
-
-    fn log(&self) {
-        tracing::info!(
-            event = "broker_fd_budget",
-            spools_per_invocation = self.spools_per_invocation,
-            wasm_providers = self.wasm_providers,
-            nominal_in_flight = self.nominal_in_flight,
-            max_concurrent_invocations = self.max_concurrent_invocations,
-            worst_case_in_flight = self.worst_case_in_flight,
-            in_flight_saturated = self.in_flight_saturated,
-            fd_soft_limit = self.fd_soft_limit,
-            fd_hard_limit = self.fd_hard_limit,
-            fd_soft_unlimited = self.fd_soft_unlimited,
-            fd_hard_unlimited = self.fd_hard_unlimited,
-            "broker.fd_budget"
-        );
-    }
-}
-
-fn raise_nofile_limit() -> rustix::process::Rlimit {
+fn raise_nofile_limit() {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
     let limits = getrlimit(Resource::Nofile);
@@ -154,7 +97,6 @@ fn raise_nofile_limit() -> rustix::process::Rlimit {
             error: &error
         );
     }
-    getrlimit(Resource::Nofile)
 }
 
 pub async fn telemetry_settings(
@@ -184,25 +126,7 @@ async fn serve<F>(
 where
     F: Future<Output = ()> + Send,
 {
-    serve_with_reload(config_path, shutdown, deadline, poll, |lock, uid| {
-        lock.map(|lock| self_reload::watch_lock(lock, uid, poll))
-    })
-    .await
-}
-
-async fn serve_with_reload<F, S, R>(
-    config_path: impl AsRef<Path>,
-    shutdown: F,
-    deadline: ShutdownDeadline,
-    poll: Duration,
-    seed: S,
-) -> Result<(), BrokerdError>
-where
-    F: Future<Output = ()> + Send,
-    S: FnOnce(Option<lock_watch::LoadedLock>, u32) -> Option<R>,
-    R: Future<Output = self_reload::BrokerStop> + Send + 'static,
-{
-    let fd_limits = raise_nofile_limit();
+    raise_nofile_limit();
     let (candidate, report) = load_candidate(config_path.as_ref(), Mode::Boot).await;
     for warning in &report.warnings {
         warning.log();
@@ -213,20 +137,9 @@ where
             return Err(BrokerdError::from_problems(report.problems));
         }
     };
-    FdBudget::new(
-        candidate.assets.as_ref().map_or(
-            dekopon_http_host::asset::AssetDirectory::default_max_live_spools(),
-            dekopon_http_host::asset::AssetDirectory::max_live_spools_per_invocation,
-        ),
-        candidate.ready.registry.manifests().len(),
-        candidate.limits.max_connections,
-        fd_limits,
-    )
-    .log();
     let uid = current_uid();
     let limits = candidate.limits;
     let socket_path = candidate.socket_path.clone();
-    let provider_lock = candidate.provider_lock.clone();
     let storage = candidate.storage.clone();
     let coordination = Arc::new(Coordination::new(
         config_path.as_ref().to_path_buf(),
@@ -241,9 +154,6 @@ where
     tracing::info!(event = "broker_started", "broker.started");
     let mut reload = tokio::task::JoinSet::new();
     reload.spawn(self_reload::poll(Arc::clone(&coordination), poll));
-    if let Some(task) = seed(provider_lock, uid) {
-        reload.spawn(task);
-    }
     let mut reload_stop = Ok(());
     let stop = async {
         tokio::select! {
@@ -357,7 +267,6 @@ pub struct CheckReport {
     pub warnings: Vec<StartupWarning>,
     pub policy_digest: Option<String>,
     pub identity_digest: Option<String>,
-    pub continuity: Option<dekopon_broker::ContinuityReport>,
     pub access: Option<AccessComparison>,
     pub credential_access: Option<CredentialAccess>,
     private_sources: Vec<PathBuf>,
@@ -475,8 +384,11 @@ pub struct AccessSnapshot {
     pub peers: BTreeMap<u32, MappedPeer>,
 }
 
-pub async fn check_access(path: &Path) -> Result<AccessSnapshot, BrokerdError> {
-    let (loaded, report) = load_candidate(path, Mode::Access).await;
+pub async fn check_access(
+    path: &Path,
+    store: Option<&Path>,
+) -> Result<AccessSnapshot, BrokerdError> {
+    let (loaded, report) = load_candidate(path, Mode::Access { store }).await;
     if !report.problems.is_empty() {
         return Err(BrokerdError::from_problems(report.problems));
     }
@@ -560,7 +472,9 @@ enum Mode<'a> {
         materialized: bool,
     },
     Diff,
-    Access,
+    Access {
+        store: Option<&'a Path>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -807,7 +721,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let mut report = CheckReport {
         materialized: match &mode {
             Mode::Check { materialized, .. } => *materialized,
-            Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
+            Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access { .. } => false,
         },
         ..CheckReport::default()
     };
@@ -819,7 +733,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 .as_ref()
                 .is_some_and(|providers| providers.verification == ProviderVerification::Relaxed)
         }
-        Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
+        Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access { .. } => false,
     };
     if relaxed {
         for stage in [Stage::Providers, Stage::Workflows] {
@@ -840,8 +754,8 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             locked_providers: active.locked_providers.as_deref(),
             provider_lock: active.provider_lock.as_ref(),
         },
-        Mode::Check { .. } => LoadMode::Check,
-        Mode::Diff | Mode::Access => LoadMode::Diff,
+        Mode::Check { .. } | Mode::Access { store: Some(_) } => LoadMode::Check,
+        Mode::Diff | Mode::Access { store: None } => LoadMode::Diff,
     };
     let essential = match &mode {
         Mode::Check {
@@ -854,7 +768,9 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 None
             }
         },
-        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access => None,
+        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access { .. } => {
+            None
+        }
     };
     let mut provider_lock_file = None;
     let Some(mut config) = (match config::load_in(config_path, uid, load_mode).await {
@@ -888,7 +804,32 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let (providers_resolved, residents) = match mode {
         Mode::Boot => (true, Residents::Open),
         Mode::Reload(active) => (true, Residents::Borrow(active)),
-        Mode::Diff | Mode::Access => (true, Residents::Check(CheckStorage::ReadOnly)),
+        Mode::Diff | Mode::Access { store: None } => {
+            (true, Residents::Check(CheckStorage::ReadOnly))
+        }
+        Mode::Access {
+            store: Some(directory),
+        } => {
+            let store = directory.join(PROVIDER_STORE_DIRECTORY);
+            let sources = if config.providers.is_empty() {
+                provider_manager::load_locked_sources(
+                    &directory.join(PROVIDER_LOCK_FILE),
+                    &store,
+                    uid,
+                )
+                .await
+                .map_err(BrokerdError::ProviderSet)
+            } else {
+                Err(BrokerdError::ProviderSetUnused)
+            };
+            let resolved = keep(&mut report.problems, sources)
+                .map(|sources| config.use_locked(sources, &store))
+                .is_some();
+            // The check may have run another build, whose compiled artifacts this one cannot read.
+            config.host_options.compiled_cache_mode =
+                dekopon_broker_host::CompiledCacheMode::Publisher;
+            (resolved, Residents::Check(CheckStorage::ReadOnly))
+        }
         Mode::Check { providers, .. } => {
             if config.identities.is_empty() {
                 report.warnings.push(StartupWarning::IdentitiesRequired);
@@ -920,14 +861,8 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 (true, Some(providers)) => {
                     provider_lock_file = Some(providers.store.join(PROVIDER_LOCK_FILE));
                     match resolve_provider_set(providers, uid, &mut report).await {
-                        Ok((sources, cwasm_dir)) => {
-                            config.host_options.cwasm_dir =
-                                (!config.compile_on_load).then_some(cwasm_dir);
-                            config.providers = sources
-                                .iter()
-                                .map(|source| source.path().to_path_buf())
-                                .collect();
-                            config.locked_providers = Some(sources);
+                        Ok((sources, store)) => {
+                            config.use_locked(sources, &store);
                             true
                         }
                         Err(error) => {
@@ -1130,13 +1065,27 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         (Err(_), Some(_)) => report.skipped(Stage::Workflows),
         (Ok(_) | Err(_), None) => {}
     }
-    report.problems.extend(
-        report
-            .credential_access
-            .iter()
-            .flat_map(|access| access.warnings.iter().cloned())
-            .map(BrokerdError::CredentialAccess),
-    );
+    let found = report
+        .credential_access
+        .iter()
+        .flat_map(|access| access.warnings.iter().cloned())
+        .collect::<Vec<_>>();
+    for warning in found {
+        match warning {
+            CredentialWarning::Refused { .. } => {
+                report
+                    .warnings
+                    .push(StartupWarning::RefusedCommand(warning));
+            }
+            CredentialWarning::Unlisted { .. }
+            | CredentialWarning::Unbound { .. }
+            | CredentialWarning::UnknownAgent { .. } => {
+                report
+                    .problems
+                    .push(BrokerdError::CredentialAccess(warning));
+            }
+        }
+    }
     match prepared {
         Ok(ready) if report.problems.is_empty() => {
             let digest = match digest {
@@ -1498,6 +1447,7 @@ impl RawCandidate {
 }
 
 const PROVIDER_LOCK_FILE: &str = "providers.lock.yaml";
+const PROVIDER_STORE_DIRECTORY: &str = "store";
 
 async fn resolve_provider_set(
     providers: CheckProviders,
@@ -1517,7 +1467,7 @@ async fn resolve_provider_set(
         }
     }
     let lock_file = providers.store.join(PROVIDER_LOCK_FILE);
-    let store = providers.store.join("store");
+    let store = providers.store.join(PROVIDER_STORE_DIRECTORY);
     let manager = ProviderManager::new(ProviderManagerOptions {
         paths: ProviderManagerPaths {
             provider_set: Some(providers.provider_set),
@@ -1569,7 +1519,7 @@ async fn resolve_provider_set(
     let sources = provider_manager::load_locked_sources(&lock_file, &store, uid)
         .await
         .map_err(BrokerdError::ProviderSet)?;
-    Ok((sources, store.join("cwasm")))
+    Ok((sources, store))
 }
 
 fn scratch_host(
@@ -1918,16 +1868,7 @@ async fn prepare(
                 BrokerdError::Broker(error)
             }]
         })?;
-    let broker = match config.chat_memory {
-        Some(memory) => broker
-            .with_chat_memory(memory)
-            .map_err(|error| vec![BrokerdError::Broker(error)])?,
-        None => broker,
-    };
-    report.continuity = broker
-        .continuity_report()
-        .filter(|_| !secrets_unchecked)
-        .cloned();
+    let broker = broker.with_chat_memory(config.chat_memory);
     let mut identities = BTreeMap::new();
     for identity in config.identities {
         identities.insert(
@@ -1945,8 +1886,6 @@ async fn prepare(
         .into_iter()
         .filter_map(|(id, entry)| entry.github_login.map(|login| (id, login)))
         .collect();
-    validate_capability_responses(&broker, &identities, &github_logins, max_frame_bytes)
-        .map_err(|error| vec![error])?;
     let credential_access = if secrets_unchecked {
         let access = broker.credential_access_without_bindings();
         (!access.warnings.is_empty()).then_some(access)
@@ -2089,6 +2028,8 @@ pub enum StartupWarning {
     SecretRequired { policy: String, secret: String },
     #[error("{0}")]
     SecretLint(String),
+    #[error("{0}")]
+    RefusedCommand(CredentialWarning),
     #[error("no identities; boot requires them, from a fragment or the chart's peers.yaml")]
     IdentitiesRequired,
     #[error("{stage} not checked: a stage it needs failed")]
@@ -2140,6 +2081,11 @@ impl StartupWarning {
                 { audit.event = "config.startup.warning", reason = "secret-lint" },
                 "{warning}"
             ),
+            Self::RefusedCommand(warning) => dekopon_core::warn_event!(
+                target: "dekopon_brokerd::audit",
+                { audit.event = "config.startup.warning", reason = warning.reason() },
+                "{warning}"
+            ),
             Self::ScopeKinds { .. } => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "wildcard-kind-scope" },
@@ -2161,72 +2107,6 @@ impl StartupWarning {
             }
         }
     }
-}
-
-fn validate_capability_responses(
-    broker: &Broker,
-    identities: &BTreeMap<u32, MappedPeer>,
-    github_logins: &GithubLogins,
-    maximum: usize,
-) -> Result<(), BrokerdError> {
-    for peer in identities.values() {
-        let (capabilities, command_words, command_word_help) =
-            broker.capability_view(&peer.context);
-        let response =
-            ResponseEnvelope::capabilities(capabilities, command_words, command_word_help);
-        let length = encoded_capability_response(&response)?;
-        if length > maximum {
-            return Err(BrokerdError::CapabilityResponseTooLarge { length, maximum });
-        }
-    }
-    // Direct peers are granted almost nothing in a gateway deployment; the real capability sets are
-    // reachable only through attested sessions that can't be enumerated at startup, so the broker
-    // bounds their worst case instead.
-    let (capabilities, command_words, command_word_help) = broker.capability_ceiling();
-    let space = capabilities
-        .iter()
-        .map(|available| available.capability.id.clone())
-        .collect();
-    let retired = broker
-        .workspace_isolations(&capabilities)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|isolation| {
-            server::retired(dekopon_storage_host::RetiredWorkspace {
-                generation: "f".repeat(dekopon_storage_host::GENERATION_CHARS),
-                at: std::time::SystemTime::now(),
-                isolation,
-                empty: false,
-            })
-        })
-        .collect();
-    let response = ResponseEnvelope::chat_capabilities(
-        capabilities,
-        command_words,
-        command_word_help,
-        broker.chat_memory_ceiling(),
-        broker.principal_ceiling(),
-    )
-    .with_continuity_policy(broker.chat_memory().continuity_policy())
-    .with_github_login(
-        github_logins
-            .values()
-            .max_by_key(|login| login.as_str().len())
-            .cloned(),
-    )
-    .with_space(Some(space))
-    .with_retired_workspaces(retired);
-    let length = encoded_capability_response(&response)?;
-    if length > maximum {
-        return Err(BrokerdError::CapabilityCeilingTooLarge { length, maximum });
-    }
-    Ok(())
-}
-
-fn encoded_capability_response(response: &ResponseEnvelope) -> Result<usize, BrokerdError> {
-    Ok(serde_json::to_vec(response)
-        .map_err(|source| BrokerdError::CapabilityResponse { source })?
-        .len())
 }
 
 fn validate_manifest_metadata(
@@ -2290,17 +2170,6 @@ pub enum BrokerdError {
     },
     #[error("broker provider metadata is {length} bytes; maximum is {maximum}")]
     ManifestMetadataTooLarge { length: usize, maximum: usize },
-    #[error("broker capability response could not be encoded")]
-    CapabilityResponse {
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("broker capability response is {length} bytes; frame maximum is {maximum}")]
-    CapabilityResponseTooLarge { length: usize, maximum: usize },
-    #[error(
-        "broker could answer a session with a {length}-byte capability response; frame maximum is {maximum}"
-    )]
-    CapabilityCeilingTooLarge { length: usize, maximum: usize },
     #[error("broker policy could not start")]
     Broker(#[source] dekopon_broker::BrokerBuildError),
     #[error("broker policy set is invalid")]
@@ -2325,12 +2194,14 @@ pub enum BrokerdError {
     #[error("configuration validation did not complete for {}", path.display())]
     DiffIncomplete { path: PathBuf },
     #[error(
-        "the configured providerSet lock and store are both absent; sync the providers before checking access"
+        "the configured providerSet lock and store are both absent; sync the providers, or pass the --store directory `dekopon-brokerd check` filled"
     )]
     MissingProviderArtifacts,
     #[error("the configuration names a providerSet; check it with --provider-set and --store")]
     ProviderSetRequired,
-    #[error("the configuration names provider paths; --provider-set does not apply to it")]
+    #[error(
+        "the configuration names provider paths; --provider-set and --store do not apply to it"
+    )]
     ProviderSetUnused,
     #[error("the provider set could not be resolved")]
     ProviderSet(#[source] ProviderManagerError),
@@ -2377,48 +2248,19 @@ impl BrokerdError {
 
 #[must_use]
 pub fn policy_cause(error: &PolicyBuildError) -> String {
-    let cause = match error {
-        PolicyBuildError::Parse { offsets, .. } if !offsets.is_empty() => {
-            let offsets = offsets
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!("policy source could not be parsed (byte offsets {offsets})");
-        }
-        PolicyBuildError::Parse { .. } => "policy source could not be parsed",
-        PolicyBuildError::Schema { .. } => "policy schema could not be generated",
-        PolicyBuildError::Validation { .. } => "policy set failed strict validation",
-        PolicyBuildError::InvalidRequestShapes { .. } => "invalid request policy shape",
-        PolicyBuildError::UnknownPrincipal { .. } => "policy names an undeclared principal",
-        PolicyBuildError::MalformedPrincipal { .. } => "policy names a malformed principal",
-        PolicyBuildError::UnknownSecret { .. } => "policy names an undeclared secret",
-        PolicyBuildError::MalformedSecret { .. } => "policy names a malformed secret DRN",
-        PolicyBuildError::UnknownGroup { .. } => "policy names a group with no principal members",
-        PolicyBuildError::MalformedGroup { .. } => "policy names a malformed group",
-        PolicyBuildError::UnknownProvider { .. } => "policy names an undeclared provider",
-        PolicyBuildError::UnknownAction { .. } => "policy names an undeclared action",
-        PolicyBuildError::NonCanonicalDrn { .. } => "policy compares a non-canonical DRN",
-        PolicyBuildError::NonCanonicalPattern { .. } => "policy uses a non-canonical DRN pattern",
-        PolicyBuildError::NonCanonicalSecret { .. } => "policy names a non-canonical secret",
-        PolicyBuildError::IdFormSubject { .. } => {
-            "policy compares context.subject with the id form"
-        }
-        PolicyBuildError::ReservedPolicyId { .. } => "policy identifier uses a reserved prefix",
-        PolicyBuildError::UnknownEntityType { .. } => "policy names an unknown entity type",
-        PolicyBuildError::InvalidPolicyId { .. } => "policy has an invalid @id annotation",
-        PolicyBuildError::MissingPolicyId { .. } => "policy is missing an @id annotation",
-        PolicyBuildError::DuplicatePolicyId { .. } => "policy identifier is duplicated",
-        PolicyBuildError::WorldConflicts { .. } => {
-            "policy world has conflicting actions or capabilities"
-        }
-        PolicyBuildError::Entities { .. } => "policy entity store could not be built",
-        PolicyBuildError::Digest { .. } => "policy could not be canonicalized",
-        PolicyBuildError::PolicyTooLarge { .. }
-        | PolicyBuildError::TooManyPolicies { .. }
-        | PolicyBuildError::TemplateUnsupported => return error.to_string(),
+    // Cedar's parse messages quote the policy text, so a parse failure shows only positions.
+    let PolicyBuildError::Parse { offsets, .. } = error else {
+        return error_chain(error);
     };
-    cause.to_owned()
+    if offsets.is_empty() {
+        return "policy source could not be parsed".to_owned();
+    }
+    let offsets = offsets
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("policy source could not be parsed (byte offsets {offsets})")
 }
 
 fn reload_entries(problem: &BrokerdError) -> Vec<String> {
@@ -2436,6 +2278,8 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
         problems.iter().map(ToString::to_string).collect()
     } else if let BrokerdError::Policy { source, .. } = problem {
         vec![policy_cause(source)]
+    } else if let BrokerdError::Broker(_) = problem {
+        vec![error_chain(problem)]
     } else if let BrokerdError::Config(error) = problem {
         vec![format!("{problem}: {error}")]
     } else if let BrokerdError::Secrets(error) = problem {
@@ -2457,6 +2301,8 @@ fn render_errors(problems: &[BrokerdError]) -> String {
 mod control_reload_tests;
 #[cfg(test)]
 mod credential_tests;
+#[cfg(test)]
+mod login_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]

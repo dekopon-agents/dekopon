@@ -366,7 +366,6 @@ fn proposed(capability: &str, input: Value) -> Result<dekopon_shell::CommandProp
         capability: capability.to_owned(),
         input,
         secret_use: None,
-        report: None,
     })
 }
 

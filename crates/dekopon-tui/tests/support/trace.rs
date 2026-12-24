@@ -1,6 +1,4 @@
 use super::*;
-use dekopon_agent::prompt::History;
-use dekopon_model::{blocking::BlockingModel, inference::ModelClient, openai::OpenAiClient};
 use dekopon_telemetry::{
     Console, ConsoleFilter, ConsoleFormat, ConsoleWriter, ExporterSettings, Install, Transport,
 };
@@ -24,7 +22,6 @@ use tracing::Instrument as _;
 struct Captured {
     spans: Vec<Span>,
     logs: Vec<opentelemetry_proto::tonic::logs::v1::LogRecord>,
-    model_requests: Vec<serde_json::Value>,
 }
 struct Loopback {
     endpoint: String,
@@ -60,34 +57,23 @@ impl Loopback {
                 reader.read_line(&mut request).unwrap();
                 let path = request.split_whitespace().nth(1).unwrap().to_owned();
                 let mut length = None;
-                let mut model_auth = false;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     if line == "\r\n" {
                         break;
                     }
-                    if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("content-length") {
-                            length = Some(value.trim().parse::<usize>().unwrap());
-                        }
-                        if name.eq_ignore_ascii_case("authorization") {
-                            model_auth = value.trim() == "Bearer synthetic-model-credential";
-                        }
-                        assert!(
-                            !name.eq_ignore_ascii_case("traceparent"),
-                            "do not send internal trace to model endpoint"
-                        );
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = Some(value.trim().parse::<usize>().unwrap());
                     }
                 }
                 let mut body = vec![0; length.expect("bounded fixture content-length")];
                 reader.read_exact(&mut body).unwrap();
                 let mut data = captured.lock().unwrap();
-                let response = match path.as_str() {
+                match path.as_str() {
                     "/v1/traces" => {
-                        assert!(
-                            !String::from_utf8_lossy(&body).contains("synthetic-model-credential")
-                        );
                         for resource in ExportTraceServiceRequest::decode(body.as_slice())
                             .unwrap()
                             .resource_spans
@@ -96,12 +82,8 @@ impl Loopback {
                                 data.spans.extend(scope.spans);
                             }
                         }
-                        Vec::new()
                     }
                     "/v1/logs" => {
-                        assert!(
-                            !String::from_utf8_lossy(&body).contains("synthetic-model-credential")
-                        );
                         for resource in ExportLogsServiceRequest::decode(body.as_slice())
                             .unwrap()
                             .resource_logs
@@ -110,33 +92,13 @@ impl Loopback {
                                 data.logs.extend(scope.log_records);
                             }
                         }
-                        Vec::new()
-                    }
-                    "/chat/completions" => {
-                        assert!(
-                            model_auth,
-                            "synthetic credential actually exercises the model client"
-                        );
-                        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                        let first = data.model_requests.len() % 2 == 0;
-                        data.model_requests.push(request);
-                        let message = if first {
-                            json!({"role":"assistant", "content":null, "tool_calls":[{"id":"synthetic-call", "type":"function", "function":{"name":"bash", "arguments":json!({"command":"probe upper --text synthetic-payload"}).to_string()}}]})
-                        } else {
-                            json!({"role":"assistant", "content":"synthetic-answer"})
-                        };
-                        serde_json::to_vec(&json!({"choices":[{"message":message}]})).unwrap()
                     }
                     _ => panic!("unexpected loopback path {path}"),
-                };
+                }
                 drop(data);
-                let content_type = if path.ends_with("completions") {
-                    "application/json"
-                } else {
-                    "application/x-protobuf"
-                };
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
-                stream.write_all(&response).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
             }
         });
         Self {
@@ -176,11 +138,7 @@ fn is_descendant(spans: &[Span], child: &Span, ancestor: &Span) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the existing end-to-end witness keeps setup, operation and assertions together"
-)]
-async fn console_turn_exports_one_causal_trace_through_model_script_broker_and_provider() {
+async fn console_turn_exports_one_causal_trace_through_shell_broker_and_provider() {
     if std::env::var_os("DEKOPON_TEST_PROBE_WASM").is_none() {
         eprintln!("probe component fixture env absent; trace integration not exercised");
         return;
@@ -198,7 +156,8 @@ async fn console_turn_exports_one_causal_trace_through_model_script_broker_and_p
         Duration::from_secs(5),
     )
     .unwrap();
-    let filter = "off,dekopon_tui=trace,dekopon_agent=trace,dekopon_model=trace,dekopon_process=trace,dekopon_shell=trace";
+    let filter =
+        "off,dekopon_tui=trace,dekopon_agent=trace,dekopon_process=trace,dekopon_shell=trace";
     let telemetry = Install::new(Console {
         format: ConsoleFormat::Text {
             ansi: Some(false),
@@ -219,40 +178,45 @@ async fn console_turn_exports_one_causal_trace_through_model_script_broker_and_p
     .unwrap();
     let mut options = ConsoleOptions::new(
         "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
-        "synthetic-model".into(),
         dekopon_test_support::shell_threads(),
     );
     options.socket = Some(fixture.socket.clone());
     let (client, _) = connect(&options).await.unwrap();
     let mut traces = Vec::new();
     for _ in 0..2 {
-        let span = dekopon_tui::run::console_turn_span("model");
+        let span = dekopon_tui::run::console_turn_span();
         let trace = async {
-            // The same async opening boundary as dispatch; the leg must be born inside the turn.
-            let leg = open_agent(client.clone(), options.subject.clone(), "reviewer".parse().unwrap(), None).await.unwrap();
+            let leg = open_agent(
+                client.clone(),
+                options.subject.clone(),
+                "reviewer".parse().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
             let trace = leg.session_trace().to_string();
-            let client = OpenAiClient::new(&collector.endpoint, "synthetic-model", Some("synthetic-model-credential".into()), Duration::from_secs(10), &[]).unwrap().with_streaming(false);
-            let model = BlockingModel::new(Arc::new(ModelClient::OpenAiCompatible(client)), tokio::runtime::Handle::current(), tokio::sync::watch::channel(false).1, Duration::from_secs(10));
-            let agent = serde_json::from_value(json!({"apiVersion":"dekopon.dev/v1alpha1", "kind":"Agent", "metadata":{"name":"reviewer"}, "spec":{"description":"synthetic agent", "enabled":true}})).unwrap();
-            let (events, mut receiver) = dekopon_tui::session::session_channel();
-            let progress = Arc::new(dekopon_tui::record::RecordingProgress::new(events.clone()));
-            let history = tokio::spawn(dekopon_tui::session::run_turn(leg, Arc::new(model), "synthetic-prompt".into(), Some("synthetic-instructions".into()), agent, options.clone(), History::new(options.history_limits), Default::default(), progress, events).in_current_span()).await.unwrap().unwrap();
-            assert_eq!(history.len(), 1);
-            let mut finished = false;
-            while let Some(event) = receiver.recv().await {
-                if let SessionEvent::Finished(outcome) = event {
-                    let outcome = outcome.unwrap();
-                    assert_eq!(outcome.answer, "synthetic-answer");
-                    assert_eq!(outcome.capability_invocations, 1);
-                    finished = true;
+            let span = tracing::Span::current();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let _entered = span.enter();
+                ShellRuntime {
+                    invoker: LegHandle(Arc::new(leg)),
+                    limits: Limits::default(),
+                    calls: CallBudget::new(4),
+                    threads: dekopon_test_support::shell_threads(),
                 }
-            }
-            assert!(finished);
+                .run_script("probe upper --text synthetic-payload", None)
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.exit_code.get(), 0, "{}", outcome.output);
+            assert!(outcome.output.contains("SYNTHETIC-PAYLOAD"));
             trace
-        }.instrument(span).await;
+        }
+        .instrument(span)
+        .await;
         traces.push(trace);
     }
-    assert_ne!(traces[0], traces[1], "one trace per turn, not per agent");
+    assert_ne!(traces[0], traces[1], "one trace per command, not per agent");
     assert!(
         Command::new("kill")
             .args(["-TERM", &fixture.child.id().to_string()])
@@ -266,13 +230,6 @@ async fn console_turn_exports_one_causal_trace_through_model_script_broker_and_p
     );
     telemetry.shutdown().unwrap();
     let data = collector.data.lock().unwrap();
-    assert_eq!(data.model_requests.len(), 4);
-    assert!(
-        data.model_requests[1]
-            .to_string()
-            .contains("SYNTHETIC-PAYLOAD"),
-        "real provider result returns to the model"
-    );
     for trace in traces {
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let spans: Vec<_> = data
@@ -289,11 +246,6 @@ async fn console_turn_exports_one_causal_trace_through_model_script_broker_and_p
         };
         let root = find("console.turn");
         assert!(root.parent_span_id.is_empty());
-        let session = find("prompt.session");
-        assert_eq!(session.parent_span_id, root.span_id);
-        assert_eq!(find("prompt.model_turn").parent_span_id, session.span_id);
-        let script = find("prompt.script");
-        assert!(is_descendant(&spans, script, session));
         for name in [
             "shell.command",
             "broker.command_run",
@@ -301,8 +253,8 @@ async fn console_turn_exports_one_causal_trace_through_model_script_broker_and_p
             "provider.invoke",
         ] {
             assert!(
-                is_descendant(&spans, find(name), script),
-                "{name} must descend from the script, not merely share a trace"
+                is_descendant(&spans, find(name), root),
+                "{name} must descend from the command's turn, not merely share a trace"
             );
         }
         assert!(is_descendant(
@@ -316,21 +268,12 @@ async fn console_turn_exports_one_causal_trace_through_model_script_broker_and_p
             .filter(|l| hex(&l.trace_id) == trace)
             .collect();
         let rendered = format!("{logs:?}");
-        for payload in [
-            "synthetic-prompt",
-            "synthetic-instructions",
-            "synthetic-answer",
-            "probe upper",
-            "SYNTHETIC-PAYLOAD",
-            "dekopon-console",
-        ] {
-            assert!(
-                rendered.contains(payload),
-                "complete correlated payload/origin missing {payload}: {rendered}"
-            );
-        }
+        assert!(
+            rendered.contains("dekopon-console"),
+            "correlated origin missing: {rendered}"
+        );
         eprintln!(
-            "verified turn trace {trace}: {} spans, {} correlated logs; causal model/script/broker/provider chain and full synthetic payloads",
+            "verified turn trace {trace}: {} spans, {} correlated logs; causal shell/broker/provider chain",
             spans.len(),
             logs.len()
         );

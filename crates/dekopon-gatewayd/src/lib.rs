@@ -26,7 +26,6 @@ mod left_work;
 mod memory;
 use memory::journal;
 mod message_status;
-mod meter_restore;
 mod metering;
 pub use message_status::{LookupError, lookup as message_status};
 mod probe;
@@ -64,11 +63,11 @@ use tokio::task::JoinSet;
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, LivenessConfig, LivenessMode,
-    LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy, MemoryWindow,
-    ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal, ResolvedRoute,
-    ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig, TemplateOverrides,
-    TransportConfig, WorkingReaction,
+    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, Listener, ListenerOwner,
+    LivenessConfig, LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel,
+    MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal,
+    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
+    TemplateOverrides, TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -174,22 +173,12 @@ async fn boot_candidate_with_service(
         service,
     )
     .await;
-    let Some((candidate, prepared)) = candidate.and_then(|mut candidate| {
-        candidate
-            .prepared
-            .take()
-            .map(|prepared| (candidate, prepared))
-    }) else {
-        return Err(GatewaydError::from_problems(report.problems));
-    };
-    if !candidate
-        .sources
-        .still_current(config_path, &candidate.config.catalog_path, current_uid())
-        .await?
-    {
-        return Err(config::ConfigError::ChangedDuringLoad.into());
-    }
-    Ok((candidate, prepared))
+    candidate
+        .and_then(|mut candidate| {
+            let prepared = candidate.prepared.take()?;
+            Some((candidate, prepared))
+        })
+        .ok_or_else(|| GatewaydError::from_problems(report.problems))
 }
 
 pub async fn run<F>(
@@ -224,6 +213,8 @@ where
         shutdown,
         &config::InProcess {
             fauxlack: Some(fauxlack),
+            #[cfg(test)]
+            disk: tests::ScriptedDisk::default(),
         },
         shell_threads,
     )
@@ -323,30 +314,32 @@ where
             memory::generation::report_policy(route);
         }
     }
-    let bounds = match (config.wakes.as_ref(), &durable) {
-        (Some(wakes), _) => Some(wakes.bounds),
-        (None, Some(_)) => Some(config::WakeBounds::default()),
-        (None, None) => None,
-    };
-    let (wakes, replay) = match bounds {
-        Some(bounds) => {
-            let (store, replay) = wake::WakeStore::restored(
-                durable.as_ref(),
-                restored.wakes,
-                restored.reserved,
-                restored.jobs,
-                bounds,
-            );
-            (Some(store), Some(replay))
-        }
-        None => (None, None),
-    };
-    let reserved_jobs = wakes.as_ref().and_then(|store| store.reserved_job_ids());
+    let (offers, replay) = wake::WakeStore::restored(
+        durable.as_ref(),
+        restored.wakes,
+        restored.reserved,
+        restored.jobs,
+        config
+            .wakes
+            .as_ref()
+            .map_or_else(config::WakeBounds::default, |wakes| wakes.bounds),
+    );
+    let reserved_jobs = offers.reserved_job_ids();
+    // Without either, the store only holds finished jobs, and no turn gets the `wake` command.
+    let wakes = (config.wakes.is_some() || durable.is_some()).then(|| Arc::clone(&offers));
     let configured = Arc::new(ConfiguredModels::default());
-    let metering = Arc::new(metering::build(
-        &config.metering,
-        dekopon_model_token_governor::Metering::system_clock(),
-    ));
+    let budgets = config.metering.clone();
+    let spend = durable.clone();
+    let metering = offload(move || {
+        metering::at_boot(
+            &budgets,
+            dekopon_model_token_governor::Metering::system_clock(),
+            spend,
+        )
+    })
+    .await
+    .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??;
+    let metering = Arc::new(metering);
     let assets_path = config.assets.clone();
     let conversations = config.sessions.max_conversations;
     let budget = config.sessions.asset_retention_bytes;
@@ -418,17 +411,21 @@ where
         thread_ownership,
         wakes,
         durable: durable.clone(),
+        footer_templates: Arc::new(progress::FooterTemplates::new(
+            config.sessions.max_conversations,
+        )),
         mail,
         jobs: Arc::new(
             jobs::Jobs::new(config.sessions.max_jobs, Arc::clone(&thread_owner))
-                .with_durable(durable.clone(), reserved_jobs),
+                .with_durable(durable.clone(), reserved_jobs)
+                .with_ended_jobs(offers),
         ),
         metering: Arc::clone(&metering),
         shell_threads: ShellThreads::new(shell_threads, tokio::runtime::Handle::current()),
         thread_owner: Arc::clone(&thread_owner),
     });
-    let (mut owned_tasks, boot_proxy) =
-        start_metering_tasks(config, &candidate.routes, &configured, &metering)?;
+    let mut owned_tasks = JoinSet::new();
+    let boot_proxy = boot_proxy(config, &candidate.routes, &configured, &metering)?;
 
     owned_tasks.spawn(spools::run(
         broker_client,
@@ -451,7 +448,10 @@ where
     let shutdown_grace = config.shutdown_grace;
     let proxy_listener = config.proxy.clone();
     let control_listener = config.control_api.clone();
-    let control_store = durable.clone();
+    let control_stores = control::Stores {
+        durable: durable.clone(),
+        templates: Arc::clone(&runner.footer_templates),
+    };
     let mail_room = session::MailRoom::of(&runner);
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
@@ -464,7 +464,7 @@ where
         Arc::new(BTreeMap::new()),
         Arc::new(drivers),
     )
-    .with_durable(durable, store_fatal, replay)
+    .with_durable(durable, store_fatal, Some(replay))
     .with_live_calls(Arc::clone(&live_calls))
     .with_reload_owners(
         config_path.to_path_buf(),
@@ -484,7 +484,7 @@ where
         control
             .listen(
                 generation.clone(),
-                control_store,
+                control_stores,
                 mail_room,
                 (live_calls, children),
                 &mut owned_tasks,
@@ -603,14 +603,7 @@ async fn acquire_store(
 > {
     let task = |source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source));
     let settings = config.durable.clone();
-    let legacy = store::LegacyInputs {
-        wakes: settings
-            .as_ref()
-            .and_then(|settings| settings.path.parent())
-            .map(|directory| directory.join(LEGACY_WAKES)),
-        journal: config.journal.as_ref().map(|journal| journal.dir.clone()),
-    };
-    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref(), &legacy))
+    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref()))
         .await
         .map_err(task)??;
     let mut restored = RestoredState {
@@ -643,33 +636,56 @@ async fn acquire_store(
         store.schema = %report.schema,
         store.migrated.from = report.migration.as_ref().map(|migrated| migrated.from.to_string()),
         store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()),
-        store.converted = report.conversion.is_some(),
         "gateway.store.acquired"
     );
+    if let Some(old) = &report.old_wakes {
+        dekopon_core::warn_event!(
+            event: "gateway_old_wakes_unread",
+            class: "unsupported",
+            path = %old.display(),
+            remedy = "this release doesn't read this file. If a release from 0.100 to 0.131 has \
+                already run with sessions.durable set to this store, it imported the wakes and \
+                there is nothing to do. If not, stop the gateway, move the store aside, start \
+                0.131 once with the same sessions.durable, then start this release again"
+        );
+    }
     let reading = Arc::clone(&store);
     let rows = offload(move || reading.restore(SystemTime::now()))
         .await
         .map_err(task)??;
-    let durable_route = |anchor: &store::AnchorRow| {
+    let answering = |anchor: &store::AnchorRow| {
         routes
             .find(
                 anchor.transport.as_str(),
                 &anchor.conversation,
                 &anchor.subject,
             )
-            .is_some_and(|(_, route)| route.agent == anchor.agent && route.stores_memory())
+            .map(|(_, route)| route)
     };
     let mut skipped = 0usize;
     for (_, row) in rows.wakes {
         restored.reserved = restored.reserved.max(Some(row.id));
-        if durable_route(&row.anchor) {
-            restored.wakes.push(row);
-        } else {
-            skipped += 1;
+        let kept = match answering(&row.anchor) {
+            Some(route) if route.agent == row.anchor.agent => route.stores_memory().then_some(row),
+            Some(_) => row.under_another_agent(),
+            None => {
+                dekopon_core::warn_event!(
+                    event: "gateway_wake_restore_skipped",
+                    class: "no-route",
+                    wake.id = %row.id
+                );
+                None
+            }
+        };
+        match kept {
+            Some(row) => restored.wakes.push(row),
+            None => skipped += 1,
         }
     }
     for (key, row) in rows.interrupted_jobs {
-        if durable_route(&row.anchor) {
+        if answering(&row.anchor)
+            .is_some_and(|route| route.agent == row.anchor.agent && route.stores_memory())
+        {
             restored.jobs.push((key, row));
         } else {
             skipped += 1;
@@ -787,8 +803,6 @@ async fn open_journal(
     Ok(Some((Arc::new(journal.0), journal.1)))
 }
 
-const LEGACY_WAKES: &str = "wakes.jsonl";
-
 fn follow_table(
     enabled: bool,
     journal: bool,
@@ -804,13 +818,12 @@ fn follow_table(
     })
 }
 
-fn start_metering_tasks(
+fn boot_proxy(
     config: &ResolvedConfig,
     routes: &RoutingTable,
     configured: &ConfiguredModels,
     metering: &Arc<dekopon_model_token_governor::Metering>,
-) -> Result<(JoinSet<()>, Option<Arc<dekopon_model_proxy::ModelProxy>>), GatewaydError> {
-    let mut owned_tasks = JoinSet::new();
+) -> Result<Option<Arc<dekopon_model_proxy::ModelProxy>>, GatewaydError> {
     for subject in proxy::listed_guests(config.proxy.as_ref()) {
         dekopon_core::warn_event!(
             event: "gateway_proxy_guest_models_deprecated",
@@ -818,22 +831,12 @@ fn start_metering_tasks(
             vm.subject = subject
         );
     }
-    let boot_proxy = config
+    config
         .proxy
         .as_ref()
         .map(|_| proxy::build(routes.guests(), &config.models, configured, metering))
         .transpose()
-        .map_err(GatewaydError::Proxy)?;
-    meter_restore::spawn(
-        metering,
-        config.metering.restore.clone(),
-        config
-            .telemetry
-            .as_ref()
-            .and_then(|telemetry| telemetry.settings.ca_certificate().map(<[u8]>::to_vec)),
-        &mut owned_tasks,
-    );
-    Ok((owned_tasks, boot_proxy))
+        .map_err(GatewaydError::Proxy)
 }
 
 fn guest_model_warnings(config: &ResolvedConfig) -> impl Iterator<Item = CheckWarning> + '_ {
@@ -864,6 +867,10 @@ pub enum CheckWarning {
         "sessions.memory.path is unset. History expires on idle or restart and memory tools are unavailable"
     )]
     MemoryWithoutJournal,
+    #[error(
+        "sessions.durable is unset. Token budgets are counted in memory, so a restart gives every agent its whole budget back. Set sessions.durable.path to keep the count"
+    )]
+    BudgetsWithoutStore,
     #[error(
         "proxy guest {subject:?} lists models, which is deprecated: drop the key to run it on its agent's model"
     )]
@@ -1015,22 +1022,37 @@ pub(crate) async fn load_candidate_against(
     load_candidate_with_service(config_path, catalog_path, mode, probe, active, &service).await
 }
 
-async fn load_candidate_with_service(
+struct ReadSources {
+    settings: config::SourceSnapshot,
+    catalog_sources: config::SourceSnapshot,
+    config: Option<ResolvedConfig>,
+    catalog: Option<LocalCatalog>,
+    report: CheckReport,
+}
+
+fn read_sources(
     config_path: &Path,
     catalog_path: Option<&Path>,
     mode: config::LoadMode,
-    probe: Option<(&ProbeScope, &probe::Vendor)>,
-    active: Option<(&ResolvedConfig, &config::GatewaySources, &RoutingTable)>,
+    probing: bool,
     service: &config::InProcess,
-) -> (Option<Candidate>, CheckReport) {
+) -> ReadSources {
+    let uid = current_uid();
+    let mut reader = service.reader(uid);
     let mut report = CheckReport::default();
-    let before_config = config::source_snapshot(config_path, None, current_uid()).await;
-    let (mut config, refusals) =
-        config::load_reporting_with_service(config_path, current_uid(), mode, service).await;
-    report
-        .problems
-        .extend(refusals.into_iter().map(GatewaydError::from));
-    if probe.is_some()
+    let settings = reader.settings(config_path);
+    let mut config = match &settings {
+        Ok(sources) => {
+            let (config, refusals) =
+                config::load_settings(config_path, sources, uid, mode, service);
+            report
+                .problems
+                .extend(refusals.into_iter().map(GatewaydError::from));
+            config
+        }
+        Err(_) => None,
+    };
+    if probing
         && mode == config::LoadMode::Check
         && let Some(candidate) = &mut config
         && let Err(error) = candidate.load_model_ca_bundles()
@@ -1039,30 +1061,123 @@ async fn load_candidate_with_service(
         config = None;
     }
     let catalog_path = catalog_path.or(config.as_ref().map(|config| config.catalog_path.as_path()));
-    let catalog = match catalog_path {
-        Some(path) => match LocalCatalog::load(path) {
-            Ok(catalog) => Some(catalog),
-            Err(error) => {
-                report.problems.push(GatewaydError::Catalog(error));
-                None
-            }
-        },
-        None => {
+    let loaded = catalog_path.map(|path| LocalCatalog::load_with(path, &mut reader));
+    let catalog = match (loaded, reader.confirm()) {
+        (Some(_), Err(moved)) => {
+            report.problems.push(moved.into());
+            None
+        }
+        (Some(Ok(catalog)), Ok(())) => Some(catalog),
+        (Some(Err(error)), Ok(())) => {
+            report.problems.extend(catalog_problems(error));
+            None
+        }
+        (None, _) => {
             report.skipped(Stage::Catalog);
             None
         }
     };
-    let raw_catalog = match (&catalog, catalog_path) {
-        (Some(catalog), _) => {
-            Some(config::source_snapshot(catalog.source(), Some(catalog), current_uid()).await)
-        }
-        (None, Some(path)) => Some(config::source_snapshot(path, None, current_uid()).await),
-        (None, None) => None,
+    let catalog_sources = reader.take();
+    report.raw = config::RawCandidate::of(settings.as_ref(), &catalog_sources);
+    let settings = settings.unwrap_or_else(|error| {
+        report.problems.insert(0, error.into());
+        config::SourceSnapshot::default()
+    });
+    ReadSources {
+        settings,
+        catalog_sources,
+        config,
+        catalog,
+        report,
+    }
+}
+
+// A refused source is reported as the gateway's own refusal, which names the file wherever it is
+// shown; a catalog error is logged without its text.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only refused sources are taken out; every other problem stays as the catalog reported it"
+)]
+fn catalog_problems(error: dekopon_config::ConfigError) -> Vec<GatewaydError> {
+    use dekopon_config::{CatalogProblem, ConfigError, SkillError};
+    let refused = |refusal| GatewaydError::Config(config::ConfigError::from(refusal));
+    let (path, problems) = match error {
+        ConfigError::Refused(refusal) => return vec![refused(refusal)],
+        ConfigError::Invalid { path, problems } => (path, problems),
+        other => return vec![GatewaydError::Catalog(other)],
     };
-    report.raw = config::RawCandidate::of(
-        before_config.as_ref(),
-        raw_catalog.as_ref().map(Result::as_ref),
-    );
+    let mut reported = Vec::new();
+    let mut kept = Vec::new();
+    for problem in problems {
+        match problem {
+            CatalogProblem::InstructionsRefused { source, .. } => reported.push(refused(source)),
+            CatalogProblem::Skill {
+                agent,
+                path,
+                source,
+            } => match *source {
+                SkillError::Refused(refusal) => reported.push(refused(refusal)),
+                other => kept.push(CatalogProblem::Skill {
+                    agent,
+                    path,
+                    source: Box::new(other),
+                }),
+            },
+            other => kept.push(other),
+        }
+    }
+    if !kept.is_empty() {
+        reported.push(GatewaydError::Catalog(ConfigError::Invalid {
+            path,
+            problems: kept,
+        }));
+    }
+    reported
+}
+
+async fn load_candidate_with_service(
+    config_path: &Path,
+    catalog_path: Option<&Path>,
+    mode: config::LoadMode,
+    probe: Option<(&ProbeScope, &probe::Vendor)>,
+    active: Option<(&ResolvedConfig, &config::GatewaySources, &RoutingTable)>,
+    service: &config::InProcess,
+) -> (Option<Candidate>, CheckReport) {
+    let refused = |error: config::ConfigError| {
+        let mut report = CheckReport::default();
+        report.problems.push(error.into());
+        (None, report)
+    };
+    let config_path = match config::absolute(config_path) {
+        Ok(path) => path,
+        Err(error) => return refused(error),
+    };
+    let read = offload({
+        let config_path = config_path.clone();
+        let catalog_path = catalog_path.map(Path::to_path_buf);
+        let probing = probe.is_some();
+        let service = service.clone();
+        move || {
+            read_sources(
+                &config_path,
+                catalog_path.as_deref(),
+                mode,
+                probing,
+                &service,
+            )
+        }
+    })
+    .await;
+    let ReadSources {
+        settings,
+        catalog_sources,
+        config,
+        catalog,
+        mut report,
+    } = match read {
+        Ok(read) => read,
+        Err(join) => return refused(config::ConfigError::interrupted(&config_path, join)),
+    };
     let routes = match (&config, &catalog) {
         (Some(config), Some(catalog)) => match RoutingTable::bind(config, catalog) {
             Ok(routes) => Some(routes),
@@ -1086,6 +1201,9 @@ async fn load_candidate_with_service(
             }
             if mode == config::LoadMode::Check {
                 report.warnings.extend(guest_model_warnings(config));
+                if config.durable.is_none() && !config.metering.budgets.is_empty() {
+                    report.warnings.push(CheckWarning::BudgetsWithoutStore);
+                }
             }
             if active.is_none() {
                 credentials(config, routes, mode, &mut report)
@@ -1121,43 +1239,31 @@ async fn load_candidate_with_service(
     }
     let candidate = match (config, routes, catalog) {
         (Some(config), Some(routes), Some(catalog)) if report.problems.is_empty() => {
-            let loaded =
-                config::serving_sources(config_path, &catalog, &config.ca_sources, current_uid())
-                    .await;
-            match (before_config, loaded) {
-                (Ok(before), Ok((sources, files))) if before == sources.config => {
-                    let changes = active.map(|(_, old, _)| old.changes(&sources)).transpose();
-                    match changes {
-                        Ok(Some(changes)) if !changes.restart_required.is_empty() => {
-                            report.problems.push(
-                                config::ConfigError::RestartRequired {
-                                    categories: changes.restart_required,
-                                }
-                                .into(),
-                            );
-                            None
+            let sources = config::GatewaySources {
+                config: settings,
+                catalog: catalog_sources,
+                ca_bundles: config.ca_sources.clone(),
+            };
+            let changes = active.map(|(_, old, _)| old.changes(&sources)).transpose();
+            match (changes, config::serving_files(&sources.config, &catalog)) {
+                (Ok(Some(changes)), _) if !changes.restart_required.is_empty() => {
+                    report.problems.push(
+                        config::ConfigError::RestartRequired {
+                            categories: changes.restart_required,
                         }
-                        Ok(_) => Some(Candidate {
-                            files,
-                            sources,
-                            config,
-                            routes,
-                            prepared,
-                        }),
-                        Err(error) => {
-                            report.problems.push(error.into());
-                            None
-                        }
-                    }
-                }
-                (Err(error), _) | (_, Err(error)) => {
-                    report.problems.push(error.into());
+                        .into(),
+                    );
                     None
                 }
-                _ => {
-                    report
-                        .problems
-                        .push(config::ConfigError::ChangedDuringLoad.into());
+                (Ok(_), Ok(files)) => Some(Candidate {
+                    files,
+                    sources,
+                    config,
+                    routes,
+                    prepared,
+                }),
+                (Err(error), _) | (_, Err(error)) => {
+                    report.problems.push(error.into());
                     None
                 }
             }
@@ -1264,28 +1370,25 @@ fn spawn_tick(
         .gate
         .admit_probe(("wake".to_owned(), tick.id().to_string()))
     else {
-        tracing::info!(
-            event = "gateway_wake_tick_skipped",
-            wake.id = %tick.id(),
-            reason = "busy",
-            "gateway.wake.tick.skipped"
-        );
+        wake::record_skipped_tick(wake, "busy", "every place is taken");
+        ticks.spawn(put_back_tick(store, wake));
         return Ok(());
     };
-    let ticket = runner
-        .thread_owner
-        .reserve(&runner.shell_threads)
-        .map_err(|limit| {
+    let ticket = match runner.thread_owner.reserve(&runner.shell_threads) {
+        Ok(ticket) => ticket,
+        Err(limit) => {
             tracing::info!(
                 event = "gateway_wake_tick_skipped",
-                wake.id = %tick.id(),
+                wake.id = %wake,
                 reason = "shell-threads",
                 limit.maximum = runner.thread_owner.maximum,
-                error = ?limit,
+                cause = ?limit,
                 "gateway.wake.tick.skipped"
             );
-            threads::Failure::Limit(limit)
-        })?;
+            ticks.spawn(put_back_tick(store, wake));
+            return Err(threads::Failure::Limit(limit));
+        }
+    };
     let shell = routes.route_for_anchor(tick.anchor()).map(|route| {
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits {
@@ -1316,20 +1419,19 @@ fn spawn_tick(
             )
         }))
     });
-    let result = ticket
-        .spawn(threads::Work::Tick, move || {
-            let _admission = admission;
-            let _run = run;
-            wake::run_tick(tick, &store, &broker, &runtime, shell, job_control)
-        })
-        .map_err(|error| {
-            dekopon_core::error_event!(
-                event: "gateway_wake_task_failed",
-                class: error.kind(),
-                error: &error
-            );
-            threads::Failure::Spawn { kind: error.kind() }
-        })?;
+    let ticking = Arc::clone(&store);
+    let result = match ticket.spawn(threads::Work::Tick, move || {
+        let _admission = admission;
+        let _run = run;
+        wake::run_tick(tick, &ticking, &broker, &runtime, shell, job_control)
+    }) {
+        Ok(result) => result,
+        Err(error) => {
+            wake::record_skipped_tick(wake, "spawn", &error.to_string());
+            ticks.spawn(put_back_tick(store, wake));
+            return Err(threads::Failure::Spawn { kind: error.kind() });
+        }
+    };
     ticks.spawn(async move {
         match result.await {
             Ok(Ok(end)) => end,
@@ -1356,11 +1458,33 @@ fn spawn_tick(
     Ok(())
 }
 
+async fn put_back_tick(
+    store: Arc<wake::WakeStore>,
+    wake: dekopon_agent::wake::WakeId,
+) -> wake::TickEnd {
+    let again = SystemTime::now() + store.reoffer_after();
+    match offload(move || wake::skipped_tick(&store, wake, again)).await {
+        Ok(end) => end,
+        Err(error) => {
+            dekopon_core::error_event!(
+                event: "gateway_wake_task_failed",
+                class: dekopon_core::TaskOutcome::from(error).category(),
+                wake.id = %wake
+            );
+            wake::TickEnd {
+                wake,
+                result: wake::TickResult::Gone,
+            }
+        }
+    }
+}
+
 const fn via_label(via: dekopon_agent::CancelVia) -> &'static str {
     match via {
         dekopon_agent::CancelVia::NativeStop => "native-stop",
         dekopon_agent::CancelVia::Button => "button",
         dekopon_agent::CancelVia::StopReply => "stop-reply",
+        dekopon_agent::CancelVia::MainBox => "main-box",
     }
 }
 
@@ -1773,7 +1897,9 @@ pub enum GatewaydError {
     Route(#[from] RouteError),
     #[error("{}", render_problems(.problems))]
     Startup { problems: Vec<StartupProblem> },
-    #[error("broker is not reachable; start dekopon-brokerd before the gateway")]
+    #[error(
+        "broker is not reachable; start dekopon-brokerd before the gateway and from the same release"
+    )]
     BrokerProbe(#[source] dekopon_broker_protocol::ClientError),
     #[error("broker generation was not active")]
     BrokerGeneration,

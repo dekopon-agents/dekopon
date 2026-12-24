@@ -17,6 +17,7 @@ use dekopon_process::{
 };
 use dekopon_process::{LimitExceeded, RetainedBytes, ShellThreads, ThreadName};
 use eval::{Engine, Flow, Text, Value};
+pub(crate) use lex::Bracket;
 use parse::{Program, Refusal};
 use regex_bites::Regex;
 
@@ -192,6 +193,8 @@ impl From<CommandFailure> for RunError {
             other @ (CommandFailure::Status { .. }
             | CommandFailure::Fatal(
                 FatalError::Unsupported(_)
+                | FatalError::OutOfMemory
+                | FatalError::Process(_)
                 | FatalError::Asked
                 | FatalError::Assertion(_)
                 | FatalError::IncompleteCapture { .. },

@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::{
     memory::journal::FollowMarker,
-    pr_subscription::PullRequestLinkTarget,
+    pr_subscription::Subscription,
     transport::{ReplyTarget, ThreadClaim},
 };
 
@@ -137,7 +137,7 @@ impl Snapshot {
             WakeRowKind::Once
             | WakeRowKind::Watch(_)
             | WakeRowKind::Digest(_)
-            | WakeRowKind::Subscription { .. } => kept(wake.next_at_ms),
+            | WakeRowKind::Subscription(_) => kept(wake.next_at_ms),
         });
         self.jobs.retain(|job| kept(job.deadline_ms));
         self.follows
@@ -205,7 +205,7 @@ pub(crate) enum WakeRowKind {
     Watch(WatchRow),
     Repeat(RepeatRow),
     Digest(WatchRow),
-    Subscription { target: PullRequestLinkTarget },
+    Subscription(Subscription),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -263,6 +263,25 @@ pub(crate) struct PendingDelivery {
     pub(crate) notice: String,
     #[serde(default, skip_serializing_if = "CheckState::is_ready")]
     pub(crate) digest_check: CheckState,
+    #[serde(default, skip_serializing_if = "Owed::is_turn")]
+    pub(crate) owed: Owed,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Owed {
+    #[default]
+    Turn,
+    Post(String),
+}
+
+impl Owed {
+    const fn is_turn(&self) -> bool {
+        match self {
+            Self::Turn => true,
+            Self::Post(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -280,6 +299,25 @@ pub(crate) struct JobRow {
     pub(crate) anchor: AnchorRow,
     pub(crate) script_head: String,
     pub(crate) deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "JobPhase::is_running")]
+    pub(crate) phase: JobPhase,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum JobPhase {
+    #[default]
+    Running,
+    Ended,
+}
+
+impl JobPhase {
+    const fn is_running(&self) -> bool {
+        match self {
+            Self::Running => true,
+            Self::Ended => false,
+        }
+    }
 }
 
 pub(crate) enum Change {
