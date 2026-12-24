@@ -72,6 +72,7 @@ pub(crate) struct LoginUse<'a> {
     pub(crate) invocation: &'a InvocationId,
     pub(crate) capability: &'a CapabilityId,
     pub(crate) set: &'a ConstraintSet,
+    pub(crate) nth: u32,
 }
 
 pub(crate) struct LoginDesk<'a> {
@@ -90,25 +91,29 @@ impl LoginDesk<'_> {
     // One login is decided and resolved at most once a call, however many requests spend it.
     pub(crate) async fn serve(self, mut requests: Receiver<LoginRequest>) -> Infallible {
         let mut picked = BTreeMap::new();
+        let mut nth = 0_u32;
         while let Some(request) = requests.recv().await {
-            let login = self.pick(&request, &mut picked).await;
+            nth = nth.saturating_add(1);
+            let login = self.pick(&request, nth, &mut picked).await;
             request.answer(login);
         }
         std::future::pending().await
     }
 
-    fn login_use(&self) -> LoginUse<'_> {
+    fn login_use(&self, nth: u32) -> LoginUse<'_> {
         LoginUse {
             context: self.context,
             invocation: self.invocation,
             capability: self.capability,
             set: self.set,
+            nth,
         }
     }
 
     async fn pick(
         &self,
         request: &LoginRequest,
+        nth: u32,
         picked: &mut BTreeMap<String, HostLogin>,
     ) -> Result<HostLogin, LoginRefusal> {
         let host = request.host();
@@ -119,7 +124,7 @@ impl LoginDesk<'_> {
                 .any(|allowed| request.reaches(allowed))
         }) else {
             self.broker.record_unbound_host(
-                &self.login_use(),
+                &self.login_use(nth),
                 self.listed.iter().cloned().collect(),
                 &host,
             );
@@ -134,7 +139,7 @@ impl LoginDesk<'_> {
                 &host,
                 binding.secret.as_str(),
             );
-            self.open(binding, &host)
+            self.open(binding, nth)
                 .instrument(span)
                 .await
                 .inspect(|login| {
@@ -158,11 +163,7 @@ impl LoginDesk<'_> {
         Ok(login)
     }
 
-    async fn open(
-        &self,
-        binding: &SecretUseBinding,
-        host: &str,
-    ) -> Result<HostLogin, LoginRefusal> {
+    async fn open(&self, binding: &SecretUseBinding, nth: u32) -> Result<HostLogin, LoginRefusal> {
         let span = tracing::Span::current();
         let decision = self.broker.authorize_secret_sink(
             self.context,
@@ -172,10 +173,9 @@ impl LoginDesk<'_> {
             SecretSelection::Default,
         );
         self.broker.record_login(
-            &self.login_use(),
+            &self.login_use(nth),
             vec![binding.secret.clone()],
             Some(binding.sink),
-            host,
             &LoginOutcome::Decided(&decision),
         );
         if !decision.allowed {
@@ -435,7 +435,7 @@ impl Broker {
         let named = drns(&secrets).unwrap_or_default();
         let span = login_span(login.context.actor(), login.capability, host, &named);
         span.record("outcome", SECRET_UNBOUND);
-        span.in_scope(|| self.record_login(login, secrets, None, host, &LoginOutcome::Unbound));
+        span.in_scope(|| self.record_login(login, secrets, None, &LoginOutcome::Unbound));
     }
 
     fn record_login(
@@ -443,7 +443,6 @@ impl Broker {
         login: &LoginUse<'_>,
         secrets: Vec<SecretDrn>,
         secret_sink: Option<SecretSinkKind>,
-        host: &str,
         outcome: &LoginOutcome<'_>,
     ) {
         let LoginUse {
@@ -451,6 +450,7 @@ impl Broker {
             invocation,
             capability,
             set,
+            nth,
         } = login;
         let decision = match outcome {
             LoginOutcome::Unbound => None,
@@ -480,7 +480,7 @@ impl Broker {
             secret_sink,
             provider: Some(set.provider.clone()),
             authorized_by: Some(self.broker_principal.clone()),
-            decision_id: format!("login-{invocation}-{host}"),
+            decision_id: format!("login-{invocation}-{nth}"),
             policy_ids: decision
                 .map(|decision| decision.determining_policy_ids.clone())
                 .unwrap_or_default(),

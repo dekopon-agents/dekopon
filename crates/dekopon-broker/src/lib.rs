@@ -3458,7 +3458,12 @@ impl Broker {
             .map(|metadata| metadata.artifact_sha256);
         let (logins, desk) = match &login {
             CommandLogin::ByHost { bindings, listed } => {
-                let (logins, requests) = HostLogins::queue();
+                let (logins, requests) = HostLogins::queue(
+                    bindings
+                        .iter()
+                        .map(|binding| self.secrets.grant(binding))
+                        .collect(),
+                );
                 let work = WorkByHost::default();
                 let desk = LoginDesk {
                     broker: self,
@@ -3560,6 +3565,7 @@ impl Broker {
                                 invocation: &invocation_id,
                                 capability: &capability,
                                 set: &set,
+                                nth: 1,
                             },
                             &login,
                             host,

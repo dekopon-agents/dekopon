@@ -376,6 +376,33 @@ async fn one_command_sends_each_host_its_own_login_and_never_the_others() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_command_cannot_send_its_own_value_in_the_header_its_hosts_login_owns() {
+    let tls = TestTls::new();
+    let (a, b) = (Service::ok(&tls, 1), Service::ok(&tls, 1));
+    let mut deployment = Deployment::two_logins(&tls, &[&a.authority, &b.authority]);
+    let login = &mut deployment.secrets[0]["bindings"][0];
+    login["sink"] = json!("httpHeader");
+    login["header"] = json!("X-Subscription-Token");
+    let broker = deployment.serving().await;
+
+    let forged = json!({
+        "uri": format!("https://{}/items", a.authority),
+        "headers": [{"name": "X-SUBSCRIPTION-TOKEN", "value": "forged"}]
+    });
+    let (refused, _) = run(&broker.active(), FETCH, forged, None).await;
+
+    assert_eq!(refused.result.outcome, Failed);
+    assert!(a.api.requests.try_recv().is_err(), "nothing is sent");
+    assert_eq!(visit(&broker, FETCH, &a.authority).await, (Succeeded, None));
+    let request =
+        String::from_utf8(a.api.requests.try_recv().expect("one request")).expect("a text request");
+    assert!(
+        request.contains(&format!("\r\nx-subscription-token: {TOKEN_A}\r\n")),
+        "{request}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_redirect_from_one_logins_host_to_the_others_is_never_followed() {
     let tls = TestTls::new();
     let b = Service::ok(&tls, 1);
@@ -537,6 +564,8 @@ fn assert_recorded(captured: &CaptureLayer, span: &str, capability: &str, secret
     assert_eq!(record.field("capability.id"), Some(capability));
     assert_eq!(record.field("decision.allowed"), Some("false"));
     assert_eq!(record.field("actor.id"), Some("reader"));
+    let decision = record.field("decision.id").expect("a decision id");
+    assert!(!decision.contains("localhost"), "{decision}");
     let traced = captured
         .spans()
         .into_iter()
@@ -713,6 +742,30 @@ async fn a_login_bound_to_a_command_without_web_access_is_refused_at_load() {
         let told = dekopon_core::error_chain(problem);
         assert!(told.contains("no HTTP authority"), "{told}");
     }
+}
+
+#[tokio::test]
+async fn check_warns_of_a_command_whose_login_can_only_be_named() {
+    let host = "localhost:9";
+    let mut deployment = Deployment::new(&TestTls::new(), &[host]);
+    deployment.login(LOGIN_A, "service-a", &[FETCH, PURGE], host);
+    deployment.list("http-probe", json!({"pick": [LOGIN_A]}));
+
+    let Checked { problems, refused } = deployment.checked().await;
+
+    assert_eq!(problems, [], "the check still passes");
+    let [warning] = refused.as_slice() else {
+        panic!("one warning: {refused:?}");
+    };
+    assert_eq!(
+        warning.to_string(),
+        "REFUSED: agents.reader.credentials.http-probe has no default login for http-probe.fetch, \
+         http-probe.purge, only logins to name with --secret; a call that names none is refused: \
+         name one, or list a default or a `sink: none` entry"
+    );
+
+    deployment.list("http-probe", json!({"default": [LOGIN_A]}));
+    assert_eq!(deployment.checked().await, Checked::default());
 }
 
 #[tokio::test]

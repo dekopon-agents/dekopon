@@ -55,6 +55,7 @@ impl Broker {
             .map(|sender| RequestRules {
                 grant: &sender.http,
                 secret: Some(&sender.secret),
+                logins: &[],
                 assertion: sender.assertion.as_ref(),
                 slots: &sender.slots,
                 ceilings: &ceilings,

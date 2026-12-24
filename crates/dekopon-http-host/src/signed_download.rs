@@ -248,7 +248,7 @@ impl BufferedHttpClient {
                     super::RequestDenial::new(
                         &request,
                         super::DenialCause::Host(error.to_string()),
-                        self.credential.as_ref(),
+                        self.sent_secrets(),
                     ),
                 ))),
                 DownloadError::RedirectRefused => Some(super::PolicyViolation::RedirectRefused),
@@ -336,11 +336,7 @@ impl BufferedHttpClient {
             .as_str()
             .len()
             .saturating_sub(1)
-            .max(
-                self.credential
-                    .as_ref()
-                    .map_or(0, super::BoundCredential::echo_overlap),
-            );
+            .max(self.sent_secrets().overlap());
         if overlap > WINDOW_BYTES as usize {
             return Err(DownloadError::Denied);
         }
@@ -785,12 +781,11 @@ impl BufferedHttpClient {
                 }
                 let clean = scan.location.len().saturating_sub(overlap);
                 scan.location.drain(..clean);
-                if let Some(credential) = &self.credential {
-                    let clean = credential
-                        .scan_stream_chunk(&mut scan.credential, bytes, credential.echo_overlap())
-                        .ok_or(DownloadError::Denied)?;
-                    scan.credential.drain(..clean);
-                }
+                let sent = self.sent_secrets();
+                let clean = sent
+                    .scan_stream_chunk(&mut scan.credential, bytes, sent.overlap())
+                    .ok_or(DownloadError::Denied)?;
+                scan.credential.drain(..clean);
                 spool = spool
                     .write(bytes.to_vec())
                     .await
@@ -1650,7 +1645,7 @@ mod tests {
             tls_api(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
                 .await;
         let authority = Url::parse(&uri).unwrap().authority().to_owned();
-        let (logins, mut requests) = crate::HostLogins::queue();
+        let (logins, mut requests) = crate::HostLogins::queue(Vec::new());
         let mut parent =
             BufferedHttpClient::authorized(grant(&authority), ceilings, Duration::from_secs(5))
                 .unwrap()

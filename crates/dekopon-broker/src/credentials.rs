@@ -180,6 +180,7 @@ pub enum CredentialWarning {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LoginGap {
     EveryHost,
+    Unnamed,
     Hosts(Vec<String>),
 }
 
@@ -188,6 +189,9 @@ fn refused_cause(capabilities: &[CapabilityId], gap: &LoginGap) -> String {
     let fix = "bind a listed login there, or list a `sink: none` entry as a default";
     match gap {
         LoginGap::EveryHost => format!("has no login bound for {commands}; {fix}"),
+        LoginGap::Unnamed => format!(
+            "has no default login for {commands}, only logins to name with --secret; a call that names none is refused: name one, or list a default or a `sink: none` entry"
+        ),
         LoginGap::Hosts(hosts) => {
             format!(
                 "has no default login on {} for {commands}; {fix}",
@@ -774,7 +778,7 @@ impl Broker {
                                 .can_use(CredentialRole::Pick, pick, capability, set)
                         }) =>
                     {
-                        (Some(UnnamedCall::NeedsName), None)
+                        (Some(UnnamedCall::NeedsName), Some(LoginGap::Unnamed))
                     }
                     CommandLogin::NeedsName(_) | CommandLogin::Unbound(_) => {
                         (Some(UnnamedCall::Refused), Some(LoginGap::EveryHost))
