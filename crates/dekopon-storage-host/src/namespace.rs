@@ -110,6 +110,7 @@ pub fn copy_agent_database(
 ) -> Result<(), StorageCopyError> {
     limits.validate().map_err(StorageHostError::from)?;
     let root = resolve_storage_root_path(root)?;
+    crate::StorageHost::validate_layout_capacity(&root, limits)?;
     let layout = Layout::open(&root)?;
     let namespaces = layout.namespaces();
     let destination = ResourceIdentity::new(
@@ -127,10 +128,23 @@ pub fn copy_agent_database(
 
     let (mut database, length) = open_agent_database(namespaces, provider, agent)?;
     let (root_usage, _) = scan_root_usage(&layout, limits.max_entries())?;
-    if length > limits.max_file_bytes {
+    let encoded_identity = destination.encode()?;
+    // The whole copy must fit before its first entry: a copy that is stopped leaves its folder
+    // behind, and a store above `maxRootBytes` can't be opened again.
+    let generation_bytes = (4 * ENTRY_CHARGE)
+        .checked_add(length)
+        .ok_or(StorageHostError::Arithmetic)?;
+    let root_after = (4 * ENTRY_CHARGE)
+        .checked_add(encoded_identity.len() as u64)
+        .and_then(|bytes| bytes.checked_add(generation_bytes))
+        .and_then(|bytes| bytes.checked_add(root_usage.bytes))
+        .ok_or(StorageHostError::Arithmetic)?;
+    if length > limits.max_file_bytes
+        || generation_bytes > limits.max_namespace_bytes
+        || root_after > limits.max_root_bytes
+    {
         return Err(StorageHostError::QuotaExceeded.into());
     }
-    let encoded_identity = destination.encode()?;
 
     // The layout holds the exclusive writer lock through publication and cleanup.
     let temporary = namespaces.unique_temporary_name()?;
@@ -140,19 +154,7 @@ pub fn copy_agent_database(
         staged.replace_private("identity", &encoded_identity)?;
         touch_marker(&staged, true)?;
         let destination_generation = generation_token(&destination_token);
-        let (generation, data) = ensure_generation(&staged, &destination_generation)?;
-        let with_database =
-            |usage: Usage| usage.bytes.checked_add(ENTRY_CHARGE)?.checked_add(length);
-        let generation_usage =
-            usage_with_directory_entry(scan_usage(&generation, limits.max_entries())?)?;
-        let staged_usage = usage_with_directory_entry(scan_usage(&staged, limits.max_entries())?)?;
-        if with_database(generation_usage).is_none_or(|bytes| bytes > limits.max_namespace_bytes)
-            || with_database(staged_usage)
-                .and_then(|bytes| root_usage.bytes.checked_add(bytes))
-                .is_none_or(|bytes| bytes > limits.max_root_bytes)
-        {
-            return Err(StorageHostError::QuotaExceeded);
-        }
+        let (_, data) = ensure_generation(&staged, &destination_generation)?;
         let mut output = data.create_private(&logical_path_token(
             &destination_token,
             &destination_generation,

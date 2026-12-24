@@ -20,8 +20,8 @@ use common::{save, size};
 use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 use dekopon_core::error_chain;
 use dekopon_storage_host::{
-    Durability, OpenOptions, StorageBounds, StorageGrantRequest, StorageHost, StorageHostError,
-    StorageLimits,
+    Durability, OpenOptions, StorageBounds, StorageCopyError, StorageGrantRequest, StorageHost,
+    StorageHostError, StorageLimits, copy_agent_database,
 };
 use dekopon_test_support::{CaptureLayer, snapshot_tree};
 use tempfile::TempDir;
@@ -655,14 +655,27 @@ fn logical_names_reject_traversal_and_separators_without_creating_data_entries()
 fn startup_reports_physical_namespace_count_without_names() {
     let (_temporary, root) = fixture();
     let (host, startup) = captured(|| StorageHost::open(&root, StorageLimits::default()));
-    let _host = host.expect("host opens");
-    let events = startup.events_where(
-        "dekopon_storage_host",
-        &[("event", "storage_namespace_capacity")],
-    );
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].field("storage.namespace.count"), Some("0"));
-    assert_eq!(events[0].field("storage.namespace.limit"), None);
+    let host = host.expect("host opens");
+    for conversation in ["c0123abc:1712345678.000100", "c0123abc:1712345678.000200"] {
+        host.grant(scoped_request(
+            "seed",
+            StorageAccess::ReadWrite,
+            conversation,
+        ))
+        .expect("seed grant");
+    }
+    drop(host);
+    let (reopened, restart) = captured(|| StorageHost::open(&root, StorageLimits::default()));
+    reopened.expect("host reopens");
+    for (events, count) in [(startup, "0"), (restart, "2")] {
+        let events = events.events_where(
+            "dekopon_storage_host",
+            &[("event", "storage_namespace_capacity")],
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].field("storage.namespace.count"), Some(count));
+        assert_eq!(events[0].field("storage.namespace.limit"), None);
+    }
 }
 
 #[test]
@@ -1227,6 +1240,138 @@ fn one_run_passes_every_former_run_limit_and_keeps_its_counts() {
     assert_eq!(evidence.operations, 70 + 2 * CALLS + 18 + 70);
     assert_eq!(evidence.read_bytes, CALLS * PAGE as u64);
     assert_eq!(evidence.write_bytes, CALLS * PAGE as u64);
+}
+
+#[test]
+fn open_files_share_one_ceiling_across_runs() {
+    let (_temporary, root) = fixture();
+    let limits = StorageLimits {
+        max_open_handles: 2,
+        ..StorageLimits::default()
+    };
+    let host = StorageHost::open(&root, limits).expect("host");
+    let create = OpenOptions {
+        write: true,
+        create: true,
+        ..OpenOptions::default()
+    };
+    let [mut first, mut second] =
+        ["c0123abc:1712345678.000100", "c0123abc:1712345678.000200"].map(|conversation| {
+            host.begin(
+                host.grant(scoped_request(
+                    "open-files",
+                    StorageAccess::ReadWrite,
+                    conversation,
+                ))
+                .expect("grant"),
+            )
+            .expect("run")
+        });
+    first.vfs_open("a.db", create).expect("first file");
+    let file = first.vfs_open("b.db", create).expect("second file");
+    let before = tree_snapshot(&root);
+    assert!(matches!(
+        second.vfs_open("a.db", create),
+        Err(StorageHostError::QuotaExceeded)
+    ));
+    assert_eq!(tree_snapshot(&root), before);
+    first.vfs_close(file).expect("close");
+    second.vfs_open("a.db", create).expect("the freed handle");
+    first.abort();
+    second
+        .vfs_open("b.db", create)
+        .expect("the ended run's handle");
+}
+
+#[test]
+fn a_copy_that_does_not_fit_is_refused_before_it_makes_a_folder() {
+    let (_temporary, root) = fixture();
+    let copy = |limits: &StorageLimits| {
+        copy_agent_database(
+            &root,
+            limits,
+            &"turso".parse().expect("provider"),
+            &"reviewer".parse().expect("agent"),
+            &"alice".parse().expect("principal"),
+        )
+    };
+    let refused = |result| {
+        matches!(
+            result,
+            Err(StorageCopyError::Storage(StorageHostError::QuotaExceeded))
+        )
+    };
+
+    let no_layout = StorageLimits {
+        max_root_bytes: 3 * 4_096,
+        max_namespace_bytes: 4_096,
+        max_file_bytes: 1,
+        ..StorageLimits::default()
+    };
+    assert!(refused(copy(&no_layout)));
+    assert!(!root.exists());
+
+    let host = StorageHost::open(&root, StorageLimits::default()).expect("seed host");
+    let mut writer = host
+        .begin(
+            host.grant(agent_request(
+                "copy-source",
+                "turso",
+                "reviewer",
+                StorageAccess::ReadWrite,
+                None,
+            ))
+            .expect("grant"),
+        )
+        .expect("writer");
+    save(&mut writer, "main.db", 0, b"current").expect("source");
+    writer.commit().expect("commit");
+    drop(host);
+    let seeded = logical_tree_usage(&root).0;
+
+    let identity = r#"{"apiVersion":"dekopon.dev/storage-resource/v1alpha1","scope":"instance","values":["instance-v1","turso","reviewer","alice"]}"#;
+    let exact = StorageLimits {
+        max_root_bytes: seeded + 8 * 4_096 + (identity.len() + b"current".len()) as u64,
+        max_namespace_bytes: 4 * 4_096 + b"current".len() as u64,
+        max_file_bytes: b"current".len() as u64,
+        ..StorageLimits::default()
+    };
+    let namespaces = fs::File::open(root.join("namespaces")).expect("folders");
+    let untouched = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    for limits in [
+        StorageLimits {
+            max_root_bytes: seeded + 4_095,
+            ..exact.clone()
+        },
+        StorageLimits {
+            max_root_bytes: exact.max_root_bytes - 1,
+            ..exact.clone()
+        },
+        StorageLimits {
+            max_namespace_bytes: exact.max_namespace_bytes - 1,
+            ..exact.clone()
+        },
+        StorageLimits {
+            max_file_bytes: exact.max_file_bytes - 1,
+            ..exact.clone()
+        },
+    ] {
+        namespaces.set_modified(untouched).expect("set time");
+        assert!(refused(copy(&limits)), "{limits:?}");
+        // A folder that was made and removed again would still have changed this time.
+        assert_eq!(
+            namespaces
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .expect("time"),
+            untouched,
+            "{limits:?}"
+        );
+    }
+
+    copy(&exact).expect("a copy that fits exactly");
+    assert_eq!(logical_tree_usage(&root).0, exact.max_root_bytes);
+    StorageHost::open(&root, exact).expect("the full store opens");
 }
 
 #[test]
