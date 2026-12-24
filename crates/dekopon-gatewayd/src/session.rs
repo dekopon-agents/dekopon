@@ -5092,10 +5092,15 @@ async fn session_turn(
             )
         }
         Err(error) => {
+            let upstream = error.upstream();
             dekopon_core::error_event!(
                 event: "gateway_session_failed",
                 class: error.category(),
-                error: error
+                error: error,
+                model.upstream = upstream.provider,
+                model.upstream_code = upstream.code,
+                provider.code = upstream.router_code,
+                provider.error_type = upstream.error_type
             );
             let terminal = match error {
                 SessionError::Model(InferenceError::OverBudget(_)) => {
@@ -6242,6 +6247,17 @@ impl SessionError {
             Self::Model(error) | Self::Prompt(PromptError::Model(error)) => error.kind().as_str(),
             Self::ModelCredential(_) => "model-credential",
             Self::Prompt(error) => error.telemetry_kind(),
+        }
+    }
+
+    fn upstream(&self) -> dekopon_model::error::UpstreamFields<'_> {
+        match self {
+            Self::Model(error) | Self::Prompt(PromptError::Model(error)) => error.upstream(),
+            Self::BrokerClient(_)
+            | Self::BrokerLeg(_)
+            | Self::TransportId(_)
+            | Self::ModelCredential(_)
+            | Self::Prompt(_) => Default::default(),
         }
     }
 }

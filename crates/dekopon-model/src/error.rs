@@ -77,6 +77,22 @@ impl InferenceErrorKind {
 }
 
 impl InferenceError {
+    pub fn upstream(&self) -> UpstreamFields<'_> {
+        match self {
+            Self::Provider(failure)
+            | Self::Authentication(AuthError::Provider(failure))
+            | Self::RateLimited(RateLimitError(failure)) => failure.upstream_fields(),
+            Self::Authentication(AuthError::Aws(_) | AuthError::Credential(_))
+            | Self::Transport(_)
+            | Self::InvalidRequest(_)
+            | Self::Protocol(_)
+            | Self::Attachment(_)
+            | Self::DeadlineExceeded
+            | Self::Cancelled
+            | Self::OverBudget(_) => UpstreamFields::default(),
+        }
+    }
+
     pub fn kind(&self) -> InferenceErrorKind {
         match self {
             Self::InvalidRequest(_) => InferenceErrorKind::InvalidRequest,
@@ -137,6 +153,62 @@ pub(crate) enum Billing {
 }
 
 #[derive(Debug)]
+pub(crate) struct PlainName(String);
+
+impl PlainName {
+    pub(crate) fn new(sanitized: &str) -> Option<Self> {
+        const MAX_BYTES: usize = 64;
+        let name = sanitized.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let plain = name.len() <= MAX_BYTES
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" ._-/:".contains(&byte));
+        Some(Self(if plain {
+            name.to_owned()
+        } else {
+            dekopon_core::RemoteText::new(name.to_owned())
+                .logged()
+                .into_owned()
+        }))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum UpstreamCause {
+    Unspecified,
+    Policy,
+}
+
+#[derive(Debug)]
+pub(crate) struct Upstream {
+    pub(crate) provider: Option<PlainName>,
+    pub(crate) code: Option<PlainName>,
+    pub(crate) error_type: Option<PlainName>,
+    pub(crate) cause: UpstreamCause,
+}
+
+#[derive(Debug)]
+enum Origin {
+    Credential(ChatGptError),
+    Upstream(Upstream),
+}
+
+#[derive(Debug, Default)]
+pub struct UpstreamFields<'a> {
+    pub provider: Option<&'a str>,
+    pub code: Option<&'a str>,
+    pub error_type: Option<&'a str>,
+    pub router_code: Option<String>,
+}
+
+#[derive(Debug)]
 pub struct ProviderFailure {
     pub(crate) billing: Billing,
     pub phase: FailurePhase,
@@ -146,13 +218,13 @@ pub struct ProviderFailure {
     pub status: Option<u16>,
     /// The provider's own words, unless `source` wrote them.
     pub diagnostic: dekopon_core::RemoteText,
-    source: Option<Box<ChatGptError>>,
+    origin: Option<Box<Origin>>,
 }
 
 impl std::error::Error for ProviderFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.source {
-            Some(source) => Some(source.as_ref()),
+        match self.credential_source() {
+            Some(source) => Some(source),
             None if self.diagnostic.is_empty() => None,
             None => Some(&self.diagnostic),
         }
@@ -162,7 +234,7 @@ impl std::error::Error for ProviderFailure {
 impl std::fmt::Display for ProviderFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // A source prints itself whole, so a logged chain can find and withhold its words.
-        let words: &dyn std::fmt::Display = match &self.source {
+        let words: &dyn std::fmt::Display = match self.credential_source() {
             Some(source) => source,
             None => &self.diagnostic,
         };
@@ -184,6 +256,60 @@ impl ProviderFailure {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 
+    fn credential_source(&self) -> Option<&ChatGptError> {
+        match self.origin.as_deref()? {
+            Origin::Credential(source) => Some(source),
+            Origin::Upstream(_) => None,
+        }
+    }
+
+    fn upstream(&self) -> Option<&Upstream> {
+        match self.origin.as_deref()? {
+            Origin::Credential(_) => None,
+            Origin::Upstream(upstream) => Some(upstream),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_upstream(mut self, upstream: Upstream) -> Self {
+        self.origin = Some(Box::new(Origin::Upstream(upstream)));
+        self
+    }
+
+    pub(crate) fn refused_by_policy(&self) -> bool {
+        self.declined()
+            || self
+                .upstream()
+                .is_some_and(|upstream| match upstream.cause {
+                    UpstreamCause::Policy => true,
+                    UpstreamCause::Unspecified => false,
+                })
+    }
+
+    pub fn blames_upstream(&self) -> bool {
+        let named = self
+            .upstream()
+            .is_some_and(|upstream| upstream.provider.is_some() || upstream.code.is_some());
+        // A stream answers HTTP 200, so only the error's own code can say it was a login refusal.
+        named && !self.refused_by_policy() && !matches!(self.code.as_deref(), Some("401" | "403"))
+    }
+
+    pub(crate) fn upstream_fields(&self) -> UpstreamFields<'_> {
+        let Some(upstream) = self.upstream() else {
+            return UpstreamFields::default();
+        };
+        UpstreamFields {
+            provider: upstream.provider.as_ref().map(PlainName::as_str),
+            code: upstream.code.as_ref().map(PlainName::as_str),
+            error_type: upstream.error_type.as_ref().map(PlainName::as_str),
+            router_code: self
+                .code
+                .as_deref()
+                .and_then(PlainName::new)
+                .map(|PlainName(code)| code),
+        }
+    }
+
     pub fn new(status: u16, diagnostic: &str) -> Self {
         Self {
             phase: FailurePhase::ReadingBody,
@@ -193,7 +319,7 @@ impl ProviderFailure {
             status: Some(status),
             billing: Billing::Unspecified,
             diagnostic: sanitize_diagnostic(diagnostic).into(),
-            source: None,
+            origin: None,
         }
     }
 
@@ -210,7 +336,7 @@ impl ProviderFailure {
             status: Some(status),
             billing: Billing::Unspecified,
             diagnostic: sanitize_diagnostic(&source.to_string()).into(),
-            source: Some(Box::new(source)),
+            origin: Some(Box::new(Origin::Credential(source))),
         }
     }
 }
