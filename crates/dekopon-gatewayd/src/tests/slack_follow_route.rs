@@ -41,7 +41,7 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
                 team_id: TEAM.to_owned(),
                 channel_id: "c0123abc".to_owned(),
                 thread_ts: "1700000000.000001".to_owned(),
-                user_id: "u9xyz".to_owned(),
+                user_id: "u7third".to_owned(),
             });
         }
         let first = next_message(&mut transport).await;
@@ -420,11 +420,6 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
         let mut sessions = tokio::task::JoinSet::new();
         let mut collector = crate::collection::Collector::new(&[], 4);
         gateway.dispatch(&mut sessions, &mut collector, &mut pending, owned);
-        if ticket {
-            assert!(sessions.is_empty(), "an Active ticket still debounces");
-            assert!(pending.deadline().is_some());
-            continue;
-        }
         assert_eq!(sessions.len(), 1);
         assert!(pending.deadline().is_none());
         while let Some(result) = sessions.join_next().await {

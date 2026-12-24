@@ -974,21 +974,33 @@ impl Gateway {
         let inherited_thread = message
             .thread_continuation
             .as_ref()
-            .is_some_and(|continuation| continuation.inherited);
-        let mentioned_follow = (addressed
-            && message.reaction_agent().is_none()
+            .is_some_and(|continuation| continuation.inherited)
+            && !(message.is_slack_group_dm() && route.supports_follow(&message.conversation));
+        let own_request = ((addressed && message.reaction_agent().is_none()) || inherited_thread)
             && route.supports_follow(&message.conversation)
-            && !message.is_slack_group_dm())
-        .then(|| route.follow_key(&message.conversation));
+            && !message.is_slack_group_dm();
+        let taken_follow = own_request.then(|| route.follow_key(&message.conversation));
+        if inherited_thread
+            && let Some(key) = &taken_follow
+            && let Some(table) = self.runner.follow.as_ref()
+            && table.ticket(key, SystemTime::now()) == follow::FollowTicket::Lapsed
+        {
+            self.leave_follow(
+                sessions,
+                follow_pending,
+                key.clone(),
+                route_id,
+                follow::LeaveCause::Lapse,
+            );
+        }
         if !matches!(message.message_id, MessageId::Follow(..))
             && message.conversation.kind != ConversationKind::DirectMessage
             && !addressed
+            && !inherited_thread
             && message.trigger_instructions.is_none()
             && ((route.supports_follow(&message.conversation)
                 && message.transport_kind == dekopon_broker_protocol::ChatTransportKind::Slack)
-                || (!inherited_thread
-                    && !collector
-                        .is_native_continuation(&RouteIdentity::of(route, &message), &message)))
+                || !collector.is_native_continuation(&RouteIdentity::of(route, &message), &message))
         {
             if !message.is_slack_group_dm()
                 && route.supports_follow(&message.conversation)
@@ -1034,9 +1046,7 @@ impl Gateway {
                     follow::FollowTicket::Absent => {}
                 }
             }
-            if !matches!(message.message_id, MessageId::Follow(..))
-                && (!inherited_thread || message.is_slack_group_dm())
-            {
+            if !matches!(message.message_id, MessageId::Follow(..)) {
                 tracing::debug!(
                     event = "gateway_message_ignored",
                     transport = %message.transport,
@@ -1050,7 +1060,7 @@ impl Gateway {
         match collector.offer(RouteIdentity::of(route, &message), message) {
             collection::Offered::Pending => {}
             collection::Offered::Immediate(mut message) => {
-                if let Some(key) = mentioned_follow
+                if let Some(key) = taken_follow
                     && let Some(table) = self.runner.follow.as_ref()
                 {
                     let ticket = table.ticket(&key, SystemTime::now());

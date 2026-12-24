@@ -29,6 +29,7 @@ const LAPSE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TICKETS: usize = 1024;
 const QUIET: Duration = Duration::from_secs(30);
 const MAX_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const STAY: &str = "dekopon-provider-follow.stay";
 pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
 
 pub(crate) struct Overheard<'a>(pub &'a mut InboundMessage);
@@ -791,6 +792,50 @@ pub(crate) fn follow_key(
 
 pub(crate) type PendingFollows = Arc<Mutex<Vec<PendingFollow>>>;
 
+pub(crate) type FollowPlace = (Arc<FollowTable>, String, FollowHome, usize);
+
+pub(crate) struct AnswerFollow {
+    place: FollowPlace,
+    // The follow this turn began under: once a stop ends that one, the answer must not start another.
+    began: Option<u64>,
+}
+
+impl AnswerFollow {
+    pub(crate) fn new(place: FollowPlace, began: Option<u64>) -> Self {
+        Self { place, began }
+    }
+
+    pub(crate) fn mark(self) -> Option<PendingFollow> {
+        let (table, key, home, route) = self.place;
+        match table.stay(&key, home, SystemTime::now(), route, self.began) {
+            Ok(pending) => {
+                tracing::info!(
+                    audit.event = "gateway.follow",
+                    operation = match self.began {
+                        Some(_) => "refreshed",
+                        None => "invited",
+                    },
+                    cause = "answer",
+                    route,
+                    "gateway.follow"
+                );
+                Some(pending)
+            }
+            Err(error) => {
+                dekopon_core::warn_event!(
+                    audit.event = "gateway.follow",
+                    operation = "refused",
+                    cause = "answer",
+                    route,
+                    reason = error.label(),
+                    "gateway.follow"
+                );
+                None
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum LeaveTarget {
     Route,
@@ -810,7 +855,7 @@ pub(crate) struct FollowInvoker<I> {
     wakes: Option<crate::wake::SessionWakes>,
     questions: Option<dekopon_shell::Questions>,
     inner: I,
-    ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
+    ticket: Option<FollowPlace>,
     admission: Option<u64>,
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
@@ -818,10 +863,7 @@ pub(crate) struct FollowInvoker<I> {
 }
 
 impl<I> FollowInvoker<I> {
-    pub(crate) fn new(
-        inner: I,
-        ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
-    ) -> Self {
+    pub(crate) fn new(inner: I, ticket: Option<FollowPlace>) -> Self {
         Self {
             inner,
             ticket,
@@ -1007,7 +1049,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             Some(subscriptions) => subscriptions.reviewed(capability, input, result),
             None => result,
         };
-        let stay = capability == "dekopon-provider-follow.stay"
+        let stay = capability == STAY
             && secret_use.is_none()
             && input.as_object().is_some_and(serde_json::Map::is_empty);
         let leave = capability == LEAVE

@@ -867,6 +867,25 @@ impl SlackTransport {
         let mut message_id = MessageId::Native(ts.to_owned());
         let mut room_received_at = None;
         let mut addressed = explicitly_addressed;
+        let bot = self.identity.user_id.as_deref();
+        let poster_text = bound_inbound(top_text);
+        let names_bot =
+            explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
+        let continuation = (kind != ConversationKind::DirectMessage
+            && self.experience == SlackExperience::Agent)
+            .then(|| {
+                let claim = ThreadClaim::Slack {
+                    team_id: team.to_owned(),
+                    channel_id: channel.to_owned(),
+                    thread_ts: root_ts.clone(),
+                    user_id: user.to_owned(),
+                };
+                let inherited = !names_bot
+                    && !ambient
+                    && !mentions_another_user(&poster_text, bot)
+                    && self.thread_ownership.owns(&claim);
+                ThreadContinuation { claim, inherited }
+            });
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _)
                 if (kind == ConversationKind::GroupDirectMessage
@@ -887,32 +906,31 @@ impl SlackTransport {
                         o.invitation
                     }
                 });
-                let Some(id) = group_message_id(ts, explicitly_addressed, stop, observed, ticket)
-                else {
-                    return Ok(None);
-                };
-                message_id = id;
-                None
+                let continuation = continuation.filter(|_| private_thread);
+                // The owner's untagged reply is their own request, not a line heard through the follow.
+                let own = !stop
+                    && continuation
+                        .as_ref()
+                        .is_some_and(|continuation| continuation.inherited);
+                if !own {
+                    let Some(id) =
+                        group_message_id(ts, explicitly_addressed, stop, observed, ticket)
+                    else {
+                        return Ok(None);
+                    };
+                    message_id = id;
+                }
+                continuation
             }
             (true, SlackExperience::Agent) => {
-                let claim = ThreadClaim::Slack {
-                    team_id: team.to_owned(),
-                    channel_id: channel.to_owned(),
-                    thread_ts: root_ts.clone(),
-                    user_id: user.to_owned(),
-                };
-                let bot = self.identity.user_id.as_deref();
-                let poster_text = bound_inbound(top_text);
-                addressed =
-                    explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
-                let inherited = !addressed
-                    && !ambient
-                    && !mentions_another_user(&poster_text, bot)
-                    && self.thread_ownership.owns(&claim);
+                addressed = names_bot;
+                let inherited = continuation
+                    .as_ref()
+                    .is_some_and(|continuation| continuation.inherited);
                 if !addressed && !inherited && !followed && !ambient {
                     return Ok(None);
                 }
-                Some(ThreadContinuation { claim, inherited })
+                continuation
             }
             (true, SlackExperience::Classic) if !explicitly_addressed && !followed && !ambient => {
                 return Ok(None);

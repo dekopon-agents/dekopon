@@ -3039,6 +3039,11 @@ async fn session_turn(
     } else {
         None
     };
+    let followed = follow.and_then(|table| {
+        table
+            .ticket(&route.follow_key(&message.conversation), SystemTime::now())
+            .invitation()
+    });
     let mut sealed = sealed_conversation(
         runner,
         &seal_key,
@@ -3339,7 +3344,10 @@ async fn session_turn(
     // A chat thread becomes a continuation surface only after this exact sender's fresh broker
     // grant succeeds; merely mentioning the bot or putting coordinates in model text cannot claim
     // one.
-    claim_thread_ownership(runner, route, message).await;
+    // A followed line starts a turn only through the follow, so it gives its sender no claim.
+    if !is_follow {
+        claim_thread_ownership(runner, route, message).await;
+    }
     let participant = leg.participant().cloned();
     let principal = participant.as_ref().map(|speaker| &speaker.principal);
     let (personalization, thread_model) =
@@ -4080,6 +4088,10 @@ async fn session_turn(
             })
         })
         .flatten();
+    let answer_follow = follow_ticket
+        .clone()
+        .filter(|_| person_addressed(message) && leg.is_granted(crate::follow::STAY))
+        .map(|place| crate::follow::AnswerFollow::new(place, followed));
     let leg = if mapped_participants {
         participants::Handle::ASKER.bind(leg)
     } else {
@@ -4658,10 +4670,6 @@ async fn session_turn(
     grants.release_all();
     left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
-    if message.slack_private_follow && !deferred.follows.is_empty() {
-        // A private thread's invitation takes over from sender-owned continuation.
-        release_thread_ownership(runner, message).await;
-    }
     let Turn {
         question,
         step,
@@ -5180,6 +5188,15 @@ async fn session_turn(
     if delivered {
         reply_delivered(completed_outcome);
     }
+    // The mark comes before the reply is kept, because it decides whether a private thread's history opens.
+    if delivered
+        && matches!(completed_outcome, MessageOutcome::Answered)
+        && leave_request.is_none()
+        && deferred.follows.is_empty()
+        && let Some(answer_follow) = answer_follow
+    {
+        deferred.follows.extend(answer_follow.mark());
+    }
     let accepted = progress.accepted_text();
     let interrupted = only_confirmed_text(&delivery, answered, text_answer);
     let posts = progress.posted_text();
@@ -5291,7 +5308,7 @@ async fn session_turn(
             } else {
                 (table.suspend(&key), None)
             };
-            if transitioned || expected.is_none() {
+            if transitioned {
                 release_thread_ownership(runner, message).await;
             }
             match offload(move || match expected {
@@ -5778,6 +5795,26 @@ async fn personal_settings(
     } else {
         Ok(result.unwrap_or_default())
     }
+}
+
+fn person_addressed(message: &InboundMessage) -> bool {
+    message.transport_kind == ChatTransportKind::Slack
+        && match message.message_id {
+            MessageId::QuestionAnswer(_) => true,
+            MessageId::Native(_) => {
+                message.reaction_agent().is_none()
+                    && (message.addressed == Some(true)
+                        || message
+                            .thread_continuation
+                            .as_ref()
+                            .is_some_and(|continuation| continuation.inherited))
+            }
+            MessageId::Follow(..)
+            | MessageId::Github(_)
+            | MessageId::Wake { .. }
+            | MessageId::Subagent { .. }
+            | MessageId::Job { .. } => false,
+        }
 }
 
 async fn claim_thread_ownership(

@@ -578,6 +578,7 @@ async fn busy_slack_threads_admit_follow_messages_before_debounce_can_combine_th
     for text in ["second", "third"] {
         let mut incoming = owned_slack_message(text, true);
         incoming.message_id = MessageId::Native(text.into());
+        incoming.thread_continuation = Some(slack_thread_continuation(false));
         dispatcher.dispatch(NO_STOP_WORDS, incoming);
     }
     while let Some(task) = dispatcher.sessions.join_next().await {

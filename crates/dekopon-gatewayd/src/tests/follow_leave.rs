@@ -825,6 +825,7 @@ async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() 
     assert!(expected.is_valid());
     let mut incoming = owned_slack_message("later", true);
     incoming.transport = "scientist-slack".to_owned();
+    incoming.thread_continuation = Some(slack_thread_continuation(false));
     incoming.receive_span = received.clone();
     let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
     sender
