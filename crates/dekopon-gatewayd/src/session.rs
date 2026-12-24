@@ -4175,7 +4175,8 @@ async fn session_turn(
         tokio::runtime::Handle::current(),
         native_inputs,
     )
-    .requested_by(principal.cloned());
+    .requested_by(principal.cloned())
+    .stopped_by(cancellation.signal());
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
