@@ -120,6 +120,8 @@ impl ToolClock {
             | ProgressEvent::Steered { .. }
             | ProgressEvent::TextDelta { .. }
             | ProgressEvent::Note { .. }
+            | ProgressEvent::StepStarted { .. }
+            | ProgressEvent::StepFinished { .. }
             | ProgressEvent::Attachment { .. }
             | ProgressEvent::KeepAlive { .. }
             | ProgressEvent::Cancelled { .. }

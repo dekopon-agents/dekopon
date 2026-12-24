@@ -18,7 +18,7 @@ use dekopon_model::model::{
 use dekopon_model::{ModelText, TurnEvent, transcript::TranscriptSegments};
 use dekopon_model_token_governor::ModelUsage;
 use dekopon_shell::{Kept, ScriptOutcome, WholeOutput};
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -28,8 +28,8 @@ use crate::{
     meta::AgentConfigView,
     milliseconds,
     progress::{
-        CancelSource, FailureClass, ProgressEvent, ProgressSink, STREAMED_TEXT_BOUND_BYTES,
-        SessionOutcome,
+        CancelSource, FailureClass, ProgressEvent, ProgressNote, ProgressSink,
+        STREAMED_TEXT_BOUND_BYTES, SessionOutcome, StepOutcome,
     },
     skills::{self, SkillReads},
 };
@@ -507,6 +507,7 @@ pub struct SessionInputs<'a> {
     at_limit: AtLimit,
     skills: &'a [Skill],
     progress_notes: bool,
+    step_words: bool,
     capture_cap: usize,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
@@ -546,6 +547,7 @@ impl<'a> SessionInputs<'a> {
             at_limit: AtLimit::Answer,
             skills: &[],
             progress_notes: false,
+            step_words: false,
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
             memory_tools: None,
             memory_notice: None,
@@ -611,6 +613,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_progress_notes(mut self) -> Self {
         self.progress_notes = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_step_words(mut self) -> Self {
+        self.step_words = true;
         self
     }
 
@@ -742,6 +750,7 @@ struct SessionExtensions<'a> {
     at_limit: AtLimit,
     skills: &'a [Skill],
     progress_notes: bool,
+    step_words: bool,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     native_asset_bytes: usize,
 }
@@ -778,6 +787,7 @@ where
         at_limit,
         skills,
         progress_notes,
+        step_words,
         capture_cap,
         memory_tools,
         memory_notice,
@@ -876,6 +886,7 @@ where
             at_limit,
             skills,
             progress_notes,
+            step_words,
         },
     );
     (result, Some(record.finish()))
@@ -979,6 +990,7 @@ where
         at_limit,
         skills,
         progress_notes,
+        step_words,
         memory_tools,
         native_asset_bytes,
     } = extensions;
@@ -994,6 +1006,9 @@ where
     }
     if progress_notes {
         script.description.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
+    }
+    if step_words {
+        offer_step_words(&mut script);
     }
     let mut model_tools = vec![script, improvement::improvement_tool()];
     if agent_config.is_some() {
@@ -1502,7 +1517,7 @@ where
                 check_cancelled(cancellation)?;
                 heard.map_err(ToolRejection::from)
             } else if name == SCRIPT_TOOL_NAME {
-                let arguments = match script_argument(name, arguments) {
+                let mut arguments = match script_argument(name, arguments) {
                     Ok(arguments) => arguments,
                     Err(error) => {
                         let rejection =
@@ -1520,6 +1535,11 @@ where
                 let remaining = limits
                     .max_capability_calls
                     .saturating_sub(runtime.capability_calls_used());
+                let doing = if step_words {
+                    arguments.take_doing()
+                } else {
+                    None
+                };
                 let ignored_arguments = arguments.ignored_names();
                 let script = arguments.command;
                 let span = tracing::info_span!(
@@ -1544,6 +1564,7 @@ where
                         "agent.tool.script"
                     );
                     check_cancelled(cancellation)?;
+                    emit(progress, ProgressEvent::StepStarted { doing });
                     let outcome = runtime.run_script(&script, arguments.participant.as_deref());
                     tracing::info!(
                         target: "dekopon_agent::audit",
@@ -1558,6 +1579,12 @@ where
                     outcome
                 };
                 let stopped = check_cancelled(cancellation);
+                emit(
+                    progress,
+                    ProgressEvent::StepFinished {
+                        outcome: StepOutcome::of(outcome.exit_code, stopped.is_err()),
+                    },
+                );
                 script_calls = script_calls.saturating_add(1);
                 let mut outcome = outcome;
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
@@ -1999,6 +2026,14 @@ fn script_tool(
             "additionalProperties": false
         }),
     }
+}
+
+fn offer_step_words(script: &mut ModelTool) {
+    script.description.push_str("\n\nThe person watches a card that lists each call of this tool. Set `doing` on every call: a few plain words, in their language, for what the call is for, not the command. For example `{\"doing\":\"Reading the pull request\",\"command\":\"gh pr view 12 -R o/r\"}`.");
+    script.parameters["properties"]["doing"] = json!({
+        "type": "string",
+        "description": "What this call is for, in a few plain words the person sees while it runs and after. At most 80 characters."
+    });
 }
 
 fn decline_reply_tool() -> ModelTool {
@@ -2538,10 +2573,16 @@ struct BashArguments {
     #[serde(default, rename = "as")]
     participant: Option<String>,
     #[serde(flatten)]
-    ignored: BTreeMap<String, IgnoredAny>,
+    ignored: BTreeMap<String, Value>,
 }
 
 impl BashArguments {
+    fn take_doing(&mut self) -> Option<ProgressNote> {
+        let doing = ProgressNote::new(self.ignored.get("doing")?.as_str()?)?;
+        self.ignored.remove("doing");
+        Some(doing)
+    }
+
     fn ignored_names(&self) -> Option<String> {
         if self.ignored.is_empty() {
             return None;
@@ -3158,6 +3199,13 @@ mod tests {
             ProgressEvent::ToolFinished { word, outcome, .. } => {
                 format!("tool-finished {} {outcome:?}", word.as_str())
             }
+            ProgressEvent::StepStarted { doing } => {
+                format!(
+                    "step-started {:?}",
+                    doing.as_ref().map(crate::ProgressNote::as_str)
+                )
+            }
+            ProgressEvent::StepFinished { outcome } => format!("step-finished {}", outcome.label()),
             ProgressEvent::Attachment {
                 index,
                 media_type,
@@ -3717,6 +3765,8 @@ mod tests {
             vec![
                 "model-turn 1/4",
                 "answered 1 calls=1",
+                "step-started None",
+                "step-finished finished",
                 "model-turn 2/4",
                 "answered 2 calls=0",
                 "finished Answered turns=2 calls=1",
@@ -3922,6 +3972,8 @@ mod tests {
             vec![
                 "model-turn 1/1",
                 "answered 1 calls=1",
+                "step-started None",
+                "step-finished finished",
                 "model-turn 1/1",
                 "failed StepBudget",
             ]
@@ -5085,6 +5137,112 @@ mod tests {
                 expected.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
             }
             assert_eq!(script.description, expected);
+        }
+    }
+
+    fn offered_script_tool(inputs: SessionInputs<'_>) -> ModelTool {
+        let model = ScriptedModel::new([answer("done")]);
+        run_prompt_session(&model, &RecordingRuntime::new(0), inputs, &[])
+            .0
+            .unwrap();
+        let tools = model.observed_tools.lock();
+        tools[0]
+            .iter()
+            .find(|tool| tool.name == SCRIPT_TOOL_NAME)
+            .expect("bash tool offered")
+            .clone()
+    }
+
+    #[test]
+    fn the_shell_tool_asks_for_step_words_only_where_a_person_sees_them() {
+        let plain = offered_script_tool(SessionInputs::new("work", limits(1, 1)));
+        let words = RecordingRuntime::new(0).command_words();
+        let unchanged = script_tool(&words, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(plain.description, unchanged.description);
+        assert_eq!(plain.parameters, unchanged.parameters);
+
+        let offered =
+            offered_script_tool(SessionInputs::new("work", limits(1, 1)).with_step_words());
+        assert_eq!(offered.parameters["required"], json!(["command"]));
+        assert_eq!(
+            offered.parameters["properties"]["doing"]["type"],
+            json!("string")
+        );
+        let example = offered
+            .description
+            .split('`')
+            .find(|quoted| quoted.starts_with("{\"doing\""))
+            .expect("the description shows a whole call");
+        let mut call = script_argument(SCRIPT_TOOL_NAME, example).expect("the example is a call");
+        assert_eq!(
+            call.take_doing().unwrap().as_str(),
+            "Reading the pull request"
+        );
+        assert_eq!(call.command, "gh pr view 12 -R o/r");
+    }
+
+    #[test]
+    fn each_shell_call_is_one_step_with_its_words_and_its_end() {
+        let long = "word ".repeat(30);
+        let calls = [
+            (
+                json!({"doing": "Reading the <pull> request", "command": "a"}),
+                0,
+            ),
+            (json!({"doing": long, "command": "b"}), 1),
+            (json!({"doing": 7, "command": "c"}), 126),
+            (json!({"command": "d"}), 124),
+        ];
+        struct Exits(Mutex<VecDeque<u8>>);
+        impl ScriptRuntime for Exits {
+            fn run_script(&self, _: &str, _participant: Option<&str>) -> ScriptOutcome {
+                ScriptOutcome {
+                    exit_code: self.0.lock().pop_front().unwrap().into(),
+                    ..RecordingRuntime::new(0).run_script("", None)
+                }
+            }
+            fn capability_calls_used(&self) -> u32 {
+                0
+            }
+        }
+        for offered in [true, false] {
+            let model = ScriptedModel::new(
+                calls
+                    .iter()
+                    .map(|(arguments, _)| tool_call("c", SCRIPT_TOOL_NAME, arguments.clone()))
+                    .chain([answer("done")]),
+            );
+            let runtime = Exits(Mutex::new(calls.iter().map(|(_, exit)| *exit).collect()));
+            let (sink, progress) = recording_sink();
+            let mut inputs = SessionInputs::new("go", limits(5, 8)).with_progress(progress);
+            if offered {
+                inputs = inputs.with_step_words();
+            }
+            run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
+            let steps: Vec<_> = sink
+                .labels()
+                .into_iter()
+                .filter(|label| label.starts_with("step-"))
+                .collect();
+            let cut = format!("{}…", long[..100].trim_end());
+            let words = [
+                Some("Reading the pull request"),
+                Some(cut.as_str()),
+                None,
+                None,
+            ];
+            let ends = ["finished", "finished", "refused", "timed-out"];
+            let expected: Vec<_> = words
+                .into_iter()
+                .zip(ends)
+                .flat_map(|(words, end)| {
+                    [
+                        format!("step-started {:?}", words.filter(|_| offered)),
+                        format!("step-finished {end}"),
+                    ]
+                })
+                .collect();
+            assert_eq!(steps, expected);
         }
     }
 

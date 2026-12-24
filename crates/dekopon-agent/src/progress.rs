@@ -58,6 +58,13 @@ pub enum ProgressEvent {
         outcome: ToolOutcome,
         duration: Duration,
     },
+    // One call of the shell tool, whatever its script runs.
+    StepStarted {
+        doing: Option<ProgressNote>,
+    },
+    StepFinished {
+        outcome: StepOutcome,
+    },
     Attachment {
         index: u32,
         media_type: String,
@@ -107,6 +114,11 @@ impl ProgressNote {
     pub(crate) fn new(raw: &str) -> Option<Self> {
         let note = Self::cleaned(raw);
         (!note.0.is_empty()).then_some(note)
+    }
+
+    #[must_use]
+    pub fn checklist(&self) -> Option<&str> {
+        self.0.strip_prefix("plan: ")
     }
 
     #[must_use]
@@ -166,6 +178,38 @@ impl ToolOutcome {
             Self::Denied => "denied",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Finished,
+    Stopped,
+    TimedOut,
+    Refused,
+}
+
+impl StepOutcome {
+    pub(crate) fn of(exit: dekopon_process::ExitCode, stopped: bool) -> Self {
+        if stopped || exit == dekopon_process::ExitCode::CANCELLED {
+            Self::Stopped
+        } else if exit == dekopon_process::ExitCode::TIMEOUT {
+            Self::TimedOut
+        } else if exit == dekopon_process::ExitCode::DENIED {
+            Self::Refused
+        } else {
+            Self::Finished
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::Stopped => "stopped",
+            Self::TimedOut => "timed-out",
+            Self::Refused => "refused",
         }
     }
 }
