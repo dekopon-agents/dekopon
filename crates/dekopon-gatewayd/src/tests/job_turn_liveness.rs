@@ -488,6 +488,7 @@ async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
             "check".into(),
             ("check".into(), crate::wake::Owed::Turn),
             origin,
+            crate::wake::WakeTurn::default(),
         );
         let running = runner_with(broker, Arc::new(Arc::clone(&models)), 4);
         let turn = tokio::spawn(run_session(running, bound, wake, transport.driver()));
@@ -518,6 +519,7 @@ fn only_a_persons_turn_lends_its_jobs_a_sign() {
             "check".into(),
             ("check".into(), crate::wake::Owed::Turn),
             crate::wake::WakeOrigin::Repeat,
+            crate::wake::WakeTurn::default(),
         )
     });
     for (anchor, sign) in [

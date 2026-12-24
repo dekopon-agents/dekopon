@@ -210,6 +210,7 @@ pub(crate) enum MessageId {
         notice: String,
         origin: WakeOrigin,
         owed: Owed,
+        turn: crate::wake::WakeTurn,
     },
     Job {
         origin: crate::session::JobOrigin,
@@ -239,11 +240,20 @@ impl MessageId {
         match self {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
             Self::Job { withdrawn, .. } => withdrawn.is_cancelled(),
+            Self::Wake { turn, .. } => turn.is_cancelled(),
+            Self::Native(_) | Self::QuestionAnswer(_) | Self::Github(_) | Self::Follow(..) => false,
+        }
+    }
+
+    pub(crate) fn starts_its_turn(&self) -> bool {
+        match self {
+            Self::Wake { turn, .. } => turn.starts(),
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
-            | Self::Wake { .. } => false,
+            | Self::Job { .. }
+            | Self::Subagent { .. } => !self.withdrawn(),
         }
     }
 

@@ -2448,15 +2448,21 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
 }
 
 fn last_check(store: &crate::wake::WakeStore) -> String {
+    use dekopon_agent::wake::{ListedWake, WakeSummary, WatchSummary};
     let watched = super::wakes::slack_message("watch it");
     let anchor = crate::wake::Anchor::for_job(&watched, &journal_route()).unwrap();
     let [watch] = store
         .list_for(&anchor, None, SystemTime::now())
         .try_into()
         .expect("one watch");
-    match watch.watch {
-        Some(dekopon_agent::wake::WatchSummary::Bounded { last_output, .. }) => last_output,
-        other => panic!("not a watch: {other:?}"),
+    match watch {
+        ListedWake::Ahead(WakeSummary {
+            watch: Some(WatchSummary::Bounded { last_output, .. }),
+            ..
+        }) => last_output,
+        other @ (ListedWake::Ahead(_) | ListedWake::WaitingItsTurn { .. }) => {
+            panic!("not a watch: {other:?}")
+        }
     }
 }
 
@@ -2642,6 +2648,7 @@ async fn a_digests_job_reads_only_lasts_across_its_steps_and_ends_with_its_turn(
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
         owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     let route = job_route(Duration::from_secs(10), Duration::from_secs(60));
     tool_output_of(&runner, &models, route, inbound).await;
