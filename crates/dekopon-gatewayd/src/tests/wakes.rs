@@ -93,6 +93,7 @@ pub(super) fn delivered(end: crate::wake::TickEnd) -> Option<crate::wake::Delive
     match end.result {
         crate::wake::TickResult::Fired(delivery) => Some(*delivery),
         crate::wake::TickResult::Rearmed
+        | crate::wake::TickResult::Cut
         | crate::wake::TickResult::Gone
         | crate::wake::TickResult::Panicked => None,
     }
@@ -593,6 +594,7 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
@@ -1108,6 +1110,34 @@ async fn a_wake_for_a_thread_that_waits_for_a_place_is_offered_again_and_not_kep
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_arrives_while_the_gateway_stops_starts_no_turn_and_is_not_offered_again() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(directory.path(), Vec::new()).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    once(&store, "check the PR", now);
+    let later = now + Duration::from_secs(2);
+    let delivery = store.take_due(later).unwrap().fired.pop().unwrap();
+    let models = ModelScript::new([answer("too early")]);
+    let driver = Arc::new(RecordingDriver::default());
+    store.stop_checks();
+
+    crate::session::run_session_resolving(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        wake_route(),
+        delivery.fired.into_inbound(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+
+    assert_eq!(models.requests(), 0);
+    assert!(driver.replies().is_empty());
+    assert!(store.next_at().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
     let directory = temporary();
     let store = wake_store(directory.path());
@@ -1124,6 +1154,7 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         ModelScript::forbidden(),
         &store,

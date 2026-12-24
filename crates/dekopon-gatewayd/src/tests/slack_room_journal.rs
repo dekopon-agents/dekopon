@@ -1478,9 +1478,6 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => panic!("unexpected broker request {observed:?}"),
         }
     }
@@ -4795,6 +4792,7 @@ async fn input_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         inputs,
     )

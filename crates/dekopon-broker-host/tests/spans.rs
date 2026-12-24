@@ -17,7 +17,7 @@ use dekopon_broker_host::{
 use dekopon_capability::{
     AuthorizedInvocation, ExecutionConstraints, ProposedInvocation, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, AgentId, CallUsage, CapabilityId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, CallUsage, CapabilityId, InvocationId, TraceId};
 use dekopon_test_support::{CaptureLayer, provider_fixture};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -124,11 +124,6 @@ fn authorized_with(
         .authorize(
             proposal,
             provider.parse().expect("valid provider fixture"),
-            "decision-test".to_owned(),
-            "broker-test"
-                .parse::<PrincipalId>()
-                .expect("valid principal fixture"),
-            "a".repeat(64),
             constraints,
         )
         .expect("test broker authorizes bounded fixture")

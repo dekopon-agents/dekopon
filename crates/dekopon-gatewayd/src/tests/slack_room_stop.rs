@@ -184,6 +184,7 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
             socket_path,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let models = ModelScript::new([
             script_call("probe upper --text first; probe upper --text second"),
@@ -396,6 +397,7 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
             socket_path,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let script = if child {
             "{ probe upper --text first; probe upper --text second; } & sleep 1"
@@ -574,6 +576,7 @@ async fn a_group_stop_releases_the_traced_send_and_turn_waits() {
         socket_path: path,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let mut running = runner(broker, ModelScript::new([]), 1);
     Arc::get_mut(&mut running).unwrap().follow = Some(Arc::clone(&table));
@@ -901,6 +904,7 @@ async fn pending_room_stop(stop: Stop) {
         socket_path,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::new([answer("First."), answer("Next."), answer("Same root.")]);
     let driver = Arc::new(RecordingDriver::default());
@@ -1098,6 +1102,7 @@ async fn a_bare_room_stop_cancels_its_senders_explicit_turn_independently_of_lea
             socket_path: path,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
         let explicit = native_message(ALICE, FIRST, FIRST, "own explicit turn");
@@ -1420,6 +1425,7 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
             socket_path: broker.socket().to_owned(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
     )
     .await;
@@ -1494,6 +1500,7 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
             socket_path,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let driver = Arc::new(RecordingDriver::default());
         let models = ModelScript::new([script_call("follow stay"), answer("Invited.")]);
@@ -1599,6 +1606,7 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         socket_path,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::new([
         script_call("wake when 'true & wait $!; exit 1' --every 1m --for 1h report"),

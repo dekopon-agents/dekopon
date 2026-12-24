@@ -489,25 +489,6 @@ struct MapResolver {
     expected_uid: u32,
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct RecordInspectionKey([u8; 32]);
-
-impl RecordInspectionKey {
-    fn of(drn: &SecretDrn, path: &Path) -> Self {
-        Self(
-            Sha256::new()
-                .chain_update(drn.as_str().len().to_le_bytes())
-                .chain_update(drn.as_str())
-                .chain_update(path.as_os_str().as_encoded_bytes())
-                .finalize()
-                .into(),
-        )
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct DiscardedRecordMarkers(BTreeMap<RecordInspectionKey, Arc<AtomicBool>>);
-
 #[derive(Clone, Default)]
 pub(crate) struct ScheduledCatalog {
     resolver: Option<Arc<MapResolver>>,
@@ -526,54 +507,30 @@ impl ScheduledCatalog {
         self.resolver.as_ref()?.entries.get(drn)
     }
 
-    pub(crate) fn inherit_record_markers(&self, active: &Self, discarded: &DiscardedRecordMarkers) {
+    pub(crate) fn inherit_record_markers(&self, active: &Self) {
         let Some(resolver) = &self.resolver else {
             return;
         };
         for (drn, entry) in &resolver.entries {
             if let SecretSource::OAuth2Refresh { record_path, .. } = &entry.source {
-                // A discard can take the candidate before its inspection has marked the record.
                 entry.record_invalid.get_or_init(|| {
-                    let active_marker = active.entry(drn).and_then(|prior| {
-                        if let SecretSource::OAuth2Refresh {
-                            record_path: prior_path,
-                            ..
-                        } = &prior.source
-                            && prior_path == record_path
-                        {
-                            return prior.record_invalid.get();
-                        }
-                        None
-                    });
-                    active_marker
-                        .or_else(|| discarded.0.get(&RecordInspectionKey::of(drn, record_path)))
+                    active
+                        .entry(drn)
+                        .and_then(|prior| {
+                            if let SecretSource::OAuth2Refresh {
+                                record_path: prior_path,
+                                ..
+                            } = &prior.source
+                                && prior_path == record_path
+                            {
+                                return prior.record_invalid.get();
+                            }
+                            None
+                        })
                         .cloned()
                         .unwrap_or_default()
                 });
             }
-        }
-    }
-
-    pub(crate) fn retain_discarded_record_markers(&self, discarded: &mut DiscardedRecordMarkers) {
-        let Some(resolver) = &self.resolver else {
-            return;
-        };
-        let markers: BTreeMap<_, _> = resolver
-            .entries
-            .iter()
-            .filter_map(|(drn, entry)| {
-                if let SecretSource::OAuth2Refresh { record_path, .. } = &entry.source {
-                    let marker = entry.record_invalid.get()?;
-                    return Some((
-                        RecordInspectionKey::of(drn, record_path),
-                        Arc::clone(marker),
-                    ));
-                }
-                None
-            })
-            .collect();
-        if !markers.is_empty() {
-            discarded.0 = markers;
         }
     }
 
@@ -4880,9 +4837,8 @@ secrets:
     }
 
     #[tokio::test]
-    async fn chatgpt_credential_load_is_reported_only_at_boot_and_when_a_change_commits() {
+    async fn chatgpt_credential_load_is_reported_only_at_boot_and_when_a_change_applies() {
         use crate::tests::{ManagedBroker, candidate_or_refusal, write_config, write_owner_only};
-        use dekopon_broker_protocol::GenerationOutcome;
         use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::prelude::*;
 
@@ -4935,34 +4891,20 @@ secrets:
             assert_eq!(loaded()[0].field("expires_at"), Some(BEFORE_EXPIRY));
             assert_eq!(std::fs::read(&auth).unwrap(), rotated.as_bytes());
             assert_eq!(
-                crate::tests::digest_outcome(owner.prepare(&digest, uid()).await),
-                (digest.clone(), GenerationOutcome::Prepared)
-            );
-            assert_eq!(loaded().len(), 1);
-            assert_eq!(
-                owner.abort(&digest, uid()).outcome,
-                GenerationOutcome::Aborted
-            );
-            assert_eq!(loaded().len(), 1);
-            assert_eq!(
-                crate::tests::digest_outcome(owner.prepare(&digest, uid()).await),
-                (digest.clone(), GenerationOutcome::Prepared)
-            );
-            assert_eq!(
-                owner.commit(&digest, uid()).outcome,
-                GenerationOutcome::Applied
+                crate::tests::reloaded(&owner).await,
+                (digest.clone(), crate::tests::Reload::Applied)
             );
             for _ in 0..10 {
                 assert_eq!(
-                    crate::tests::digest_outcome(owner.prepare(&digest, uid()).await),
-                    (digest.clone(), GenerationOutcome::Active)
+                    crate::tests::reloaded(&owner).await,
+                    (digest.clone(), crate::tests::Reload::Unchanged)
                 );
             }
         }
         .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
         .await;
 
-        assert_eq!(reads.count(), 13);
+        assert_eq!(reads.count(), 12);
         let events = loaded();
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].field("expires_at"), Some(AFTER_EXPIRY));

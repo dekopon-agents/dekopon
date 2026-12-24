@@ -73,7 +73,7 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
 
     document["sessions"] = json!({"maxConcurrent": 1});
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let crate::session::Admit::Waiting(mut second) = admit("second") else {
         panic!("the lowered limit has no place for a second conversation");
     };
@@ -87,7 +87,7 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
 
     document["sessions"] = json!({"maxConcurrent": 2});
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(
         !second.has_place(),
         "the first session and the probe still hold both permits of the raised limit"
@@ -168,7 +168,7 @@ async fn a_max_concurrent_reload_resizes_media_collection() {
 
     document["sessions"] = json!({"maxConcurrent": 2});
     write_config(root.path(), &document);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_eq!(offer(&gateway, "second"), 2);
     assert_eq!(offer(&gateway, "third"), 2);
 }

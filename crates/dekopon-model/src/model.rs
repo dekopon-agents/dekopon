@@ -712,6 +712,13 @@ impl fmt::Debug for AssistantTurn {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Spending {
+    #[default]
+    WithinBudget,
+    PastLimit,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LiveText {
     #[default]
     Shown,
@@ -726,6 +733,7 @@ pub struct CompletionOptions {
     stable_prefix: Option<usize>,
     stable_system: Option<usize>,
     instruction_prefix: Option<usize>,
+    pub(crate) spending: Spending,
     pub(crate) session: Option<CompletionSession>,
 }
 
@@ -770,6 +778,12 @@ impl CompletionOptions {
             agent,
             conversation,
         });
+        self
+    }
+
+    #[must_use]
+    pub const fn with_spending(mut self, spending: Spending) -> Self {
+        self.spending = spending;
         self
     }
 

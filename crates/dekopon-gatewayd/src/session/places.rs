@@ -394,15 +394,20 @@ impl Waiting {
     pub(super) fn begin<T>(
         mut self,
         resolve: &impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
+        withheld: impl Fn(&InboundMessage) -> bool,
     ) -> Vec<Next<T>> {
         let mut floor = self.gate.in_flight.lock();
         match floor.line.remove(self.id).map(|waiter| waiter.spot) {
             Some(Spot::Thread(thread)) => {
                 let permit = self.permit.take();
                 let asked = floor.asks(&thread);
-                let next =
-                    self.gate
-                        .start_ready(&mut floor, &thread.key, Some(&thread), permit, resolve);
+                let next = self.gate.start_ready(
+                    &mut floor,
+                    &thread.key,
+                    (Some(&thread), permit),
+                    resolve,
+                    withheld,
+                );
                 let started = next.iter().any(|next| match next {
                     Next::Turn(_) => true,
                     Next::Wait(..) | Next::TurnedAway(..) => false,
