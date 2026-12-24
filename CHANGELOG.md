@@ -24,6 +24,7 @@ All notable changes to Dekopon are documented here. The format is based on
 - `wake list` shows the reminders of the chat it's asked in.
 - **Breaking:** `&`, `jobs`, `wait` and `kill` work for every agent with no permission to grant. The deploy that takes this release and its `gateway-actions` provider must also remove `gateway-actions.start-job`, `start-read-only-probe-job`, `list-jobs`, `wait-jobs` and `cancel-job` and their Cedar rules, or the broker won't start.
 - **Breaking:** an unset name as an index into a variable that holds text, such as `${x[isDraft]}` or `x[isDraft]=v`, stops the script and names the `jq` command to use, where it used to give or replace the whole text.
+- The broker reloads its own policy, secret map and configuration within seconds of an edit, with or without a gateway, and the gateway reloads only its own files. An edit that one of them refuses no longer holds back the other's, so the two may run different versions until the refused file is fixed.
 - The gateway no longer tells agents their step, call and time limits in every prompt. They hear of a limit when they reach it.
 - A failed login tells the agent whether to wait, try once more or leave it to the operator, and the broker's secret failure events carry the secret's DRN.
 - A table in a Slack answer or edited message wraps its text, so every column fits in the thread. If Slack refuses the table, the answer is sent as before.
@@ -37,7 +38,7 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Removed
 
-- The `holdCommit` field, the `settle` request and the `held` reply between the gateway and the broker. Upgrade the gateway, broker and console together.
+- The `holdCommit` field, the `settle` request and the `held` reply between the gateway and the broker, and the requests with which the gateway prepared, committed and aborted the broker's reloads. Upgrade the gateway, broker and console together.
 
 ### Fixed
 
@@ -49,6 +50,8 @@ All notable changes to Dekopon are documented here. The format is based on
 - A key file that ends in a newline works for HTTP credentials, as it already did for VM logins.
 - Files that anyone posts in a group direct message or a followed private thread stay usable by their chat number after a quiet spell or a restart.
 - When somebody without access mentions the agent, messages already waiting in that chat still get their turn.
+- A renewed ChatGPT or Claude login that could not be written to disk is saved on its next use, so a restart no longer loses it.
+- When a running broker refuses a policy or secret map edit, `broker.reload.refused` names the policy, login, binding or capability at fault, as `check` and boot do.
 - A gateway killed while it was starting no longer deletes the memory of the chat it was reading at the next start.
 - The trace shows the method, host and address of web requests that were refused or failed, and the JSON console no longer prints the `http.request` span that carried successful ones.
 - When Slack throttles two calls of the same kind at once, the gateway waits out the longer of the two waits instead of the latest one.
@@ -61,6 +64,7 @@ All notable changes to Dekopon are documented here. The format is based on
 ### Changed
 
 - Chart 0.99.19 targets core v0.130.0 and renders the `v0.130.0` image tag.
+- An edit to an inline broker configuration no longer rolls the pod when the gateway is disabled, because the broker reloads it by itself.
 
 ## [0.129.0] - 2026-12-23
 
