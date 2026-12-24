@@ -667,6 +667,11 @@ fn backup(
     let mut partial = backup.clone().into_os_string();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
+    // SQLite takes the path as text; a lossy copy of it could name another directory.
+    let target = partial.to_str().ok_or_else(|| StoreError::Io {
+        path: Some(partial.clone()),
+        kind: io::ErrorKind::InvalidFilename,
+    })?;
     match fs::remove_file(&partial) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             return Err(StoreError::from(error).at(&partial));
@@ -680,7 +685,7 @@ fn backup(
         .mode(0o600)
         .open(&partial)
         .map_err(|error| StoreError::from(error).at(&partial))?;
-    connection.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
+    connection.execute("VACUUM INTO ?1", [target])?;
     fs::rename(&partial, &backup).map_err(|error| StoreError::from(error).at(&backup))?;
     Ok(backup)
 }
@@ -848,6 +853,8 @@ impl DurableStore {
 
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+
     use super::{Acquired, DurableSettings, DurableStore, LegacyInputs, StoreError, schema::Step};
 
     pub(crate) use super::schema::{STEPS, SchemaVersion, Step as MigrationStep};
@@ -858,5 +865,13 @@ pub(crate) mod testing {
         steps: &[Step],
     ) -> Result<Acquired, StoreError> {
         DurableStore::acquire_with(settings, legacy, steps)
+    }
+
+    pub(crate) fn backup(
+        connection: &rusqlite::Connection,
+        path: &Path,
+        version: SchemaVersion,
+    ) -> Result<PathBuf, StoreError> {
+        super::backup(connection, path, version)
     }
 }

@@ -1,6 +1,6 @@
 use std::{
-    io::{BufRead, BufReader, Write as _},
-    os::unix::fs::symlink,
+    io::{self, BufRead, BufReader, Write as _},
+    os::unix::{ffi::OsStrExt as _, fs::symlink},
     process::{Command, Stdio},
     time::SystemTime,
 };
@@ -16,7 +16,7 @@ use crate::{
     store::{
         Acquired, Change, ConversationKey, DurableSettings, DurableStore, FollowConversion,
         FollowRow, JobRow, LegacyInputs, Persistence, StoreError, StoreFailed, SyncMode,
-        testing::{MigrationStep, STEPS, SchemaVersion, acquire_with},
+        testing::{MigrationStep, STEPS, SchemaVersion, acquire_with, backup},
     },
     transport::ThreadClaim,
     wake::{
@@ -737,6 +737,24 @@ fn a_backup_is_as_private_as_the_store_whatever_an_interrupted_one_left() {
     );
     assert_eq!(SchemaVersion::read(&raw(&backup)).unwrap(), old);
     assert!(!partial.exists());
+}
+
+#[test]
+fn a_backup_whose_path_sqlite_cannot_take_as_text_is_refused_before_any_file_is_made() {
+    let directory = temporary();
+    let path = directory
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff.sqlite"));
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let Err(StoreError::Io {
+        path: Some(refused),
+        kind: io::ErrorKind::InvalidFilename,
+    }) = backup(&connection, &path, SchemaVersion::CURRENT)
+    else {
+        panic!("a path that is not UTF-8 is refused");
+    };
+    assert_eq!(refused.parent(), Some(directory.path()));
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 #[test]
