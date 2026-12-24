@@ -6,7 +6,7 @@ use std::{
 use dekopon_agent::{
     BrokerLeg, IdSequence, current_trace_parent,
     prompt::ReviewProgress,
-    wake::{WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, Conversation, TraceParent, Trigger,
@@ -217,11 +217,24 @@ impl Anchor {
     }
 
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        self.same_chat(other) && self.subject == other.subject
+    }
+
+    pub(crate) fn same_chat(&self, other: &Self) -> bool {
         self.agent == other.agent
             && self.transport == other.transport
-            && self.subject == other.subject
             && self.conversation.container == other.conversation.container
             && self.conversation.id == other.conversation.id
+    }
+
+    pub(crate) const fn is_direct_message(&self) -> bool {
+        use dekopon_broker_protocol::ConversationKind;
+        match self.conversation.kind {
+            ConversationKind::DirectMessage => true,
+            ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel
+            | ConversationKind::Thread => false,
+        }
     }
 
     #[cfg(test)]
@@ -796,15 +809,20 @@ impl WakeRegistrar for SessionWakes {
         Ok(summary)
     }
 
-    fn list(&self) -> Vec<WakeSummary> {
-        self.store.list_for(
+    fn list(&self) -> WakeList {
+        let summaries = self.store.list_for(
             &self.anchor,
             self.space_access
                 .then(|| self.anchor.as_space())
                 .flatten()
                 .as_ref(),
             SystemTime::now(),
-        )
+        );
+        if self.anchor.is_direct_message() {
+            WakeList::AllChats(summaries)
+        } else {
+            WakeList::ThisChat(summaries)
+        }
     }
 
     fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
