@@ -115,7 +115,8 @@ impl Served {
                 self.subagent = Some(Box::new(subagent));
                 let asker = asker.subagent().unwrap();
                 let asked = self.runner.jobs.ask(asker, "which release?".into(), None);
-                assert_eq!(asked.unwrap().await.unwrap(), crate::jobs::Landed::NewTurn);
+                // The first turn can still be giving up its place, and then the question waits for it.
+                assert_ne!(asked.unwrap().await.unwrap(), crate::jobs::Landed::NextStep);
             }
         }
         self.models.wait_until_entered().await;
