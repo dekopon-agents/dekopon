@@ -38,6 +38,7 @@ use crate::{
     transport::{
         self, CancelRequest, ChatDriver, InboundMessage, MessageId, StopPlace, TransportEvent,
         TransportIdentity,
+        slack::question::{Resolution, Settled, Shown},
     },
     via_label, wake,
 };
@@ -151,6 +152,18 @@ fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option
             );
             None
         }
+    }
+}
+
+struct ShownChoice {
+    driver: Arc<dyn ChatDriver>,
+    generation: Arc<ServingGeneration>,
+    shown: Shown,
+}
+
+async fn close_question(driver: Arc<dyn ChatDriver>, edit: serde_json::Value) {
+    if let Some(slack) = driver.slack() {
+        slack.close_question(edit).await;
     }
 }
 
@@ -621,6 +634,7 @@ impl Gateway {
     {
         let mut sessions = JoinSet::new();
         let mut controls = JoinSet::new();
+        let mut choices = JoinSet::new();
         let mut reloading = std::mem::take(&mut self.reloading);
         if let Some(reload) = self.reload.take() {
             reloading.spawn(async move { match reload.run().await {} });
@@ -671,6 +685,9 @@ impl Gateway {
                 // A session settles its wake, which can move the next wake deadline.
                 Some(ended) = sessions.join_next(), if !sessions.is_empty() => {
                     observe_session(ended);
+                },
+                Some(ended) = choices.join_next(), if !choices.is_empty() => {
+                    self.settle_choice(&mut sessions, &mut controls, ended);
                 },
                 // take_due holds the state lock across its commit, so even next_at must wait.
                 Some(store) = async {
@@ -781,16 +798,15 @@ impl Gateway {
                             let Some(driver) = self.drivers.get(&press.transport).cloned() else { continue };
                             let Some(slack) = driver.slack() else { continue };
                             let received = press.received.clone();
-                            let generation = self.active.load();
-                            let Some(transport::slack::question::Resolution { key, edit, message }) = slack.answer_question(*press, &generation.routes) else { continue };
+                            let generation = self.active.load_full();
+                            let Some(Resolution { key, edit, message }) = slack.answer_question(*press, &generation.routes) else { continue };
                             if let Some(message) = message {
-                                self.start_answer(&mut sessions, &generation, driver, (key, edit, message));
-                            } else {
-                                controls.spawn(async move {
-                                    if let Some(slack) = driver.slack() {
-                                        slack.close_question(edit).await;
-                                    }
+                                choices.spawn(async move {
+                                    let shown = driver.slack()?.show_answer(key, edit, message).await;
+                                    Some(ShownChoice { driver, generation, shown })
                                 }.instrument(received));
+                            } else {
+                                controls.spawn(close_question(driver, edit).instrument(received));
                             }
                         }
                         TransportEvent::CancelRequested(request) => {
@@ -818,6 +834,13 @@ impl Gateway {
         drop(follow_pending);
         self.runner.jobs.seal();
 
+        while let Ok(Some(ended)) = timeout_at(stop_at, choices.join_next()).await {
+            self.settle_choice(&mut sessions, &mut controls, ended);
+        }
+        if !choices.is_empty() {
+            dekopon_core::warn_event!(event: "slack_question_edit_abandoned", class: "shutdown-timeout");
+            choices.shutdown().await;
+        }
         if timeout_at(
             stop_at,
             drain_sessions(&mut ticks, &mut sessions, &mut controls),
@@ -1629,68 +1652,53 @@ impl Gateway {
             collection::disposition(&message.receive_span, "no-driver");
             return;
         };
+        let active = Arc::clone(&self.active);
+        let calls = self.calls.clone();
         sessions.spawn(session::run_session_serving(
             Arc::clone(&self.runner),
             route.clone(),
             message,
             driver,
             (generation.serving(self.calls.as_ref()), asker, delivery),
-            self.resolver(),
+            move |message, _| {
+                let generation = active.load();
+                let route = current_route(&generation, message)?;
+                Some((route.clone(), generation.serving(calls.as_ref())))
+            },
         ));
     }
 
-    fn resolver(
-        &self,
-    ) -> impl Fn(
-        &mut InboundMessage,
-        &crate::routes::BoundRoute,
-    ) -> Option<(crate::routes::BoundRoute, session::Serving)>
-    + Send
-    + 'static
-    + use<> {
-        let active = Arc::clone(&self.active);
-        let calls = self.calls.clone();
-        move |message, _| {
-            let generation = active.load();
-            let route = current_route(&generation, message)?;
-            Some((route.clone(), generation.serving(calls.as_ref())))
-        }
-    }
-
-    fn start_answer(
+    // Settled on the event loop, as every stop is: a stop looks at the running turns first and at
+    // the questions last, so a choice that became a turn in between would escape it.
+    fn settle_choice(
         &self,
         sessions: &mut JoinSet<()>,
-        generation: &ServingGeneration,
-        driver: Arc<dyn ChatDriver>,
-        (key, edit, message): (String, serde_json::Value, InboundMessage),
+        controls: &mut JoinSet<()>,
+        ended: Result<Option<ShownChoice>, tokio::task::JoinError>,
     ) {
-        let received = message.receive_span.clone();
-        let Some(route) = generation.routes.route(&message).cloned() else {
-            collection::disposition(&received, "route-lost");
-            return;
+        let ShownChoice {
+            driver,
+            generation,
+            shown,
+        } = match ended {
+            Ok(Some(choice)) => choice,
+            Ok(None) => return,
+            Err(error) => {
+                observe_session(Err(error));
+                return;
+            }
         };
-        let runner = Arc::clone(&self.runner);
-        let serving = generation.serving(self.calls.as_ref());
-        let resolve = self.resolver();
-        sessions.spawn(async move {
-            let Some(slack) = driver.slack() else { return };
-            let shown = slack
-                .show_answer(key, &edit, message)
-                .instrument(received.clone())
-                .await;
-            let Some(message) = shown else { return };
-            let session = received.in_scope(|| {
-                session::run_session_serving(
-                    runner,
-                    route,
-                    message,
-                    Arc::clone(&driver),
-                    (serving, None, None),
-                    resolve,
-                )
-            });
-            session.await;
-        });
+        let Some(slack) = driver.slack() else { return };
+        match slack.settle_answer(shown) {
+            Settled::Start(message) => {
+                let received = message.receive_span.clone();
+                received.in_scope(|| self.start_session(sessions, &generation, *message));
+            }
+            Settled::Stopped { edit, received } => {
+                controls.spawn(close_question(driver, edit).instrument(received));
+            }
+            Settled::Refused => {}
+        }
     }
 
     fn start_wake(&self, sessions: &mut JoinSet<()>, delivery: wake::Delivery) {

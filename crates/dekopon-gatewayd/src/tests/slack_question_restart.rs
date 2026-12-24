@@ -79,13 +79,16 @@ async fn any_chat(agent: &str) -> RoutingTable {
     .await
 }
 
-fn question_post(http: &HttpMock) -> Value {
-    let posts: Vec<Value> = http
-        .calls()
+fn question_posts(http: &HttpMock) -> Vec<Value> {
+    http.calls()
         .iter()
         .filter(|(path, body)| path == "/api/chat.postMessage" && body.contains("dekopon-answer-0"))
         .map(|(_, body)| serde_json::from_str(body).unwrap())
-        .collect();
+        .collect()
+}
+
+fn question_post(http: &HttpMock) -> Value {
+    let posts = question_posts(http);
     let [post] = posts.as_slice() else {
         panic!("one question is posted: {posts:?}");
     };
@@ -329,6 +332,29 @@ async fn a_restart_changes_nothing_a_question_showed_and_its_first_press_is_the_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn two_questions_about_one_message_each_take_their_press_after_a_restart() {
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let asker = slack(&http.base).driver();
+    let target = inbound(Chat::Direct, "").liveness.unwrap();
+    for _ in 0..2 {
+        let question = pending(Chat::Direct, which_format());
+        let asked = asker.slack().unwrap().ask(&target, question).await;
+        asked.unwrap();
+    }
+    let frames: Vec<Value> = question_posts(&http)
+        .into_iter()
+        .map(|post| press_frame("U1", &as_slack_returns(post), 1))
+        .collect();
+    let mut restarted = gateway(frames).await;
+    let routes = any_chat("reviewer").await;
+    for _ in 0..2 {
+        let press = next_press(&mut restarted).await;
+        let resolution = resolve(&restarted.driver(), press, &routes).expect("the press is taken");
+        assert!(resolution.message.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn somebody_elses_press_after_a_restart_does_nothing() {
     let (_, message) = asked(Chat::Group, which_format()).await;
     let mut restarted = gateway(vec![
@@ -427,6 +453,7 @@ async fn a_question_that_cannot_go_on_after_a_restart_lapses() {
 #[derive(Clone, Copy, Debug)]
 enum Edit {
     Shown,
+    ShownMidStop,
     Refused(&'static str),
     Throttled { seconds: u8 },
     Lost,
@@ -436,7 +463,7 @@ enum Edit {
 impl Edit {
     fn response(self) -> Vec<u8> {
         let (status, retry, body) = match self {
-            Self::Shown => ("200 OK", None, json!({"ok": true})),
+            Self::Shown | Self::ShownMidStop => ("200 OK", None, json!({"ok": true})),
             Self::Refused(error) => ("200 OK", None, json!({"ok": false, "error": error})),
             Self::Throttled { seconds } => (
                 "429 Too Many Requests",
@@ -463,8 +490,9 @@ struct Answering {
     question: Value,
     // The question's message as Slack holds it: an edit changes it only when Slack takes the edit.
     message: Arc<Mutex<Value>>,
-    // Each edit's text, and how many model calls had been made when it arrived.
     edits: Arc<Mutex<Vec<(String, usize)>>>,
+    stopping: Arc<AtomicBool>,
+    grace: Duration,
     journal: tempfile::TempDir,
     _directory: tempfile::TempDir,
 }
@@ -489,6 +517,8 @@ impl Answering {
             message: Arc::new(Mutex::new(question.clone())),
             question,
             edits: Arc::default(),
+            stopping: Arc::default(),
+            grace: Duration::from_secs(20),
             journal,
             _directory: directory,
         }
@@ -501,7 +531,7 @@ impl Answering {
         let slack = slack_handler(vec![spawn_socket_mock(frames).url]);
         let left = Mutex::new(VecDeque::from(edits.to_vec()));
         let (seen, models) = (Arc::clone(&self.edits), Arc::clone(&self.models));
-        let message = Arc::clone(&self.message);
+        let (message, stopping) = (Arc::clone(&self.message), Arc::clone(&self.stopping));
         let base = serve_http(move |path, _, body| {
             if path != "/api/chat.update" {
                 let body = slack(path, body).to_string();
@@ -515,7 +545,13 @@ impl Answering {
             let text = edit["text"].as_str().unwrap().to_owned();
             seen.lock().push((text, models.requests()));
             let answer = left.lock().pop_front().unwrap_or(Edit::Shown);
-            if matches!(answer, Edit::Shown) {
+            if matches!(answer, Edit::ShownMidStop) {
+                let bound = std::time::Instant::now() + Duration::from_secs(20);
+                while !stopping.load(Ordering::SeqCst) && std::time::Instant::now() < bound {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if matches!(answer, Edit::Shown | Edit::ShownMidStop) {
                 message.lock()["blocks"] = edit["blocks"].clone();
             }
             answer.response()
@@ -529,20 +565,33 @@ impl Answering {
         self.press_and_stop(transport, None).await;
     }
 
-    // A stop comes once that many edits have arrived, and another press right behind it.
+    fn runner(&self) -> Arc<SessionRunner> {
+        journaled_runner(
+            self.broker.clone(),
+            Arc::new(Arc::clone(&self.models)),
+            self.journal.path(),
+        )
+    }
+
     async fn press_and_stop(
         &self,
+        transport: &mut SlackTransport,
+        stop_after_edits: Option<usize>,
+    ) {
+        self.press_and_stop_with(self.runner(), transport, stop_after_edits)
+            .await;
+    }
+
+    async fn press_and_stop_with(
+        &self,
+        runner: Arc<SessionRunner>,
         transport: &mut SlackTransport,
         stop_after_edits: Option<usize>,
     ) {
         let press = next_press(transport).await;
         let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 2);
         let serving = serve(
-            journaled_runner(
-                self.broker.clone(),
-                Arc::new(Arc::clone(&self.models)),
-                self.journal.path(),
-            ),
+            runner,
             Arc::clone(&self.routes),
             Arc::default(),
             Arc::new(BTreeMap::from([(
@@ -552,7 +601,7 @@ impl Answering {
             Arc::default(),
             receiver,
             std::future::pending(),
-            Duration::from_secs(20),
+            self.grace,
         );
         let events = async {
             sender
@@ -647,6 +696,9 @@ async fn a_choice_whose_edit_got_no_clear_answer_is_shown_again_and_runs_once_ac
         let mut restarted = turn.started_gateway(1, &[]).await;
         turn.press(&mut restarted).await;
         assert_eq!(turn.models.requests(), 1, "{lost:?}: after a restart");
+        assert_eq!(turn.edits().len(), 2, "{lost:?}: after a restart");
+        let shown = turn.message.lock()["blocks"][1]["text"]["text"].clone();
+        assert_eq!(shown, CHOSEN, "{lost:?}: after a restart");
     }
 }
 
@@ -689,4 +741,68 @@ async fn a_stop_before_the_choice_is_shown_cancels_it_whatever_is_pressed_next()
             "{tries:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_still_throttled_when_the_gateway_stops_runs_once_when_pressed_again() {
+    let mut turn = Answering::new().await;
+    turn.grace = Duration::from_millis(500);
+    let mut first = turn
+        .started_gateway(1, &[Edit::Throttled { seconds: 30 }])
+        .await;
+    turn.press(&mut first).await;
+    assert_eq!(turn.edits().len(), 1);
+    assert_eq!(turn.models.requests(), 0);
+
+    turn.grace = Duration::from_secs(20);
+    let mut restarted = turn.started_gateway(1, &[]).await;
+    turn.press(&mut restarted).await;
+    assert_eq!(turn.models.requests(), 1);
+}
+
+struct StallsTheStop(Arc<AtomicBool>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StallsTheStop {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut drops_a_message = false;
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                drops_a_message |=
+                    field.name() == "outcome" && format!("{value:?}") == "\"stopped\"";
+            },
+        );
+        if drops_a_message && !self.0.swap(true, Ordering::SeqCst) {
+            // The stop has looked at the running turns and not yet at the questions.
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_under_way_as_slack_shows_the_choice_still_cancels_it() {
+    use crate::session::Admit;
+    use tracing_subscriber::prelude::*;
+    let turn = Answering::new().await;
+    let mut gateway = turn.started_gateway(2, &[Edit::ShownMidStop]).await;
+    let runner = turn.runner();
+    let admit = |text| {
+        runner.gate.admit(
+            &turn.routes.routes()[0],
+            inbound(Chat::Direct, text),
+            crate::collection::Dispositions::new(vec![tracing::Span::none()]),
+        )
+    };
+    let Admit::Admitted(held, _, _) = admit("Count the rows") else {
+        panic!("the first message has a turn");
+    };
+    assert!(matches!(admit("And the columns"), Admit::Steered));
+    let stalls = StallsTheStop(Arc::clone(&turn.stopping));
+    let subscriber = tracing_subscriber::registry().with(stalls).set_default();
+    turn.press_and_stop_with(Arc::clone(&runner), &mut gateway, Some(1))
+        .await;
+    drop((subscriber, held));
+    assert!(turn.stopping.load(Ordering::SeqCst));
+    assert_eq!(turn.models.requests(), 0);
+    let message = turn.message.lock().clone();
+    assert_eq!(message["blocks"][0]["text"]["text"], "Question cancelled.");
 }

@@ -44,7 +44,7 @@ pub(super) enum State {
     },
     // Stopped while its post was on its way or unconfirmed: whoever sent it, or the next press, edits the message.
     Stopped,
-    // Stopped while its choice was on its way: only `show_answer` may close it, or the choice's turn would start.
+    // Stopped while its choice was on its way: only `settle_answer` may close it, or the choice's turn would start.
     AnswerStopped,
     Closed,
 }
@@ -66,6 +66,8 @@ enum Unreadable {
     Origin(#[from] serde_json::Error),
     #[error("the message does not show a question")]
     Blocks,
+    #[error("the message has no buttons left")]
+    NoButtons,
 }
 
 #[derive(Debug)]
@@ -184,6 +186,11 @@ fn pending(
     subject: &Subject,
     place: impl FnOnce(ConversationKind) -> Conversation,
 ) -> Result<Box<Pending>, Unreadable> {
+    if let Some(last) = blocks.as_array().and_then(|blocks| blocks.last())
+        && last["type"] != "actions"
+    {
+        return Err(Unreadable::NoButtons);
+    }
     let origin: Origin = serde_json::from_str(origin.ok_or(Unreadable::NoOrigin)?)?;
     let question = shown_question(blocks)
         .filter(|question| index < question.choices.len())
@@ -393,7 +400,7 @@ impl SlackReplier {
             *state = match state {
                 State::Open { timestamp, task } => {
                     edits.push(closed(
-                        &task.conversation.id.to_ascii_uppercase(),
+                        task.conversation.id.to_ascii_uppercase(),
                         timestamp,
                         CANCELLED,
                     ));
@@ -454,20 +461,21 @@ impl SlackReplier {
                 | None => None,
             }
         };
-        let task = match known {
-            Some(task) => Some(task),
-            None => press
-                .shown
-                .inspect_err(|error| {
-                    press.received.in_scope(|| {
-                        tracing::info!(
-                            event = "slack_question_unreadable",
-                            error = dekopon_core::error_chain(error),
-                            "slack.question.unreadable"
-                        );
-                    });
-                })
-                .ok(),
+        let task = match known.map_or(press.shown, Ok) {
+            Ok(task) => Some(task),
+            Err(error) => {
+                press.received.in_scope(|| {
+                    tracing::info!(
+                        event = "slack_question_unreadable",
+                        error = dekopon_core::error_chain(&error),
+                        "slack.question.unreadable"
+                    );
+                });
+                match error {
+                    Unreadable::NoButtons => return None,
+                    Unreadable::NoOrigin | Unreadable::Origin(_) | Unreadable::Blocks => None,
+                }
+            }
         };
         let Some(task) = task.filter(|task| {
             routes
@@ -559,10 +567,26 @@ impl SlackReplier {
     pub(crate) async fn show_answer(
         &self,
         key: String,
-        edit: &Value,
+        edit: Value,
         message: InboundMessage,
-    ) -> Option<InboundMessage> {
-        let refused = match self.edit_question(edit).await {
+    ) -> Shown {
+        let edited = self.edit_question(&edit).await;
+        Shown {
+            key,
+            edit,
+            message,
+            edited,
+        }
+    }
+
+    pub(crate) fn settle_answer(&self, shown: Shown) -> Settled {
+        let Shown {
+            key,
+            edit,
+            message,
+            edited,
+        } = shown;
+        let refused = match edited {
             Edited::Refused => true,
             Edited::MayShow => false,
         };
@@ -596,23 +620,19 @@ impl SlackReplier {
         };
         if stopped {
             disposition(&message.receive_span, "stopped");
-            if let (Some(channel), Some(timestamp)) =
-                (edit["channel"].as_str(), edit["ts"].as_str())
-            {
-                self.close_question(closed(channel, timestamp, CANCELLED))
-                    .await;
-            }
-            return None;
+            return Settled::Stopped {
+                edit: closed(&edit["channel"], &edit["ts"], CANCELLED),
+                received: message.receive_span,
+            };
         }
         if refused {
             disposition(&message.receive_span, "question-edit-refused");
-            return None;
+            return Settled::Refused;
         }
-        Some(message)
+        Settled::Start(Box::new(message))
     }
 
     pub(crate) async fn close_question(&self, edit: Value) {
-        // `edit_question` has already reported why the edit failed.
         self.edit_question(&edit).await;
     }
 
@@ -654,6 +674,19 @@ impl SlackReplier {
     }
 }
 
+pub(crate) struct Shown {
+    key: String,
+    edit: Value,
+    message: InboundMessage,
+    edited: Edited,
+}
+
+pub(crate) enum Settled {
+    Start(Box<InboundMessage>),
+    Stopped { edit: Value, received: Span },
+    Refused,
+}
+
 enum Edited {
     MayShow,
     Refused,
@@ -675,6 +708,6 @@ pub(crate) struct Resolution {
     pub message: Option<InboundMessage>,
 }
 
-fn closed(channel: &str, timestamp: &str, text: &str) -> Value {
+fn closed(channel: impl Serialize, timestamp: impl Serialize, text: &str) -> Value {
     json!({"channel":channel, "ts":timestamp, "text":text, "blocks":[section(text)]})
 }
