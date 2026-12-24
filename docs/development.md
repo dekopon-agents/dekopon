@@ -5,8 +5,7 @@ page holds what CI and the code don't tell you.
 
 ## Validation
 
-Start with `git diff --check` and pass `--locked` to Cargo. As root,
-`a_rotated_credential_completes_the_turn_when_the_write_fails` cannot set up its failure.
+As root, `a_rotated_credential_completes_the_turn_when_the_write_fails` cannot set up its failure.
 
 ## Provider contract or host
 

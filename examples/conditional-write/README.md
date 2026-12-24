@@ -1,8 +1,7 @@
 # The conditional writer
 
 This Slack DM example writes only if the record is unchanged. Cedar ties the two
-capabilities to the sender and agent. The broker injects the API token outside
-the model and provider.
+capabilities to the sender and agent.
 
 1. Create an app from the [Slack manifest](../slack/manifest.yaml).
 2. Copy `secret-map.yaml.example` and install the token as its header shows.
