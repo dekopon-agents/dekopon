@@ -136,6 +136,7 @@ pub(crate) struct Starter<'a> {
 
 pub(crate) struct StoppedJob {
     id: JobId,
+    pub(crate) was_ending: bool,
     text: Arc<str>,
     anchor: Anchor,
     history: Option<History>,
@@ -198,9 +199,10 @@ impl Row {
             && request.place.is(self.anchor.conversation())
     }
 
-    fn stopped(&self) -> StoppedJob {
+    fn stopped(&self, was_ending: bool) -> StoppedJob {
         StoppedJob {
             id: self.id,
+            was_ending,
             text: Arc::clone(&self.text),
             anchor: self.anchor.clone(),
             history: self.history.clone(),
@@ -812,6 +814,7 @@ impl Jobs {
                 continue;
             }
             let by_owner = row.is_stopped_by(stop);
+            let was_ending = row.stop.is_some();
             if let Some(scope) = row.unstopped_work.take()
                 && by_owner
             {
@@ -821,7 +824,7 @@ impl Jobs {
                 || std::mem::take(&mut row.ended_by_invitation)
             {
                 tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
-                stopped.push(row.stopped());
+                stopped.push(row.stopped(was_ending));
             }
         }
         stopped
@@ -835,11 +838,12 @@ impl Jobs {
         let mut table = self.table.lock();
         let mut stopped = Vec::new();
         for row in &mut table.rows {
+            let was_ending = row.stop.is_some();
             if scope.includes(row.turn_received_at, row.invitation.is_some())
                 && row.is_stopped_by(request)
                 && row.stop_running(Stop::Cancelled, true)
             {
-                stopped.push(row.stopped());
+                stopped.push(row.stopped(was_ending));
             }
         }
         stopped
