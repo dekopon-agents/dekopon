@@ -624,7 +624,7 @@ impl Breaker {
     ) {
         let category = failure.category();
         match failure {
-            CallFailure::Skipped => {}
+            CallFailure::Skipped => return,
             CallFailure::Late | CallFailure::Refused(_) => tracing::debug!(
                 event = "gateway_progress_rendered",
                 transport = %transport,
@@ -1518,7 +1518,9 @@ impl Live {
             let next = Instant::now() + RETRY_REFRESH.max(min_interval);
             self.retry_refresh.0 = (next < deadline).then_some(next);
         }
-        self.edits = self.edits.saturating_add(1);
+        if !matches!(outcome, Err(CallFailure::Skipped)) {
+            self.edits = self.edits.saturating_add(1);
+        }
         let (breaker, primitive) = if status_text.is_some() {
             (&mut self.breakers.status_text, "status_text")
         } else {
