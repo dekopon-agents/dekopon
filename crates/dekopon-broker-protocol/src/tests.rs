@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use dekopon_capability::DecisionReference;
 use dekopon_core::{CapabilityId, InvocationId, SecretUseProposal};
 use serde_json::json;
 use tokio::io::{AsyncWriteExt as _, duplex};
@@ -2438,11 +2437,6 @@ fn failed_with_detail() -> InvocationResult {
         invocation: "invoke-gpt-image-edit"
             .parse::<InvocationId>()
             .expect("valid invocation fixture"),
-        decision: DecisionReference {
-            decision_id: "decision-gpt-image".to_owned(),
-            authorized_by: "broker".parse().expect("valid principal fixture"),
-            policy_digest: "a".repeat(64),
-        },
         outcome: InvocationOutcome::Failed,
         exit_status: None,
         error: Some("provider-failure".to_owned()),
@@ -2450,7 +2444,6 @@ fn failed_with_detail() -> InvocationResult {
             "upstream-rejected",
             "the image route refused the request with HTTP 400 (moderation_blocked)",
         )),
-        evidence: Vec::new(),
         usage: None,
     }
 }

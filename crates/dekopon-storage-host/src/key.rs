@@ -13,8 +13,6 @@ pub(crate) fn logical_path_token(base: &str, generation: &str, name: &str) -> St
 }
 pub(crate) const DOMAIN_GENERATION: &str = "generation-token-v1";
 pub(crate) const DOMAIN_AUDIT_SCOPE: &str = "audit-scope-commitment-v1";
-pub(crate) const DOMAIN_DECISION_EVIDENCE: &str = "storage-decision-evidence-v1";
-pub(crate) const DOMAIN_OPERATION_EVIDENCE: &str = "storage-operation-evidence-v1";
 
 pub(crate) fn digest(domain: &str, fields: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -78,8 +76,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        DOMAIN_AUDIT_SCOPE, DOMAIN_DECISION_EVIDENCE, DOMAIN_GENERATION, DOMAIN_LOGICAL_PATH,
-        DOMAIN_NAMESPACE_PATH, DOMAIN_OPERATION_EVIDENCE, token,
+        DOMAIN_AUDIT_SCOPE, DOMAIN_GENERATION, DOMAIN_LOGICAL_PATH, DOMAIN_NAMESPACE_PATH, token,
     };
 
     #[test]
@@ -90,8 +87,6 @@ mod tests {
             DOMAIN_LOGICAL_PATH,
             DOMAIN_GENERATION,
             DOMAIN_AUDIT_SCOPE,
-            DOMAIN_DECISION_EVIDENCE,
-            DOMAIN_OPERATION_EVIDENCE,
         ]
         .map(|domain| token(domain, &fields));
         assert_eq!(tokens.iter().collect::<BTreeSet<_>>().len(), tokens.len());

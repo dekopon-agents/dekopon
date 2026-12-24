@@ -79,10 +79,7 @@ pub use workspace::{
     WorkspaceError, WorkspaceFile, WorkspaceSession,
 };
 
-use key::{
-    DOMAIN_AUDIT_SCOPE, DOMAIN_DECISION_EVIDENCE, DOMAIN_NAMESPACE_PATH, commitment, random_bytes,
-    token,
-};
+use key::{DOMAIN_AUDIT_SCOPE, DOMAIN_NAMESPACE_PATH, commitment, random_bytes, token};
 use layout::{Layout, scan_root_usage, scan_usage, usage_with_directory_entry};
 use namespace::{Namespace, NamespacePlan, Reset, deadline_after};
 use quota::QuotaLedger;
@@ -134,7 +131,6 @@ pub struct StorageEvidence {
     pub quota_denials: u64,
     pub read_bytes: u64,
     pub write_bytes: u64,
-    pub evidence_commitment: String,
 }
 
 pub struct StorageGrantRequest {
@@ -319,14 +315,6 @@ impl StorageGrantPreparation {
         &self.base_token
     }
 
-    #[must_use]
-    pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
-        commitment(
-            DOMAIN_DECISION_EVIDENCE,
-            &[self.base_token.as_bytes(), label.as_bytes(), bytes],
-        )
-    }
-
     pub fn materialize(self) -> Result<StorageGrant, StorageHostError> {
         self.host.materialize_grant(self.request, self.base_token)
     }
@@ -349,19 +337,11 @@ enum GrantTarget {
     Namespace(Namespace),
     Pool {
         pool: Arc<Pool>,
-        base_token: String,
         scope_commitment: String,
     },
 }
 
 impl GrantTarget {
-    fn base_token(&self) -> &str {
-        match self {
-            Self::Namespace(namespace) => &namespace.base_token,
-            Self::Pool { base_token, .. } => base_token,
-        }
-    }
-
     fn scope_commitment(&self) -> &str {
         match self {
             Self::Namespace(namespace) => &namespace.scope_commitment,
@@ -410,13 +390,6 @@ impl StorageGrant {
     #[must_use]
     pub fn scope_commitment(&self) -> StorageScopeCommitment {
         StorageScopeCommitment(self.target.scope_commitment().to_owned())
-    }
-    #[must_use]
-    pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
-        commitment(
-            DOMAIN_DECISION_EVIDENCE,
-            &[self.target.base_token().as_bytes(), label.as_bytes(), bytes],
-        )
     }
 }
 
@@ -488,14 +461,6 @@ impl StorageHost {
         })
     }
 
-    #[must_use]
-    pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
-        commitment(
-            DOMAIN_DECISION_EVIDENCE,
-            &[b"denied-storage", label.as_bytes(), bytes],
-        )
-    }
-
     pub fn prepare_grant(
         &self,
         request: StorageGrantRequest,
@@ -540,7 +505,7 @@ impl StorageHost {
     ) -> Result<StorageGrant, StorageHostError> {
         debug_assert_eq!(base, namespace_token(&request.scope_values()));
         if request.interface == StorageInterface::Workspace {
-            return self.materialize_pool(request, base);
+            return self.materialize_pool(request);
         }
         // One deadline covers all of a grant's waits; per-wait timeouts would let the k-th
         // contender behind the lease wait k times as long.
@@ -670,7 +635,6 @@ impl StorageHost {
     fn materialize_pool(
         &self,
         request: StorageGrantRequest,
-        base: String,
     ) -> Result<StorageGrant, StorageHostError> {
         let pool = self.inner.workspace.pool(&request.pool_identity())?;
         let values = request.scope_values();
@@ -686,7 +650,6 @@ impl StorageHost {
             scope_kind: request.scope,
             target: GrantTarget::Pool {
                 pool,
-                base_token: base,
                 scope_commitment: commitment(DOMAIN_AUDIT_SCOPE, &fields),
             },
             limits: self.inner.limits.clone(),
@@ -711,17 +674,13 @@ impl StorageHost {
         if grant.host_id != self.inner.id {
             return Err(StorageHostError::GrantHostMismatch);
         }
-        let GrantTarget::Pool {
-            pool, base_token, ..
-        } = grant.target
-        else {
+        let GrantTarget::Pool { pool, .. } = grant.target else {
             return Err(StorageHostError::InvalidArgument);
         };
         Ok(WorkspaceSession::begin(
             pool,
             grant.invocation,
             grant.access,
-            base_token,
             grant.limits,
         ))
     }

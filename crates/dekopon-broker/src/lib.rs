@@ -72,8 +72,8 @@ pub use dekopon_broker_protocol::{
     DeliveryIdentity, InvocationRequest, RouteKind, Trigger,
 };
 use dekopon_capability::{
-    AuthorizationError, ChatSlot, ChatSlotValues, ContinuityPolicy, DecisionReference, EffectKind,
-    Evidence, ExecutionConstraints, HttpConstraints, HttpConstraintsError, InvocationOutcome,
+    AuthorizationError, ChatSlot, ChatSlotValues, ContinuityPolicy, EffectKind,
+    ExecutionConstraints, HttpConstraints, HttpConstraintsError, InvocationOutcome,
     InvocationResult, ProposedInvocation, SecretUseGrant, StorageAccess, StorageConstraints,
     StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
 };
@@ -81,7 +81,7 @@ use dekopon_concurrency::offload;
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
     ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
-    SecretUseProposal, Subject, SubjectKind, SubjectScope, TraceId,
+    SecretUseProposal, Subject, SubjectKind, SubjectScope,
 };
 pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
 use dekopon_policy::{
@@ -102,10 +102,6 @@ use tracing::Instrument as _;
 const MAX_POLICY_SCOPE_ENTRIES: usize = 64;
 const POLICY_STACK_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SECRET_BINDINGS: usize = 1024;
-const EVIDENCE_HASH_DOMAIN: &[u8] = b"dekopon-evidence-v1\0";
-const POLICY_EVIDENCE_MEDIA_TYPE: &str = "application/vnd.dekopon.policy-decision+json";
-const HTTP_EVIDENCE_MEDIA_TYPE: &str = "application/vnd.dekopon.http-evidence+json";
-const STORAGE_EVIDENCE_MEDIA_TYPE: &str = "application/vnd.dekopon.storage-evidence+json";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -1563,12 +1559,6 @@ impl Broker {
         self
     }
 
-    fn capability_uses_storage(&self, capability: &CapabilityId) -> bool {
-        self.constraints
-            .get(capability)
-            .is_some_and(|set| set.constraints.storage.is_some())
-    }
-
     pub fn authorize_invocation(
         &self,
         context: &AuthenticatedContext,
@@ -2842,9 +2832,7 @@ impl Broker {
         let authorized = authorize.in_scope(|| {
             if let Some(refusal) = refusal {
                 authorize.record("outcome", refusal.reason);
-                return self
-                    .deny(context, &request, refusal)
-                    .map(ControlFlow::Break);
+                return ControlFlow::Break(self.deny(context, &request, refusal));
             }
             // Before the decision: a denial still records the defaulted secret it refused.
             request.secret_use = self.secret_use_or_default(
@@ -2881,9 +2869,7 @@ impl Broker {
                         }
                     }
                     authorize.record("outcome", refusal.reason);
-                    return self
-                        .deny(context, &request, refusal)
-                        .map(ControlFlow::Break);
+                    return ControlFlow::Break(self.deny(context, &request, refusal));
                 }
             };
             let bound = self.bind_secret_use(
@@ -2907,13 +2893,11 @@ impl Broker {
                         policy.target = "secret"
                     );
                 }
-                return self
-                    .deny(context, &request, refusal)
-                    .map(ControlFlow::Break);
+                return ControlFlow::Break(self.deny(context, &request, refusal));
             }
             authorize.record("outcome", "allowed");
-            Ok(ControlFlow::Continue(decision))
-        })?;
+            ControlFlow::Continue(decision)
+        });
         let decision = match authorized {
             ControlFlow::Break(denied) => return Ok(denied),
             ControlFlow::Continue(allowed) => allowed,
@@ -2953,7 +2937,7 @@ impl Broker {
         context: &AuthenticatedContext,
         request: &InvocationRequest,
         refusal: Refusal,
-    ) -> Result<InvocationResult, BrokerError> {
+    ) -> InvocationResult {
         let Refusal {
             reason,
             wire,
@@ -2972,40 +2956,6 @@ impl Broker {
         authority.github_denial = evaluation
             .as_ref()
             .and_then(|evaluation| evaluation.github_denial.clone());
-        let decision_id = format!("deny-{}", request.id);
-        let decision = self.decision_reference(&decision_id);
-        let trace = request.trace_parent.trace();
-        let material = DecisionMaterial {
-            invocation: &request.id,
-            trace,
-            principal: context.principal(),
-            actor: context.actor(),
-            via: context.via(),
-            attested_subject: context.attested_subject(),
-            capability: &request.capability,
-            secret_use: request.secret_use.as_ref(),
-            provider: None,
-            authorized_by: &self.broker_principal,
-            policy_ids: &policy_ids,
-            policy_digest: &self.policy_digest,
-            constraints: None,
-            allowed: false,
-            reason: Some(reason),
-            space: authority.space.as_ref(),
-        };
-        let storage_host = self.registry.storage_host();
-        let storage_backed =
-            storage_host.is_some() && self.capability_uses_storage(&request.capability);
-        let digest = if storage_backed {
-            let bytes = serde_json::to_vec(&material)
-                .map_err(|source| BrokerError::DecisionEvidence { source })?;
-            storage_host
-                .as_ref()
-                .expect("storage_backed proves a configured host")
-                .evidence_commitment("policy-decision", &bytes)
-        } else {
-            decision_evidence_digest("policy-decision", &material)?
-        };
         emit_audit_event(&AuditEvent::Decision {
             authority,
             invocation: request.id.clone(),
@@ -3021,7 +2971,7 @@ impl Broker {
             secret_sink: request.secret_use.as_ref().map(SecretUseProposal::sink),
             provider: None,
             authorized_by: Some(self.broker_principal.clone()),
-            decision_id: decision_id.clone(),
+            decision_id: format!("deny-{}", request.id),
             policy_ids,
             policy_error_ids: Vec::new(),
             policy_errors_present: evaluation
@@ -3034,21 +2984,14 @@ impl Broker {
             storage_scope_commitment: None,
             storage: None,
         });
-        Ok(InvocationResult {
+        InvocationResult {
             invocation: request.id.clone(),
-            decision,
             outcome: InvocationOutcome::Denied,
             exit_status: None,
             error: Some(wire.to_owned()),
             detail: detail.map(|value| *value),
-            evidence: vec![Evidence {
-                kind: "policy-decision".to_owned(),
-                digest,
-                media_type: POLICY_EVIDENCE_MEDIA_TYPE.to_owned(),
-                uri: None,
-            }],
             usage: None,
-        })
+        }
     }
 
     fn control_scope(
@@ -3165,10 +3108,8 @@ impl Broker {
         invocation: &InvocationId,
         capability: &CapabilityId,
         decision_id: &str,
-        decision: DecisionReference,
         set: &ConstraintSet,
         policy_ids: &[String],
-        policy_evidence: Evidence,
         reason: &'static str,
         detail: Option<ProviderFailureDetail>,
     ) -> InvocationResult {
@@ -3202,12 +3143,10 @@ impl Broker {
         emit_audit_event(&event);
         InvocationResult {
             invocation: invocation.clone(),
-            decision,
             outcome: InvocationOutcome::Failed,
             exit_status: None,
             error: Some(reason.to_owned()),
             detail,
-            evidence: vec![policy_evidence],
             usage: None,
         }
     }
@@ -3244,7 +3183,6 @@ impl Broker {
             .as_ref()
             .map(StorageGrantPreparation::scope_commitment);
         let decision_id = format!("allow-{}", request.id);
-        let decision = self.decision_reference(&decision_id);
         let invocation_id = request.id.clone();
         let trace = request.trace_parent.trace();
         let capability = request.capability.clone();
@@ -3341,61 +3279,10 @@ impl Broker {
                 verdict
             }) as dekopon_broker_host::RequestAuthorizer
         });
-        let (authorized, digest) =
-            tracing::info_span!("broker.decision_evidence").in_scope(|| {
-                let authorized = self
-                    .gate
-                    .authorize(
-                        proposal,
-                        set.provider.clone(),
-                        decision_id.clone(),
-                        self.broker_principal.clone(),
-                        self.policy_hex_digest().to_owned(),
-                        set.constraints.clone(),
-                    )
-                    .map_err(|source| BrokerError::Authorization { source })?;
-                let digest = if authority.space.is_some() {
-                    let material = DecisionMaterial {
-                        invocation: &invocation_id,
-                        trace,
-                        principal: context.principal(),
-                        actor: context.actor(),
-                        via: context.via(),
-                        attested_subject: context.attested_subject(),
-                        capability: &capability,
-                        secret_use: authorized.proposal().secret_use.as_ref(),
-                        provider: Some(&set.provider),
-                        authorized_by: &self.broker_principal,
-                        policy_ids: &policy_ids,
-                        policy_digest: &self.policy_digest,
-                        constraints: Some(&set.constraints),
-                        allowed: true,
-                        reason: None,
-                        space: authority.space.as_ref(),
-                    };
-                    let material = (&authorized, material);
-                    if let Some(preparation) = storage_preparation.as_ref() {
-                        let bytes = serde_json::to_vec(&material)
-                            .map_err(|source| BrokerError::DecisionEvidence { source })?;
-                        preparation.evidence_commitment("policy-decision", &bytes)
-                    } else {
-                        decision_evidence_digest("policy-decision", &material)?
-                    }
-                } else if let Some(preparation) = storage_preparation.as_ref() {
-                    let bytes = serde_json::to_vec(&authorized)
-                        .map_err(|source| BrokerError::DecisionEvidence { source })?;
-                    preparation.evidence_commitment("authorized-invocation", &bytes)
-                } else {
-                    decision_evidence_digest("authorized-invocation", &authorized)?
-                };
-                Ok::<_, BrokerError>((authorized, digest))
-            })?;
-        let policy_evidence = Evidence {
-            kind: "policy-decision".to_owned(),
-            digest,
-            media_type: POLICY_EVIDENCE_MEDIA_TYPE.to_owned(),
-            uri: None,
-        };
+        let authorized = self
+            .gate
+            .authorize(proposal, set.provider.clone(), set.constraints.clone())
+            .map_err(|source| BrokerError::Authorization { source })?;
 
         emit_audit_event(&AuditEvent::Decision {
             authority,
@@ -3438,10 +3325,8 @@ impl Broker {
                     &invocation_id,
                     &capability,
                     &decision_id,
-                    decision,
                     &set,
                     &egress.decision.determining_policy_ids,
-                    policy_evidence,
                     egress.denial(),
                     Some(ProviderFailureDetail::new(
                         egress.denial(),
@@ -3544,10 +3429,8 @@ impl Broker {
                     &invocation_id,
                     &capability,
                     &decision_id,
-                    decision,
                     &set,
                     &policy_ids,
-                    policy_evidence,
                     code,
                     detail,
                 ));
@@ -3577,23 +3460,6 @@ impl Broker {
         let (result, audit_event) = match invocation {
             Ok(output) => {
                 *outputs = output.assets;
-                let mut evidence = vec![policy_evidence];
-                if let Some(storage) = &output.storage {
-                    evidence.push(Evidence {
-                        kind: "storage".to_owned(),
-                        digest: storage.evidence_commitment.clone(),
-                        media_type: STORAGE_EVIDENCE_MEDIA_TYPE.to_owned(),
-                        uri: None,
-                    });
-                }
-                if !output.http_calls.is_empty() {
-                    evidence.push(Evidence {
-                        kind: "http-calls".to_owned(),
-                        digest: http_calls_digest(&output.http_calls),
-                        media_type: HTTP_EVIDENCE_MEDIA_TYPE.to_owned(),
-                        uri: None,
-                    });
-                }
                 let event = execution_event(
                     context,
                     &invocation_id,
@@ -3616,13 +3482,11 @@ impl Broker {
                 (
                     InvocationResult {
                         invocation: invocation_id.clone(),
-                        decision: decision.clone(),
                         outcome: InvocationOutcome::Succeeded,
                         exit_status: None,
                         error: None,
                         detail: (!output.stderr.is_empty())
                             .then(|| ProviderFailureDetail::new("provider-stderr", &output.stderr)),
-                        evidence,
                         usage: output.usage,
                     },
                     event,
@@ -3652,23 +3516,6 @@ impl Broker {
                         provider_failure_detail(&failure.error),
                     )
                 };
-                let mut evidence = vec![policy_evidence];
-                if let Some(storage) = &failure.storage {
-                    evidence.push(Evidence {
-                        kind: "storage".to_owned(),
-                        digest: storage.evidence_commitment.clone(),
-                        media_type: STORAGE_EVIDENCE_MEDIA_TYPE.to_owned(),
-                        uri: None,
-                    });
-                }
-                if !failure.http_calls.is_empty() {
-                    evidence.push(Evidence {
-                        kind: "http-calls".to_owned(),
-                        digest: http_calls_digest(&failure.http_calls),
-                        media_type: HTTP_EVIDENCE_MEDIA_TYPE.to_owned(),
-                        uri: None,
-                    });
-                }
                 let event = execution_event(
                     context,
                     &invocation_id,
@@ -3691,12 +3538,10 @@ impl Broker {
                 (
                     InvocationResult {
                         invocation: invocation_id.clone(),
-                        decision,
                         outcome,
                         exit_status: provider_exit_status(&failure.error),
                         error: Some(invocation_error(&failure.error)),
                         detail,
-                        evidence,
                         usage: failure.usage,
                     },
                     event,
@@ -3719,20 +3564,6 @@ impl Broker {
 
         emit_audit_event(&audit_event);
         Ok(result)
-    }
-
-    fn policy_hex_digest(&self) -> &str {
-        self.policy_digest
-            .strip_prefix("sha256:")
-            .unwrap_or(&self.policy_digest)
-    }
-
-    fn decision_reference(&self, decision_id: &str) -> DecisionReference {
-        DecisionReference {
-            decision_id: decision_id.to_owned(),
-            authorized_by: self.broker_principal.clone(),
-            policy_digest: self.policy_hex_digest().to_owned(),
-        }
     }
 }
 
@@ -4678,54 +4509,6 @@ fn provider_exit_status(error: &BrokerHostError) -> Option<std::num::NonZeroU8> 
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DecisionMaterial<'a> {
-    invocation: &'a InvocationId,
-    trace: TraceId,
-    principal: &'a PrincipalId,
-    actor: &'a Actor,
-    via: Option<&'a PrincipalId>,
-    attested_subject: Option<&'a Subject>,
-    capability: &'a CapabilityId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    secret_use: Option<&'a SecretUseProposal>,
-    provider: Option<&'a ProviderId>,
-    authorized_by: &'a PrincipalId,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    policy_ids: &'a [String],
-    policy_digest: &'a str,
-    constraints: Option<&'a ExecutionConstraints>,
-    allowed: bool,
-    reason: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    space: Option<&'a SpaceDecision>,
-}
-
-fn decision_evidence_digest(label: &str, value: &impl Serialize) -> Result<String, BrokerError> {
-    evidence_digest(label, value).map_err(|source| BrokerError::DecisionEvidence { source })
-}
-
-fn http_calls_digest(calls: &[HttpCallEvidence]) -> String {
-    evidence_digest("http-calls", &calls).expect("HTTP call evidence serializes")
-}
-
-fn evidence_digest(label: &str, value: &impl Serialize) -> Result<String, serde_json::Error> {
-    Ok(digest_parts(
-        EVIDENCE_HASH_DOMAIN,
-        &[label.as_bytes(), &[0], &serde_json::to_vec(value)?],
-    ))
-}
-
-fn digest_parts(domain: &[u8], parts: &[&[u8]]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(domain);
-    for part in parts {
-        hasher.update(part);
-    }
-    format!("sha256:{}", hex_bytes(&hasher.finalize()))
-}
-
 fn hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
@@ -4950,11 +4733,6 @@ pub enum BrokerError {
     Authorization {
         #[source]
         source: AuthorizationError,
-    },
-    #[error("broker could not serialize bounded decision evidence")]
-    DecisionEvidence {
-        #[source]
-        source: serde_json::Error,
     },
 }
 

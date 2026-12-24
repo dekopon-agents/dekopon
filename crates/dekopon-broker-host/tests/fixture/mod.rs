@@ -24,7 +24,7 @@ pub use dekopon_capability::{
     StorageConstraints, StorageInterface, StorageScope,
 };
 pub use dekopon_core::{
-    Actor, AgentId, CapabilityId, IdentifierError, InvocationId, PrincipalId, ProviderId, TraceId,
+    Actor, AgentId, CapabilityId, IdentifierError, InvocationId, ProviderId, TraceId,
 };
 pub use dekopon_storage_host::{StorageHost, StorageHostError, StorageLimits};
 
@@ -300,9 +300,6 @@ impl FixtureHost {
         let authorized = AuthorizationGate::new().authorize(
             proposal,
             self.provider.clone(),
-            "testkit-decision".to_owned(),
-            "testkit-broker".parse::<PrincipalId>()?,
-            "a".repeat(64),
             self.constraints(),
         )?;
 
