@@ -9,7 +9,7 @@ use crate::builtins::{BuiltinContext, CommandFailure, CommandResult};
 pub(crate) const HELP: &str = "wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
   when SCRIPT --every T --for T NOTE  Watch until ready or time runs out.
-  list                                Show pending wakes and their IDs.
+  list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake.
   every T NOTE [--script SCRIPT]      Repeat until cancelled. A check wakes on a new nonblank finding after its baseline. Leave clocks and ages out of what the script prints.
   digest SCRIPT --every T --for T NOTE  Post changed, nonempty snapshots in a mapped channel at most daily.
@@ -112,6 +112,12 @@ pub enum WatchSummary {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WakeList {
+    AllChats(Vec<WakeSummary>),
+    ThisChat(Vec<WakeSummary>),
+}
+
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum WakeRefusal {
     #[error("repeating wakes require a chat with durable journal storage")]
@@ -182,7 +188,7 @@ pub trait WakeRegistrar: Send + Sync {
         tree: &TreeContext,
     ) -> Result<WakeSummary, WakeRefusal>;
 
-    fn list(&self) -> Vec<WakeSummary>;
+    fn list(&self) -> WakeList;
 
     fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal>;
 }
@@ -303,13 +309,12 @@ impl WakeCall {
             } => registrar
                 .cancel_subscription(WakeId(id))
                 .map(|()| format!("Cancelled subscription {id}.")),
-            Self::List => Ok(match registrar.list().as_slice() {
-                [] => "No pending wakes.".to_owned(),
-                summaries => summaries
-                    .iter()
-                    .map(render)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
+            Self::List => Ok(match registrar.list() {
+                WakeList::AllChats(summaries) => render_all(&summaries),
+                WakeList::ThisChat(summaries) => format!(
+                    "{}\n\nReminders set in other chats aren't listed here.",
+                    render_all(&summaries)
+                ),
             }),
             Self::Cancel { id } => registrar
                 .cancel(WakeId(id))
@@ -351,6 +356,17 @@ pub(crate) fn wake(
         }
     };
     Ok(CommandResult::value(Value::String(text)))
+}
+
+fn render_all(summaries: &[WakeSummary]) -> String {
+    if summaries.is_empty() {
+        return "No pending wakes.".to_owned();
+    }
+    summaries
+        .iter()
+        .map(render)
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn render(summary: &WakeSummary) -> String {

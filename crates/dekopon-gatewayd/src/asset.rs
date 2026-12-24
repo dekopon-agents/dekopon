@@ -44,6 +44,9 @@ use crate::{
 
 pub(crate) const MAX_ASSETS_PER_MESSAGE: usize = 32;
 pub(crate) const VOICE_NOTE_NAME: &str = "voice note";
+pub(crate) const UNNAMED_FILE: &str = "attachment";
+
+const GIF_MIME: &str = "image/gif";
 
 pub(crate) fn platform_mime(mime: &str) -> String {
     mime.split(';')
@@ -872,6 +875,10 @@ enum Unreadable {
         kibibytes(MAX_VIEWED_IMAGE_BYTES)
     )]
     LargeImage,
+    #[error(
+        "a GIF can't be looked at while it moves. Have a command make a still of its frames, then open that"
+    )]
+    Gif,
     #[error("this agent's model cannot be shown documents")]
     DocumentsOff,
     #[error("this agent's model hears {accepted} audio, not {}", sent.map_or("this format", AudioFormat::wire))]
@@ -968,6 +975,9 @@ impl NoteLine {
             Self::Refused(Unreadable::LargeImage) => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — too large to look at (over {}); a command can take it as chat-asset:{id}{arrived}",
                 kibibytes(MAX_VIEWED_IMAGE_BYTES)
+            ),
+            Self::Refused(Unreadable::Gif) => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size}) — a GIF can't be looked at while it moves; a command can take it as chat-asset:{id}{arrived}"
             ),
             Self::Refused(Unreadable::Unsupported) => {
                 use dekopon_core::asset::AssetKind;
@@ -1163,9 +1173,17 @@ impl AssetRef {
                 let limit = byte_limit(&self.mime, self.source.as_ref());
                 match (self.encoding, self.size) {
                     // Over `limit` a command refuses it too, so only a smaller upload can help.
-                    (AssetEncoding::Identity, Some(size))
-                        if size > MAX_VIEWED_IMAGE_BYTES && size <= limit =>
+                    (AssetEncoding::Identity | AssetEncoding::Base64, Some(size))
+                        if size > limit =>
                     {
+                        Ok(())
+                    }
+                    (AssetEncoding::Identity | AssetEncoding::Base64, _)
+                        if self.mime == GIF_MIME =>
+                    {
+                        Err(Unreadable::Gif)
+                    }
+                    (AssetEncoding::Identity, Some(size)) if size > MAX_VIEWED_IMAGE_BYTES => {
                         Err(Unreadable::LargeImage)
                     }
                     (AssetEncoding::Identity | AssetEncoding::Base64, _) => Ok(()),
@@ -2332,6 +2350,7 @@ pub(crate) enum NotReadable {
     Revoked,
     NotResident,
     LargeImage,
+    Gif,
 }
 
 impl NotReadable {
@@ -2340,6 +2359,7 @@ impl NotReadable {
             Self::Revoked => "revoked",
             Self::NotResident => "not-resident",
             Self::LargeImage => "large-image",
+            Self::Gif => "gif",
         }
     }
 }
@@ -2357,11 +2377,26 @@ impl Read for SummaryReader {
     }
 }
 
+fn check_readable(
+    kind: dekopon_core::asset::AssetKind,
+    mime: &str,
+    bytes: usize,
+) -> Result<(), NotReadable> {
+    use dekopon_core::asset::AssetKind;
+    match kind {
+        AssetKind::Image if mime == GIF_MIME => Err(NotReadable::Gif),
+        AssetKind::Image if bytes as u64 > MAX_VIEWED_IMAGE_BYTES => Err(NotReadable::LargeImage),
+        AssetKind::Image | AssetKind::TextDocument | AssetKind::BinaryDocument => Ok(()),
+        AssetKind::Audio | AssetKind::Video | AssetKind::Other => Err(NotReadable::NotResident),
+    }
+}
+
 impl AssetStore {
-    pub(crate) fn is_resident(
+    pub(crate) fn is_readable(
         &self,
         access: &AssetAccess,
         number: dekopon_core::AssetNumber,
+        kind: dekopon_core::asset::AssetKind,
     ) -> bool {
         access
             .with_active(|key| {
@@ -2376,7 +2411,12 @@ impl AssetStore {
                     Some(Row {
                         asset,
                         state: Attachment::Resident(digest),
-                    }) => retention.is_bound(key, asset, digest),
+                    }) => {
+                        retention.is_bound(key, asset, digest)
+                            && retention.resident_len(digest).is_some_and(|bytes| {
+                                check_readable(kind, &asset.mime, bytes).is_ok()
+                            })
+                    }
                     Some(Row {
                         state:
                             Attachment::Registered
@@ -2424,10 +2464,8 @@ impl AssetStore {
             })
             .ok_or(NotReadable::Revoked)?
             .ok_or(NotReadable::NotResident)?;
+        check_readable(kind, &mime, blob.len())?;
         match kind {
-            AssetKind::Image if blob.len() as u64 > MAX_VIEWED_IMAGE_BYTES => {
-                Err(NotReadable::LargeImage)
-            }
             AssetKind::Image => Ok(SummaryInput::Image { mime, blob }),
             AssetKind::BinaryDocument => Ok(SummaryInput::Binary { mime, blob }),
             AssetKind::TextDocument => {
@@ -2866,7 +2904,7 @@ pub(crate) fn signature_mime(prefix: &[u8]) -> Option<&'static str> {
     } else if prefix.starts_with(b"\xff\xd8\xff") {
         Some("image/jpeg")
     } else if prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a") {
-        Some("image/gif")
+        Some(GIF_MIME)
     } else if prefix.starts_with(b"RIFF") && prefix.get(8..12) == Some(b"WEBP") {
         Some("image/webp")
     } else if prefix.starts_with(b"%PDF-") {
@@ -3110,6 +3148,7 @@ pub(crate) mod retention_tests {
                 assert_eq!(
                     native,
                     match kind {
+                        Image if *mime == GIF_MIME => 0,
                         Image | BinaryDocument => 1,
                         TextDocument | Audio | Video | Other => 0,
                     },

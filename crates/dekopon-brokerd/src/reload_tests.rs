@@ -4,7 +4,7 @@ use dekopon_core::TaskOutcome;
 use tokio::{sync::oneshot, task::JoinSet};
 
 use crate::{
-    BrokerdError, ShutdownDeadline,
+    BrokerdError, ShutdownDeadline, lock_watch,
     self_reload::{self, BrokerStop},
     tests::{ManagedBroker, stopped_within},
 };
@@ -22,6 +22,7 @@ where
         broker.config(),
         shutdown,
         ShutdownDeadline::default(),
+        lock_watch::POLL,
         |_, _| Some(task),
     ))
 }
@@ -78,6 +79,7 @@ async fn a_reload_panic_outranks_a_drain_that_outlives_the_grace() {
         broker.config(),
         std::future::pending(),
         deadline.clone(),
+        lock_watch::POLL,
         |_, _| {
             Some(async move {
                 drop(panic_now.await);
@@ -144,6 +146,7 @@ async fn a_reload_panic_that_races_shutdown_outranks_a_drain_that_outlives_the_g
             drop(panicked.await);
         },
         deadline,
+        lock_watch::POLL,
         |_, _| {
             Some(async move {
                 panicking.send(()).expect("shutdown is waiting");

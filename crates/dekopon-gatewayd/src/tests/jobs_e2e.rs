@@ -99,6 +99,7 @@ async fn parked_nested_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame,
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         observed,
         server,
@@ -2298,9 +2299,6 @@ pub(super) fn attested(
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::PrepareGeneration { .. }
-            | BrokerRequest::CommitGeneration { .. }
-            | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => {}
         }
     }

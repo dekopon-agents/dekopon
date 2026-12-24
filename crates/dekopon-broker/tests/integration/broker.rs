@@ -514,9 +514,6 @@ async fn policy_authorizes_and_audits_no_payloads() {
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Succeeded
     );
-    assert_eq!(result.result.decision.decision_id, "allow-invoke-once");
-    assert_eq!(result.result.decision.policy_digest.len(), 64);
-    assert_eq!(result.result.evidence.len(), 1);
 
     let records = audit_records(&capture, ("invocation.id", "invoke-once"));
     assert_eq!(records.len(), 2);
@@ -578,7 +575,6 @@ async fn unmatched_identity_is_denied_before_provider_execution() {
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Denied
     );
-    assert_eq!(result.result.decision.decision_id, "deny-invoke-denied");
     assert_eq!(result.result.error.as_deref(), Some("policy-denied"));
     let records = audit_records(&capture, ("invocation.id", "invoke-denied"));
     assert_eq!(records.len(), 1);
@@ -1585,23 +1581,21 @@ async fn http_audit_contains_only_sanitized_call_metadata() {
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Succeeded
     );
-    assert_eq!(result.result.evidence.len(), 2);
-    assert!(
-        result
-            .result
-            .evidence
-            .iter()
-            .any(|item| item.kind == "http-calls")
-    );
     let wire = server.request();
     assert!(wire.ends_with(b"\r\n\r\nbody-secret"));
     server.join();
 
     let records = audit_records(&audit, ("invocation.id", "invoke-http"));
     assert_eq!(records.len(), 3);
+    assert_eq!(records[2].field("audit.event"), Some("broker.execution"));
+    let calls: serde_json::Value =
+        serde_json::from_str(records[2].field("http.calls").expect("http calls"))
+            .expect("http calls are JSON");
+    assert_eq!(calls.as_array().map(Vec::len), Some(1));
+    assert_eq!(calls[0]["method"], "POST");
+    assert_eq!(calls[0]["authority"], authority);
+    assert_eq!(calls[0]["status"], 200);
     let serialized = format!("{records:?}");
-    assert!(serialized.contains(&authority));
-    assert!(serialized.contains("POST"));
     for secret in [
         "private-path",
         "query-secret",
@@ -1887,14 +1881,6 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
                     "protocol: HTTP transport failed\n"
                 )),
                 "a typed provider failure carries the provider's own code and message on the wire"
-            );
-            assert!(
-                result
-                    .result
-                    .evidence
-                    .iter()
-                    .any(|evidence| evidence.kind == "http-calls"),
-                "a failure that dispatched HTTP must return http-call evidence"
             );
             assert_eq!(records.len(), 3);
             let execution = &records[2];
@@ -3401,6 +3387,7 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
             Some(&grant),
             &real.bound_to("console-real-record".parse().expect("id")),
             turn,
+            Default::default(),
         )
         .await
         .expect("record refusal accounted");
@@ -3412,6 +3399,7 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
             Some(&grant),
             &unknown.bound_to("console-real-record".parse().expect("id")),
             unmapped_turn,
+            Default::default(),
         )
         .await
         .expect("unmapped record denial is accounted");
@@ -3710,10 +3698,9 @@ async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
     )
     .await
     .expect("the allowed invocation is accounted");
-    assert_eq!(result.result.decision.decision_id, "allow-invoke-explained");
     assert_eq!(
-        result.result.decision.policy_digest,
-        digest["sha256:".len()..]
+        result.result.outcome,
+        dekopon_capability::InvocationOutcome::Succeeded
     );
     let result = invoke_as(
         &broker,
@@ -3728,12 +3715,8 @@ async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
     .await
     .expect("the denial is accounted");
     assert_eq!(
-        result.result.decision.decision_id,
-        "deny-invoke-unexplained"
-    );
-    assert_eq!(
-        result.result.decision.policy_digest,
-        digest["sha256:".len()..]
+        result.result.outcome,
+        dekopon_capability::InvocationOutcome::Denied
     );
 
     let explained = audit_records(&audit, ("invocation.id", "invoke-explained"));

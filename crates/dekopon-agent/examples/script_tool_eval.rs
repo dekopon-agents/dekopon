@@ -883,7 +883,9 @@ fn session<I: CapabilityInvoker + Send + 'static>(
     let job = {
         let _entered = runtime.enter();
         offload(move || {
-            let inputs = SessionInputs::new(&instruction, limits).with_system(Some(&system));
+            let inputs = SessionInputs::new(&instruction, limits)
+                .with_system(Some(&system))
+                .without_closing_answer();
             let (result, _captured) = run_prompt_session(&model, &shell, inputs, &history);
             (result, model, shell)
         })

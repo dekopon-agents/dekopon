@@ -20,14 +20,14 @@ pub(crate) fn catalog_root() -> tempfile::TempDir {
     root
 }
 
-pub(crate) async fn reconcile_to_prepare(
+pub(crate) async fn reconcile_to_observe(
     gateway: &mut crate::gateway::Gateway,
     broker: &mut dekopon_test_support::BrokerFixture,
 ) {
     gateway.reconcile().await;
     assert!(matches!(
         broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
+        BrokerRequest::ObserveGeneration
     ));
 }
 
@@ -67,4 +67,30 @@ pub(crate) async fn gateway_sources(config: &crate::ResolvedConfig) -> config::G
         .await
         .unwrap(),
     }
+}
+
+pub(crate) async fn broker_polled(
+    client: &dekopon_broker_protocol::BrokerClient,
+    reached: impl Fn(&dekopon_broker_protocol::Generation) -> bool,
+) -> dekopon_broker_protocol::Generation {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let observed = client.observe_generation().await.unwrap();
+            if reached(&observed) {
+                return observed;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the broker applies its own edit")
+}
+
+// A serving broker polls while a test edits, so a file appears whole or not at all.
+pub(crate) fn publish_file(path: &Path, bytes: &[u8]) {
+    let name = path.file_name().unwrap().to_string_lossy();
+    let staged = path.with_file_name(format!(".{name}.staged"));
+    fs::write(&staged, bytes).unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(staged, path).unwrap();
 }

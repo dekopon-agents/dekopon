@@ -13,7 +13,7 @@ use dekopon_config::Skill;
 use dekopon_model::error::InferenceError;
 use dekopon_model::model::{
     AudioFormat, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool, ModelToolCall,
-    assistant_message,
+    Spending, assistant_message,
 };
 use dekopon_model::{ModelText, TurnEvent, transcript::TranscriptSegments};
 use dekopon_model_token_governor::ModelUsage;
@@ -35,10 +35,13 @@ use crate::{
 };
 
 mod history;
+mod limit;
 mod notice;
 use crate::memory::{Outcome as RecordedOutcome, RecordBuilder};
 pub use dekopon_shell::Question;
 use dekopon_shell::Questions;
+use limit::{AtLimit, Closing};
+pub use limit::{Limit, line_under};
 pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource, ThreadReader};
 
 pub use crate::memory::{CapturedTurn, Item};
@@ -207,6 +210,8 @@ pub trait ArrivalSource: Send + Sync {
 
     fn seal_or_take(&self) -> Handoff;
 
+    fn begin_last_call(&self);
+
     fn seal(&self) -> Seal;
 }
 
@@ -280,6 +285,13 @@ impl<'a> MailboxLease<'a> {
         }
     }
 
+    fn begin_last_call(&self) {
+        match self.mailbox {
+            Mailbox::Open(mailbox) => mailbox.begin_last_call(),
+            Mailbox::Absent | Mailbox::Closed(_) => {}
+        }
+    }
+
     fn seal(&mut self) -> Seal {
         match self.mailbox {
             Mailbox::Open(mailbox) => {
@@ -337,6 +349,7 @@ pub enum ReplyDisposition {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PromptOutcome {
     pub answer: String,
+    pub limit: Option<Limit>,
     pub disposition: ReplyDisposition,
     pub model_turns: u32,
     pub script_calls: u32,
@@ -491,6 +504,7 @@ pub struct SessionInputs<'a> {
     progress: Option<Arc<dyn ProgressSink>>,
     reply_mode: ReplyMode<'a>,
     decline_offer: DeclineOffer,
+    at_limit: AtLimit,
     skills: &'a [Skill],
     progress_notes: bool,
     capture_cap: usize,
@@ -529,6 +543,7 @@ impl<'a> SessionInputs<'a> {
             progress: None,
             reply_mode: ReplyMode::Required,
             decline_offer: DeclineOffer::OptionalTurns,
+            at_limit: AtLimit::Answer,
             skills: &[],
             progress_notes: false,
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
@@ -697,6 +712,12 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
+    pub const fn without_closing_answer(mut self) -> Self {
+        self.at_limit = AtLimit::Stop;
+        self
+    }
+
+    #[must_use]
     pub const fn with_decline_offer(mut self, offer: DeclineOffer) -> Self {
         self.decline_offer = offer;
         self
@@ -718,6 +739,7 @@ struct SessionExtensions<'a> {
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode<'a>,
     decline_offer: DeclineOffer,
+    at_limit: AtLimit,
     skills: &'a [Skill],
     progress_notes: bool,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
@@ -753,6 +775,7 @@ where
         progress,
         reply_mode,
         decline_offer,
+        at_limit,
         skills,
         progress_notes,
         capture_cap,
@@ -850,6 +873,7 @@ where
             progress,
             reply_mode,
             decline_offer,
+            at_limit,
             skills,
             progress_notes,
         },
@@ -885,7 +909,7 @@ fn report_end(
     let Some(sink) = progress else {
         return;
     };
-    if let PromptError::Model(InferenceError::OverBudget(_)) = error {
+    if let PromptError::Model(InferenceError::OverBudget(_)) | PromptError::OutOfTokens(_) = error {
         return;
     }
     sink.emit(match FailureClass::of(error) {
@@ -952,6 +976,7 @@ where
         progress,
         reply_mode,
         decline_offer,
+        at_limit,
         skills,
         progress_notes,
         memory_tools,
@@ -1023,15 +1048,37 @@ where
 
     let mut models = Vec::new();
     let mut completed_turns = 0;
+    let ran = |removals: u32| {
+        runtime
+            .capability_calls_used()
+            .saturating_sub(calls_before)
+            .saturating_add(removals)
+    };
+    let closing_options = options.clone().with_spending(Spending::PastLimit);
+    let mut closing: Option<Closing> = None;
+    let mut reached: Option<Closing> = None;
     loop {
-        if completed_turns == limits.max_steps {
-            return Err(PromptError::MaxSteps {
+        if closing.is_none() && reached.is_none() && completed_turns == limits.max_steps {
+            reached = Some(Closing::at(Limit::Steps {
                 maximum: limits.max_steps,
-            });
+            }));
+        }
+        if let Some(now) = reached.take() {
+            match at_limit {
+                AtLimit::Stop => return Err(now.unanswered),
+                AtLimit::Answer => {}
+            }
+            lease.begin_last_call();
+            let may_decline = decline_offered && reply_mode.permits_decline(ran(removals));
+            messages.push(ModelMessage::user(now.limit.closing_note(may_decline)));
+            closing = Some(now);
         }
         let model_turns = completed_turns + 1;
         check_cancelled(cancellation)?;
-        lease.take(&mut messages, record, progress, model_turns);
+        // What arrives now runs as its own turn, because this one can no longer act on it.
+        if closing.is_none() {
+            lease.take(&mut messages, record, progress, model_turns);
+        }
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,
@@ -1043,7 +1090,7 @@ where
         emit(
             progress,
             ProgressEvent::ModelTurn {
-                turn: model_turns,
+                turn: model_turns.min(limits.max_steps),
                 of: limits.max_steps,
             },
         );
@@ -1059,7 +1106,16 @@ where
         }
         let completion = {
             let mut on_event = |event| stream.observe(event);
-            model.complete(&request_messages, &model_tools, options, &mut on_event)
+            model.complete(
+                &request_messages,
+                &model_tools,
+                if closing.is_some() {
+                    &closing_options
+                } else {
+                    options
+                },
+                &mut on_event,
+            )
         };
         drop(asset_request);
         let prepared: Vec<ModelMessage> = request_messages
@@ -1106,11 +1162,12 @@ where
         }
         transcribed = prepared;
         stream.record_on(&model_span);
-        let turn = match completion {
+        let mut turn = match completion {
             Ok(turn) => turn,
             Err(InferenceError::Cancelled) => {
-                let steered =
-                    lease.is_open() && !cancellation.is_some_and(CancellationProbe::is_cancelled);
+                let steered = closing.is_none()
+                    && lease.is_open()
+                    && !cancellation.is_some_and(CancellationProbe::is_cancelled);
                 tracing::info!(
                     target: "dekopon_agent::audit",
                     {
@@ -1162,7 +1219,14 @@ where
                     },
                     "accounting.model.turn"
                 );
-                return Err(InferenceError::OverBudget(refusal).into());
+                if completed_turns == 0 {
+                    return Err(InferenceError::OverBudget(refusal).into());
+                }
+                if let Some(closing) = closing {
+                    return Err(closing.unanswered);
+                }
+                reached = Some(Closing::at(Limit::Tokens(refusal)));
+                continue;
             }
             Err(error) => {
                 dekopon_core::error_event!(
@@ -1181,7 +1245,7 @@ where
                     },
                     "accounting.model.turn"
                 );
-                return Err(error.into());
+                return Err(closing.map_or_else(|| error.into(), |closing| closing.unanswered));
             }
         };
         completed_turns = model_turns;
@@ -1225,6 +1289,34 @@ where
             },
             "agent.model.answer"
         );
+        if closing.is_some() {
+            let may_decline = decline_offered && reply_mode.permits_decline(ran(removals));
+            turn.tool_calls.retain(|call| {
+                let refused = if call.function.name != DECLINE_REPLY_TOOL_NAME {
+                    "turn-closing"
+                } else if call.id.as_str().trim().is_empty() {
+                    PromptError::EmptyToolCallId.telemetry_kind()
+                } else {
+                    match decline_reply_argument(&call.function.name, &call.function.arguments) {
+                        Ok(()) if may_decline => return true,
+                        Ok(()) => "turn-closing",
+                        Err(error) => error.telemetry_kind(),
+                    }
+                };
+                tracing::info!(
+                    target: "dekopon_agent::audit",
+                    {
+                        audit.event = "agent.tool.rejected",
+                        model.turn = model_turns,
+                        gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
+                        error.type = refused,
+                        rejection.fed_back = false,
+                    },
+                    "agent.tool.rejected"
+                );
+                false
+            });
+        }
         let requested = u32::try_from(turn.tool_calls.len()).unwrap_or(u32::MAX);
         tool_calls = tool_calls.saturating_add(requested);
         emit(
@@ -1289,10 +1381,7 @@ where
                 rejections.answer(&mut messages, record, &turn.tool_calls, rejection)?;
                 continue;
             }
-            let capability_invocations = runtime.capability_calls_used();
-            let ran = capability_invocations
-                .saturating_sub(calls_before)
-                .saturating_add(removals);
+            let ran = ran(removals);
             if reply_mode.permits_decline(ran) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {
@@ -1319,10 +1408,11 @@ where
                 );
                 return Ok(PromptOutcome {
                     answer: String::new(),
+                    limit: None,
                     disposition: ReplyDisposition::Suppress,
                     model_turns,
                     script_calls,
-                    capability_invocations,
+                    capability_invocations: runtime.capability_calls_used(),
                     suggestions,
                 });
             }
@@ -1330,7 +1420,12 @@ where
             // Once a capability has run or memory was removed, the model cannot decline silently,
             // since silence could conceal that effect.
             if model_turns == limits.max_steps && ran > 0 {
-                return Err(PromptError::UnreportedCapabilityWork);
+                reached = Some(Closing {
+                    limit: Limit::Steps {
+                        maximum: limits.max_steps,
+                    },
+                    unanswered: PromptError::UnreportedCapabilityWork,
+                });
             }
             rejected_turns = 0;
             for call in &turn.tool_calls {
@@ -1531,7 +1626,7 @@ where
         if turn.tool_calls.is_empty() || asked.is_some() {
             rejected_turns = 0;
             check_cancelled(cancellation)?;
-            let seal = if model_turns < limits.max_steps {
+            let seal = if closing.is_none() && model_turns < limits.max_steps {
                 let seal = lease.seal_or_take(&mut messages, record, progress, model_turns);
                 let Some(seal) = seal else {
                     drop(questions.and_then(Questions::take));
@@ -1548,14 +1643,22 @@ where
             let answer = if let Some(text) = asked {
                 text
             } else {
-                turn.content
+                let answer = turn
+                    .content
                     .filter(|content| !content.trim().is_empty())
                     .or_else(|| {
                         reply_assets
                             .filter(|assets| assets.has_queued())
                             .map(|_| String::new())
-                    })
-                    .ok_or(PromptError::EmptyAnswer)?
+                    });
+                match answer {
+                    Some(answer) => answer,
+                    None => {
+                        return Err(
+                            closing.map_or(PromptError::EmptyAnswer, |closing| closing.unanswered)
+                        );
+                    }
+                }
             };
             emit(
                 progress,
@@ -1569,6 +1672,7 @@ where
             );
             return Ok(PromptOutcome {
                 answer,
+                limit: closing.map(|closing| closing.limit),
                 disposition: ReplyDisposition::Send,
                 model_turns,
                 script_calls,
@@ -2547,6 +2651,8 @@ pub enum PromptError {
     UnreportedCapabilityWork,
     #[error("model returned neither tool calls nor a final answer")]
     EmptyAnswer,
+    #[error("{0}")]
+    OutOfTokens(dekopon_model_token_governor::Refusal),
     #[error("model did not produce a final answer within {maximum} turns")]
     MaxSteps { maximum: u32 },
 }
@@ -2576,6 +2682,7 @@ impl PromptError {
             Self::InvalidSuggestion { reason, .. } => reason,
             Self::UnreportedCapabilityWork => "unreported-capability-work",
             Self::EmptyAnswer => "empty-answer",
+            Self::OutOfTokens(_) => "over-budget",
             Self::MaxSteps { .. } => "max-steps",
         }
     }
@@ -2589,6 +2696,7 @@ fn tool_calls_json(tool_calls: &[ModelToolCall]) -> String {
 #[path = "prompt"]
 mod tests {
     mod chat_actions;
+    mod closing;
     mod script_files;
 
     use parking_lot::Mutex;
@@ -3155,6 +3263,8 @@ mod tests {
             }
         }
 
+        fn begin_last_call(&self) {}
+
         fn seal(&self) -> Seal {
             Seal::Sealed {
                 leftover: self.0.lock().len(),
@@ -3304,6 +3414,8 @@ mod tests {
                     Handoff::Steers(steers)
                 }
             }
+
+            fn begin_last_call(&self) {}
 
             fn seal(&self) -> Seal {
                 Seal::Sealed {
@@ -3804,7 +3916,12 @@ mod tests {
         );
         assert_eq!(
             sink.labels(),
-            vec!["model-turn 1/1", "answered 1 calls=1", "failed StepBudget",]
+            vec![
+                "model-turn 1/1",
+                "answered 1 calls=1",
+                "model-turn 1/1",
+                "failed StepBudget",
+            ]
         );
     }
 

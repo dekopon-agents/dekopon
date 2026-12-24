@@ -303,6 +303,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
                     socket_path: broker.socket().to_path_buf(),
                     server_uid: crate::current_uid(),
                     frame: FrameLimits::default(),
+                    connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
                 },
                 Arc::clone(&models),
                 4,
