@@ -793,6 +793,31 @@ impl ModelHold {
 }
 
 #[derive(Default)]
+enum Indicators {
+    #[default]
+    Transport,
+    RouteSeenOnly,
+    Off,
+}
+
+impl Indicators {
+    fn configure(&self, config: &mut Value) {
+        match self {
+            Self::Transport => return,
+            Self::RouteSeenOnly => {
+                config["routes"][0]["indicators"] =
+                    json!({"mode": "native", "reaction": {"seen": "on"}});
+            }
+            Self::Off => {}
+        }
+        config["transports"][0]
+            .as_object_mut()
+            .expect("transport")
+            .remove("indicators");
+    }
+}
+
+#[derive(Default)]
 struct Timing {
     #[cfg(feature = "fauxlack")]
     subscriptions: Option<subscriptions::Settings>,
@@ -809,15 +834,17 @@ struct Timing {
     #[cfg(feature = "fauxlack")]
     asset_grant: Option<dekopon_capability::AssetConstraints>,
     jobs: bool,
+    only_person: bool,
     spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
+    indicators: Indicators,
     fetch_host: Option<String>,
-    route_seen_only: bool,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
     keep_alive: Option<Value>,
     max_concurrent_sessions: Option<usize>,
+    token_budget: Option<u64>,
     max_duration_ms: Option<u64>,
     model_delay: Duration,
     model_hold: Option<ModelHold>,
@@ -918,7 +945,7 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
         settings.configure_broker(&mut broker_document, &mut policies);
     }
     #[cfg(feature = "fauxlack")]
-    if timing.wakes.is_some() {
+    if timing.wakes.is_some() && timing.fauxlack.is_some() {
         digests::configure_broker(
             &mut broker_document,
             &mut policies,
@@ -964,7 +991,7 @@ async fn boot_with(
     timing: &Timing,
 ) -> Fixture {
     let _already_set =
-        dekopon_shell::set_jq_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
     let uid = dekopon_brokerd::current_uid();
 
     let broker_path = directory.path().join("broker.json");
@@ -1022,6 +1049,12 @@ async fn boot_with(
     if let Some(max_concurrent) = timing.max_concurrent_sessions {
         config["sessions"]["maxConcurrent"] = json!(max_concurrent);
     }
+    if let Some(limit) = timing.token_budget {
+        config["sessions"]["durable"] = json!({"path": directory.path().join("state.sqlite")});
+        config["metering"] = json!({"budgets": {AGENT: {
+            "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
+        }}});
+    }
     if let Some(max_duration) = timing.max_duration_ms {
         config["routes"][0]["limits"]["maxDurationMs"] = json!(max_duration);
     }
@@ -1041,6 +1074,9 @@ async fn boot_with(
     #[cfg(feature = "fauxlack")]
     if let Some(rows) = &timing.wakes {
         configure_wakes(directory.path(), rows, &mut config);
+        if timing.fauxlack.is_none() {
+            config["sessions"]["wakes"]["minWatchIntervalMs"] = json!(4_000);
+        }
     }
     if let Some(keep_alive) = &timing.keep_alive {
         config["transports"][0]["indicators"]["keepAlive"] = keep_alive.clone();
@@ -1051,16 +1087,13 @@ async fn boot_with(
     if timing.spawn_provider.is_some() {
         config["routes"][0]["limits"]["maxCapabilityCalls"] = json!(16);
     }
+    if timing.only_person {
+        config["transports"][0]["allowedSubjects"] = json!([MAPPED_SUBJECT]);
+    }
     if timing.jobs {
         config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
     }
-    if timing.route_seen_only {
-        config["transports"][0]
-            .as_object_mut()
-            .expect("transport")
-            .remove("indicators");
-        config["routes"][0]["indicators"] = json!({"mode": "native", "reaction": {"seen": "on"}});
-    }
+    timing.indicators.configure(&mut config);
     write_owner_only(
         &gateway_path,
         &serde_json::to_vec(&config).expect("gateway config serializes"),
@@ -1647,7 +1680,7 @@ fn kinds(lines: &[Value]) -> Vec<String> {
                 return "progress-deleted".to_owned();
             }
             for key in [
-                "progress", "delta", "typing", "status", "reaction", "cancel",
+                "progress", "delta", "typing", "status", "reaction", "cancel", "call",
             ] {
                 if line.get(key).is_some() {
                     return key.to_owned();
@@ -1979,7 +2012,7 @@ async fn route_only_seen_reaches_the_local_steer_frame() {
         false,
         &Timing {
             model_hold: Some(hold.clone()),
-            route_seen_only: true,
+            indicators: Indicators::RouteSeenOnly,
             ..Timing::default()
         },
     )
@@ -2316,7 +2349,10 @@ async fn the_trace_carries_one_progress_record_per_event_and_no_prompt_script_or
             "a progress record carried {planted}: {progress:#?}"
         );
         assert!(
-            !lines.iter().any(|line| line.to_string().contains(planted)),
+            !lines
+                .iter()
+                .filter(|line| line["call"].is_null() || planted != PLANTED_RESULT)
+                .any(|line| line.to_string().contains(planted)),
             "a rendered line carried {planted}: {lines:?}"
         );
     }
@@ -2493,6 +2529,9 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     fixture.shutdown().await;
 }
 
+#[path = "gateway/budgets.rs"]
+mod budgets;
+
 #[path = "gateway/chat.rs"]
 mod chat;
 
@@ -2502,6 +2541,9 @@ mod env_file;
 #[cfg(feature = "fauxlack")]
 #[path = "gateway/fauxlack.rs"]
 mod fauxlack;
+
+#[path = "gateway/script_process.rs"]
+mod script_process;
 
 #[cfg(feature = "fauxlack")]
 #[path = "gateway/subscriptions.rs"]

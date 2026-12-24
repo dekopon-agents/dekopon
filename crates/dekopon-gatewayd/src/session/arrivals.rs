@@ -42,6 +42,20 @@ impl Arrival for FromParent {
     }
 }
 
+pub(crate) struct Unanswered {
+    pub(crate) who: RunsAs,
+}
+
+impl Arrival for Unanswered {
+    fn lands(&self) -> Lands {
+        Lands::NextStep(self.who.clone())
+    }
+
+    fn words(self) -> Words {
+        Words::Fact(Fact::Unanswered)
+    }
+}
+
 struct FromSubagent {
     who: RunsAs,
     asker: dekopon_process::SubagentId,
@@ -117,7 +131,7 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         .as_secs();
     let text = bound_inbound(&format!(
         "[gateway: Slack added a link preview to {target}, +{seconds}s]\n{}",
-        Speaker::PreviewOf(by).render(&late.text)
+        Speaker::PreviewOf(by.clone()).render(&late.text)
     ));
     let registered =
         steers
@@ -137,6 +151,7 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         0,
     );
     steers.raw_texts.lock().push(TakenSteer::Person {
+        by,
         room_text: None,
         text: late.text,
         arrived: registered.arrived,
@@ -216,6 +231,7 @@ pub(super) struct Plan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum JobOrigin {
     Live {
+        asked_at: tokio::time::Instant,
         cause: Cause,
         participation: TurnParticipation,
     },
@@ -225,6 +241,7 @@ pub(crate) enum JobOrigin {
 impl JobOrigin {
     pub(crate) fn live(route: &BoundRoute, message: &InboundMessage) -> Self {
         Self::Live {
+            asked_at: message.asked_at(),
             cause: cause(route, message),
             participation: TurnParticipation::of(message),
         }
@@ -312,21 +329,14 @@ impl Plan {
         Self { lands, voice }
     }
 
-    pub(super) fn request(
-        route: &BoundRoute,
-        message: &mut InboundMessage,
-        receipts: &Dispositions,
-    ) -> Self {
+    pub(super) fn request(route: &BoundRoute, message: &mut InboundMessage) -> Self {
         let mut who = runs_as(route, message);
         let text = std::mem::take(&mut message.text);
         match &message.message_id {
             MessageId::Github(_) => Self::of(Delivery { who }, &mut message.text),
             MessageId::Job { agent, origin, .. } => {
                 who.agent = agent.clone();
-                if let JobOrigin::Live { .. } = origin
-                    && receipts.deliveries.is_empty()
-                    && !message.slack_private_follow
-                {
+                if let JobOrigin::Live { .. } = origin {
                     Self::of(JobFinished { who, text }, &mut message.text)
                 } else {
                     Self::of(Separate { who, text }, &mut message.text)
@@ -431,7 +441,11 @@ impl Plan {
         }
     }
 
-    pub(super) fn take(self, mut message: InboundMessage) -> Queued {
+    pub(super) fn take(
+        self,
+        mut message: InboundMessage,
+        deliveries: Vec<crate::wake::DeliveryTicket>,
+    ) -> Queued {
         match self.voice {
             Voice::Said(Speaker::Person(ref by)) if self.post() && by == message.subject.name() => {
                 Queued::Request(message)
@@ -441,7 +455,7 @@ impl Plan {
                 message.text = by.render(&message.text);
                 Queued::Speech(message)
             }
-            Voice::Result | Voice::Fact => Queued::Notice(message),
+            Voice::Result | Voice::Fact => Queued::Notice(message, deliveries),
             Voice::Mail => Queued::Mail,
         }
     }
@@ -488,7 +502,7 @@ impl SessionGate {
             entry.plan.post()
                 && entry.message.message_id.native_id() == Some(id)
                 && entry.message.subject == late.subject
-                && same_native_conversation(&entry.message.conversation, &late.conversation)
+                && same_conversation(&entry.message.conversation, &late.conversation)
         });
         let (after, route, who) = if let Some((index, post)) = waiting
             && let Some(who) = post.plan.starts()
@@ -601,10 +615,12 @@ mod tests {
         for id in [1, 2] {
             let mut receipt = message(&format!("output {id}"));
             receipt.message_id = MessageId::Job {
+                withdrawn: dekopon_process::CancelSignal::never(),
                 origin: crate::session::JobOrigin::live(&route, &receipt),
                 receipt: None,
                 id: dekopon_process::JobId::new(id),
                 agent: route.agent.clone(),
+                ended: SystemTime::now(),
             };
             assert!(matches!(admit(receipt), Admit::Steered));
         }

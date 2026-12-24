@@ -92,11 +92,11 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     assert_eq!(count, 0);
 
     let preview =
-        br#"{"preview":true,"set":{"footer":["queueWait","workTime","cache","effort","tokens"]}}"#;
+        br#"{"preview":true,"set":{"footer":["queueWait","workTime","cache","effort","tokens","cost"]}}"#;
     let proposed = json(patch(&router, &signer, &owner, preview).await).await;
     assert_eq!(
         proposed["effective"]["footerPreview"],
-        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens"
+        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens · $0.12, helpers $0.09"
     );
     assert_eq!(
         before["effective"]["footerPreview"],
@@ -316,7 +316,7 @@ async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer:
             channel_patch.expose(),
             "application/json",
             SET_DETAILED,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
         ),
         (
             Method::PATCH,
@@ -388,7 +388,7 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     .await;
     assert_eq!(
         shown.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["footerTemplate"]
+        ["progressDetail", "footerTemplate"]
     );
     let refused = send(
         &router,

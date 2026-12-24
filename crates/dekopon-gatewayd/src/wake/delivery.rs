@@ -1,18 +1,88 @@
 use std::{sync::Arc, time::SystemTime};
 
 use dekopon_agent::wake::WakeId;
+use dekopon_concurrency::Mutex;
 use dekopon_process::JobId;
 
-use super::{Fired, WakeStore};
+use super::{Anchor, Fired, WakeStore};
 use crate::{
     collection::Dispositions,
+    jobs::{FinishedJob, Withdrawal},
     store::{ConversationKey, JobRow, StoreFailed},
+    transport::CancelRequest,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Delivered {
     Wake(WakeId),
     Job(JobId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TurnState {
+    Waiting,
+    Started,
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub(crate) struct WakeTurn(Arc<Mutex<TurnState>>);
+
+impl Default for WakeTurn {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new("wake.turn", TurnState::Waiting)))
+    }
+}
+
+impl std::fmt::Debug for WakeTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("WakeTurn")
+            .field(&self.state())
+            .finish()
+    }
+}
+
+impl PartialEq for WakeTurn {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WakeTurn {}
+
+impl WakeTurn {
+    pub(super) fn state(&self) -> TurnState {
+        *self.0.lock()
+    }
+
+    // A start and a cancel can race; the first one stands and the other reads it.
+    fn leave_the_line(&self, by: TurnState) -> TurnState {
+        let mut state = self.0.lock();
+        match *state {
+            TurnState::Waiting => *state = by,
+            TurnState::Started | TurnState::Cancelled => {}
+        }
+        *state
+    }
+
+    pub(super) fn cancel(&self) -> TurnState {
+        self.leave_the_line(TurnState::Cancelled)
+    }
+
+    pub(crate) fn starts(&self) -> bool {
+        match self.leave_the_line(TurnState::Started) {
+            TurnState::Started => true,
+            TurnState::Waiting | TurnState::Cancelled => false,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        match self.state() {
+            TurnState::Cancelled => true,
+            TurnState::Waiting | TurnState::Started => false,
+        }
+    }
 }
 
 #[must_use = "a delivery stays pending and replays at boot until its ticket is settled"]
@@ -38,17 +108,78 @@ pub(crate) struct Delivery {
     pub(crate) ticket: DeliveryTicket,
 }
 
-#[must_use = "an interrupted job is reported by admitting its notice with the ticket in its dispositions"]
+#[must_use = "an ended job is reported by admitting its notice with the ticket in its dispositions"]
 pub(crate) struct JobNotice {
-    pub(crate) row: JobRow,
+    pub(crate) report: JobReport,
     pub(crate) ticket: DeliveryTicket,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone)]
+pub(crate) enum JobReport {
+    Restored(Box<RestoredJob>),
+    Finished(Box<FinishedJob>),
+}
+
+#[derive(Clone)]
+pub(crate) struct RestoredJob {
+    pub(crate) row: JobRow,
+    pub(crate) anchor: Option<Anchor>,
+    pub(crate) withdrawal: Withdrawal,
+}
+
+impl From<JobRow> for RestoredJob {
+    fn from(row: JobRow) -> Self {
+        Self {
+            anchor: Anchor::restored(row.anchor.clone()),
+            row,
+            withdrawal: Withdrawal::default(),
+        }
+    }
+}
+
+impl JobReport {
+    pub(crate) fn id(&self) -> JobId {
+        match self {
+            Self::Restored(job) => job.row.id,
+            Self::Finished(job) => job.id(),
+        }
+    }
+
+    pub(crate) fn anchor(&self) -> Option<&Anchor> {
+        match self {
+            Self::Restored(job) => job.anchor.as_ref(),
+            Self::Finished(job) => Some(job.anchor()),
+        }
+    }
+
+    pub(crate) fn withdrawal(&self) -> &Withdrawal {
+        match self {
+            Self::Restored(job) => &job.withdrawal,
+            Self::Finished(job) => job.withdrawal(),
+        }
+    }
+
+    pub(super) fn durable(&self) -> bool {
+        match self {
+            Self::Restored(_) => true,
+            Self::Finished(job) => job.durable(),
+        }
+    }
+
+    pub(crate) fn is_stopped_by(&self, request: &CancelRequest) -> bool {
+        self.anchor()
+            .is_some_and(|anchor| anchor.is_stopped_by(request))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DeliveryDisposition {
     Handled,
     Orphaned,
+    Refused,
     Rejected,
+    // Running this turn again could repeat its work or pay for its answers twice, so only this text is owed.
+    Unposted(String),
 }
 
 pub(crate) struct TickEnd {
@@ -58,7 +189,7 @@ pub(crate) struct TickEnd {
 
 pub(crate) enum TickResult {
     Rearmed,
-    Cut,
+    Skipped,
     Fired(Box<Delivery>),
     Gone,
     Panicked,
@@ -88,10 +219,13 @@ impl DeliveryTicket {
         (self.conversation.clone(), self.delivered)
     }
 
-    pub(crate) fn settle(mut self, disposition: DeliveryDisposition) -> Result<(), StoreFailed> {
+    pub(crate) fn settle(
+        mut self,
+        disposition: DeliveryDisposition,
+    ) -> Result<Option<String>, StoreFailed> {
         match self.store.take() {
             Some(store) => store.settle(self, disposition),
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 }
@@ -110,9 +244,16 @@ impl Dispositions {
         self
     }
 
-    pub(crate) async fn settle(&mut self, disposition: DeliveryDisposition) {
+    pub(crate) async fn settle(&mut self, disposition: DeliveryDisposition) -> Vec<String> {
+        let mut removals = Vec::new();
         for ticket in self.deliveries.drain(..) {
-            drop(dekopon_concurrency::offload(move || ticket.settle(disposition)).await);
+            let disposition = disposition.clone();
+            if let Ok(Ok(Some(removal))) =
+                dekopon_concurrency::offload(move || ticket.settle(disposition)).await
+            {
+                removals.push(removal);
+            }
         }
+        removals
     }
 }

@@ -79,14 +79,14 @@ impl Thread {
     }
 
     pub(super) fn owns(&self, message: &InboundMessage) -> bool {
-        same_native_conversation(&self.conversation, &message.conversation)
+        same_conversation(&self.conversation, &message.conversation)
     }
 
     // Threads that share one history run one at a time.
     fn excludes(&self, key: &AdmissionKey, independent: bool, conversation: &Conversation) -> bool {
         self.key == *key
             && (!(self.independent && independent)
-                || same_native_conversation(&self.conversation, conversation))
+                || same_conversation(&self.conversation, conversation))
     }
 }
 
@@ -260,7 +260,7 @@ impl Line {
         let running = match holders.get(&thread.key) {
             Some(Holder::Session(mailbox)) => mailbox.active.iter().any(|turn| {
                 !thread.independent
-                    || same_native_conversation(&thread.conversation, &turn.native_conversation)
+                    || same_conversation(&thread.conversation, &turn.native_conversation)
             }),
             Some(Holder::Probe) | None => false,
         };
@@ -464,7 +464,7 @@ impl SessionGate {
             span: tracing::Span::none(),
             sign: match Attendance::of(&entry.message) {
                 Attendance::Person => SignInputs::of(&entry.route, &entry.message).map(Box::new),
-                Attendance::Unattended => None,
+                Attendance::Followed | Attendance::Unattended => None,
             },
         })
     }
@@ -526,11 +526,15 @@ impl SessionGate {
         let Floor { holders, line } = floor;
         for id in emptied {
             if let Some((Call::Pending(call), riders)) = line.withdraw(id, holders) {
-                for notice in riders
-                    .iter()
-                    .filter_map(|rider| crate::jobs::Notice::of(&rider.message))
-                {
-                    notice.record("dropped");
+                for rider in &riders {
+                    if let Some(notice) = crate::jobs::Notice::of(&rider.message) {
+                        // Dropping the rider drops its ticket, which offers the notice again.
+                        notice.record(if rider.receipts.deliveries.is_empty() {
+                            "dropped"
+                        } else {
+                            "reoffered"
+                        });
+                    }
                 }
                 drop(call.send(Called::Stopped));
             }

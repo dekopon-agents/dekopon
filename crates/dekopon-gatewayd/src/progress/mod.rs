@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
 use dekopon_model::error::{InferenceError, InferenceErrorKind, TransportFailure};
+use dekopon_model_auth::chatgpt::ChatGptError;
 
 use crate::transport::PostFate;
 
@@ -13,6 +14,7 @@ use crate::session::{
 
 mod adapter;
 mod card;
+mod cost;
 mod footer;
 mod line;
 mod policy;
@@ -26,11 +28,13 @@ mod tests;
 pub(crate) use tests::{note_event, producer_events};
 
 pub(crate) use adapter::ProgressAdapter;
+pub(crate) use cost::Tally;
 pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
-    CallFailure, Delivery, ProgressInputs, ProgressPolicy, Shown as ShownSign, SignInputs,
-    Terminal, Visibility, WaitingSign, active_stream, bounded, session_status_renewal, shows_card,
+    AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, ProgressShown,
+    Shown as ShownSign, SignInputs, Terminal, Visibility, WaitingSign, active_stream, bounded,
+    session_status_renewal, shows_card,
 };
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
@@ -44,6 +48,7 @@ pub(crate) fn switch(to: &str, from: &str) -> String {
 pub(crate) const DEFAULT_KEEP_ALIVE_AT: [u64; 2] = [15, 45];
 pub(crate) const DEFAULT_KEEP_ALIVE_EVERY: u64 = 60;
 pub(crate) const DEFAULT_KEEP_ALIVE_MAX: u32 = 10;
+pub(crate) const UNDELIVERED_REPLY: &str = "I couldn't deliver my answer.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct KeepAlive {
@@ -125,7 +130,7 @@ impl UndeliveredAnswer {
 
     pub(crate) const fn line(&self) -> &'static str {
         match (self.fate, self.rest) {
-            (PostFate::Refused, false) => "I couldn't deliver my answer.",
+            (PostFate::Refused, false) => UNDELIVERED_REPLY,
             (PostFate::Refused, true) => "I couldn't deliver the rest of my answer.",
             (PostFate::Unconfirmed, false) => "I may not have delivered my answer.",
             (PostFate::Unconfirmed, true) => "I may not have delivered the rest of my answer.",
@@ -172,13 +177,16 @@ impl StopCause {
             InferenceError::DeadlineExceeded => ModelReply::Fixed(MODEL_DEADLINE_REPLY),
             InferenceError::RateLimited(_) => ModelReply::Fixed(MODEL_RATE_LIMITED_REPLY),
             InferenceError::Authentication(_) => ModelReply::Fixed(MODEL_AUTHENTICATION_REPLY),
-            InferenceError::Provider(context) if matches!(context.status, Some(400..=499)) => {
+            InferenceError::Provider(context)
+                if matches!(context.status, Some(400..=499)) && !context.blames_upstream() =>
+            {
                 ModelReply::Failed(FAILURE_REPLY)
             }
             InferenceError::Provider(_)
-            | InferenceError::Transport(TransportFailure::Http { .. }) => {
-                ModelReply::Failed(MODEL_PROVIDER_REPLY)
-            }
+            | InferenceError::Transport(
+                TransportFailure::Http { .. }
+                | TransportFailure::Credential(ChatGptError::Request(_)),
+            ) => ModelReply::Failed(MODEL_PROVIDER_REPLY),
             InferenceError::InvalidRequest(_)
             | InferenceError::Transport(
                 TransportFailure::Body(_)
@@ -189,7 +197,8 @@ impl StopCause {
             | InferenceError::Protocol(_)
             | InferenceError::Attachment(_)
             | InferenceError::Cancelled
-            | InferenceError::OverBudget(_) => ModelReply::Failed(FAILURE_REPLY),
+            | InferenceError::OverBudget(_)
+            | InferenceError::Unsaved(_) => ModelReply::Failed(FAILURE_REPLY),
         };
         Self::Model(kind, reply)
     }

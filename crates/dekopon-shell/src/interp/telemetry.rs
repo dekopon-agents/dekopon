@@ -196,6 +196,7 @@ use crate::{builtins::FatalError, builtins::Resolution, value::display};
 use dekopon_process::{ExitCode, LimitExceeded};
 
 pub(crate) const SCRIPT_SPAN: &str = "shell.script";
+pub(crate) const COMMAND_SPAN: &str = "shell.command";
 
 #[derive(Debug, Default)]
 pub(crate) struct ScriptCounters {
@@ -231,11 +232,20 @@ pub(crate) fn command_span(
     argument_count: usize,
     participant: Option<&str>,
 ) -> tracing::Span {
+    labelled_command_span(name, kind.label(), argument_count as u64, participant)
+}
+
+fn labelled_command_span(
+    name: &str,
+    kind: &str,
+    argument_count: u64,
+    participant: Option<&str>,
+) -> tracing::Span {
     tracing::info_span!(
-        "shell.command",
+        COMMAND_SPAN,
         participant.handle = participant,
         shell.command.name = name,
-        shell.command.kind = kind.label(),
+        shell.command.kind = kind,
         shell.command.argument_count = argument_count,
         shell.command.arguments = tracing::field::Empty,
         shell.command.arguments.bytes = tracing::field::Empty,
@@ -348,6 +358,8 @@ pub(crate) fn fatal_exit_code(fatal: &FatalError) -> ExitCode {
         | FatalError::Limit(LimitExceeded::CapabilityCalls { .. })
         | FatalError::Limit(LimitExceeded::ValueBytes { .. })
         | FatalError::Limit(LimitExceeded::ShellThreads { .. })
+        | FatalError::OutOfMemory
+        | FatalError::Process(_)
         | FatalError::Unsupported(_) => ExitCode::SYNTAX,
         FatalError::Assertion(_) | FatalError::IncompleteCapture { .. } => ExitCode::FAILURE,
     }
@@ -363,11 +375,22 @@ pub(crate) fn fatal_outcome(fatal: &FatalError) -> &'static str {
         | FatalError::Limit(LimitExceeded::CapabilityCalls { .. })
         | FatalError::Limit(LimitExceeded::ValueBytes { .. })
         | FatalError::Limit(LimitExceeded::ShellThreads { .. }) => "limit-exceeded",
+        FatalError::OutOfMemory => "out-of-memory",
+        FatalError::Process(_) => "process-failed",
         FatalError::Unsupported(_) => "rejected",
         FatalError::Assertion(_) => "assertion-failed",
         FatalError::IncompleteCapture { .. } => "incomplete-input",
     }
 }
+
+pub(crate) fn record_job_finished(id: &str, outcome: &str, exit_code: u64, duration_ms: u64) {
+    tracing::info!(name: "job.finished", target: "job", {
+        job.id = id, job.foreground = true, job.outcome = outcome,
+        job.exit_code = exit_code, duration_ms,
+    }, "job.finished");
+}
+
+pub(crate) mod relay;
 
 #[cfg(test)]
 mod tests;

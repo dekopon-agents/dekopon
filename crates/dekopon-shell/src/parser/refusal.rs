@@ -140,6 +140,12 @@ pub(crate) enum Refusal {
     ParameterPattern {
         character: char,
     },
+    BraceExpansion {
+        word: String,
+    },
+    FilePattern {
+        word: String,
+    },
     ArithmeticTokenLimit,
     InvalidArithmeticLiteral {
         literal: String,
@@ -204,7 +210,7 @@ impl std::fmt::Display for Refusal {
             Self::ExpectedCasePattern { found } => write!(formatter, "expected a `case` pattern, found {found}"),
             Self::ExpectedCondition { found } => write!(formatter, "expected a condition inside `[[ ... ]]`, found {found}"),
             Self::TooManyConditionOperands => formatter.write_str("a `[[ ... ]]` condition takes at most three operands; join conditions with `&&`,                  `||`, or parentheses"),
-            Self::RegexCondition => formatter.write_str("`=~` regex matching is not supported: every pattern in this shell is literal text; compare with `==`, or match structurally with `jq`"),
+            Self::RegexCondition => formatter.write_str("`=~` regex matching is not supported: compare with `==`, test text with `grep -qE`, or match structurally with `jq`"),
             Self::ConditionalPattern { character } => write!(formatter, "`[[ == ]]` patterns are literal: `{character}` is not supported; quote it as `'{character}'` or use `jq`"),
             Self::ExpectedRedirectBuffer => formatter.write_str("expected an in-memory buffer name after a redirection operator"),
             Self::SelfDuplication { source, target } => write!(formatter, "`{}>&{}` redirects a stream onto itself and would do nothing", source.descriptor(), target.descriptor()),
@@ -218,6 +224,8 @@ impl std::fmt::Display for Refusal {
             Self::InputRedirect => formatter.write_str("input redirection `<` is not supported: name the file or buffer, as in `CMD PATH`, or pipe the file with `fs cat PATH |`"),
             Self::ExpectedCommand { found } => write!(formatter, "expected a command, found {found}"),
             Self::ParameterPattern { character } => write!(formatter, "`${{NAME}}` patterns are literal: `{character}` is not supported; slice with `jq`"),
+            Self::BraceExpansion { word } => write!(formatter, "{word} is not expanded here; write the words out, or quote it to mean the text"),
+            Self::FilePattern { word } => write!(formatter, "{word} is not matched against files here; loop over a command that lists them, or quote it to mean the text"),
             Self::ArithmeticTokenLimit => write!(formatter, "an arithmetic expansion may hold at most {MAX_ARITHMETIC_TOKENS} tokens; split the calculation across assignments"),
             Self::InvalidArithmeticLiteral { literal } => write!(formatter, "invalid arithmetic literal {literal:?}"),
             Self::ArithmeticLiteralOutOfRange { literal } => write!(formatter, "arithmetic literal {literal:?} is out of range"),

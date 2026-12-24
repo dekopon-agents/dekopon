@@ -1,11 +1,11 @@
 use std::{
-    io::{BufRead, BufReader, Write as _},
-    os::unix::fs::symlink,
+    io::{self, BufRead, BufReader, Write as _},
+    os::unix::{ffi::OsStrExt as _, fs::symlink},
     process::{Command, Stdio},
     time::SystemTime,
 };
 
-use dekopon_agent::wake::WakeId;
+use dekopon_agent::wake::{ListedWake, WakeId};
 use dekopon_process::JobId;
 
 use super::*;
@@ -16,7 +16,7 @@ use crate::{
     store::{
         Acquired, Change, ConversationKey, DurableSettings, DurableStore, FollowConversion,
         FollowRow, JobRow, LegacyInputs, Persistence, StoreError, StoreFailed, SyncMode,
-        testing::{MigrationStep, STEPS, SchemaVersion, acquire_with},
+        testing::{MigrationStep, STEPS, SchemaVersion, acquire_with, backup},
     },
     transport::ThreadClaim,
     wake::{
@@ -41,9 +41,19 @@ fn acquire(path: &Path) -> Acquired {
     DurableStore::acquire(&settings(path), &LegacyInputs::default()).expect("the store opens")
 }
 
+fn reviewer_and_planner() -> LocalCatalog {
+    let reviewer = catalog_text(true, Some("reasoning"));
+    let planner = reviewer.replace("name: reviewer", "name: planner");
+    LocalCatalog::from_str(
+        Path::new("dekopon.yaml"),
+        &format!("{reviewer}---\n{planner}"),
+    )
+    .unwrap()
+}
+
 fn bounds() -> WakeBounds {
+    worker_executable();
     WakeBounds {
-        max_per_subject: 8,
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
         min_interval: Duration::from_secs(1),
@@ -141,6 +151,14 @@ fn job(anchor: &Anchor, id: u64, deadline_ms: u64) -> JobRow {
         anchor: anchor.row(),
         script_head: "sleep 600".to_owned(),
         deadline_ms,
+        phase: crate::store::JobPhase::Running,
+    }
+}
+
+fn restored_row(notice: &crate::wake::JobNotice) -> &JobRow {
+    match &notice.report {
+        crate::wake::JobReport::Restored(job) => &job.row,
+        crate::wake::JobReport::Finished(job) => panic!("job {} finished in this boot", job.id()),
     }
 }
 
@@ -248,7 +266,7 @@ fn a_record_with_nothing_pending_is_deleted_and_a_wait_expires_after_thirty_days
     let (store, _replay) = restored(&acquired, now);
     let id = once(&store, anchor(), "short", now);
     assert_eq!(acquired.store.records_for_test().len(), 1);
-    store.cancel(anchor().subject(), id).unwrap();
+    store.cancel_for(&anchor(), None, id).unwrap();
     assert!(acquired.store.records_for_test().is_empty());
 
     let old = now - Duration::from_secs(31 * 24 * 60 * 60);
@@ -646,10 +664,10 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    raw(&path).pragma_update(None, "user_version", 7).unwrap();
+    raw(&path).pragma_update(None, "user_version", 8).unwrap();
     assert!(matches!(
         DurableStore::acquire(&settings(&path), &LegacyInputs::default()),
-        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(7) && known == SchemaVersion::CURRENT
+        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(8) && known == SchemaVersion::CURRENT
     ));
     raw(&path)
         .pragma_update(None, "user_version", SchemaVersion::CURRENT.number())
@@ -767,6 +785,90 @@ fn a_saved_row_whose_known_field_is_missing_or_mistyped_refuses_boot() {
         };
         assert_eq!(records, [anchor().key()]);
     }
+}
+
+#[test]
+fn an_upgrade_that_meets_an_unreadable_record_leaves_the_store_at_its_old_schema_at_every_start() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    let before = &STEPS[..STEPS.len() - 1];
+    let old = {
+        let prior = acquire_with(&settings(&path), &LegacyInputs::default(), before).unwrap();
+        let (store, _replay) = restored(&prior, now);
+        once(&store, anchor(), "unreadable", now);
+        once(&store, anchor_in("d0456def"), "readable", now);
+        prior.report.schema
+    };
+    let changed = raw(&path)
+        .execute(
+            "UPDATE conversations SET snapshot = '{\"wakes\": 7}' WHERE key = ?1",
+            [anchor().key().to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let copy = |schema| {
+        directory
+            .path()
+            .join(format!("state.sqlite.schema-{schema}.bak"))
+    };
+    for _start in 0..2 {
+        let Err(StoreError::UpgradeUndone {
+            from,
+            records,
+            backup,
+        }) = DurableStore::acquire(&settings(&path), &LegacyInputs::default())
+        else {
+            panic!("an unreadable record undoes the upgrade");
+        };
+        assert_eq!(from, old);
+        assert_eq!(records, [anchor().key()]);
+        assert_eq!(backup, copy(old));
+        for file in [&path, &backup] {
+            assert_eq!(SchemaVersion::read(&raw(file)).unwrap(), old);
+        }
+        assert!(!copy(SchemaVersion::CURRENT).exists());
+    }
+}
+
+#[test]
+fn a_backup_is_as_private_as_the_store_whatever_an_interrupted_one_left() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let before = &STEPS[..STEPS.len() - 1];
+    let prior = acquire_with(&settings(&path), &LegacyInputs::default(), before).unwrap();
+    let old = prior.report.schema;
+    drop(prior);
+    let partial = directory
+        .path()
+        .join(format!("state.sqlite.schema-{old}.bak.partial"));
+    fs::write(&partial, b"torn").unwrap();
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o644)).unwrap();
+    let backup = acquire(&path).report.migration.unwrap().backup;
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(SchemaVersion::read(&raw(&backup)).unwrap(), old);
+    assert!(!partial.exists());
+}
+
+#[test]
+fn a_backup_whose_path_sqlite_cannot_take_as_text_is_refused_before_any_file_is_made() {
+    let directory = temporary();
+    let path = directory
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff.sqlite"));
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let Err(StoreError::Io {
+        path: Some(refused),
+        kind: io::ErrorKind::InvalidFilename,
+    }) = backup(&connection, &path, SchemaVersion::CURRENT)
+    else {
+        panic!("a path that is not UTF-8 is refused");
+    };
+    assert_eq!(refused.parent(), Some(directory.path()));
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -955,8 +1057,8 @@ fn an_interrupted_job_is_reported_with_its_deadline_within_one_boot() {
     let acquired = acquire(&path);
     let (store, replay) = restored(&acquired, now);
     assert_eq!(replay.jobs.len(), 1);
-    assert_eq!(replay.jobs[0].row.id, JobId::new(4));
-    assert_eq!(replay.jobs[0].row.deadline_ms, deadline_ms);
+    assert_eq!(restored_row(&replay.jobs[0]).id, JobId::new(4));
+    assert_eq!(restored_row(&replay.jobs[0]).deadline_ms, deadline_ms);
     assert_eq!(store.reserved_job_ids(), Some(JobId::new(4)));
 }
 
@@ -1809,7 +1911,7 @@ fn a_tick_result_keeps_its_wake_id_on_every_outcome() {
     let ended = crate::wake::run_tick(tick, &store, &broker, runtime.handle(), None, None);
     assert_eq!(ended.wake, id);
     assert!(matches!(ended.result, crate::wake::TickResult::Fired(_)));
-    store.cancel(anchor().subject(), id).unwrap();
+    store.cancel_for(&anchor(), None, id).unwrap();
     let gone = crate::wake::run_tick(
         crate::wake::Tick::for_test(id, anchor()),
         &store,
@@ -2039,11 +2141,11 @@ fn a_second_ticketed_job_notice_queues_and_replays_until_its_own_turn_settles() 
             panic!("the running turn is admitted");
         };
         let mut notices = replay.jobs;
-        notices.sort_by_key(|notice| notice.row.id.get());
+        notices.sort_by_key(|notice| restored_row(notice).id.get());
         for notice in notices {
-            let message = Anchor::restored(notice.row.anchor.clone())
+            let message = Anchor::restored(restored_row(&notice).anchor.clone())
                 .unwrap()
-                .job_inbound(notice.row.id, "interrupted".to_owned(), None);
+                .job_inbound(restored_row(&notice).id, "interrupted".to_owned(), None);
             assert!(matches!(
                 gate.admit(
                     &route,
@@ -2069,7 +2171,7 @@ fn a_second_ticketed_job_notice_queues_and_replays_until_its_own_turn_settles() 
     let replayed: Vec<u64> = replay
         .jobs
         .iter()
-        .map(|notice| notice.row.id.get())
+        .map(|notice| restored_row(notice).id.get())
         .collect();
     assert_eq!(replayed, [22]);
 }
@@ -2105,7 +2207,10 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
     let mut local = job(&anchor(), 31, crate::store::millis(now));
-    local.anchor.reply = ReplyTarget::Local { connection: 0 };
+    local.anchor.reply = ReplyTarget::Local {
+        connection: 0,
+        place: Default::default(),
+    };
     let key = anchor().key();
     {
         let acquired = acquire(&path);
@@ -2225,12 +2330,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
         "memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
     });
-    let text = format!(
-        "{}---\n{}",
-        catalog_text(true, Some("reasoning")),
-        catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: planner")
-    );
-    let catalog = LocalCatalog::from_str(directory.path().join("dekopon.yaml"), &text).unwrap();
+    let catalog = reviewer_and_planner();
     let conversation = dekopon_broker_protocol::Conversation {
         kind: ConversationKind::Channel,
         container: Some("77".to_owned()),

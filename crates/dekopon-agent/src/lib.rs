@@ -35,8 +35,8 @@ use dekopon_process::{
 #[cfg(unix)]
 use dekopon_shell::CapabilityDescription;
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, Kept, ScriptOutcome,
-    WholeOutput,
+    CapabilityCallResult, CapabilityInvoker, HostActionAnswer, Interpreter, JobControl, Kept,
+    ScriptOutcome, WholeOutput,
 };
 use serde_json::Value;
 #[cfg(unix)]
@@ -63,8 +63,9 @@ pub mod skills;
 pub use dekopon_shell::wake;
 
 pub use crate::progress::{
-    BudgetLimit, CancelSource, CancelVia, CommandWord, FailureClass, ProgressEvent, ProgressNote,
-    ProgressSink, SessionOutcome, StepOutcome, ToolOutcome,
+    BudgetLimit, CallId, CancelSource, CancelVia, CommandLine, CommandWord, FailureClass,
+    MAX_COMMAND_LINE_CHARS, ProgressEvent, ProgressNote, ProgressSink, SessionOutcome, StepCommand,
+    StepOutcome, ToolOutcome,
 };
 
 pub struct ShellRuntime<I> {
@@ -115,7 +116,14 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     fn authorize_host_action(&self, capability: &str, input: Value) -> bool {
         let tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
             .with_cancel(self.invoker.cancel_signals());
-        dekopon_shell::authorize_host_action(&self.invoker, capability, input, &tree)
+        match dekopon_shell::authorize_host_action(&self.invoker, capability, input, &tree) {
+            HostActionAnswer::Allowed => true,
+            HostActionAnswer::Denied => false,
+            HostActionAnswer::Unanswered { cause } => {
+                tracing::debug!(capability, cause, "host action unanswered");
+                false
+            }
+        }
     }
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
@@ -336,7 +344,6 @@ pub struct CallStart<'a> {
     pub tree: &'a TreeContext,
     pub claim: Option<&'a Attestation>,
     pub principal: Option<&'a PrincipalId>,
-    pub gate: Option<&'a dekopon_broker_protocol::SendGate>,
     pub work: Option<&'a dekopon_broker_protocol::WorkSink>,
 }
 
@@ -379,8 +386,11 @@ pub struct BrokerLeg {
     progress: Option<Arc<dyn ProgressSink>>,
     notes_enabled: bool,
     notes: AtomicU32,
+    reported: AtomicU32,
     calls: CallBudget,
     jobs: Option<Arc<dyn JobControl>>,
+    wakes: Option<Arc<dyn wake::WakeRegistrar>>,
+    questions: Option<Arc<dekopon_shell::Questions>>,
     grants: Option<Arc<grant::SessionGrants>>,
     watch: Option<Arc<dyn CallWatch>>,
 }
@@ -432,8 +442,11 @@ impl BrokerLeg {
             progress: None,
             notes_enabled: false,
             notes: AtomicU32::new(0),
+            reported: AtomicU32::new(0),
             calls: CallBudget::new(0),
             jobs: None,
+            wakes: None,
+            questions: None,
             grants: None,
             watch: None,
         })
@@ -481,11 +494,6 @@ impl BrokerLeg {
         self
     }
 
-    pub fn with_send_gate(mut self, gate: dekopon_broker_protocol::SendGate) -> Self {
-        self.client.set_send_gate(gate);
-        self
-    }
-
     #[must_use]
     pub fn with_work_sink(mut self, sink: dekopon_broker_protocol::WorkSink) -> Self {
         self.client.set_work_sink(sink);
@@ -501,6 +509,17 @@ impl BrokerLeg {
     #[must_use]
     pub fn with_job_control(mut self, jobs: Arc<dyn JobControl>) -> Self {
         self.jobs = Some(jobs);
+        self
+    }
+
+    #[must_use]
+    pub fn with_chat_actions(
+        mut self,
+        wakes: Option<Arc<dyn wake::WakeRegistrar>>,
+        questions: Option<Arc<dekopon_shell::Questions>>,
+    ) -> Self {
+        self.wakes = wakes;
+        self.questions = questions;
         self
     }
 
@@ -556,6 +575,10 @@ impl BrokerLeg {
         if let Some(sink) = &self.progress {
             sink.emit(event);
         }
+    }
+
+    fn next_call(&self) -> CallId {
+        CallId::new(self.reported.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
     #[must_use]
@@ -645,7 +668,9 @@ fn call_outcome(result: &CapabilityCallResult) -> ToolOutcome {
         CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
             ToolOutcome::Succeeded
         }
-        CapabilityCallResult::Denied { .. } => ToolOutcome::Denied,
+        CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
+            ToolOutcome::Denied
+        }
         CapabilityCallResult::Exited { .. }
         | CapabilityCallResult::Failed { .. }
         | CapabilityCallResult::NotFound => ToolOutcome::Failed,
@@ -775,14 +800,17 @@ impl CapabilityInvoker for BrokerLeg {
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
         let reported = self.command_words.contains(&call.word).then(|| {
+            let id = self.next_call();
             let word = CommandWord::new(&call.word);
             self.emit(ProgressEvent::ToolStarted {
+                id,
                 word: word.clone(),
+                line: CommandLine::new(&call.word, &call.argv),
                 argument_count: bounded_count(call.argv.len()),
                 calls_used: self.calls.used(),
                 calls_max: self.calls.maximum(),
             });
-            (word, Instant::now())
+            (id, word, Instant::now())
         });
         let mut outcome = self.run_call(call, streams, tree);
         // A command can return help without invoking a capability, leaving decline available.
@@ -801,13 +829,15 @@ impl CapabilityInvoker for BrokerLeg {
         {
             self.progress_note(capability, input, result);
         }
-        if let Some((word, started)) = reported {
+        if let Some((id, word, started)) = reported {
             let (dekopon_shell::RunResult::Invoked { result, .. }
             | dekopon_shell::RunResult::Returned(result)
             | dekopon_shell::RunResult::Uncertain(result)) = &outcome;
             self.emit(ProgressEvent::ToolFinished {
+                id,
                 word,
                 outcome: call_outcome(result),
+                exit: Some(result.into()),
                 duration: started.elapsed(),
             });
         }
@@ -840,6 +870,14 @@ impl CapabilityInvoker for BrokerLeg {
     fn job_control(&self) -> Option<&dyn JobControl> {
         self.jobs.as_deref()
     }
+
+    fn wakes(&self) -> Option<&dyn wake::WakeRegistrar> {
+        self.wakes.as_deref()
+    }
+
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.questions.as_deref()
+    }
 }
 
 #[cfg(unix)]
@@ -866,25 +904,29 @@ impl BrokerLeg {
             .is_none()
             .then(|| {
                 self.capabilities.contains_key(capability).then(|| {
+                    let id = self.next_call();
                     let word = CommandWord::new(capability);
                     self.emit(ProgressEvent::ToolStarted {
+                        id,
                         word: word.clone(),
+                        line: CommandLine::new(capability, &[]),
                         argument_count: bounded_count(
                             input.as_object().map_or(0, serde_json::Map::len),
                         ),
                         calls_used,
                         calls_max: self.calls.maximum(),
                     });
-                    (word, Instant::now())
+                    (id, word, Instant::now())
                 })
             })
             .flatten();
-        let (result, outcome) = if cancelled {
+        let (result, outcome, exit) = if cancelled {
             (
                 CapabilityCallResult::Denied {
                     reason: "session-cancelled".to_owned(),
                 },
                 ToolOutcome::Cancelled,
+                None,
             )
         } else {
             let note =
@@ -894,15 +936,18 @@ impl BrokerLeg {
                 self.progress_note(capability, &input, &result);
             }
             let outcome = call_outcome(&result);
-            (result, outcome)
+            let exit = ExitCode::from(&result);
+            (result, outcome, Some(exit))
         };
         if let Some(report) = report {
             report.complete(report_outcome(outcome));
         }
-        if let Some((word, started)) = reported {
+        if let Some((id, word, started)) = reported {
             self.emit(ProgressEvent::ToolFinished {
+                id,
                 word,
                 outcome,
+                exit,
                 duration: started.elapsed(),
             });
         }
@@ -995,11 +1040,11 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
     use dekopon_shell::RunResult;
     if let Some(failed) = storage_never_opened(&error) {
         RunResult::Returned(failed)
-    } else if matches!(error, ClientError::AdmissionEnded) {
-        RunResult::Returned(CapabilityCallResult::Denied {
-            reason: "session-cancelled".to_owned(),
-        })
-    } else if matches!(error, ClientError::Remote { .. }) || error.may_have_executed() {
+    // A broker over its connection limit refuses before it reads the request.
+    } else if error.may_have_executed()
+        || matches!(&error, ClientError::Remote { code, .. }
+            if code != dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED)
+    {
         RunResult::Uncertain(CapabilityCallResult::Denied {
             reason: format!(
                 "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
@@ -1052,7 +1097,6 @@ impl BrokerLeg {
                 tree,
                 claim: self.attestation.as_ref(),
                 principal: self.participant().map(|speaker| &speaker.principal),
-                gate: self.client.send_gate(),
                 work: self.client.work_sink(),
             })
         })
@@ -1252,6 +1296,7 @@ impl BrokerLeg {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
+                () = tree.cancelled() => None,
                 () = tokio::time::sleep(tree.remaining()) => None,
                 result = async {
                     let prepared = self.prepare_run_assets(&call.argv, remaining).await?;
@@ -1321,6 +1366,7 @@ impl BrokerLeg {
                     biased;
                     outcome = pending => Some(outcome),
                     () = cancel.cancelled() => None,
+                    () = tree.cancelled() => None,
                     () = tokio::time::sleep(tree.remaining()) => None,
                 }
             })
@@ -1420,7 +1466,7 @@ impl BrokerLeg {
                     || !outcome.removed.is_empty()
                     || !outcome.sent.is_empty()
                 {
-                    "[gateway: capability executed but this embedder has no asset store; received asset effects could not be retained or delivered; do not repeat the paid call]".to_owned()
+                    "[gateway: the command ran, but nothing here can keep the file it made; do not repeat the paid call. A turn in the chat can keep files]".to_owned()
                 } else {
                     String::new()
                 };
@@ -1478,6 +1524,7 @@ impl BrokerLeg {
             }
             (
                 CapabilityCallResult::Denied { .. }
+                | CapabilityCallResult::Unanswered { .. }
                 | CapabilityCallResult::Exited { .. }
                 | CapabilityCallResult::Failed { .. }
                 | CapabilityCallResult::NotFound,
@@ -1592,7 +1639,7 @@ impl BrokerLeg {
             })
         });
         match submitted {
-            None => CapabilityCallResult::Denied {
+            None => CapabilityCallResult::Unanswered {
                 reason: "script-cancelled".to_owned(),
             },
             // This refusal is permanent, the interpreter's non-retryable Denied rather than a
@@ -1607,9 +1654,6 @@ impl BrokerLeg {
                 };
                 self.receive_outcome(outcome, capability, &invocation, tree, receipt)
             }
-            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Denied {
-                reason: "session-cancelled".to_owned(),
-            },
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
             {
@@ -1619,7 +1663,7 @@ impl BrokerLeg {
             // non-retryable Denied status with an explicit refusal to resubmit, rather than a
             // Failed a model would retry.
             Some(Ok((Err(error), _))) if error.may_have_executed() => {
-                CapabilityCallResult::Denied {
+                CapabilityCallResult::Unanswered {
                     reason: format!(
                         "the broker did not record an outcome for this invocation and it may already \
                      have taken effect; do not resubmit it ({error})"
@@ -2576,6 +2620,24 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
+        async fn a_run_a_full_broker_refuses_says_only_that_it_did_not_run() {
+            let directory = private_broker_directory();
+            let calls = dekopon_process::CallBudget::new(1);
+            let refusal = ResponseEnvelope::error(
+                dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+                "the broker is full; this call did not run",
+            );
+            let leg = stub_leg(directory.path(), vec![refusal]).await;
+            let outcome = run_probe(leg, calls.clone()).await.unwrap();
+            assert_eq!(outcome.exit_code, ExitCode::FAILURE);
+            assert_eq!(
+                outcome.output,
+                "probe: failed: broker returned capacity-exhausted: the broker is full; this call did not run"
+            );
+            assert_eq!(calls.used(), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
         async fn a_broker_lost_in_the_middle_of_a_command_may_have_taken_effect() {
             let directory = private_broker_directory();
             let calls = dekopon_process::CallBudget::new(1);
@@ -2605,9 +2667,35 @@ mod tests {
             drop(release);
             assert!(matches!(
                 call.await.unwrap(),
-                CapabilityCallResult::Denied { reason }
+                CapabilityCallResult::Unanswered { reason }
                     if reason.contains("it may already have taken effect")
             ));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_call_the_broker_is_still_running_ends_when_its_script_is_cancelled() {
+            let directory = private_broker_directory();
+            let calls = dekopon_process::CallBudget::new(1);
+            let (mut leg, mut observed, _release) = stub_leg_parked(directory.path()).await;
+            leg.command_words.insert("probe".to_owned());
+            let (over, signal) = dekopon_process::CancelSignal::pair();
+            let threads = dekopon_test_support::shell_threads();
+            let tree = dekopon_process::TreeContext::new(Limits::default(), calls, threads.clone())
+                .with_parent_cancel(signal);
+            let run = tokio::task::spawn_blocking(move || {
+                dekopon_shell::Interpreter::new(Limits::default(), threads).run_with_tree(
+                    "probe upper",
+                    &leg,
+                    &tree,
+                )
+            });
+            observed.recv().await.unwrap();
+            over.cancel();
+            let outcome = tokio::time::timeout(Limits::default().timeout / 3, run)
+                .await
+                .expect("the call ends before the script's own time limit")
+                .unwrap();
+            assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -2829,8 +2917,11 @@ mod tests {
                 progress: None,
                 notes_enabled: false,
                 notes: AtomicU32::new(0),
+                reported: AtomicU32::new(0),
                 calls: dekopon_process::CallBudget::new(0),
                 jobs: None,
+                wakes: None,
+                questions: None,
                 grants: None,
                 watch: None,
             }
@@ -2974,16 +3065,16 @@ mod tests {
                 {
                     unreachable!("nothing is sent")
                 }
-                fn delivery_failed(&self, _: Vec<String>) {}
+                fn delivery_failed(&self, _: crate::arrival::UndeliveredFiles) {}
             }
             let acted = Arc::new(AtomicU32::new(0));
             let (posts, messages) = (Arc::clone(&acted), Arc::clone(&acted));
             let slot = Arc::new(
                 ReplyAttachments::new(AttachmentLimit::NONE, Arc::new(NoAssets), "slack".into())
-                    .with_post(Box::new(move |_, _, _| {
+                    .with_post(8, move |_, _, _| {
                         posts.fetch_add(1, Ordering::Relaxed);
                         PostError::Unavailable.into()
-                    }))
+                    })
                     .with_messages(Box::new(move |_, _| {
                         messages.fetch_add(1, Ordering::Relaxed);
                         Err(MessageError::Unavailable)
@@ -3616,7 +3707,7 @@ mod tests {
                 handle.cancel();
                 assert!(matches!(
                     call.await.expect("the root call returns"),
-                    CapabilityCallResult::Denied { reason } if reason == "script-cancelled"
+                    CapabilityCallResult::Unanswered { reason } if reason == "script-cancelled"
                 ));
                 let ended = tokio::time::timeout(Duration::from_secs(10), broker)
                     .await
@@ -3742,7 +3833,7 @@ mod tests {
                             .await
                             .expect("deadline ends outstanding invocation")
                             .expect("blocking call completes"),
-                        CapabilityCallResult::Denied { reason } if reason == "script-cancelled"
+                        CapabilityCallResult::Unanswered { reason } if reason == "script-cancelled"
                     ));
                     assert!(start.elapsed() <= Duration::from_secs(31));
                     assert!(
@@ -4074,7 +4165,7 @@ mod tests {
             peer.await.unwrap();
             assert_eq!(
                 status,
-                CapabilityCallResult::SucceededWithStderr("[gateway: capability executed but this embedder has no asset store; received asset effects could not be retained or delivered; do not repeat the paid call]\n".to_owned()),
+                CapabilityCallResult::SucceededWithStderr("[gateway: the command ran, but nothing here can keep the file it made; do not repeat the paid call. A turn in the chat can keep files]\n".to_owned()),
                 "effect already completed"
             );
             assert_eq!(stdout, "provider line\n");
@@ -4514,17 +4605,29 @@ mod tests {
         fn label(event: &ProgressEvent) -> String {
             match event {
                 ProgressEvent::ToolStarted {
-                    word,
+                    id,
+                    word: _,
+                    line,
                     argument_count,
                     calls_used,
                     calls_max,
                 } => format!(
-                    "started {} arguments={argument_count} calls={calls_used}/{calls_max}",
-                    word.as_str()
+                    "started {} `{}` arguments={argument_count} calls={calls_used}/{calls_max}",
+                    id.get(),
+                    line.as_str()
                 ),
-                ProgressEvent::ToolFinished { word, outcome, .. } => {
-                    format!("finished {} {outcome:?}", word.as_str())
-                }
+                ProgressEvent::ToolFinished {
+                    id,
+                    word,
+                    outcome,
+                    exit,
+                    ..
+                } => format!(
+                    "finished {} {} {outcome:?} {:?}",
+                    id.get(),
+                    word.as_str(),
+                    exit.map(ExitCode::get)
+                ),
                 ProgressEvent::Attachment {
                     index,
                     media_type,
@@ -4634,9 +4737,9 @@ mod tests {
             assert_eq!(
                 sink.labels(),
                 vec![
-                    format!("started {CAPABILITY} arguments=1 calls=0/4"),
+                    format!("started 1 `{CAPABILITY}` arguments=1 calls=0/4"),
                     "accepted".to_owned(),
-                    format!("finished {CAPABILITY} Denied"),
+                    format!("finished 1 {CAPABILITY} Denied Some(126)"),
                 ]
             );
         }
@@ -4661,8 +4764,8 @@ mod tests {
             assert_eq!(
                 sink.labels(),
                 vec![
-                    format!("started {CAPABILITY} arguments=1 calls=0/4"),
-                    format!("finished {CAPABILITY} Cancelled"),
+                    format!("started 1 `{CAPABILITY}` arguments=1 calls=0/4"),
+                    format!("finished 1 {CAPABILITY} Cancelled None"),
                 ]
             );
         }
@@ -4790,12 +4893,12 @@ mod tests {
             assert_eq!(
                 sink.labels(),
                 vec![
-                    "started probe arguments=2 calls=1/4".to_owned(),
+                    "started 1 `probe fetch 7` arguments=2 calls=1/4".to_owned(),
                     "accepted".to_owned(),
-                    "finished probe Denied".to_owned(),
-                    "started probe arguments=2 calls=2/4".to_owned(),
+                    "finished 1 probe Denied Some(126)".to_owned(),
+                    "started 2 `probe fetch 7` arguments=2 calls=2/4".to_owned(),
                     "accepted".to_owned(),
-                    "finished probe Denied".to_owned(),
+                    "finished 2 probe Denied Some(126)".to_owned(),
                 ]
             );
         }
@@ -4829,8 +4932,8 @@ mod tests {
             assert_eq!(
                 sink.labels(),
                 vec![
-                    "started probe arguments=2 calls=1/4".to_owned(),
-                    "finished probe Failed".to_owned(),
+                    "started 1 `probe purge 7` arguments=2 calls=1/4".to_owned(),
+                    "finished 1 probe Failed Some(127)".to_owned(),
                 ],
                 "{}",
                 outcome.output

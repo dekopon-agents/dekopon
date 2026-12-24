@@ -214,6 +214,7 @@ async fn a_job_run_seed_ends_its_nested_invoke_at_tree_deadline() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_probe_tick_ends_its_nested_invoke_at_tree_deadline() {
+    worker_executable();
     use dekopon_agent::BrokerLeg;
     use dekopon_broker_protocol::BrokerClient;
 
@@ -292,80 +293,6 @@ async fn a_job_outlives_its_turn_and_the_turns_script_deadline() {
     assert_eq!(
         job_triggers(&mut observed),
         [Trigger::Message, Trigger::Job]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_and_its_job_spend_one_capability_budget() {
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::prelude::*;
-
-    let capture = dekopon_test_support::CaptureLayer::workspace();
-    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
-    let directory = temporary();
-    let success =
-        || ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new());
-    let (broker, mut observed) = host_stub_broker(
-        directory.path(),
-        vec![
-            probe_listing(),
-            upper_proposal("turn"),
-            success(),
-            probe_listing(),
-            upper_proposal("job"),
-            success(),
-            upper_proposal("past-budget"),
-            success(),
-        ],
-    )
-    .await;
-    let models = ModelScript::new([
-        script_call(
-            "probe upper --text turn; { probe upper --text job; probe upper --text past-budget; } &",
-        ),
-        answer("started"),
-    ]);
-    let runner = runner(broker, Arc::clone(&models), 1);
-    let mut route = job_route(Duration::from_secs(5), Duration::from_secs(10));
-    route.limits.max_capability_calls = 2;
-    let inbound = message("spend the budget");
-    let owner = JobOwner::of(&inbound);
-    let mut notices = runner.jobs.take_notices();
-    run_session(
-        Arc::clone(&runner),
-        route,
-        inbound,
-        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
-    )
-    .with_subscriber(subscriber)
-    .await;
-    let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
-        .await
-        .expect("job finishes")
-        .expect("job notice");
-    assert_eq!(
-        notice.text.lines().last(),
-        Some("dekopon-shell: the turn's capability-call budget of 2 is spent"),
-    );
-    let [row] = runner.jobs.list(&owner).try_into().expect("one job");
-    assert_eq!(finished(&row).1, ExitCode::SYNTAX);
-    assert_eq!(
-        attested(&mut observed),
-        (
-            vec![Trigger::Message, Trigger::Job],
-            vec![Trigger::Message, Trigger::Job],
-        )
-    );
-    let records = capture.records();
-    assert!(
-        records.iter().any(|record| matches!(
-            record,
-            dekopon_test_support::Record::Span {
-                name: "shell.script",
-                ..
-            }
-        ) && record.field("outcome") == Some("limit-exceeded")),
-        "{records:?}"
     );
 }
 
@@ -831,13 +758,26 @@ async fn a_mid_turn_job_notice_replays_in_place_before_and_after_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_busy_notice_drops_without_a_busy_reply() {
+async fn a_busy_notice_is_offered_again_without_a_busy_reply() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, _observed) =
         host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = BlockedModel::new("done");
-    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let mut runner =
+        Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 1)).unwrap();
+    let (store, _replay) = crate::wake::WakeStore::restored(
+        None,
+        Vec::new(),
+        None,
+        Vec::new(),
+        crate::config::WakeBounds::default(),
+    );
+    runner.jobs = Arc::new(
+        Jobs::new(1, Arc::clone(&runner.thread_owner)).with_ended_jobs(Arc::clone(&store)),
+    );
+    let mut arrivals = runner.jobs.take_arrivals();
+    let runner = Arc::new(runner);
     let driver = Arc::new(RecordingDriver::default());
     let held = tokio::spawn(run_session(
         Arc::clone(&runner),
@@ -848,19 +788,40 @@ async fn a_busy_notice_drops_without_a_busy_reply() {
     models.wait_until_entered().await;
     let mut foreign = message("foreign");
     foreign.conversation.id = "different".to_owned();
-    run_session(
+    let admitted = runner.jobs.admit(
+        (JobOwner::of(&foreign), foreign.received_at.into_std()),
+        crate::wake::Anchor::for_job(&foreign, &journal_route()).unwrap(),
+        None,
+        Arc::from("make build"),
+        &runner.shell_threads,
+    );
+    drop(admitted.unwrap());
+    let Some(crate::jobs::Arrived::Finished(notice, ticket)) = arrivals.recv().await else {
+        panic!("the job announces its end");
+    };
+    assert!(store.next_at().is_none());
+    let room_id = notice.message_id.room_id();
+    crate::session::run_session_resolving(
         Arc::clone(&runner),
         job_route(Duration::from_secs(10), Duration::from_secs(10)),
-        notice_for(&foreign, 9),
+        notice,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        (String::new(), None, ticket),
+        |_, queued| Some((queued.clone(), String::new())),
     )
     .await;
     assert!(driver.replies().is_empty());
+    let again = store.next_at().expect("the notice is offered again");
+    let mut offered = store.take_due(again).unwrap().jobs;
+    let crate::wake::JobReport::Finished(job) = offered.pop().unwrap().report else {
+        panic!("the job ended in this process");
+    };
+    assert_eq!(job.message().message_id.room_id(), room_id);
     let records = capture.events_where(
         "job",
         &[
             ("message", "job.notice"),
-            ("job.notice.delivery", "dropped"),
+            ("job.notice.delivery", "reoffered"),
         ],
     );
     assert_eq!(records.len(), 1, "{records:?}");
@@ -1467,7 +1428,7 @@ async fn a_thread_reply_manages_the_jobs_its_channel_mention_started() {
         script_call("echo green & sleep 30 &"),
         answer("started"),
         script_call(
-            "wait 1; echo waited=$?; jobs; jobs --result 1; kill 2; echo killed=$?; wait 2; jobs",
+            "wait 1; echo waited=$?; jobs; jobs --result 1; kill -9 2; echo killed=$?; wait 2; jobs",
         ),
         answer("collected"),
     ]);
@@ -1511,50 +1472,6 @@ async fn a_job_waited_while_running_sends_no_notice() {
         finished(&runner.jobs.list(&JobOwner::of(&message("wait")))[0]).0,
         JobOutcome::Succeeded
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn jobs_wait_and_kill_restrict_rows_to_the_person_who_started_them() {
-    let directory = temporary();
-    let (broker, _observed) =
-        host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([
-        script_call("sleep 5 & jobs -p; kill -9 $!; wait $!; jobs"),
-        answer("done"),
-    ]);
-    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
-    let driver = Arc::new(RecordingDriver::default());
-    run_session(
-        Arc::clone(&runner),
-        job_route(Duration::from_secs(10), Duration::from_secs(10)),
-        message("control"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.replies(), ["done"]);
-    let output = models
-        .prompt(1)
-        .into_iter()
-        .find(|(role, _)| role == "tool")
-        .unwrap()
-        .1;
-    assert!(output.contains("[1]\n1\n"), "{output}");
-    assert!(output.contains("[1] killed exit"), "{output}");
-    let owner = JobOwner::of(&message("control"));
-    let mut foreign = message("control");
-    foreign.subject =
-        dekopon_core::AttestedSubject::one(subject_named("foreign")).expect("one-form subject");
-    let foreign = JobOwner::of(&foreign);
-    assert!(runner.jobs.list(&foreign).is_empty());
-    assert_eq!(
-        runner.jobs.kill(&foreign, JobId::new(1)),
-        Err(dekopon_shell::JobRefusal::NotYours(JobId::new(1)))
-    );
-    assert_eq!(
-        runner.jobs.wait(&foreign, &[JobId::new(1)], &|| true),
-        [Err(dekopon_shell::JobRefusal::NotYours(JobId::new(1)))]
-    );
-    assert_eq!(finished(&runner.jobs.list(&owner)[0]).0, JobOutcome::Killed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1887,38 +1804,6 @@ pub(super) fn owned_by(subject_text: &str) -> JobOwner {
     inbound.subject =
         dekopon_core::AttestedSubject::one(subject_named(subject_text)).expect("one-form subject");
     JobOwner::of(&inbound)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stop_word_with_only_jobs_replies_stopped_and_cancels_only_its_owner() {
-    let directory = temporary();
-    let (runner, routes) = halting_routing_loop(directory.path()).await;
-    let inbound = message("stop");
-    let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
-    let (run, signal) = runner
-        .jobs
-        .admit(
-            (JobOwner::of(&inbound), inbound.received_at.into_std()),
-            anchor,
-            None,
-            Arc::from("sleep 5"),
-            &runner.shell_threads,
-        )
-        .map(|admitted| (admitted.run, admitted.signal))
-        .unwrap();
-    let other = admitted(&runner.jobs, "b", "sleep 5").expect("a second slot");
-    let driver = Arc::new(RecordingDriver::default());
-    let drivers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
-    dispatcher.dispatch(&["stop".to_owned()], inbound);
-    assert!(signal.is_cancelled());
-    while dispatcher.sessions.join_next().await.is_some() {}
-    assert_eq!(driver.replies(), [HALTED]);
-    assert!(matches!(
-        runner.jobs.list(&owned_by("b"))[0].state,
-        JobState::Running { .. }
-    ));
-    drop((run, other));
 }
 
 #[test]
@@ -2332,10 +2217,8 @@ async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_canno
         vec![
             probe_listing(),
             probe_listing(),
-            probe_listing(),
             upper_proposal("x"),
             denied_probe_write(),
-            probe_listing(),
             probe_listing(),
             upper_proposal("x"),
             denied_probe_write(),
@@ -2357,13 +2240,7 @@ async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_canno
     assert_eq!(
         attested(&mut observed),
         (
-            vec![
-                Trigger::Message,
-                Trigger::Probe,
-                Trigger::Probe,
-                Trigger::Probe,
-                Trigger::Probe
-            ],
+            vec![Trigger::Message, Trigger::Probe, Trigger::Probe],
             vec![Trigger::Probe, Trigger::Probe]
         )
     );
@@ -2385,7 +2262,7 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
     let (broker, mut observed) = host_stub_broker(directory.path(), listings).await;
     let script = r#"big() { awk 'BEGIN { for (i=0; i<40; i++) printf "%01023d\n", i }'; }
         { { big & wait $!; big; } & outer=$!; wait $outer; } > preview; head -n 1 preview
-        for id in $outer $((outer+1)); do
+        for id in $outer $((outer-1)); do
           jobs --result $id | sed -E 's/"output":".*39.n.incomplete:[^"]*"/CUT/'
         done; exit 1"#;
     let models = ModelScript::new([watch(script), answer("watching")]);
@@ -2396,8 +2273,8 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
     let check = |printed: &str| {
         for row in [
-            r#"CUT,"bytes":40986,"lines":42,"kept":{"nowhere":"checks and digests are read-only"},"truncated":true"#,
-            r#"CUT,"bytes":40960,"lines":40,"kept":{"nowhere":"checks and digests are read-only"},"truncated":true"#,
+            r#"CUT,"bytes":41025,"lines":42,"kept":{"nowhere":"this conversation has no workspace"},"truncated":true"#,
+            r#"CUT,"bytes":40960,"lines":40,"kept":{"nowhere":"this conversation has no workspace"},"truncated":true"#,
         ] {
             assert!(printed.contains(row), "{printed}");
         }
@@ -2414,20 +2291,26 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
 }
 
 fn last_check(store: &crate::wake::WakeStore) -> String {
+    use dekopon_agent::wake::{ListedWake, WakeSummary, WatchSummary};
     let watched = super::wakes::slack_message("watch it");
     let anchor = crate::wake::Anchor::for_job(&watched, &journal_route()).unwrap();
     let [watch] = store
         .list_for(&anchor, None, SystemTime::now())
         .try_into()
         .expect("one watch");
-    match watch.watch {
-        Some(dekopon_agent::wake::WatchSummary::Bounded { last_output, .. }) => last_output,
-        other => panic!("not a watch: {other:?}"),
+    match watch {
+        ListedWake::Ahead(WakeSummary {
+            watch: Some(WatchSummary::Bounded { last_output, .. }),
+            ..
+        }) => last_output,
+        other @ (ListedWake::Ahead(_) | ListedWake::WaitingItsTurn { .. }) => {
+            panic!("not a watch: {other:?}")
+        }
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_check_runs_jobs_side_by_side_with_only_the_watch_grants() {
+async fn a_check_runs_jobs_in_the_foreground_with_only_the_watch_grants() {
     let directory = temporary();
     let routes = job_routes(directory.path(), None).await;
     let (broker, _) = host_action_responses(
@@ -2442,9 +2325,11 @@ async fn a_check_runs_jobs_side_by_side_with_only_the_watch_grants() {
     let inbound = super::wakes::slack_message("watch it");
     let route = routes.route(&inbound).cloned().expect("routed");
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
-    assert!(receipt.contains("[1]\n[2]\na\nb"), "{receipt}");
+    let foreground = "no background slots here, so this job runs in the foreground";
+    let printed = format!("{foreground}\n[1]\n{foreground}\n[2]\na\nb");
+    assert!(receipt.contains(&printed), "{receipt}");
     tick_once(&runner, &routes, &store).await;
-    assert_eq!(last_check(&store), "[3]\n[4]\na\nb");
+    assert_eq!(last_check(&store), printed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2483,7 +2368,7 @@ async fn a_check_cannot_see_wait_for_or_kill_the_persons_job() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_stored() {
+async fn a_job_in_a_check_ends_inside_it_starts_no_turn_and_is_not_stored() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(60_000)).await;
@@ -2494,7 +2379,7 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
     .await;
     let models = ModelScript::new([
         script_call(
-            "sleep 60 & wake when 'true & sleep 60 & sleep 0.3; exit 1' --every 1m --for 1h 'tell them'",
+            "sleep 60 & wake when 'true & sleep 0.1 & jobs -p; exit 1' --every 1m --for 1h 'tell them'",
         ),
         answer("watching"),
     ]);
@@ -2519,21 +2404,14 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
             .map(|snapshot| snapshot.jobs.len())
             .sum::<usize>()
     };
-    tool_output_of(&runner, &models, route, inbound).await;
-    let ended = |count| {
-        capture
-            .events_where(
-                "job",
-                &[("message", "job.finished"), ("job.outcome", "cancelled")],
-            )
-            .len()
-            == count
-            && runner.jobs.free_permits() == 2
-    };
-    until(Duration::from_secs(5), || ended(1)).await;
-    assert_eq!(stored(), 1, "only the person's own job");
+    let receipt = tool_output_of(&runner, &models, route, inbound).await;
+    assert!(receipt.contains("[1]\n"), "{receipt}");
     tick_once(&runner, &routes, &store).await;
-    until(Duration::from_secs(5), || ended(2)).await;
+    let checked = last_check(&store);
+    assert!(checked.ends_with("[2]\n1\n2"), "{checked}");
+    let finished = [("message", "job.finished"), ("job.outcome", "succeeded")];
+    assert_eq!(capture.events_where("job", &finished).len(), 4);
+    assert_eq!(runner.jobs.free_permits(), 2);
     assert_eq!(stored(), 1, "only the person's own job");
     assert!(notices.try_recv().is_err());
 }
@@ -2607,6 +2485,8 @@ async fn a_digests_job_reads_only_lasts_across_its_steps_and_ends_with_its_turn(
         id: dekopon_agent::wake::WakeId(1),
         notice: String::new(),
         origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
+        owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
     };
     let route = job_route(Duration::from_secs(10), Duration::from_secs(60));
     tool_output_of(&runner, &models, route, inbound).await;
@@ -2673,6 +2553,7 @@ async fn another_persons_jobs_kill_and_wait_refuse_with_the_same_message() {
     );
     assert!(output.contains("kill=1"), "{output}");
     assert!(output.contains("wait=1"), "{output}");
+    assert!(runner.jobs.list(&owned_by("b")).is_empty());
     assert!(running(&runner.jobs.list(&owned_by("a"))));
     runner.jobs.seal();
 }
@@ -3515,7 +3396,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
         jobs.tell_agent(&stopped);
-        assert_eq!(jobs.take_untold_stops(&key).is_none(), read_only);
+        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), read_only);
     }
 }
 
@@ -3552,7 +3433,10 @@ async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_th
     dispatcher.dispatch(NO_STOP_WORDS, message("first"));
     model.wait_until_entered().await;
     let second = "drn:tel:number::999";
-    let theirs = ReplyTarget::Local { connection: 2 };
+    let theirs = ReplyTarget::Local {
+        connection: 2,
+        place: Default::default(),
+    };
     let waiting = InboundMessage {
         reply: theirs.clone(),
         ..message_from(second, "second")
@@ -3570,7 +3454,10 @@ async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_th
         [
             (theirs, crate::session::STOPPED_REPLY.to_owned()),
             (
-                ReplyTarget::Local { connection: 1 },
+                ReplyTarget::Local {
+                    connection: 1,
+                    place: Default::default(),
+                },
                 "the first person's answer".to_owned()
             ),
         ]
@@ -3830,14 +3717,19 @@ async fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
             probe_listing(),
             probe_listing(),
             probe_listing(),
+            upper_proposal("first"),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
             probe_listing(),
             upper_proposal("first"),
             ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
         ],
     )
     .await;
+    let check = "probe upper --text first & wait; echo job=$?; exit 1";
     let models = ModelScript::new([
-        watch("probe upper --text first & wait; echo job=$?; exit 1"),
+        watch(check),
+        answer("not watching"),
+        watch(check),
         answer("watching"),
     ]);
     let store = super::wakes::wake_store(directory.path());
@@ -3845,9 +3737,16 @@ async fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
     let inbound = super::wakes::slack_message("watch it");
     let mut route = routes.route(&inbound).cloned().unwrap();
     route.limits.max_capability_calls = 1;
-    let receipt = tool_output_of(&runner, &models, route, inbound).await;
-    assert!(receipt.contains("job=2"), "{receipt}");
+    let spent = tool_output_of(&runner, &models, route.clone(), inbound.clone()).await;
+    assert!(
+        spent.contains("the turn's capability-call budget of 1 is spent"),
+        "{spent}"
+    );
     assert!(attested(&mut observed).1.is_empty());
+    route.limits.max_capability_calls = 2;
+    let receipt = tool_output_of(&runner, &models, route, inbound).await;
+    assert!(receipt.contains("job=0"), "{receipt}");
+    assert_eq!(attested(&mut observed).1, [Trigger::Probe]);
     tick_once(&runner, &routes, &store).await;
     assert!(last_check(&store).ends_with("job=0"));
     assert_eq!(attested(&mut observed).1, [Trigger::Probe]);

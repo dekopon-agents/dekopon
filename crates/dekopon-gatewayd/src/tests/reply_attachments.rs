@@ -869,12 +869,11 @@ async fn slack_posts_require_a_separate_grant_and_a_successful_invocation() {
         )
         .await;
         assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).count(), 2);
-        assert_eq!(
-            model
+        assert!(
+            !model
                 .prompt(0)
                 .iter()
-                .any(|(_, text)| text.contains("chat slack message post")),
-            listed
+                .any(|(_, text)| text.contains("chat slack message post"))
         );
         let posts = service.calls_to("/api/chat.postMessage");
         assert_eq!(posts.len(), 1);
@@ -1440,6 +1439,45 @@ async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_queued_for_a_post_that_is_too_long_goes_with_the_next_post() {
+    let (capture, _guard) = capture_spans();
+    let service = SlackStandIn::start(None);
+    let directory = temporary();
+    let mut replies = three_image_broker_replies();
+    replies[0] = plain_response(post_listing());
+    for text in ["x".repeat(MAX_OUTBOUND_TEXT_BYTES + 1), "short".to_owned()] {
+        replies.push(plain_response(post_proposal(&text)));
+        replies.push(queued_response_of(vec![]));
+    }
+    let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+    let model = ModelScript::new([
+        script_call("probe upper --text a; probe upper --text b; probe upper --text c"),
+        script_call(
+            "probe upper --text send; chat slack message post long; chat slack message post short",
+        ),
+        answer("done"),
+    ]);
+    run_session(
+        runner(broker, Arc::clone(&model), 4),
+        route(model_config()),
+        slack_inbound(),
+        slack(&service.mock.base).driver(),
+    )
+    .await;
+    let tool = tool_message(&model, 2);
+    assert!(
+        tool.contains("the post is too long for one message"),
+        "{tool}"
+    );
+    let shares = service.completions();
+    assert_eq!(shares.len(), 1, "{tool}");
+    assert_eq!(shares[0]["initial_comment"], "short");
+    assert_eq!(shares[0]["files"].as_array().unwrap().len(), 3);
+    assert_eq!(dispatched(&capture, "true"), ids(1..=3));
+    assert!(dispatched(&capture, "false").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_chat_driver_declares_its_attachments_per_reply() {
     use crate::transport::HELD_REPLY;
     use dekopon_agent::attachment::{AttachmentLimit, Holding};
@@ -1532,6 +1570,7 @@ async fn plot_in_a_terminal(read_only: bool) -> (u8, Vec<Vec<u8>>, Vec<u8>) {
         files: Vec::new(),
         out: Some(saved.clone()),
         json: false,
+        listen: false,
         stop: false,
         pipe: false,
         socket: Some(socket),
@@ -2146,5 +2185,207 @@ async fn an_attachment_queued_beside_ask_requires_a_regular_reply() {
                 .iter()
                 .all(|body| !body.contains("dekopon-answer-"))
         );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    Nothing,
+    Restart,
+    RefusedTurn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lost {
+    Share,
+    ShareRefused,
+    ShareWithTheWords,
+    ShareAfterLongText,
+    AnswerEdit,
+    PostShare,
+    PostTextAfterRefusedShare,
+    DiscordFile,
+}
+
+fn chat_losing(lost: Lost) -> String {
+    let base = Arc::new(Mutex::new(String::new()));
+    let own = Arc::clone(&base);
+    let endpoint = serve_http(move |path, _, body| {
+        let no_answer = match lost {
+            Lost::Share | Lost::ShareWithTheWords | Lost::ShareAfterLongText | Lost::PostShare => {
+                path == "/api/files.completeUploadExternal"
+            }
+            Lost::AnswerEdit => path == "/api/chat.update",
+            Lost::PostTextAfterRefusedShare => {
+                path == "/api/chat.postMessage" && body.contains("unsure")
+            }
+            Lost::DiscordFile => path.ends_with("/messages"),
+            Lost::ShareRefused => false,
+        };
+        if no_answer {
+            return Vec::new();
+        }
+        let body = match path {
+            "/api/files.getUploadURLExternal" => json!({
+                "ok": true, "file_id": "f-0", "upload_url": format!("{}/upload", own.lock()),
+            }),
+            "/api/files.completeUploadExternal" => json!({"ok": false, "error": "access_denied"}),
+            _ => json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"}),
+        }
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    });
+    base.lock().clone_from(&endpoint);
+    endpoint
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_restart() {
+    const MAY: &str = "[gateway: a previous asset send may not have arrived: asset-1.pdf (chat-asset:1). The person may already have it; ask before making or sending it again.]";
+    const DID_NOT: &str = "[gateway: a previous asset send did not complete: asset-1.pdf (chat-asset:1). Sent flags remain set; no automatic retry was made.]";
+    const WORDS: &str = "[gateway: Your previous answer may not have been delivered";
+    for (lost, between, expected) in [
+        (Lost::Share, Between::Nothing, &[MAY][..]),
+        (Lost::Share, Between::Restart, &[MAY]),
+        (Lost::Share, Between::RefusedTurn, &[MAY]),
+        (Lost::ShareRefused, Between::Nothing, &[DID_NOT]),
+        (Lost::ShareRefused, Between::Restart, &[DID_NOT]),
+        (Lost::ShareWithTheWords, Between::Nothing, &[MAY, WORDS]),
+        (Lost::ShareWithTheWords, Between::Restart, &[WORDS]),
+        (Lost::ShareAfterLongText, Between::Nothing, &[MAY]),
+        (Lost::ShareAfterLongText, Between::Restart, &[MAY]),
+        (Lost::AnswerEdit, Between::Nothing, &[DID_NOT, WORDS]),
+        (Lost::AnswerEdit, Between::Restart, &[WORDS]),
+        (Lost::PostShare, Between::Nothing, &[MAY]),
+        (Lost::PostShare, Between::Restart, &[MAY]),
+        (
+            Lost::PostTextAfterRefusedShare,
+            Between::Nothing,
+            &[DID_NOT],
+        ),
+        (
+            Lost::PostTextAfterRefusedShare,
+            Between::Restart,
+            &[DID_NOT],
+        ),
+        (Lost::DiscordFile, Between::Nothing, &[DID_NOT]),
+        (Lost::DiscordFile, Between::Restart, &[]),
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let posts = matches!(lost, Lost::PostShare | Lost::PostTextAfterRefusedShare);
+        let mut replies = vec![
+            plain_response(post_listing()),
+            plain_response(upper_proposal("create")),
+            asset_response(b"%PDF-1.7", "application/pdf"),
+            plain_response(upper_proposal("send")),
+            queued_response(1),
+        ];
+        if posts {
+            replies.push(plain_response(post_proposal("unsure")));
+            replies.push(queued_response_of(vec![]));
+        }
+        replies.extend([post_listing(), post_listing()].map(plain_response));
+        let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
+        let over_budget = InferenceError::OverBudget(dekopon_model_token_governor::Refusal {
+            agent: "reviewer".parse().unwrap(),
+            meter: dekopon_model_token_governor::MeterKind::Credit,
+            limit: dekopon_model_token_governor::Tokens(10),
+            remaining: 0,
+            requested: dekopon_model_token_governor::Tokens(11),
+            retry: dekopon_model_token_governor::Retry::Never,
+        });
+        let models = ModelScript::results([
+            Ok(script_call("probe upper --text create")),
+            Ok(script_call(if posts {
+                "probe upper --text send; chat slack message post unsure"
+            } else {
+                "probe upper --text send"
+            })),
+            Ok(match lost {
+                Lost::ShareAfterLongText => answer(&"word ".repeat(2_600)),
+                Lost::Share
+                | Lost::ShareRefused
+                | Lost::ShareWithTheWords
+                | Lost::AnswerEdit
+                | Lost::PostShare
+                | Lost::PostTextAfterRefusedShare
+                | Lost::DiscordFile => answer("Here is the report."),
+            }),
+            match between {
+                Between::RefusedTurn => Err(over_budget),
+                Between::Nothing | Between::Restart => Ok(answer("next")),
+            },
+            Ok(answer("next")),
+        ]);
+        let start =
+            |broker| journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let first = start(broker.clone());
+        let route = persistent_route(model_config(), window());
+        let endpoint = chat_losing(lost);
+        let (mut inbound, driver) = match lost {
+            Lost::DiscordFile => {
+                let mut inbound = message("draw a report");
+                inbound.reply = ReplyTarget::Discord {
+                    channel_id: "c0123abc".into(),
+                    reply_to: None,
+                };
+                (inbound, discord(&endpoint).driver())
+            }
+            Lost::Share
+            | Lost::ShareRefused
+            | Lost::ShareWithTheWords
+            | Lost::ShareAfterLongText
+            | Lost::AnswerEdit
+            | Lost::PostShare
+            | Lost::PostTextAfterRefusedShare => (slack_inbound(), slack(&endpoint).driver()),
+        };
+        if matches!(lost, Lost::Share | Lost::ShareRefused | Lost::AnswerEdit) {
+            inbound.liveness = Some(LivenessTarget::Slack {
+                channel_id: "d0123abc".into(),
+                thread_ts: "1712345678.000100".into(),
+                message_ts: "1712345678.000100".into(),
+                initiator_user_id: "u9xyz".into(),
+                conversation_id: inbound.conversation.key(),
+            });
+        }
+        run_session(Arc::clone(&first), route.clone(), inbound, driver).await;
+        let quiet = || Arc::new(RecordingDriver::default());
+        let turn = |id: &str| {
+            let mut inbound = slack_inbound();
+            inbound.message_id = MessageId::Native(id.into());
+            inbound
+        };
+        let runner = match between {
+            Between::Nothing => first,
+            Between::Restart => {
+                drop(first);
+                start(broker)
+            }
+            Between::RefusedTurn => {
+                run_session(Arc::clone(&first), route.clone(), turn("refused"), quiet()).await;
+                first
+            }
+        };
+        let before = models.requests();
+        run_session(runner, route, turn("next"), quiet()).await;
+
+        assert_eq!(models.requests(), before + 1, "{lost:?}, {between:?}");
+        let prompt = models.prompt(models.requests() - 1);
+        for notice in [MAY, DID_NOT, WORDS] {
+            let told: usize = prompt
+                .iter()
+                .map(|(_, text)| text.matches(notice).count())
+                .sum();
+            assert_eq!(
+                told,
+                usize::from(expected.contains(&notice)),
+                "{lost:?}, {between:?}, {notice}: {prompt:?}"
+            );
+        }
     }
 }

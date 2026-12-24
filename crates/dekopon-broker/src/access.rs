@@ -1,9 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use dekopon_core::{CapabilityId, PrincipalId, Subject};
-use dekopon_policy::{Access, ChatPartition, PolicyRequest, PolicyTarget, RequestError, Unknown};
+use dekopon_core::{CapabilityId, PrincipalId, SecretDrn, SecretSinkKind, Subject};
+use dekopon_policy::{
+    Access, ChatPartition, PolicyRequest, PolicyTarget, RequestError, SecretSelection, Unknown,
+};
 
-use crate::{Attestation, AttestorGrant, AuthenticatedContext, Broker, policy_context};
+use crate::{
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, ConstraintSet, SecretUseBinding,
+    policy_context,
+};
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct SessionAccess {
@@ -17,6 +22,19 @@ pub struct SessionAccess {
 pub struct ToolAccess {
     pub grant: Access,
     pub http: Option<Access>,
+    pub login: Option<LoginProblem>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoginProblem {
+    Unlisted,
+    Closed(ClosedLogins),
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ClosedLogins {
+    pub listed: BTreeSet<SecretDrn>,
+    pub open_unlisted: BTreeSet<SecretDrn>,
 }
 
 impl Broker {
@@ -103,14 +121,93 @@ impl Broker {
                 .as_ref()
                 .map(|_| evaluate(set.policy_target(id), &http_fields))
                 .transpose()?;
+            let login = match &http {
+                None | Some(Access::Denied) => None,
+                Some(Access::Allowed | Access::Conditional(_)) => {
+                    self.login_problem(&context, id, set, |target| evaluate(target, unknown))?
+                }
+            };
             session.tools.insert(
                 id.clone(),
                 ToolAccess {
                     grant: access,
                     http,
+                    login,
                 },
             );
         }
         Ok(session)
+    }
+
+    fn login_problem(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        decide: impl Fn(PolicyTarget) -> Result<Access, RequestError>,
+    ) -> Result<Option<LoginProblem>, RequestError> {
+        let Some(list) = self.constraints.listed(context.actor(), &set.provider) else {
+            return Ok(None);
+        };
+        let open = |secret: &SecretDrn, sink: SecretSinkKind, selection: SecretSelection| {
+            let access = decide(PolicyTarget::SecretUse {
+                secret: secret.clone(),
+                capability: capability.clone(),
+                provider: set.provider.clone(),
+                sink,
+                selection,
+            })?;
+            Ok::<_, RequestError>(match access {
+                Access::Allowed | Access::Conditional(_) => true,
+                Access::Denied => false,
+            })
+        };
+        let defaults = list
+            .default
+            .iter()
+            .map(|secret| (secret, SecretSelection::Default));
+        let picks = list
+            .pick
+            .difference(&list.default)
+            .map(|secret| (secret, SecretSelection::Proposed));
+        let logins = defaults.chain(picks).collect::<Vec<_>>();
+        if logins.is_empty() {
+            return Ok(None);
+        }
+        let usable = |binding: &SecretUseBinding, selection| match selection {
+            SecretSelection::Default => true,
+            SecretSelection::Proposed | SecretSelection::Egress => !binding.sends_nothing(),
+        };
+        let mut closed = ClosedLogins {
+            listed: BTreeSet::new(),
+            open_unlisted: BTreeSet::new(),
+        };
+        let mut unlisted = Vec::new();
+        for (secret, selection) in logins {
+            match self
+                .secrets
+                .http_binding(capability, secret)
+                .filter(|binding| usable(binding, selection))
+            {
+                Some(binding) if open(secret, binding.sink, selection)? => return Ok(None),
+                Some(_) => {
+                    closed.listed.insert(secret.clone());
+                }
+                None => unlisted.push((secret, selection)),
+            }
+        }
+        if closed.listed.is_empty() {
+            return Ok(Some(LoginProblem::Unlisted));
+        }
+        for (secret, selection) in unlisted {
+            for binding in self.secrets.bindings.iter().filter(|binding| {
+                &binding.secret == secret && binding.serves_http() && usable(binding, selection)
+            }) {
+                if open(secret, binding.sink, selection)? {
+                    closed.open_unlisted.insert(secret.clone());
+                }
+            }
+        }
+        Ok(Some(LoginProblem::Closed(closed)))
     }
 }

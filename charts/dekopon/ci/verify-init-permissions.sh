@@ -965,23 +965,9 @@ providerSet:
 storage:
   rootPath: /var/lib/dekopon-provider-storage
   maxRootBytes: 2147483648
-  maxNamespaces: 4096
   maxNamespaceBytes: 67108864
-  maxFilesPerNamespace: 64
   maxFileBytes: 16777216
   maxOpenHandles: 256
-  maxHandlesPerInvocation: 32
-  maxHostCallsPerInvocation: 4096
-  maxReadBytesPerCall: 262144
-  maxReadBytesPerInvocation: 16777216
-  maxWriteBytesPerCall: 16777216
-  maxWriteBytesPerInvocation: 16777216
-  maxEntropyBytesPerCall: 256
-  maxEntropyBytesPerInvocation: 4096
-  lockTimeoutMs: 5000
-  finalizationBudgetMs: 5000
-  maxActiveInvocations: 64
-  startupMaxEntries: 100000
 YAML
   printf "apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: ghcr.io/dekopon-agents/provider-date@sha256:f67568692751c4d42b23afadb5b66844b026c4c596d8d9423b70cb3b9f1c66f9\n" > /p/..fixture/providers.yaml
   chmod 0444 /b/..fixture/broker.yaml

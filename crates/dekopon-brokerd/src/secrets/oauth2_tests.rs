@@ -602,7 +602,7 @@ async fn refresh_modes_parse_strictly_and_semantic_errors_name_each_drn() {
         }
         let parsed: SecretSource = serde_json::from_value(value).unwrap();
         let mut map = map(&record, endpoint, None);
-        map.secrets[0].source = parsed;
+        map.secrets[0].source = Some(parsed);
         assert!(
             validate_map(
                 map,
@@ -1093,7 +1093,7 @@ async fn a_record_shared_by_three_entries_reports_all_three() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
     let mut file = map(&path, "https://one.example/token", None);
-    file.secrets[1].source = source(&path, "https://two.example/token");
+    file.secrets[1].source = Some(source(&path, "https://two.example/token"));
     let mut third = file.secrets[0].clone();
     third.drn = drn("three");
     third.source = serde_json::from_value(json!({

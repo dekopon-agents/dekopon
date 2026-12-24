@@ -11,7 +11,7 @@ documentation = "https://docs.rs/dekopon-gatewayd"
 readme = "README.md"
 keywords = ["agents", "daemon", "slack", "llm", "orchestration"]
 categories = ["command-line-utilities", "network-programming"]
-include = ["src/**", "examples/access/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
+include = ["src/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
 
 [features]
 fauxlack = []
@@ -67,6 +67,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 vt100 = "0.18.1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+cap.workspace = true
+
 [dev-dependencies]
 # The same features whichever packages a test command names, so this crate's tests build once.
 dekopon-gatewayd = { path = ".", features = ["fauxlack"] }
@@ -100,7 +103,3 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
-
-[[example]]
-name = "access"
-test = true

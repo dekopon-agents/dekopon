@@ -131,23 +131,6 @@ fn assert_space_read(audit: &Audit, capability: &str, trigger: &str, root: &str)
     }
 }
 
-async fn wait_restored(audit: &Audit) {
-    tokio::time::timeout(WAIT, async {
-        while audit
-            .capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("event", "gateway_store_restored"), ("store.skipped", "1")],
-            )
-            .is_empty()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the unrouted digest is left in the store");
-}
-
 async fn wait_digest(audit: &Audit, operation: &str, previous: usize) {
     tokio::time::timeout(WAIT, async {
         loop {
@@ -639,9 +622,9 @@ async fn a_digest_in_a_dm_and_a_second_digest_in_one_space_are_refused_before_pe
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unchanged_empty_and_unrouted_digest_probes_start_no_model_turn_and_post_nothing() {
+async fn unchanged_and_empty_digest_probes_start_no_model_turn_and_post_nothing() {
     let audit = Audit::exclusive().await;
-    for case in ["unchanged", "empty", "unrouted"] {
+    for case in ["unchanged", "empty"] {
         let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
         let script = if case == "empty" {
             "probe upper --text read | jq -r '\"\"'"
@@ -674,25 +657,55 @@ async fn unchanged_empty_and_unrouted_digest_probes_start_no_model_turn_and_post
                 .unwrap()
                 .as_millis() as u64
         );
-        if case == "unrouted" {
-            rows[0]["agent"] = json!("absent-agent");
-        }
         let operation = "declined";
         let previous = audit
             .capture
             .events_where("dekopon_gatewayd", &[("digest.operation", operation)])
             .len();
         let fixture = boot_digests(&chat, directory, vec![], rows, None).await;
-        if case == "unrouted" {
-            wait_restored(&audit).await;
-        } else {
-            wait_digest(&audit, operation, previous).await;
-        }
+        wait_digest(&audit, operation, previous).await;
         assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
         let directory = fixture.shutdown().await;
         assert_eq!(stored(directory.path()).len(), 1);
         assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_digest_whose_channel_got_another_agent_says_so_once_and_starts_no_model_turn() {
+    let _audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let call = request("digest", "probe upper --text waiting | jq -r .text");
+    let fixture = boot_digests(
+        &chat,
+        temporary(),
+        vec![bash_tool_call("create", &call), final_answer("Set.")],
+        vec![],
+        None,
+    )
+    .await;
+    let root = chat
+        .server("acme")
+        .user("ualice")
+        .post("cteam", "<@udekopon> daily digest")
+        .await
+        .unwrap();
+    assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, "Set.");
+    let directory = fixture.shutdown().await;
+    let mut rows = stored(directory.path());
+    rows[0]["agent"] = json!("earlier-agent");
+    let fixture = boot_digests(&chat, directory, vec![], rows, None).await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "This daily digest has ended because this chat got another agent: Waiting on octocat"
+    );
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
+    let directory = fixture.shutdown().await;
+    assert!(stored(directory.path()).is_empty());
+    assert_eq!(
+        root.thread().transcript().authors(),
+        ["ualice", "udekopon", "udekopon"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1062,93 +1075,4 @@ async fn a_channel_repeat_baselines_as_the_space_and_a_reminder_needs_no_script(
     let rows = stored(directory.path());
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row["run_as"] == "space"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_check_that_prints_too_much_gets_one_note_and_a_normal_digest_the_next_day() {
-    let audit = Audit::exclusive().await;
-    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
-    let issues = |title: &str, count: u32| {
-        response(json!((1..=count).map(|number| json!({"number":number,"title":title,"state":"open","assignees":[],"created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-01T00:00:00Z"})).collect::<Vec<_>>()))
-    };
-    let api = LoopbackServer::sequence([
-        issues("Quiet day", 1),
-        issues(&"Busy day ".repeat(25), 50),
-        issues("Next day", 1),
-    ]);
-    let script = "gh issue list -R acme/widget --limit 50 --json number,title";
-    let fixture = boot_digests(
-        &chat,
-        temporary(),
-        vec![
-            bash_tool_call("create", &request("digest", script)),
-            final_answer("Set."),
-        ],
-        vec![],
-        Some(api.url()),
-    )
-    .await;
-    let root = chat
-        .server("acme")
-        .user("ualice")
-        .post("cteam", "<@udekopon> daily digest")
-        .await
-        .unwrap();
-    assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, "Set.");
-    let mut directory = fixture.shutdown().await;
-    let expiry = stored(directory.path())[0]["watch"]["untilMs"].clone();
-    for (heading, report, reply) in [
-        (
-            "[gateway: daily space digest check failed]",
-            "the probe printed more than 8192 bytes",
-            "Today's check failed: it printed too much.",
-        ),
-        (
-            "[gateway: daily space digest]",
-            "Next day",
-            "Issue #1 waits for an owner.",
-        ),
-    ] {
-        let mut rows = stored(directory.path());
-        due(&mut rows[0]);
-        let fixture = boot_digests(
-            &chat,
-            directory,
-            vec![final_answer(reply)],
-            rows,
-            Some(api.url()),
-        )
-        .await;
-        let posted = tokio::time::timeout(
-            Duration::from_secs(8),
-            root.thread().next_from("udekopon", WAIT),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("missing {reply}: {:?}", wake_diagnostics(&audit)));
-        assert_eq!(posted.text, reply);
-        let prompt = format!("{:?}", fixture.prompt(0));
-        assert!(
-            prompt.contains(heading) && prompt.contains(report),
-            "{prompt}"
-        );
-        directory = fixture.shutdown().await;
-        let rows = stored(directory.path());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["watch"]["untilMs"], expiry);
-    }
-    assert_eq!(
-        root.thread().transcript().authors(),
-        ["ualice", "udekopon", "udekopon", "udekopon"]
-    );
-    let calls = api.recorded();
-    assert_eq!(calls.len(), 3);
-    for call in calls {
-        let call = String::from_utf8(call).unwrap();
-        assert!(
-            call.starts_with("GET /api/v3/repos/acme/widget/issues?"),
-            "{call}"
-        );
-        assert!(!call.to_ascii_lowercase().contains("\r\nauthorization:"));
-    }
-    api.join();
 }

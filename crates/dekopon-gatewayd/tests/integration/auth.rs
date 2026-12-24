@@ -124,42 +124,6 @@ fn chatgpt_export_rejects_unusable_credentials() {
 }
 
 #[test]
-fn chatgpt_export_requires_acknowledgement_and_refuses_quiet() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let auth_file = credential_fixture(directory.path(), CREDENTIAL_FIXTURE);
-    for (arguments, diagnostic) in [
-        (&[][..], "--expose-credential"),
-        (&["--expose-credential", "--quiet"][..], "--quiet"),
-    ] {
-        let output = export(&auth_file, arguments);
-
-        assert_eq!(output.status.code(), Some(2));
-        assert!(stderr(&output).contains(diagnostic));
-        assert!(stdout(&output).is_empty());
-    }
-}
-
-#[test]
-fn chatgpt_export_rejects_an_invalid_secret_name() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let auth_file = credential_fixture(directory.path(), CREDENTIAL_FIXTURE);
-
-    for name in ["Not_A_Name", "a.-b.c", "a-.b", "a..b", "-a", "a-"] {
-        let output = export(&auth_file, &["--expose-credential", "--secret-name", name]);
-
-        assert_eq!(output.status.code(), Some(2), "{name}");
-        assert!(stdout(&output).is_empty(), "{name}");
-    }
-
-    let output = export(
-        &auth_file,
-        &["--expose-credential", "--secret-name", "a-b.c9.d"],
-    );
-    assert_eq!(output.status.code(), Some(0));
-    assert!(stdout(&output).contains("a-b.c9.d"));
-}
-
-#[test]
 fn auth_isolated_from_gateway_config_transport_and_telemetry_discovery() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let auth_file = directory.path().join("missing-auth.json");

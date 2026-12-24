@@ -97,18 +97,14 @@ impl WcColumns {
         .collect()
     }
 
-    pub(crate) fn row(self, counts: WcCounts, name: &str) -> String {
+    pub(crate) fn row(self, counts: WcCounts, name: Option<&str>) -> String {
         let chosen = match self.chosen(counts) {
             none if none.is_empty() => vec![counts.lines, counts.words, counts.bytes],
             chosen => chosen,
         };
-        let mut row = String::new();
-        for count in chosen {
-            row.push_str(&format!("{count} "));
-        }
-        row.push_str(name);
-        row.push('\n');
-        row
+        let mut row: Vec<String> = chosen.iter().map(ToString::to_string).collect();
+        row.extend(name.map(str::to_owned));
+        row.join(" ") + "\n"
     }
 }
 
@@ -122,7 +118,7 @@ pub(crate) fn wc_row(
     let mut state = State::new(Operation::Wc(columns));
     state.count(reader, budget)?;
     let counts = state.counts()?;
-    super::sed::emit_chunks(columns.row(counts, name).as_bytes(), budget, emit)?;
+    super::sed::emit_chunks(columns.row(counts, Some(name)).as_bytes(), budget, emit)?;
     total.lines = total.lines.saturating_add(counts.lines);
     total.words = total.words.saturating_add(counts.words);
     total.bytes = total.bytes.saturating_add(counts.bytes);
@@ -285,7 +281,6 @@ struct State {
     bytes: usize,
     in_word: bool,
     utf8: Vec<u8>,
-    ended: bool,
 }
 
 impl State {
@@ -301,7 +296,6 @@ impl State {
             bytes: 0,
             in_word: false,
             utf8: Vec::new(),
-            ended: true,
         }
     }
 
@@ -324,7 +318,7 @@ impl State {
             ));
         }
         Ok(WcCounts {
-            lines: self.lines + usize::from(self.bytes > 0 && !self.ended),
+            lines: self.lines,
             words: self.words,
             bytes: self.bytes,
         })
@@ -335,7 +329,6 @@ impl State {
         self.lines = self
             .lines
             .saturating_add(chunk.iter().filter(|byte| **byte == b'\n').count());
-        self.ended = chunk.ends_with(b"\n");
         if matches!(
             self.operation,
             Operation::Wc(
@@ -392,14 +385,8 @@ impl State {
         )?;
         match &self.operation {
             Operation::Cut { delimiter, mode } => {
-                if !emit_cut(line, *delimiter, mode, budget, emit)? {
-                    return Ok(false);
-                }
-                if bytes.ends_with(b"\n") {
-                    super::sed::emit_chunks(b"\n", budget, emit)
-                } else {
-                    Ok(true)
-                }
+                Ok(emit_cut(line, *delimiter, mode, budget, emit)?
+                    && super::sed::emit_chunks(b"\n", budget, emit)?)
             }
             Operation::Uniq { .. } => {
                 if self.run > 0
@@ -417,7 +404,6 @@ impl State {
                 Ok(true)
             }
             Operation::Sort { .. } => {
-                self.ended = bytes.ends_with(b"\n");
                 let charge = budget.charge_entry::<SortedLine>(Some(charge), 0)?;
                 self.sorted.push((bytes, charge));
                 Ok(true)
@@ -449,6 +435,9 @@ impl State {
                 return Ok(false);
             }
             if !super::sed::emit_chunks(&self.previous, budget, emit)? {
+                return Ok(false);
+            }
+            if !self.previous.ends_with(b"\n") && !super::sed::emit_chunks(b"\n", budget, emit)? {
                 return Ok(false);
             }
         }
@@ -503,28 +492,17 @@ impl State {
                     {
                         continue;
                     }
-                    if last.is_some() && !super::sed::emit_chunks(b"\n", budget, emit)? {
-                        return Ok(());
-                    }
-                    if !super::sed::emit_chunks(line, budget, emit)? {
+                    if !super::sed::emit_chunks(line, budget, emit)?
+                        || !super::sed::emit_chunks(b"\n", budget, emit)?
+                    {
                         return Ok(());
                     }
                     last = Some(line);
                 }
-                if last.is_some() && self.ended {
-                    super::sed::emit_chunks(b"\n", budget, emit)?;
-                }
             }
             Operation::Wc(columns) => {
-                let counts = self.counts()?;
-                let result = match columns.chosen(counts).as_slice() {
-                    [] => {
-                        serde_json::json!({"lines": counts.lines, "words": counts.words, "bytes": counts.bytes})
-                    }
-                    [one] => serde_json::json!(one),
-                    chosen => serde_json::json!(chosen),
-                };
-                super::sed::emit_chunks(format!("{result}\n").as_bytes(), budget, emit)?;
+                let row = columns.row(self.counts()?, None);
+                super::sed::emit_chunks(row.as_bytes(), budget, emit)?;
             }
             Operation::Cut { .. } => {}
         }
