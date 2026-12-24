@@ -289,60 +289,6 @@ async fn signed_png_and_jpeg_captions_are_lazy_and_optional() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn six_staggered_signed_photos_form_one_lazy_batch_after_the_quiet_interval() {
-    use crate::collection::{Collector, Offered};
-    let config = serde_json::from_value(json!({
-        "name":"wa", "kind":"whatsappCloudApi", "appSecretEnv":"APP",
-        "verifyTokenEnv":"VERIFY", "accessTokenEnv":"ACCESS", "bind":"127.0.0.1:9080",
-        "callbackPath":"/wa", "wabaId":"123", "phoneNumberId":"456", "graphApiVersion":"v25.0"
-    }))
-    .unwrap();
-    let mut collector = Collector::new(&[config], 4);
-    let (state, mut receiver) = super::tests::state_and_receiver();
-    let start = tokio::time::Instant::now();
-    let mut previous = 0;
-    for (index, millis) in [0, 50, 3100, 3230, 3670, 4320].into_iter().enumerate() {
-        tokio::time::advance(Duration::from_millis(millis - previous)).await;
-        previous = millis;
-        assert!(collector.take_due(tokio::time::Instant::now()).is_empty());
-        let mut body = photo_webhook("image/jpeg", (index == 0).then_some("edit all six"));
-        body["entry"][0]["changes"][0]["value"]["messages"][0]["id"] =
-            json!(format!("wamid.photo{index}"));
-        let response = receive_webhook(
-            State(state.clone()),
-            super::tests::signed_request(body.to_string().as_bytes()),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let mut delivery = receiver.try_recv().unwrap();
-        let message = delivery.messages.pop_front().unwrap();
-        assert_eq!(message.assets[0].size, None);
-        assert!(matches!(
-            collector.offer(crate::collection::tests::route("a"), message),
-            Offered::Pending
-        ));
-    }
-    let deadline = start + Duration::from_millis(9320);
-    assert_eq!(collector.deadline(), Some(deadline));
-    assert!(
-        collector
-            .take_due(deadline - Duration::from_nanos(1))
-            .is_empty()
-    );
-    let ready = collector.take_due(deadline);
-    assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].assets.len(), 6);
-    assert_eq!(ready[0].constituents.len(), 6);
-    assert_eq!(ready[0].message_id.to_string(), "wamid.photo0");
-    assert!(ready[0].text.contains("edit all six"));
-    assert!(
-        collector
-            .take_due(deadline + Duration::from_secs(60))
-            .is_empty()
-    );
-}
-
 #[tokio::test]
 async fn png_and_jpeg_downloads_validate_metadata_signature_and_phone_scope() {
     for (mime, bytes) in [("image/png", PNG), ("image/jpeg", JPEG)] {
@@ -940,6 +886,24 @@ async fn oversized_whatsapp_media_names_the_cap_before_any_upload_or_text() {
     );
     assert!(peer.requests.lock().is_empty());
     peer.finish().await;
+}
+
+pub(crate) struct SignedCallback {
+    state: WebhookState,
+    receiver: dekopon_concurrency::Receiver<QueuedDelivery>,
+}
+impl SignedCallback {
+    pub fn new() -> Self {
+        let (state, receiver) = super::tests::state_and_receiver();
+        Self { state, receiver }
+    }
+    pub async fn deliver(&mut self, webhook: &Value) -> InboundMessage {
+        let request = super::tests::signed_request(webhook.to_string().as_bytes());
+        let response = receive_webhook(State(self.state.clone()), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut delivery = self.receiver.try_recv().expect("signed delivery queued");
+        delivery.messages.pop_front().expect("one message")
+    }
 }
 
 pub(crate) async fn admitted_photo(

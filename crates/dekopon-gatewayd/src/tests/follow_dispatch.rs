@@ -622,6 +622,7 @@ async fn a_mention_refused_after_a_running_turn_leaves_the_waiting_message_its_t
 #[tokio::test]
 async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
     for left in [Left::OwnCommand, Left::StopWord] {
+        let (capture, _guard) = capture_spans();
         let fixture = DiscordFollow::new().await;
         let mut responses = vec![unmapped()];
         responses.extend(listings(1, &["cli-probe.upper"]));
@@ -652,5 +653,14 @@ async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
             [Subject::discord_user(BOB).unwrap()],
             "{left:?}"
         );
+        let outcomes: Vec<_> = capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_input_disposition")],
+            )
+            .iter()
+            .filter_map(|event| event.field("outcome").map(str::to_owned))
+            .collect();
+        assert_eq!(outcomes, ["unauthorized", "follow-inactive"], "{left:?}");
     }
 }

@@ -75,7 +75,6 @@ impl Serving {
                 }
             },
             GRACE,
-            crate::collection::Collector::new(&[], 4),
         ));
         Self {
             gate,

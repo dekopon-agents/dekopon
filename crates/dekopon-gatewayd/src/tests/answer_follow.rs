@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    collection::Collector,
     follow::{Debounce, FollowHome, FollowTable, FollowTicket, STAY},
     gateway::{CurrentGeneration, Gateway},
     transport::slack::SlackTransport,
@@ -79,7 +78,6 @@ struct Room {
     asked: mpsc::UnboundedReceiver<RequestEnvelope>,
     pending: Debounce,
     sessions: tokio::task::JoinSet<()>,
-    collector: Collector,
 }
 
 impl Room {
@@ -158,18 +156,13 @@ impl Room {
             asked,
             pending: Debounce::default(),
             sessions: tokio::task::JoinSet::new(),
-            collector: Collector::new(&[], 4),
         }
     }
 
     async fn hear(&mut self) -> InboundMessage {
         let message = next_message(&mut self.transport).await;
-        self.gateway.dispatch(
-            &mut self.sessions,
-            &mut self.collector,
-            &mut self.pending,
-            message.clone(),
-        );
+        self.gateway
+            .dispatch(&mut self.sessions, &mut self.pending, message.clone());
         message
     }
 
