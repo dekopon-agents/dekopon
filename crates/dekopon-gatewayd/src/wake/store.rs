@@ -664,6 +664,7 @@ struct EndedJob {
     key: ConversationKey,
     report: JobReport,
     offer: Offer,
+    _owed: Option<local::Owed>,
 }
 
 impl EndedJob {
@@ -747,6 +748,7 @@ impl WakeStore {
                 key,
                 report: JobReport::Restored(Box::new(row.into())),
                 offer: Offer::InFlight,
+                _owed: None,
             })
             .collect();
         let (stop, stopping) = CancelSignal::pair();
@@ -821,6 +823,7 @@ impl WakeStore {
     pub(crate) fn hold_job(&self, job: FinishedJob) -> DeliveryTicket {
         let held = EndedJob {
             key: job.key(),
+            _owed: job.anchor().owe(),
             report: JobReport::Finished(Box::new(job)),
             offer: Offer::InFlight,
         };

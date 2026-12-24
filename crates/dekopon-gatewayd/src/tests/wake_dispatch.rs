@@ -1031,13 +1031,18 @@ impl Room {
 
     fn ends(&self, text: &str) -> InboundMessage {
         let inbound = wakes::slack_message("start it");
-        let anchor = Anchor::for_job(&inbound, &journal_route()).unwrap();
+        self.ends_for(&inbound, text);
+        inbound
+    }
+
+    fn ends_for(&self, inbound: &InboundMessage, text: &str) {
+        let anchor = Anchor::for_job(inbound, &journal_route()).unwrap();
         let admitted = self
             .runner
             .jobs
             .admit(
                 (
-                    crate::jobs::JobOwner::of(&inbound),
+                    crate::jobs::JobOwner::of(inbound),
                     inbound.received_at.into_std(),
                 ),
                 anchor,
@@ -1047,7 +1052,6 @@ impl Room {
             )
             .unwrap();
         drop(admitted);
-        inbound
     }
 
     fn owed_jobs(&self) -> usize {
@@ -1460,6 +1464,63 @@ async fn a_job_that_ends_while_the_gateway_is_full_is_announced_once_a_place_fre
     let (_, notice) = model.prompt(1).pop().unwrap();
     assert!(notice.contains("make build"), "{notice}");
     assert_eq!(room.owed_jobs(), 0);
+    serving.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_stays_until_a_job_turned_away_by_a_full_gateway_is_told_once() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    let directory = temporary();
+    let socket_path = directory.path().join("dev.sock");
+    let mut transport = crate::transport::local::LocalTransport::new(
+        "dev".to_owned(),
+        socket_path.clone(),
+        [subject()].into(),
+        LivenessSettings::default(),
+    );
+    transport.connect().await.unwrap();
+    let mut client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+    let request = json!({"subject": SUBJECT, "text": "start it", "listen": true});
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let started = next_message(&mut transport).await;
+
+    let broker = broker_back(directory.path(), Vec::new());
+    let model = InterruptibleModel::new([answer("held"), answer("the build ended")]);
+    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&model)), (1, 16));
+    let serving = room.serve_with(transport.driver()).await;
+    let mut holding = elsewhere("hold the only place");
+    holding.reply = ReplyTarget::Local {
+        connection: 99,
+        place: Default::default(),
+    };
+    serving.send(holding).await;
+    model.wait_until_entered().await;
+    room.ends_for(&started, "make build");
+    started
+        .tracking
+        .finished(crate::session::MessageOutcome::Answered);
+    drop(started);
+    room.offered(2).await;
+
+    let mut lines = BufReader::new(client).lines();
+    let mut next = async || -> Value {
+        let line = tokio::time::timeout(GRACE, lines.next_line())
+            .await
+            .unwrap();
+        serde_json::from_str(&line.unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(next().await["outcome"], "answered");
+    tokio::time::timeout(SOON * 3, next())
+        .await
+        .expect_err("the listener is told nothing while the job waits for a place");
+    model.release();
+    let told = next().await;
+    assert_eq!(told["reply"], "the build ended", "{told}");
+    assert_eq!(next().await["listen"], json!({"ended": true}));
+    assert_eq!(model.requests(), 2);
     serving.stop().await;
 }
 
