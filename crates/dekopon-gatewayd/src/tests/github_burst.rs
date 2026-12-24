@@ -111,7 +111,6 @@ async fn fixture_with_subscriptions(
                 ],
                 vec![],
                 BTreeMap::new(),
-                None,
                 Some("repo-principal".parse().unwrap()),
             ),
             Vec::new(),
@@ -828,7 +827,6 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
             }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
-            | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }

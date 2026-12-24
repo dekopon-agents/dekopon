@@ -25,7 +25,7 @@ FIXTURE_ENV = {
     "DEKOPON_TEST_PROBE_WASM": "examples/providers/cli-probe-provider.wasm",
     "DEKOPON_TEST_ASSET_WASM": "examples/providers/http-probe-provider.wasm",
 }
-EXTERNAL_FIXTURES = {"follow", "gh", "jsonplaceholder", "memory-chat"}
+EXTERNAL_FIXTURES = {"follow", "gh", "jsonplaceholder"}
 BUILT_FIXTURES = {f"examples/providers/{name}-provider.wasm" for name in ("gateway-actions", "gateway-control")}
 FETCH_COMMAND = "ci/fetch-external-provider-components.sh examples/providers"
 PROFILE_ENV = (

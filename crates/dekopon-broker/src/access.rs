@@ -3,9 +3,7 @@ use std::collections::BTreeMap;
 use dekopon_core::{CapabilityId, PrincipalId, Subject};
 use dekopon_policy::{Access, ChatPartition, PolicyRequest, PolicyTarget, RequestError, Unknown};
 
-use crate::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, CapabilityRoute, policy_context,
-};
+use crate::{Attestation, AttestorGrant, AuthenticatedContext, Broker, policy_context};
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct SessionAccess {
@@ -112,30 +110,6 @@ impl Broker {
                     http,
                 },
             );
-        }
-        if self.configured_memory(&context, &claim.agent).is_some() {
-            let mut access = Access::Allowed;
-            let mut retrieval = Vec::new();
-            for route in CapabilityRoute::CHAT_MEMORY {
-                let Some((id, set)) = self.constraints.routed(route) else {
-                    return Ok(session);
-                };
-                access = access.intersect(evaluate(set.policy_target(id), unknown)?);
-                if route.is_chat_memory_retrieval() {
-                    retrieval.push(id);
-                }
-            }
-            if access != Access::Denied {
-                for id in retrieval {
-                    session.tools.insert(
-                        id.clone(),
-                        ToolAccess {
-                            grant: access.clone(),
-                            http: None,
-                        },
-                    );
-                }
-            }
         }
         Ok(session)
     }

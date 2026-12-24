@@ -5,10 +5,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use dekopon_broker::{
     AgentCredentials, AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext,
-    Broker, BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, InvocationRequest, Leniency, LoginFailure, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding, StartupWarning,
+    Broker, BrokerBuildError, BrokerError, BrokerLimits, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, InvocationRequest, Leniency, LoginFailure, PolicyEngine, PolicyWorld,
+    SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
@@ -168,7 +168,6 @@ pub(super) fn set_with_metadata(
 ) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: provider
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
@@ -3237,10 +3236,6 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one peer exercises four refusal routes and mapped/unmapped subjects"
-)]
 async fn authenticated_console_cannot_attest_a_real_scope() {
     let (audit, _guard) = audit_capture();
     let broker = attested_broker(
@@ -3367,52 +3362,15 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
         .expect("unmapped denial is accounted");
     assert_eq!(unmapped_invoke.result.error, result.result.error);
 
-    let turn = dekopon_broker_protocol::DeliveredTurnRequest::new(
-        "console-real-record".parse().expect("id"),
-        TRACE_PARENT.parse().expect("trace"),
-        dekopon_broker_protocol::DeliveryIdentity::Local {
-            transport: "local-dev".parse().expect("transport"),
-            conversation: "placeholder".to_owned(),
-            boot_nonce: "0123456789abcdef0123456789abcdef".to_owned(),
-            connection: 1,
-            sequence: 1,
-        },
-        "synthetic".to_owned(),
-        dekopon_broker_protocol::DeliveredAnswer::accepted_by_transport("answer".to_owned()),
-    );
-    let unmapped_turn = turn.clone();
-    let result = broker
-        .record_delivered_turn(
-            &console,
-            Some(&grant),
-            &real.bound_to("console-real-record".parse().expect("id")),
-            turn,
-            Default::default(),
-        )
-        .await
-        .expect("record refusal accounted");
-    let refused_record = result.outcome == dekopon_capability::InvocationOutcome::Denied
-        && result.error.as_deref() == Some(dekopon_broker::CONSOLE_REAL_SCOPE_REFUSAL);
-    let unmapped_record = broker
-        .record_delivered_turn(
-            &console,
-            Some(&grant),
-            &unknown.bound_to("console-real-record".parse().expect("id")),
-            unmapped_turn,
-            Default::default(),
-        )
-        .await
-        .expect("unmapped record denial is accounted");
-    assert_eq!(unmapped_record.error, result.error);
     assert!(
-        refused_capabilities && refused_run_command && refused_invoke && refused_record,
-        "console boundary (capabilities, run-command, invoke, record): \
-         {refused_capabilities}, {refused_run_command}, {refused_invoke}, {refused_record}"
+        refused_capabilities && refused_run_command && refused_invoke,
+        "console boundary (capabilities, run-command, invoke): \
+         {refused_capabilities}, {refused_run_command}, {refused_invoke}"
     );
     let records = audit_records(&audit, ("authorized.by", "broker-console-attest"));
     assert_eq!(
         records.len(),
-        4,
+        2,
         "denials audit decisions but never execute"
     );
     for record in records {

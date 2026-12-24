@@ -1,7 +1,7 @@
 use dekopon_broker::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerError,
-    BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet, IdentityDirectory,
-    InvocationRequest, PolicyEngine, PolicyWorld,
+    BrokerLimits, ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest,
+    PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints};
@@ -128,7 +128,6 @@ pub(crate) async fn http_probe_broker(authority: &str) -> Broker {
             "http-probe.fetch".parse().expect("capability"),
             ConstraintSet {
                 egress_profile: None,
-                route: CapabilityRoute::Generic,
                 provider: "http-probe".parse().expect("provider"),
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,

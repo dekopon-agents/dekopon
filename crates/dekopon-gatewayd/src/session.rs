@@ -19,9 +19,7 @@ use dekopon_agent::{
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ContinuityPolicy, Conversation,
-    ConversationKind, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, ERROR_STORAGE_BUSY,
-    ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT,
-    ERROR_UNAUTHENTICATED, InvocationOutcome, InvocationResult, SessionParticipant, SessionRefusal,
+    ConversationKind, DeliveryIdentity, ERROR_UNAUTHENTICATED, SessionParticipant, SessionRefusal,
 };
 use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_core::{AttestedSubject, PrincipalId, Subject};
@@ -3783,8 +3781,6 @@ async fn session_turn(
         "gateway.session.cache_key"
     );
 
-    let memory_surface = leg.chat_memory_surface().cloned();
-    let chat_claim = chat_claim(route, message).ok();
     let memory_stem = journal_key.journal_stem();
     let (candidates, chain) = match &thread_model {
         Some(model) => (std::slice::from_ref(model), None),
@@ -3804,9 +3800,6 @@ async fn session_turn(
     let authored = leg.system_instructions(authored_instructions.map(str::to_owned));
     let mut instructions = [
         authored.as_deref(),
-        memory_surface
-            .as_ref()
-            .map(|memory| memory.prompt_note.as_str()),
         assets_note,
         (mapped_participants && message.trigger_instructions.is_none())
             .then_some(participants::FRAME),
@@ -4515,10 +4508,6 @@ async fn session_turn(
             knobs.forgetting
         });
     let forget_summaries = runner.summaries.clone();
-    let durable = match &memory_surface {
-        Some(_) => crate::memory::journal::tools::Durable::Present,
-        None => crate::memory::journal::tools::Durable::Absent,
-    };
     let memory_journal = runner
         .journal
         .as_ref()
@@ -4861,7 +4850,6 @@ async fn session_turn(
                     dekopon_agent::memory_tools::Forgetting::On => {
                         tools.with_forgetting(crate::memory::journal::tools::ForgetGrant {
                             summaries: forget_summaries.as_ref(),
-                            durable,
                         })
                     }
                 };
@@ -5196,20 +5184,6 @@ async fn session_turn(
 
     if let Some(by) = stopped_by {
         commit_turn(&mut deferred, captured, stop_reply.as_deref());
-        if memory_surface.is_some()
-            && let Some(answer) = stop_reply
-            && let Some(claim) = chat_claim
-        {
-            record_delivered_turn(
-                runner,
-                message,
-                claim,
-                steers.user_text(&message.text),
-                DeliveredAnswer::accepted_by_transport(answer),
-                &identifiers,
-            )
-            .await;
-        }
         return stopped(
             runner,
             route,
@@ -5541,21 +5515,6 @@ async fn session_turn(
         accepted.as_deref(),
     )
     .await;
-    if memory_surface.is_some()
-        && outcome.is_ok()
-        && let Some(answer) = accepted
-        && let Some(claim) = chat_claim
-    {
-        record_delivered_turn(
-            runner,
-            message,
-            claim,
-            steers.user_text(&message.text),
-            DeliveredAnswer::accepted_by_transport(answer),
-            &identifiers,
-        )
-        .await;
-    }
     let stopped = matches!(delivery, Delivery::Stopped { .. });
     let turn_failure = outcome.as_ref().err().map(SessionError::category);
     let reply_failure = delivery.failure();
@@ -6302,65 +6261,6 @@ fn chat_claim_for(
     Ok(claim)
 }
 
-async fn record_delivered_turn(
-    runner: &SessionRunner,
-    message: &InboundMessage,
-    claim: Attestation,
-    user: String,
-    assistant: DeliveredAnswer,
-    identifiers: &IdSequence,
-) {
-    let (MessageId::Native(message_id) | MessageId::QuestionAnswer(message_id)) =
-        &message.message_id
-    else {
-        tracing::debug!(
-            event = "gateway_memory_record_skipped",
-            reason = "wake",
-            "gateway.memory.record.skipped"
-        );
-        return;
-    };
-    let Some(delivery) = delivery_identity(message, message_id, &claim) else {
-        dekopon_core::warn_event!(
-            event: "gateway_memory_record_failed",
-            class: "delivery-identity"
-        );
-        return;
-    };
-    let turn = DeliveredTurnRequest::new(
-        identifiers.next_invocation(),
-        identifiers.trace_parent(),
-        delivery,
-        user,
-        assistant,
-    );
-    if !turn.is_bounded() {
-        dekopon_core::warn_event!(event: "gateway_memory_record_skipped", class: "turn-too-large");
-        return;
-    }
-    let result: Result<(), MemoryRecordFailure> = async {
-        let client = runner
-            .broker
-            .leg_client()
-            .map_err(|error| MemoryRecordFailure::Broker(BrokerLegError::from(error)))?;
-        let result = client
-            .record_delivered_turn(claim, turn)
-            .await
-            .map_err(|error| MemoryRecordFailure::Broker(BrokerLegError::from(error)))?;
-        memory_record_outcome_category(&result).map_or(Ok(()), |category| {
-            Err(MemoryRecordFailure::Outcome(category))
-        })
-    }
-    .await;
-    if let Err(error) = result {
-        dekopon_core::warn_event!(
-            event: "gateway_memory_record_failed",
-            class: memory_record_category(&error),
-            error: &error
-        );
-    }
-}
-
 pub(crate) fn delivery_identity(
     message: &InboundMessage,
     message_id: &str,
@@ -6414,62 +6314,6 @@ pub(crate) fn delivery_identity(
                 sequence,
             })
         }
-    }
-}
-
-pub(crate) fn memory_record_outcome_category(result: &InvocationResult) -> Option<&'static str> {
-    match result.outcome {
-        InvocationOutcome::Succeeded => None,
-        InvocationOutcome::Denied => Some("denied"),
-        InvocationOutcome::Failed => Some(match result.error.as_deref() {
-            Some("memory-corrupt") => "memory-corrupt",
-            Some("result-too-large") => "result-too-large",
-            Some("storage-quota") => "storage-quota",
-            Some("storage-busy") => "storage-busy",
-            Some("storage-timeout") => "storage-timeout",
-            Some("storage-corrupt") => "storage-corrupt",
-            Some("storage-io") => "storage-io",
-            // Never copy a future provider or public error into telemetry; an explicit allowlist,
-            // not a passthrough, is what keeps this category stable and content-free by
-            // construction.
-            _ => "failed",
-        }),
-    }
-}
-
-#[derive(Debug, Error)]
-enum MemoryRecordFailure {
-    #[error("the broker could not be asked to remember the turn")]
-    Broker(#[source] BrokerLegError),
-    #[error("the memory provider did not record the turn ({0})")]
-    Outcome(&'static str),
-}
-
-fn memory_record_category(error: &MemoryRecordFailure) -> &'static str {
-    match error {
-        MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
-            code, ..
-        })) if code == ERROR_UNAUTHENTICATED => "denied",
-        MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
-            code, ..
-        })) if code == ERROR_STORAGE_QUOTA => ERROR_STORAGE_QUOTA,
-        MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
-            code, ..
-        })) if code == ERROR_STORAGE_BUSY => ERROR_STORAGE_BUSY,
-        MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
-            code, ..
-        })) if code == ERROR_STORAGE_TIMEOUT => ERROR_STORAGE_TIMEOUT,
-        MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
-            code, ..
-        })) if code == ERROR_STORAGE_CORRUPT => ERROR_STORAGE_CORRUPT,
-        MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
-            code, ..
-        })) if code == ERROR_STORAGE_IO => ERROR_STORAGE_IO,
-        MemoryRecordFailure::Broker(BrokerLegError::Client(_)) => "broker",
-        MemoryRecordFailure::Broker(BrokerLegError::DuplicateCapabilities { .. }) => {
-            "duplicate-capability"
-        }
-        MemoryRecordFailure::Outcome(category) => category,
     }
 }
 

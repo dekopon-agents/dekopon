@@ -5,7 +5,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 DESTINATION [jsonplaceholder|memory-chat|gh|follow|gateway-actions|gateway-control ...]" >&2
+  echo "usage: $0 DESTINATION [jsonplaceholder|gh|follow|gateway-actions|gateway-control ...]" >&2
   exit 2
 fi
 
@@ -16,8 +16,6 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 tracked=$(git -C "$root" ls-files -- \
   examples/providers/jsonplaceholder examples/providers/jsonplaceholder-provider.wasm \
   examples/providers/jsonplaceholder-provider.wasm.sha256 \
-  examples/providers/memory-chat examples/providers/memory-chat-provider.wasm \
-  examples/providers/memory-chat-provider.wasm.sha256 \
   examples/providers/gh examples/providers/gh-provider.wasm \
   examples/providers/gh-provider.wasm.sha256 \
   examples/providers/follow-provider.wasm examples/providers/follow-provider.wasm.sha256 \
@@ -28,7 +26,7 @@ tracked=$(git -C "$root" ls-files -- \
   exit 1
 }
 if [[ ${#providers[@]} -eq 0 ]]; then
-  providers=(jsonplaceholder memory-chat gh follow gateway-actions gateway-control)
+  providers=(jsonplaceholder gh follow gateway-actions gateway-control)
 fi
 
 seen=' '
@@ -36,7 +34,7 @@ released=()
 built=()
 for provider in "${providers[@]}"; do
   case "$provider" in
-    jsonplaceholder|memory-chat|gh|follow) released+=("$provider") ;;
+    jsonplaceholder|gh|follow) released+=("$provider") ;;
     gateway-actions|gateway-control) built+=("$provider") ;;
     *)
       echo "error: unknown external provider: $provider" >&2
@@ -121,18 +119,6 @@ fetch_provider() {
       source_ref=refs/tags/v0.11.1
       source_digest=f207a05b35a1080165389d9a46af3bb3dbd7a52e
       ;;
-    memory-chat)
-      repository=dekopon-agents/dekopon-provider-memory-chat
-      asset=memory-chat-provider.wasm
-      release=v0.5.0
-      expected_sha=42488b0970422ab58a69f0abdd95aafd12f08bf1f16feca9ff59dae7acd10dc3
-      expected_size=243968
-      # v0.5.0 builds through the shared reusable workflow, so the attestation's signer
-      # identity is provider-workflows' release.yml, not this repository's caller stub.
-      signer=dekopon-agents/provider-workflows/.github/workflows/release.yml
-      source_ref=refs/tags/v0.5.0
-      source_digest=f9df308b31a2a4f75b55c606cdb42fbe0c0fcc59
-      ;;
     *)
       echo "error: unknown external provider: $provider" >&2
       exit 2
@@ -181,7 +167,6 @@ publish_provider() {
   local asset
   case "$provider" in
     jsonplaceholder) asset=jsonplaceholder-provider.wasm ;;
-    memory-chat) asset=memory-chat-provider.wasm ;;
     gh) asset=gh-provider.wasm ;;
     follow) asset=follow-provider.wasm ;;
   esac

@@ -228,7 +228,6 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("bob".parse().unwrap()),
             ))
             .await;
@@ -320,7 +319,6 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
                     vec![capability("cli-probe.upper")],
                     vec!["probe".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 )
             };
@@ -471,7 +469,6 @@ async fn an_agent_leaves_a_room_only_once_its_farewell_is_delivered() {
                     vec![capability(LEAVE)],
                     vec!["follow".into()],
                     BTreeMap::new(),
-                    None,
                     Some("bob".parse().unwrap()),
                 ),
                 ResponseEnvelope::command_run(
@@ -617,7 +614,6 @@ fn listing(who: &str, capabilities: Vec<AvailableCapability>) -> ResponseEnvelop
         capabilities,
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(who.parse().unwrap()),
     )
 }
@@ -1002,7 +998,6 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
                 vec![capability(stay)],
                 vec!["follow".to_owned()],
                 BTreeMap::new(),
-                None,
                 Some("alice".parse().unwrap()),
             ),
             ResponseEnvelope::command_run(
@@ -1045,7 +1040,6 @@ async fn answer_stay(listener: &UnixListener) {
         vec![capability(stay)],
         vec!["follow".into()],
         BTreeMap::new(),
-        None,
         Some("alice".parse().unwrap()),
     ))
     .await;
