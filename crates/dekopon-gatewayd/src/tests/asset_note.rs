@@ -116,6 +116,17 @@ fn without_asset_cat_granted_a_text_file_is_command_only() {
 }
 
 #[test]
+fn a_file_the_chat_gave_no_type_is_offered_to_the_viewer_and_to_commands() {
+    let file = asset(1, "notes.txt", "application/octet-stream", Some(7168));
+    for reader in [TextReader::AssetCat, TextReader::Absent] {
+        assert_eq!(
+            NoteLine::for_asset(&file, NativeInputs::ALL, reader).render(&file, true),
+            "\n  chat-asset:1 — notes.txt (application/octet-stream, 7 KB) — the chat did not say what type this is; fetch_chat_asset opens it if it is text, an image or a document, and a command can take it as chat-asset:1 — attached to this message"
+        );
+    }
+}
+
+#[test]
 fn an_application_yaml_file_is_command_only() {
     let file = asset(1, "config.yaml", "application/yaml", None);
     assert_eq!(
