@@ -4381,6 +4381,10 @@ async fn session_turn(
             fields,
             template,
             timing,
+            tally: turn_calls
+                .as_ref()
+                .map(TurnCalls::tally)
+                .unwrap_or_default(),
         });
     }
     sink.emit(ProgressEvent::Started {
@@ -5019,7 +5023,7 @@ async fn session_turn(
                             &metering,
                             &agent_id,
                             config,
-                            Some(Reports::Helping(Arc::clone(&progress_sink))),
+                            Some(Reports::Listening(Arc::clone(&adapter))),
                         )
                     })
                     .inspect_err(|error| {

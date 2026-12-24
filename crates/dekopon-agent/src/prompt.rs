@@ -1575,7 +1575,7 @@ where
                     Ok(AssetResult::Media { id, message }) => {
                         rejections.accept(record);
                         record.exchange(call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
-                        media.push(message);
+                        media.push(*message);
                         continue;
                     }
                     Ok(AssetResult::Text(outcome)) => Ok(outcome),
@@ -2307,7 +2307,7 @@ pub fn model_asset_limit_note(id: u64, bytes: usize, remaining: usize) -> String
 
 enum AssetResult {
     Text(RecordedOutcome),
-    Media { id: u64, message: ModelMessage },
+    Media { id: u64, message: Box<ModelMessage> },
 }
 
 struct AssetFetch<'a, R: ?Sized> {
@@ -2420,10 +2420,10 @@ fn fetch_asset_into(
     };
     Ok(AssetResult::Media {
         id,
-        message: ModelMessage::user_with_parts(vec![
+        message: Box::new(ModelMessage::user_with_parts(vec![
             ContentPart::Text(format!("chat-asset:{id}:")),
             part,
-        ]),
+        ])),
     })
 }
 

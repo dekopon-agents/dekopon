@@ -92,7 +92,7 @@ use dekopon_concurrency::{Mutex, offload};
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
     ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
-    SecretUseProposal, Subject, SubjectKind, SubjectScope,
+    SecretUse, SecretUseForm, Subject, SubjectKind, SubjectScope,
 };
 pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
 use dekopon_policy::{
@@ -543,20 +543,22 @@ impl SecretUseBinding {
         }
     }
 
-    fn proposal(&self) -> Option<SecretUseProposal> {
-        let secret = self.secret.clone();
-        match self.sink {
-            SecretSinkKind::HttpBearer => Some(SecretUseProposal::HttpBearer { secret }),
-            SecretSinkKind::HttpBasic => Some(SecretUseProposal::HttpBasic {
-                secret,
+    fn secret_use(&self) -> Option<SecretUse> {
+        let form = match self.sink {
+            SecretSinkKind::HttpBearer => SecretUseForm::HttpBearer,
+            SecretSinkKind::HttpBasic => SecretUseForm::HttpBasic {
                 username: self.basic_username.clone()?,
-            }),
-            SecretSinkKind::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
-            SecretSinkKind::HttpHeader => Some(SecretUseProposal::HttpHeader { secret }),
+            },
+            SecretSinkKind::HttpBot => SecretUseForm::HttpBot,
+            SecretSinkKind::HttpHeader => SecretUseForm::HttpHeader,
             SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile
-            | SecretSinkKind::Nothing => None,
-        }
+            | SecretSinkKind::Nothing => return None,
+        };
+        Some(SecretUse {
+            secret: self.secret.clone(),
+            form,
+        })
     }
 
     const fn sends_nothing(&self) -> bool {
@@ -571,11 +573,11 @@ impl SecretUseBinding {
         }
     }
 
-    fn matches(&self, capability: &CapabilityId, proposal: &SecretUseProposal) -> bool {
+    fn matches(&self, capability: &CapabilityId, secret_use: &SecretUse) -> bool {
         self.capabilities.contains(capability)
-            && &self.secret == proposal.secret()
-            && self.sink == proposal.sink()
-            && self.basic_username.as_deref() == proposal.username()
+            && self.secret == secret_use.secret
+            && self.sink == secret_use.sink()
+            && self.basic_username.as_deref() == secret_use.username()
     }
 }
 
@@ -1631,7 +1633,7 @@ impl Broker {
         context: &AuthenticatedContext,
         capability: &CapabilityId,
         decision: &mut CapabilityDecision,
-        secret_use: Option<&SecretUseProposal>,
+        secret_use: Option<&SecretUse>,
     ) -> Result<(), Refusal> {
         let Some(secret_use) = secret_use else {
             decision.set.constraints.secret_use = None;
@@ -1640,7 +1642,7 @@ impl Broker {
         let selected = self.select_secret(context.actor(), capability, secret_use);
         if let Some(selected) = &selected {
             let span = tracing::Span::current();
-            span.record("secret", secret_use.secret().as_str());
+            span.record("secret", secret_use.secret.as_str());
             span.record("secret.selection", selected.selection.as_str());
         }
         let mut denied = None;
@@ -1670,7 +1672,7 @@ impl Broker {
             LoginAccess::Closed
         };
         let access = check(selected.as_ref());
-        let detail = if let SecretUseProposal::VmPreconditions { preconditions, .. } = secret_use {
+        let detail = if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
             vm_preconditions::Failures::check(access, preconditions, |login| {
                 let binding = self.secrets.binding_for_sink(
                     capability,
@@ -2902,16 +2904,15 @@ impl Broker {
         authorize.record("input", tracing::field::display(input.text()));
         authorize.record("input.bytes", input.bytes());
         let authorized = authorize.in_scope(|| {
+            let proposal = request.secret_use.take();
             if let Some(refusal) = refusal {
                 authorize.record("outcome", refusal.reason);
-                return ControlFlow::Break(self.deny(context, &request, refusal));
+                let named = proposal.and_then(|proposal| proposal.named().ok());
+                return ControlFlow::Break(self.deny(context, &request, named.as_ref(), refusal));
             }
             // Before the decision: a denial still records the defaulted secret it refused.
-            let login = self.command_login(
-                context.actor(),
-                &request.capability,
-                &mut request.secret_use,
-            );
+            let (login, secret_use) =
+                self.command_login(context.actor(), &request.capability, proposal);
             let mut decision = match self.authorize_invocation(context, &request.capability) {
                 Ok(authorized) => authorized,
                 Err(refusal) => {
@@ -2941,13 +2942,18 @@ impl Broker {
                         }
                     }
                     authorize.record("outcome", refusal.reason);
-                    return ControlFlow::Break(self.deny(context, &request, refusal));
+                    return ControlFlow::Break(self.deny(
+                        context,
+                        &request,
+                        secret_use.as_ref(),
+                        refusal,
+                    ));
                 }
             };
             let bound = self.bind_login(
                 context,
                 &request.capability,
-                request.secret_use.as_ref(),
+                secret_use.as_ref(),
                 &login,
                 &mut decision,
             );
@@ -2969,12 +2975,17 @@ impl Broker {
                         policy.target = "secret"
                     );
                 }
-                return ControlFlow::Break(self.deny(context, &request, refusal));
+                return ControlFlow::Break(self.deny(
+                    context,
+                    &request,
+                    secret_use.as_ref(),
+                    refusal,
+                ));
             }
             authorize.record("outcome", "allowed");
-            ControlFlow::Continue((decision, login))
+            ControlFlow::Continue((decision, login, secret_use))
         });
-        let (decision, login) = match authorized {
+        let (decision, login, secret_use) = match authorized {
             ControlFlow::Break(denied) => return Ok(denied),
             ControlFlow::Continue(allowed) => allowed,
         };
@@ -3002,7 +3013,7 @@ impl Broker {
             execute.record("storage", true);
         }
         self.execute(
-            context, request, set, login, policy_ids, slots, space, assets, outputs,
+            context, request, secret_use, set, login, policy_ids, slots, space, assets, outputs,
         )
         .instrument(execute)
         .await
@@ -3012,6 +3023,7 @@ impl Broker {
         &self,
         context: &AuthenticatedContext,
         request: &InvocationRequest,
+        secret_use: Option<&SecretUse>,
         refusal: Refusal,
     ) -> InvocationResult {
         let Refusal {
@@ -3023,8 +3035,8 @@ impl Broker {
             evaluation,
             ..
         } = refusal;
-        let secrets = match &request.secret_use {
-            Some(proposal) if secrets.is_empty() => vec![proposal.secret().clone()],
+        let secrets = match secret_use {
+            Some(secret_use) if secrets.is_empty() => vec![secret_use.secret.clone()],
             Some(_) | None => secrets,
         };
         let mut authority = decision_authority(
@@ -3046,7 +3058,7 @@ impl Broker {
             attested_subject: context.attested_subject().cloned(),
             capability: request.capability.clone(),
             secrets,
-            secret_sink: request.secret_use.as_ref().map(SecretUseProposal::sink),
+            secret_sink: secret_use.map(SecretUse::sink),
             provider: None,
             authorized_by: Some(self.broker_principal.clone()),
             decision_id: format!("deny-{}", request.id),
@@ -3104,20 +3116,20 @@ impl Broker {
         context: &AuthenticatedContext,
         invocation: &InvocationId,
         capability: &CapabilityId,
-        proposal: Option<&SecretUseProposal>,
+        secret_use: Option<&SecretUse>,
         grant: Option<&SecretUseGrant>,
     ) -> Result<Option<BoundCredential>, CredentialFailure> {
-        let Some(proposal) = proposal else {
+        let Some(secret_use) = secret_use else {
             return Ok(None);
         };
         let grant = grant.ok_or(CredentialFailure::Binding)?;
-        if let SecretUseProposal::VmPreconditions { preconditions, .. } = proposal {
+        if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
             return self
                 .resolve_preconditions(invocation, capability, grant, preconditions)
                 .await
                 .map(Some);
         }
-        let secret = proposal.secret();
+        let secret = &secret_use.secret;
         let SecretMaterial {
             bytes,
             chatgpt_account,
@@ -3135,7 +3147,7 @@ impl Broker {
                 .credential(key, grant)
                 .map(Some);
         }
-        let credential = match proposal.sink() {
+        let credential = match secret_use.sink() {
             SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant),
             SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant),
             SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant),
@@ -3218,7 +3230,8 @@ impl Broker {
     async fn execute(
         &self,
         context: &AuthenticatedContext,
-        mut request: InvocationRequest,
+        request: InvocationRequest,
+        secret_use: Option<SecretUse>,
         set: ConstraintSet,
         login: CommandLogin<'_>,
         policy_ids: Vec<String>,
@@ -3246,7 +3259,6 @@ impl Broker {
         let invocation_id = request.id.clone();
         let trace = request.trace_parent.trace();
         let capability = request.capability.clone();
-        let secret_use = request.secret_use.take();
         let proposal = ProposedInvocation::new(
             request.id,
             request.capability,
@@ -3356,13 +3368,13 @@ impl Broker {
                 .proposal()
                 .secret_use
                 .iter()
-                .map(|secret| secret.secret().clone())
+                .map(|secret_use| secret_use.secret.clone())
                 .collect(),
             secret_sink: authorized
                 .proposal()
                 .secret_use
                 .as_ref()
-                .map(SecretUseProposal::sink),
+                .map(SecretUse::sink),
             provider: Some(set.provider.clone()),
             authorized_by: Some(self.broker_principal.clone()),
             decision_id: decision_id.clone(),
@@ -3426,7 +3438,8 @@ impl Broker {
                 | CommandLogin::Anonymous
                 | CommandLogin::One { .. }
                 | CommandLogin::Unbound(_)
-                | CommandLogin::NeedsName(_) => {}
+                | CommandLogin::NeedsName(_)
+                | CommandLogin::NeedsRunner(_) => {}
             }
             let credential = self
                 .resolve_credential(
@@ -3507,7 +3520,8 @@ impl Broker {
             | CommandLogin::Anonymous
             | CommandLogin::One { .. }
             | CommandLogin::Unbound(_)
-            | CommandLogin::NeedsName(_) => (None, None),
+            | CommandLogin::NeedsName(_)
+            | CommandLogin::NeedsRunner(_) => (None, None),
         };
         let started = Instant::now();
         let invocation = self.registry.invoke_with_storage(

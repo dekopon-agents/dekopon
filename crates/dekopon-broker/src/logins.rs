@@ -10,8 +10,8 @@ use dekopon_broker_host::{
 use dekopon_broker_protocol::pre_execution_denial;
 use dekopon_concurrency::Receiver;
 use dekopon_core::{
-    Actor, CapabilityId, InvocationId, ProviderFailureDetail, SecretDrn, SecretSinkKind,
-    SecretUseProposal,
+    Actor, CapabilityId, InvocationId, ProviderFailureDetail, SecretDrn, SecretSinkKind, SecretUse,
+    SecretUseForm, SecretUseProposal,
 };
 use dekopon_policy::SecretSelection;
 use tracing::Instrument as _;
@@ -26,16 +26,18 @@ use crate::{
 
 const NO_MAIL_ADDRESS: &str = "no-mail-address";
 const NEEDS_NAME: &str = "name a login with --secret";
+const NEEDS_RUNNER: &str =
+    "no default login for the runner: name the runner's secret with --secret";
 const LEAVE_OUT: &str = "; this command has a default login: leave out `--secret` to use it";
 
 fn told(code: &str, capability: &CapabilityId, sentence: String) -> ProviderFailureDetail {
     ProviderFailureDetail::new(code, &pre_execution_denial(capability.as_str(), sentence))
 }
 
-fn missing_login(
+fn missing_login<'a>(
     sentence: &str,
     capability: &CapabilityId,
-    listed: &BTreeSet<SecretDrn>,
+    listed: impl IntoIterator<Item = &'a SecretDrn>,
     policy_ids: Vec<String>,
 ) -> Refusal {
     Refusal {
@@ -44,15 +46,15 @@ fn missing_login(
             capability,
             sentence.to_owned(),
         ))),
-        secrets: listed.iter().cloned().collect(),
+        secrets: listed.into_iter().cloned().collect(),
         ..determined_refusal(SECRET_UNBOUND, policy_ids)
     }
 }
 
-fn naming(refusal: Refusal, secret_use: Option<&SecretUseProposal>) -> Refusal {
+fn naming(refusal: Refusal, secret_use: Option<&SecretUse>) -> Refusal {
     match secret_use {
-        Some(proposal) if refusal.secrets.is_empty() => Refusal {
-            secrets: vec![proposal.secret().clone()],
+        Some(secret_use) if refusal.secrets.is_empty() => Refusal {
+            secrets: vec![secret_use.secret.clone()],
             ..refusal
         },
         Some(_) | None => refusal,
@@ -199,7 +201,7 @@ impl LoginDesk<'_> {
                     self.context,
                     self.invocation,
                     self.capability,
-                    binding.proposal().as_ref(),
+                    binding.secret_use().as_ref(),
                     Some(&grant),
                 )
                 .await?;
@@ -292,26 +294,52 @@ impl Broker {
         &self,
         actor: &Actor,
         capability: &CapabilityId,
-        secret_use: &mut Option<SecretUseProposal>,
-    ) -> CommandLogin<'_> {
-        if secret_use.is_some() {
-            return CommandLogin::Named;
-        }
+        proposal: Option<SecretUseProposal>,
+    ) -> (CommandLogin<'_>, Option<SecretUse>) {
+        let preconditions = match proposal.map(SecretUseProposal::named) {
+            Some(Ok(named)) => return (CommandLogin::Named, Some(named)),
+            Some(Err(preconditions)) => Some(preconditions),
+            None => None,
+        };
         let login = self.unnamed_login(actor, capability);
-        if let CommandLogin::One { binding, .. } = &login {
-            *secret_use = binding.proposal();
+        let Some(preconditions) = preconditions else {
+            let secret_use = match &login {
+                CommandLogin::One { binding, .. } => binding.secret_use(),
+                CommandLogin::Named
+                | CommandLogin::Anonymous
+                | CommandLogin::ByHost { .. }
+                | CommandLogin::Unbound(_)
+                | CommandLogin::NeedsName(_)
+                | CommandLogin::NeedsRunner(_) => None,
+            };
+            return (login, secret_use);
+        };
+        match login {
+            CommandLogin::One { binding, .. } if binding.sink == SecretSinkKind::HttpBearer => {
+                let secret_use = SecretUse {
+                    secret: binding.secret.clone(),
+                    form: SecretUseForm::VmPreconditions { preconditions },
+                };
+                (login, Some(secret_use))
+            }
+            CommandLogin::One { listed, .. }
+            | CommandLogin::ByHost { listed, .. }
+            | CommandLogin::Unbound(listed)
+            | CommandLogin::NeedsName(listed) => (CommandLogin::NeedsRunner(Some(listed)), None),
+            CommandLogin::Named | CommandLogin::Anonymous | CommandLogin::NeedsRunner(_) => {
+                (CommandLogin::NeedsRunner(None), None)
+            }
         }
-        login
     }
 
     pub fn check_login(
         &self,
         context: &AuthenticatedContext,
         capability: &CapabilityId,
-        mut secret_use: Option<SecretUseProposal>,
+        proposal: Option<SecretUseProposal>,
         decision: &mut CapabilityDecision,
     ) -> Result<(), Refusal> {
-        let login = self.command_login(context.actor(), capability, &mut secret_use);
+        let (login, secret_use) = self.command_login(context.actor(), capability, proposal);
         match &login {
             CommandLogin::ByHost { bindings, .. } => {
                 self.one_open_login(context, capability, bindings, decision)
@@ -320,7 +348,8 @@ impl Broker {
             | CommandLogin::Anonymous
             | CommandLogin::One { .. }
             | CommandLogin::Unbound(_)
-            | CommandLogin::NeedsName(_) => self
+            | CommandLogin::NeedsName(_)
+            | CommandLogin::NeedsRunner(_) => self
                 .bind_login(context, capability, secret_use.as_ref(), &login, decision)
                 .map_err(|refusal| naming(refusal, secret_use.as_ref())),
         }
@@ -367,7 +396,7 @@ impl Broker {
         &self,
         context: &AuthenticatedContext,
         capability: &CapabilityId,
-        secret_use: Option<&SecretUseProposal>,
+        secret_use: Option<&SecretUse>,
         login: &CommandLogin<'_>,
         decision: &mut CapabilityDecision,
     ) -> Result<(), Refusal> {
@@ -375,13 +404,19 @@ impl Broker {
             CommandLogin::Unbound(listed) => Err(missing_login(
                 LOGIN_UNBOUND,
                 capability,
-                listed,
+                *listed,
                 decision.policy_ids.clone(),
             )),
             CommandLogin::NeedsName(listed) => Err(missing_login(
                 NEEDS_NAME,
                 capability,
-                listed,
+                *listed,
+                decision.policy_ids.clone(),
+            )),
+            CommandLogin::NeedsRunner(listed) => Err(missing_login(
+                NEEDS_RUNNER,
+                capability,
+                listed.iter().copied().flatten(),
                 decision.policy_ids.clone(),
             )),
             CommandLogin::Named
@@ -406,7 +441,8 @@ impl Broker {
                 CommandLogin::Named
                 | CommandLogin::Anonymous
                 | CommandLogin::Unbound(_)
-                | CommandLogin::NeedsName(_) => false,
+                | CommandLogin::NeedsName(_)
+                | CommandLogin::NeedsRunner(_) => false,
             },
             SecretSelection::Default | SecretSelection::Egress => false,
         };
@@ -434,7 +470,8 @@ impl Broker {
             CommandLogin::ByHost { .. }
             | CommandLogin::Anonymous
             | CommandLogin::Unbound(_)
-            | CommandLogin::NeedsName(_) => return,
+            | CommandLogin::NeedsName(_)
+            | CommandLogin::NeedsRunner(_) => return,
         };
         self.record_unbound_host(login_use, secrets, host);
     }
