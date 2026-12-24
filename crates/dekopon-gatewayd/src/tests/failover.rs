@@ -224,6 +224,88 @@ async fn failover_stops_on_client_and_policy_errors_and_reports_only_the_last_ca
     }
 }
 
+async fn assert_failed_renewal(token_base: &str, steps: Value, backup_calls: usize, reply: &str) {
+    let backup = spawn_http_mock(
+        |_, _| json!({"choices":[{"message":answer("done"),"finish_reason":"stop"}]}),
+    );
+    let directory = temporary();
+    let auth_file = directory.path().join("auth.json");
+    let mut config = settings(&backup.base);
+    config["models"][0] = json!({
+        "kind":"chatgptSubscription", "name":"first", "model":"first",
+        "authFile":auth_file, "timeoutMs":60_000
+    });
+    if steps.as_array().unwrap().len() == 1 {
+        config["routes"][0]["failoverSticky"] = Value::Null;
+    }
+    config["routes"][0]["failover"] = steps;
+    let models = ConfiguredModels::default();
+    let login = json!({
+        "version":1, "access":"synthetic", "refresh":"synthetic",
+        "expiresAt":0, "accountId":"synthetic"
+    });
+    models.insert_credential_for_test(
+        dekopon_model_auth::chatgpt::CredentialFile::from_document_at_local_endpoints(
+            &auth_file,
+            login.to_string().as_bytes(),
+            token_base,
+        )
+        .unwrap(),
+    );
+    let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let runner = runner_with(broker, Arc::new(models), 4);
+    let driver = Arc::new(RecordingDriver::default());
+    turn(
+        &runner,
+        &chain(config),
+        message("question"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), [reply]);
+    assert_eq!(backup.calls().len(), backup_calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_renewal_that_never_connects_goes_to_the_backup_model() {
+    let closed = "http://127.0.0.1:1";
+    let both = json!([{"model":"first"},{"model":"second"}]);
+    assert_failed_renewal(closed, both, 1, "done").await;
+    let alone = json!([{"model":"first"}]);
+    assert_failed_renewal(closed, alone, 0, session::MODEL_PROVIDER_REPLY).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_renewal_the_service_received_is_sent_once() {
+    let cut_short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_vec();
+    for (response, failover, backup_calls, reply) in [
+        (Vec::new(), true, 1, "done"),
+        (cut_short.clone(), true, 1, "done"),
+        (Vec::new(), false, 0, session::MODEL_PROVIDER_REPLY),
+        (cut_short, false, 0, session::MODEL_PROVIDER_REPLY),
+        (
+            response(401, json!({"error":"invalid_grant"})),
+            true,
+            0,
+            session::MODEL_AUTHENTICATION_REPLY,
+        ),
+    ] {
+        let renewals = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&renewals);
+        let base = serve_http(move |path, _, _| {
+            observed.lock().push(path.to_owned());
+            response.clone()
+        });
+        let steps = if failover {
+            json!([{"model":"first"},{"model":"second"}])
+        } else {
+            json!([{"model":"first"}])
+        };
+        assert_failed_renewal(&base, steps, backup_calls, reply).await;
+        assert_eq!(*renewals.lock(), ["/token"]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_route() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -680,10 +762,7 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
             &["first", "second", "second", "first", "second", "first"][..],
         ),
     ] {
-        let store =
-            crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
-                .unwrap()
-                .store;
+        let store = crate::store::DurableStore::acquire(&options).unwrap().store;
         let mut runner = Arc::into_inner(runner_with(
             broker.clone(),
             Arc::new(ConfiguredModels::default()),
@@ -711,8 +790,9 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
                         .inbound(
                             dekopon_agent::wake::WakeId(1),
                             "reminder".into(),
-                            "scheduled".into(),
+                            ("scheduled".into(), crate::wake::Owed::Turn),
                             crate::wake::WakeOrigin::Scheduled,
+                            crate::wake::WakeTurn::default(),
                         ),
                 ),
                 _ => None,
@@ -752,4 +832,198 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
     }
     assert_eq!(background, [["second"], ["second"], ["first"]]);
     assert_eq!(driver.replies(), ["done"; 16]);
+}
+
+const ECHOED_PROMPT: &str = "meet me at noon";
+const ROUTER_KEY: &str = "synthetic-router-key";
+
+struct Routers(String);
+
+impl ModelFactory for Routers {
+    fn build_bound(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        let client = dekopon_model::openrouter::OpenRouterClient::new(
+            model.vendor_model(),
+            ROUTER_KEY.to_owned(),
+            Duration::from_secs(10),
+            Default::default(),
+            &[],
+        )?
+        .with_loopback_endpoint(&self.0)?;
+        Ok(Arc::new(dekopon_model::blocking::BlockingModel::new(
+            Arc::new(dekopon_model::inference::ModelClient::OpenRouter(client)),
+            runtime,
+            cancel,
+            Duration::from_secs(10),
+        )))
+    }
+}
+
+struct RouterTurn {
+    called: Vec<Value>,
+    replies: Vec<String>,
+    capture: CaptureLayer,
+}
+
+async fn router_turn(failed: Vec<u8>, models: &[&str]) -> RouterTurn {
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&called);
+    let base = serve_http(move |_, _, body| {
+        let model = serde_json::from_str::<Value>(body).unwrap()["model"].clone();
+        observed.lock().push(model.clone());
+        if model == "first" {
+            failed.clone()
+        } else {
+            streamed_done()
+        }
+    });
+    let mut config = settings(&base);
+    config["models"] = models
+        .iter()
+        .map(|name| {
+            json!({
+                "kind": "openrouter", "name": name, "model": name,
+                "apiKeyEnv": "DEKOPON_ROUTER_TEST_KEY", "timeoutMs": 10_000
+            })
+        })
+        .collect();
+    let route = config["routes"][0].as_object_mut().unwrap();
+    if let [only] = models {
+        route.remove("failover");
+        route.remove("failoverSticky");
+        route.insert("model".to_owned(), json!(only));
+    }
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let driver = Arc::new(RecordingDriver::default());
+    let (capture, guard) = capture_spans();
+    turn(
+        &runner_with(broker, Arc::new(Routers(base)), 4),
+        &chain(config),
+        message("question"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    drop(guard);
+    let called = called.lock().clone();
+    RouterTurn {
+        called,
+        replies: driver.replies(),
+        capture,
+    }
+}
+
+fn router_stream_error(chunk: &Value) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n").into_bytes()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and_code() {
+    let leaked = format!("{ECHOED_PROMPT} {ROUTER_KEY}");
+    let refused = response(
+        404,
+        json!({"error":{"code":404,"message":"Provider returned error","metadata":{
+            "provider_name":"Example AI Studio","provider_code":"model_not_found",
+            "error_type":"not_found","raw":leaked,"flagged_input":leaked
+        }}}),
+    );
+    let streamed = router_stream_error(&json!({
+        "id":"gen-1","object":"chat.completion.chunk","created":1,"model":"first",
+        "provider":"Example AI Studio",
+        "error":{"code":404,"message":"Provider returned error","metadata":{
+            "error_type":"not_found","provider_code":"model_not_found","raw":leaked
+        }},
+        "choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]
+    }));
+    for failed in [refused, streamed] {
+        let named = [
+            ("model.upstream", "Example AI Studio"),
+            ("model.upstream_code", "model_not_found"),
+            ("provider.code", "404"),
+            ("provider.error_type", "not_found"),
+        ];
+        let alone = router_turn(failed.clone(), &["first"]).await;
+        assert_eq!(alone.called, ["first"]);
+        assert_eq!(alone.replies, [session::MODEL_PROVIDER_REPLY]);
+        let stopped = alone
+            .capture
+            .events_where("dekopon_gatewayd", &[("event", "gateway_session_failed")]);
+        let [stopped] = stopped.as_slice() else {
+            panic!("{stopped:?}")
+        };
+        for (field, value) in named {
+            assert_eq!(stopped.field(field), Some(value), "{field}");
+        }
+        for (field, value) in named {
+            assert!(
+                alone.capture.records().iter().any(|record| {
+                    matches!(
+                        record,
+                        dekopon_test_support::Record::Span {
+                            name: "model.complete",
+                            ..
+                        }
+                    ) && record.field(field) == Some(value)
+                }),
+                "{field}"
+            );
+        }
+
+        let moved = router_turn(failed, &["first", "second"]).await;
+        assert_eq!(moved.called, ["first", "second"]);
+        assert_eq!(moved.replies, ["done"]);
+        let switches = moved.capture.events_where(
+            "dekopon_gatewayd::session::failover",
+            &[("event", "gateway_model_failover")],
+        );
+        let [switch] = switches.as_slice() else {
+            panic!("{switches:?}")
+        };
+        for (field, value) in named {
+            assert_eq!(switch.field(field), Some(value), "{field}");
+        }
+        for capture in [alone.capture, moved.capture] {
+            let text = capture.text();
+            assert!(!text.contains(ECHOED_PROMPT), "{text}");
+            assert!(!text.contains(ROUTER_KEY), "{text}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_router_account_is_told_only_when_no_other_model_answers() {
+    let error = json!({"error":{"code":402,"message":"Insufficient credits","metadata":{"error_type":"payment_required"}}});
+    for failed in [response(402, error.clone()), router_stream_error(&error)] {
+        let alone = router_turn(failed, &["first"]).await;
+        assert_eq!(alone.called, ["first"]);
+        assert_eq!(alone.replies, [session::MODEL_OUT_OF_CREDIT_REPLY]);
+    }
+    let moved = router_turn(response(402, error), &["first", "second"]).await;
+    assert_eq!(moved.called, ["first", "second"]);
+    assert_eq!(moved.replies, ["done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bad_request_or_a_moderation_refusal_still_stops_at_the_first_model() {
+    for metadata in [
+        json!({"error_type":"invalid_request"}),
+        json!({"provider_name":"Example AI Studio","reasons":["violence"],"flagged_input":ECHOED_PROMPT}),
+    ] {
+        let stopped = router_turn(
+            response(
+                400,
+                json!({"error":{"code":400,"message":"refused","metadata":metadata}}),
+            ),
+            &["first", "second"],
+        )
+        .await;
+        assert_eq!(stopped.called, ["first"]);
+        assert_eq!(stopped.replies, [FAILURE_REPLY]);
+        let text = stopped.capture.text();
+        assert!(!text.contains(ECHOED_PROMPT), "{text}");
+    }
 }

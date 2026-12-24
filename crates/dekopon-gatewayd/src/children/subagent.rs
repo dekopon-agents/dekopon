@@ -1,18 +1,26 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use dekopon_agent::{
     arrival::{Lands, Shown},
     prompt::{ArrivalSource, CancellationProbe, Handoff, Seal},
+    receipt::{ReadReceipt, Sent},
 };
 use dekopon_concurrency::Mutex;
 use dekopon_process::{CancelHandle, CancelSignal, SubagentSummary};
 use tokio::sync::watch;
 
+use super::LAST_CALL;
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
 enum State {
     Open { waiting: Vec<Shown>, interrupts: u8 },
-    LastCall { unread: usize },
+    LastCall,
     Sealed,
     Stopped,
 }
@@ -25,9 +33,14 @@ pub(crate) enum Refused {
 pub(crate) struct Subagent {
     model: String,
     cutoff: Instant,
+    budget: Duration,
+    span: tracing::Span,
     state: Mutex<State>,
     interrupt: watch::Sender<bool>,
+    answers: AtomicU32,
     stop: CancelHandle,
+    end: CancelHandle,
+    ended: CancelSignal,
 }
 
 pub(super) struct Running {
@@ -42,12 +55,15 @@ impl Drop for Running {
 }
 
 impl Subagent {
-    pub(super) fn start(model: &str, cutoff: Instant) -> Running {
+    pub(super) fn start(model: &str, cutoff: Instant, budget: Duration) -> Running {
         let (stop, signal) = CancelSignal::pair();
+        let (end, ended) = CancelSignal::pair();
         Running {
             child: Arc::new(Self {
                 model: model.to_owned(),
                 cutoff,
+                budget,
+                span: tracing::Span::current(),
                 state: Mutex::new(
                     "subagent.state",
                     State::Open {
@@ -56,10 +72,25 @@ impl Subagent {
                     },
                 ),
                 interrupt: watch::channel(false).0,
+                answers: AtomicU32::new(0),
                 stop,
+                end,
+                ended,
             }),
             signal,
         }
+    }
+
+    pub(crate) fn ended(&self) -> CancelSignal {
+        self.ended.clone()
+    }
+
+    pub(crate) fn answered(&self) {
+        self.answers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn answers(&self) -> u32 {
+        self.answers.load(Ordering::Acquire)
     }
 
     pub(super) fn model_watch(&self) -> watch::Receiver<bool> {
@@ -68,7 +99,7 @@ impl Subagent {
 
     pub(crate) fn summary(&self, now: Instant) -> Option<SubagentSummary> {
         match &*self.state.lock() {
-            State::Open { .. } | State::LastCall { .. } => Some(SubagentSummary {
+            State::Open { .. } | State::LastCall => Some(SubagentSummary {
                 model: self.model.clone(),
                 remaining: self.cutoff.saturating_duration_since(now),
             }),
@@ -76,21 +107,32 @@ impl Subagent {
         }
     }
 
-    pub(crate) fn arrive(&self, lands: &Lands, text: &Shown) -> Result<(), Refused> {
+    fn past_limit(&self, now: Instant) -> Option<Duration> {
+        let last_call = LAST_CALL.min(self.budget / 4);
+        (self.cutoff.saturating_duration_since(now) < last_call).then_some(self.budget)
+    }
+
+    pub(crate) fn arrive(
+        &self,
+        lands: &Lands,
+        text: &Shown,
+        sent: Option<&Sent>,
+    ) -> Result<(), Refused> {
         let mut state = self.state.lock();
         let (waiting, interrupts) = match &mut *state {
             State::Open {
                 waiting,
                 interrupts,
             } => (waiting, interrupts),
-            State::LastCall { .. } | State::Sealed | State::Stopped => {
+            State::LastCall | State::Sealed | State::Stopped => {
                 return Err(Refused::Finished);
             }
         };
         if waiting.len() >= MAILBOX_CAPACITY {
             return Err(Refused::Full);
         }
-        waiting.push(text.clone());
+        let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), self.span.clone()));
+        waiting.push(text.clone().with_receipt(receipt));
         if matches!(lands, Lands::Interrupt(_)) && *interrupts < MAX_INTERRUPTS {
             *interrupts += 1;
             self.interrupt.send_replace(true);
@@ -101,9 +143,10 @@ impl Subagent {
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock();
         match *state {
-            State::Open { .. } | State::LastCall { .. } => {
+            State::Open { .. } | State::LastCall => {
                 *state = State::Stopped;
                 self.stop.cancel();
+                self.end.cancel();
                 self.interrupt.send_replace(true);
             }
             State::Stopped | State::Sealed => {}
@@ -115,20 +158,15 @@ impl Subagent {
         std::mem::take(waiting)
     }
 
-    fn close(state: &mut State) -> Seal {
+    fn close(&self, state: &mut State) -> Seal {
         let leftover = match state {
             State::Open { waiting, .. } => waiting.len(),
-            State::LastCall { unread } => *unread,
+            State::LastCall => 0,
             State::Sealed => return Seal::Sealed { leftover: 0 },
             State::Stopped => return Seal::Stopped,
         };
         *state = State::Sealed;
-        if leftover > 0 {
-            tracing::info!(
-                subagent.messages.unread = leftover,
-                "gateway.subagent.sealed"
-            );
-        }
+        self.end.cancel();
         Seal::Sealed { leftover }
     }
 }
@@ -137,7 +175,7 @@ impl ArrivalSource for Subagent {
     fn take(&self) -> Vec<Shown> {
         match &mut *self.state.lock() {
             State::Open { waiting, .. } => self.drain(waiting),
-            State::LastCall { .. } | State::Sealed | State::Stopped => Vec::new(),
+            State::LastCall | State::Sealed | State::Stopped => Vec::new(),
         }
     }
 
@@ -147,26 +185,27 @@ impl ArrivalSource for Subagent {
             State::Open { waiting, .. } if !waiting.is_empty() => {
                 Handoff::Steers(self.drain(waiting))
             }
-            State::Open { .. } | State::LastCall { .. } | State::Sealed | State::Stopped => {
-                Handoff::Sealed(Self::close(&mut state))
+            State::Open { .. } | State::LastCall | State::Sealed | State::Stopped => {
+                Handoff::Sealed(self.close(&mut state))
             }
         }
     }
 
-    fn begin_last_call(&self) {
+    fn begin_last_call(&self) -> Vec<Shown> {
         let mut state = self.state.lock();
-        match &*state {
+        match &mut *state {
             State::Open { waiting, .. } => {
-                let unread = waiting.len();
-                *state = State::LastCall { unread };
-                self.interrupt.send_replace(false);
+                let accepted = self.drain(waiting);
+                *state = State::LastCall;
+                self.end.cancel();
+                accepted
             }
-            State::LastCall { .. } | State::Sealed | State::Stopped => {}
+            State::LastCall | State::Sealed | State::Stopped => Vec::new(),
         }
     }
 
     fn seal(&self) -> Seal {
-        Self::close(&mut self.state.lock())
+        self.close(&mut self.state.lock())
     }
 }
 
@@ -174,19 +213,38 @@ impl CancellationProbe for Subagent {
     fn is_cancelled(&self) -> bool {
         match *self.state.lock() {
             State::Stopped => true,
-            State::Open { .. } | State::LastCall { .. } | State::Sealed => false,
+            State::Open { .. } | State::LastCall | State::Sealed => false,
         }
+    }
+
+    fn out_of_time(&self) -> Option<Duration> {
+        self.past_limit(Instant::now())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dekopon_agent::arrival::{Cause, RunsAs};
+    use std::{
+        ops::ControlFlow,
+        sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    };
+
+    use dekopon_agent::{
+        arrival::{Cause, RunsAs},
+        prompt::{Limit, PromptLimits, ScriptRuntime, SessionInputs, run_prompt_session},
+    };
+    use dekopon_model::{
+        TurnEvent,
+        error::InferenceError,
+        model::{AssistantTurn, ChatModel, CompletionOptions, ModelMessage, ModelTool},
+    };
+    use dekopon_process::ExitCode;
+    use dekopon_shell::ScriptOutcome;
 
     #[test]
     fn steering_spares_scripts_and_becomes_a_queue_after_eight_interrupts() {
-        let running = Subagent::start("reviewer", Instant::now());
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
         let child = &running.child;
         let model = child.model_watch();
         let steer = Lands::Interrupt(RunsAs {
@@ -196,7 +254,7 @@ mod tests {
         });
         let note = Shown::new("wrap it up".to_owned());
         for index in 0..=8 {
-            assert!(child.arrive(&steer, &note).is_ok());
+            assert!(child.arrive(&steer, &note, None).is_ok());
             assert_eq!(*model.borrow(), index < 8);
             assert!(!running.signal.is_cancelled());
             assert_eq!(child.take(), std::slice::from_ref(&note));
@@ -213,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_subagent_on_its_last_call_refuses_messages_and_still_allows_a_stop() {
-        let running = Subagent::start("reviewer", Instant::now());
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
         let child = &running.child;
         let model = child.model_watch();
         let steer = Lands::Interrupt(RunsAs {
@@ -222,11 +280,13 @@ mod tests {
             cause: Cause::Asked,
         });
         let note = Shown::new("wrap it up".to_owned());
-        assert!(child.arrive(&steer, &note).is_ok());
-        child.begin_last_call();
+        assert!(child.arrive(&steer, &note, None).is_ok());
+        assert!(!child.ended().is_cancelled());
+        assert_eq!(child.begin_last_call(), std::slice::from_ref(&note));
+        assert!(child.ended().is_cancelled() && !running.signal.is_cancelled());
         assert!(!*model.borrow());
         assert!(matches!(
-            child.arrive(&steer, &note),
+            child.arrive(&steer, &note, None),
             Err(Refused::Finished)
         ));
         assert!(!*model.borrow());
@@ -235,15 +295,346 @@ mod tests {
         assert!(child.is_cancelled() && *model.borrow());
         assert!(matches!(child.seal(), Seal::Stopped));
 
-        let running = Subagent::start("reviewer", Instant::now());
-        assert!(running.child.arrive(&steer, &note).is_ok());
-        running.child.begin_last_call();
-        assert_eq!(running.child.seal(), Seal::Sealed { leftover: 1 });
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
+        assert!(running.child.arrive(&steer, &note, None).is_ok());
+        assert_eq!(running.child.begin_last_call().len(), 1);
+        assert_eq!(running.child.seal(), Seal::Sealed { leftover: 0 });
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Arrives {
+        DuringAScript,
+        DuringAModelCall,
+    }
+
+    struct Corrected {
+        child: Arc<Subagent>,
+        arrives: Arrives,
+        out_of_time: AtomicBool,
+        requests: Mutex<Vec<Vec<ModelMessage>>>,
+    }
+
+    impl Corrected {
+        fn correct(&self) {
+            let steer = Lands::Interrupt(RunsAs {
+                person: crate::children::tests::SUBJECT.parse().unwrap(),
+                agent: "writer".parse().unwrap(),
+                cause: Cause::Asked,
+            });
+            let note = Shown::new("read b.txt instead".to_owned());
+            assert!(self.child.arrive(&steer, &note, None).is_ok());
+            self.out_of_time.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl ChatModel for Corrected {
+        fn complete(
+            &self,
+            messages: &[ModelMessage],
+            _: &[ModelTool],
+            _: &CompletionOptions,
+            _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        ) -> Result<AssistantTurn, InferenceError> {
+            self.requests.lock().push(messages.to_vec());
+            if messages.len() == 1 {
+                return Ok(crate::tests::script_call("cat a.txt"));
+            }
+            if !self.out_of_time.load(Ordering::Relaxed) {
+                self.correct();
+                return Err(InferenceError::Cancelled);
+            }
+            Ok(crate::tests::answer("a.txt read, b.txt not"))
+        }
+    }
+
+    impl ScriptRuntime for Corrected {
+        fn run_script(&self, _: &str, _: Option<&str>) -> ScriptOutcome {
+            if self.arrives == Arrives::DuringAScript {
+                self.correct();
+            }
+            ScriptOutcome {
+                output: "a".to_owned(),
+                exit_code: ExitCode::SUCCESS,
+                truncated: false,
+                capability_calls: 0,
+                steps: 1,
+                whole: None,
+            }
+        }
+
+        fn capability_calls_used(&self) -> u32 {
+            0
+        }
+    }
+
+    impl CancellationProbe for Corrected {
+        fn is_cancelled(&self) -> bool {
+            self.child.is_cancelled()
+        }
+
+        fn out_of_time(&self) -> Option<Duration> {
+            self.out_of_time
+                .load(Ordering::Relaxed)
+                .then_some(self.child.budget)
+        }
+    }
+
+    #[test]
+    fn a_message_accepted_just_before_the_time_limit_reaches_the_last_call_once() {
+        for (arrives, requests) in [(Arrives::DuringAScript, 2), (Arrives::DuringAModelCall, 3)] {
+            let budget = Duration::from_secs(265);
+            let running = Subagent::start("reviewer", Instant::now() + budget, budget);
+            let scene = Corrected {
+                child: Arc::clone(&running.child),
+                arrives,
+                out_of_time: AtomicBool::new(false),
+                requests: Mutex::new("test.requests", Vec::new()),
+            };
+            let limits = PromptLimits {
+                max_steps: 8,
+                max_capability_calls: 8,
+            };
+            let inputs = SessionInputs::new("read the files", limits)
+                .with_steering(scene.child.as_ref())
+                .with_cancellation(&scene);
+            let outcome = run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
+            assert_eq!(outcome.answer, "a.txt read, b.txt not");
+            assert_eq!(outcome.limit, Some(Limit::Time { allowed: budget }));
+
+            let seen = scene.requests.lock();
+            assert_eq!(seen.len(), requests);
+            let last: Vec<_> = seen[requests - 1]
+                .iter()
+                .filter_map(ModelMessage::content)
+                .collect();
+            let [.., correction, limit] = last[..] else {
+                panic!("the last call carries the correction and the limit: {last:?}")
+            };
+            assert_eq!(correction, "read b.txt instead");
+            assert!(limit.contains("your time limit of 265 seconds"), "{limit}");
+            assert_eq!(last.iter().filter(|text| **text == correction).count(), 1);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Comes {
+        InterruptingAReply,
+        BeforeTheStepLimit,
+        DuringTheLastReply,
+    }
+
+    struct Noted {
+        child: Arc<Subagent>,
+        sent: Sent,
+        comes: Comes,
+        asked: AtomicU32,
+    }
+
+    impl Noted {
+        fn note(&self) {
+            let who = RunsAs {
+                person: crate::children::tests::SUBJECT.parse().unwrap(),
+                agent: "writer".parse().unwrap(),
+                cause: Cause::Asked,
+            };
+            let lands = match self.comes {
+                Comes::InterruptingAReply => Lands::Interrupt(who),
+                Comes::BeforeTheStepLimit | Comes::DuringTheLastReply => Lands::NextStep(who),
+            };
+            let note = Shown::new("marker-7f3a".to_owned());
+            assert!(self.child.arrive(&lands, &note, Some(&self.sent)).is_ok());
+        }
+    }
+
+    impl ChatModel for Noted {
+        fn complete(
+            &self,
+            _: &[ModelMessage],
+            _: &[ModelTool],
+            _: &CompletionOptions,
+            _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        ) -> Result<AssistantTurn, InferenceError> {
+            if self.asked.fetch_add(1, Ordering::Relaxed) > 0 {
+                return Ok(crate::tests::answer("done"));
+            }
+            match self.comes {
+                Comes::InterruptingAReply => {
+                    self.note();
+                    Err(InferenceError::Cancelled)
+                }
+                Comes::BeforeTheStepLimit => Ok(crate::tests::script_call("true")),
+                Comes::DuringTheLastReply => {
+                    self.note();
+                    Ok(crate::tests::answer("done"))
+                }
+            }
+        }
+    }
+
+    impl ScriptRuntime for Noted {
+        fn run_script(&self, _: &str, _: Option<&str>) -> ScriptOutcome {
+            self.note();
+            ScriptOutcome {
+                output: String::new(),
+                exit_code: ExitCode::SUCCESS,
+                truncated: false,
+                capability_calls: 0,
+                steps: 1,
+                whole: None,
+            }
+        }
+
+        fn capability_calls_used(&self) -> u32 {
+            0
+        }
+    }
+
+    fn sent(to: &str) -> Sent {
+        let send = tracing::info_span!(
+            "agent.message.send",
+            agent.message.id = tracing::field::Empty,
+            agent.message.to = to,
+        );
+        let context = dekopon_telemetry::span_trace_context(&send).unwrap();
+        send.record(
+            "agent.message.id",
+            dekopon_agent::receipt::message_id(context),
+        );
+        Sent::new(context, to.to_owned())
+    }
+
+    #[test]
+    fn a_question_whose_turn_stops_before_its_first_request_is_unread() {
+        use crate::tests::{Messages, exporting_provider};
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing_subscriber::prelude::*;
+
+        let (provider, exported) = exporting_provider();
+        let _subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test")))
+            .set_default();
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
+        let scene = Noted {
+            child: Arc::clone(&running.child),
+            sent: sent("parent"),
+            comes: Comes::BeforeTheStepLimit,
+            asked: AtomicU32::new(0),
+        };
+        running.child.stop();
+        let received = tracing::info_span!("transport.receive");
+        let receipt = ReadReceipt::accepted(scene.sent.clone(), received);
+        let limits = PromptLimits {
+            max_steps: 8,
+            max_capability_calls: 8,
+        };
+        let inputs = SessionInputs::new("which release?", limits)
+            .with_receipt(Some(receipt))
+            .with_cancellation(scene.child.as_ref());
+        assert!(run_prompt_session(&scene, &scene, inputs, &[]).0.is_err());
+        assert_eq!(scene.asked.load(Ordering::Relaxed), 0);
+        provider.force_flush().unwrap();
+
+        let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
+        assert_eq!(
+            messages.reads(messages.sends()[0]),
+            [("unread".to_owned(), Some("transport.receive"))]
+        );
+    }
+
+    #[test]
+    fn each_reader_records_whether_the_message_reached_a_model_request() {
+        use crate::tests::{Messages, attribute, exporting_provider};
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing_subscriber::prelude::*;
+
+        for (comes, max_steps, read) in [
+            (
+                Comes::InterruptingAReply,
+                8,
+                ("read".to_owned(), Some("prompt.session")),
+            ),
+            (
+                Comes::BeforeTheStepLimit,
+                1,
+                ("read".to_owned(), Some("prompt.session")),
+            ),
+            (
+                Comes::DuringTheLastReply,
+                1,
+                ("unread".to_owned(), Some("gateway.subagent")),
+            ),
+        ] {
+            let (provider, exported) = exporting_provider();
+            let _subscriber = tracing_subscriber::registry()
+                .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-test")))
+                .set_default();
+            let sent = sent("job 1");
+            let start = || {
+                tracing::info_span!("gateway.subagent").in_scope(|| {
+                    Subagent::start(
+                        "reviewer",
+                        Instant::now() + Duration::from_secs(265),
+                        Duration::from_secs(265),
+                    )
+                })
+            };
+            let (running, stopped) = (start(), start());
+            let scene = Noted {
+                child: Arc::clone(&running.child),
+                sent: sent.clone(),
+                comes,
+                asked: AtomicU32::new(0),
+            };
+            let next = Lands::NextStep(RunsAs {
+                person: crate::children::tests::SUBJECT.parse().unwrap(),
+                agent: "writer".parse().unwrap(),
+                cause: Cause::Asked,
+            });
+            let note = Shown::new("marker-7f3a".to_owned());
+            assert!(stopped.child.arrive(&next, &note, Some(&sent)).is_ok());
+            let limits = PromptLimits {
+                max_steps,
+                max_capability_calls: 8,
+            };
+            let inputs = SessionInputs::new("review", limits)
+                .with_steering(scene.child.as_ref())
+                .with_cancellation(scene.child.as_ref());
+            let outcome = run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
+            assert_eq!(outcome.answer, "done");
+            stopped.child.stop();
+            drop((scene, running, stopped));
+            provider.force_flush().unwrap();
+
+            let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
+            let sends = messages.sends();
+            assert_eq!(attribute(sends[0], "agent.message.to").unwrap(), "job 1");
+            assert_eq!(
+                messages.reads(sends[0]),
+                [read, ("unread".to_owned(), Some("gateway.subagent"))],
+                "{comes:?}"
+            );
+            messages.assert_leave_out("marker-7f3a");
+        }
+    }
+
+    #[test]
+    fn the_last_call_is_due_with_45_seconds_or_a_quarter_of_a_shorter_budget_left() {
+        for (budget, last_call) in [
+            (Duration::from_secs(265), Duration::from_secs(45)),
+            (Duration::from_secs(15), Duration::from_millis(3_750)),
+        ] {
+            let cutoff = Instant::now() + budget;
+            let running = Subagent::start("reviewer", cutoff, budget);
+            let due = cutoff.checked_sub(last_call).unwrap();
+            assert_eq!(running.child.past_limit(due), None);
+            let late = due + Duration::from_millis(1);
+            assert_eq!(running.child.past_limit(late), Some(budget));
+        }
     }
 
     #[test]
     fn a_step_limit_closes_the_queue_with_the_unread_count() {
-        let running = Subagent::start("reviewer", Instant::now());
+        let running = Subagent::start("reviewer", Instant::now(), Duration::ZERO);
         let child = &running.child;
         let next = Lands::NextStep(RunsAs {
             person: crate::children::tests::SUBJECT.parse().unwrap(),
@@ -252,9 +643,12 @@ mod tests {
         });
         let note = Shown::new("wrap it up".to_owned());
         for _ in 0..MAILBOX_CAPACITY {
-            assert!(child.arrive(&next, &note).is_ok());
+            assert!(child.arrive(&next, &note, None).is_ok());
         }
-        assert!(matches!(child.arrive(&next, &note), Err(Refused::Full)));
+        assert!(matches!(
+            child.arrive(&next, &note, None),
+            Err(Refused::Full)
+        ));
         assert!(!*child.model_watch().borrow());
         assert_eq!(
             child.seal(),
@@ -262,6 +656,9 @@ mod tests {
                 leftover: MAILBOX_CAPACITY
             }
         );
-        assert!(matches!(child.arrive(&next, &note), Err(Refused::Finished)));
+        assert!(matches!(
+            child.arrive(&next, &note, None),
+            Err(Refused::Finished)
+        ));
     }
 }

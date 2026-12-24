@@ -14,5 +14,6 @@ capabilities:
       gateway-actions.deliver-wake: {} # read a saved wake into its original conversation
       gateway-actions.list-wakes: {} # list pending wakes in scope
       gateway-actions.cancel-wake: {} # cancel a pending wake in scope
-      gateway-actions.list-subscriptions: {} # list existing subscriptions in scope
-      gateway-actions.cancel-subscription: {} # cancel an existing subscription in scope
+      gateway-actions.subscribe: {} # wake when a pull request's workflow run finishes
+      gateway-actions.list-subscriptions: {} # list followed pull requests in scope
+      gateway-actions.cancel-subscription: {} # stop following a pull request in scope

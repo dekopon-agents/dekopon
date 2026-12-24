@@ -374,7 +374,7 @@ async fn photo_burst_native_slack_and_discord_arrays_are_atomic_or_wholly_refuse
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_busy_gateway_answers_a_photo_only_when_reply_on_busy_is_set() {
     for reply_on_busy in [true, false] {
         let directory = temporary();

@@ -16,10 +16,13 @@ from release_prep import (
     chart_entries,
     edit_chart,
     edit_workspace,
+    fixture_builds,
     git,
     parse_trailers,
     prepare,
+    prepare_cargo,
     prepare_changelog,
+    rebuild_fixtures,
     release_from_main,
     release_section,
 )
@@ -305,6 +308,60 @@ class ReleaseFromMainTests(unittest.TestCase):
         self.assertEqual(self.preview(expect_commit=commit, record=published), commit)
         self.assertEqual(published.read_text(), record.read_text())
 
+    def commit_as(self, author, *paragraphs):
+        body = [part for paragraph in paragraphs for part in ("-m", paragraph)]
+        git("commit", "--quiet", "--allow-empty", f"--author={author} <{author}@example.invalid>", *body)
+        return git("rev-parse", "HEAD").strip()
+
+    def test_a_release_of_only_dependabot_commits_gets_one_line_with_their_versions(self):
+        git("tag", "--no-sign", "v0.102.0", self.source)
+        updates = []
+        for paragraphs, expected in (
+            (
+                ("build(deps): bump example/base from `46bae19` to `1472269` (#5)",
+                 "Bumps example/base from `46bae19` to `1472269`."),
+                ["`example/base` from `46bae19` to `1472269`"],
+            ),
+            (
+                ("build(deps): bump the actions group with 2 updates (#6)",
+                 "Updates `example/install` from 2.90.19 to 2.91.3\n- [Commits](https://example.invalid)",
+                 "Updates `example/release` from 3.0.5 to 3.0.6\n- [Commits](https://example.invalid)"),
+                ["`example/install` from 2.90.19 to 2.91.3", "`example/release` from 3.0.5 to 3.0.6"],
+            ),
+            (
+                ("build(deps): bump example/cache", "Updates `example/cache` from 2.9.2 to 2.9.3"),
+                ["`example/cache` from 2.9.2 to 2.9.3"],
+            ),
+        ):
+            with self.subTest(title=paragraphs[0]):
+                head = self.commit_as("dependabot[bot]", *paragraphs)
+                updates += expected
+                _, section = prepare_changelog("0.103.0", "0.90.0", head)
+                core, _ = section.split("## [dekopon-chart-0.90.0]")
+                self.assertEqual(
+                    core.split("\n\n", 1)[1], f"### Changed\n\n- Dependency updates: {', '.join(updates)}.\n\n",
+                )
+
+    def test_dependabot_commits_add_no_line_beside_any_other_commit(self):
+        title = "build(deps): bump example/base from 1.0.0 to 1.0.1"
+        _, section = prepare_changelog("0.102.0", "0.89.0", self.commit_as("dependabot[bot]", title))
+        self.assertIn("- Wrong.", section)
+        self.assertNotIn("Dependency updates", section)
+        git("tag", "--no-sign", "v0.102.0", self.source)
+        with self.assertRaisesRegex(ValueError, "no Changelog trailers"):
+            prepare_changelog("0.103.0", "0.90.0", self.commit_as("A person", title))
+
+    def test_a_range_with_no_commits_is_refused(self):
+        git("tag", "--no-sign", "v0.102.0", self.source)
+        with self.assertRaisesRegex(ValueError, "no Changelog trailers"):
+            prepare_changelog("0.103.0", "0.90.0", self.source)
+
+    def test_a_dependabot_commit_without_versions_is_refused_by_its_title(self):
+        git("tag", "--no-sign", "v0.102.0", self.source)
+        head = self.commit_as("dependabot[bot]", "build(deps): bump example/base")
+        with self.assertRaisesRegex(ValueError, "no package versions .* bump example/base"):
+            prepare_changelog("0.103.0", "0.90.0", head)
+
     def test_a_refusal_writes_no_record(self):
         commit = self.preview()
         record = Path("record.json")
@@ -351,6 +408,62 @@ class ReleaseFromMainTests(unittest.TestCase):
         self.assertEqual(git("status", "--porcelain"), "")
         self.locks.side_effect = None
         self.preview()
+
+    def test_a_component_git_does_not_hold_is_built_without_joining_the_release_commit(self):
+        providers = Path("examples/providers").resolve()
+        for name in ("held", "ignored"):
+            source = providers / name
+            source.mkdir(parents=True)
+            (source / "Cargo.lock").write_text('[[package]]\nname = "a"\nversion = "0.101.0"\n')
+            script = source / "build.sh"
+            script.write_text(f'#!/bin/sh\necho built > "$(dirname "$0")/../{name}-provider.wasm"\n')
+            script.chmod(0o755)
+        (providers / "held-provider.wasm").write_text("old\n")
+        Path(".gitignore").write_text("/examples/providers/ignored-provider.wasm\n")
+        git("add", ".")
+        git("commit", "--quiet", "-m", "Add providers")
+        self.assertEqual(
+            {script.parent.name: component for script, _, component, _ in fixture_builds(MANIFEST.read_text())},
+            {"held": Path("examples/providers/held-provider.wasm"), "ignored": None},
+        )
+        with patch("release_prep.prepare_cargo", return_value=["true"]):
+            prepare("0.102.0", "0.89.0")
+        self.assertEqual((providers / "ignored-provider.wasm").read_text(), "built\n")
+        changed = git("status", "--porcelain", "--", "examples").split()
+        self.assertEqual(changed, ["M", "examples/providers/held-provider.wasm"])
+
+    def test_providers_that_share_a_lock_fetch_and_update_it_once(self):
+        lock_text = '[[package]]\nname = "a"\nversion = "0.101.0"\n'
+        shared = Path("examples/providers/Cargo.lock")
+        own = Path("crates/a/tests/fixture/own/Cargo.lock")
+        for script in (Path("examples/providers/one/build.sh"), Path("examples/providers/two/build.sh"),
+                       own.with_name("build.sh")):
+            script.parent.mkdir(parents=True)
+            script.write_text("#!/bin/sh\n")
+        for lock in (shared, own):
+            lock.write_text(lock_text)
+        git("add", ".")
+        fixtures = list(fixture_builds(MANIFEST.read_text()))
+        self.assertEqual(
+            {(script.parent.name, lock) for script, lock, _, depends in fixtures if depends},
+            {("one", shared), ("two", shared), ("own", own)},
+        )
+        with patch("release_prep.subprocess.run") as run:
+            rebuild_fixtures(["cargo"], fixtures, {})
+        commands = [call.args[0] for call in run.call_args_list]
+        updates = [command[-1] for command in commands if command[0] == "cargo"]
+        self.assertCountEqual(updates, [str(lock.with_name("Cargo.toml")) for lock in (shared, own)])
+        self.assertEqual([command[0] for command in commands[:2]], ["cargo", "cargo"])
+        self.assertEqual(len(commands), 5)
+
+        Path("rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.0.0"\n')
+        with (
+            patch("release_prep.subprocess.run") as run,
+            patch("release_prep.subprocess.check_output", return_value="wasm32-unknown-unknown\n"),
+        ):
+            prepare_cargo(fixtures, True)
+        fetched = [call.args[0][-1] for call in run.call_args_list if "fetch" in call.args[0]]
+        self.assertCountEqual(fetched, [MANIFEST, shared.with_name("Cargo.toml"), own.with_name("Cargo.toml")])
 
     def test_legacy_prep_still_edits_in_place_and_requires_a_new_chart_version(self):
         refs = git("show-ref")

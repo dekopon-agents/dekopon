@@ -139,12 +139,17 @@ impl ChatModel for Model<'_> {
                 return Err(error);
             };
             let from = active.client.model_key();
+            let upstream = error.upstream();
             dekopon_core::warn_event!(
                 event: "gateway_model_failover",
                 class: error.kind().as_str(),
                 error: &error,
                 model.from = from.upstream(),
                 model.to = next.vendor_model(),
+                model.upstream = upstream.provider,
+                model.upstream_code = upstream.code,
+                provider.code = upstream.router_code,
+                provider.error_type = upstream.error_type,
                 output.partial = received_text
             );
             if *self.cancel.borrow() || on_event(TurnEvent::RetryAnswered).is_break() {

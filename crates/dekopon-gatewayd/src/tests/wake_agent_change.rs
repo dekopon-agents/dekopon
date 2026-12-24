@@ -1,0 +1,324 @@
+use super::*;
+
+type Saved<'a> = &'a dyn Fn(&WakeStore);
+
+const AFTER: Duration = Duration::from_millis(700);
+
+fn save(directory: &Path, schedule: impl FnOnce(&WakeStore)) {
+    let acquired = acquire(&directory.join("state").join("state.sqlite"));
+    schedule(&restored(&acquired, SystemTime::now()).0);
+}
+
+fn routed_to(directory: &Path, agent: &str) -> Value {
+    let mut input = room_document(directory);
+    input["routes"][0]["agent"] = json!(agent);
+    input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+    input
+}
+
+async fn restart(
+    directory: tempfile::TempDir,
+    document: Value,
+    broker: ResolvedBroker,
+    models: &Arc<ModelScript>,
+) -> Room {
+    let config = resolved(directory.path(), &document).await;
+    let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
+    let (durable, _, saved) = crate::acquire_store(&config, &routes).await.unwrap();
+    let durable = durable.unwrap();
+    let wakes = WakeStore::restored(
+        Some(&durable),
+        saved.wakes,
+        saved.reserved,
+        saved.jobs,
+        bounds(),
+    );
+    let runner = runner_with(broker, Arc::new(Arc::clone(models)), 4);
+    Room::holding((directory, document), durable, wakes, runner, 16)
+}
+
+fn personal(kind: ConversationKind) -> Anchor {
+    let mut inbound = owned_slack_message("remind me", false);
+    inbound.transport = "dev".to_owned();
+    inbound.conversation.kind = kind;
+    Anchor::from_inbound(&inbound, &journal_route()).unwrap()
+}
+
+fn later(store: &WakeStore, anchor: Anchor) {
+    let after = Schedule::Once { after: AFTER };
+    store
+        .register(anchor, "standup".to_owned(), SystemTime::now(), after)
+        .unwrap();
+}
+
+fn denied() -> ResponseEnvelope {
+    ResponseEnvelope::invocation(
+        record_result(InvocationOutcome::Denied, Some("not granted")),
+        vec![],
+        vec![],
+        vec![],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_whose_chat_got_another_agent_posts_its_note_when_due_and_starts_no_turn() {
+    for anchor in [
+        anchor(),
+        channel_anchor(),
+        personal(ConversationKind::Channel),
+        personal(ConversationKind::GroupDirectMessage),
+    ] {
+        let directory = temporary();
+        save(directory.path(), |store| later(store, anchor));
+        let broker = broker_back(directory.path(), Vec::new());
+        let document = routed_to(directory.path(), "planner");
+        let models = ModelScript::forbidden();
+        let mut room = restart(directory, document, broker, &models).await;
+        let due = room.store.next_at().expect("the reminder waits");
+        let serving = room.serve().await;
+        room.until(|| !room.chat.posted().is_empty()).await;
+        assert!(SystemTime::now() >= due);
+        room.posted_once_and_settled(&["Reminder set before this chat got another agent: standup"])
+            .await;
+        assert_eq!(models.requests(), 0);
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_due_in_a_thread_sealed_for_the_new_agent_still_posts_its_note() {
+    for anchor in [personal(ConversationKind::Thread), channel_anchor()] {
+        let directory = temporary();
+        save(directory.path(), |store| later(store, anchor));
+        let broker = broker_back(directory.path(), Vec::new());
+        let document = routed_to(directory.path(), "planner");
+        let models = ModelScript::forbidden();
+        let mut room = restart(directory, document, broker, &models).await;
+        let route = journal_route_for(&"planner".parse().unwrap());
+        let mut inbound = owned_slack_message("remind me", false);
+        inbound.transport = "dev".to_owned();
+        let key = crate::conversation::ConversationKey::of(
+            &route.agent,
+            "dev",
+            &inbound.conversation,
+            None,
+        );
+        assert!(crate::session::seal_conversation(&room.runner, &route, &inbound, &key).await);
+        let serving = room.serve().await;
+        room.posted_once_and_settled(&["Reminder set before this chat got another agent: standup"])
+            .await;
+        assert_eq!(models.requests(), 0);
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_whose_agent_has_the_chat_again_before_it_is_due_starts_that_agents_turn() {
+    let directory = temporary();
+    save(directory.path(), |store| {
+        store
+            .register(
+                anchor(),
+                "standup".to_owned(),
+                SystemTime::now(),
+                Schedule::Once { after: DAY },
+            )
+            .unwrap();
+    });
+    let document = routed_to(directory.path(), "planner");
+    let broker = socket(directory.path());
+    let models = ModelScript::forbidden();
+    let mut room = restart(directory, document, broker, &models).await;
+    let serving = room.serve().await;
+    serving.stop().await;
+    assert!(room.chat.posted().is_empty());
+
+    let directory = room.into_directory();
+    let document = routed_to(directory.path(), "reviewer");
+    let broker = broker_back(directory.path(), Vec::new());
+    let models = ModelScript::new([answer("standup now"), answer("twice")]);
+    let mut room = restart(directory, document, broker, &models).await;
+    drop(room.store.take_due(SystemTime::now() + DAY * 2).unwrap());
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&["standup now"]).await;
+    assert_eq!(models.requests(), 1);
+    serving.stop().await;
+}
+
+fn repeat(store: &WakeStore) {
+    store
+        .register(
+            anchor(),
+            "drink water".to_owned(),
+            Room::past() - DAY,
+            Schedule::Repeat {
+                probe: None,
+                first: None,
+                every_seconds: std::num::NonZeroU32::new(86_400).unwrap(),
+            },
+        )
+        .unwrap();
+}
+
+fn owe(store: &WakeStore) {
+    let delivery = store.take_due(SystemTime::now()).unwrap().fired.remove(0);
+    let owed = DeliveryDisposition::Unposted("Reminder: owed".to_owned());
+    delivery.ticket.settle(owed).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_cannot_go_on_under_another_agent_posts_once_at_the_start() {
+    let watched = |store: &WakeStore| {
+        watch(store, "echo ready");
+    };
+    let fired_watch = |store: &WakeStore| {
+        watch(store, "echo ready");
+        let tick = store.take_due(SystemTime::now()).unwrap().ticks.remove(0);
+        let verdict = Verdict::Fire {
+            output: "build is green".to_owned(),
+        };
+        drop(tick.resolve(store, verdict, SystemTime::now()).unwrap());
+    };
+    let daily = |store: &WakeStore| {
+        store
+            .register(
+                channel_anchor(),
+                "open reviews".to_owned(),
+                SystemTime::now(),
+                Schedule::Watch {
+                    probe: Probe::scripted_for_test("echo changed").into_digest(),
+                    every: DAY,
+                    until: DAY * 3,
+                },
+            )
+            .unwrap();
+    };
+    let owed_reminder = |store: &WakeStore| {
+        once(store, anchor(), "call mom", Room::past());
+        owe(store);
+    };
+    let owed_repeat = |store: &WakeStore| {
+        repeat(store);
+        owe(store);
+    };
+    let cases: [(Saved, &str); 6] = [
+        (
+            &watched,
+            "This watch has ended because this chat got another agent: tell me",
+        ),
+        (
+            &fired_watch,
+            "Reminder set before this chat got another agent: tell me\n\nbuild is green",
+        ),
+        (
+            &repeat,
+            "This reminder repeated, and has ended because this chat got another agent: drink water",
+        ),
+        (
+            &daily,
+            "This daily digest has ended because this chat got another agent: open reviews",
+        ),
+        (&owed_reminder, "Reminder: owed"),
+        (
+            &owed_repeat,
+            "Reminder: owed\n\nThis reminder repeated, and has ended because this chat got another agent.",
+        ),
+    ];
+    for (schedule, told) in cases {
+        let directory = temporary();
+        save(directory.path(), schedule);
+        let broker = broker_back(directory.path(), Vec::new());
+        let document = routed_to(directory.path(), "planner");
+        let models = ModelScript::forbidden();
+        let mut room = restart(directory, document, broker, &models).await;
+        let serving = room.serve().await;
+        room.posted_once_and_settled(&[told]).await;
+        assert_eq!(models.requests(), 0);
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ending_that_never_reached_the_chat_is_undone_when_its_agent_is_back() {
+    let directory = temporary();
+    save(directory.path(), |store| {
+        watch(store, "exit 3");
+    });
+    let broker = broker_back(directory.path(), Vec::new());
+    let document = routed_to(directory.path(), "planner");
+    let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
+    room.chat.refusals.store(usize::MAX, Ordering::SeqCst);
+    let serving = room.serve().await;
+    room.until(|| room.chat.refusals.load(Ordering::SeqCst) < usize::MAX - 2)
+        .await;
+    serving.stop().await;
+
+    let directory = room.into_directory();
+    let document = routed_to(directory.path(), "reviewer");
+    fs::remove_file(directory.path().join("broker.sock")).unwrap();
+    let broker = broker_back(directory.path(), Vec::new());
+    let models = ModelScript::new([answer("it broke"), answer("twice")]);
+    let mut room = restart(directory, document, broker, &models).await;
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&["it broke"]).await;
+    let (_, fired) = models.prompt(0).pop().unwrap();
+    assert!(fired.contains("exited 3"), "{fired}");
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn a_reminder_whose_person_has_no_route_there_is_named_in_the_log_and_not_posted() {
+    let directory = temporary();
+    save(directory.path(), |store| {
+        once(store, anchor(), "call mom", Room::past());
+    });
+    let broker = broker_back(directory.path(), Vec::new());
+    let mut document = routed_to(directory.path(), "planner");
+    document["routes"][0]["conversation"] = json!({"kind": ["directMessage"]});
+    document["routes"][0]["subjects"] = json!(["drn:slack:user:t0123abc:u9xyz"]);
+    let (capture, _guard) = capture_spans();
+    let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
+    let named = [
+        ("event", "gateway_wake_restore_skipped"),
+        ("error.type", "no-route"),
+        ("wake.id", "1"),
+    ];
+    assert_eq!(capture.events_where("dekopon_gatewayd", &named).len(), 1);
+    let counted = [("event", "gateway_store_restored"), ("store.skipped", "1")];
+    assert_eq!(capture.events_where("dekopon_gatewayd", &counted).len(), 1);
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&[]).await;
+    assert_eq!(wakes::stored_wakes(&room.store).len(), 1);
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn a_reminder_the_new_agent_may_not_deliver_is_named_in_the_log() {
+    let directory = temporary();
+    save(directory.path(), |store| {
+        once(store, anchor(), "call mom", Room::past());
+    });
+    let broker = broker_back(
+        directory.path(),
+        vec![("gateway-actions.deliver-wake", denied())],
+    );
+    let document = routed_to(directory.path(), "planner");
+    let (capture, _guard) = capture_spans();
+    let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
+    let counted = [("event", "gateway_store_restored"), ("store.skipped", "0")];
+    assert_eq!(capture.events_where("dekopon_gatewayd", &counted).len(), 1);
+    let serving = room.serve().await;
+    room.until(|| wakes::stored_wakes(&room.store).is_empty())
+        .await;
+    room.posted_once_and_settled(&[]).await;
+    let named = [
+        ("event", "gateway_wake_refused"),
+        ("agent", "planner"),
+        ("wake.id", "1"),
+    ];
+    assert_eq!(capture.events_where("dekopon_gatewayd", &named).len(), 1);
+    serving.stop().await;
+}

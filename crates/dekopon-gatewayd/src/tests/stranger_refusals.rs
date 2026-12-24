@@ -318,7 +318,6 @@ async fn a_mapped_empty_grant_gets_the_anonymous_refusal() {
             Vec::new(),
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("simon".parse().unwrap()),
         )],
     )
@@ -368,33 +367,6 @@ async fn a_mapped_empty_grant_gets_the_anonymous_refusal() {
     let expected = subject().canonical();
     assert_eq!(rejection.field("subject"), Some(expected.as_str()));
     assert!(!format!("{rejection:?}").contains("private empty grant message"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unauthorized_subject_is_refused_before_any_model_call() {
-    let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            Vec::new(),
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
-    let models = ModelScript::forbidden();
-    let driver = Arc::new(RecordingDriver::default());
-
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route(model_config()),
-        message("do something privileged"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(driver.replies(), vec![UNAUTHORIZED_REPLY.to_owned()]);
-    assert_eq!(models.requests(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

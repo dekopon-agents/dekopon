@@ -21,8 +21,12 @@ pub(crate) fn grep(
     GrepConfig::parse(arguments, directory_search)
         .map(|(config, files)| (Operation::Grep(config), files))
 }
-pub(crate) fn sed(arguments: &[String]) -> Result<(Operation, Option<String>), CommandFailure> {
-    super::sed::parse_arguments(arguments).map(|(script, input)| (Operation::Sed(script), input))
+pub(crate) fn sed(
+    arguments: &[String],
+    file_edit: Option<&str>,
+) -> Result<(Operation, Option<String>), CommandFailure> {
+    super::sed::parse_arguments(arguments, file_edit)
+        .map(|(script, input)| (Operation::Sed(script), input))
 }
 
 pub(crate) enum Operation {
@@ -55,6 +59,14 @@ impl Operation {
                 GrepMode::Lines | GrepMode::Count | GrepMode::Names => false,
             },
             Self::Sed(_) => false,
+        }
+    }
+
+    pub(crate) fn failure_status(&self) -> ExitCode {
+        match self {
+            // 1 would say that no line matched.
+            Self::Grep(_) => ExitCode::SYNTAX,
+            Self::Sed(_) => ExitCode::FAILURE,
         }
     }
 

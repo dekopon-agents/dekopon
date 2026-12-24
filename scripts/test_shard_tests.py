@@ -26,26 +26,6 @@ HARNESS_OUTPUT = ("running 3 tests\ntest count ... ok\ntest ignored ... ignored\
 
 
 class PartitionTests(unittest.TestCase):
-    def test_cache_phase_timing_is_opt_in_and_preserves_build_failures(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "output"
-            with patch.dict(os.environ, GITHUB_OUTPUT=str(output), MEASURE_CACHE_PHASES="false"):
-                with shard.measure_phase("compile"):
-                    pass
-                self.assertFalse(output.exists())
-            with patch.dict(os.environ, GITHUB_OUTPUT=str(output), MEASURE_CACHE_PHASES="true"):
-                with patch.object(shard.time, "monotonic", side_effect=[1, 3.5, 4, 7]):
-                    with shard.measure_phase("compile"):
-                        pass
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        with shard.measure_phase("gateway"):
-                            raise subprocess.CalledProcessError(2, "cargo")
-                self.assertEqual(output.read_text(), "compile_seconds=2.500\ngateway_seconds=3.000\n")
-                os.environ["GITHUB_OUTPUT"] = directory
-                with self.assertRaises(subprocess.CalledProcessError):
-                    with shard.measure_phase("compile"):
-                        raise subprocess.CalledProcessError(1, "cargo")
-
     def test_native_execution_requires_original_fresh_executable_and_unfiltered_results(self):
         root = Path("/workspace")
         binary = {"id": shard.GATEWAY, "cases": CASES, "executable": "target/gateway"}

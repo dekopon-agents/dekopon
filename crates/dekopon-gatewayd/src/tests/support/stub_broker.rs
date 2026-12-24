@@ -14,22 +14,6 @@ pub(crate) fn capability(id: &str) -> AvailableCapability {
     .expect("capability fixture decodes")
 }
 
-pub(crate) fn memory_surface_response() -> ResponseEnvelope {
-    ResponseEnvelope::chat_capabilities(
-        vec![
-            capability("memory.chat.recent"),
-            capability("memory.chat.search"),
-        ],
-        vec!["memory".to_owned()],
-        BTreeMap::new(),
-        Some(ChatMemorySurface {
-            max_lookback_turns: 200,
-            prompt_note: "Durable memory is available only on demand.".to_owned(),
-        }),
-        None,
-    )
-}
-
 pub(crate) fn record_result(outcome: InvocationOutcome, error: Option<&str>) -> InvocationResult {
     serde_json::from_value(json!({
         "invocation": "record-result-fixture",
@@ -107,6 +91,7 @@ pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.schedule-digest",
     "gateway-actions.list-wakes",
     "gateway-actions.cancel-wake",
+    "gateway-actions.subscribe",
     "gateway-actions.list-subscriptions",
     "gateway-actions.cancel-subscription",
     "gateway-actions.check-watch",
@@ -291,7 +276,6 @@ pub(crate) fn principal_listing(principal: &str) -> ResponseEnvelope {
         vec![capability("cli-probe.upper")],
         Vec::new(),
         BTreeMap::new(),
-        None,
         Some(principal.parse().expect("valid principal fixture")),
     )
 }
@@ -465,7 +449,6 @@ pub(crate) async fn naming_broker(
                     vec![capability("cli-probe.upper")],
                     Vec::new(),
                     BTreeMap::new(),
-                    None,
                     Some(principal.parse().expect("valid principal fixture")),
                 ),
                 None => ResponseEnvelope::error(

@@ -2,8 +2,8 @@ use crate::{
     control::TurnControl,
     diagnostic::DiagnosticSecrets,
     error::{
-        AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RequestError,
-        TransportFailure,
+        AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderCode, ProviderFailure,
+        RequestError, TransportFailure, WireError,
     },
     http::{InferenceHttp, Progress, record_phase},
     inference::{Attempt, GenerateRequest, Provider, StreamEvent},
@@ -223,8 +223,11 @@ impl CodexClient {
             .then(|| identity.clone());
         let encoded = body.chunks().map_err(TransportFailure::Encoding)?;
         drop(body);
+        let request_start = progress.request.clone();
         let build = || -> Result<_, InferenceError> {
-            let body = crate::body::SliceBody::new(&encoded).map_err(TransportFailure::Body)?;
+            let body = crate::body::SliceBody::new(&encoded)
+                .map_err(TransportFailure::Body)?
+                .marking(&request_start);
             Ok(builder_for_body(self, request.options).body(reqwest::Body::wrap(body)))
         };
         let mut secrets = DiagnosticSecrets::new(Some(&credentials.access));
@@ -402,6 +405,49 @@ enum EventKind {
     ReasoningTextDone,
 }
 
+impl EventKind {
+    fn carries_content(self, event: &Value) -> bool {
+        let filled = |value: Option<&Value>| value.is_some_and(crate::openai::has_output);
+        let part = |part: &Value| filled(part.get("text")) || filled(part.get("refusal"));
+        match self {
+            Self::ItemAdded | Self::ItemDone => {
+                let item = &event["item"];
+                match ItemKind::deserialize(&item["type"]) {
+                    Ok(ItemKind::FunctionCall) => true,
+                    Ok(ItemKind::Message | ItemKind::Reasoning) => {
+                        [&item["content"], &item["summary"]]
+                            .into_iter()
+                            .filter_map(Value::as_array)
+                            .flatten()
+                            .any(part)
+                    }
+                    Err(_unknown_kind) => false,
+                }
+            }
+            Self::ContentAdded
+            | Self::ContentDone
+            | Self::ReasoningPartAdded
+            | Self::ReasoningPartDone => part(&event["part"]),
+            Self::TextDelta
+            | Self::RefusalDelta
+            | Self::ArgumentsDelta
+            | Self::ReasoningDelta
+            | Self::ReasoningTextDelta => filled(event.get("delta")),
+            Self::ArgumentsDone => filled(event.get("arguments")),
+            Self::TextDone | Self::ReasoningDone | Self::ReasoningTextDone => {
+                filled(event.get("text"))
+            }
+            Self::Completed
+            | Self::Failed
+            | Self::Incomplete
+            | Self::Error
+            | Self::Created
+            | Self::InProgress
+            | Self::Queued => false,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct WireEvent {
     item: Option<Value>,
@@ -409,7 +455,7 @@ struct WireEvent {
     item_id: Option<String>,
     arguments: Option<String>,
     response: Option<WireResponse>,
-    error: Option<WireFailure>,
+    error: Option<WireError>,
     message: Option<String>,
     code: Option<String>,
 }
@@ -418,14 +464,9 @@ struct WireResponse {
     status: Option<ResponseStatus>,
     model: Option<String>,
     usage: Option<crate::wire::ResponsesUsage>,
-    error: Option<WireFailure>,
+    error: Option<WireError>,
     #[serde(default)]
     output: Vec<Value>,
-}
-#[derive(Deserialize)]
-struct WireFailure {
-    code: Option<String>,
-    message: Option<String>,
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -552,6 +593,7 @@ impl CodexReducer<'_> {
         if kind.is_none() && !failed {
             return Ok(ControlFlow::Continue(()));
         }
+        let carries_content = kind.is_some_and(|kind| kind.carries_content(&event));
         let mut event = WireEvent::deserialize(event)
             .map_err(|error| crate::diagnostic::decode_failure(self.secrets, error))?;
         if let Some(usage) = event
@@ -585,20 +627,18 @@ impl CodexReducer<'_> {
             }
         }
         if failed {
-            let detail = event
+            let mut error = event
                 .error
-                .or_else(|| event.response.and_then(|response| response.error));
-            let message = detail
-                .as_ref()
-                .and_then(|error| error.message.as_deref())
+                .or_else(|| event.response.and_then(|response| response.error))
+                .unwrap_or_default();
+            error.code = error.code.or(event.code.map(ProviderCode::Text));
+            let message = error
+                .message
+                .as_deref()
                 .or(event.message.as_deref())
                 .unwrap_or("Codex response failed or was incomplete");
             let mut failure = ProviderFailure::new(200, &self.secrets.sanitize(message));
-            failure.code = detail
-                .and_then(|error| error.code)
-                .or(event.code)
-                .as_deref()
-                .map(|value| self.secrets.sanitize(value));
+            error.describe(&mut failure, self.secrets);
             return Err(failure.into());
         }
         let Some(kind) = kind else {
@@ -697,7 +737,7 @@ impl CodexReducer<'_> {
                 return Err(invalid_event("failed terminal response"));
             }
         }
-        if observe(StreamEvent::NonText).is_break() {
+        if observe(StreamEvent::non_text(carries_content)).is_break() {
             return Err(InferenceError::Cancelled);
         }
         Ok(ControlFlow::Continue(()))
@@ -2164,6 +2204,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_plan_or_a_full_context_is_classed_by_code_or_type_and_a_plan_reset_is_a_wait()
+    {
+        use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
+        use tracing::instrument::WithSubscriber as _;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let later = now + 7_200;
+        for (status, error, class, waits) in [
+            (
+                429,
+                serde_json::json!({"type":"usage_not_included"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"insufficient_quota"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"code":"insufficient_quota"}),
+                Some(OutOfCredit),
+                false,
+            ),
+            (
+                400,
+                serde_json::json!({"code":"context_length_exceeded"}),
+                Some(ContextTooLong),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":later}),
+                None,
+                true,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","code":"workspace_spend_limit_exceeded","resets_at":later}),
+                None,
+                true,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":now - 60}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached","resets_at":"soon"}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":"usage_limit_reached"}),
+                None,
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({"type":["odd"],"code":"rate_limit_exceeded","resets_at":later}),
+                None,
+                false,
+            ),
+        ] {
+            let failed = serde_json::json!({"type":"response.failed","response":{"error":error}});
+            for response in [
+                MockResponse::failure(status, serde_json::json!({"error":error})),
+                MockResponse::sse(&format!("data: {failed}\n\n")),
+            ] {
+                let (_directory, _server, client) = fixture(vec![response]);
+                let trace = crate::trace_capture::TraceCapture::default();
+                let failure = generate(&client, &control())
+                    .with_subscriber(trace.subscriber())
+                    .await
+                    .unwrap_err();
+                assert_eq!(failure.class(), class, "{error}");
+                assert_eq!(
+                    trace.field("error.class"),
+                    class.map(|class| format!("{:?}", class.as_str())),
+                    "{error}"
+                );
+                let wait = failure.long_retry_after().map(|delay| delay.as_secs());
+                assert_eq!(wait.is_some(), waits, "{error}");
+                assert!(
+                    wait.is_none_or(|wait| (7_100..=7_200).contains(&wait)),
+                    "{wait:?}"
+                );
+                assert_eq!(
+                    failure.provider_failure().unwrap().code.as_deref(),
+                    error["code"].as_str()
+                );
+            }
+        }
+        let top = r#"{"type":"error","code":"insufficient_quota","message":"empty"}"#;
+        let failure = CodexReducer::default()
+            .apply(top, &mut |_| ControlFlow::Continue(()))
+            .unwrap_err();
+        assert_eq!(failure.class(), Some(OutOfCredit));
+        assert!(!failure.allows_failover());
+    }
+
+    #[tokio::test]
     async fn provider_protocol_and_transport_failures_stay_distinct() {
         enum Expected {
             Provider,
@@ -2209,6 +2358,72 @@ mod tests {
                     | (InferenceError::Authentication(_), Expected::Authentication)
             ));
             assert_eq!(server.requests.lock().len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_opened_item_or_part_is_content_only_once_it_holds_some() {
+        for (event, content) in [
+            (
+                r#"{"type":"response.output_item.added","item":{"type":"message","id":"m","content":[]}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"r","summary":[],"encrypted_content":"opaque"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.output_item.added","item":{"type":"web_search_call"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.content_part.added","part":{"type":"output_text","text":"","annotations":[]}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_text.delta","delta":""}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"f","call_id":"c","name":"bash","arguments":""}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"First"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_text.done","text":"First"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.content_part.done","part":{"type":"refusal","refusal":"No"}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"First"}]}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.output_text.delta","delta":"Answer"}"#,
+                true,
+            ),
+        ] {
+            let mut seen = Vec::new();
+            let _open = CodexReducer::default()
+                .apply_replay(event, &mut |event| {
+                    seen.push(match event {
+                        StreamEvent::Text(_) | StreamEvent::NonText => true,
+                        StreamEvent::Framing | StreamEvent::ModelVerified => false,
+                    });
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(seen, [content], "{event}");
         }
     }
 

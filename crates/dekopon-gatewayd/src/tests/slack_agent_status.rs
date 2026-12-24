@@ -39,6 +39,7 @@ fn start_native_follow(
         thread_ts: root.into(),
         message_ts: root.into(),
         initiator_user_id: "U1".into(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
     });
     let table = Arc::new(crate::follow::FollowTable::restored(
@@ -232,6 +233,7 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
                 thread_ts: root.into(),
                 message_ts: root.into(),
                 initiator_user_id: "U1".into(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: format!("C1:{root}"),
             }),
             reply: ReplyTarget::Slack {
@@ -250,6 +252,8 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
+            sign: None,
         });
         if retry {
             sink.emit(ProgressEvent::Started {
@@ -348,6 +352,8 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
             visibility: crate::progress::Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
+            sign: None,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".to_owned(),
@@ -432,102 +438,6 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
                     .any(|(path, _)| path.starts_with("/api/reactions."))
             );
         }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn slack_permanently_degrades_agent_status_to_owned_tangerine_reactions() {
-    let socket = spawn_socket_mock(vec![
-        events_envelope(
-            "envelope-1",
-            direct_message("u9xyz", "1700000000.000001", "first"),
-        ),
-        events_envelope(
-            "envelope-2",
-            direct_message("u9xyz", "1700000000.000002", "second"),
-        ),
-    ]);
-    let socket_url = socket.url.clone();
-    let http = spawn_http_mock(move |path, _body| match path {
-        "/api/auth.test" => json!({"ok": true, "user_id": BOT_USER, "team_id": TEAM}),
-        "/api/apps.connections.open" => json!({"ok": true, "url": socket_url.clone()}),
-        "/api/agents.sessions.setStatus" => json!({"ok": false, "error": "feature_disabled"}),
-        "/api/reactions.add" | "/api/reactions.remove" => json!({"ok": true}),
-        _ => json!({"ok": false, "error": "unknown_method"}),
-    });
-    let mut transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
-    transport.connect().await.expect("Slack connects");
-    let driver = transport.driver();
-
-    for session in 0..2 {
-        let target = next_message(&mut transport)
-            .await
-            .liveness
-            .expect("liveness target");
-        match driver.status() {
-            Some(status) => {
-                assert_eq!(session, 0, "the refusal is remembered across sessions");
-                assert!(
-                    driver.reaction().is_some(),
-                    "the policy selects fallback or additive reactions"
-                );
-                let refused = status
-                    .set(&target, Status::Working)
-                    .await
-                    .expect_err("an installation without Agent sessions refuses the status");
-                assert!(
-                    matches!(&refused, TransportError::Service { code } if code == "feature_disabled"),
-                    "{refused:?}"
-                );
-            }
-            None => assert_eq!(session, 1, "the first session must still try the status"),
-        }
-        let reaction = driver
-            .reaction()
-            .expect("the refused installation falls back to the reaction");
-        reaction
-            .set(&target, true)
-            .await
-            .expect("reaction fallback succeeds");
-        reaction
-            .set(&target, false)
-            .await
-            .expect("owned reaction is removed");
-    }
-
-    let calls = http.calls();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|(path, _)| path == "/api/agents.sessions.setStatus")
-            .count(),
-        1,
-        "feature_disabled trips one installation-wide breaker"
-    );
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|(path, _)| path == "/api/reactions.add")
-            .count(),
-        2
-    );
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|(path, _)| path == "/api/reactions.remove")
-            .count(),
-        2
-    );
-    for (_, body) in calls
-        .iter()
-        .filter(|(path, _)| path.starts_with("/api/reactions."))
-    {
-        let body = serde_json::from_str::<Value>(body).expect("reaction body is JSON");
-        assert_eq!(body["name"], "tangerine");
     }
 }
 

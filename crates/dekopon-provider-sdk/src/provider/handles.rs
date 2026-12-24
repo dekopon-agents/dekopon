@@ -208,7 +208,7 @@ fn parse_settings<T: DeserializeOwned>(json: Option<String>) -> Result<T, SdkFai
 
 #[cfg(test)]
 mod tests {
-    use super::{Clock, Http, ImportSet, Jsonl, Needs, Settings, Storage, parse_settings};
+    use super::{Clock, DurableFiles, Http, ImportSet, Needs, Settings, Storage, parse_settings};
     use crate::provider::SdkFailure;
     use crate::provider::endpoint::Base;
     use serde::Deserialize;
@@ -216,11 +216,11 @@ mod tests {
     #[test]
     fn needs_union_deduplicates_interfaces_and_pure_needs_import_nothing() {
         assert_eq!(<() as Needs>::IMPORTS, ImportSet::EMPTY);
-        let imports = <(Http, Clock, Storage<Jsonl>, Http) as Needs>::IMPORTS;
+        let imports = <(Http, Clock, Storage<DurableFiles>, Http) as Needs>::IMPORTS;
         assert!(imports.contains(ImportSet::HTTP));
         assert!(imports.contains(ImportSet::ASSETS));
         assert!(imports.contains(ImportSet::CLOCK));
-        assert!(imports.contains(ImportSet::JSONL));
+        assert!(imports.contains(ImportSet::DURABLE_FILES));
         assert!(!imports.contains(ImportSet::SETTINGS));
         assert_eq!(<(Settings<String>,) as Needs>::IMPORTS, ImportSet::SETTINGS);
     }
@@ -277,7 +277,6 @@ mod settings_bindings {
     wit_bindgen::generate!({ path: "wit", world: "settings-client", generate_all });
 }
 
-pub struct Jsonl;
 pub struct DurableFiles;
 pub struct Workspace;
 
@@ -289,9 +288,6 @@ mod storage_kind {
         fn native() -> bool {
             false
         }
-    }
-    impl Kind for super::Jsonl {
-        const IMPORTS: ImportSet = ImportSet::JSONL;
     }
     impl Kind for super::DurableFiles {
         const IMPORTS: ImportSet = ImportSet::DURABLE_FILES;
@@ -324,36 +320,6 @@ impl<K: storage_kind::Kind> sealed::Needs for Storage<K> {
 }
 impl<K: storage_kind::Kind + 'static> Needs for Storage<K> {
     const IMPORTS: ImportSet = K::IMPORTS;
-}
-
-impl Storage<Jsonl> {
-    pub fn size(&self, name: &str) -> Result<u64, crate::storage::jsonl::StorageError> {
-        crate::storage::jsonl::size(name)
-    }
-    pub fn read_chunk(
-        &self,
-        name: &str,
-        offset: u64,
-        max_bytes: u32,
-    ) -> Result<crate::storage::jsonl::Chunk, crate::storage::jsonl::StorageError> {
-        crate::storage::jsonl::read_chunk(name, offset, max_bytes)
-    }
-    pub fn append(
-        &self,
-        name: &str,
-        expected_size: u64,
-        record: &[u8],
-    ) -> Result<u64, crate::storage::jsonl::StorageError> {
-        crate::storage::jsonl::append(name, expected_size, record)
-    }
-    pub fn replace(
-        &self,
-        name: &str,
-        expected_size: u64,
-        contents: &[u8],
-    ) -> Result<(), crate::storage::jsonl::StorageError> {
-        crate::storage::jsonl::replace(name, expected_size, contents)
-    }
 }
 
 impl Storage<Workspace> {

@@ -84,7 +84,6 @@ async fn import(
                 grants.iter().map(|grant| capability(grant)).collect(),
                 vec!["chat".to_owned()],
                 BTreeMap::new(),
-                None,
                 Some("alice".parse().unwrap()),
             ),
             ResponseEnvelope::command_run(

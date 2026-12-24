@@ -19,7 +19,6 @@ const LAYOUT_VERSION: &str = "dekopon.dev/provider-storage-layout/v1alpha2";
 // The previous release refuses an unknown layout version at open, before any namespace is
 // selected, so this upgrade keeps it from rotating memory in pointers it cannot read.
 const LEGACY_LAYOUT_VERSION: &str = "dekopon.dev/provider-storage-layout/v1alpha1";
-const HARD_MAX_DIRECTORY_ENTRIES: u64 = 1_000_000;
 
 #[derive(Clone)]
 pub(crate) struct Directory {
@@ -107,7 +106,7 @@ fn encode_layout(path: PathBuf) -> Result<Vec<u8>, StorageHostError> {
 }
 
 impl Layout {
-    pub(crate) fn minimum_usage(root: &Path) -> Result<Usage, StorageHostError> {
+    pub(crate) fn minimum_bytes(root: &Path) -> Result<u64, StorageHostError> {
         let document = LayoutDocument {
             api_version: LAYOUT_VERSION.to_owned(),
         };
@@ -126,14 +125,9 @@ impl Layout {
         .map_err(|_| StorageHostError::Arithmetic)?
         .checked_add(1)
         .ok_or(StorageHostError::Arithmetic)?;
-        Ok(Usage {
-            bytes: 3_u64
-                .checked_mul(ENTRY_CHARGE)
-                .and_then(|bytes| bytes.checked_add(encoded))
-                .ok_or(StorageHostError::Arithmetic)?,
-            entries: 3,
-            files: 2,
-        })
+        (3 * ENTRY_CHARGE)
+            .checked_add(encoded)
+            .ok_or(StorageHostError::Arithmetic)
     }
 
     pub(crate) fn open(root: &Path) -> Result<Self, StorageHostError> {
@@ -385,11 +379,11 @@ impl Directory {
     }
 
     pub(crate) fn entries_prefix(&self, maximum: u64) -> Result<Vec<String>, StorageHostError> {
-        self.read_entries(maximum.min(HARD_MAX_DIRECTORY_ENTRIES), false)
+        self.read_entries(maximum, false)
     }
 
     pub(crate) fn entries_bounded(&self, maximum: u64) -> Result<Vec<String>, StorageHostError> {
-        self.read_entries(maximum.min(HARD_MAX_DIRECTORY_ENTRIES), true)
+        self.read_entries(maximum, true)
     }
 
     fn read_entries(
@@ -419,10 +413,7 @@ impl Directory {
             validate_component(name)?;
             if entries.len() as u64 >= maximum {
                 if fail_on_excess {
-                    return Err(StorageHostError::StartupEntryLimit {
-                        count: entries.len() as u64 + 1,
-                        maximum,
-                    });
+                    return Err(StorageHostError::QuotaExceeded);
                 }
                 break;
             }
@@ -564,30 +555,6 @@ impl Directory {
                           reservation the next scan still charges"
             )]
             let _ = self.remove_file_if_exists(&temporary);
-        }
-        result
-    }
-
-    pub(crate) fn replace_unsynced(
-        &self,
-        temporary: &str,
-        target: &str,
-        bytes: &[u8],
-    ) -> Result<(), StorageHostError> {
-        let result = (|| {
-            self.create_private(temporary)?
-                .write_all(bytes)
-                .map_err(|source| self.io_error(source))?;
-            self.rename_to(temporary, self, target)
-        })();
-        if result.is_err()
-            && let Err(error) = self.remove_file_if_exists(temporary)
-        {
-            dekopon_core::warn_event!(
-                event: "storage_replace_cleanup",
-                class: error.class(),
-                error: &error
-            );
         }
         result
     }
@@ -747,10 +714,7 @@ fn scan(
     let remaining = maximum_entries.saturating_sub(usage.entries);
     let entries = directory.entries_prefix(remaining.saturating_add(1))?;
     if entries.len() as u64 > remaining {
-        return Err(StorageHostError::StartupEntryLimit {
-            count: usage.entries.saturating_add(entries.len() as u64),
-            maximum: maximum_entries,
-        });
+        return Err(StorageHostError::QuotaExceeded);
     }
     for name in entries {
         scan_entry(directory, &name, maximum_entries, usage)?;
@@ -772,10 +736,7 @@ fn scan_entry(
         .checked_add(1)
         .ok_or(StorageHostError::Arithmetic)?;
     if usage.entries > maximum_entries {
-        return Err(StorageHostError::StartupEntryLimit {
-            count: usage.entries,
-            maximum: maximum_entries,
-        });
+        return Err(StorageHostError::QuotaExceeded);
     }
     usage.bytes = usage
         .bytes
@@ -857,8 +818,8 @@ pub(crate) fn scan_root_usage(
 mod tests {
     use std::io::{Error, ErrorKind};
 
-    use super::{Directory, FileLockError, writer_lock_failure};
-    use crate::StorageHostError;
+    use super::{Directory, ENTRY_CHARGE, FileLockError, directory_scans, writer_lock_failure};
+    use crate::{StorageHost, StorageHostError, StorageLimits};
 
     #[test]
     fn a_writer_lock_io_error_keeps_its_cause() {
@@ -868,5 +829,33 @@ mod tests {
             writer_lock_failure(&root, FileLockError::Io(Error::from(ErrorKind::Unsupported))),
             StorageHostError::RootIo { source, .. } if source.kind() == ErrorKind::Unsupported
         ));
+    }
+
+    #[test]
+    fn a_store_over_its_root_cap_is_refused_before_every_folder_is_read() {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        const FOLDERS: u64 = 64;
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let root = temporary.path().canonicalize().expect("path").join("root");
+        drop(StorageHost::open(&root, StorageLimits::default()).expect("host"));
+        for index in 0..FOLDERS {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root.join("namespaces").join(format!("{index:064x}")))
+                .expect("folder");
+        }
+        let limits = StorageLimits {
+            max_root_bytes: 8 * ENTRY_CHARGE,
+            max_namespace_bytes: ENTRY_CHARGE,
+            max_file_bytes: ENTRY_CHARGE,
+            ..StorageLimits::default()
+        };
+        let before = directory_scans();
+        assert!(matches!(
+            StorageHost::open(&root, limits),
+            Err(StorageHostError::QuotaExceeded)
+        ));
+        assert!(directory_scans() - before < FOLDERS);
     }
 }

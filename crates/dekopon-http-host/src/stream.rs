@@ -1,7 +1,7 @@
 use super::asset::{AssetDirectory, AssetFile, AssetIoError, AssetReader, Completed};
 use super::{
-    BoundCredential, BufferedHttpClient, ErrorCode, Header, HttpError, Request, Response,
-    http_error, is_forbidden_response_header, map_reqwest_error,
+    BufferedHttpClient, ErrorCode, Header, HttpError, Request, Response, http_error,
+    is_forbidden_response_header, map_reqwest_error,
 };
 use bytes::{Buf as _, Bytes};
 use dekopon_capability::HttpConstraints;
@@ -499,7 +499,7 @@ impl BufferedHttpClient {
         let spool = spool.map(|failure| self.asset_error(failure));
         match (result, spool) {
             (Err(error), Some(_))
-                if super::PolicyViolation::from_error(&error, head, self.credential.as_ref())
+                if super::PolicyViolation::from_error(&error, head, self.sent_secrets())
                     .is_some() =>
             {
                 Err(error)
@@ -547,10 +547,7 @@ impl BufferedHttpClient {
             index,
             super::ResponseMetadata::Ordinary,
         )?;
-        let overlap = self
-            .credential
-            .as_ref()
-            .map_or(0, BoundCredential::echo_overlap);
+        let overlap = self.sent_secrets().overlap();
         let mut window = Vec::with_capacity(CHUNK_BYTES + overlap);
         while let Some(chunk) = body.next().await? {
             response_bytes = response_bytes
@@ -566,12 +563,11 @@ impl BufferedHttpClient {
                 ));
             }
             for bytes in chunk.chunks(CHUNK_BYTES) {
-                if let Some(credential) = &self.credential {
-                    let clean = credential
-                        .scan_stream_chunk(&mut window, bytes, overlap)
-                        .ok_or_else(echoed)?;
-                    window.drain(..clean);
-                }
+                let clean = self
+                    .sent_secrets()
+                    .scan_stream_chunk(&mut window, bytes, overlap)
+                    .ok_or_else(echoed)?;
+                window.drain(..clean);
                 spool = spool
                     .write(bytes.to_vec())
                     .await
@@ -818,11 +814,7 @@ impl BufferedHttpClient {
             headers,
             body: vec![],
         };
-        if self
-            .credential
-            .as_ref()
-            .is_some_and(|credential| credential.echoes_credential(&head))
-        {
+        if self.sent_secrets().echoed_by(&head) {
             return Err(echoed());
         }
         self.evidence[index].response_bytes = response_bytes;
@@ -1188,16 +1180,18 @@ mod tests {
             vec!["example.test".to_owned()],
         )
         .unwrap();
+        let sent = crate::SentSecrets {
+            credential: Some(&credential),
+            earlier: &[],
+        };
         for split in 1..secret.len() {
             let mut window = Vec::new();
             assert!(
-                credential
-                    .scan_stream_chunk(&mut window, &secret.as_bytes()[..split], secret.len() - 1)
+                sent.scan_stream_chunk(&mut window, &secret.as_bytes()[..split], secret.len() - 1)
                     .is_some()
             );
             assert!(
-                credential
-                    .scan_stream_chunk(&mut window, &secret.as_bytes()[split..], secret.len() - 1)
+                sent.scan_stream_chunk(&mut window, &secret.as_bytes()[split..], secret.len() - 1)
                     .is_none()
             );
         }
@@ -1588,7 +1582,10 @@ mod tests {
                 crate::PolicyViolation::Denied(Box::new(crate::RequestDenial::new(
                     &head,
                     crate::DenialCause::Host(echoed().message),
-                    None,
+                    crate::SentSecrets {
+                        credential: None,
+                        earlier: &[],
+                    },
                 ))),
             ),
         ];

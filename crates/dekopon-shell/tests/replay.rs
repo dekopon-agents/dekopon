@@ -61,7 +61,7 @@ impl CapabilityInvoker for Replay {
     }
 
     fn command_words(&self) -> Vec<String> {
-        vec!["gh", "python", "ssh", "turso", "date"]
+        vec!["gh", "python", "ssh", "turso", "date", "fs"]
             .into_iter()
             .map(str::to_owned)
             .collect()
@@ -72,7 +72,7 @@ impl CapabilityInvoker for Replay {
     }
 
     fn has_command_word(&self, word: &str) -> bool {
-        matches!(word, "gh" | "python" | "ssh" | "turso" | "date")
+        matches!(word, "gh" | "python" | "ssh" | "turso" | "date" | "fs")
     }
 
     fn run(
@@ -147,7 +147,7 @@ fn call(word: &str, argv: &[&str], stdin: Option<&str>) -> Value {
     json!({"word": word, "argv": argv, "stdin": stdin})
 }
 
-fn recipes_1_to_5() -> [Recipe; 5] {
+fn recipes_1_to_5() -> [Recipe; 6] {
     let sha = "0123456789012345678901234567890123456789";
     [
         Recipe {
@@ -171,7 +171,7 @@ fn recipes_1_to_5() -> [Recipe; 5] {
         },
         Recipe {
             name: "R3 browse here-doc",
-            script: "ssh --secret drn:secret:vm-runner/bob-token travel -- browse <<'BROWSE'\nopen https://www.google.com/travel/flights\nsnapshot\nBROWSE",
+            script: "ssh --secret drn:secret:vm-runner/bob-token travel -- browse <<'BROWSE'\nopen https://example.org/flights\nsnapshot\nBROWSE",
             calls: vec![call(
                 "ssh",
                 &[
@@ -181,7 +181,7 @@ fn recipes_1_to_5() -> [Recipe; 5] {
                     "--",
                     "browse",
                 ],
-                Some("open https://www.google.com/travel/flights\nsnapshot"),
+                Some("open https://example.org/flights\nsnapshot\n"),
             )],
             output: "ok",
         },
@@ -191,8 +191,14 @@ fn recipes_1_to_5() -> [Recipe; 5] {
             calls: vec![call(
                 "turso",
                 &["-"],
-                Some("INSERT INTO agent_skill(name) VALUES ('flight-search');"),
+                Some("INSERT INTO agent_skill(name) VALUES ('flight-search');\n"),
             )],
+            output: "ok",
+        },
+        Recipe {
+            name: "a here-doc saved to a file",
+            script: "fs put notes.md <<EOF\none\ntwo\nEOF",
+            calls: vec![call("fs", &["put", "notes.md"], Some("one\ntwo\n"))],
             output: "ok",
         },
         Recipe {
@@ -229,7 +235,7 @@ fn recipes_6_to_10() -> [Recipe; 5] {
             calls: vec![call(
                 "ssh",
                 &["travel", "--", "browse"],
-                Some("open https://example.org\nsnapshot\nclick button Next"),
+                Some("open https://example.org\nsnapshot\nclick button Next\n"),
             )],
             output: "ok",
         },
@@ -239,7 +245,7 @@ fn recipes_6_to_10() -> [Recipe; 5] {
             calls: vec![call(
                 "turso",
                 &["-"],
-                Some("INSERT INTO agent_skill(name) VALUES ('weekly-release-notes');"),
+                Some("INSERT INTO agent_skill(name) VALUES ('weekly-release-notes');\n"),
             )],
             output: "ok",
         },
@@ -256,7 +262,7 @@ fn recipes_6_to_10() -> [Recipe; 5] {
         Recipe {
             name: "R10 python stdin",
             script: "python <<'EOF'\nresult = 3\nEOF",
-            calls: vec![call("python", &[], Some("result = 3"))],
+            calls: vec![call("python", &[], Some("result = 3\n"))],
             output: "ok",
         },
     ]
@@ -266,7 +272,7 @@ fn recipes_11_to_16() -> [Recipe; 6] {
     [
         Recipe {
             name: "R11 browse",
-            script: "ssh --secret drn:secret:vm-runner/alice-token travel -- browse <<'BROWSE'\nopen https://www.google.com/travel/flights\nsnapshot\nBROWSE",
+            script: "ssh --secret drn:secret:vm-runner/alice-token travel -- browse <<'BROWSE'\nopen https://example.org/flights\nsnapshot\nBROWSE",
             calls: vec![call(
                 "ssh",
                 &[
@@ -276,7 +282,7 @@ fn recipes_11_to_16() -> [Recipe; 6] {
                     "--",
                     "browse",
                 ],
-                Some("open https://www.google.com/travel/flights\nsnapshot"),
+                Some("open https://example.org/flights\nsnapshot\n"),
             )],
             output: "ok",
         },
@@ -296,7 +302,7 @@ fn recipes_11_to_16() -> [Recipe; 6] {
             calls: vec![call(
                 "turso",
                 &["-"],
-                Some("INSERT INTO agent_skill(name) VALUES ('flight-search');"),
+                Some("INSERT INTO agent_skill(name) VALUES ('flight-search');\n"),
             )],
             output: "ok",
         },
@@ -371,9 +377,8 @@ fn ifs_recipes() -> [Recipe; 3] {
 
 #[test]
 fn deployed_recipes_run_offline_with_exact_arguments_stdin_and_order() {
-    let _already_set = dekopon_shell::set_jq_worker_executable(
-        env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into(),
-    );
+    let _already_set =
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
     for case in recipes_1_to_5()
         .into_iter()
         .chain(recipes_6_to_10())

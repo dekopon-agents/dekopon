@@ -15,9 +15,9 @@ use std::{
 };
 
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretResolver as _,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
+    SecretResolver as _,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{
@@ -602,7 +602,7 @@ async fn refresh_modes_parse_strictly_and_semantic_errors_name_each_drn() {
         }
         let parsed: SecretSource = serde_json::from_value(value).unwrap();
         let mut map = map(&record, endpoint, None);
-        map.secrets[0].source = parsed;
+        map.secrets[0].source = Some(parsed);
         assert!(
             validate_map(
                 map,
@@ -772,7 +772,6 @@ async fn two_invocations_of_one_record_share_one_refresh() {
         "http-probe.fetch".parse().unwrap(),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider: "http-probe".parse().unwrap(),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
@@ -1094,7 +1093,7 @@ async fn a_record_shared_by_three_entries_reports_all_three() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
     let mut file = map(&path, "https://one.example/token", None);
-    file.secrets[1].source = source(&path, "https://two.example/token");
+    file.secrets[1].source = Some(source(&path, "https://two.example/token"));
     let mut third = file.secrets[0].clone();
     third.drn = drn("three");
     third.source = serde_json::from_value(json!({

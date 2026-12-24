@@ -77,19 +77,8 @@ async fn a_revoked_sender_loses_owned_thread_continuation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owned_unaddressed_thread_message_may_end_without_any_slack_post() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![
-            memory_surface_response(),
-            ResponseEnvelope::invocation(
-                record_result(InvocationOutcome::Succeeded, None),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        ],
-    )
-    .await;
+    let (broker, mut observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = InterruptibleModel::new([decline_reply()]);
     let driver = Arc::new(RecordingDriver::default().with_status());
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 4);
@@ -100,6 +89,7 @@ async fn an_owned_unaddressed_thread_message_may_end_without_any_slack_post() {
         thread_ts: "1700000000.000001".to_owned(),
         message_ts: "1700000000.000002".to_owned(),
         initiator_user_id: "u9xyz".to_owned(),
+        initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: message.conversation.key(),
     });
     let key = ConversationKey::of(&route.agent, &route.transport, &message.conversation, None);
@@ -156,7 +146,7 @@ async fn an_owned_unaddressed_thread_message_may_end_without_any_slack_post() {
     let remembered = begin_owned(
         &runner.conversations,
         &key,
-        &granted(&["memory.chat.recent", "memory.chat.search"]),
+        &granted(&["cli-probe.upper"]),
         Instant::now(),
     );
     assert_eq!(remembered.history().turns().len(), 1);
@@ -165,19 +155,5 @@ async fn an_owned_unaddressed_thread_message_may_end_without_any_slack_post() {
         "[gateway: unmapped participant]\nOK, thanks"
     );
     assert_eq!(remembered.history().turns()[0].answer(), None);
-    assert!(matches!(
-        observed
-            .recv()
-            .await
-            .expect("authorization request")
-            .request,
-        BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. }),
-            ..
-        }
-    ));
-    assert!(
-        observed.try_recv().is_err(),
-        "no Slack acceptance means no durable-memory record request"
-    );
+    assert_eq!(capability_listings(&mut observed), 1);
 }

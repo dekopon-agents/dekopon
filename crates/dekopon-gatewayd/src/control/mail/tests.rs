@@ -13,12 +13,12 @@ use crate::{
     children::Children,
     control::{
         openapi, router,
-        tests::{AUDIENCE, routes, scope, signing_fixture},
+        tests::{AUDIENCE, routes, scope, signing_fixture, stores},
     },
     gateway::CurrentGeneration,
     routes::RoutingTable,
     session::MailRoom,
-    store::{DurableSettings, DurableStore, LegacyInputs, MailStore, SyncMode},
+    store::{DurableSettings, DurableStore, MailStore, SyncMode},
 };
 
 use super::*;
@@ -44,7 +44,13 @@ impl Post {
         let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
         let room = MailRoom::over(store);
         let generation = routes().await;
-        let router = router(generation.clone(), verifier, None, room.clone(), calls);
+        let router = router(
+            generation.clone(),
+            verifier,
+            stores(None),
+            room.clone(),
+            calls,
+        );
         Self {
             router,
             signer,
@@ -230,7 +236,7 @@ async fn mail_routes_keep_one_contract_on_disk_and_in_memory() {
         path: directory.path().join("state.sqlite"),
         sync: SyncMode::Normal,
     };
-    let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
+    let acquired = DurableStore::acquire(&settings).unwrap();
     for store in [
         MailStore::at_boot(Some(&acquired.store)).unwrap(),
         MailStore::at_boot(None).unwrap(),
@@ -418,7 +424,7 @@ async fn who_answers_only_a_live_call_and_never_guesses() {
         None,
     );
     let tree = fixture.tree(std::time::Duration::from_secs(5));
-    let parent = fixture.register(&claim, &tree, None);
+    let parent = fixture.register(&claim, &tree);
     let live = Scope {
         provider: Some("mail".parse().unwrap()),
         ..crate::children::tests::scope_of(&claim, "alice", &parent.invocation)

@@ -1,6 +1,5 @@
 use super::*;
-use dekopon_gatewayd::fauxlack::Fauxlack;
-use dekopon_test_support::LoopbackServer;
+use dekopon_gatewayd::fauxlack::{Fauxlack, Posted};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 use std::{
@@ -9,86 +8,74 @@ use std::{
 };
 
 const WAIT: Duration = Duration::from_secs(30);
+const COMMIT: &str = "1e7fa203d002b632f0ca1c26f2af23d1abf2f851";
+const UNFINISHED_RUN: &str = include_str!(
+    "../fixtures/typed-events-deliveries/3850554797256089600-workflow_run-in_progress.json"
+);
+const MERGED: &str = include_str!(
+    "../fixtures/typed-events-deliveries/3850554649260081152-pull_request-closed.json"
+);
 
 pub(super) struct Settings {
     address: SocketAddr,
-    rows: Vec<Value>,
-    api: Option<String>,
+    rows: Option<Vec<Value>>,
 }
 
 impl Settings {
-    fn new(rows: Vec<Value>, api: Option<String>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    fn new(rows: Vec<Value>) -> Self {
         Self {
-            address: listener.local_addr().unwrap(),
-            rows,
-            api,
+            rows: Some(rows),
+            ..Self::resumed()
         }
     }
 
-    pub(super) fn configure_broker(&self, config: &mut Value, policies: &mut String) {
-        config["identities"][0]["attestor"]["namespaces"]
-            .as_array_mut()
-            .unwrap()
-            .extend([
-                json!("drn:github:repo:acme:*"),
-                json!("drn:github:repo-id::*"),
-            ]);
-        config["principals"]["repository"] = json!({"subjects":["drn:github:repo:acme:widget"]});
-        config["principals"]["outside"] = json!({"subjects":["drn:github:repo:acme:outside"]});
-        policies.push_str(&format!(r#"
-@id("subscription-repository-prompt")
-permit(principal == Dekopon::Principal::"repository", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"{AGENT}") when {{ context.via == "{GATEWAY_PRINCIPAL}" }};
-"#));
-        if let Some(api) = &self.api {
-            config["providers"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(provider("gh")));
-            config["providerSettings"]["gh"] = json!({"baseUrl":format!("{api}/api/v3")});
-            let authority = reqwest::Url::parse(api).unwrap().authority().to_owned();
-            config["capabilities"]["gh"] = json!({
-                "constraints":{"timeoutMs":30000,"http":{"allowedHosts":[authority],"allowedMethods":["GET","POST"],"maxRequests":2,"maxRequestBytes":16384,"maxResponseBytes":65536,"allowPlaintextLoopback":true}},
-                "capabilities":{"gh.pull-request.comment":{}}
-            });
-            policies.push_str(&format!(r#"
-@id("subscription-space-review")
-permit(principal == Dekopon::Principal::"team", action == Dekopon::Action::"gh.pull-request.comment", resource == Dekopon::Provider::"gh") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
-"#));
+    fn resumed() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self {
+            address: listener.local_addr().unwrap(),
+            rows: None,
         }
     }
 
     pub(super) fn configure_gateway(&self, directory: &Path, config: &mut Value) {
-        configure_wakes(directory, &self.rows, config);
+        match &self.rows {
+            Some(rows) => configure_wakes(directory, rows, config),
+            None => configure_store(directory, config),
+        }
         config["transports"].as_array_mut().unwrap().push(
             json!({"name":"github","kind":"githubWebhook","bind":self.address,"secretEnv":"PATH"}),
         );
-        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":AGENT,"githubEvents":["pull_request"],"conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.unmapped"]},"memory":{"mode":"oneShot"}}));
+        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":"triage","githubEvents":["workflow_run"],"conversation":{"kind":["channel"],"container":"dekopon-agents","ids":["dekopon-agents.dekopon","dekopon-agents.other"]},"memory":{"mode":"oneShot"}}));
     }
 }
 
-fn subscription(root: &str, repository: &str, id: u32) -> Value {
-    let expires = SystemTime::now()
+pub(super) fn with_route_agent(catalog: String) -> String {
+    let triage = catalog.replace(&format!("name: {AGENT}"), "name: triage");
+    format!("{catalog}---\n{triage}")
+}
+
+fn millis_from_now(ahead: Duration) -> u64 {
+    let at = (SystemTime::now() + ahead)
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        + 14 * 24 * 60 * 60 * 1000;
-    json!({"id":id,"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root},"agent":AGENT,"note":"review this PR","nextAtMs":u64::try_from(expires).unwrap(),"subscription":{"repository":repository,"number":17}})
+        .unwrap();
+    u64::try_from(at.as_millis()).unwrap()
 }
 
-async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Settings) -> Fixture {
-    boot_subscriptions_with(chat, responses, settings, Timing::default()).await
+fn subscription(root: &str, number: u64) -> Value {
+    let expires = millis_from_now(Duration::from_secs(14 * 24 * 60 * 60));
+    json!({"id":1,"anchor":{"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root},"agent":AGENT},"note":"say how it went","nextAtMs":expires,"kind":{"type":"subscription","target":{"repository":"dekopon-agents/dekopon","number":number}}})
 }
 
-async fn boot_subscriptions_with(
+async fn boot_subscriptions(
     chat: &Fauxlack,
+    directory: tempfile::TempDir,
     responses: Vec<Value>,
     settings: Settings,
     timing: Timing,
 ) -> Fixture {
     let address = settings.address;
     let fixture = boot_with(
-        temporary(),
+        directory,
         responses,
         "plain",
         true,
@@ -119,6 +106,14 @@ async fn boot_subscriptions_with(
     fixture
 }
 
+async fn anchored(chat: &Fauxlack) -> Posted {
+    chat.server("acme")
+        .user("ualice")
+        .post("cteam", "Review anchor")
+        .await
+        .unwrap()
+}
+
 pub(super) fn stored(directory: &Path) -> Vec<Value> {
     stored_wakes(directory)
 }
@@ -127,13 +122,26 @@ pub(super) fn meta(id: &str, name: &str, arguments: Value) -> Value {
     json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}}]})
 }
 
-async fn deliver(address: SocketAddr, repo: &str, action: &str, delivery: &str) {
-    let body = json!({
-        "action":action,"number":17,
-        "repository":{"id":10,"owner":{"login":"acme"},"name":repo},
-        "sender":{"id":1,"login":"alice","type":"User"},
-        "pull_request":{"number":17,"draft":false,"state":if action=="closed" {"closed"} else {"open"},"merged":action=="closed","user":{"id":1},"author_association":"MEMBER","labels":[],"base":{"ref":"main","sha":"b".repeat(40),"repo":{"id":10}},"head":{"ref":"feature","sha":"a".repeat(40),"repo":{"id":10,"full_name":format!("acme/{repo}")}}}
-    }).to_string();
+fn finished(run: u64, number: u64, conclusion: &str) -> Value {
+    let mut delivery: Value = serde_json::from_str(UNFINISHED_RUN).unwrap();
+    let mut body = delivery["body"].take();
+    body["action"] = json!("completed");
+    let recorded = &mut body["workflow_run"];
+    recorded["status"] = json!("completed");
+    recorded["conclusion"] = json!(conclusion);
+    recorded["id"] = json!(run);
+    recorded["run_number"] = json!(run);
+    recorded["pull_requests"][0]["number"] = json!(number);
+    body
+}
+
+fn merged() -> Value {
+    let mut delivery: Value = serde_json::from_str(MERGED).unwrap();
+    delivery["body"].take()
+}
+
+async fn deliver(address: SocketAddr, event: &str, body: Value, delivery: &str) {
+    let body = body.to_string();
     let mut mac =
         Hmac::<Sha256>::new_from_slice(std::env::var("PATH").unwrap().as_bytes()).unwrap();
     mac.update(body.as_bytes());
@@ -145,7 +153,7 @@ async fn deliver(address: SocketAddr, repo: &str, action: &str, delivery: &str) 
         .collect::<String>();
     let response = reqwest::Client::new()
         .post(format!("http://{address}/webhooks/github"))
-        .header("x-github-event", "pull_request")
+        .header("x-github-event", event)
         .header("x-github-delivery", delivery)
         .header("x-hub-signature-256", format!("sha256={signature}"))
         .body(body)
@@ -158,25 +166,6 @@ async fn deliver(address: SocketAddr, repo: &str, action: &str, delivery: &str) 
 pub(super) fn response(body: Value) -> Vec<u8> {
     let body = body.to_string();
     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
-}
-
-fn review_api() -> LoopbackServer {
-    LoopbackServer::sequence([
-        response(
-            json!({"number":17,"title":"Change","state":"open","head":{"ref":"feature","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},"created_at":"2026-10-29T00:00:00Z","updated_at":"2026-10-29T00:00:00Z"}),
-        ),
-        response(json!({"id":23,"state":"COMMENTED","commit_id":"a".repeat(40)})),
-    ])
-}
-
-fn refresh_review() -> Value {
-    bash_tool_call(
-        "review",
-        &format!(
-            "gh pr review 17 -R acme/widget --comment -b 'Blocking finding unchanged' --match-head-commit {}",
-            "a".repeat(40)
-        ),
-    )
 }
 
 pub(super) async fn wait_event(audit: &Audit, event: &str) {
@@ -193,168 +182,298 @@ pub(super) async fn wait_event(audit: &Audit, event: &str) {
     .expect("the scripted turn completes");
 }
 
-fn assert_review_requests(api: &LoopbackServer) {
-    let calls = api.recorded();
-    assert_eq!(calls.len(), 2);
-    assert!(calls[0].starts_with(b"GET /api/v3/repos/acme/widget/pulls/17 HTTP/1.1\r\n"));
-    assert!(calls[1].starts_with(b"POST /api/v3/repos/acme/widget/pulls/17/reviews HTTP/1.1\r\n"));
-    let post = String::from_utf8(calls[1].clone()).unwrap();
-    let (_, body) = post.split_once("\r\n\r\n").unwrap();
-    let body: Value = serde_json::from_str(body).unwrap();
-    assert_eq!(body["event"], "COMMENT");
-    assert_eq!(body["commit_id"], "a".repeat(40));
-    for call in calls {
-        let call = String::from_utf8(call).unwrap().to_ascii_lowercase();
-        assert!(!call.lines().any(|line| line.starts_with("authorization:")));
-    }
+fn text_of(fixture: &Fixture, request: usize) -> String {
+    fixture
+        .prompt(request)
+        .into_iter()
+        .map(|(role, content)| format!("{role}: {content}\n"))
+        .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_matching_synchronize_fires_exactly_once_in_the_anchored_thread_as_the_space_alone() {
+async fn a_finished_run_wakes(conclusion: &str, channel: &str, restarted: bool) {
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
-    let root = chat
-        .server("acme")
-        .user("ualice")
-        .post("cteam", "Review anchor")
-        .await
-        .unwrap();
-    let api = review_api();
-    let settings = Settings::new(
-        vec![subscription(root.id(), "acme/widget", 1)],
-        Some(api.url()),
-    );
-    let address = settings.address;
-    let fixture = boot_subscriptions(
+    let setting_up = vec![
+        bash_tool_call(
+            "follow",
+            "wake pr Dekopon-Agents/dekopon#780 'Say how the checks went.'",
+        ),
+        final_answer("I will tell you."),
+    ];
+    let coming_back = vec![
+        bash_tool_call("work", "probe upper --text looking"),
+        final_answer("The checks are done."),
+    ];
+    let mut settings = Settings::new(Vec::new());
+    let mut address = settings.address;
+    let mut fixture = boot_subscriptions(
         &chat,
-        vec![refresh_review(), final_answer("Blocking findings changed.")],
+        temporary(),
+        if restarted {
+            setting_up
+        } else {
+            [setting_up, coming_back.clone()].concat()
+        },
         settings,
+        Timing::default(),
     )
     .await;
-    deliver(address, "widget", "synchronize", "push-one").await;
+    let mention = if channel == "cteam" {
+        "<@udekopon> "
+    } else {
+        ""
+    };
+    let asked = chat
+        .server("acme")
+        .user("ualice")
+        .post(channel, &format!("{mention}I pushed the importer fix"))
+        .await
+        .unwrap();
     assert_eq!(
-        root.thread().next_from("udekopon", WAIT).await.text,
-        "Blocking findings changed."
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "I will tell you."
     );
+    assert_eq!(
+        fixture.tool_result("follow"),
+        "Following dekopon-agents/dekopon#780 for 14days, or until it closes. `wake subscriptions cancel 1` stops it.\n\
+         You'll wake here when GitHub reports a finished run on its current commit. A run that had already finished doesn't wake you, so look once now: gh pr checks 780 -R dekopon-agents/dekopon\n\
+         [exit code: 0]"
+    );
+    let mut woken = 2;
+    if restarted {
+        let directory = fixture.shutdown().await;
+        settings = Settings::resumed();
+        address = settings.address;
+        fixture =
+            boot_subscriptions(&chat, directory, coming_back, settings, Timing::default()).await;
+        woken = 0;
+    }
+    deliver(
+        address,
+        "workflow_run",
+        finished(1782, 780, conclusion),
+        "finished",
+    )
+    .await;
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "The checks are done."
+    );
+    let request = text_of(&fixture, woken);
+    for held in [
+        "I pushed the importer fix",
+        "Say how the checks went.",
+        &format!("ci.yml #1782 finished: {conclusion} on commit {COMMIT}"),
+    ] {
+        assert!(request.contains(held), "{held}: {request}");
+    }
     let decisions = audit.capture.events_where(
         "dekopon_broker",
         &[
             ("audit.event", "broker.decision"),
-            ("capability.id", "gh.pull-request.comment"),
+            ("capability.id", "cli-probe.upper"),
             ("decision.point", "invocation"),
         ],
     );
     assert_eq!(decisions.len(), 1);
-    assert_eq!(decisions[0].field("principal"), Some("team"));
-    assert_eq!(decisions[0].field("principal.kind"), Some("space"));
     assert_eq!(decisions[0].field("turn.started_by"), Some("wake"));
-    assert_eq!(decisions[0].field("participant.handle"), None);
-    assert_eq!(decisions[0].field("asker.allowed"), None);
-    assert_eq!(decisions[0].field("conversation.thread"), Some(root.id()));
-    assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
+    assert_eq!(
+        decisions[0].field("principal"),
+        Some(if channel == "cteam" { "team" } else { "alice" })
+    );
     let directory = fixture.shutdown().await;
     assert_eq!(stored(directory.path()).len(), 1);
-    assert_review_requests(&api);
-    api.join();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unchanged_findings_refresh_the_real_github_review_and_post_nothing_to_chat() {
-    let audit = Audit::exclusive().await;
+async fn a_successful_run_wakes_the_conversation_that_follows_its_pull_request() {
+    a_finished_run_wakes("success", "cteam", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_run_wakes_the_conversation_that_follows_its_pull_request() {
+    a_finished_run_wakes("failure", "cteam", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_run_wakes_the_conversation_that_follows_its_pull_request() {
+    a_finished_run_wakes("cancelled", "cteam", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_run_wakes_a_direct_message_as_the_person() {
+    a_finished_run_wakes("failure", "dalice", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_set_before_a_restart_hears_a_run_that_finishes_after_it() {
+    a_finished_run_wakes("success", "cteam", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_new_run_on_the_followed_pull_requests_current_commit_wakes() {
+    let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
-    let root = chat
-        .server("acme")
-        .user("ualice")
-        .post("cteam", "Review anchor")
-        .await
-        .unwrap();
-    let api = review_api();
-    let settings = Settings::new(
-        vec![subscription(root.id(), "acme/widget", 1)],
-        Some(api.url()),
-    );
+    let root = anchored(&chat).await;
+    let settings = Settings::new(vec![subscription(root.id(), 780)]);
     let address = settings.address;
     let fixture = boot_subscriptions(
         &chat,
-        vec![
-            refresh_review(),
-            meta("quiet", "decline_chat_reply", json!({})),
-        ],
+        temporary(),
+        vec![final_answer("First."), final_answer("Last.")],
         settings,
+        Timing::default(),
     )
     .await;
-    deliver(address, "widget", "synchronize", "quiet-push").await;
-    wait_event(&audit, "agent.reply.declined").await;
-    let directory = fixture.shutdown().await;
-    assert_eq!(root.thread().transcript().authors(), ["ualice"]);
-    assert_eq!(stored(directory.path()).len(), 1);
-    assert_review_requests(&api);
-    api.join();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unmapped_repository_or_one_outside_route_ids_fires_no_subscription() {
-    let audit = Audit::exclusive().await;
-    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
-    let root = chat
-        .server("acme")
-        .user("ualice")
-        .post("cteam", "Review anchor")
-        .await
-        .unwrap();
-    let rows = vec![
-        subscription(root.id(), "acme/unmapped", 1),
-        subscription(root.id(), "acme/outside", 2),
-    ];
-    let settings = Settings::new(rows.clone(), None);
-    let address = settings.address;
-    let fixture = boot_subscriptions(&chat, vec![], settings).await;
-    deliver(address, "unmapped", "synchronize", "unmapped-push").await;
-    deliver(address, "outside", "synchronize", "outside-push").await;
-    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
-    assert!(
-        audit
-            .capture
-            .events_where("dekopon_gatewayd", &[("subscription.operation", "fired")])
-            .is_empty()
+    deliver(address, "workflow_run", finished(1, 780, "failure"), "one").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "First."
     );
-    assert_eq!(root.thread().transcript().authors(), ["ualice"]);
-    let directory = fixture.shutdown().await;
-    assert_eq!(stored(directory.path()), rows);
+    let mut elsewhere = finished(2, 780, "failure");
+    elsewhere["repository"]["name"] = json!("other");
+    elsewhere["repository"]["full_name"] = json!("dekopon-agents/other");
+    let mut superseded = finished(3, 780, "failure");
+    superseded["workflow_run"]["pull_requests"][0]["head"]["sha"] = json!("a".repeat(40));
+    for (delivery, body) in [
+        ("another-pull-request", finished(4, 779, "failure")),
+        ("another-repository", elsewhere),
+        ("superseded-commit", superseded),
+        ("one", finished(1, 780, "failure")),
+        ("one-sent-again", finished(1, 780, "failure")),
+    ] {
+        deliver(address, "workflow_run", body, delivery).await;
+    }
+    deliver(address, "workflow_run", finished(5, 780, "success"), "five").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Last."
+    );
+    let (_, request) = fixture.prompt(1).pop().unwrap();
+    assert_eq!(request.matches("finished: ").count(), 1, "{request}");
+    assert!(request.contains("ci.yml #5 finished: success"), "{request}");
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_closed_delivery_removes_the_subscription_including_a_merged_pr() {
+async fn runs_that_finish_while_the_agent_is_busy_give_one_later_turn_with_both() {
     let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
-    let root = chat
-        .server("acme")
-        .user("ualice")
-        .post("cteam", "Review anchor")
-        .await
-        .unwrap();
-    let settings = Settings::new(vec![subscription(root.id(), "acme/widget", 1)], None);
+    let root = anchored(&chat).await;
+    let settings = Settings::new(vec![subscription(root.id(), 780)]);
     let address = settings.address;
-    let fixture = boot_subscriptions(&chat, vec![], settings).await;
-    deliver(address, "widget", "closed", "closed-pr").await;
-    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
+    let hold = ModelHold::new();
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![final_answer("First."), final_answer("Both.")],
+        settings,
+        Timing {
+            model_hold: Some(hold.clone()),
+            ..Timing::default()
+        },
+    )
+    .await;
+    deliver(address, "workflow_run", finished(1, 780, "success"), "one").await;
+    hold.wait_until_entered().await;
+    deliver(address, "workflow_run", finished(2, 780, "failure"), "two").await;
+    deliver(
+        address,
+        "workflow_run",
+        finished(3, 780, "cancelled"),
+        "three",
+    )
+    .await;
+    hold.release();
+    for reply in ["First.", "Both."] {
+        assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, reply);
+    }
+    let request = text_of(&fixture, 1);
+    for run in [
+        "ci.yml #2 finished: failure",
+        "ci.yml #3 finished: cancelled",
+    ] {
+        assert!(request.contains(run), "{request}");
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_that_lists_only_workflow_runs_still_ends_the_follow_when_the_pull_request_closes()
+{
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = anchored(&chat).await;
+    let settings = Settings::new(vec![subscription(root.id(), 781)]);
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![final_answer("Passed."), final_answer("Merged.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    deliver(address, "workflow_run", finished(1, 781, "success"), "run").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Passed."
+    );
+    deliver(address, "pull_request", merged(), "merged").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Merged."
+    );
+    let request = text_of(&fixture, 1);
+    assert!(
+        request.contains("It was merged, so you no longer follow it."),
+        "{request}"
+    );
+    deliver(address, "workflow_run", finished(2, 781, "success"), "late").await;
     let directory = fixture.shutdown().await;
     assert!(stored(directory.path()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_but_a_dm_cannot() {
+async fn a_follow_whose_time_runs_out_tells_the_agent_and_ends() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let root = anchored(&chat).await;
+    let mut row = subscription(root.id(), 780);
+    row["nextAtMs"] = json!(millis_from_now(Duration::ZERO));
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![final_answer("Time ran out.")],
+        Settings::new(vec![row]),
+        Timing::default(),
+    )
+    .await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Time ran out."
+    );
+    let request = text_of(&fixture, 0);
+    assert!(
+        request.contains("Time ran out, so you no longer follow it."),
+        "{request}"
+    );
+    let directory = fixture.shutdown().await;
+    assert!(stored(directory.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channels_follow_is_listed_and_cancelled_by_anyone_there_and_not_from_a_dm() {
     let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let server = chat.server("acme");
-    let root = server
-        .user("ualice")
-        .post("cteam", "Review anchor")
-        .await
-        .unwrap();
-    let settings = Settings::new(vec![subscription(root.id(), "acme/widget", 1)], None);
-    let fixture = boot_subscriptions_with(
+    let root = anchored(&chat).await;
+    let settings = Settings::new(vec![subscription(root.id(), 780)]);
+    let address = settings.address;
+    let fixture = boot_subscriptions(
         &chat,
+        temporary(),
         vec![
             bash_tool_call("list", "wake subscriptions"),
             final_answer("Listed."),
@@ -371,91 +490,33 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
         },
     )
     .await;
-    let listed = server
-        .user("ubob")
-        .post("cteam", "<@udekopon> list subscriptions")
-        .await
-        .unwrap();
-    assert_eq!(
-        listed.thread().next_from("udekopon", WAIT).await.text,
-        "Listed."
-    );
-    assert!(fixture.tool_result("list").contains("subscription 1:"));
-    let dm = server
-        .user("ualice")
-        .post("dalice", "list and cancel subscriptions")
-        .await
-        .unwrap();
-    assert_eq!(
-        dm.thread().next_from("udekopon", WAIT).await.text,
-        "Use the channel."
-    );
-    for id in ["dm-list", "dm-cancel"] {
-        assert_eq!(
-            fixture.tool_result(id),
-            "Not done: space wakes require an authorized participant in a mapped channel\nSee wake --help.\n[exit code: 1]"
-        );
+    for (user, channel, text, reply) in [
+        ("ubob", "cteam", "<@udekopon> list them", "Listed."),
+        ("ualice", "dalice", "list and cancel", "Use the channel."),
+        ("ubob", "cteam", "<@udekopon> cancel 1", "Cancelled."),
+    ] {
+        let asked = server.user(user).post(channel, text).await.unwrap();
+        assert_eq!(asked.thread().next_from("udekopon", WAIT).await.text, reply);
     }
-    let cancelled = server
-        .user("ubob")
-        .post("cteam", "<@udekopon> cancel subscription 1")
-        .await
-        .unwrap();
-    assert_eq!(
-        cancelled.thread().next_from("udekopon", WAIT).await.text,
-        "Cancelled."
+    let listed = fixture.tool_result("list");
+    assert!(
+        listed.starts_with("subscription 1: dekopon-agents/dekopon#780, expires in ")
+            && listed.contains("\nnote: say how it went"),
+        "{listed}"
     );
+    assert_eq!(
+        fixture.tool_result("dm-list"),
+        "No pull requests followed.\n[exit code: 0]"
+    );
+    assert!(fixture.tool_result("dm-cancel").contains("[exit code: 1]"));
     assert_eq!(
         fixture.tool_result("cancel"),
         "Cancelled subscription 1.\n[exit code: 0]"
     );
+    deliver(address, "workflow_run", finished(1, 780, "success"), "late").await;
+    let requests = fixture.model_requests.load(Ordering::SeqCst);
+    assert_eq!(requests, 7);
+    assert_eq!(root.thread().transcript().authors(), ["ualice"]);
     let directory = fixture.shutdown().await;
     assert!(stored(directory.path()).is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_quiet_review_that_also_ran_another_effect_cannot_decline() {
-    let audit = Audit::exclusive().await;
-    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
-    let root = chat
-        .server("acme")
-        .user("ualice")
-        .post("cteam", "Review anchor")
-        .await
-        .unwrap();
-    let api = review_api();
-    let settings = Settings::new(
-        vec![subscription(root.id(), "acme/widget", 1)],
-        Some(api.url()),
-    );
-    let address = settings.address;
-    let fixture = boot_subscriptions(
-        &chat,
-        vec![
-            refresh_review(),
-            bash_tool_call("other-work", "probe upper --text inspected"),
-            meta("quiet", "decline_chat_reply", json!({})),
-            final_answer("I refreshed the review and also ran another capability."),
-        ],
-        settings,
-    )
-    .await;
-    deliver(address, "widget", "synchronize", "review-and-other-work").await;
-    assert_eq!(
-        root.thread().next_from("udekopon", WAIT).await.text,
-        "I refreshed the review and also ran another capability."
-    );
-    let other = audit.capture.events_where(
-        "dekopon_broker",
-        &[
-            ("audit.event", "broker.execution"),
-            ("capability.id", "cli-probe.upper"),
-        ],
-    );
-    assert_eq!(other.len(), 1);
-    assert_eq!(other[0].field("outcome"), Some("Succeeded"));
-    assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
-    assert_review_requests(&api);
-    fixture.shutdown().await;
-    api.join();
 }
