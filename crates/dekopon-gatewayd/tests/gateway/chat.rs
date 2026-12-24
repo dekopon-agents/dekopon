@@ -550,10 +550,10 @@ async fn each_command_of_a_turn_prints_a_line_when_it_starts_and_when_it_ends() 
         .position(|line| line["reply"] == "Done.")
         .expect("an answer");
     assert!(lines[answered..].iter().all(|line| line["call"].is_null()));
-    for (index, (typed, failed)) in [
-        ("probe upper --text 'two words'", false),
-        ("probe upper --colour red", true),
-        ("probe upper --text last", false),
+    for (index, (typed, exit)) in [
+        ("probe upper --text 'two words'", 0),
+        ("probe upper --colour red", 2),
+        ("probe upper --text last", 0),
     ]
     .into_iter()
     .enumerate()
@@ -562,12 +562,8 @@ async fn each_command_of_a_turn_prints_a_line_when_it_starts_and_when_it_ends() 
         assert_eq!(started["state"], "started", "{calls:?}");
         assert_eq!(started["command"], typed);
         assert_eq!(done["state"], "done", "{calls:?}");
-        assert_eq!(done["id"], started["id"]);
-        assert_eq!(
-            done["exit"].as_u64().expect("a code") != 0,
-            failed,
-            "{calls:?}"
-        );
+        assert_eq!([&started["id"], &done["id"]], [index + 1, index + 1]);
+        assert_eq!(done["exit"], exit, "{calls:?}");
         assert!(done["ms"].is_u64());
         assert_eq!(done.as_object().expect("an object").len(), 4, "{done}");
     }
@@ -744,6 +740,59 @@ async fn a_listener_the_gateway_leaves_exits_1() {
     assert_eq!(request.get("text"), None);
     assert_eq!(cut.status.code(), Some(1));
     assert!(err(&cut).contains("still owed something"), "{}", err(&cut));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_result_is_named_by_its_own_trace_beside_the_message_that_was_sent() {
+    let (earlier, mine, job) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+    let kept = json!({"reply": "It passes.", "late": true, "traceId": earlier});
+    for (flag, lines, code, said, named) in [
+        (
+            None,
+            vec![kept.clone(), json!({"outcome": "failed", "traceId": mine})],
+            1,
+            "It passes.\n",
+            format!(
+                "another turn's trace {earlier}\ntrace {mine}\nThe turn failed. Its trace id finds the cause in the gateway log.\n"
+            ),
+        ),
+        (
+            Some("--listen"),
+            vec![
+                kept,
+                json!({"reply": "Started.", "traceId": mine}),
+                json!({"outcome": "answered", "traceId": mine}),
+                json!({"call": {"state": "started", "id": 1, "command": "probe"}, "traceId": job}),
+                json!({"reply": "Done.", "traceId": job}),
+                json!({"listen": {"ended": true}, "traceId": mine}),
+            ],
+            0,
+            "It passes.\nStarted.\nDone.\n",
+            format!("another turn's trace {earlier}\ntrace {mine}\ntrace {job}\n"),
+        ),
+    ] {
+        let directory = temporary();
+        let socket = directory.path().join("dev.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+        let gateway = tokio::task::spawn_blocking(move || {
+            let (mut stream, _) = listener.accept().expect("the chat connects");
+            BufReader::new(&stream)
+                .read_line(&mut String::new())
+                .expect("a request");
+            for line in lines {
+                stream
+                    .write_all(format!("{line}\n").as_bytes())
+                    .expect("a line is written");
+            }
+        });
+        let mut asked = command(&socket, MAPPED_SUBJECT, "review");
+        asked.args(flag).arg("thanks");
+        let ended = finish(asked).await;
+        gateway.await.expect("the gateway joins");
+        assert_eq!(ended.status.code(), Some(code));
+        assert_eq!(out(&ended), said);
+        assert_eq!(err(&ended), named);
+    }
 }
 
 #[cfg(feature = "fauxlack")]

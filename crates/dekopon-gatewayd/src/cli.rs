@@ -107,9 +107,10 @@ const CHAT_HELP: &str = r#"Examples:
   dekopon-gatewayd chat --as drn:slack:user:t0123abc:u0123abc -c review --stop
 
 The answer goes to stdout. The trace id, progress and every other word go to stderr; search the
-gateway and broker logs for the trace id. A second message in a conversation whose turn is running
-steers that turn, and the first command prints the answer. Interrupting this command does not stop
-the turn; --stop does.
+gateway and broker logs for the trace id. The id of a result this message did not ask for follows
+"another turn's trace". A second message in a conversation whose turn is running steers that turn,
+and the first command prints the answer. Interrupting this command does not stop the turn; --stop
+does.
 
 --listen stays until the conversation owes this person nothing more: no running turn, background
 job, reminder or watch. Then it exits with the code of the message it sent, or 0 when it sent none.
@@ -118,17 +119,17 @@ stdin, starts no turn and costs nothing, though a finished job, reminder or watc
 its own. Each result is printed as it arrives.
 
 A result that comes when nobody listens is kept, and the next chat of the same person and
-conversation prints it first. The gateway keeps the newest 64 results, up to 8 MiB in all, and
-loses them when it stops.
+conversation prints it first; give --out if it may bring a file. The gateway keeps the newest 64
+results, up to 8 MiB in all, and loses them when it stops.
 
 --json prints a line when a command starts and one when it ends:
   {"call":{"state":"started","id":1,"command":"gh pr diff 12"},"traceId":"..."}
   {"call":{"state":"done","id":1,"exit":0,"ms":812},"traceId":"..."}
-An id counts within one trace id. "cancelled" replaces "done", without an exit code, for a command
-cut off before it had one. A command is the program and its arguments after the shell expanded them,
-cut at 500 characters; its output is never shown. Only provider commands have lines: shell builtins
-such as echo and sleep have none, and neither do commands inside a background job. A reply with
-"late":true answers something this command did not send.
+An id counts within one trace id. A command that a stop cuts off ends as "done" with exit 126, or as
+"cancelled" without an exit code. A command is the program and its arguments after the shell
+expanded them, cut at 500 characters; its output is never shown. Only provider commands have lines:
+shell builtins such as echo and sleep have none, and neither do commands inside a background job. A
+reply with "late":true answers something this command did not send.
 
 Exit codes:
   0  answered, joined a running turn, or --stop delivered

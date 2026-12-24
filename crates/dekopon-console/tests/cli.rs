@@ -513,12 +513,18 @@ fn pty_console(socket: &Path, catalog: &Path, direct: bool) -> String {
             received.lock().unwrap().extend_from_slice(&chunk[..count]);
         }
     });
-    let expected = if direct { "reviewer:" } else { "picker" };
+    let mut stdin = child.stdin.take().unwrap();
+    let mut expected = if direct { "reviewer:" } else { "picker" };
     let deadline = Instant::now() + Duration::from_secs(20);
     let observed = loop {
         let text = output.lock().unwrap().clone();
         let shown = String::from_utf8_lossy(&text);
         if shown.contains(expected) {
+            if expected == "reviewer:" {
+                stdin.write_all(b"probe upper --text typed\r").unwrap();
+                expected = "TYPED";
+                continue;
+            }
             break shown.into_owned();
         }
         if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
@@ -539,7 +545,7 @@ fn pty_console(socket: &Path, catalog: &Path, direct: bool) -> String {
         std::thread::sleep(Duration::from_millis(30));
     };
     // Direct agent entry starts in composing mode, where 'q' edits the script rather than quits.
-    child.stdin.take().unwrap().write_all(b"\x03").unwrap();
+    stdin.write_all(b"\x03").unwrap();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             assert!(status.success(), "PTY console exited {status}");
@@ -558,7 +564,7 @@ fn pty_console(socket: &Path, catalog: &Path, direct: bool) -> String {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn exact_agent_enters_real_broker_session_while_omitted_agent_stays_in_picker() {
+fn exact_agent_runs_a_typed_command_while_omitted_agent_stays_in_picker() {
     let Some(fixture) = pty_broker_fixture() else {
         eprintln!("probe component fixture env absent; PTY integration not exercised");
         return;
@@ -771,7 +777,7 @@ fn structured_fixture_orders_local_commands_and_ends_at_eof() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn the_call_bound_limits_one_typed_command() {
+fn the_call_bound_limits_one_piped_command() {
     use std::{io::Write as _, process::Stdio};
     let Some(fixture) = pty_broker_fixture() else {
         eprintln!("probe component fixture env absent; call bound not exercised");

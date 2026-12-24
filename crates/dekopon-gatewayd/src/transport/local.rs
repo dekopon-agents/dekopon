@@ -259,6 +259,7 @@ struct LocalWriter {
     ending: usize,
     reading: bool,
     listening: Vec<Place>,
+    asked: Vec<Place>,
 }
 
 impl LocalWriter {
@@ -370,6 +371,7 @@ impl LocalDriver {
                 ending: 0,
                 reading: true,
                 listening: Vec::new(),
+                asked: Vec::new(),
             },
         );
     }
@@ -414,26 +416,28 @@ impl LocalDriver {
             let State {
                 connections, kept, ..
             } = &mut *state;
-            if let Some(writer) = connections.get_mut(&connection)
-                && listen
-                && !writer.listening.contains(place)
-            {
-                writer.reap();
-                writer.listening.push(place.clone());
-                writer.tasks.spawn(Self::settle(
-                    Arc::downgrade(self),
-                    connection,
-                    place.clone(),
-                    dekopon_agent::session_trace_parent().trace(),
-                ));
+            if let Some(writer) = connections.get_mut(&connection) {
+                if !writer.asked.contains(place) {
+                    writer.asked.push(place.clone());
+                }
+                if listen && !writer.listening.contains(place) {
+                    writer.reap();
+                    writer.listening.push(place.clone());
+                    writer.tasks.spawn(Self::settle(
+                        Arc::downgrade(self),
+                        connection,
+                        place.clone(),
+                        dekopon_agent::session_trace_parent().trace(),
+                    ));
+                }
             }
             kept.take(place)
         };
-        while let Some(line) = lines.pop_front() {
+        while let Some((arrival, line)) = lines.pop_first() {
             if let Err(error) = self.send(connection, Arc::clone(&line)).await {
-                tracing::debug!(error = %error, "gateway.local.kept.undelivered");
-                lines.push_front(line);
-                self.state.lock().kept.put_back(place, lines);
+                lines.insert(arrival, line);
+                let dropped = self.state.lock().kept.put_back(place, lines);
+                tracing::debug!(error = %error, dropped, "gateway.local.kept.undelivered");
                 break;
             }
         }
@@ -441,20 +445,26 @@ impl LocalDriver {
     }
 
     async fn settle(driver: Weak<Self>, connection: u64, place: Place, trace: TraceId) {
-        place.settled().await;
-        let Some(driver) = driver.upgrade() else {
-            return;
-        };
-        let listened = {
+        let (driver, listened) = loop {
+            place.settled().await;
+            let Some(driver) = driver.upgrade() else {
+                return;
+            };
             let mut state = driver.state.lock();
-            state
+            // A message that came since found this place still listened to and started no new wait.
+            if place.owed() > 0 {
+                continue;
+            }
+            let listened = state
                 .connections
                 .get_mut(&connection)
                 .is_some_and(|writer| {
                     let before = writer.listening.len();
                     writer.listening.retain(|listening| *listening != place);
                     writer.listening.len() < before
-                })
+                });
+            drop(state);
+            break (driver, listened);
         };
         if !listened {
             return;
@@ -696,12 +706,15 @@ impl LocalDriver {
         }
         let connection = Self::connection(&message.target)?;
         // Refusing here sends the answer through `reply`, which tells everyone listening.
-        let overheard = self
-            .state
-            .lock()
-            .connections
-            .iter()
-            .any(|(other, writer)| *other != connection && !writer.listening.is_empty());
+        let overheard = {
+            let state = self.state.lock();
+            state.connections.get(&connection).is_some_and(|asking| {
+                asking
+                    .asked
+                    .iter()
+                    .any(|place| state.listeners(place).any(|other| other != connection))
+            })
+        };
         if overheard {
             return Err(TransportError::Service {
                 code: "answer-has-listeners".into(),
@@ -1240,6 +1253,112 @@ mod unit_tests {
             );
         }
         assert_eq!(driver.state.lock().connections[&7].calls_dropped, 2);
+    }
+
+    #[tokio::test]
+    async fn conversations_that_share_a_name_share_no_line_no_result_and_no_wait() {
+        let driver = Arc::new(LocalDriver::default());
+        let me = SUBJECT.parse().unwrap();
+        let other = "drn:tel:number::16035550100".parse().unwrap();
+        let direct = json!({"kind": "directMessage", "id": "ops"});
+        let addresses: Vec<_> = [
+            (&me, direct.clone()),
+            (&other, direct),
+            (&me, json!({"kind": "channel", "id": "ops"})),
+            (
+                &me,
+                json!({"kind": "channel", "id": "ops", "container": "a"}),
+            ),
+            (
+                &me,
+                json!({"kind": "channel", "id": "ops", "container": "b"}),
+            ),
+        ]
+        .into_iter()
+        .map(|(person, address)| driver.place(person, &serde_json::from_value(address).unwrap()))
+        .collect();
+        let trace = dekopon_agent::session_trace_parent().trace();
+        for (at, place) in addresses.iter().enumerate() {
+            let target = ReplyTarget::Local {
+                connection: 99,
+                place: place.clone(),
+            };
+            driver
+                .reply(&target, OutboundReply::text(format!("kept {at}")))
+                .await
+                .unwrap();
+        }
+        let mut heard = Vec::new();
+        let mut owed = Vec::new();
+        for (connection, place) in (0..).zip(&addresses) {
+            heard.push(connect(&driver, connection));
+            owed.push(driver.enter(connection, place, true).await);
+        }
+        for (at, place) in addresses.iter().enumerate() {
+            let target = ReplyTarget::Local {
+                connection: 99,
+                place: place.clone(),
+            };
+            let call = CallLine::Started {
+                id: at as u32,
+                command: "probe",
+            };
+            driver.call_line(&target, &call, trace);
+            driver
+                .reply(&target, OutboundReply::text(format!("live {at}")))
+                .await
+                .unwrap();
+        }
+        drop(owed.remove(0));
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        for (at, lines) in heard.iter().enumerate() {
+            assert_eq!(
+                untraced(lines)[..3],
+                [
+                    json!({"reply": format!("kept {at}"), "late": true}),
+                    json!({"call": {"state": "started", "id": at, "command": "probe"}}),
+                    json!({"reply": format!("live {at}"), "late": true}),
+                ]
+            );
+            assert_eq!(
+                driver.state.lock().connections[&(at as u64)]
+                    .listening
+                    .len(),
+                usize::from(at > 0)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_listener_of_the_same_conversation_keeps_an_answer_out_of_its_progress_message()
+    {
+        let driver = Arc::new(LocalDriver::default());
+        let person = SUBJECT.parse().unwrap();
+        let place = |name: &str| {
+            driver.place(
+                &person,
+                &crate::transport::local::wire::conversation(name.to_owned()),
+            )
+        };
+        let (review, deploy) = (place("review"), place("deploy"));
+        let asking = connect(&driver, 1);
+        let _listening = connect(&driver, 2);
+        let _asked = driver.enter(1, &review, false).await;
+        let _elsewhere = driver.enter(2, &deploy, true).await;
+        let message = MessageRef {
+            target: LivenessTarget::Local { connection: 1 },
+            id: "m1".to_owned(),
+        };
+        let answer = OutboundReply::text("the answer");
+        driver.finalize_in_place(&message, &answer).await.unwrap();
+        assert_eq!(
+            untraced(&asking),
+            [json!({"reply": "the answer", "id": "m1"})]
+        );
+        let _here = driver.enter(2, &review, true).await;
+        assert!(driver.finalize_in_place(&message, &answer).await.is_err());
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::BTreeMap,
     sync::{Arc, Weak},
 };
 
@@ -15,21 +15,26 @@ pub(crate) struct Place(Arc<Home>);
 
 #[derive(Debug, Default)]
 struct Home {
-    person: String,
-    conversation: String,
+    address: Option<Address>,
     owed: watch::Sender<u32>,
+}
+
+// The whole conversation: its key alone is the same for a channel and a direct chat of one name.
+#[derive(Debug, Eq, PartialEq)]
+struct Address {
+    person: String,
+    conversation: Conversation,
 }
 
 impl PartialEq for Place {
     fn eq(&self, other: &Self) -> bool {
-        self.0.person == other.0.person && self.0.conversation == other.0.conversation
+        self.0.address == other.0.address
     }
 }
 
 impl Eq for Place {}
 
 impl Place {
-    #[cfg(test)]
     pub(crate) fn owed(&self) -> u32 {
         *self.0.owed.borrow()
     }
@@ -64,17 +69,18 @@ pub(super) struct Places(Vec<Weak<Home>>);
 impl Places {
     pub(super) fn of(&mut self, person: &Subject, conversation: &Conversation) -> Place {
         self.0.retain(|home| home.strong_count() > 0);
-        let person = person.canonical();
-        let conversation = conversation.key();
+        let address = Some(Address {
+            person: person.canonical(),
+            conversation: conversation.clone(),
+        });
         let known = self
             .0
             .iter()
             .filter_map(Weak::upgrade)
-            .find(|home| home.person == person && home.conversation == conversation);
+            .find(|home| home.address == address);
         Place(known.unwrap_or_else(|| {
             let home = Arc::new(Home {
-                person,
-                conversation,
+                address,
                 owed: watch::Sender::default(),
             });
             self.0.push(Arc::downgrade(&home));
@@ -83,42 +89,51 @@ impl Places {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Arrival(u64);
+
 #[derive(Debug, Default)]
 pub(super) struct Kept {
-    results: VecDeque<(Place, Arc<Vec<u8>>)>,
+    results: BTreeMap<Arrival, (Place, Arc<Vec<u8>>)>,
     bytes: usize,
+    arrivals: u64,
 }
 
 impl Kept {
     // Returns how many of the oldest results made room for this one.
     pub(super) fn push(&mut self, place: Place, line: Arc<Vec<u8>>) -> usize {
-        self.bytes += line.len();
-        self.results.push_back((place, line));
+        self.arrivals += 1;
+        self.put_back(&place, [(Arrival(self.arrivals), line)].into())
+    }
+
+    pub(super) fn take(&mut self, place: &Place) -> BTreeMap<Arrival, Arc<Vec<u8>>> {
+        let taken: BTreeMap<_, _> = self
+            .results
+            .extract_if(.., |_, (kept, _)| kept == place)
+            .map(|(arrival, (_, line))| (arrival, line))
+            .collect();
+        self.bytes -= taken.values().map(|line| line.len()).sum::<usize>();
+        taken
+    }
+
+    pub(super) fn put_back(
+        &mut self,
+        place: &Place,
+        lines: BTreeMap<Arrival, Arc<Vec<u8>>>,
+    ) -> usize {
+        for (arrival, line) in lines {
+            self.bytes += line.len();
+            self.results.insert(arrival, (place.clone(), line));
+        }
         let mut dropped = 0;
         while self.results.len() > KEPT_RESULTS || self.bytes > KEPT_BYTES {
-            let Some((_, line)) = self.results.pop_front() else {
+            let Some((_, (_, line))) = self.results.pop_first() else {
                 break;
             };
             self.bytes -= line.len();
             dropped += 1;
         }
         dropped
-    }
-
-    pub(super) fn take(&mut self, place: &Place) -> VecDeque<Arc<Vec<u8>>> {
-        let (taken, left) = std::mem::take(&mut self.results)
-            .into_iter()
-            .partition::<VecDeque<_>, _>(|(kept, _)| kept == place);
-        self.results = left;
-        self.bytes -= taken.iter().map(|(_, line)| line.len()).sum::<usize>();
-        taken.into_iter().map(|(_, line)| line).collect()
-    }
-
-    pub(super) fn put_back(&mut self, place: &Place, lines: VecDeque<Arc<Vec<u8>>>) {
-        for line in lines.into_iter().rev() {
-            self.bytes += line.len();
-            self.results.push_front((place.clone(), line));
-        }
     }
 }
 
@@ -145,11 +160,30 @@ mod tests {
         assert!(kept.take(&theirs).is_empty());
         let taken = kept.take(&ours);
         assert_eq!(taken.len(), KEPT_RESULTS);
-        assert_eq!(*taken[0], [1]);
+        assert_eq!(**taken.values().next().unwrap(), [1]);
         assert_eq!(kept.bytes, 0);
         kept.push(ours.clone(), Arc::new(vec![0; KEPT_BYTES]));
         assert_eq!(kept.push(theirs, Arc::new(vec![1])), 1);
         assert!(kept.take(&ours).is_empty());
+    }
+
+    #[test]
+    fn a_result_put_back_keeps_its_age_and_both_limits() {
+        let mut places = Places::default();
+        let ours = place(&mut places, "drn:tel:number::16034700182", "review");
+        let other = place(&mut places, "drn:tel:number::16034700182", "deploy");
+        let mut kept = Kept::default();
+        let half = KEPT_BYTES / 2;
+        kept.push(ours.clone(), Arc::new(vec![1; half]));
+        kept.push(ours.clone(), Arc::new(vec![2; half]));
+        let unsent = kept.take(&ours);
+        kept.push(other.clone(), Arc::new(vec![3; half]));
+        assert_eq!(kept.put_back(&ours, unsent), 1);
+        assert_eq!(kept.bytes, KEPT_BYTES);
+        let left = kept.take(&ours);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left.values().next().unwrap()[0], 2);
+        assert_eq!(kept.take(&other).len(), 1);
     }
 
     #[tokio::test]

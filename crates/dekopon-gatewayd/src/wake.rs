@@ -247,7 +247,9 @@ impl Anchor {
             agent: route.agent.clone(),
             scheduled_in: current_trace_parent(),
             // A local connection is gone after a restart, and so is what it was owed.
-            durability: if route.stores_memory() && message.reply.owe().is_none() {
+            durability: if route.stores_memory()
+                && !matches!(message.reply, ReplyTarget::Local { .. })
+            {
                 Durability::Durable
             } else {
                 Durability::Memory

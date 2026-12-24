@@ -280,7 +280,7 @@ async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
     let answers = Listener {
         json: args.json,
         out: args.out.as_deref(),
-        traced: false,
+        trace: None,
         progress: String::new(),
         replies: Vec::new(),
         unsaved: false,
@@ -374,6 +374,7 @@ struct GatewayLine {
     images: Vec<ReturnedFile>,
     outcome: Option<Outcome>,
     listen: Option<Listen>,
+    call: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     late: bool,
 }
@@ -408,7 +409,7 @@ enum Wait {
 struct Listener<'a> {
     json: bool,
     out: Option<&'a Path>,
-    traced: bool,
+    trace: Option<String>,
     progress: String,
     replies: Vec<String>,
     unsaved: bool,
@@ -448,8 +449,10 @@ impl Listener<'_> {
             print(line).await?;
         }
         let line: GatewayLine = serde_json::from_slice(line).map_err(ChatError::Line)?;
-        if !self.json {
-            self.show(line.trace_id, line.progress.and_then(|shown| shown.text));
+        // A trace is named beside what it explains, and neither of these prints anything.
+        if !self.json && line.call.is_none() && line.listen.is_none() {
+            let progress = line.progress.and_then(|shown| shown.text);
+            self.show(line.trace_id, line.late, progress);
         }
         for file in line.images {
             self.keep(file).await;
@@ -492,12 +495,13 @@ impl Listener<'_> {
         Ok(over.then_some(code))
     }
 
-    fn show(&mut self, trace: Option<String>, progress: Option<String>) {
+    fn show(&mut self, trace: Option<String>, late: bool, progress: Option<String>) {
         if let Some(trace) = trace
-            && !self.traced
+            && self.trace.as_ref() != Some(&trace)
         {
-            eprintln!("trace {trace}");
-            self.traced = true;
+            let whose = if late { "another turn's " } else { "" };
+            eprintln!("{whose}trace {trace}");
+            self.trace = Some(trace);
         }
         if let Some(progress) = progress
             && progress != self.progress

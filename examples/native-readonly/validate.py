@@ -239,10 +239,12 @@ def ask(path, subject, text):
         client.settimeout(120)
         client.connect(str(path))
         client.sendall((json.dumps({"subject": subject, "text": text}) + "\n").encode())
+        reply = {}
         with client.makefile("rb") as reader:
-            line = reader.readline(65537)
-    expect(line.endswith(b"\n"), "no complete reply line")
-    reply = json.loads(line)
+            while not reply.keys() & {"reply", "outcome"}:
+                line = reader.readline(65537)
+                expect(line.endswith(b"\n"), "no complete reply line")
+                reply = json.loads(line)
     expect(re.fullmatch(r"[0-9a-f]{32}", reply.get("traceId", "")) and reply["traceId"] != "0" * 32,
            f"missing or invalid traceId in {reply}")
     return reply

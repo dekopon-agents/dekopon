@@ -158,9 +158,11 @@ fn quoted(text: &str) -> String {
     let plain =
         |character: char| character.is_ascii_alphanumeric() || "_-./:=@%+,".contains(character);
     if !text.is_empty() && text.chars().all(plain) {
-        return text.to_owned();
+        return text.chars().take(MAX_COMMAND_LINE_CHARS + 1).collect();
     }
-    format!("'{}'", text.replace('\'', "'\\''"))
+    // An argument past the limit is cut anyway, so only what can be shown is copied.
+    let shown: String = text.chars().take(MAX_COMMAND_LINE_CHARS + 1).collect();
+    format!("'{}'", shown.replace('\'', "'\\''"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
