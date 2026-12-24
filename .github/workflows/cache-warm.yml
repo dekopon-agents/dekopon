@@ -25,7 +25,6 @@ on:
       - "examples/providers/**/build.rs"
       - "examples/providers/**/src/**"
       - "examples/providers/**/tests/**"
-      - "examples/providers/**/wit/**"
       - "ci/fetch-external-provider-components.sh"
       - "wit/**"
   workflow_dispatch:
@@ -66,10 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo fetch --locked
-          shopt -s nullglob
-          for manifest in examples/providers/*/Cargo.toml; do
-            cargo fetch --locked --manifest-path "$manifest"
-          done
+          cargo fetch --locked --manifest-path examples/providers/Cargo.toml
       - name: Bound Cargo registry cache
         id: registry-size
         shell: bash

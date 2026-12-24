@@ -10,6 +10,7 @@ use dekopon_agent::arrival::{
     AnswerBy, Arrival as _, Cause, Opening, RunsAs, Shown, StoppedJob as ToldJob,
 };
 use dekopon_agent::attachment::{AttachmentLimit, ChatAssetInputs, ReplyAttachments};
+use dekopon_agent::receipt::Sent;
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
 use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
 use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore, Sender, TryAcquireError};
@@ -1079,6 +1080,7 @@ impl Jobs {
         asker: SubagentId,
         text: String,
         asked_in: Option<TraceParent>,
+        sent: Option<Sent>,
     ) -> Result<oneshot::Receiver<Landed>, MessageRefusal> {
         if text.trim().is_empty() {
             return Err(MessageRefusal::MissingText);
@@ -1100,7 +1102,7 @@ impl Jobs {
         };
         let (landed, answer) = oneshot::channel();
         let question = Question {
-            message: anchor.question_inbound(asker, text, asked_in, ended),
+            message: anchor.question_inbound(asker, text, asked_in, sent, ended),
             landed,
         };
         self.notices
@@ -1118,6 +1120,7 @@ impl Jobs {
         to: To,
         text: &str,
         when: crate::session::When,
+        sent: Option<&Sent>,
     ) -> Result<Reached, MessageRefusal> {
         if text.trim().is_empty() {
             return Err(MessageRefusal::MissingText);
@@ -1190,7 +1193,7 @@ impl Jobs {
                 .words()
                 .at_arrival()
                 .ok_or(MessageRefusal::MissingText)?;
-            match child.arrive(&lands, &Shown::new(shown)) {
+            match child.arrive(&lands, &Shown::new(shown), sent) {
                 Ok(()) => {
                     child.answered();
                     accepted += 1;
@@ -1264,7 +1267,7 @@ impl TurnQuestions {
             let Some(shown) = fact.words().at_arrival() else {
                 continue;
             };
-            let told = match child.arrive(&lands, &Shown::new(shown)) {
+            let told = match child.arrive(&lands, &Shown::new(shown), None) {
                 Ok(()) => "told",
                 Err(Refused::Full) => "full",
                 Err(Refused::Finished) => "finished",
@@ -1341,6 +1344,27 @@ pub(crate) enum MessageRefusal {
         "the invitation your parent agent worked under has ended; put this in your final answer"
     )]
     InvitationEnded,
+}
+
+impl MessageRefusal {
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::NotYours(..) => "not-yours",
+            Self::JobEnded(_) => "job-ended",
+            Self::NotStarted(_) => "not-started",
+            Self::NoSubagent(_) => "no-subagent",
+            Self::SubagentEnded(_) => "subagent-ended",
+            Self::Full(_) => "full",
+            Self::MissingText => "missing-text",
+            Self::NoParent => "no-parent",
+            Self::SteeredParent => "steered-parent",
+            Self::NoJobs => "no-jobs",
+            Self::ParentOnly => "parent-only",
+            Self::ParentWaiting => "parent-waiting",
+            Self::ParentBusy => "parent-busy",
+            Self::InvitationEnded => "invitation-ended",
+        }
+    }
 }
 
 pub(crate) enum Arrived {
@@ -2515,7 +2539,7 @@ pub(crate) mod tests {
         let steer = crate::session::When::Interrupt;
         let reached = job
             .jobs
-            .message(&scope, To::All(id), "redirect", steer)
+            .message(&scope, To::All(id), "redirect", steer, None)
             .unwrap();
         assert_eq!(reached.accepted, 1);
         assert!(settled(|| job.fixture.script.stopped()).await);

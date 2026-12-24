@@ -1049,6 +1049,62 @@ async fn a_stream_error_takes_the_provider_from_its_own_chunk() {
     }
 }
 
+#[tokio::test]
+async fn an_empty_account_or_a_full_context_is_classed_by_the_routers_own_type_or_status() {
+    use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
+    for (status, metadata, class) in [
+        (
+            402,
+            json!({"error_type":"payment_required"}),
+            Some(OutOfCredit),
+        ),
+        (402, Value::Null, Some(OutOfCredit)),
+        (
+            400,
+            json!({"error_type":"context_length_exceeded"}),
+            Some(ContextTooLong),
+        ),
+        (413, Value::Null, Some(ContextTooLong)),
+        // An upstream's empty account is not this one.
+        (
+            429,
+            json!({"provider_name":"Example AI","provider_code":"insufficient_quota"}),
+            None,
+        ),
+        (400, json!({"error_type":"invalid_request"}), None),
+    ] {
+        let body = json!({"error":{"code":status,"message":"refused","metadata":metadata}});
+        for response in [
+            MockResponse::failure(status, body.clone()),
+            MockResponse::sse(&format!("data: {body}\n\n")),
+        ] {
+            let server = MockServer::start(vec![response]);
+            let trace = crate::trace_capture::TraceCapture::default();
+            let error = generate(&client(&server, Settings::default()), &[])
+                .with_subscriber(trace.subscriber())
+                .await
+                .unwrap_err();
+            assert_eq!(error.class(), class, "{body}");
+            assert_eq!(
+                trace.field("error.class"),
+                class.map(|class| format!("{:?}", class.as_str())),
+                "{body}"
+            );
+        }
+    }
+    let held = json!({"error":{"code":402,"message":"busy","metadata":{
+        "error_type":"payment_required","reason":"in_flight_budget_exhausted"
+    }}});
+    let server = MockServer::start(vec![
+        MockResponse::failure(402, held).header("retry-after", "5"),
+    ]);
+    let error = generate(&client(&server, Settings::default()), &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.class(), None);
+    assert!(error.allows_failover());
+}
+
 #[tokio::test(start_paused = true)]
 async fn provider_names_that_are_not_plain_and_short_are_shown_by_length() {
     let long = "x".repeat(65);

@@ -8,7 +8,7 @@ use dekopon_model_token_governor::{
 use super::*;
 use crate::{
     metering::{ResolvedBudget, ResolvedMetering, at_boot},
-    store::{Acquired, DurableSettings, DurableStore, LegacyInputs, StoreError, SyncMode},
+    store::{Acquired, DurableSettings, DurableStore, StoreError, SyncMode},
 };
 
 const MINUTE: i64 = 60_000;
@@ -81,7 +81,7 @@ impl Pod {
             path: self.path(),
             sync: SyncMode::Normal,
         };
-        let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
+        let acquired = DurableStore::acquire(&settings).unwrap();
         let resolved = ResolvedMetering {
             budgets: vec![ResolvedBudget {
                 agent: "reviewer".parse().unwrap(),

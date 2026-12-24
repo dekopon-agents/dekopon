@@ -762,10 +762,7 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
             &["first", "second", "second", "first", "second", "first"][..],
         ),
     ] {
-        let store =
-            crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
-                .unwrap()
-                .store;
+        let store = crate::store::DurableStore::acquire(&options).unwrap().store;
         let mut runner = Arc::into_inner(runner_with(
             broker.clone(),
             Arc::new(ConfiguredModels::default()),
@@ -995,6 +992,19 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
             assert!(!text.contains(ROUTER_KEY), "{text}");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_router_account_is_told_only_when_no_other_model_answers() {
+    let error = json!({"error":{"code":402,"message":"Insufficient credits","metadata":{"error_type":"payment_required"}}});
+    for failed in [response(402, error.clone()), router_stream_error(&error)] {
+        let alone = router_turn(failed, &["first"]).await;
+        assert_eq!(alone.called, ["first"]);
+        assert_eq!(alone.replies, [session::MODEL_OUT_OF_CREDIT_REPLY]);
+    }
+    let moved = router_turn(response(402, error), &["first", "second"]).await;
+    assert_eq!(moved.called, ["first", "second"]);
+    assert_eq!(moved.replies, ["done"]);
 }
 
 #[tokio::test(start_paused = true)]

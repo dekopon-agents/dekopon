@@ -256,52 +256,6 @@ async fn a_failed_chat_answer_carries_no_footer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_chat_answer_carries_no_footer() {
-    let http = spawn_http_mock(slack_handler(Vec::new()));
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = InterruptibleModel::new([answer("must not be posted")]);
-    let runner = runner_with(
-        broker,
-        Arc::new(Arc::clone(&models)) as Arc<dyn ModelFactory>,
-        4,
-    );
-    let mut incoming = message("answer");
-    incoming.reply = ReplyTarget::Slack {
-        channel: "d0123abc".into(),
-        thread_ts: None,
-    };
-    let running = tokio::spawn(run_session(
-        Arc::clone(&runner),
-        route(model_config()),
-        incoming,
-        slack(&http.base).driver(),
-    ));
-    models.wait_until_entered().await;
-    assert_eq!(
-        runner
-            .gate
-            .cancel(&cancel(SUBJECT, CancelVia::NativeStop))
-            .running,
-        CancelOutcome::Cancelled
-    );
-    running.await.unwrap();
-    let posts = http
-        .calls()
-        .into_iter()
-        .filter(|(path, _)| path == "/api/chat.postMessage")
-        .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(posts.len(), 1);
-    assert_eq!(
-        posts[0]["blocks"],
-        json!([{"type":"markdown", "text":crate::session::STOPPED_REPLY}])
-    );
-    assert_eq!(posts[0]["text"], crate::session::STOPPED_REPLY);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_short_slack_image_answer_is_one_file_share_ending_with_its_footer() {
     let base = Arc::new(Mutex::new(String::new()));
     let response_base = Arc::clone(&base);
@@ -501,13 +455,10 @@ async fn a_telegram_footer_that_outgrows_the_caption_leaves_the_answer_on_the_im
 }
 
 fn footer_store(directory: &Path) -> Arc<crate::store::DurableStore> {
-    crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store
 }

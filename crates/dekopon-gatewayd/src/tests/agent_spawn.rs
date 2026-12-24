@@ -430,13 +430,10 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
     let broker = mounted.broker.clone();
     let serving = mounted.serve(&generation, &fixture.live, Arc::clone(&fixture.children));
-    let store = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let mut bound = route(&routes, "writer");
@@ -1184,9 +1181,48 @@ impl AskingRoom {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
+#[test]
+fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
     for parent in [ParentTurn::Running, ParentTurn::Ended] {
+        let messages = Messages::of(traced(assert_asks_and_finishes(parent)));
+        let sends = messages.sends();
+        let said = |name: &str| {
+            sends
+                .iter()
+                .map(|send| attribute(send, name))
+                .collect::<Vec<_>>()
+        };
+        let asker = attribute(sends[0], "agent.message.from").unwrap();
+        assert!(asker.starts_with("job 1."), "{asker}");
+        let some = |values: [&str; 3]| values.map(|value| Some(value.to_owned()));
+        assert_eq!(said("agent.message.from"), some([&asker, "turn", "turn"]));
+        assert_eq!(said("agent.message.to"), some(["parent", &asker, &asker]));
+        assert_eq!(said("agent.message.bytes"), some(["14", "6", "6"]));
+        assert_eq!(
+            said("agent.message.outcome"),
+            some(["accepted", "accepted", "no-subagent"])
+        );
+        assert_eq!(said("agent.message.receivers"), some(["1", "1", "0"]));
+        for (send, reads) in sends.iter().zip([1, 1, 0]) {
+            assert_eq!(messages.parent(send), Some("http.request"), "{parent:?}");
+            assert_eq!(
+                messages.reads(send),
+                vec![("read".to_owned(), Some("prompt.session")); reads],
+                "{parent:?}"
+            );
+        }
+        assert_ne!(
+            sends[0].span_context.trace_id(),
+            sends[1].span_context.trace_id(),
+            "{parent:?}: the turn that answers keeps a trace of its own"
+        );
+        messages.assert_leave_out("which release?");
+        messages.assert_leave_out("r-7313");
+    }
+}
+
+async fn assert_asks_and_finishes(parent: ParentTurn) {
+    {
         let directory = temporary();
         let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
         let room = AskingRoom::open(
@@ -1530,8 +1566,22 @@ async fn an_answer_reaches_only_the_subagent_that_asked_and_a_job_message_reache
         .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_question_waiting_behind_a_results_turn_goes_when_its_subagent_ends() {
+#[test]
+fn a_question_waiting_behind_a_results_turn_goes_when_its_subagent_ends() {
+    let messages = Messages::of(traced(assert_a_waiting_question_goes()));
+    let sends = messages.sends();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        attribute(sends[0], "agent.message.outcome").as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        messages.reads(sends[0]),
+        [("unread".to_owned(), Some("transport.receive"))]
+    );
+}
+
+async fn assert_a_waiting_question_goes() {
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
     let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Write the notes.").await;
@@ -1800,13 +1850,10 @@ impl Priced {
             }),
             &directory.path().join("journal"),
         );
-        let store = crate::store::DurableStore::acquire(
-            &crate::store::DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: crate::store::SyncMode::Normal,
-            },
-            &crate::store::LegacyInputs::default(),
-        )
+        let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
         .unwrap()
         .store;
         store

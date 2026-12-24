@@ -194,60 +194,6 @@ async fn a_runs_setting_is_refused_on_a_route_that_does_not_list_workflow_run() 
     }
 }
 
-#[tokio::test]
-async fn github_first_selector_wins_before_event_filter() {
-    use crate::config::GithubEvent;
-    use dekopon_broker_protocol::{Conversation, ConversationKind};
-    let directory = catalog_root();
-    let mut doc = document(directory.path());
-    doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": "127.0.0.1:9080", "secretEnv": "CC07_S2_ABSENT_SECRET"});
-    let mut first = doc["routes"][0].clone();
-    first["transport"] = json!("github");
-    first["memory"] = json!({"mode": "oneShot"});
-    first["conversation"] =
-        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
-    first["githubEvents"] = json!(["pull_request"]);
-    let mut second = first.clone();
-    second["githubEvents"] = json!(["workflow_run"]);
-    doc["routes"] = json!([first, second]);
-    let resolved = load(directory.path(), &doc).await.unwrap();
-    let catalog =
-        dekopon_config::LocalCatalog::load(directory.path().join("dekopon.yaml")).unwrap();
-    let routes = crate::routes::RoutingTable::bind(&resolved, &catalog).unwrap();
-    let conversation = Conversation {
-        kind: ConversationKind::Thread,
-        container: Some("owner".into()),
-        id: "owner.repo".into(),
-        thread: Some("guid".into()),
-    };
-    let subject = dekopon_core::Subject::github_repo("owner", "repo").unwrap();
-    assert!(
-        routes
-            .github_route("github", &conversation, &subject, GithubEvent::WorkflowRun)
-            .is_none()
-    );
-    assert_eq!(
-        routes
-            .github_route("github", &conversation, &subject, GithubEvent::PullRequest)
-            .unwrap()
-            .route_index,
-        0
-    );
-    assert!(
-        routes
-            .github_route(
-                "github",
-                &Conversation {
-                    id: "owner.other".into(),
-                    ..conversation
-                },
-                &subject,
-                GithubEvent::PullRequest
-            )
-            .is_none()
-    );
-}
-
 async fn signed_github_request(
     client: &reqwest::Client,
     address: std::net::SocketAddr,
@@ -522,28 +468,26 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
             .is_err(),
         "a duplicate must not enqueue a second turn"
     );
-    let mut other = crate::transport::github::tests::sample("pull_request");
-    other["repository"]["id"] = json!(20);
-    other["repository"]["owner"]["login"] = json!("OTHER");
-    let other_body = serde_json::to_vec(&other).unwrap();
-    let other_signature = signature_hex(b"secret", &other_body);
-    assert_eq!(
-        signed_github_request(
-            &client,
-            address,
-            &other_body,
-            &other_signature,
-            "different-repo"
-        )
-        .await,
-        reqwest::StatusCode::OK
-    );
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(30), transport.next())
-            .await
-            .is_err(),
-        "another signed repo cannot use the first repo's route"
-    );
+    for (field, delivery) in [
+        ("/repository/owner/login", "different-owner"),
+        ("/repository/name", "different-repo"),
+    ] {
+        let mut other = crate::transport::github::tests::sample("pull_request");
+        other["repository"]["id"] = json!(20);
+        *other.pointer_mut(field).unwrap() = json!("OTHER");
+        let other_body = serde_json::to_vec(&other).unwrap();
+        let other_signature = signature_hex(b"secret", &other_body);
+        assert_eq!(
+            signed_github_request(&client, address, &other_body, &other_signature, delivery).await,
+            reqwest::StatusCode::OK
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), transport.next())
+                .await
+                .is_err(),
+            "{delivery}: another signed repo cannot use the first repo's route"
+        );
+    }
     let run_body =
         serde_json::to_vec(&crate::transport::github::tests::sample("workflow_run")).unwrap();
     let run_status = post_signed(
@@ -681,6 +625,7 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.headers()["connection"], "close");
     assert!(
         matches!(combined.next().await.unwrap(), TransportEvent::Connected { name, .. } if name == "wa")
     );

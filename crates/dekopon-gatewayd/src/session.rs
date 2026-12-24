@@ -15,6 +15,7 @@ use dekopon_agent::{
         MemoryFact, MemoryNotice, OmissionReason, PromptError, ReplaySource, ReplyDisposition,
         Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under, run_prompt_session,
     },
+    receipt::ReadReceipt,
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ContinuityPolicy, Conversation,
@@ -112,6 +113,8 @@ pub(crate) const MODEL_DEADLINE_REPLY: &str = "Stopped: the model took too long 
 pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. That's not something you did. Try again in a few minutes. Anything I already did was not undone.";
 pub(crate) const MODEL_DECLINED_REPLY: &str = "Stopped: the model provider's own rules turned this request down, so trying the same words again won't help. Rewording it might. Anything I already did was not undone.";
 pub(crate) const MODEL_AUTHENTICATION_REPLY: &str = "Stopped: my model credentials didn't work, and trying again won't help until my operator fixes them. Anything I already did was not undone.";
+pub(crate) const MODEL_OUT_OF_CREDIT_REPLY: &str = "Stopped: my model account is out of credit. That's not something you did, and trying again won't help until my operator tops it up. Anything I already did was not undone.";
+pub(crate) const MODEL_CONTEXT_TOO_LONG_REPLY: &str = "Stopped: this conversation got too big for the model. Start a new one, or send less at once. Anything I already did was not undone.";
 pub(crate) const EMPTY_ANSWER_REPLY: &str = "Stopped: the model came back with nothing. That's not something you did. Ask again. Anything I already did was not undone.";
 pub(crate) const MAX_STEPS_REPLY: &str = "Stopped: this needed more steps than I get per message. Ask me to carry on, or split it up. Anything I already did was not undone.";
 pub(crate) const SESSION_TASK_REPLY: &str = "Stopped: I lost track of this session on my side. That's not something you did. Ask again. Anything I already did was not undone.";
@@ -2603,7 +2606,10 @@ async fn turn_away(
 
 pub(crate) enum Asker {
     Github(crate::transport::github::AdmissionTicket),
-    Subagent(tokio::sync::oneshot::Sender<crate::jobs::Landed>),
+    Subagent(
+        tokio::sync::oneshot::Sender<crate::jobs::Landed>,
+        Option<ReadReceipt>,
+    ),
 }
 
 impl Asker {
@@ -2615,13 +2621,16 @@ impl Asker {
                 Admit::Queued | Admit::Waiting(_) => Acked::Queued,
                 Admit::Steered | Admit::Full(..) | Admit::Saturated(..) => Acked::Busy,
             }),
-            Self::Subagent(landed) => {
+            Self::Subagent(landed, receipt) => {
                 let place = match admitted {
                     Admit::Admitted(..) => Landed::NewTurn,
                     Admit::Steered => Landed::NextStep,
                     Admit::Queued | Admit::Waiting(_) => Landed::NextTurn,
                     Admit::Full(..) | Admit::Saturated(..) => return,
                 };
+                if let Some(receipt) = receipt {
+                    receipt.accept();
+                }
                 if landed.send(place).is_err() {
                     tracing::debug!(delivery = place.delivery(), "gateway.question.asker.ended");
                 }
@@ -3073,7 +3082,8 @@ impl SessionSteers {
                 participants::Authorized::Speech(message) => {
                     self.questions.read(&message);
                     self.raw_texts.lock().push(TakenSteer::Notice);
-                    shown.push(Shown::new(message.text));
+                    let receipt = message.message_id.receipt();
+                    shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
                 participants::Authorized::Notice(notice, deliveries) => {
                     for ticket in deliveries {
@@ -3353,6 +3363,7 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
+    let receipt = message.message_id.receipt();
     let is_space_wake = crate::wake::space_wake(message);
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
@@ -4989,6 +5000,7 @@ async fn session_turn(
                 }
             }
             let mut inputs = SessionInputs::new(&text, limits)
+                .with_receipt(receipt)
                 .with_earlier(&earlier)
                 .with_live_note(live_note.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)

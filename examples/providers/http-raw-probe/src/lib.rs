@@ -1,5 +1,19 @@
 mod bindings {
-    wit_bindgen::generate!({path: "wit", world: "provider", generate_all, pub_export_macro: true});
+    wit_bindgen::generate!({
+        path: "../../../crates/dekopon-provider-sdk/wit",
+        inline: r#"
+            package dekopon:http-raw-probe@0.1.0;
+
+            world provider {
+                include dekopon:provider/provider-cli@0.4.0;
+                import dekopon:asset/asset@0.1.0;
+                import dekopon:http/client@1.1.0;
+            }
+        "#,
+        world: "dekopon:http-raw-probe/provider",
+        generate_all,
+        pub_export_macro: true,
+    });
 }
 struct RawHttp;
 impl bindings::Guest for RawHttp {
@@ -26,7 +40,7 @@ impl bindings::Guest for RawHttp {
                     std::hint::spin_loop();
                 },
                 Some("http-denied") => {
-                    use bindings::dekopon::http::client as http;
+                    use bindings::dekopon::http1_1_0::client as http;
                     let _ = http::send(&http::Request {
                         method: "GET".into(),
                         uri: "http://127.0.0.1:1".into(),

@@ -1471,6 +1471,7 @@ impl Gateway {
         sessions: &mut JoinSet<()>,
         jobs::Question { message, landed }: jobs::Question,
     ) {
+        let receipt = message.message_id.receipt();
         let generation = self.active.load();
         let refused = if message.message_id.withdrawn() {
             Some("stopped")
@@ -1487,7 +1488,7 @@ impl Gateway {
                 sessions,
                 &generation,
                 message,
-                Some(session::Asker::Subagent(landed)),
+                Some(session::Asker::Subagent(landed, receipt)),
                 None,
             ),
         }

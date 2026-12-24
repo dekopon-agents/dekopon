@@ -2573,23 +2573,58 @@ fn configure_store(directory: &Path, config: &mut Value) {
 fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
     configure_store(directory, config);
     let state = directory.join("state");
-    for name in [
-        "state.sqlite",
-        "state.sqlite-wal",
-        "state.sqlite-shm",
-        "wakes.jsonl.converted",
-    ] {
+    for name in ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"] {
         match fs::remove_file(state.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => panic!("reset {name}: {error}"),
         }
     }
-    let encoded = rows
-        .iter()
-        .map(|row| format!("{row}\n"))
-        .collect::<String>();
-    write_owner_only(&state.join("wakes.jsonl"), encoded.as_bytes());
+    if !rows.is_empty() {
+        seed_wakes(&state.join("state.sqlite"), rows);
+    }
+}
+
+#[cfg(feature = "fauxlack")]
+fn seed_wakes(path: &Path, rows: &[Value]) {
+    let mut chats = std::collections::BTreeMap::<String, Vec<&Value>>::new();
+    for row in rows {
+        let chat = &row["anchor"]["conversation"];
+        let key = json!([chat["container"], chat["id"], chat["thread"]]);
+        let transport = row["anchor"]["transport"].as_str().unwrap();
+        chats
+            .entry(format!("{transport}:{key}"))
+            .or_default()
+            .push(row);
+    }
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE conversations (
+                key TEXT PRIMARY KEY NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
+            ) STRICT;
+            CREATE TABLE retained_follows (
+                key TEXT PRIMARY KEY NOT NULL,
+                marker TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE meta (
+                name TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            ) STRICT;
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    for (key, wakes) in chats {
+        connection
+            .execute(
+                "INSERT INTO conversations VALUES (?1, 1, ?2, 0)",
+                [key, json!({"wakes": wakes}).to_string()],
+            )
+            .unwrap();
+    }
 }
 
 #[cfg(feature = "fauxlack")]
@@ -2612,45 +2647,11 @@ fn stored_wakes(directory: &Path) -> Vec<Value> {
                 .cloned()
                 .unwrap_or_default()
         })
-        .map(legacy_row)
         .collect();
     rows.sort_by_key(|row| row["id"].as_u64());
     rows
 }
 
-#[cfg(feature = "fauxlack")]
-fn legacy_row(row: Value) -> Value {
-    let mut legacy = row["anchor"].clone();
-    for field in ["id", "note", "nextAtMs"] {
-        legacy[field] = row[field].clone();
-    }
-    let space = legacy["subject"]
-        .as_str()
-        .is_some_and(|subject| subject.contains(":channel:"));
-    let kind = &row["kind"];
-    match kind["type"].as_str() {
-        Some("watch") => {
-            let mut watch = kind.clone();
-            watch.as_object_mut().unwrap().remove("type");
-            legacy["watch"] = watch;
-        }
-        Some("digest") => {
-            let mut watch = kind.clone();
-            watch.as_object_mut().unwrap().remove("type");
-            watch["script"] = json!(format!(
-                "# dekopon: daily-digest\n{}",
-                watch["script"].as_str().unwrap()
-            ));
-            legacy["watch"] = watch;
-        }
-        Some("subscription") => legacy["subscription"] = kind["target"].clone(),
-        _ => {}
-    }
-    if space && legacy.get("subscription").is_none() {
-        legacy["run_as"] = json!("space");
-    }
-    legacy
-}
 #[cfg(feature = "fauxlack")]
 #[path = "gateway/digests.rs"]
 mod digests;

@@ -59,6 +59,7 @@ pub mod memory_tools;
 pub mod meta;
 pub mod progress;
 pub mod prompt;
+pub mod receipt;
 pub mod skills;
 pub use dekopon_shell::wake;
 

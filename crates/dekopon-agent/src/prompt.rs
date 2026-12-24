@@ -194,8 +194,8 @@ pub trait CancellationProbe: Send + Sync {
     }
 }
 
-use crate::arrival::Expects;
 pub use crate::arrival::Shown;
+use crate::{arrival::Expects, receipt::ReadReceipt};
 
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -229,18 +229,20 @@ enum Mailbox<'a> {
 struct MailboxLease<'a> {
     mailbox: Mailbox<'a>,
     expects: Expects,
+    staged: Vec<ReadReceipt>,
 }
 
 const WITHHELD_REPLY: &str = "[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]";
 
 impl<'a> MailboxLease<'a> {
-    fn new(steering: Option<&'a dyn ArrivalSource>) -> Self {
+    fn new(steering: Option<&'a dyn ArrivalSource>, opening: Option<ReadReceipt>) -> Self {
         Self {
             mailbox: match steering {
                 Some(mailbox) => Mailbox::Open(mailbox),
                 None => Mailbox::Absent,
             },
             expects: Expects::Nothing,
+            staged: opening.into_iter().collect(),
         }
     }
 
@@ -334,9 +336,17 @@ impl<'a> MailboxLease<'a> {
                 Expects::Reply => self.expects = Expects::Reply,
                 Expects::Nothing => {}
             }
+            self.staged.extend(steer.receipt);
             let prompt = steer.text;
             record.steer(&prompt);
             messages.push(ModelMessage::user(prompt));
+        }
+    }
+
+    // A stop between staging and the request leaves these unread.
+    fn enter_request(&mut self) {
+        for receipt in self.staged.drain(..) {
+            receipt.read();
         }
     }
 }
@@ -516,6 +526,7 @@ pub enum DeclineOffer {
 
 pub struct SessionInputs<'a> {
     prompt: &'a str,
+    receipt: Option<ReadReceipt>,
     earlier: &'a [String],
     live_note: Option<&'a str>,
     recorded: Option<&'a str>,
@@ -556,6 +567,7 @@ impl<'a> SessionInputs<'a> {
     pub const fn new(prompt: &'a str, limits: PromptLimits) -> Self {
         Self {
             prompt,
+            receipt: None,
             earlier: &[],
             live_note: None,
             recorded: None,
@@ -589,6 +601,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_memory_notice(mut self, notice: Option<&'a MemoryNotice>) -> Self {
         self.memory_notice = notice;
+        self
+    }
+
+    #[must_use]
+    pub fn with_receipt(mut self, receipt: Option<ReadReceipt>) -> Self {
+        self.receipt = receipt;
         self
     }
 
@@ -769,6 +787,7 @@ impl<'a> SessionInputs<'a> {
 }
 
 struct SessionExtensions<'a> {
+    receipt: Option<ReadReceipt>,
     record: &'a mut RecordBuilder,
     options: &'a CompletionOptions,
     assets: Option<&'a dyn AssetSource>,
@@ -802,6 +821,7 @@ where
 {
     let SessionInputs {
         prompt,
+        receipt,
         earlier,
         live_note,
         recorded,
@@ -906,6 +926,7 @@ where
         messages,
         limits,
         SessionExtensions {
+            receipt,
             record: &mut record,
             memory_tools,
             native_asset_bytes,
@@ -936,14 +957,14 @@ fn run_session<R>(
     runtime: &R,
     messages: Vec<ModelMessage>,
     limits: PromptLimits,
-    extensions: SessionExtensions<'_>,
+    mut extensions: SessionExtensions<'_>,
 ) -> Result<PromptOutcome, PromptError>
 where
     R: ScriptRuntime + ?Sized,
 {
     let progress = extensions.progress;
     let cancellation = extensions.cancellation;
-    let lease = MailboxLease::new(extensions.steering);
+    let lease = MailboxLease::new(extensions.steering, extensions.receipt.take());
     let result = run_turns(model, runtime, messages, limits, extensions, lease);
     if let Err(error) = &result {
         report_end(progress, cancellation, error);
@@ -1015,6 +1036,7 @@ where
     R: ScriptRuntime + ?Sized,
 {
     let SessionExtensions {
+        receipt: _,
         record,
         options,
         assets,
@@ -1146,6 +1168,7 @@ where
             lease.take(&mut messages, record, progress, model_turns);
             reply_mode = reply_mode.having_read(lease.expects);
         }
+        lease.enter_request();
         let model_span = tracing::info_span!(
             "prompt.model_turn",
             model.turn = model_turns,

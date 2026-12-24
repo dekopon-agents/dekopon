@@ -1,13 +1,10 @@
 use crate::tests::*;
 
 pub(crate) fn durable_store(directory: &Path) -> Arc<crate::store::DurableStore> {
-    crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.join("state").join("state.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.join("state").join("state.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .expect("the durable store opens")
     .store
 }
