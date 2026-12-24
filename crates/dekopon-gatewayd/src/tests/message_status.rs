@@ -110,7 +110,13 @@ async fn incoming(
     )
     .with_generation(fixture.generation.clone());
     transport.connect().await.unwrap();
-    crate::message_status::listen(Arc::clone(fixture.generation.messages()), tasks).unwrap();
+    let directory = crate::message_status::directory().unwrap();
+    let history = Arc::clone(fixture.generation.messages());
+    crate::message_status::listen(directory.path(), history, tasks).unwrap();
+    tasks.spawn(async move {
+        let _directory = directory;
+        std::future::pending::<()>().await;
+    });
     transport
 }
 

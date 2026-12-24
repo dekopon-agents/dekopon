@@ -32,7 +32,7 @@ use crate::{
     config::{self, GithubEvent},
     follow, jobs, observe_session,
     routes::RoutingTable,
-    session::{self, CancelOutcome, SessionRunner},
+    session::{self, CancelOutcome, MessageOutcome, SessionRunner},
     spawn_tick,
     transport::{
         self, CancelRequest, ChatDriver, InboundMessage, MessageId, StopPlace, TransportEvent,
@@ -954,6 +954,8 @@ impl Gateway {
                         }
                         .instrument(receipt),
                     );
+                } else {
+                    message.tracking.finished(MessageOutcome::Cancelled);
                 }
                 return;
             }
@@ -965,6 +967,7 @@ impl Gateway {
                         via = "stop-reply",
                         "gateway.session.stop.requested"
                     );
+                    message.tracking.finished(MessageOutcome::Cancelled);
                     return;
                 }
                 outcome @ (CancelOutcome::AlreadyCancelled | CancelOutcome::Completing) => {
@@ -974,6 +977,7 @@ impl Gateway {
                         reason = outcome.ignored_reason(),
                         "gateway.session.stop.ignored"
                     );
+                    message.tracking.finished(MessageOutcome::Cancelled);
                     return;
                 }
                 CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
@@ -990,6 +994,8 @@ impl Gateway {
                         }
                         .instrument(receipt),
                     );
+                } else {
+                    message.tracking.finished(MessageOutcome::Cancelled);
                 }
                 return;
             }
@@ -1028,6 +1034,7 @@ impl Gateway {
                     "gateway.message.ignored"
                 );
             }
+            message.tracking.finished(MessageOutcome::Unrouted);
             return;
         };
         if !addressed && message.trigger_instructions.is_some() && route.trigger.is_none() {
@@ -1155,9 +1162,11 @@ impl Gateway {
         let Some(slack) = driver.slack() else {
             return false;
         };
-        let edits = slack.cancel_questions(request, scope);
-        if edits.is_empty() {
+        let Some(edits) = slack.cancel_questions(request, scope) else {
             return false;
+        };
+        if edits.is_empty() {
+            return true;
         }
         if let Some(permit) = self.runner.gate.refusal() {
             tasks.spawn(
