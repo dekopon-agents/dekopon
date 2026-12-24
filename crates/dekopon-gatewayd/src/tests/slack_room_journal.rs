@@ -2287,6 +2287,7 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
         file.assets = vec![pending("new.png", "image/png", 12)];
         let mut job = message("job finished");
         job.message_id = MessageId::Job {
+            withdrawn: dekopon_process::CancelSignal::never(),
             origin: crate::session::JobOrigin::live(&route, &job),
             receipt: None,
             id: dekopon_process::JobId::new(1),
@@ -2590,6 +2591,7 @@ async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
             inbound.conversation.thread = Some("100".into());
             inbound.message_id = if id == "job" {
                 MessageId::Job {
+                    withdrawn: dekopon_process::CancelSignal::never(),
                     origin: crate::session::JobOrigin::live(&route, &inbound),
                     receipt: None,
                     id: dekopon_process::JobId::new(1),
@@ -5687,6 +5689,7 @@ async fn a_group_job_wake_registers_its_file_outside_the_room() {
     let mut wake = said("u1", "1700000000.000002", ROOT, "job finished");
     wake.slack_room_text = None;
     wake.message_id = MessageId::Job {
+        withdrawn: dekopon_process::CancelSignal::never(),
         origin: crate::session::JobOrigin::live(&room.route, &wake),
         receipt: None,
         id: dekopon_process::JobId::new(1),

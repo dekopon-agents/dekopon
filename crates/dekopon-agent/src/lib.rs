@@ -35,8 +35,8 @@ use dekopon_process::{
 #[cfg(unix)]
 use dekopon_shell::CapabilityDescription;
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, Kept, ScriptOutcome,
-    WholeOutput,
+    CapabilityCallResult, CapabilityInvoker, HostActionAnswer, Interpreter, JobControl, Kept,
+    ScriptOutcome, WholeOutput,
 };
 use serde_json::Value;
 #[cfg(unix)]
@@ -115,7 +115,14 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     fn authorize_host_action(&self, capability: &str, input: Value) -> bool {
         let tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
             .with_cancel(self.invoker.cancel_signals());
-        dekopon_shell::authorize_host_action(&self.invoker, capability, input, &tree)
+        match dekopon_shell::authorize_host_action(&self.invoker, capability, input, &tree) {
+            HostActionAnswer::Allowed => true,
+            HostActionAnswer::Denied => false,
+            HostActionAnswer::Unanswered { cause } => {
+                tracing::debug!(capability, cause, "host action unanswered");
+                false
+            }
+        }
     }
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
@@ -645,7 +652,9 @@ fn call_outcome(result: &CapabilityCallResult) -> ToolOutcome {
         CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
             ToolOutcome::Succeeded
         }
-        CapabilityCallResult::Denied { .. } => ToolOutcome::Denied,
+        CapabilityCallResult::Denied { .. } | CapabilityCallResult::Unanswered { .. } => {
+            ToolOutcome::Denied
+        }
         CapabilityCallResult::Exited { .. }
         | CapabilityCallResult::Failed { .. }
         | CapabilityCallResult::NotFound => ToolOutcome::Failed,
@@ -1482,6 +1491,7 @@ impl BrokerLeg {
             }
             (
                 CapabilityCallResult::Denied { .. }
+                | CapabilityCallResult::Unanswered { .. }
                 | CapabilityCallResult::Exited { .. }
                 | CapabilityCallResult::Failed { .. }
                 | CapabilityCallResult::NotFound,
@@ -1596,7 +1606,7 @@ impl BrokerLeg {
             })
         });
         match submitted {
-            None => CapabilityCallResult::Denied {
+            None => CapabilityCallResult::Unanswered {
                 reason: "script-cancelled".to_owned(),
             },
             // This refusal is permanent, the interpreter's non-retryable Denied rather than a
@@ -1611,7 +1621,7 @@ impl BrokerLeg {
                 };
                 self.receive_outcome(outcome, capability, &invocation, tree, receipt)
             }
-            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Denied {
+            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Unanswered {
                 reason: "session-cancelled".to_owned(),
             },
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
@@ -1623,7 +1633,7 @@ impl BrokerLeg {
             // non-retryable Denied status with an explicit refusal to resubmit, rather than a
             // Failed a model would retry.
             Some(Ok((Err(error), _))) if error.may_have_executed() => {
-                CapabilityCallResult::Denied {
+                CapabilityCallResult::Unanswered {
                     reason: format!(
                         "the broker did not record an outcome for this invocation and it may already \
                      have taken effect; do not resubmit it ({error})"
@@ -2627,7 +2637,7 @@ mod tests {
             drop(release);
             assert!(matches!(
                 call.await.unwrap(),
-                CapabilityCallResult::Denied { reason }
+                CapabilityCallResult::Unanswered { reason }
                     if reason.contains("it may already have taken effect")
             ));
         }
@@ -3638,7 +3648,7 @@ mod tests {
                 handle.cancel();
                 assert!(matches!(
                     call.await.expect("the root call returns"),
-                    CapabilityCallResult::Denied { reason } if reason == "script-cancelled"
+                    CapabilityCallResult::Unanswered { reason } if reason == "script-cancelled"
                 ));
                 let ended = tokio::time::timeout(Duration::from_secs(10), broker)
                     .await
@@ -3764,7 +3774,7 @@ mod tests {
                             .await
                             .expect("deadline ends outstanding invocation")
                             .expect("blocking call completes"),
-                        CapabilityCallResult::Denied { reason } if reason == "script-cancelled"
+                        CapabilityCallResult::Unanswered { reason } if reason == "script-cancelled"
                     ));
                     assert!(start.elapsed() <= Duration::from_secs(31));
                     assert!(

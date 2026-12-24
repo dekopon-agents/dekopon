@@ -67,6 +67,13 @@ pub(crate) enum CommandFailure {
 }
 
 impl CommandFailure {
+    pub(crate) fn cause(self) -> String {
+        match self {
+            Self::Status { message, .. } => message,
+            Self::Fatal(fatal) => crate::interp::fatal_message(&fatal),
+        }
+    }
+
     pub(crate) fn usage(message: impl Into<String>) -> Self {
         Self::Status {
             message: message.into(),
@@ -142,6 +149,7 @@ impl BuiltinContext<'_> {
             serde_json::json!({}),
             self.budget.tree(),
         )
+        .map_err(CommandFailure::from)
     }
 }
 

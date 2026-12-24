@@ -464,7 +464,7 @@ impl SessionGate {
             span: tracing::Span::none(),
             sign: match Attendance::of(&entry.message) {
                 Attendance::Person => SignInputs::of(&entry.route, &entry.message).map(Box::new),
-                Attendance::Unattended => None,
+                Attendance::Followed | Attendance::Unattended => None,
             },
         })
     }
@@ -526,11 +526,15 @@ impl SessionGate {
         let Floor { holders, line } = floor;
         for id in emptied {
             if let Some((Call::Pending(call), riders)) = line.withdraw(id, holders) {
-                for notice in riders
-                    .iter()
-                    .filter_map(|rider| crate::jobs::Notice::of(&rider.message))
-                {
-                    notice.record("dropped");
+                for rider in &riders {
+                    if let Some(notice) = crate::jobs::Notice::of(&rider.message) {
+                        // Dropping the rider drops its ticket, which offers the notice again.
+                        notice.record(if rider.receipts.deliveries.is_empty() {
+                            "dropped"
+                        } else {
+                            "reoffered"
+                        });
+                    }
                 }
                 drop(call.send(Called::Stopped));
             }

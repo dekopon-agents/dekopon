@@ -93,7 +93,7 @@ pub(super) fn delivered(end: crate::wake::TickEnd) -> Option<crate::wake::Delive
     match end.result {
         crate::wake::TickResult::Fired(delivery) => Some(*delivery),
         crate::wake::TickResult::Rearmed
-        | crate::wake::TickResult::Cut
+        | crate::wake::TickResult::Skipped
         | crate::wake::TickResult::Gone
         | crate::wake::TickResult::Panicked => None,
     }
