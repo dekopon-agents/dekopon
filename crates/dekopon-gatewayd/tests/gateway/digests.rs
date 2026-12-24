@@ -381,6 +381,69 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_channel_reminders_jobs_run_and_a_late_one_returns_in_a_turn_that_runs_commands() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let create = bash_tool_call("create", &request("schedule", ""));
+    let fixture = boot_digests(
+        &chat,
+        temporary(),
+        vec![create, final_answer("Set.")],
+        vec![],
+        None,
+    )
+    .await;
+    let root = chat
+        .server("acme")
+        .user("ualice")
+        .post("cteam", "<@udekopon> remind this channel")
+        .await
+        .unwrap();
+    assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, "Set.");
+    let directory = fixture.shutdown().await;
+    let mut rows = stored(directory.path());
+    due(&mut rows[0]);
+    let read = |text: &str| format!("probe upper --text {text} | jq -r .text");
+    let fixture = boot_digests(
+        &chat,
+        directory,
+        vec![
+            bash_tool_call(
+                "jobs",
+                &format!("{} & wait; {{ sleep 2; {}; }} &", read("now"), read("late")),
+            ),
+            final_answer("Reminded."),
+            bash_tool_call("after", &read("after")),
+            final_answer("Late job read."),
+        ],
+        rows,
+        None,
+    )
+    .await;
+    for text in ["Reminded.", "Late job read."] {
+        assert_eq!(
+            root.thread().next_from("udekopon", WAIT).await.text,
+            text,
+            "{:?}",
+            wake_diagnostics(&audit)
+        );
+    }
+    let jobs = fixture.tool_result("jobs");
+    assert!(jobs.contains("NOW"), "{jobs}");
+    let after = fixture.tool_result("after");
+    assert!(after.contains("AFTER"), "{after}");
+    assert!(
+        fixture
+            .model_prompts
+            .lock()
+            .iter()
+            .any(|prompt| prompt.to_string().contains("LATE"))
+    );
+    assert_space_read(&audit, "cli-probe.upper", "job", root.id());
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_channels_and_dms_cannot()
  {
     let audit = Audit::exclusive().await;
@@ -456,7 +519,7 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
     );
     assert_eq!(
         fixture.tool_result("outside-list"),
-        "No pending wakes.\n[exit code: 0]"
+        "No pending wakes.\n\nReminders set in other chats aren't listed here.\n[exit code: 0]"
     );
     assert_eq!(
         fixture.tool_result("outside-cancel"),
@@ -868,7 +931,10 @@ async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
         &chat,
         directory,
         vec![
-            bash_tool_call("read", script),
+            bash_tool_call(
+                "read",
+                &format!("{script} & {{ httpprobe purge --uri https://example.test/; echo write=$?; }} & wait"),
+            ),
             meta("quiet", "decline_chat_reply", json!({})),
         ],
         rows,
@@ -878,6 +944,12 @@ async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
     wait_event(&audit, "agent.reply.declined").await;
     assert_space_read(&audit, "cli-probe.upper", "probe", root.id());
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 2);
+    let jobs = fixture.tool_result("read");
+    assert!(jobs.contains("WAITING"), "{jobs}");
+    assert!(
+        jobs.contains("write=") && !jobs.contains("write=0"),
+        "{jobs}"
+    );
     let reads = audit.capture.events_where(
         "dekopon_broker",
         &[

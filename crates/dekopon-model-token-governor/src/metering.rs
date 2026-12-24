@@ -263,6 +263,17 @@ impl Metering {
         Ok(self.admission(call, estimate, held))
     }
 
+    pub fn admit_past_limit(
+        self: &Arc<Self>,
+        call: Call,
+        estimate: Estimate,
+    ) -> Result<Admission, NotAdmitted> {
+        let held = self.hold(&call, estimate, |budget, _| {
+            Ok(budget.reserve_past_limit(estimate.total()))
+        })?;
+        Ok(self.admission(call, estimate, held))
+    }
+
     pub fn admit_up_to(
         self: &Arc<Self>,
         call: Call,

@@ -568,30 +568,6 @@ impl Directory {
         result
     }
 
-    pub(crate) fn replace_unsynced(
-        &self,
-        temporary: &str,
-        target: &str,
-        bytes: &[u8],
-    ) -> Result<(), StorageHostError> {
-        let result = (|| {
-            self.create_private(temporary)?
-                .write_all(bytes)
-                .map_err(|source| self.io_error(source))?;
-            self.rename_to(temporary, self, target)
-        })();
-        if result.is_err()
-            && let Err(error) = self.remove_file_if_exists(temporary)
-        {
-            dekopon_core::warn_event!(
-                event: "storage_replace_cleanup",
-                class: error.class(),
-                error: &error
-            );
-        }
-        result
-    }
-
     pub(crate) fn unique_temporary_name(&self) -> Result<String, StorageHostError> {
         for _ in 0..16 {
             let bytes = random_bytes(16)?;

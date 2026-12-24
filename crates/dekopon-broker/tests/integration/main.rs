@@ -1,8 +1,8 @@
 mod broker;
 mod credentials;
-mod memory;
 mod policy_decisions;
 mod storage_retention;
+mod watch_probe;
 
 use dekopon_test_support::{CaptureLayer, Record};
 use tracing::subscriber::DefaultGuard;

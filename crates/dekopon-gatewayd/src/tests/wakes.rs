@@ -15,7 +15,10 @@ async fn host_stub_broker(
 
 use std::time::SystemTime;
 
-use dekopon_agent::wake::{WakeId, WakeRefusal};
+use dekopon_agent::{
+    IdSequence,
+    wake::{WakeId, WakeRefusal},
+};
 use dekopon_broker_protocol::Trigger;
 use dekopon_process::ExitCode;
 use dekopon_shell::ScriptOutcome;
@@ -90,6 +93,7 @@ pub(super) fn delivered(end: crate::wake::TickEnd) -> Option<crate::wake::Delive
     match end.result {
         crate::wake::TickResult::Fired(delivery) => Some(*delivery),
         crate::wake::TickResult::Rearmed
+        | crate::wake::TickResult::Skipped
         | crate::wake::TickResult::Gone
         | crate::wake::TickResult::Panicked => None,
     }
@@ -198,15 +202,23 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
     }
 }
 
-fn checks_script() -> String {
+fn checks_example() -> String {
     let help = dekopon_shell::Interpreter::new(
         dekopon_process::Limits::default(),
         dekopon_test_support::shell_threads(),
     )
     .run("wake --help", &NoProviders);
     help.output
-        .split("wake when '")
-        .nth(1)
+        .lines()
+        .find(|line| line.starts_with("    wake when '"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn checks_script() -> String {
+    checks_example()
+        .strip_prefix("wake when '")
         .unwrap()
         .split_once("' --every")
         .unwrap()
@@ -576,13 +588,14 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
     let store = wake_store(directory.path());
     let wakes = crate::wake::SessionWakes::new(
         (anchor(), std::time::Instant::now()),
+        IdSequence::for_session(),
         Arc::clone(&store),
         ResolvedBroker {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
-        tokio::runtime::Handle::current(),
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits::default(),
             dekopon_test_support::shell_threads(),
@@ -1056,6 +1069,75 @@ async fn a_wake_refused_busy_posts_nothing_and_stays_pending() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wake_for_a_thread_that_waits_for_a_place_is_offered_again_and_not_kept() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(directory.path(), Vec::new()).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    once(&store, "check the PR", now);
+    let runner = runner(broker, ModelScript::forbidden(), 1);
+    let _held = runner
+        .gate
+        .admit_probe(("other".to_owned(), "other".to_owned()))
+        .unwrap();
+    let mut fired = store
+        .take_due(now + Duration::from_secs(2))
+        .expect("readable")
+        .fired;
+    let delivery = fired.pop().expect("due");
+    let wake = delivery.fired.into_inbound();
+    let person = InboundMessage {
+        message_id: MessageId::Native("asked".into()),
+        ..wake.clone()
+    };
+    let waiting = runner.gate.admit(
+        &wake_route(),
+        person,
+        crate::collection::Dispositions::new(Vec::new()),
+    );
+    assert!(matches!(waiting, crate::session::Admit::Waiting(_)));
+    assert!(store.next_at().is_none());
+    crate::session::run_session_resolving(
+        Arc::clone(&runner),
+        wake_route(),
+        wake,
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+    assert!(store.next_at().is_some(), "the refused wake is scheduled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_arrives_while_the_gateway_stops_starts_no_turn_and_is_not_offered_again() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(directory.path(), Vec::new()).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    once(&store, "check the PR", now);
+    let later = now + Duration::from_secs(2);
+    let delivery = store.take_due(later).unwrap().fired.pop().unwrap();
+    let models = ModelScript::new([answer("too early")]);
+    let driver = Arc::new(RecordingDriver::default());
+    store.stop_checks();
+
+    crate::session::run_session_resolving(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        wake_route(),
+        delivery.fired.into_inbound(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+
+    assert_eq!(models.requests(), 0);
+    assert!(driver.replies().is_empty());
+    assert!(store.next_at().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
     let directory = temporary();
     let store = wake_store(directory.path());
@@ -1072,6 +1154,7 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
             socket_path: directory.path().join("absent.sock"),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         ModelScript::forbidden(),
         &store,
@@ -1089,7 +1172,6 @@ async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
             shutdown_rx.await.expect("shutdown signal");
         },
         Duration::from_secs(1),
-        crate::collection::Collector::new(&[], 4),
     ));
     tokio::time::timeout(Duration::from_secs(3), async {
         while !store.list(anchor().subject(), SystemTime::now()).is_empty() {
@@ -1598,7 +1680,6 @@ async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
             vec![capability("cli-probe.upper")],
             vec![],
             BTreeMap::new(),
-            None,
             Some("channel-space".parse().unwrap()),
         )],
     )
@@ -1730,6 +1811,128 @@ async fn only_a_waiting_first_probe_registers_a_watch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_help_example_reaches_its_first_check_where_the_shortest_interval_is_six_minutes() {
+    for (command, feedback) in [
+        (checks_example(), "on its first run"),
+        (
+            "wake when 'exit 1' --every 5m --for 1h report".to_owned(),
+            "at most once every 360 seconds",
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) =
+            host_stub_broker(directory.path(), vec![probe_listing(), probe_listing()]).await;
+        let mut bounds = wake_bounds(Duration::from_secs(6 * 60 * 60));
+        bounds.min_interval = Duration::from_secs(6 * 60);
+        let store = restored_wakes(directory.path(), bounds);
+        let models = ModelScript::new([script_call(&command), answer("done")]);
+        run_session(
+            runner_with_wakes(broker, Arc::clone(&models), &store),
+            journal_route(),
+            slack_message("watch"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let result = tool_message(&models, 1);
+        assert!(result.contains(feedback), "{command}: {result}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_direct_message_lists_the_reminders_set_in_other_chats() {
+    let chat = |kind, id: &str, thread: Option<&str>| {
+        let mut message = owned_slack_message("remind me", false);
+        message.conversation.kind = kind;
+        message.conversation.id = id.to_owned();
+        message.conversation.thread = thread.map(str::to_owned);
+        message.thread_continuation = None;
+        message.reply = ReplyTarget::Slack {
+            channel: id.to_owned(),
+            thread_ts: thread.map(str::to_owned),
+        };
+        message
+    };
+    let first = || chat(ConversationKind::Channel, "c0first", None);
+    let second = || chat(ConversationKind::Channel, "c0second", None);
+    let empty = || chat(ConversationKind::Channel, "c0empty", None);
+    let thread = || {
+        chat(
+            ConversationKind::Thread,
+            "c0first",
+            Some("1700000000.000001"),
+        )
+    };
+    let group = || {
+        let root = Some("1700000000.000001");
+        chat(ConversationKind::GroupDirectMessage, "g0group", root)
+    };
+    let direct = || chat(ConversationKind::DirectMessage, "d0direct", None);
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let run = async |message: InboundMessage, script: &str| {
+        let directory = temporary();
+        let listing = ResponseEnvelope::chat_capabilities(
+            vec![],
+            vec![],
+            BTreeMap::new(),
+            Some("alice".parse().unwrap()),
+        );
+        let (broker, _observed) = host_stub_broker(directory.path(), vec![listing]).await;
+        let models = ModelScript::new([script_call(script), answer("done")]);
+        run_session(
+            runner_with_wakes(broker, Arc::clone(&models), &store),
+            journal_route(),
+            message,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        tool_message(&models, 1)
+    };
+    for (message, note) in [
+        (first(), "note-first"),
+        (second(), "note-second"),
+        (group(), "note-group"),
+        (direct(), "note-direct"),
+    ] {
+        let set = run(message, &format!("wake at 'in 30m' {note}")).await;
+        assert!(set.contains("Scheduled."), "{set}");
+    }
+
+    let elsewhere = "\n\nReminders set in other chats aren't listed here.\n[exit code: 0]";
+    for (message, note) in [
+        (first(), "note-first"),
+        (thread(), "note-first"),
+        (second(), "note-second"),
+        (group(), "note-group"),
+    ] {
+        let listed = run(message, "wake list").await;
+        assert_eq!(listed.matches("note-").count(), 1, "{listed}");
+        assert!(
+            listed.ends_with(&format!("note: {note}{elsewhere}")),
+            "{listed}"
+        );
+    }
+    assert_eq!(
+        run(empty(), "wake list").await,
+        format!("No pending wakes.{elsewhere}")
+    );
+    let everywhere = run(direct(), "wake list").await;
+    for note in ["note-first", "note-second", "note-group", "note-direct"] {
+        assert!(everywhere.contains(note), "{everywhere}");
+    }
+    assert!(!everywhere.contains("other chats"), "{everywhere}");
+
+    let direct_id = stored_wakes(&store)
+        .iter()
+        .find(|row| row["note"] == "note-direct")
+        .unwrap()["id"]
+        .clone();
+    let cancelled = run(first(), &format!("wake cancel {direct_id}")).await;
+    assert!(cancelled.contains("Cancelled wake"), "{cancelled}");
+    assert_eq!(stored_wakes(&store).len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_ungranted_wake_names_its_own_capability() {
     let directory = temporary();
     let (broker, mut observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
@@ -1808,6 +2011,109 @@ async fn first_probes_spend_the_turns_remaining_calls() {
         );
         assert!(stored_wakes(&store).is_empty());
     }
+}
+
+#[tokio::test]
+async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = exporting_provider();
+    let capture = dekopon_test_support::CaptureLayer::workspace();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("wake-ids")))
+        .set_default();
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let models = ModelScript::new([
+        script_call("probe upper --text turn"),
+        script_call(
+            "wake when 'probe upper --text watch; exit 1' --every 5m --for 1h report; \
+             wake every 5m report --script 'probe upper --text repeat'; \
+             probe upper --text after",
+        ),
+        answer("done"),
+    ]);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, service) = start_chat_broker(
+        directory.path(),
+        r#"
+            @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+            @id("calls") permit(principal, action in [Dekopon::Action::"cli-probe.upper",
+                Dekopon::Action::"gateway-actions.watch",
+                Dekopon::Action::"gateway-actions.repeat"], resource);
+        "#,
+        json!({
+            "providers": [
+                dekopon_test_support::provider_fixture("cli-probe-provider.wasm"),
+                dekopon_test_support::provider_fixture("gateway-actions-provider.wasm"),
+            ],
+            "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
+            "capabilities": {
+                "cli-probe": {
+                    "constraints": {"timeoutMs": 30000},
+                    "capabilities": {"cli-probe.upper": {}},
+                },
+                "gateway-actions": {
+                    "constraints": {"timeoutMs": 30000},
+                    "capabilities": {"gateway-actions.watch": {}, "gateway-actions.repeat": {}},
+                },
+            },
+        }),
+        stopped,
+    )
+    .await;
+    run_session(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        owned_slack_message("watch", false),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    stop.send(()).unwrap();
+    service.await.unwrap();
+    provider.force_flush().unwrap();
+    assert_eq!(
+        stored_wakes(&store).len(),
+        2,
+        "{}",
+        tool_message(&models, 2)
+    );
+
+    let turn = exported
+        .0
+        .lock()
+        .iter()
+        .find(|span| span.name == "gateway.session")
+        .unwrap()
+        .span_context
+        .trace_id()
+        .to_string();
+    let calls = |event: (&str, &str)| {
+        let mut calls = capture
+            .events_where("dekopon_broker::audit", &[event])
+            .iter()
+            .filter_map(|record| {
+                let invocation = record.field("invocation.id")?;
+                invocation.starts_with(&turn).then(|| {
+                    (
+                        invocation.to_owned(),
+                        record.field("capability.id").unwrap().to_owned(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        calls.sort();
+        calls
+    };
+    let decided = calls(("decision.point", "invocation"));
+    let numbers = decided.iter().map(|(id, _)| id).collect::<BTreeSet<_>>();
+    assert_eq!(numbers.len(), decided.len(), "{decided:?}");
+    let probes = decided.iter().filter(|(_, name)| name == "cli-probe.upper");
+    assert_eq!(probes.count(), 4, "{decided:?}");
+    assert_eq!(calls(("audit.event", "broker.execution")), decided);
+    provider.shutdown().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

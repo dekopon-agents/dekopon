@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    collection::Collector,
     follow::{FollowHome, FollowTable},
     gateway::{CurrentGeneration, Gateway},
 };
@@ -177,6 +176,7 @@ async fn start_broker(
             socket_path,
             server_uid: uid,
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         task,
     )
@@ -260,12 +260,7 @@ async fn replay(
     drop(send);
     let outcome = tokio::time::timeout(
         Duration::from_secs(15),
-        gateway.serve(
-            receive,
-            std::future::pending(),
-            Duration::from_secs(10),
-            Collector::new(&[], 4),
-        ),
+        gateway.serve(receive, std::future::pending(), Duration::from_secs(10)),
     )
     .await
     .expect("gateway drains the two back-to-back deliveries");
@@ -341,7 +336,6 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
     let mut sessions = tokio::task::JoinSet::new();
     gateway.dispatch(
         &mut sessions,
-        &mut Collector::new(&[], 1),
         &mut crate::follow::Debounce::default(),
         original,
     );
@@ -540,12 +534,8 @@ async fn authorized_stop_blocks_only_follow_admitted_provider_calls_after_reinvi
             )])),
         );
         let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 8);
-        let gateway_task = tokio::spawn(gateway.serve(
-            receiver,
-            std::future::pending(),
-            Duration::from_secs(10),
-            Collector::new(&[], 4),
-        ));
+        let gateway_task =
+            tokio::spawn(gateway.serve(receiver, std::future::pending(), Duration::from_secs(10)));
         let lead = next_message(&mut slack).await;
         assert_eq!(lead.addressed, Some(explicit));
         sender

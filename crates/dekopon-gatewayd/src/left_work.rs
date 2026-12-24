@@ -536,6 +536,7 @@ mod tests {
                 socket_path: PathBuf::from("/nonexistent/broker.sock"),
                 server_uid: crate::current_uid(),
                 frame: FrameLimits::default(),
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             IdSequence::for_session(),
             tokio::runtime::Handle::current(),

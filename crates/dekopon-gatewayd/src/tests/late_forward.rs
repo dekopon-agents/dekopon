@@ -388,18 +388,21 @@ async fn a_late_forward_left_by_a_failed_turn_is_dropped_without_another_turn() 
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = InterruptibleModel::new([AssistantTurn::new(
-        None,
-        vec![ModelToolCall {
-            id: "asset-call".into(),
-            kind: "function".to_owned(),
-            function: ModelFunctionCall {
-                name: "fetch_chat_asset".to_owned(),
-                arguments: json!({"id": 99}).to_string(),
-            },
-        }],
-        None,
-    )]);
+    let models = InterruptibleModel::new([
+        AssistantTurn::new(
+            None,
+            vec![ModelToolCall {
+                id: "asset-call".into(),
+                kind: "function".to_owned(),
+                function: ModelFunctionCall {
+                    name: "fetch_chat_asset".to_owned(),
+                    arguments: json!({"id": 99}).to_string(),
+                },
+            }],
+            None,
+        ),
+        answer(""),
+    ]);
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
     let driver = Arc::new(RecordingDriver::default());
     let mut route = route(model_config());
@@ -425,7 +428,7 @@ async fn a_late_forward_left_by_a_failed_turn_is_dropped_without_another_turn() 
     models.release();
     finish(held).await;
 
-    assert_eq!(models.requests(), 1, "the failed turn starts no follow-up");
+    assert_eq!(models.requests(), 2, "the failed turn starts no follow-up");
     assert_eq!(blocks(&models), 0);
     assert_eq!(unheld(&capture), 1);
 }

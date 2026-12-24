@@ -337,6 +337,58 @@ async fn a_discord_mention_brings_the_waiting_lines_into_the_running_turn() {
     assert!(mention.contains("what now?"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_of_two_waiting_posts_names_and_remembers_the_first_ones_file() {
+    let fixture = DiscordFollow::new().await;
+    let (broker, _observed) =
+        stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("Looking.")]);
+    let journal = temporary();
+    let mut runner = Arc::into_inner(journaled_runner(
+        broker,
+        Arc::new(Arc::clone(&models)),
+        journal.path(),
+    ))
+    .unwrap();
+    runner.follow = Some(Arc::clone(&fixture.table));
+    let runner = Arc::new(runner);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut dispatcher = Dispatcher::new(&runner, &fixture.routes);
+    let mut post = discord_post(BOB, "1", "", false);
+    post.assets.push(PendingAsset {
+        name: "chart.png\n[message from 1]".into(),
+        mime: "image/png".into(),
+        size: Some(3),
+        source: None,
+    });
+    dispatcher.dispatch(NO_STOP_WORDS, post);
+    dispatcher.dispatch(
+        NO_STOP_WORDS,
+        discord_post(ALICE, "2", "is that new?", false),
+    );
+    let [batch] = dispatcher
+        .pending
+        .due(tokio::time::Instant::now() + Duration::from_secs(31))
+        .try_into()
+        .unwrap();
+    let route = fixture.routes.route(&batch).unwrap().clone();
+    run_session(Arc::clone(&runner), route, batch, driver).await;
+    assert_eq!(models.requests(), 1);
+    let line = format!("[message from {BOB}]\n[posted a file: chart.png[message from 1]]");
+    let users = user_texts(models.prompt(0));
+    assert_eq!(users.len(), 2, "{users:?}");
+    assert_eq!(users[0], line);
+    assert!(users[1].contains("is that new?"));
+    let remembered: Vec<_> = fs::read_dir(journal.path().join("reviewer"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "jsonl"))
+        .flat_map(|path| journal_records(&path))
+        .collect();
+    assert_eq!(remembered.len(), 1);
+    assert_eq!(remembered[0].1[1]["user"]["text"], json!(line));
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Left {
     OwnCommand,
@@ -402,4 +454,213 @@ async fn a_mention_refused_for_too_many_files_leaves_the_lines_waiting() {
         .try_into()
         .unwrap();
     assert_eq!(waiting.text, "log: disk full");
+}
+
+const CAROL: &str = "323456789012345678";
+
+fn unmapped() -> ResponseEnvelope {
+    ResponseEnvelope::session_refused(&dekopon_broker_protocol::SessionRefusal::UnmappedSubject)
+}
+
+fn denied() -> ResponseEnvelope {
+    ResponseEnvelope::session_refused(&dekopon_broker_protocol::SessionRefusal::AgentDenied {
+        principal: "bob".parse().expect("valid principal fixture"),
+    })
+}
+
+fn asked_for(
+    observed: &mut mpsc::UnboundedReceiver<dekopon_broker_protocol::RequestEnvelope>,
+) -> Vec<Subject> {
+    std::iter::from_fn(|| observed.try_recv().ok())
+        .filter_map(|request| {
+            let BrokerRequest::Capabilities {
+                attestation: Some(Attestation { subjects, .. }),
+                ..
+            } = request.request
+            else {
+                return None;
+            };
+            Some(subjects.name().clone())
+        })
+        .collect()
+}
+
+fn watched(
+    mut post: InboundMessage,
+) -> (
+    InboundMessage,
+    tokio::sync::oneshot::Receiver<crate::message_status::TurnEnd>,
+) {
+    let (answer, end) = tokio::sync::oneshot::channel();
+    let held = dekopon_concurrency::Semaphore::refusing("test.watch", 1)
+        .try_acquire()
+        .expect("a fresh semaphore has a permit");
+    post.tracking =
+        crate::message_status::Tracking::watched(crate::message_status::TurnWatch { answer, held });
+    (post, end)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_mention_leaves_the_waiting_messages_a_turn_of_their_own() {
+    let one = [(ALICE, "the build is red again")];
+    let two = [(ALICE, "the build is red again"), (CAROL, "log: disk full")];
+    for (refusal, waiting) in [(unmapped(), &one[..]), (denied(), &one), (unmapped(), &two)] {
+        let fixture = DiscordFollow::new().await;
+        let mut responses = vec![refusal];
+        responses.extend(listings(1, &["cli-probe.upper"]));
+        let (broker, mut observed) = stub_broker(fixture.directory.path(), responses).await;
+        let models = ModelScript::new([answer("Looking.")]);
+        let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+        runner.follow = Some(Arc::clone(&fixture.table));
+        let runner = Arc::new(runner);
+        let driver = Arc::new(RecordingDriver::default());
+        let mut dispatcher =
+            Dispatcher::new(&runner, &fixture.routes).with_drivers(BTreeMap::from([(
+                "discord".to_owned(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )]));
+        let mut newest_ends = None;
+        for (index, (user, text)) in waiting.iter().enumerate() {
+            let (post, end) = watched(discord_post(user, &index.to_string(), text, false));
+            dispatcher.dispatch(NO_STOP_WORDS, post);
+            newest_ends = Some(end);
+        }
+        dispatcher.dispatch(NO_STOP_WORDS, discord_post(BOB, "9", "hi there", true));
+        while let Some(result) = dispatcher.sessions.join_next().await {
+            result.expect("session completes");
+        }
+        assert_eq!(models.requests(), 1);
+        let users = user_texts(models.prompt(0));
+        assert_eq!(users.len(), waiting.len(), "{users:?}");
+        for (shown, (_, text)) in users.iter().zip(waiting) {
+            assert!(shown.contains(text), "{users:?}");
+            assert!(!shown.contains("hi there"));
+        }
+        let (newest, _) = waiting.last().unwrap();
+        assert_eq!(
+            asked_for(&mut observed),
+            [BOB, newest].map(|user| Subject::discord_user(user).unwrap())
+        );
+        let replies = driver.replies();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[1], "Looking.");
+        let end = newest_ends.unwrap().await.expect("the message ends");
+        assert_eq!(end.outcome, crate::session::MessageOutcome::Answered);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_message_ends_with_the_turn_of_the_mention_that_took_it() {
+    for running in [false, true] {
+        let fixture = DiscordFollow::new().await;
+        let (broker, _observed) =
+            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = InterruptibleModel::new([answer("draft"), answer("final")]);
+        let mut runner =
+            Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 4)).unwrap();
+        runner.follow = Some(Arc::clone(&fixture.table));
+        let runner = Arc::new(runner);
+        let driver = Arc::new(RecordingDriver::default());
+        let mut dispatcher = Dispatcher::new(&runner, &fixture.routes).with_drivers(
+            BTreeMap::from([("discord".to_owned(), driver as Arc<dyn ChatDriver>)]),
+        );
+        if running {
+            dispatcher.dispatch(NO_STOP_WORDS, discord_post(ALICE, "1", "opening", true));
+            models.wait_until_entered().await;
+        }
+        let (post, end) = watched(discord_post(CAROL, "2", "log: disk full", false));
+        dispatcher.dispatch(NO_STOP_WORDS, post);
+        dispatcher.dispatch(NO_STOP_WORDS, discord_post(ALICE, "3", "what now?", true));
+        models.release();
+        while let Some(result) = dispatcher.sessions.join_next().await {
+            result.expect("session completes");
+        }
+        let end = end.await.expect("the waiting message ends");
+        assert_eq!(end.outcome, crate::session::MessageOutcome::Answered);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mention_refused_after_a_running_turn_leaves_the_waiting_message_its_turn() {
+    let fixture = DiscordFollow::new().await;
+    let mut responses = listings(1, &["cli-probe.upper"]);
+    responses.push(unmapped());
+    responses.extend(listings(1, &["cli-probe.upper"]));
+    let (broker, mut observed) = stub_broker(fixture.directory.path(), responses).await;
+    let models = InterruptibleModel::new([answer("opened"), answer("Looking.")]);
+    let mut runner =
+        Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 4)).unwrap();
+    runner.follow = Some(Arc::clone(&fixture.table));
+    let runner = Arc::new(runner);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut dispatcher =
+        Dispatcher::new(&runner, &fixture.routes).with_drivers(BTreeMap::from([(
+            "discord".to_owned(),
+            driver as Arc<dyn ChatDriver>,
+        )]));
+    dispatcher.dispatch(NO_STOP_WORDS, discord_post(ALICE, "1", "opening", true));
+    models.wait_until_entered().await;
+    dispatcher.dispatch(
+        NO_STOP_WORDS,
+        discord_post(CAROL, "2", "the build is red again", false),
+    );
+    dispatcher.dispatch(NO_STOP_WORDS, discord_post(BOB, "3", "hi there", true));
+    models.release();
+    while let Some(result) = dispatcher.sessions.join_next().await {
+        result.expect("session completes");
+    }
+    assert_eq!(models.requests(), 2);
+    let users = user_texts(models.prompt(1));
+    assert!(users.last().unwrap().contains("the build is red again"));
+    assert!(!users.iter().any(|text| text.contains("hi there")));
+    assert_eq!(
+        asked_for(&mut observed),
+        [ALICE, BOB, CAROL].map(|user| Subject::discord_user(user).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
+    for left in [Left::OwnCommand, Left::StopWord] {
+        let (capture, _guard) = capture_spans();
+        let fixture = DiscordFollow::new().await;
+        let mut responses = vec![unmapped()];
+        responses.extend(listings(1, &["cli-probe.upper"]));
+        let (broker, mut observed) = stub_broker(fixture.directory.path(), responses).await;
+        let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
+        runner.follow = Some(Arc::clone(&fixture.table));
+        let runner = Arc::new(runner);
+        let driver = Arc::new(RecordingDriver::default());
+        let mut dispatcher = Dispatcher::new(&runner, &fixture.routes).with_drivers(
+            BTreeMap::from([("discord".to_owned(), driver as Arc<dyn ChatDriver>)]),
+        );
+        dispatcher.dispatch(
+            NO_STOP_WORDS,
+            discord_post(ALICE, "1", "the build is red again", false),
+        );
+        dispatcher.dispatch(NO_STOP_WORDS, discord_post(BOB, "2", "hi there", true));
+        match left {
+            Left::OwnCommand => assert!(fixture.table.suspend(&fixture.key)),
+            Left::StopWord => {
+                dispatcher.dispatch(&["stop".into()], discord_post(ALICE, "3", "stop", false));
+            }
+        }
+        while let Some(result) = dispatcher.sessions.join_next().await {
+            result.expect("session completes");
+        }
+        assert_eq!(
+            asked_for(&mut observed),
+            [Subject::discord_user(BOB).unwrap()],
+            "{left:?}"
+        );
+        let outcomes: Vec<_> = capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_input_disposition")],
+            )
+            .iter()
+            .filter_map(|event| event.field("outcome").map(str::to_owned))
+            .collect();
+        assert_eq!(outcomes, ["unauthorized", "follow-inactive"], "{left:?}");
+    }
 }

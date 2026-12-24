@@ -57,8 +57,12 @@ impl Budget {
         if let Some(refusal) = self.explain(now, estimate) {
             return Err(refusal);
         }
+        Ok(self.reserve_past_limit(estimate))
+    }
+
+    pub fn reserve_past_limit(&mut self, estimate: Tokens) -> Reservation {
         self.reserved = self.reserved.saturating_add(estimate);
-        Ok(Reservation { tokens: estimate })
+        Reservation { tokens: estimate }
     }
 
     pub fn reserve_up_to(&mut self, now: UnixMillis, want: Tokens) -> Result<Reservation, Refusal> {

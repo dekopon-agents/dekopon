@@ -35,6 +35,23 @@ fn credit(capacity: u64, refill: u64, initial: u64) -> MeterSpec {
     }
 }
 
+fn call(agent: &str, model: &str) -> Call {
+    Call {
+        agent: agent.parse().unwrap(),
+        model: model.to_owned(),
+        backend: "openai-compatible",
+        via: Via::Agent,
+        effort: None,
+    }
+}
+
+fn estimate(tokens: u64) -> Estimate {
+    Estimate {
+        input: Tokens(tokens - tokens / 10),
+        output_reserve: Tokens(tokens / 10),
+    }
+}
+
 struct Gateway {
     metering: Arc<Metering>,
     acquired: Acquired,
@@ -110,19 +127,12 @@ impl Gateway {
     }
 
     fn admit_as(&self, agent: &str, model: &str, tokens: u64) -> Result<Admission, NotAdmitted> {
-        self.metering.admit(
-            Call {
-                agent: agent.parse().unwrap(),
-                model: model.to_owned(),
-                backend: "openai-compatible",
-                via: Via::Agent,
-                effort: None,
-            },
-            Estimate {
-                input: Tokens(tokens - tokens / 10),
-                output_reserve: Tokens(tokens / 10),
-            },
-        )
+        self.metering.admit(call(agent, model), estimate(tokens))
+    }
+
+    fn admit_past_limit(&self, tokens: u64) -> Result<Admission, NotAdmitted> {
+        self.metering
+            .admit_past_limit(call("reviewer", "local"), estimate(tokens))
     }
 
     fn spend(&self, tokens: u64) {
@@ -336,6 +346,36 @@ fn an_admission_that_cannot_be_written_keeps_the_old_rows_and_what_they_carry_to
     let left = pod.killed();
     drop(gateway);
     assert_eq!(left.start().used(), [800]);
+}
+
+#[test]
+fn a_call_past_the_limit_is_still_charged_after_a_restart() {
+    let pod = Pod::new(&[rolling(1_000)]);
+    let gateway = pod.start();
+    gateway.spend(900);
+    gateway.refusal(600);
+    let open = gateway.admit_past_limit(600).unwrap();
+    assert_eq!(pod.killed().start().used(), [1_500]);
+    open.observe_usage(ModelUsage {
+        input_tokens: Some(300),
+        output_tokens: Some(0),
+        ..ModelUsage::default()
+    });
+    open.settle(Outcome::Succeeded);
+    drop(gateway);
+    assert_eq!(pod.start().used(), [1_200]);
+}
+
+#[test]
+fn a_call_past_the_limit_that_cannot_be_saved_is_refused() {
+    let pod = Pod::new(&[rolling(1_000)]);
+    let gateway = pod.start();
+    gateway.deny("INSERT");
+    assert_eq!(
+        gateway.admit_past_limit(600).err(),
+        Some(NotAdmitted::Unsaved(Unsaved))
+    );
+    assert_eq!(gateway.used(), [0]);
 }
 
 #[test]
