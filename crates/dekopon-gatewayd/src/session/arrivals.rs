@@ -117,7 +117,7 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         .as_secs();
     let text = bound_inbound(&format!(
         "[gateway: Slack added a link preview to {target}, +{seconds}s]\n{}",
-        Speaker::PreviewOf(by).render(&late.text)
+        Speaker::PreviewOf(by.clone()).render(&late.text)
     ));
     let registered =
         steers
@@ -137,6 +137,7 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         0,
     );
     steers.raw_texts.lock().push(TakenSteer::Person {
+        by,
         room_text: None,
         text: late.text,
         arrived: registered.arrived,

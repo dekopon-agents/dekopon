@@ -146,7 +146,7 @@ fn asking_stops_even_a_nested_script_but_sibling_calls_finish_before_the_turn_en
             2
         );
         assert_eq!(
-            runtime.invoker.questions.take().unwrap().choices,
+            runtime.invoker.questions.take().unwrap().question.choices,
             ["Text", "JSON", "CSV", "XML"]
         );
     }
@@ -277,7 +277,7 @@ fn a_second_question_cannot_replace_the_first() {
     assert_eq!(duplicate.exit_code, dekopon_process::ExitCode::SYNTAX);
     assert!(duplicate.output.contains("a question is already pending"));
     assert_eq!(
-        runtime.invoker.questions.take().unwrap().choices,
+        runtime.invoker.questions.take().unwrap().question.choices,
         ["November", "December so far"]
     );
 }

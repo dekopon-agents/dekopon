@@ -67,6 +67,10 @@ pub use crate::progress::{
     MAX_COMMAND_LINE_CHARS, ProgressEvent, ProgressNote, ProgressSink, SessionOutcome, StepOutcome,
     ToolOutcome,
 };
+pub use crate::progress::{
+    BudgetLimit, CancelSource, CancelVia, CommandWord, FailureClass, ProgressEvent, ProgressNote,
+    ProgressSink, SessionOutcome, StepCommand, StepOutcome, ToolOutcome,
+};
 
 pub struct ShellRuntime<I> {
     pub invoker: I,
@@ -389,6 +393,8 @@ pub struct BrokerLeg {
     reported: AtomicU32,
     calls: CallBudget,
     jobs: Option<Arc<dyn JobControl>>,
+    wakes: Option<Arc<dyn wake::WakeRegistrar>>,
+    questions: Option<Arc<dekopon_shell::Questions>>,
     grants: Option<Arc<grant::SessionGrants>>,
     watch: Option<Arc<dyn CallWatch>>,
 }
@@ -443,6 +449,8 @@ impl BrokerLeg {
             reported: AtomicU32::new(0),
             calls: CallBudget::new(0),
             jobs: None,
+            wakes: None,
+            questions: None,
             grants: None,
             watch: None,
         })
@@ -505,6 +513,17 @@ impl BrokerLeg {
     #[must_use]
     pub fn with_job_control(mut self, jobs: Arc<dyn JobControl>) -> Self {
         self.jobs = Some(jobs);
+        self
+    }
+
+    #[must_use]
+    pub fn with_chat_actions(
+        mut self,
+        wakes: Option<Arc<dyn wake::WakeRegistrar>>,
+        questions: Option<Arc<dekopon_shell::Questions>>,
+    ) -> Self {
+        self.wakes = wakes;
+        self.questions = questions;
         self
     }
 
@@ -854,6 +873,14 @@ impl CapabilityInvoker for BrokerLeg {
 
     fn job_control(&self) -> Option<&dyn JobControl> {
         self.jobs.as_deref()
+    }
+
+    fn wakes(&self) -> Option<&dyn wake::WakeRegistrar> {
+        self.wakes.as_deref()
+    }
+
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.questions.as_deref()
     }
 }
 
@@ -2869,6 +2896,8 @@ mod tests {
                 reported: AtomicU32::new(0),
                 calls: dekopon_process::CallBudget::new(0),
                 jobs: None,
+                wakes: None,
+                questions: None,
                 grants: None,
                 watch: None,
             }

@@ -11,19 +11,22 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dekopon_broker_protocol::{
-    ChatTransportKind, ConversationKind,
+    ChatTransportKind, Conversation, ConversationKind,
     gateway_control::{
         MAX_SETTINGS_BODY_BYTES, Refusal, RequestBody, SETTINGS_PATCH_OPERATION,
         SETTINGS_READ_OPERATION, Scope,
     },
 };
 use dekopon_concurrency::offload;
-use dekopon_core::{PrincipalId, strict_json};
+use dekopon_core::strict_json;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    progress::{TemplateView, takes_template},
-    settings::{Defaults, Patch, PatchError, Reply, TemplateChange, View},
+    progress::{ProgressDetail, ProgressShown, TemplateView, takes_template},
+    routes::BoundRoute,
+    settings::{
+        Defaults, Overrides, Owner, Patch, PatchError, Reply, RoomProgress, TemplateChange,
+    },
     store::{DurableStore, SettingsWriteError, StoreFailed},
 };
 
@@ -31,20 +34,51 @@ use super::{Control, Refused, clock, refuse, text, verify};
 
 struct Target {
     conversation: String,
+    progress: ProgressShown,
     saved: Saved,
 }
 
 enum Saved {
     Owned(Owned),
     NoStore,
-    OutsideDirectMessage,
+    OutsideSlack,
 }
 
 struct Owned {
     store: Arc<DurableStore>,
-    principal: PrincipalId,
+    owner: Owner,
     agent: dekopon_core::AgentId,
-    defaults: Defaults,
+    terms: Terms,
+}
+
+enum Terms {
+    Person(Defaults),
+    Room {
+        default: ProgressDetail,
+        applies_to: &'static str,
+    },
+}
+
+impl Terms {
+    fn reply(self, overrides: Overrides) -> Reply {
+        match self {
+            Self::Person(defaults) => Reply {
+                saved: Some(overrides.view(defaults)),
+                ..Reply::default()
+            },
+            Self::Room {
+                default,
+                applies_to,
+            } => Reply {
+                progress_detail: Some(RoomProgress::new(
+                    overrides.progress_detail(),
+                    default,
+                    applies_to,
+                )),
+                ..Reply::default()
+            },
+        }
+    }
 }
 
 fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
@@ -65,44 +99,69 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
         .filter(|(_, route)| route.agent == scope.agent)
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     let conversation = route.session_key(&scope.conversation);
-    if scope.transport_kind != ChatTransportKind::Slack
-        || scope.conversation.kind != ConversationKind::DirectMessage
-    {
-        return Ok(Target {
-            conversation,
-            saved: Saved::OutsideDirectMessage,
+    let progress = route
+        .indicators
+        .get(&scope.conversation.kind)
+        .map_or(ProgressShown::Nothing, |liveness| {
+            ProgressShown::of(&liveness.settings)
         });
-    }
-    let Some(store) = state.stores.durable.clone() else {
-        return Ok(Target {
-            conversation,
-            saved: Saved::NoStore,
-        });
+    let unsaved = |saved| Target {
+        conversation: conversation.clone(),
+        progress,
+        saved,
     };
-    let allowed_thread_models: Vec<_> = if scope.conversation.thread.is_some() {
+    if scope.transport_kind != ChatTransportKind::Slack {
+        return Ok(unsaved(Saved::OutsideSlack));
+    }
+    let (Some(store), Some(owner)) = (
+        state.stores.durable.clone(),
+        Owner::of(
+            scope.transport.as_str(),
+            &scope.conversation,
+            Some(&scope.principal),
+        ),
+    ) else {
+        return Ok(unsaved(Saved::NoStore));
+    };
+    let terms = match scope.conversation.kind {
+        ConversationKind::DirectMessage => Terms::Person(defaults(route, &scope.conversation)),
+        ConversationKind::GroupDirectMessage => Terms::Room {
+            default: route.progress_detail,
+            applies_to: "for everyone in this group",
+        },
+        ConversationKind::Channel | ConversationKind::Thread => Terms::Room {
+            default: route.progress_detail,
+            applies_to: "for everyone in this channel",
+        },
+    };
+    Ok(Target {
+        conversation,
+        progress,
+        saved: Saved::Owned(Owned {
+            store,
+            owner,
+            agent: scope.agent,
+            terms,
+        }),
+    })
+}
+
+fn defaults(route: &BoundRoute, conversation: &Conversation) -> Defaults {
+    let allowed_thread_models: Vec<_> = if conversation.thread.is_some() {
         route.thread_models.keys().cloned().collect()
     } else {
         Vec::new()
     };
-    Ok(Target {
-        conversation,
-        saved: Saved::Owned(Owned {
-            store,
-            principal: scope.principal,
-            agent: scope.agent,
-            defaults: Defaults {
-                thread_model: (!allowed_thread_models.is_empty())
-                    .then(|| route.model.name().to_owned()),
-                allowed_thread_models,
-                progress_detail: route.progress_detail,
-                has_authored_prompt: route
-                    .instructions
-                    .as_ref()
-                    .is_some_and(|text| !text.is_empty()),
-                private_prompt_overrides: route.private_prompt_overrides,
-            },
-        }),
-    })
+    Defaults {
+        thread_model: (!allowed_thread_models.is_empty()).then(|| route.model.name().to_owned()),
+        allowed_thread_models,
+        progress_detail: route.progress_detail,
+        has_authored_prompt: route
+            .instructions
+            .as_ref()
+            .is_some_and(|text| !text.is_empty()),
+        private_prompt_overrides: route.private_prompt_overrides,
+    }
 }
 
 pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
@@ -124,14 +183,14 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
         Err(refusal) => return refusal,
     };
     let template = TemplateView::new(state.stores.templates.get(&target.conversation)).explained();
-    let saved = match target.saved {
+    let reply = match target.saved {
         Saved::Owned(Owned {
             store,
-            principal,
+            owner,
             agent,
-            defaults,
-        }) => match offload(move || store.settings(&principal, &agent)).await {
-            Ok(Ok(overrides)) => Some(overrides.view(defaults)),
+            terms,
+        }) => match offload(move || store.settings(owner, &agent)).await {
+            Ok(Ok(overrides)) => terms.reply(overrides),
             Ok(Err(StoreFailed)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             Err(error) => {
                 dekopon_core::warn_event!(
@@ -141,11 +200,11 @@ pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Bod
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         },
-        Saved::NoStore | Saved::OutsideDirectMessage => None,
+        Saved::NoStore | Saved::OutsideSlack => Reply::default(),
     };
     Json(Reply {
-        saved,
         footer_template: Some(template),
+        ..reply
     })
     .into_response()
 }
@@ -236,15 +295,16 @@ pub(super) async fn patch(
         Err(error) => return invalid(&error),
     };
     let preview = patch.preview;
+    let note = patch.note(target.progress);
     let change = match patch.take_template() {
         Ok(change) => change,
         Err(error) => return invalid(&error),
     };
-    let saved = if change.is_some() && !patch.touches_saved() {
-        None
+    let reply = if change.is_some() && !patch.touches_saved() {
+        Reply::default()
     } else {
         match save(target.saved, patch).await {
-            Ok(view) => Some(view),
+            Ok(reply) => reply,
             Err(refusal) => return refusal,
         }
     };
@@ -266,43 +326,59 @@ pub(super) async fn patch(
         }
     });
     Json(Reply {
-        saved,
+        note,
         footer_template,
+        ..reply
     })
     .into_response()
 }
 
-async fn save(saved: Saved, patch: Patch) -> Result<View, Response> {
+async fn save(saved: Saved, patch: Patch) -> Result<Reply, Response> {
     let Owned {
         store,
-        principal,
+        owner,
         agent,
-        defaults,
+        terms,
     } = match saved {
         Saved::Owned(owned) => owned,
         Saved::NoStore => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
-        Saved::OutsideDirectMessage => {
+        Saved::OutsideSlack => {
             return Err(text(
                 StatusCode::FORBIDDEN,
-                "outside a Slack direct message you can only set or reset footerTemplate"
-                    .to_owned(),
+                "outside Slack you can only set or reset footerTemplate".to_owned(),
             ));
         }
     };
-    if !defaults.private_prompt_overrides && patch.touches_prompt() {
-        return Err(text(
-            StatusCode::CONFLICT,
-            "the operator has not enabled promptInstructions here".to_owned(),
-        ));
+    match &terms {
+        Terms::Person(defaults) => {
+            if !defaults.private_prompt_overrides && patch.touches_prompt() {
+                return Err(text(
+                    StatusCode::CONFLICT,
+                    "the operator has not enabled promptInstructions here".to_owned(),
+                ));
+            }
+            if !patch.thread_model_allowed(&defaults.allowed_thread_models) {
+                return Err(text(
+                    StatusCode::CONFLICT,
+                    "threadModel must be one of defaults.allowedThreadModels".to_owned(),
+                ));
+            }
+        }
+        Terms::Room { .. } => {
+            let personal = patch.personal();
+            if !personal.is_empty() {
+                return Err(text(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "personal, so set only in a Slack direct message with the agent: {}. Nothing was saved. Here you can set or reset progressDetail and footerTemplate",
+                        personal.join(", ")
+                    ),
+                ));
+            }
+        }
     }
-    if !patch.thread_model_allowed(&defaults.allowed_thread_models) {
-        return Err(text(
-            StatusCode::CONFLICT,
-            "threadModel must be one of defaults.allowedThreadModels".to_owned(),
-        ));
-    }
-    match offload(move || store.patch_settings(&principal, &agent, patch)).await {
-        Ok(Ok(overrides)) => Ok(overrides.view(defaults)),
+    match offload(move || store.patch_settings(owner, &agent, patch)).await {
+        Ok(Ok(overrides)) => Ok(terms.reply(overrides)),
         Ok(Err(SettingsWriteError::Patch(error @ PatchError::SetAndReset(_)))) => {
             Err(invalid(&error))
         }
@@ -321,6 +397,9 @@ async fn save(saved: Saved, patch: Patch) -> Result<View, Response> {
 
 #[cfg(test)]
 mod footer_template;
+
+#[cfg(test)]
+mod progress_detail;
 
 #[cfg(test)]
 mod tests;
