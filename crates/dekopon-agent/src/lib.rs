@@ -2323,7 +2323,6 @@ mod tests {
             BrokerClient, BrokerRequest, DescriptorStream, ERROR_UNAUTHENTICATED, FrameLimits,
             InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
         };
-        use dekopon_capability::DecisionReference;
         use dekopon_core::{AgentId, ProviderFailureDetail, SecretDrn, SecretUseProposal, Subject};
         use dekopon_process::CancelSignal;
         use dekopon_process::ExitCode;
@@ -2359,16 +2358,10 @@ mod tests {
         fn result(outcome: InvocationOutcome, error: Option<&str>) -> InvocationResult {
             InvocationResult {
                 invocation: "invoke-stub".parse().expect("valid invocation fixture"),
-                decision: DecisionReference {
-                    decision_id: "decision-stub".to_owned(),
-                    authorized_by: "broker-stub".parse().expect("valid principal fixture"),
-                    policy_digest: "a".repeat(64),
-                },
                 outcome,
                 exit_status: None,
                 error: error.map(str::to_owned),
                 detail: None,
-                evidence: Vec::new(),
                 usage: None,
             }
         }
@@ -3363,9 +3356,6 @@ mod tests {
                     | BrokerRequest::SpoolOutput { .. }
                     | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::UpcallResult { .. }
-                    | BrokerRequest::PrepareGeneration { .. }
-                    | BrokerRequest::CommitGeneration { .. }
-                    | BrokerRequest::AbortGeneration { .. }
                     | BrokerRequest::ObserveGeneration) => {
                         panic!("unexpected request {other:?}")
                     }

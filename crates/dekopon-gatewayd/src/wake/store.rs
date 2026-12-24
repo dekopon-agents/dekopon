@@ -9,7 +9,7 @@ use std::{
 use dekopon_agent::wake::{WakeId, WakeRefusal, WakeSummary, WatchSummary};
 use dekopon_core::github::{GithubEvent, GithubEventName, GithubThread};
 use dekopon_core::{AgentId, AttestedSubject, Subject};
-use dekopon_process::JobId;
+use dekopon_process::{CancelHandle, CancelSignal, JobId};
 use dekopon_shell::{CapabilityInvoker, Interpreter};
 
 use super::{
@@ -460,6 +460,7 @@ pub(crate) struct Tick {
     id: WakeId,
     anchor: Anchor,
     probe: Probe,
+    due: SystemTime,
 }
 
 pub(crate) enum Resolved {
@@ -475,6 +476,7 @@ impl Tick {
             id,
             anchor,
             probe: Probe::scripted_for_test("echo"),
+            due: UNIX_EPOCH,
         }
     }
 
@@ -488,6 +490,10 @@ impl Tick {
 
     pub(crate) fn run(&self, leg: &dyn CapabilityInvoker, shell: &Interpreter) -> Verdict {
         self.probe.tick(leg, shell)
+    }
+
+    pub(crate) const fn due(&self) -> SystemTime {
+        self.due
     }
 
     pub(crate) fn resolve(
@@ -678,6 +684,8 @@ pub(crate) struct WakeStore {
     durable: Option<Arc<DurableStore>>,
     bounds: WakeBounds,
     state: Mutex<State>,
+    stop: CancelHandle,
+    stopping: CancelSignal,
     me: Weak<Self>,
     #[cfg(test)]
     pub(crate) on_take_due: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -734,6 +742,7 @@ impl WakeStore {
                 offer: Offer::InFlight,
             })
             .collect();
+        let (stop, stopping) = CancelSignal::pair();
         let store = Arc::new_cyclic(|me| Self {
             durable: durable.cloned(),
             bounds,
@@ -745,6 +754,8 @@ impl WakeStore {
                     next_id,
                 },
             ),
+            stop,
+            stopping,
             me: Weak::clone(me),
             #[cfg(test)]
             on_take_due: Default::default(),
@@ -768,6 +779,14 @@ impl WakeStore {
             }
         };
         (store, replay)
+    }
+
+    pub(crate) fn stop_checks(&self) {
+        self.stop.cancel();
+    }
+
+    pub(crate) const fn stopping(&self) -> &CancelSignal {
+        &self.stopping
     }
 
     fn issue(&self, wake: &Wake) -> Option<Delivery> {
@@ -1301,6 +1320,7 @@ impl WakeStore {
                     if wake.next_at > now {
                         return true;
                     }
+                    let due = wake.next_at;
                     match &wake.kind {
                         WakeKind::Subscription { .. } => false,
                         WakeKind::Repeat(repeat) => {
@@ -1314,6 +1334,7 @@ impl WakeStore {
                                         prev: check.prev.clone(),
                                         purpose: WatchPurpose::Ordinary,
                                     },
+                                    due,
                                 });
                             } else {
                                 fired.push(wake.fire("fired", None));
@@ -1337,6 +1358,7 @@ impl WakeStore {
                                 id: wake.id,
                                 anchor: wake.anchor.clone(),
                                 probe: probe.clone(),
+                                due,
                             });
                             true
                         }
@@ -1369,7 +1391,7 @@ impl WakeStore {
         })
     }
 
-    pub(crate) fn put_back(&self, id: WakeId, now: SystemTime) -> Result<(), StoreFailed> {
+    pub(crate) fn put_back(&self, id: WakeId, at: SystemTime) -> Result<(), StoreFailed> {
         self.mutate(
             |_| WakeOperation::Expired,
             |wakes| {
@@ -1377,7 +1399,7 @@ impl WakeStore {
                     .iter_mut()
                     .find(|wake| wake.id == id && wake.pending.is_none())
                 {
-                    wake.next_at = now + self.reoffer_after();
+                    wake.next_at = at;
                 }
             },
         )
@@ -1430,7 +1452,7 @@ impl WakeStore {
         }
     }
 
-    fn reoffer_after(&self) -> Duration {
+    pub(crate) fn reoffer_after(&self) -> Duration {
         #[cfg(test)]
         if let Some(delay) = self.reoffer_after.get() {
             return *delay;
@@ -1439,6 +1461,10 @@ impl WakeStore {
     }
 
     pub(super) fn reoffer(&self, delivered: Delivered, now: SystemTime) {
+        // The next start offers the row, and a check stuck on its commit would hold this lock past the deadline.
+        if self.stopping.is_cancelled() {
+            return;
+        }
         let at = Offer::At(now + self.reoffer_after());
         let mut state = self.state.lock();
         match delivered {

@@ -14,7 +14,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_core::{AgentId, AttestedSubject, Subject, SubjectKind, TransportId};
 use dekopon_process::Limits as ShellLimits;
-use dekopon_process::{ExitCode, TreeContext};
+use dekopon_process::{CancelSignal, ExitCode, TreeContext};
 use dekopon_shell::{CapabilityInvoker, HostActionAnswer, Interpreter, ProbeRun, ScriptOutcome};
 
 use crate::{
@@ -424,6 +424,7 @@ impl Anchor {
         &self,
         broker: &ResolvedBroker,
         runtime: &tokio::runtime::Handle,
+        stopping: &CancelSignal,
     ) -> Result<BrokerLeg, ProbeLegError> {
         let client = broker.leg_client().map_err(|error| {
             dekopon_core::warn_event!(
@@ -434,7 +435,15 @@ impl Anchor {
             ProbeLegError::Unavailable
         })?;
         runtime
-            .block_on(BrokerLeg::connect(client, Some(self.claim(Trigger::Probe))))
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => None,
+                    leg = BrokerLeg::connect(client, Some(self.claim(Trigger::Probe))) => Some(leg),
+                }
+            })
+            .ok_or(ProbeLegError::Unavailable)?
+            .map(|leg| leg.with_cancel_signal(stopping.clone()))
             .map_err(|error| {
                 dekopon_core::warn_event!(
                     event: "gateway_wake_probe_unavailable",
@@ -667,7 +676,7 @@ impl SessionWakes {
         tree: &TreeContext,
     ) -> Result<Probe, WakeRefusal> {
         let mut leg = anchor
-            .probe_leg(&self.broker, &self.runtime)
+            .probe_leg(&self.broker, &self.runtime, &CancelSignal::never())
             .map_err(|error| match error {
                 ProbeLegError::Refused | ProbeLegError::Unavailable => WakeRefusal::Unavailable,
             })?
@@ -877,8 +886,8 @@ pub(crate) fn record_skipped_tick(wake: WakeId, reason: &'static str, cause: &st
     );
 }
 
-pub(crate) fn skipped_tick(store: &WakeStore, wake: WakeId) -> TickEnd {
-    let result = match store.put_back(wake, SystemTime::now()) {
+pub(crate) fn skipped_tick(store: &WakeStore, wake: WakeId, again: SystemTime) -> TickEnd {
+    let result = match store.put_back(wake, again) {
         Ok(()) => TickResult::Skipped,
         Err(crate::store::StoreFailed) => TickResult::Gone,
     };
@@ -900,32 +909,39 @@ pub(crate) fn run_tick(
     };
     let unauthorized = "[gateway: this watch is no longer authorized]";
     let verdict = match shell {
-        None => refused("[gateway: no route answers this chat as its scheduled agent]"),
-        Some(shell) => match tick.anchor().probe_leg(broker, runtime) {
+        None => Ok(refused(
+            "[gateway: no route answers this chat as its scheduled agent]",
+        )),
+        Some(shell) => match tick.anchor().probe_leg(broker, runtime, store.stopping()) {
             Ok(mut leg) => {
                 if let Some(jobs) = job_control {
                     leg = leg.with_job_control(Arc::new(jobs));
                 }
                 let authorization = "gateway-actions.check-watch";
                 match shell.authorize_host_action(&leg, authorization, serde_json::json!({})) {
-                    HostActionAnswer::Allowed => tick.run(&leg, &shell),
-                    HostActionAnswer::Denied => refused(unauthorized),
-                    HostActionAnswer::Unanswered { cause } => {
-                        record_skipped_tick(wake, "unanswered", &cause);
-                        return skipped_tick(store, wake);
-                    }
+                    HostActionAnswer::Allowed => Ok(tick.run(&leg, &shell)),
+                    HostActionAnswer::Denied => Ok(refused(unauthorized)),
+                    HostActionAnswer::Unanswered { cause } => Err(("unanswered", cause)),
                 }
             }
-            Err(ProbeLegError::Refused) => refused(unauthorized),
-            Err(ProbeLegError::Unavailable) => {
-                record_skipped_tick(
-                    wake,
-                    "broker-unavailable",
-                    "the broker could not be reached",
-                );
-                return skipped_tick(store, wake);
-            }
+            Err(ProbeLegError::Refused) => Ok(refused(unauthorized)),
+            Err(ProbeLegError::Unavailable) => Err((
+                "broker-unavailable",
+                "the broker could not be reached".to_owned(),
+            )),
         },
+    };
+    // A cut script can still exit 0 or 1, so no verdict is trusted once the gateway is stopping.
+    if store.stopping().is_cancelled() {
+        record_skipped_tick(wake, "stopping", "the gateway is stopping");
+        return skipped_tick(store, wake, tick.due());
+    }
+    let verdict = match verdict {
+        Ok(verdict) => verdict,
+        Err((reason, cause)) => {
+            record_skipped_tick(wake, reason, &cause);
+            return skipped_tick(store, wake, SystemTime::now() + store.reoffer_after());
+        }
     };
     let failed = match verdict {
         Verdict::Failed { .. } => true,
@@ -948,18 +964,23 @@ pub(crate) fn run_tick(
     TickEnd { wake, result }
 }
 
-pub(crate) fn digest_reply(text: &str) -> String {
+pub(crate) fn digest_reply(text: &str, limit: Option<&str>) -> String {
     const MAXIMUM: usize = 1_900;
     const MARKER: &str = "\n[truncated]";
+    if let Some(line) = limit {
+        let room = MAXIMUM.saturating_sub(line.len() + "\n\n".len());
+        return dekopon_agent::prompt::line_under(&digest_text(text, room, MARKER), line);
+    }
+    digest_text(text, MAXIMUM, MARKER)
+}
+
+fn digest_text(text: &str, maximum: usize, marker: &str) -> String {
     let escaped = text.replace('<', "&lt;").replace('>', "&gt;");
-    if escaped.len() <= MAXIMUM {
+    if escaped.len() <= maximum {
         return escaped;
     }
-    let mut end = MAXIMUM - MARKER.len();
-    while !escaped.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{MARKER}", &escaped[..end])
+    let end = escaped.floor_char_boundary(maximum.saturating_sub(marker.len()));
+    format!("{}{marker}", &escaped[..end])
 }
 
 pub(crate) fn reminder_text(note: &str, reason: &str) -> String {

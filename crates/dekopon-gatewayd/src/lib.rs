@@ -505,7 +505,6 @@ where
         .await;
     readers.abort_all();
     owned_tasks.shutdown().await;
-    thread_owner.shutdown().await;
     configured.drain_credentials().await;
     assets.shutdown().await;
     while let Some(result) = readers.join_next().await {
@@ -1355,7 +1354,8 @@ async fn put_back_tick(
     store: Arc<wake::WakeStore>,
     wake: dekopon_agent::wake::WakeId,
 ) -> wake::TickEnd {
-    match offload(move || wake::skipped_tick(&store, wake)).await {
+    let again = SystemTime::now() + store.reoffer_after();
+    match offload(move || wake::skipped_tick(&store, wake, again)).await {
         Ok(end) => end,
         Err(error) => {
             dekopon_core::error_event!(

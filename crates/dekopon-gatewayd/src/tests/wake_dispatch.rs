@@ -21,18 +21,39 @@ impl Serving {
         store: Arc<WakeStore>,
         replay: Replay,
     ) -> Self {
-        let mut input = document(directory);
-        input["routes"][0]["steering"] = json!("queue");
-        input["transports"][0]["indicators"] = json!({"templates": {"stopped": HALTED}});
         let (broker, _requests) = host_action_responses(
             directory,
             listings(4, &["cli-probe.upper"]),
             FIXTURE_WAKE_ACTIONS,
         )
         .await;
+        Self::start_on(broker, directory, models, driver, (store, replay)).await
+    }
+
+    async fn start_on(
+        broker: ResolvedBroker,
+        directory: &Path,
+        models: Arc<dyn ModelFactory>,
+        driver: Arc<dyn ChatDriver>,
+        wakes: (Arc<WakeStore>, Replay),
+    ) -> Self {
+        let asked = std::future::pending();
+        Self::start_until(broker, directory, (models, driver), wakes, asked).await
+    }
+
+    async fn start_until(
+        broker: ResolvedBroker,
+        directory: &Path,
+        (models, driver): (Arc<dyn ModelFactory>, Arc<dyn ChatDriver>),
+        (store, replay): (Arc<WakeStore>, Replay),
+        asked: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        let mut input = document(directory);
+        input["routes"][0]["steering"] = json!("queue");
+        input["transports"][0]["indicators"] = json!({"templates": {"stopped": HALTED}});
         let mut runner = Arc::into_inner(runner_with(broker, models, 4)).unwrap();
         runner.wakes = Some(store);
-        Self::serve(directory, &input, Arc::new(runner), driver, replay).await
+        Self::serve(directory, &input, Arc::new(runner), driver, (replay, asked)).await
     }
 
     async fn serve(
@@ -40,7 +61,7 @@ impl Serving {
         input: &Value,
         runner: Arc<SessionRunner>,
         driver: Arc<dyn ChatDriver>,
-        replay: Replay,
+        (replay, asked): (Replay, impl Future<Output = ()> + Send + 'static),
     ) -> Self {
         let config = resolved(directory, input).await;
         let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
@@ -57,7 +78,12 @@ impl Serving {
         let (shutdown, stopped) = oneshot::channel::<oneshot::Sender<()>>();
         let task = tokio::spawn(gateway.serve(
             receiver,
-            async { stopped.await.unwrap().send(()).unwrap() },
+            async {
+                tokio::select! {
+                    starting = stopped => starting.unwrap().send(()).unwrap(),
+                    () = asked => {}
+                }
+            },
             GRACE,
             crate::collection::Collector::new(&[], 4),
         ));
@@ -440,6 +466,263 @@ async fn a_durable_wake_and_an_interrupted_job_held_through_shutdown_replay_and_
     }
 }
 
+const HELD_CHECK: &str = "probe upper --text ready";
+
+fn due_watch(acquired: &Acquired, script: &str) -> (Arc<WakeStore>, Replay, SystemTime) {
+    let (store, replay) = WakeStore::restored(
+        Some(&acquired.store),
+        Vec::new(),
+        None,
+        Vec::new(),
+        WakeBounds {
+            watch_probe_max_runtime: Duration::from_secs(600),
+            ..bounds()
+        },
+    );
+    watch_due(&store, script);
+    let due = store.next_at().unwrap();
+    (store, replay, due)
+}
+
+fn watch_due(store: &WakeStore, script: &str) {
+    store
+        .register(
+            anchor(),
+            "tell them it is ready".to_owned(),
+            SystemTime::now() - Duration::from_secs(60),
+            Schedule::Watch {
+                probe: Probe::scripted_for_test(script),
+                every: Duration::from_secs(30),
+                until: Duration::from_secs(600),
+            },
+        )
+        .unwrap();
+}
+
+fn check_responses() -> Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)> {
+    vec![
+        plain_response(probe_listing()),
+        plain_response(upper_proposal("ready")),
+        plain_response(ResponseEnvelope::invocation(
+            record_success(),
+            vec![],
+            vec![],
+            vec![],
+        )),
+        plain_response(probe_listing()),
+    ]
+}
+
+async fn restart_delivers_once(path: &Path) {
+    let directory = temporary();
+    let (broker, _requests) = scripted_broker(
+        directory.path(),
+        check_responses(),
+        FIXTURE_WAKE_ACTIONS,
+        None,
+    )
+    .await;
+    let acquired = acquire(path);
+    let driver = Arc::new(RecordingDriver::default());
+    let models = ModelScript::new([answer("it is ready")]);
+    let serving = Serving::start_on(
+        broker,
+        directory.path(),
+        Arc::new(Arc::clone(&models)),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        restored(&acquired, SystemTime::now()),
+    )
+    .await;
+    wait_until(|| !driver.replies().is_empty()).await;
+    serving.stop().await;
+    assert_eq!(driver.replies(), ["it is ready"]);
+    assert_eq!(models.requests(), 1);
+    let (_, prompt) = models.prompt(0).pop().unwrap();
+    assert!(prompt.contains("wake 1 fired."), "{prompt}");
+    let (store, replay) = restored(&acquired, SystemTime::now());
+    assert!(replay.wakes.is_empty());
+    assert!(store.next_at().is_none());
+}
+
+#[tokio::test]
+async fn a_check_cut_by_shutdown_keeps_its_watch_due_and_fires_once_after_the_restart() {
+    for held_at_connect in [true, false] {
+        let directory = temporary();
+        let path = directory.path().join("state.sqlite");
+        let held = Arc::new(HeldRun::default());
+        {
+            let acquired = acquire(&path);
+            let (store, replay, due) = due_watch(&acquired, HELD_CHECK);
+            let (broker, reached) = if held_at_connect {
+                let (broker, reached, _release) =
+                    parked_broker(directory.path(), vec![], probe_listing()).await;
+                (broker, reached)
+            } else {
+                let (broker, _requests) = scripted_broker(
+                    directory.path(),
+                    check_responses(),
+                    FIXTURE_WAKE_ACTIONS,
+                    Some(Arc::clone(&held)),
+                )
+                .await;
+                let reached = Arc::new(tokio::sync::Notify::new());
+                let (entered, held) = (Arc::clone(&reached), Arc::clone(&held));
+                tokio::spawn(async move {
+                    held.reached.notified().await;
+                    entered.notify_one();
+                });
+                (broker, reached)
+            };
+            let driver = Arc::new(RecordingDriver::default());
+            let serving = Serving::start_on(
+                broker,
+                directory.path(),
+                Arc::new(ModelScript::forbidden()),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                (store, replay),
+            )
+            .await;
+            reached.notified().await;
+            serving.stop().await;
+            assert!(driver.replies().is_empty());
+            let (store, replay) = restored(&acquired, SystemTime::now());
+            assert!(replay.wakes.is_empty());
+            assert_eq!(
+                store.next_at().map(crate::store::millis),
+                Some(crate::store::millis(due))
+            );
+        }
+        restart_delivers_once(&path).await;
+    }
+}
+
+#[tokio::test]
+async fn a_check_that_fired_as_the_gateway_stopped_is_delivered_once_after_the_restart() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    {
+        let acquired = acquire(&path);
+        let (store, replay, _) = due_watch(&acquired, "echo ready");
+        let driver = Arc::new(RecordingDriver::default());
+        let models = ModelScript::new([answer("too early")]);
+        let (broker, _requests) = host_action_responses(
+            directory.path(),
+            listings(1, &["cli-probe.upper"]),
+            FIXTURE_WAKE_ACTIONS,
+        )
+        .await;
+        // Serving polls its stop before it joins a check, so the stop always arrives first.
+        let watched = Arc::clone(&store);
+        let fired = std::future::poll_fn(move |_| {
+            if watched
+                .list(anchor().subject(), SystemTime::now())
+                .is_empty()
+            {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        let serving = Serving::start_until(
+            broker,
+            directory.path(),
+            (
+                Arc::new(Arc::clone(&models)),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            ),
+            (store, replay),
+            fired,
+        )
+        .await;
+        finished(serving.task).await;
+        assert_eq!(models.requests(), 0);
+        assert!(driver.replies().is_empty());
+    }
+    restart_delivers_once(&path).await;
+}
+
+#[tokio::test]
+async fn a_fired_watch_queued_behind_a_turn_waits_for_the_restart_when_the_gateway_stops() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    {
+        let acquired = acquire(&path);
+        let (store, replay) = restored(&acquired, SystemTime::now());
+        let model = InterruptibleModel::new([answer("completed"), answer("too early")]);
+        let driver = Arc::new(RecordingDriver::default());
+        let serving = Serving::start(
+            directory.path(),
+            Arc::new(Arc::clone(&model)),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            Arc::clone(&store),
+            replay,
+        )
+        .await;
+        let first = message("first");
+        serving.send(first.clone()).await;
+        model.wait_until_entered().await;
+        watch_due(&store, "echo ready");
+        // Serving reads the next deadline only when an event wakes it.
+        let mut nudge = message("hello");
+        nudge.transport = "unrouted".to_owned();
+        serving.send(nudge).await;
+        wait_until(|| serving.gate.has_waiting(&first)).await;
+        let task = serving.drain().await;
+        model.release();
+        finished(task).await;
+        assert_eq!(driver.replies(), ["completed"]);
+        assert_eq!(model.requests(), 1);
+    }
+    restart_delivers_once(&path).await;
+}
+
+#[tokio::test]
+async fn a_check_stuck_past_its_cancel_is_abandoned_after_the_deadline() {
+    let directory = temporary();
+    let acquired = acquire(&directory.path().join("state.sqlite"));
+    let (store, replay, due) = due_watch(&acquired, HELD_CHECK);
+    let checked = Arc::downgrade(&store);
+    let held = Arc::new(HeldRun::default());
+    let (broker, _requests) = scripted_broker(
+        directory.path(),
+        check_responses(),
+        FIXTURE_WAKE_ACTIONS,
+        Some(Arc::clone(&held)),
+    )
+    .await;
+    let serving = Serving::start_on(
+        broker,
+        directory.path(),
+        Arc::new(ModelScript::forbidden()),
+        Arc::new(RecordingDriver::default()),
+        (store, replay),
+    )
+    .await;
+    held.reached.notified().await;
+    let (locking, locked) = oneshot::channel();
+    let (release, released) = oneshot::channel::<()>();
+    let durable = Arc::clone(&acquired.store);
+    let holder = dekopon_concurrency::offload(move || {
+        let _connection = durable.hold_for_test();
+        locking.send(()).unwrap();
+        released.blocking_recv().unwrap();
+    });
+    locked.await.unwrap();
+    tokio::time::pause();
+    let task = serving.drain().await;
+    tokio::time::advance(Duration::from_millis(4500)).await;
+    assert!(!task.is_finished());
+    tokio::time::advance(Duration::from_millis(1501)).await;
+    finished(task).await;
+    release.send(()).unwrap();
+    holder.await.unwrap();
+    wait_until(|| checked.strong_count() == 0).await;
+    let (store, _) = restored(&acquired, SystemTime::now());
+    assert_eq!(
+        store.next_at().map(crate::store::millis),
+        Some(crate::store::millis(due))
+    );
+}
 const DAY: Duration = Duration::from_secs(86_400);
 const SOON: Duration = Duration::from_millis(50);
 
@@ -476,14 +759,8 @@ fn socket(directory: &Path) -> ResolvedBroker {
         socket_path: directory.join("broker.sock"),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: SOON,
     }
-}
-
-// A missing socket is redialed for 30 seconds; a plain file is refused at once.
-fn broker_away(directory: &Path) -> ResolvedBroker {
-    let broker = socket(directory);
-    fs::write(&broker.socket_path, "").unwrap();
-    broker
 }
 
 fn broker_back(
@@ -492,9 +769,6 @@ fn broker_back(
 ) -> ResolvedBroker {
     use dekopon_broker_protocol::ERROR_STORAGE_ABSENT;
     let broker = socket(directory);
-    if broker.socket_path.exists() {
-        fs::remove_file(&broker.socket_path).unwrap();
-    }
     let listener = UnixListener::bind(&broker.socket_path).unwrap();
     fs::set_permissions(&broker.socket_path, fs::Permissions::from_mode(0o600)).unwrap();
     tokio::spawn(async move {
@@ -533,9 +807,6 @@ fn broker_back(
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
                 | BrokerRequest::WouldPass { .. }
-                | BrokerRequest::PrepareGeneration { .. }
-                | BrokerRequest::CommitGeneration { .. }
-                | BrokerRequest::AbortGeneration { .. }
                 | BrokerRequest::ObserveGeneration
                 | BrokerRequest::ManageSpools { .. } => {
                     ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![])
@@ -634,7 +905,7 @@ impl Room {
             &room_document(self.directory.path()),
             Arc::clone(&self.runner),
             driver,
-            self.replay.take().unwrap(),
+            (self.replay.take().unwrap(), std::future::pending()),
         )
         .await
     }
@@ -779,7 +1050,7 @@ async fn a_digest_due_while_every_place_is_taken_is_posted_once_a_place_frees() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_reminder_waits_for_the_broker_and_is_posted_once() {
     let directory = temporary();
-    let broker = broker_away(directory.path());
+    let broker = socket(directory.path());
     let models = ModelScript::new([answer("standup now"), answer("twice")]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
     once(&room.store, channel_anchor(), "standup", Room::past());
@@ -884,7 +1155,7 @@ fn watch(store: &WakeStore, probe: &str) -> WakeId {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watch_waits_out_a_broker_that_is_away_and_a_failing_script_still_ends_it() {
     let directory = temporary();
-    let broker = broker_away(directory.path());
+    let broker = socket(directory.path());
     let models = ModelScript::new([answer("it broke")]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
     let id = watch(&room.store, "exit 3");
@@ -1002,7 +1273,7 @@ async fn a_job_notice_still_waiting_at_shutdown_is_announced_after_the_restart()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_job_notice_goes_once_a_wait_collects_the_job_or_its_person_stops() {
     let directory = temporary();
-    let broker = broker_away(directory.path());
+    let broker = socket(directory.path());
     let mut room = Room::new(
         directory,
         broker,
@@ -1077,11 +1348,11 @@ async fn a_followed_turn_at_work_when_the_gateway_stops_is_told_in_a_group_and_k
             .await;
         serving.send(ambient.clone()).await;
         model.wait_until_entered().await;
-        if !told.is_empty() {
-            room.until(|| driver.status_object().unwrap().calls() > 0)
-                .await;
-        }
         tokio::time::pause();
+        if !told.is_empty() {
+            tokio::time::advance(Duration::from_secs(3)).await;
+            wait_until(|| driver.status_object().unwrap().calls() > 0).await;
+        }
         let task = serving.drain().await;
         tokio::time::advance(Duration::from_millis(4500)).await;
         finished(task).await;

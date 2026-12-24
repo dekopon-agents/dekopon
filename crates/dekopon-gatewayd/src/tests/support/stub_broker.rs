@@ -33,14 +33,8 @@ pub(crate) fn memory_surface_response() -> ResponseEnvelope {
 pub(crate) fn record_result(outcome: InvocationOutcome, error: Option<&str>) -> InvocationResult {
     serde_json::from_value(json!({
         "invocation": "record-result-fixture",
-        "decision": {
-            "decisionId": "record-result-decision",
-            "authorizedBy": "broker",
-            "policyDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        },
         "outcome": outcome,
-        "error": error,
-        "evidence": []
+        "error": error
     }))
     .expect("record result fixture decodes")
 }
@@ -217,6 +211,7 @@ pub(crate) async fn scripted_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         receiver,
     )
@@ -363,6 +358,7 @@ pub(crate) async fn parked_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         reached,
         release,
@@ -424,6 +420,7 @@ pub(crate) async fn serve_chat_broker(
         socket_path: socket,
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     (broker, broker_task)
 }
@@ -486,6 +483,7 @@ pub(crate) async fn naming_broker(
             socket_path: socket,
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         asked,
     )
