@@ -3,7 +3,6 @@ use std::io::Read as _;
 use super::*;
 
 const GENERATION_BYTES: usize = 16;
-pub const GENERATION_CHARS: usize = GENERATION_BYTES * 2;
 
 #[derive(Clone, Copy)]
 enum Reason<'a> {

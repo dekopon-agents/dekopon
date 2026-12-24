@@ -24,9 +24,9 @@ use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
     ChildUsage, ClientError, Conversation, ConversationKind, DescriptorStream,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_UNAUTHENTICATED, FrameLimits,
-    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Trigger, UpcallStdin, UpcallStreams,
-    read_frame, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_TOOL_LIST_TOO_LONG,
+    ERROR_UNAUTHENTICATED, FrameLimits, ProtocolVersion, RequestEnvelope, ResponseEnvelope,
+    Trigger, UpcallStdin, UpcallStreams, read_frame, write_frame,
 };
 use dekopon_brokerd::{
     BrokerServer, BrokerdError, CONFIG_API_VERSION, MappedPeer, ServerError, ServerLimits,
@@ -2564,7 +2564,13 @@ impl RunHarness {
     async fn start_with(principal: &str, broker_principal: &str, policies: &str) -> Self {
         let directory = private_directory();
         let broker = broker_with(broker_principal, policies).await;
-        Self::serve(principal, broker_principal, broker, directory)
+        Self::serve(
+            principal,
+            broker_principal,
+            broker,
+            directory,
+            server_limits(),
+        )
     }
 
     fn serve(
@@ -2572,6 +2578,7 @@ impl RunHarness {
         broker_principal: &str,
         broker: Arc<Broker>,
         directory: tempfile::TempDir,
+        limits: ServerLimits,
     ) -> Self {
         let uid = current_uid();
         let socket = directory.path().join("run.sock");
@@ -2583,7 +2590,6 @@ impl RunHarness {
                 attestor: Some(attestor_grant()),
             },
         )]);
-        let limits = server_limits();
         let server = BrokerServer::new(broker, peers, limits).unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
@@ -2876,12 +2882,16 @@ fn chat_session() -> Attestation {
 async fn fs_harness(
     directory: tempfile::TempDir,
     storage: Option<dekopon_storage_host::StorageHost>,
+    limits: ServerLimits,
 ) -> RunHarness {
     install_capture();
     dekopon_broker_host::enable_test_component_memoization();
     let component = aliased_fs_component();
     let registry = BrokerProviderRegistry::load_with_storage(
-        [component.path()],
+        [
+            component.path(),
+            &provider_fixture("cli-probe-provider.wasm"),
+        ],
         BrokerHostLimits::default(),
         storage,
     )
@@ -2891,7 +2901,12 @@ async fn fs_harness(
     let provider = "fs".parse::<ProviderId>().unwrap();
     let world = PolicyWorld::new(
         ["caller", "cpetersen"].map(|name| name.parse::<PrincipalId>().unwrap()),
-        ["fs.list", "fs.read"].map(|id| (capability(id), provider.clone())),
+        [
+            ("fs.list", "fs"),
+            ("fs.read", "fs"),
+            ("cli-probe.upper", "cli-probe"),
+        ]
+        .map(|(id, provider)| (capability(id), provider.parse().unwrap())),
     )
     .unwrap();
     let policy = r#"
@@ -2905,7 +2920,19 @@ when { context.via == "caller" };
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"fs.read",
        resource == Dekopon::Provider::"fs")
-when { context.via == "caller" && context.agent == "chat-agent" };
+when { context.via == "caller" };
+
+@id("probe-agent-session")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"probe-agent")
+when { context.via == "caller" };
+
+@id("probe-agent-upper")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"cli-probe.upper",
+       resource == Dekopon::Provider::"cli-probe")
+when { context.via == "caller" && context.agent == "probe-agent" };
 "#;
     let mut set = ConstraintSet {
         provider: provider.clone(),
@@ -2928,13 +2955,66 @@ when { context.via == "caller" && context.agent == "chat-agent" };
         registry,
         "broker-aliased".parse().unwrap(),
         PolicyEngine::new(policy, &world).unwrap(),
-        ConstraintCatalog::new(["fs.list", "fs.read"].map(|id| (capability(id), set.clone())))
-            .unwrap(),
+        ConstraintCatalog::new([
+            (capability("fs.list"), set.clone()),
+            (capability("fs.read"), set),
+            (capability("cli-probe.upper"), probe_constraint_set()),
+        ])
+        .unwrap(),
         identities(),
         BrokerLimits::default(),
     )
     .unwrap();
-    RunHarness::serve("caller", "broker-aliased", Arc::new(broker), directory)
+    RunHarness::serve(
+        "caller",
+        "broker-aliased",
+        Arc::new(broker),
+        directory,
+        limits,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_list_too_long_to_send_is_named_and_the_next_session_opens() {
+    let directory = private_directory();
+    let storage = dekopon_storage_host::StorageHost::open(
+        directory.path().canonicalize().unwrap().join("storage"),
+        dekopon_storage_host::StorageLimits::default(),
+    )
+    .unwrap();
+    let mut limits = server_limits();
+    limits.frame.max_frame_bytes = 1024;
+    let harness = fs_harness(directory, Some(storage), limits).await;
+    let short = chat_session();
+    let long = Attestation {
+        agent: agent("probe-agent"),
+        ..short.clone()
+    };
+
+    let refused = harness.client.open_session(Some(long), None).await;
+    let Err(ClientError::Remote { code, message }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(code, ERROR_TOOL_LIST_TOO_LONG);
+    assert!(message.contains("tool list is too long"), "{message}");
+    assert!(message.contains("serverLimits.maxFrameBytes"), "{message}");
+
+    let (surface, lease) = harness
+        .client
+        .open_session(Some(short), None)
+        .await
+        .unwrap();
+    assert_eq!(surface.command_words, ["fs", "ll"]);
+    assert!(lease.is_some());
+    harness.stop().await;
+    let logged = CAPTURE.get().unwrap().events_where(
+        "dekopon_brokerd",
+        &[
+            ("event", "broker_connection_failed"),
+            ("error.type", ERROR_TOOL_LIST_TOO_LONG),
+        ],
+    );
+    assert_eq!(logged.len(), 1, "{logged:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2945,7 +3025,7 @@ async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
     let directory = private_directory();
     let root = directory.path().canonicalize().unwrap().join("storage");
     let storage = dekopon_storage_host::StorageHost::open(&root, Default::default()).unwrap();
-    let harness = fs_harness(directory, Some(storage)).await;
+    let harness = fs_harness(directory, Some(storage), server_limits()).await;
     let mut source = tempfile::tempfile().unwrap();
     source.write_all(&vec![b'x'; 100 * 1024]).unwrap();
     let spool = async |client: &BrokerClient, claim| {
@@ -2998,7 +3078,7 @@ async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
 async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
     use dekopon_broker_protocol::{Arg, RunOutcome};
 
-    let harness = fs_harness(private_directory(), None).await;
+    let harness = fs_harness(private_directory(), None, server_limits()).await;
     let mut outcomes = Vec::new();
     for (id, word, argv) in [
         ("alias-denied", "ll", &["x"][..]),
