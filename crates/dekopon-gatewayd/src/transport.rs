@@ -188,7 +188,7 @@ impl MessageId {
         }
     }
 
-    pub(crate) const fn from_job(&self) -> bool {
+    pub(crate) const fn is_from_job(&self) -> bool {
         match self {
             Self::Job { .. } | Self::Subagent { .. } => true,
             Self::Native(_)

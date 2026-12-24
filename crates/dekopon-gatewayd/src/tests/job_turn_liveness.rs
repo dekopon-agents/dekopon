@@ -336,7 +336,7 @@ async fn stop_ends_a_jobs_turn_once() {
         let stopped = |body: &Value| body.to_string().contains(crate::session::STOPPED_REPLY);
         chat.call("the turn says it stopped", |_, body| stopped(body))
             .await;
-        let http = chat.http.calls.clone();
+        let http = Arc::clone(&chat.http.calls);
         let (first_turn, models) = (chat.first_turn, Arc::clone(&chat.served.models));
         chat.served.finish().await;
         assert_eq!(models.interrupted.load(Ordering::SeqCst), 1, "{case}");

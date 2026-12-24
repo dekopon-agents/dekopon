@@ -2331,7 +2331,7 @@ fn admit(
     let liveness = message
         .liveness
         .clone()
-        .filter(|_| !message.message_id.from_job());
+        .filter(|_| !message.message_id.is_from_job());
     let message_kind = message.conversation.kind;
     let attendance = Attendance::of(&message);
     let notice = crate::jobs::Notice::of(&message);
@@ -3885,7 +3885,7 @@ async fn session_turn(
         answer: match message.reply {
             ReplyTarget::Slack {
                 thread_ts: None, ..
-            } if message.message_id.from_job() => AnswerPlace::Reply,
+            } if message.message_id.is_from_job() => AnswerPlace::Reply,
             ReplyTarget::Fauxlack { .. }
             | ReplyTarget::Slack { .. }
             | ReplyTarget::Discord { .. }
