@@ -501,13 +501,10 @@ async fn a_telegram_footer_that_outgrows_the_caption_leaves_the_answer_on_the_im
 }
 
 fn footer_store(directory: &Path) -> Arc<crate::store::DurableStore> {
-    crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store
 }

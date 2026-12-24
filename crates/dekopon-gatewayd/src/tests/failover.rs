@@ -762,10 +762,7 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
             &["first", "second", "second", "first", "second", "first"][..],
         ),
     ] {
-        let store =
-            crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
-                .unwrap()
-                .store;
+        let store = crate::store::DurableStore::acquire(&options).unwrap().store;
         let mut runner = Arc::into_inner(runner_with(
             broker.clone(),
             Arc::new(ConfiguredModels::default()),

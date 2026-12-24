@@ -33,7 +33,7 @@ use crate::{
         router,
         tests::{routes_with_authored_prompt, scope, signing_fixture, stores},
     },
-    store::{DurableSettings, LegacyInputs, SyncMode},
+    store::{DurableSettings, SyncMode},
 };
 
 use super::*;
@@ -71,13 +71,10 @@ impl SecretResolver for SettingsSigner {
 #[tokio::test]
 async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches() {
     let directory = tempfile::tempdir().unwrap();
-    let store = DurableStore::acquire(
-        &DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        },
-        &LegacyInputs::default(),
-    )
+    let store = DurableStore::acquire(&DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let tls = rcgen::generate_simple_self_signed(vec!["settings.test".to_owned()]).unwrap();

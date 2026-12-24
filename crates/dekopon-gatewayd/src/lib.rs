@@ -611,14 +611,7 @@ async fn acquire_store(
 > {
     let task = |source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source));
     let settings = config.durable.clone();
-    let legacy = store::LegacyInputs {
-        wakes: settings
-            .as_ref()
-            .and_then(|settings| settings.path.parent())
-            .map(|directory| directory.join(LEGACY_WAKES)),
-        journal: config.journal.as_ref().map(|journal| journal.dir.clone()),
-    };
-    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref(), &legacy))
+    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref()))
         .await
         .map_err(task)??;
     let mut restored = RestoredState {
@@ -651,9 +644,18 @@ async fn acquire_store(
         store.schema = %report.schema,
         store.migrated.from = report.migration.as_ref().map(|migrated| migrated.from.to_string()),
         store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()),
-        store.converted = report.conversion.is_some(),
         "gateway.store.acquired"
     );
+    if let Some(old) = &report.old_wakes {
+        dekopon_core::warn_event!(
+            event: "gateway_old_wakes_unread",
+            class: "unsupported",
+            path = %old.display(),
+            remedy = "this release doesn't read this file. If a release from 0.100 to 0.131 has \
+                already run here, its wakes are in the store: delete the file. If not, stop the \
+                gateway, move the store aside, start 0.131 once, then start this release again"
+        );
+    }
     let reading = Arc::clone(&store);
     let rows = offload(move || reading.restore(SystemTime::now()))
         .await
@@ -807,8 +809,6 @@ async fn open_journal(
     })?;
     Ok(Some((Arc::new(journal.0), journal.1)))
 }
-
-const LEGACY_WAKES: &str = "wakes.jsonl";
 
 fn follow_table(
     enabled: bool,

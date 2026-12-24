@@ -73,7 +73,7 @@ fn subscription(root: &str, repository: &str, id: u32) -> Value {
         .unwrap()
         .as_millis()
         + 14 * 24 * 60 * 60 * 1000;
-    json!({"id":id,"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root},"agent":AGENT,"note":"review this PR","nextAtMs":u64::try_from(expires).unwrap(),"subscription":{"repository":repository,"number":17}})
+    json!({"id":id,"anchor":{"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root},"agent":AGENT},"note":"review this PR","nextAtMs":u64::try_from(expires).unwrap(),"kind":{"type":"subscription","target":{"repository":repository,"number":17}}})
 }
 
 async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Settings) -> Fixture {
