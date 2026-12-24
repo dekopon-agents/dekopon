@@ -1,164 +1,66 @@
 use std::{sync::Arc, time::Duration};
 
+use dekopon_broker_host::CallAllowance;
 use dekopon_core::TaskOutcome;
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
-    BrokerdError, ShutdownDeadline, lock_watch,
+    BrokerdError, ShutdownDeadline,
     self_reload::{self, BrokerStop},
-    tests::{ManagedBroker, stopped_within},
 };
-
-fn serve_seeded<F, R>(
-    broker: &ManagedBroker,
-    shutdown: F,
-    task: R,
-) -> tokio::task::JoinHandle<Result<(), BrokerdError>>
-where
-    F: Future<Output = ()> + Send + 'static,
-    R: Future<Output = BrokerStop> + Send + 'static,
-{
-    tokio::spawn(crate::serve_with_reload(
-        broker.config(),
-        shutdown,
-        ShutdownDeadline::default(),
-        lock_watch::POLL,
-        |_, _| Some(task),
-    ))
-}
 
 async fn panics() -> BrokerStop {
     panic!("reload task panicked")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_panicking_broker_reload_task_stops_the_broker_with_its_cause() {
-    let broker = ManagedBroker::new();
-    broker.publish_lock('1');
-    let task = serve_seeded(&broker, std::future::pending(), panics());
-
+#[tokio::test]
+async fn a_crashed_reload_task_ends_the_broker_with_its_cause_even_when_only_the_drain_sees_it() {
+    let mut reload = JoinSet::new();
+    reload.spawn(panics());
+    let (_connections, open_connections) = watch::channel(0);
     assert!(matches!(
-        stopped_within(task).await,
+        self_reload::reload_ended(
+            &mut reload,
+            open_connections,
+            Duration::ZERO,
+            &CallAllowance::default(),
+        )
+        .await,
         Err(BrokerdError::ReloadTask(TaskOutcome::Panicked))
+    ));
+
+    let crashed = reload.spawn(panics());
+    while !crashed.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let drained =
+        self_reload::drain_bounded(&ShutdownDeadline::default(), Duration::ZERO, &mut reload).await;
+    assert!(matches!(
+        drained,
+        self_reload::Drained::Failed(BrokerdError::ReloadTask(TaskOutcome::Panicked))
     ));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn the_broker_reload_task_is_joined_at_shutdown() {
-    let broker = ManagedBroker::new();
-    broker.publish_lock('1');
     let held = Arc::new(());
     let guard = Arc::clone(&held);
-    let (stop, stopped) = oneshot::channel::<()>();
-    let task = serve_seeded(
-        &broker,
-        async {
-            drop(stopped.await);
-        },
-        async move {
-            let _guard = guard;
-            std::future::pending().await
-        },
-    );
-    broker.ready(&task).await;
-    stop.send(()).expect("broker still serving");
+    let mut reload = JoinSet::new();
+    reload.spawn(async move {
+        let _guard = guard;
+        std::future::pending::<BrokerStop>().await
+    });
+    tokio::task::yield_now().await;
 
-    stopped_within(task)
-        .await
-        .expect("a requested shutdown exits successfully");
+    let drained = self_reload::drain_bounded(
+        &ShutdownDeadline::default(),
+        Duration::from_secs(5),
+        &mut reload,
+    )
+    .await;
+
+    assert!(matches!(drained, self_reload::Drained::Clean));
     assert_eq!(Arc::strong_count(&held), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reload_panic_outranks_a_drain_that_outlives_the_grace() {
-    let broker = ManagedBroker::new();
-    broker.publish_lock('1');
-    let deadline = ShutdownDeadline::default();
-    let (expired, panic_now) = oneshot::channel::<()>();
-    let task = tokio::spawn(crate::serve_with_reload(
-        broker.config(),
-        std::future::pending(),
-        deadline.clone(),
-        lock_watch::POLL,
-        |_, _| {
-            Some(async move {
-                drop(panic_now.await);
-                panics().await
-            })
-        },
-    ));
-    broker.ready(&task).await;
-    let until = deadline.start(Duration::ZERO);
-    tokio::time::sleep_until(until + Duration::from_millis(1)).await;
-    expired.send(()).expect("reload task is waiting");
-
-    assert!(matches!(
-        stopped_within(task).await,
-        Err(BrokerdError::ReloadTask(TaskOutcome::Panicked))
-    ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lock_change_through_the_reload_task_ends_the_broker_cleanly() {
-    let broker = ManagedBroker::new();
-    broker.publish_lock('1');
-    let task = broker.serve(std::future::pending());
-    broker.ready(&task).await;
-    broker.publish_lock('2');
-
-    stopped_within(task)
-        .await
-        .expect("a lock change drains and exits successfully");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_reload_panic_that_races_shutdown_still_stops_the_broker_with_its_cause() {
-    let broker = ManagedBroker::new();
-    broker.publish_lock('1');
-    let (panicking, panicked) = oneshot::channel::<()>();
-    let task = serve_seeded(
-        &broker,
-        async {
-            drop(panicked.await);
-        },
-        async move {
-            panicking.send(()).expect("shutdown is waiting");
-            panics().await
-        },
-    );
-
-    assert!(matches!(
-        stopped_within(task).await,
-        Err(BrokerdError::ReloadTask(TaskOutcome::Panicked))
-    ));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_reload_panic_that_races_shutdown_outranks_a_drain_that_outlives_the_grace() {
-    let broker = ManagedBroker::new();
-    broker.publish_lock('1');
-    let deadline = ShutdownDeadline::default();
-    deadline.start(Duration::ZERO);
-    let (panicking, panicked) = oneshot::channel::<()>();
-    let task = tokio::spawn(crate::serve_with_reload(
-        broker.config(),
-        async {
-            drop(panicked.await);
-        },
-        deadline,
-        lock_watch::POLL,
-        |_, _| {
-            Some(async move {
-                panicking.send(()).expect("shutdown is waiting");
-                panics().await
-            })
-        },
-    ));
-
-    assert!(matches!(
-        stopped_within(task).await,
-        Err(BrokerdError::ReloadTask(TaskOutcome::Panicked))
-    ));
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

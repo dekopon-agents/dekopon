@@ -10,7 +10,7 @@ use tokio::{
 
 use crate::{
     BrokerdError, Coordination, ShutdownDeadline,
-    lock_watch::{self, LoadedLock, LockStop},
+    lock_watch::{self, Observer},
 };
 
 #[derive(Debug)]
@@ -19,18 +19,20 @@ pub(crate) enum BrokerStop {
     Failed(BrokerdError),
 }
 
-pub(crate) async fn watch_lock(lock: LoadedLock, uid: u32, poll: Duration) -> BrokerStop {
-    match lock_watch::watch(&lock, uid, poll).await {
-        LockStop::Changed => BrokerStop::LockChanged,
-        LockStop::Unsettled => BrokerStop::Failed(BrokerdError::ProviderLockUnsettled),
-    }
-}
-
 pub(crate) async fn poll(coordination: Arc<Coordination>, period: Duration) -> BrokerStop {
+    let lock = coordination.active().provider_lock.clone();
+    let mut lock = lock
+        .as_ref()
+        .map(|lock| (lock, Observer::new(&lock.digest)));
     let mut interval = tokio::time::interval_at(Instant::now() + period, period);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
+        if let Some((lock, observer)) = &mut lock
+            && let Some(stop) = lock_watch::look(lock, observer).await
+        {
+            return stop;
+        }
         coordination.reload().await;
     }
 }
