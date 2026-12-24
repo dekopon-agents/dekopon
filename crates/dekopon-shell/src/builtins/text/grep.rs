@@ -71,11 +71,19 @@ impl GrepConfig {
         ] {
             grammar = grammar.arg(Arg::new(id).short(short).long(long).num_args(1));
         }
-        let matches = parse_flags_or(
-            grammar.arg(Arg::new("pattern").required(true)).arg(files()),
-            arguments,
-            "grep",
-            |flag| match (flag, directory_search) {
+        let grammar = grammar
+            .arg(
+                Arg::new("expression")
+                    .short('e')
+                    .long("regexp")
+                    .num_args(1)
+                    .allow_hyphen_values(true)
+                    .action(ArgAction::Append),
+            )
+            .arg(Arg::new("pattern").required_unless_present("expression"))
+            .arg(files());
+        let matches = parse_flags_or(grammar, arguments, "grep", |flag| {
+            match (flag, directory_search) {
                 (
                     "-r" | "-R" | "--recursive" | "--dereference-recursive",
                     Some(directory_search),
@@ -85,11 +93,20 @@ impl GrepConfig {
                 (_, Some(_) | None) => {
                     unsupported_flag("grep", flag, crate::builtins::Builtin::Grep.help())
                 }
-            },
-        )?;
-        let pattern = matches
-            .get_one::<String>("pattern")
-            .ok_or_else(|| CommandFailure::usage("grep: a pattern is required"))?;
+            }
+        })?;
+        let first_word = matches.get_one::<String>("pattern").cloned();
+        let mut files = named_files(&matches);
+        let pattern = match matches.get_many::<String>("expression") {
+            Some(expressions) => {
+                files.splice(0..0, first_word);
+                let expressions: Vec<_> = expressions.map(String::as_str).collect();
+                expressions.join("\n")
+            }
+            None => {
+                first_word.ok_or_else(|| CommandFailure::usage("grep: a pattern is required"))?
+            }
+        };
         let count = |id: &'static str| {
             matches
                 .get_one::<String>(id)
@@ -138,9 +155,9 @@ impl GrepConfig {
                 number: matches.get_flag("number"),
                 only_matching: matches.get_flag("only"),
                 max_count: count("max")?.unwrap_or(usize::MAX),
-                patterns: compile_patterns(pattern, matches.get_flag("ignore"), matcher)?,
+                patterns: compile_patterns(&pattern, matches.get_flag("ignore"), matcher)?,
             },
-            named_files(&matches),
+            files,
         ))
     }
 
@@ -195,11 +212,12 @@ fn compile_patterns(
             "split them between several greps",
         )?,
     }
+    let mut used_bytes = 0;
     pattern
         .split('\n')
         .map(|line| match matcher {
-            Matcher::Basic => Pattern::compile("grep", line, ignore_case, false),
-            Matcher::Extended => Pattern::compile("grep", line, ignore_case, true),
+            Matcher::Basic => Pattern::basic("grep", line, ignore_case, &mut used_bytes),
+            Matcher::Extended => Pattern::extended("grep", line, ignore_case),
             Matcher::Fixed => Ok(Pattern::fixed(line, ignore_case)),
         })
         .collect()
@@ -312,6 +330,72 @@ mod tests {
     }
 
     #[test]
+    fn operators_are_limited_over_all_patterns_together_and_plain_lines_are_not_counted() {
+        let plain = "plain text\n".repeat(1000);
+        let with = |operators: usize| {
+            let pattern = format!("{plain}{}", "[0-9]{9}.\n".repeat(operators));
+            run_test(Builtin::Grep, &["-e", &pattern, "-e", "a.c"], json!("x"))
+        };
+        assert!(with(100).is_ok());
+        assert_eq!(
+            with(200).expect_err("2000 bytes of operators"),
+            CommandFailure::usage(
+                "grep: `[0-9]{9}.` takes the patterns with an operator such as `.` or `*` past 1024 bytes together, which is the limit; use `grep -F` for plain text"
+            )
+        );
+        let half = ".".repeat(600);
+        assert!(run_test(Builtin::Grep, &["-e", &half], json!("x")).is_ok());
+        assert!(
+            run_test(Builtin::Grep, &["-e", &half, "-e", &half], json!("x")).is_err(),
+            "each expression fits and the two together do not"
+        );
+    }
+
+    #[test]
+    fn a_basic_pattern_folds_letters_outside_ascii() {
+        for (pattern, line) in [
+            ("zoë.x", "ZOË.X"),
+            ("[é]a", "ÉA"),
+            (r"[а-я]\{2,\}!", "ПРИВЕТ!"),
+            ("[à-ÿ]b", "ÉB"),
+            ("ος.*", "ΟΣ"),
+        ] {
+            assert_eq!(
+                grep(&["-oi", pattern], json!(line)).value,
+                json!(line),
+                "{pattern}"
+            );
+            assert_eq!(
+                grep(&[pattern], json!(line)).status,
+                ExitCode::FAILURE,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn e_gives_one_pattern_or_several_and_leaves_every_word_a_file() {
+        let input = json!("apple\nbanana\n--flag");
+        for (arguments, expected) in [
+            (&["-e", "apple"][..], "apple"),
+            (&["-e", "apple", "-e", "b.n"], "apple\nbanana"),
+            (&["-e", "--flag"], "--flag"),
+            (&["-ne--flag"], "3:--flag"),
+            (&["--regexp=banana"], "banana"),
+            (&["-F", "-e", "b.n", "-e", "le"], "apple"),
+            (&["-E", "-e", "b(a|x)n", "-e", "z"], "banana"),
+            (&["-v", "-e", "a", "-e", "z"], ""),
+        ] {
+            let result = grep(arguments, input.clone());
+            let shown = result.value.as_str().unwrap_or_default();
+            assert_eq!(shown, expected, "{arguments:?}");
+        }
+        let words = ["one.txt", "-e", "x", "two.txt"].map(str::to_owned);
+        let (_, files) = super::GrepConfig::parse(&words, None).expect("both words are files");
+        assert_eq!(files, ["one.txt", "two.txt"]);
+    }
+
+    #[test]
     fn unsupported_flags_are_rejected_by_name() {
         let failure = run_test(Builtin::Grep, &["-w", "a"], json!("a"))
             .expect_err("word matching is not implemented");
@@ -340,14 +424,6 @@ mod tests {
             grep(&["-i", "-E", "^A+$"], json!("aaa")).value,
             json!("aaa")
         );
-    }
-
-    #[test]
-    fn without_the_e_flag_a_regex_is_still_refused_by_name() {
-        let failure =
-            run_test(Builtin::Grep, &["[0-9]"], json!("a1")).expect_err("literal by default");
-        let message = format!("{failure:?}");
-        assert!(message.contains("literal text"), "{message}");
     }
 
     #[test]

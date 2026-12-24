@@ -55,7 +55,6 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
             stopped.await.expect("shutdown sender stays alive");
         },
         Duration::from_secs(2),
-        crate::collection::Collector::new(&[], 4),
     ));
 
     let original = transport.next().await.expect("the forward message");
@@ -525,6 +524,7 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
         socket_path: directory.path().join("absent.sock"),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::forbidden();
     let runner = self::runner(broker, Arc::clone(&models), 4);

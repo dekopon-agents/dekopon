@@ -318,7 +318,6 @@ async fn a_mapped_empty_grant_gets_the_anonymous_refusal() {
             Vec::new(),
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some("simon".parse().unwrap()),
         )],
     )

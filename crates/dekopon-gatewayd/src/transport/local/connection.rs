@@ -15,7 +15,7 @@ use tokio::{
 use tracing::Instrument as _;
 
 use super::{
-    LocalDriver, LocalTransport,
+    LocalDriver, LocalTransport, Place,
     upload::{Upload, UploadError},
     wire::{FileChunk, MAX_LINE_BYTES, MAX_TEXT_BYTES, Outcome, Request},
 };
@@ -44,6 +44,10 @@ enum Refusal {
     Malformed(#[from] serde_json::Error),
     #[error("This subject is not listed in allowedSubjects. The gateway's owner can add it.")]
     NotListed(Subject),
+    #[error(
+        "This connection does not list exactly one person, so say who you are: --as SUBJECT, or \"subject\" in a request."
+    )]
+    Unnamed,
     #[error("This subject cannot use this connection: {0}.")]
     Subject(#[from] SubjectError),
     #[error("{}", render(.0))]
@@ -67,9 +71,11 @@ enum Problem {
     TooManyFiles { actual: usize },
     #[error("{0}")]
     File(UploadError),
-    #[error("A stop carries no text and no files; send them as their own message.")]
+    #[error(
+        "A stop carries no text and no files, and does not listen; send those as their own message."
+    )]
     StopWithMessage,
-    #[error("There is nothing to do: give text, files or stop.")]
+    #[error("There is nothing to do: give text, files, listen or stop.")]
     Empty,
 }
 
@@ -86,6 +92,7 @@ impl Refusal {
             Self::NotUtf8(_) => "not-utf8",
             Self::Malformed(_) => "malformed-request",
             Self::NotListed(_) => "subject-not-allowed",
+            Self::Unnamed => "subject-missing",
             Self::Subject(_) => "subject-unusable",
             Self::Request(_) => "invalid-request",
             Self::Upload(_) => "upload",
@@ -101,6 +108,7 @@ impl Refusal {
             | Self::NotUtf8(_)
             | Self::Malformed(_)
             | Self::NotListed(_)
+            | Self::Unnamed
             | Self::Subject(_)
             | Self::Request(_)
             | Self::Upload(_) => Outcome::Refused,
@@ -127,6 +135,8 @@ struct Message {
     subject: AttestedSubject,
     conversation: dekopon_broker_protocol::Conversation,
     text: String,
+    place: Place,
+    listen: bool,
     held: Permit,
 }
 
@@ -217,6 +227,15 @@ impl Connection {
                 match self.open(line, &received) {
                     Ok(Opened::Stop(stop)) => self.stop(stop, &received).await,
                     Ok(Opened::Message(receiving)) => self.advance(receiving).await,
+                    Ok(Opened::Listen(place)) => {
+                        let owed = self
+                            .driver
+                            .enter(self.id, &place, true)
+                            .instrument(received)
+                            .await;
+                        drop(owed);
+                        Ok(())
+                    }
                     Err(refusal) => self.refuse(&received, refusal).await,
                 }
             }
@@ -228,21 +247,20 @@ impl Connection {
             return Err(Refusal::Blank);
         }
         let request: Request = serde_json::from_str(std::str::from_utf8(line)?)?;
-        if !self.allowed_subjects.contains(&request.subject) {
-            return Err(Refusal::NotListed(request.subject));
-        }
+        let asks = request.asks();
+        let subject = self.person(request.subject)?;
         let mut problems = Vec::new();
         if !request
             .conversation
-            .is_canonical_for(ChatTransportKind::Local, &request.subject)
+            .is_canonical_for(ChatTransportKind::Local, &subject)
         {
             problems.push(Problem::Conversation);
         }
         let text = request.text.unwrap_or_default();
-        if request.stop && !(text.is_empty() && request.files.is_empty()) {
+        if request.stop && !(text.is_empty() && request.files.is_empty() && !request.listen) {
             problems.push(Problem::StopWithMessage);
         }
-        if !request.stop && text.trim().is_empty() && request.files.is_empty() {
+        if !asks && !request.stop && !request.listen {
             problems.push(Problem::Empty);
         }
         if text.len() > MAX_TEXT_BYTES {
@@ -258,7 +276,7 @@ impl Connection {
         let (Ok(upload), true) = (upload, problems.is_empty()) else {
             return Err(Refusal::Request(problems));
         };
-        let subject = AttestedSubject::one(request.subject)?;
+        let subject = AttestedSubject::one(subject)?;
         record_conversation(received, &request.conversation);
         if request.stop {
             return Ok(Opened::Stop(CancelRequest {
@@ -267,6 +285,10 @@ impl Connection {
                 subject: subject.name().canonical(),
                 via: CancelVia::StopReply,
             }));
+        }
+        let place = self.driver.place(subject.name(), &request.conversation);
+        if !asks {
+            return Ok(Opened::Listen(place));
         }
         let held = self.turns.try_acquire().map_err(|error| {
             received.in_scope(|| tracing::debug!(error = %error, "gateway.local.turns"));
@@ -278,10 +300,22 @@ impl Connection {
                 subject,
                 conversation: request.conversation,
                 text,
+                place,
+                listen: request.listen,
                 held,
             },
             upload,
         })))
+    }
+
+    fn person(&self, named: Option<Subject>) -> Result<Subject, Refusal> {
+        let mut listed = self.allowed_subjects.iter();
+        match (named, listed.next(), listed.next()) {
+            (None, Some(only), None) => Ok(only.clone()),
+            (None, _, _) => Err(Refusal::Unnamed),
+            (Some(subject), _, _) if self.allowed_subjects.contains(&subject) => Ok(subject),
+            (Some(subject), _, _) => Err(Refusal::NotListed(subject)),
+        }
     }
 
     async fn receive(&mut self, mut receiving: Box<Receiving>, line: &[u8]) -> Result<(), Hangup> {
@@ -316,13 +350,21 @@ impl Connection {
             subject,
             conversation,
             text,
+            place,
+            listen,
             held,
         } = message;
         self.sequence += 1;
         let message_id = format!("{}-{}-{}", self.boot_nonce, self.id, self.sequence);
         received.record("message.id", message_id.as_str());
+        let owed = self
+            .driver
+            .enter(self.id, &place, listen)
+            .instrument(received.clone())
+            .await;
         let (answer, ended) = oneshot::channel();
-        self.driver.watch(self.id, ended, received.clone());
+        self.driver
+            .watch(self.id, ended, place.owe(), received.clone());
         let message = InboundMessage {
             control_text: None,
             slack_private_follow: false,
@@ -339,16 +381,17 @@ impl Connection {
             thread_continuation: None,
             reply: ReplyTarget::Local {
                 connection: self.id,
+                place,
             },
             liveness: self.native.then_some(LivenessTarget::Local {
                 connection: self.id,
             }),
             receive_span: received,
             received_at: tokio::time::Instant::now(),
-            native_group: None,
-            constituents: Vec::new(),
+            arrival: None,
             earlier: Vec::new(),
-            tracking: Tracking::watched(TurnWatch { answer, held }),
+            waiting: None,
+            tracking: Tracking::watched(TurnWatch { answer, held }, Some(owed)),
             asset_overflow: false,
             input_refusal: None,
         };
@@ -395,6 +438,7 @@ impl Connection {
             | Refusal::Blank
             | Refusal::NotUtf8(_)
             | Refusal::Malformed(_)
+            | Refusal::Unnamed
             | Refusal::Subject(_)
             | Refusal::Request(_)
             | Refusal::Upload(_)
@@ -425,6 +469,7 @@ impl Connection {
 
 enum Opened {
     Message(Box<Receiving>),
+    Listen(Place),
     Stop(CancelRequest),
 }
 

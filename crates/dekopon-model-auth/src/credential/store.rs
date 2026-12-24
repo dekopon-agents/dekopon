@@ -12,7 +12,8 @@ use dekopon_core::{
 };
 
 use super::{
-    CredentialExport, Failure, LOGIN_REQUEST_TIMEOUT, Report, Subscription, offload_failure,
+    Contention, CredentialExport, Failure, LOGIN_REQUEST_TIMEOUT, Report, Subscription,
+    offload_failure,
 };
 
 pub enum Temporaries {
@@ -47,6 +48,7 @@ impl FileStore {
     pub(super) async fn acquire(
         self,
         permit: Arc<Permit>,
+        contention: Contention,
         timeout: Duration,
     ) -> Result<LockedFile, Failure> {
         let deadline = tokio::time::Instant::now().checked_add(timeout);
@@ -60,7 +62,8 @@ impl FileStore {
             .map_err(|source| Failure::Task(io::Error::new(io::ErrorKind::TimedOut, source)))?
             .map_err(offload_failure)?
             .map_err(lock_failure)?;
-        let lock = FileLock::new("credential.file", timeout, FileLock::HOLD_THRESHOLD)
+        let budget = contention.budget(timeout);
+        let lock = FileLock::new("credential.file", budget, FileLock::HOLD_THRESHOLD)
             .acquire(file, deadline.map(tokio::time::Instant::into_std))
             .await
             .map_err(|error| match error {

@@ -8,13 +8,14 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::watch;
 mod threads;
 mod tree;
 mod usage;
 pub use threads::{ShellThreads, ThreadName, ThreadPermit};
-pub use tree::{CallBudget, JobAssets, RetainedBytes, TreeContext};
+pub use tree::{CallBudget, JobAssets, Lender, RetainedBytes, TreeContext, Unused};
 pub use usage::{UsageMeter, UsageTotal};
 
 pub const DEFAULT_MAX_STEPS: u64 = 100_000;
@@ -25,7 +26,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_CAPABILITY_CALLS: u32 = 32;
 pub const DEFAULT_MAX_VALUE_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Limits {
     pub max_steps: u64,
     pub max_recursion_depth: u32,
@@ -118,7 +119,7 @@ mod exit;
 mod job;
 pub mod pipe;
 pub use exit::ExitCode;
-pub use job::{JobId, JobOutcome, JobState, JobSummary, SubagentSummary};
+pub use job::{JobId, JobOutcome, JobState, JobSummary, SubagentId, SubagentSummary};
 
 #[cfg(test)]
 mod tests;

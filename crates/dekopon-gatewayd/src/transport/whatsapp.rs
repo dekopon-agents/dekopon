@@ -722,9 +722,9 @@ fn parse_delivery(
                     }),
                     receive_span: receipt,
                     received_at: tokio::time::Instant::now(),
-                    native_group: None,
-                    constituents: Vec::new(),
+                    arrival: None,
                     earlier: Vec::new(),
+                    waiting: None,
                     tracking: Default::default(),
                     asset_overflow: false,
                     input_refusal: refusal,
@@ -1988,6 +1988,8 @@ mod tests {
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
+            answer: crate::progress::AnswerPlace::Progress,
+            sign: None,
         }
     }
 

@@ -40,7 +40,6 @@ fn broker(directory: &Path) -> (BrokerFixture, ResolvedBroker) {
             vec![capability(grant)],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some(principal.parse().unwrap()),
         );
         Some((reply, Vec::new()))
@@ -49,6 +48,7 @@ fn broker(directory: &Path) -> (BrokerFixture, ResolvedBroker) {
         socket_path: fixture.socket().to_owned(),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     (fixture, resolved)
 }
@@ -197,7 +197,7 @@ async fn mail_is_announced_in_a_turn_whose_opening_question_came_from_a_job_sinc
     let question = crate::wake::Anchor::for_job(&room_message("u1", ROOT, ROOT, "hello"), &bound)
         .unwrap()
         .question_inbound(
-            dekopon_process::JobId::new(3),
+            dekopon_process::SubagentId::new(dekopon_process::JobId::new(3), 1),
             "which release?".to_owned(),
             None,
             stopped,
@@ -293,7 +293,6 @@ async fn mail_for_a_person_who_joined_a_channel_turn_is_not_announced_in_it() {
             vec![capability("mail.read")],
             Vec::new(),
             BTreeMap::new(),
-            None,
             Some(principal.parse().unwrap()),
         )
         .with_space(Some(vec!["mail.read".parse().unwrap()]))

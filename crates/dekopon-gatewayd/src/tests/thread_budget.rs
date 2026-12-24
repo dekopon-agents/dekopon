@@ -110,6 +110,10 @@ async fn a_tick_at_the_shell_thread_cap_is_refused_without_holding_admission() {
         refusal,
         Err(Failure::Limit(LimitExceeded::ShellThreads { maximum: 1 }))
     ));
+    assert!(matches!(
+        ticks.join_next().await.unwrap().unwrap().result,
+        crate::wake::TickResult::Skipped
+    ));
     assert!(ticks.is_empty());
     assert!(observed.try_recv().is_err());
     assert!(
@@ -126,14 +130,16 @@ async fn a_tick_at_the_shell_thread_cap_is_refused_without_holding_admission() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("reason"), Some("shell-threads"));
     assert_eq!(refused[0].field("limit.maximum"), Some("1"));
-    assert!(store.take_due(due).unwrap().ticks.is_empty());
+    let skipped = SystemTime::now();
+    assert!(store.take_due(skipped).unwrap().ticks.is_empty());
     assert_eq!(
         store
-            .take_due(due + Duration::from_secs(60))
+            .take_due(skipped + Duration::from_secs(31))
             .unwrap()
             .ticks
             .len(),
-        1
+        1,
+        "a skipped check runs again within a minute, not at its next interval"
     );
     drop(held);
     assert!(runner.shell_threads.reserve::<1>().is_ok());

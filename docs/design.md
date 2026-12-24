@@ -28,7 +28,7 @@ An argument to keep or add code on any of these grounds is rejected.
 
 - **Idempotency, exactly-once, duplicate-effect defense, automatic command retries.** A failed command
   goes back to the model, which decides whether to try again. The client may retry a model call
-  that produced no output.
+  whose output nobody saw.
 - **Crash durability, reconciliation, quarantine, tamper detection.** A failure fails fast, leaves
   one trace record and has a reset path. Detection that can't fix anything isn't built.
 - **An authorized endpoint that transforms what it received.** The broker refuses a response that
@@ -134,14 +134,14 @@ model](security-model.md#the-guest-model-proxy-trusts-the-jail-to-name-its-vm); 
 
 ### Token budgets
 
-An agent can have a token budget, and its own model calls and its proxied calls draw on the same one
+An agent's own and proxied model calls draw on one optional token budget
 ([`crates/dekopon-model-token-governor`](../crates/dekopon-model-token-governor)). Each call
-reserves an estimate before it's sent and settles to the reported usage, so concurrent sessions
-can't both pass and overspend. A call costs raw input plus output, and cached input counts in full:
+reserves an estimate and settles to the reported usage, so concurrent sessions
+can't both pass and overspend. A job refused partway gets one last call past the limit to hand over
+what it found. A call costs raw input plus output, and cached input counts in full:
 a coding agent re-sends its whole cached context on every request, so size its budget for that, not
-for chat. Budgets live in gateway memory. Restoring them at boot from the telemetry store is best
-effort, under-counts whatever the exporter dropped, and assumes one gateway at a time, which the
-chart guarantees by never running two pods at once.
+for chat. The durable store keeps a row per budgeted call, so a restart hands back nothing already
+spent. A call cut off by a crash is charged its estimate: the provider may have billed it.
 
 ## Accepted implementation decisions
 

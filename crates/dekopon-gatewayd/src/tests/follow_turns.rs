@@ -21,7 +21,6 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
                 vec![capability("dekopon-provider-follow.stay")],
                 Vec::new(),
                 BTreeMap::new(),
-                None,
                 Some("speaker".parse().unwrap()),
             ),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
@@ -159,14 +158,12 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
                 vec![capability("cli-probe.reverse")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("owner".parse().unwrap()),
             ),
             ResponseEnvelope::chat_capabilities(
                 vec![capability("cli-probe.upper")],
                 vec!["probe".into()],
                 BTreeMap::new(),
-                None,
                 Some("non-owner".parse().unwrap()),
             ),
             refused_command(
@@ -187,6 +184,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
             socket_path: broker.socket().to_path_buf(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         },
         Arc::clone(&models),
         4,
@@ -335,6 +333,7 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
             socket_path: broker.socket().to_path_buf(),
             server_uid: crate::current_uid(),
             frame: FrameLimits::default(),
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
         };
         let models = ModelScript::forbidden();
         let mut runner = Arc::into_inner(runner(resolved, Arc::clone(&models), 4)).unwrap();
@@ -400,6 +399,7 @@ async fn an_inactive_invitation_runs_nothing(asked: bool) {
         socket_path: broker.socket().to_path_buf(),
         server_uid: crate::current_uid(),
         frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
     };
     let models = ModelScript::forbidden();
     let mut runner = Arc::into_inner(runner(resolved, Arc::clone(&models), 4)).unwrap();
@@ -414,7 +414,7 @@ async fn an_inactive_invitation_runs_nothing(asked: bool) {
     inbound.message_id = MessageId::Follow("native-id".into(), 0);
     if asked {
         let anchor = crate::wake::Anchor::for_job(&inbound, &route).unwrap();
-        let id = dekopon_process::JobId::new(1);
+        let id = dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1);
         inbound = anchor.question_inbound(id, inbound.text, None, CancelSignal::never());
     }
     let driver = Arc::new(RecordingDriver::default());

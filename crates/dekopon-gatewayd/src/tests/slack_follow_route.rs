@@ -73,9 +73,8 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         );
         let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, first);
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, second.clone());
+        gateway.dispatch(&mut sessions, &mut pending, first);
+        gateway.dispatch(&mut sessions, &mut pending, second.clone());
         assert!(sessions.is_empty(), "follow text waits instead of steering");
         let [batch] = pending
             .due(tokio::time::Instant::now() + Duration::from_secs(31))
@@ -187,15 +186,14 @@ async fn a_slack_mention_takes_the_waiting_lines_whoever_sends_it() {
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
         let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
         for _ in 0..2 {
             let line = next_message(&mut transport).await;
-            gateway.dispatch(&mut sessions, &mut collector, &mut pending, line);
+            gateway.dispatch(&mut sessions, &mut pending, line);
         }
         assert!(sessions.is_empty());
         let mention = next_message(&mut transport).await;
         let asker = mention.subject.clone();
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, mention);
+        gateway.dispatch(&mut sessions, &mut pending, mention);
         assert_eq!(sessions.len(), 1);
         assert!(
             pending.deadline().is_none(),
@@ -227,6 +225,84 @@ async fn a_slack_mention_takes_the_waiting_lines_whoever_sends_it() {
         assert!(
             matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }), .. } if subjects == asker)
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_mention_names_the_files_of_the_post_it_takes() {
+    const CHART: &str = "[posted a file: chart.png; Slack message 1700000000.000002, file F0199]";
+    let chart = json!({
+        "id": "F0199",
+        "name": "chart.png",
+        "mimetype": "image/png",
+        "size": 3,
+        "url_private_download": "https://files.slack.com/files-pri/chart.png"
+    });
+    let nameless = json!({"id": "F0200", "mimetype": "image/png"});
+    for (text, files, shown) in [
+        ("", json!([chart]), CHART.to_owned()),
+        (
+            "from last night",
+            json!([chart]),
+            format!("{CHART}\nfrom last night"),
+        ),
+        (
+            "",
+            json!([chart, nameless]),
+            format!("{CHART}\n[posted a file: unnamed (image)]"),
+        ),
+    ] {
+        let fixture = SlackFollowFixture::new().await;
+        fixture
+            .table
+            .stay_and_write(
+                &fixture.key,
+                crate::follow::FollowHome::Memory,
+                SystemTime::now(),
+            )
+            .unwrap();
+        let mut post = channel_message("u9xyz", "1700000000.000002", Some(FOLLOW_ROOT), text);
+        post["subtype"] = json!("file_share");
+        post["files"] = files;
+        let socket = spawn_socket_mock(vec![
+            events_envelope("post", post),
+            events_envelope(
+                "mention",
+                app_mention(
+                    "u8other",
+                    "1700000000.000003",
+                    Some(FOLLOW_ROOT),
+                    "<@u0botbot> what does this show?",
+                ),
+            ),
+        ]);
+        let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+        let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
+        transport.connect().await.unwrap();
+        let (broker, _observed) =
+            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([answer("Let me look.")]);
+        let driver = Arc::new(RecordingDriver::default());
+        let gateway = follow_gateway(&fixture, broker, &models, &driver);
+        let mut pending = crate::follow::Debounce::default();
+        let mut sessions = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let message = next_message(&mut transport).await;
+            gateway.dispatch(&mut sessions, &mut pending, message);
+        }
+        while let Some(result) = sessions.join_next().await {
+            result.expect("mention session completes");
+        }
+        assert_eq!(models.requests(), 1);
+        let prompt = models.prompt(0);
+        let users: Vec<_> = prompt
+            .iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(users.len(), 2, "{users:?}");
+        assert_eq!(users[0], format!("[message from u9xyz]\n{shown}"));
+        assert!(users[1].contains("what does this show?"));
     }
 }
 
@@ -339,8 +415,7 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
         let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, owned);
+        gateway.dispatch(&mut sessions, &mut pending, owned);
         if ticket {
             assert!(sessions.is_empty(), "an Active ticket still debounces");
             assert!(pending.deadline().is_some());
@@ -394,8 +469,7 @@ async fn a_slack_follow_dispatch_without_a_ticket_starts_only_an_inherited_conti
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
         let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
-        gateway.dispatch(&mut sessions, &mut collector, &mut pending, message);
+        gateway.dispatch(&mut sessions, &mut pending, message);
         assert_eq!(sessions.len(), usize::from(inherited));
         assert!(pending.deadline().is_none());
         while let Some(result) = sessions.join_next().await {

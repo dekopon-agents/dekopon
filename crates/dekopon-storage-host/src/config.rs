@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::fs_quota::FsConfig;
+use crate::{fs_quota::FsConfig, layout::ENTRY_CHARGE};
 
 const TIB: u64 = 1024 * 1024 * 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -11,23 +13,9 @@ const MIB: u64 = 1024 * 1024;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StorageLimits {
     pub max_root_bytes: u64,
-    pub max_namespaces: u64,
     pub max_namespace_bytes: u64,
-    pub max_files_per_namespace: u64,
     pub max_file_bytes: u64,
     pub max_open_handles: u64,
-    pub max_handles_per_invocation: u64,
-    pub max_host_calls_per_invocation: u64,
-    pub max_read_bytes_per_call: u64,
-    pub max_read_bytes_per_invocation: u64,
-    pub max_write_bytes_per_call: u64,
-    pub max_write_bytes_per_invocation: u64,
-    pub max_entropy_bytes_per_call: u64,
-    pub max_entropy_bytes_per_invocation: u64,
-    pub lock_timeout_ms: u64,
-    pub finalization_budget_ms: u64,
-    pub max_active_invocations: u64,
-    pub startup_max_entries: u64,
     #[serde(default)]
     pub fs: FsConfig,
 }
@@ -36,61 +24,48 @@ impl Default for StorageLimits {
     fn default() -> Self {
         Self {
             max_root_bytes: 2 * GIB,
-            max_namespaces: 4_096,
             max_namespace_bytes: 64 * MIB,
-            max_files_per_namespace: 64,
             max_file_bytes: 16 * MIB,
             max_open_handles: 256,
-            max_handles_per_invocation: 32,
-            max_host_calls_per_invocation: 4_096,
-            max_read_bytes_per_call: 256 * 1024,
-            max_read_bytes_per_invocation: 16 * MIB,
-            max_write_bytes_per_call: 16 * MIB,
-            max_write_bytes_per_invocation: 16 * MIB,
-            max_entropy_bytes_per_call: 256,
-            max_entropy_bytes_per_invocation: 4_096,
-            lock_timeout_ms: 5_000,
-            finalization_budget_ms: 5_000,
-            max_active_invocations: 64,
-            startup_max_entries: 100_000,
             fs: FsConfig::default(),
         }
     }
 }
 
+// Not part of `StorageLimits`, so no configuration file can set these.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageBounds {
+    pub read_bytes_per_call: u64,
+    pub write_bytes_per_call: u64,
+    pub random_bytes_per_call: u32,
+    pub lock_timeout: Duration,
+    pub finalization_budget: Duration,
+}
+
+impl Default for StorageBounds {
+    fn default() -> Self {
+        Self {
+            read_bytes_per_call: 256 * 1024,
+            write_bytes_per_call: 16 * MIB,
+            random_bytes_per_call: 256,
+            lock_timeout: Duration::from_secs(5),
+            finalization_budget: Duration::from_secs(5),
+        }
+    }
+}
+
 impl StorageLimits {
+    // Every entry is charged `ENTRY_CHARGE`, so a store within `maxRootBytes` never holds more.
+    pub(crate) const fn max_entries(&self) -> u64 {
+        self.max_root_bytes / ENTRY_CHARGE
+    }
+
     pub fn validate(&self) -> Result<(), StorageConfigError> {
         let positive = [
             ("maxRootBytes", self.max_root_bytes),
-            ("maxNamespaces", self.max_namespaces),
             ("maxNamespaceBytes", self.max_namespace_bytes),
-            ("maxFilesPerNamespace", self.max_files_per_namespace),
             ("maxFileBytes", self.max_file_bytes),
             ("maxOpenHandles", self.max_open_handles),
-            ("maxHandlesPerInvocation", self.max_handles_per_invocation),
-            (
-                "maxHostCallsPerInvocation",
-                self.max_host_calls_per_invocation,
-            ),
-            ("maxReadBytesPerCall", self.max_read_bytes_per_call),
-            (
-                "maxReadBytesPerInvocation",
-                self.max_read_bytes_per_invocation,
-            ),
-            ("maxWriteBytesPerCall", self.max_write_bytes_per_call),
-            (
-                "maxWriteBytesPerInvocation",
-                self.max_write_bytes_per_invocation,
-            ),
-            ("maxEntropyBytesPerCall", self.max_entropy_bytes_per_call),
-            (
-                "maxEntropyBytesPerInvocation",
-                self.max_entropy_bytes_per_invocation,
-            ),
-            ("lockTimeoutMs", self.lock_timeout_ms),
-            ("finalizationBudgetMs", self.finalization_budget_ms),
-            ("maxActiveInvocations", self.max_active_invocations),
-            ("startupMaxEntries", self.startup_max_entries),
         ];
         if let Some((field, _)) = positive.into_iter().find(|(_, value)| *value == 0) {
             return Err(StorageConfigError::Zero { field });
@@ -98,55 +73,9 @@ impl StorageLimits {
 
         let ceilings = [
             ("maxRootBytes", self.max_root_bytes, TIB),
-            ("maxNamespaces", self.max_namespaces, 65_536),
             ("maxNamespaceBytes", self.max_namespace_bytes, GIB),
-            ("maxFilesPerNamespace", self.max_files_per_namespace, 1_024),
             ("maxFileBytes", self.max_file_bytes, 256 * MIB),
             ("maxOpenHandles", self.max_open_handles, 4_096),
-            (
-                "maxHandlesPerInvocation",
-                self.max_handles_per_invocation,
-                256,
-            ),
-            (
-                "maxHostCallsPerInvocation",
-                self.max_host_calls_per_invocation,
-                1_000_000,
-            ),
-            (
-                "maxReadBytesPerCall",
-                self.max_read_bytes_per_call,
-                16 * MIB,
-            ),
-            (
-                "maxReadBytesPerInvocation",
-                self.max_read_bytes_per_invocation,
-                GIB,
-            ),
-            (
-                "maxWriteBytesPerCall",
-                self.max_write_bytes_per_call,
-                16 * MIB,
-            ),
-            (
-                "maxWriteBytesPerInvocation",
-                self.max_write_bytes_per_invocation,
-                GIB,
-            ),
-            (
-                "maxEntropyBytesPerCall",
-                self.max_entropy_bytes_per_call,
-                4 * 1024,
-            ),
-            (
-                "maxEntropyBytesPerInvocation",
-                self.max_entropy_bytes_per_invocation,
-                64 * 1024,
-            ),
-            ("lockTimeoutMs", self.lock_timeout_ms, 60_000),
-            ("finalizationBudgetMs", self.finalization_budget_ms, 60_000),
-            ("maxActiveInvocations", self.max_active_invocations, 1_024),
-            ("startupMaxEntries", self.startup_max_entries, 1_000_000),
         ];
         if let Some((field, value, maximum)) = ceilings
             .into_iter()
@@ -161,18 +90,6 @@ impl StorageLimits {
 
         let relationships = [
             (
-                self.max_read_bytes_per_call <= self.max_read_bytes_per_invocation,
-                "read call <= invocation",
-            ),
-            (
-                self.max_write_bytes_per_call <= self.max_write_bytes_per_invocation,
-                "write call <= invocation",
-            ),
-            (
-                self.max_entropy_bytes_per_call <= self.max_entropy_bytes_per_invocation,
-                "entropy call <= invocation",
-            ),
-            (
                 self.max_file_bytes <= self.max_namespace_bytes,
                 "file <= namespace",
             ),
@@ -180,27 +97,9 @@ impl StorageLimits {
                 self.max_namespace_bytes <= self.max_root_bytes,
                 "namespace <= root",
             ),
-            (
-                self.max_handles_per_invocation <= self.max_open_handles,
-                "invocation handles <= process handles",
-            ),
         ];
         if let Some((_, relationship)) = relationships.into_iter().find(|(valid, _)| !valid) {
             return Err(StorageConfigError::Relationship { relationship });
-        }
-
-        // startupMaxEntries also caps live root-wide entries; the +7 covers the three root entries,
-        // the base, its lease, one generation, and that generation's data directory before any
-        // namespace file.
-        let one_namespace = self
-            .max_files_per_namespace
-            .checked_add(7)
-            .ok_or(StorageConfigError::Arithmetic)?;
-        if one_namespace > self.startup_max_entries {
-            return Err(StorageConfigError::RestartCapacity {
-                required: one_namespace,
-                configured: self.startup_max_entries,
-            });
         }
         self.fs.validate()
     }
@@ -218,10 +117,6 @@ pub enum StorageConfigError {
     },
     #[error("invalid storage relationship: {relationship}")]
     Relationship { relationship: &'static str },
-    #[error("storage limit arithmetic overflowed")]
-    Arithmetic,
-    #[error("startupMaxEntries {configured} cannot scan runtime-admissible {required} entries")]
-    RestartCapacity { required: u64, configured: u64 },
     #[error("storage.fs maxBytes {max_bytes}{} exceeds maxTotalBytes {max_total_bytes}", OverrideFor(agent.as_deref()))]
     PoolCapOverTotal {
         agent: Option<String>,
@@ -267,7 +162,7 @@ impl std::fmt::Display for OverrideFor<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StorageConfigError, StorageLimits};
+    use super::StorageLimits;
 
     #[test]
     fn retired_gc_recovery_and_quarantine_keys_are_unknown() {
@@ -286,6 +181,20 @@ mod tests {
             "gcMaxNamespacesPerPass",
             "gcMaxBytesPerPass",
             "maxQuarantinedNamespaces",
+            "maxNamespaces",
+            "maxFilesPerNamespace",
+            "maxHandlesPerInvocation",
+            "maxHostCallsPerInvocation",
+            "maxReadBytesPerCall",
+            "maxReadBytesPerInvocation",
+            "maxWriteBytesPerCall",
+            "maxWriteBytesPerInvocation",
+            "maxEntropyBytesPerCall",
+            "maxEntropyBytesPerInvocation",
+            "lockTimeoutMs",
+            "finalizationBudgetMs",
+            "maxActiveInvocations",
+            "startupMaxEntries",
         ] {
             let mut value = valid.clone();
             value
@@ -308,15 +217,5 @@ mod tests {
         StorageLimits::default()
             .validate()
             .expect("defaults validate");
-    }
-
-    #[test]
-    fn restart_scanner_must_cover_runtime_state() {
-        let mut limits = StorageLimits::default();
-        limits.startup_max_entries = limits.max_files_per_namespace;
-        assert!(matches!(
-            limits.validate(),
-            Err(StorageConfigError::RestartCapacity { .. })
-        ));
     }
 }

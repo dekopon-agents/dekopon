@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::{
     control::{
         router,
-        tests::{AUDIENCE, routes, routes_with_authored_prompt, scope, signing_fixture},
+        tests::{AUDIENCE, routes, routes_with_authored_prompt, scope, signing_fixture, stores},
     },
     store::{DurableSettings, LegacyInputs, SyncMode},
 };
@@ -15,7 +15,12 @@ use super::*;
 
 const SET_DETAILED: &[u8] = br#"{"set":{"progressDetail":"detailed"}}"#;
 
-fn signed(signer: &ConfirmedKey, operation: &str, scope: Scope, body: Option<&[u8]>) -> Redacted {
+pub(super) fn signed(
+    signer: &ConfirmedKey,
+    operation: &str,
+    scope: Scope,
+    body: Option<&[u8]>,
+) -> Redacted {
     let now = clock().unwrap().as_secs();
     let hash = body.map(|bytes| Sha256::digest(bytes).into());
     signer
@@ -23,7 +28,7 @@ fn signed(signer: &ConfirmedKey, operation: &str, scope: Scope, body: Option<&[u
         .unwrap()
 }
 
-async fn send(
+pub(super) async fn send(
     router: &Router,
     method: Method,
     assertion: &str,
@@ -42,7 +47,7 @@ async fn send(
         .unwrap()
 }
 
-async fn json(response: Response) -> Value {
+pub(super) async fn json(response: Response) -> Value {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), 4096)
         .await
@@ -66,7 +71,7 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     let router = router(
         routes().await,
         verifier,
-        Some(Arc::clone(&store)),
+        stores(Some(Arc::clone(&store))),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
@@ -304,14 +309,14 @@ async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer:
             channel_read.expose(),
             "application/json",
             b"".as_slice(),
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
         ),
         (
             Method::PATCH,
             channel_patch.expose(),
             "application/json",
             SET_DETAILED,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
         ),
         (
             Method::PATCH,
@@ -354,7 +359,7 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
     let router = router(
         routes_with_authored_prompt(AUTHORED, true).await,
         verifier,
-        Some(Arc::clone(&store)),
+        stores(Some(Arc::clone(&store))),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );
@@ -368,16 +373,32 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
 
     let mut group = owner.clone();
     group.conversation.kind = ConversationKind::GroupDirectMessage;
-    group.conversation.id = "g0123abc".to_owned();
     let group_read = signed(&signer, SETTINGS_READ_OPERATION, group.clone(), None);
     let group_patch = signed(&signer, SETTINGS_PATCH_OPERATION, group, Some(SET_PROMPT));
-    for (method, token, body) in [
-        (Method::GET, group_read.expose(), b"".as_slice()),
-        (Method::PATCH, group_patch.expose(), SET_PROMPT),
-    ] {
-        let response = send(&router, method, token, "application/json", body).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    }
+    let shown = json(
+        send(
+            &router,
+            Method::GET,
+            group_read.expose(),
+            "application/json",
+            b"",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        shown.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["progressDetail", "footerTemplate"]
+    );
+    let refused = send(
+        &router,
+        Method::PATCH,
+        group_patch.expose(),
+        "application/json",
+        SET_PROMPT,
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         store
             .settings(&owner.principal, &owner.agent)
@@ -415,7 +436,7 @@ fn saved_row(store: &DurableStore) -> rusqlite::types::Value {
         .unwrap()
 }
 
-async fn patch(
+pub(super) async fn patch(
     router: &Router,
     signer: &ConfirmedKey,
     owner: &Scope,
@@ -457,7 +478,7 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
     let router = router(
         generation.clone(),
         verifier,
-        Some(Arc::clone(&store)),
+        stores(Some(Arc::clone(&store))),
         crate::session::MailRoom::idle(),
         crate::children::tests::idle(),
     );

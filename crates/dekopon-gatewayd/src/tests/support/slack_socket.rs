@@ -6,6 +6,14 @@ pub(crate) struct SocketMock {
 }
 
 pub(crate) fn spawn_socket_mock(frames: Vec<Value>) -> SocketMock {
+    let (mock, feed) = spawn_fed_socket_mock();
+    for frame in frames {
+        feed.send(frame).expect("the socket mock takes frames");
+    }
+    mock
+}
+
+pub(crate) fn spawn_fed_socket_mock() -> (SocketMock, mpsc::UnboundedSender<Value>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("socket mock binds");
     let address = listener.local_addr().expect("socket mock address");
     listener
@@ -13,6 +21,7 @@ pub(crate) fn spawn_socket_mock(frames: Vec<Value>) -> SocketMock {
         .expect("socket mock is pollable");
     let listener = tokio::net::TcpListener::from_std(listener).expect("socket mock adopts");
     let (acks, receiver) = mpsc::unbounded_channel();
+    let (feed, mut frames) = mpsc::unbounded_channel::<Value>();
     tokio::spawn(async move {
         let Ok((stream, _)) = listener.accept().await else {
             return;
@@ -26,12 +35,20 @@ pub(crate) fn spawn_socket_mock(frames: Vec<Value>) -> SocketMock {
         if socket.send(Message::text(hello)).await.is_err() {
             return;
         }
-        for frame in frames {
-            if socket.send(Message::text(frame.to_string())).await.is_err() {
+        loop {
+            let message = tokio::select! {
+                biased;
+                Some(frame) = frames.recv() => {
+                    if socket.send(Message::text(frame.to_string())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                message = socket.next() => message,
+            };
+            let Some(Ok(message)) = message else {
                 return;
-            }
-        }
-        while let Some(Ok(message)) = socket.next().await {
+            };
             if let Message::Text(text) = message {
                 #[allow(
                     clippy::let_underscore_must_use,
@@ -43,10 +60,11 @@ pub(crate) fn spawn_socket_mock(frames: Vec<Value>) -> SocketMock {
         }
     });
 
-    SocketMock {
+    let mock = SocketMock {
         url: format!("ws://{address}"),
         acks: receiver,
-    }
+    };
+    (mock, feed)
 }
 
 pub(crate) const BOT_USER: &str = "u0botbot";

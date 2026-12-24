@@ -117,17 +117,21 @@ impl ChatModel for Model<'_> {
     ) -> Result<AssistantTurn, InferenceError> {
         let mut active = self.current.lock().clone();
         loop {
-            let mut emitted = false;
+            let mut received_text = false;
             let result = active
                 .client
                 .complete(messages, tools, options, &mut |event| {
                     if let TurnEvent::TextDelta(_) = &event {
-                        emitted = true;
+                        received_text = true;
                     }
                     on_event(event)
                 });
             let error = match result {
-                Err(error) if !emitted && error.allows_failover() => error,
+                Err(error)
+                    if !(received_text && options.shows_live_text()) && error.allows_failover() =>
+                {
+                    error
+                }
                 other => return other,
             };
             let step = active.step + 1;
@@ -135,12 +139,18 @@ impl ChatModel for Model<'_> {
                 return Err(error);
             };
             let from = active.client.model_key();
+            let upstream = error.upstream();
             dekopon_core::warn_event!(
                 event: "gateway_model_failover",
                 class: error.kind().as_str(),
                 error: &error,
                 model.from = from.upstream(),
-                model.to = next.vendor_model()
+                model.to = next.vendor_model(),
+                model.upstream = upstream.provider,
+                model.upstream_code = upstream.code,
+                provider.code = upstream.router_code,
+                provider.error_type = upstream.error_type,
+                output.partial = received_text
             );
             if *self.cancel.borrow() || on_event(TurnEvent::RetryAnswered).is_break() {
                 return Err(InferenceError::Cancelled);

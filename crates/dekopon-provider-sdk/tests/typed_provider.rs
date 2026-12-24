@@ -381,11 +381,6 @@ macro_rules! refused_native_import {
     };
 }
 refused_native_import!(
-    JsonlFixture,
-    JsonlCall,
-    dekopon_provider_sdk::provider::Storage<dekopon_provider_sdk::provider::Jsonl>
-);
-refused_native_import!(
     DurableFixture,
     DurableCall,
     dekopon_provider_sdk::provider::Storage<dekopon_provider_sdk::provider::DurableFiles>
@@ -500,7 +495,6 @@ fn native_storage_and_assets_require_the_real_component_harness_even_in_a_tuple(
             "this capability needs the component harness (Harness<P>)\n"
         );
     }
-    requires_harness::<JsonlFixture>();
     requires_harness::<DurableFixture>();
     requires_harness::<AssetsFixture>();
     requires_harness::<HttpAssetsFixture>();
