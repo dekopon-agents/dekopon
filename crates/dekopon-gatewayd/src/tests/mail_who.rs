@@ -19,12 +19,9 @@ use axum::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dekopon_agent::arrival::MailId;
-use dekopon_broker_protocol::{
-    GenerationOutcome,
-    gateway_control::{
-        MAIL_SEND_ACROSS_OPERATION, MAIL_SEND_ACROSS_PATH, MAIL_SEND_OPERATION, MAIL_SEND_PATH,
-        MAIL_WHO_OPERATION, MAIL_WHO_PATH,
-    },
+use dekopon_broker_protocol::gateway_control::{
+    MAIL_SEND_ACROSS_OPERATION, MAIL_SEND_ACROSS_PATH, MAIL_SEND_OPERATION, MAIL_SEND_PATH,
+    MAIL_WHO_OPERATION, MAIL_WHO_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_test_support::{provider_fixture, shutdown_on};
@@ -71,8 +68,7 @@ struct Rig {
 
 fn write(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = root.join(name);
-    fs::write(&path, bytes).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    publish_file(&path, bytes);
     path
 }
 
@@ -273,13 +269,10 @@ impl Rig {
     }
 
     async fn reload(&self, policy: &str) {
-        write(&self.root, "policies.cedar", policy.as_bytes());
         let client = self.children.client().unwrap();
         let active = client.observe_generation().await.unwrap();
-        let next = client.prepare_generation(active.digest).await.unwrap();
-        assert_eq!(next.outcome, GenerationOutcome::Prepared);
-        let committed = client.commit_generation(next.digest).await.unwrap();
-        assert_eq!(committed.outcome, GenerationOutcome::Applied);
+        write(&self.root, "policies.cedar", policy.as_bytes());
+        broker_polled(&client, |observed| observed.digest != active.digest).await;
     }
 
     async fn run(&self, script: &str) -> String {

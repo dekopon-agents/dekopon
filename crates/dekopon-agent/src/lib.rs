@@ -3353,9 +3353,6 @@ mod tests {
                     | BrokerRequest::SpoolOutput { .. }
                     | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::UpcallResult { .. }
-                    | BrokerRequest::PrepareGeneration { .. }
-                    | BrokerRequest::CommitGeneration { .. }
-                    | BrokerRequest::AbortGeneration { .. }
                     | BrokerRequest::ObserveGeneration) => {
                         panic!("unexpected request {other:?}")
                     }
