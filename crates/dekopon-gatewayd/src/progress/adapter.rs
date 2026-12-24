@@ -384,7 +384,7 @@ pub(crate) fn record(event: &ProgressEvent) {
             },
             "gateway.progress"
         ),
-        ProgressEvent::StepStarted { doing } => tracing::info!(
+        ProgressEvent::StepStarted { doing, .. } => tracing::info!(
             target: "dekopon_gatewayd::audit",
             { audit.event = "gateway.progress", kind = "step_started", doing = doing.as_ref().map(ProgressNote::as_str) },
             "gateway.progress"

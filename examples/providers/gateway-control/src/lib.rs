@@ -27,7 +27,7 @@ struct Control;
     name = "dekopon",
     version,
     about = Control::DESCRIPTION,
-    after_help = "Examples:\n  dekopon settings show  # what this person can change, such as progress detail\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
+    after_help = "Examples:\n  dekopon settings show  # what can change here, such as showing your commands\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once"
 )]
 struct Command {
     #[command(subcommand)]
@@ -41,7 +41,7 @@ enum Resource {
         #[command(subcommand)]
         operation: AgentOperation,
     },
-    /// Set a template for the line under your answers in this conversation, or change personal settings
+    /// Show your commands while you work, set a template for the line under your answers in this conversation, or change personal settings
     Settings {
         #[command(subcommand)]
         operation: SettingsOperation,
@@ -71,11 +71,11 @@ enum AgentOperation {
 
 #[derive(Subcommand)]
 enum SettingsOperation {
-    /// Show the line template, its variables and a sample. In a Slack direct message, also show personal settings
+    /// Show the line template, its variables and a sample, and in Slack the progressDetail choices. In a Slack direct message, also show personal settings
     Show,
-    /// Set or reset the line template for this conversation. In a Slack direct message, also personal settings
+    /// Set or reset the line template or, in Slack, progressDetail. In a Slack direct message, also personal settings
     #[command(
-        after_help = "footerTemplate is the line under your answers in this conversation. It lasts until the gateway restarts and wins over a saved footer. dekopon settings show lists its variables.\n\nSet it:\n  dekopon settings patch --json '{\"set\":{\"footerTemplate\":\"{{ total|int }} s{% if first_token > 5 %} 🐌 slow start{% endif %}\"}}'\nClear it:\n  dekopon settings patch --json '{\"reset\":[\"footerTemplate\"]}'\nAdd \"preview\":true beside set to see a sample without setting it."
+        after_help = "progressDetail is what people see while you work: plain words (plain), the commands you run (detailed) or nothing (off). It starts with the next message and lasts until it is changed. In a direct message it is that person's own choice. In a channel or group it is one choice for everyone there, in every thread, and detailed shows them all your commands.\n\nShow your commands:\n  dekopon settings patch --json '{\"set\":{\"progressDetail\":\"detailed\"}}'\nGo back to the default:\n  dekopon settings patch --json '{\"reset\":[\"progressDetail\"]}'\n\nfooterTemplate is the line under your answers in this conversation. It lasts until the gateway restarts and wins over a saved footer. dekopon settings show lists its variables.\n\nSet it:\n  dekopon settings patch --json '{\"set\":{\"footerTemplate\":\"{{ total|int }} s{% if first_token > 5 %} 🐌 slow start{% endif %}\"}}'\nClear it:\n  dekopon settings patch --json '{\"reset\":[\"footerTemplate\"]}'\nAdd \"preview\":true beside set to see a sample without setting it."
     )]
     Patch {
         /// JSON object containing set and reset members
@@ -181,7 +181,7 @@ struct ReadSettings;
 impl Capability for ReadSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.read";
-    const DESCRIPTION: &'static str = "Read the conversation's answer line template and, in a Slack direct message, the user's effective settings";
+    const DESCRIPTION: &'static str = "Read the conversation's answer line template and, in Slack, how much progress it shows. In a Slack direct message, also the user's effective settings";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;
@@ -210,7 +210,7 @@ struct PatchSettings;
 impl Capability for PatchSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.patch";
-    const DESCRIPTION: &'static str = "Set or reset the conversation's answer line template or, in a Slack direct message, the user's personal settings";
+    const DESCRIPTION: &'static str = "Set or reset the conversation's answer line template or, in Slack, how much progress it shows. In a Slack direct message, also the user's personal settings";
     const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = PatchInput;
