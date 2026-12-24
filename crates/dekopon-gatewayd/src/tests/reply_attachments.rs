@@ -2355,6 +2355,7 @@ async fn the_next_turn_hears_once_whether_a_file_may_have_arrived_also_after_a_r
                 thread_ts: "1712345678.000100".into(),
                 message_ts: "1712345678.000100".into(),
                 initiator_user_id: "u9xyz".into(),
+                initiator_team_id: "T0123ABC".to_owned(),
                 conversation_id: inbound.conversation.key(),
             });
         }
