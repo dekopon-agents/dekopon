@@ -751,6 +751,7 @@ pub struct ResolvedConfig {
     pub plaintext_hosts: PlaintextHosts,
     pub broker_limits: BrokerLimits,
     pub server_limits: ServerLimitsConfig,
+    pub(crate) call_allowance: Duration,
     pub storage: Option<StorageConfig>,
     pub assets: Option<AssetsConfig>,
     pub chat_memory: ChatMemory,
@@ -1609,22 +1610,23 @@ async fn resolve(
             minimum: maximum_response,
         });
     }
-    let mut minimum_shutdown = host_limits
-        .max_timeout
-        .checked_add(frame_limits.io_timeout)
-        .and_then(|duration| duration.checked_add(frame_limits.io_timeout))
+    let mut set_aside = frame_limits
+        .io_timeout
+        .checked_mul(2)
         .ok_or(ConfigError::InvalidServerLimits)?;
     if let Some(storage) = &storage {
-        minimum_shutdown = minimum_shutdown
+        set_aside = set_aside
             .checked_add(Duration::from_millis(storage.limits.lock_timeout_ms))
             .and_then(|duration| {
                 duration.checked_add(Duration::from_millis(storage.limits.finalization_budget_ms))
             })
             .ok_or(ConfigError::InvalidServerLimits)?;
     }
-    if server_limits.shutdown_grace() < minimum_shutdown {
-        return Err(ConfigError::ShortShutdownGrace);
-    }
+    let call_allowance = server_limits
+        .shutdown_grace()
+        .checked_sub(set_aside)
+        .filter(|allowance| !allowance.is_zero())
+        .ok_or(ConfigError::ShortShutdownGrace)?;
 
     let telemetry = config
         .telemetry
@@ -1680,6 +1682,7 @@ async fn resolve(
         plaintext_hosts,
         broker_limits: config.broker_limits,
         server_limits,
+        call_allowance,
         storage,
         assets,
         chat_memory: config.chat_memory.unwrap_or_default(),
@@ -1877,7 +1880,9 @@ pub enum ConfigError {
     StorageStateCollision,
     #[error("response frame maximum must be at least {minimum} bytes for configured host output")]
     SmallResponseFrame { minimum: usize },
-    #[error("shutdown grace must cover host, storage lock/finalization, and two frame deadlines")]
+    #[error(
+        "serverLimits.shutdownGraceMs must be more than twice serverLimits.ioTimeoutMs plus storage.lockTimeoutMs and storage.finalizationBudgetMs"
+    )]
     ShortShutdownGrace,
     #[error("invalid broker telemetry configuration")]
     Telemetry {

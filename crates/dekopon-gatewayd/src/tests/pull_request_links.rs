@@ -321,7 +321,6 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
             let mut sessions = tokio::task::JoinSet::new();
             gateway.dispatch(
                 &mut sessions,
-                &mut crate::collection::Collector::new(&[], 4),
                 &mut crate::follow::Debounce::default(),
                 inbound.clone(),
             );

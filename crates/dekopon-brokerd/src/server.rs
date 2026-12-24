@@ -11,7 +11,7 @@ use dekopon_broker::{
     AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, OutputSpool, SpoolError,
     WorkspaceCarry,
 };
-use dekopon_broker_host::{ScriptRequest, UpcallRequest};
+use dekopon_broker_host::{BrokerHostError, CallAllowance, OpenCall, ScriptRequest, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
     ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
@@ -22,8 +22,8 @@ use dekopon_broker_protocol::{
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, SecretDrn, SecretUseProposal,
-    retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, ProviderFailureDetail,
+    SecretDrn, SecretUseProposal, retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
@@ -75,6 +75,7 @@ pub struct ServerLimits {
     pub frame: FrameLimits,
     pub max_connections: usize,
     pub shutdown_grace: Duration,
+    pub call_allowance: Duration,
 }
 
 const UNBOUNDED_GRACE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
@@ -103,12 +104,18 @@ impl ShutdownDeadline {
     }
 }
 
+struct CallLimits {
+    frame: FrameLimits,
+    allowance: CallAllowance,
+}
+
 type ConnectionTasks = JoinSet<Result<(), ConnectionError>>;
 
 pub struct BrokerServer {
     source: ServerSource,
     limits: ServerLimits,
     deadline: ShutdownDeadline,
+    allowance: CallAllowance,
     open_connections: watch::Sender<usize>,
 }
 
@@ -143,6 +150,7 @@ impl BrokerServer {
             },
             limits,
             deadline: ShutdownDeadline::default(),
+            allowance: CallAllowance::new(limits.call_allowance),
             open_connections: watch::Sender::new(0),
         })
     }
@@ -169,6 +177,10 @@ impl BrokerServer {
 
     pub(crate) fn open_connections(&self) -> watch::Receiver<usize> {
         self.open_connections.subscribe()
+    }
+
+    pub(crate) fn call_allowance(&self) -> CallAllowance {
+        self.allowance.clone()
     }
 
     pub async fn serve<F>(self, listener: UnixListener, shutdown: F) -> Result<(), ServerError>
@@ -216,6 +228,7 @@ impl BrokerServer {
             }
         }
         let deadline = self.deadline.start(self.limits.shutdown_grace);
+        self.allowance.start();
         self.admit_backlog(listener, &semaphore, &refusal, &mut tasks);
 
         let drain = async {
@@ -252,7 +265,10 @@ impl BrokerServer {
             );
             return;
         };
-        let frame = self.limits.frame;
+        let limits = CallLimits {
+            frame: self.limits.frame,
+            allowance: self.allowance.clone(),
+        };
         match &self.source {
             ServerSource::Generations(coordination) => {
                 let coordination = Arc::clone(coordination);
@@ -264,7 +280,7 @@ impl BrokerServer {
                         &generation.ready.broker,
                         &generation.ready.github_logins,
                         &generation.ready.identities,
-                        frame,
+                        limits,
                         Some(&coordination),
                     )
                     .await
@@ -280,7 +296,7 @@ impl BrokerServer {
                         &broker,
                         &GithubLogins::new(),
                         &identities,
-                        frame,
+                        limits,
                         None,
                     )
                     .await
@@ -468,7 +484,10 @@ async fn handle(
     broker: &Broker,
     github_logins: &GithubLogins,
     identities: &BTreeMap<u32, MappedPeer>,
-    limits: FrameLimits,
+    CallLimits {
+        frame: limits,
+        allowance,
+    }: CallLimits,
     coordination: Option<&Coordination>,
 ) -> Result<(), ConnectionError> {
     let credentials = stream
@@ -526,6 +545,7 @@ async fn handle(
             return Err(ConnectionError::InvalidRequest);
         }
     };
+    let call = allowance.begin();
     let management_request = matches!(
         request.request,
         BrokerRequest::ManageSpools { .. } | BrokerRequest::ObserveGeneration
@@ -733,7 +753,7 @@ async fn handle(
                     }
                 })
                 .collect::<Vec<_>>();
-            let parsed = broker
+            let parsing = broker
                 .run_command(
                     context,
                     peer.attestor.as_ref(),
@@ -744,8 +764,12 @@ async fn handle(
                         .as_ref()
                         .is_some_and(|streams| streams.stdin.is_some()),
                 )
-                .instrument(command_span.clone())
-                .await;
+                .instrument(command_span.clone());
+            let parsed = tokio::select! {
+                biased;
+                parsed = parsing => parsed,
+                () = call.spent() => Err(BrokerHostError::BrokerStopping),
+            };
             match &parsed {
                 Ok(outcome) => {
                     command_span.record("outcome", command_run_outcome(outcome));
@@ -780,7 +804,13 @@ async fn handle(
                 Ok(CommandRunOutcome::Failed { error }) => {
                     return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
                 }
-                Err(error @ dekopon_broker_host::BrokerHostError::UnknownCommandWord { .. }) => {
+                Err(error @ BrokerHostError::BrokerStopping) => {
+                    command_span.in_scope(|| report_command_run_failure(resolved, &error));
+                    let ProviderFailureDetail { code, message } = dekopon_broker::broker_stopping();
+                    let error = dekopon_broker_protocol::ComponentFailure { code, message };
+                    return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
+                }
+                Err(error @ BrokerHostError::UnknownCommandWord { .. }) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
                     return answer_run(&mut stream, limits, RunOutcome::NotFound).await;
                 }
@@ -852,6 +882,7 @@ async fn handle(
                         sends_remaining,
                         streams,
                         cancel: Some(signal),
+                        call: call.clone(),
                         upcalls: Some(upcalls),
                     },
                 )
@@ -861,6 +892,7 @@ async fn handle(
                 secret_use: reported.2.as_ref(),
                 span: &span,
                 limits,
+                call: &call,
             };
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
@@ -914,6 +946,7 @@ async fn handle(
                         sends_remaining,
                         streams,
                         cancel: Some(signal),
+                        call: call.clone(),
                         upcalls: Some(upcalls),
                     },
                 )
@@ -923,6 +956,7 @@ async fn handle(
                 secret_use: secret_use.as_ref(),
                 span: &span,
                 limits,
+                call: &call,
             };
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
@@ -1123,6 +1157,7 @@ struct Upcaller<'a> {
     secret_use: Option<&'a SecretUseProposal>,
     span: &'a tracing::Span,
     limits: FrameLimits,
+    call: &'a OpenCall,
 }
 
 fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLogin {
@@ -1247,6 +1282,7 @@ impl Upcaller<'_> {
             tokio::select! {
                 received = &mut read => break received,
                 outcome = operation.as_mut(), if finished.is_none() => *finished = Some(outcome),
+                () = self.call.spent(), if finished.is_some() => return Ok(()),
             }
         };
         let (envelope, descriptors) = received.map_err(UpcallError::Frame)?;
@@ -1529,7 +1565,10 @@ mod generation_tests {
             &active.ready.broker,
             &active.ready.github_logins,
             &identities,
-            limits,
+            CallLimits {
+                frame: limits,
+                allowance: CallAllowance::default(),
+            },
             Some(coordination),
         ));
         let transact = async {
@@ -1568,7 +1607,10 @@ mod generation_tests {
             &pinned.ready.broker,
             &pinned.ready.github_logins,
             &pinned.ready.identities,
-            limits,
+            CallLimits {
+                frame: limits,
+                allowance: CallAllowance::default(),
+            },
             Some(coordination),
         ));
         let transact = async {
@@ -1617,7 +1659,10 @@ mod generation_tests {
             &pinned.ready.broker,
             &pinned.ready.github_logins,
             &pinned.ready.identities,
-            limits,
+            CallLimits {
+                frame: limits,
+                allowance: CallAllowance::default(),
+            },
             Some(coordination),
         ));
         let transact = async {
@@ -1674,7 +1719,10 @@ mod generation_tests {
                 &active.ready.broker,
                 &active.ready.github_logins,
                 &active.ready.identities,
-                limits,
+                CallLimits {
+                    frame: limits,
+                    allowance: CallAllowance::default(),
+                },
                 None,
             ));
             let transact = async {

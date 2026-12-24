@@ -156,6 +156,8 @@ impl Budget {
     }
 }
 
+const MAX_STOPPED_CALL_BYTES: usize = 1024;
+
 #[derive(Debug)]
 pub struct OutputBuffer {
     max_bytes: usize,
@@ -205,6 +207,7 @@ struct Capture {
     head: Arc<Vec<u8>>,
     tail: Vec<u8>,
     gap: bool,
+    stopped: String,
 }
 
 #[derive(Debug)]
@@ -277,6 +280,7 @@ impl Capture {
             head: Arc::default(),
             tail: Vec::new(),
             gap: false,
+            stopped: String::new(),
         }
     }
 
@@ -338,6 +342,7 @@ impl Capture {
                 bound: Some(bound),
                 head: Arc::clone(&self.head),
                 tail: self.tail.clone(),
+                stopped: self.stopped.clone(),
                 ..Self::new(Arc::clone(&self.strategy))
             });
         }
@@ -395,6 +400,7 @@ impl Capture {
             rendered[index] = text;
         }
         let mut expanded = Self::new(Arc::clone(&self.strategy));
+        expanded.stopped.clone_from(&self.stopped);
         let mut cursor = 0;
         for (preview, text) in self.previews.iter().zip(rendered) {
             expanded.push(&self.head[cursor..preview.at]);
@@ -413,6 +419,7 @@ impl Capture {
             &self.head,
             &self.tail,
         )
+        .with_stopped(&self.stopped)
     }
 
     fn render(&self, path: Option<&str>) -> String {
@@ -732,6 +739,28 @@ impl OutputBuffer {
         self.push_fragment(block);
         if !self.capture(b"\n") {
             self.flush_pending();
+        }
+    }
+
+    pub(crate) fn push_stopped(&mut self, calls: &[String]) {
+        if calls.is_empty() {
+            return;
+        }
+        let open = match (&self.child, &self.whole) {
+            (Some(child), _) => child.prefix.last().is_some_and(|byte| *byte != b'\n'),
+            (None, Some(whole)) => whole.lock().total.open,
+            (None, None) => !self.pending.is_empty(),
+        };
+        if open {
+            self.push_block("");
+        }
+        self.push_block(&calls.join("\n"));
+        if let Some(whole) = &self.whole {
+            whole.lock().stopped = calls
+                .iter()
+                .map(|call| clamp_line(call, MAX_STOPPED_CALL_BYTES))
+                .collect::<Vec<_>>()
+                .join("\n");
         }
     }
 

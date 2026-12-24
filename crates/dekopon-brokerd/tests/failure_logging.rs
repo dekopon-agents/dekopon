@@ -86,6 +86,7 @@ fn limits() -> ServerLimits {
         },
         max_connections: 4,
         shutdown_grace: Duration::from_secs(2),
+        call_allowance: Duration::MAX,
     }
 }
 

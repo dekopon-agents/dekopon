@@ -3357,7 +3357,7 @@ impl Broker {
             }
         };
 
-        let credential = async {
+        let resolving = async {
             match self
                 .resolve_credential(
                     context,
@@ -3380,12 +3380,19 @@ impl Broker {
                 Err(error) => Err(error),
             }
         }
-        .instrument(tracing::info_span!("broker.credential"))
-        .await;
+        .instrument(tracing::info_span!("broker.credential"));
+        let credential = tokio::select! {
+            biased;
+            credential = resolving => credential,
+            () = assets.call.spent() => Err(CredentialFailure::Stopping),
+        };
         let credential = match credential {
             Ok(credential) => credential,
             Err(error) => {
-                let refused = matches!(error, CredentialFailure::Binding);
+                let refused = matches!(
+                    error,
+                    CredentialFailure::Binding | CredentialFailure::Stopping
+                );
                 let (code, detail) = match error {
                     CredentialFailure::Resolution { secret, source } => {
                         dekopon_core::warn_event!(
@@ -3398,6 +3405,10 @@ impl Broker {
                         ("secret-resolution", Some(source.failure.detail()))
                     }
                     CredentialFailure::Binding => ("secret-authorization", None),
+                    CredentialFailure::Stopping => {
+                        let detail = broker_stopping();
+                        ("broker-stopping", Some(detail))
+                    }
                     CredentialFailure::Preconditions(detail) => {
                         ("vm-precondition-failed", Some(detail))
                     }
@@ -3864,6 +3875,8 @@ enum CredentialFailure {
     },
     #[error("the egress profile could not be pushed")]
     Egress(#[from] EgressError),
+    #[error("the broker stopped before the credential was ready")]
+    Stopping,
 }
 
 impl CredentialFailure {
@@ -4292,6 +4305,14 @@ fn execution_event(
     }
 }
 
+#[must_use]
+pub fn broker_stopping() -> ProviderFailureDetail {
+    ProviderFailureDetail::new(
+        "broker-stopping",
+        "The broker is restarting and ended this command. Part of it may have happened, so check before you run it again.",
+    )
+}
+
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
@@ -4309,6 +4330,7 @@ fn provider_failure_detail(error: &BrokerHostError) -> Option<ProviderFailureDet
             detail.code.as_str(),
             &detail.message,
         )),
+        BrokerHostError::BrokerStopping => Some(broker_stopping()),
         BrokerHostError::AssetOverBudget => Some(ProviderFailureDetail::new(
             "asset-storage",
             "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space.",
@@ -4345,6 +4367,7 @@ fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::N
     match error {
         BrokerHostError::ProviderFailure { .. } => provider_exit_status(error),
         BrokerHostError::PeerDisconnected
+        | BrokerHostError::BrokerStopping
         | BrokerHostError::AssetOverBudget
         | BrokerHostError::AssetInput { .. }
         | BrokerHostError::NoProviders
@@ -4415,6 +4438,7 @@ fn host_error_is_fault(error: &BrokerHostError) -> bool {
     use dekopon_storage_host::StorageHostError;
     match error {
         BrokerHostError::ProviderFailure { .. }
+        | BrokerHostError::BrokerStopping
         | BrokerHostError::AuthorizationExceedsHostLimit { .. }
         | BrokerHostError::InvalidHttpAuthorization
         | BrokerHostError::InvalidSecretAuthorization { .. }
@@ -4587,6 +4611,7 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::InvalidCommandRun { .. } => "command-rewrite-failed",
         BrokerHostError::Timeout { .. } => "provider-timeout",
         BrokerHostError::PeerDisconnected => "peer-disconnected",
+        BrokerHostError::BrokerStopping => "broker-stopping",
         BrokerHostError::HostCallRejected { reason, .. } => reason.label(),
         BrokerHostError::StorageCallRejected { reason, .. } => match reason {
             StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",

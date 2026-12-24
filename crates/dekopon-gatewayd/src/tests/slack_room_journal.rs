@@ -185,7 +185,7 @@ fn concurrent_group_steers_stops_and_late_files_stay_in_their_native_threads() {
         subject: first.subject.name().canonical(),
         via: dekopon_agent::CancelVia::StopReply,
     });
-    assert!(stop.dropped);
+    assert!(!stop.dropped.is_empty());
     assert_eq!(stop.running, CancelOutcome::Cancelled);
     assert!(a.cancellation().signal().is_cancelled());
     assert!(a.next_or_release().is_none());

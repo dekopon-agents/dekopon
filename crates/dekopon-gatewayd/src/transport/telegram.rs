@@ -262,11 +262,6 @@ impl TelegramTransport {
             }),
             receive_span: received.clone(),
             received_at: tokio::time::Instant::now(),
-            native_group: message
-                .get("media_group_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),
@@ -367,7 +362,7 @@ impl TelegramTransport {
             ("audio", "audio"),
             ("video", "video"),
             ("animation", "animation"),
-            ("document", "attachment"),
+            ("document", crate::asset::UNNAMED_FILE),
         ]
         .into_iter()
         .find_map(|(field, default_name)| {
