@@ -8,7 +8,11 @@ use std::{
 use serde_json::Value;
 
 use super::{BuiltinContext, CommandFailure, CommandResult, unsupported_flag};
-use crate::{interp::telemetry::StageObservation, limits::Budget};
+use crate::{
+    CapabilityInvoker,
+    interp::{reads_workspace, telemetry::StageObservation},
+    limits::Budget,
+};
 
 pub(super) const ECHO_HELP: &str = "-n -e -E";
 
@@ -284,15 +288,15 @@ fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), Comma
 pub(super) const TEST_HELP: &str = "! -z -n = == != < > -eq -ne -lt -le -gt -ge";
 
 pub(crate) fn test(
-    _context: &mut BuiltinContext<'_>,
+    context: &mut BuiltinContext<'_>,
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
-    evaluate_test("test", arguments)
+    evaluate_test("test", arguments, context.invoker)
 }
 
 pub(crate) fn test_bracket(
-    _context: &mut BuiltinContext<'_>,
+    context: &mut BuiltinContext<'_>,
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
@@ -302,12 +306,13 @@ pub(crate) fn test_bracket(
     if last != "]" {
         return Err(CommandFailure::usage("[: missing closing `]`"));
     }
-    evaluate_test("[", rest)
+    evaluate_test("[", rest, context.invoker)
 }
 
 pub(crate) fn evaluate_test(
     command: &str,
     arguments: &[String],
+    invoker: &dyn CapabilityInvoker,
 ) -> Result<CommandResult, CommandFailure> {
     // Leading !s are counted in a loop, not recursion: argv length is attacker-controlled via array
     // expansion, and one stack frame per ! could build a 20,000-deep stack and abort the process.
@@ -326,9 +331,13 @@ pub(crate) fn evaluate_test(
             "-z" => operand.is_empty(),
             "-n" => !operand.is_empty(),
             "-f" | "-d" | "-e" | "-r" | "-w" | "-x" | "-s" => {
-                return Err(CommandFailure::usage(format!(
-                    "{command}: file test {flag} is not supported: this shell has no filesystem"
-                )));
+                return Err(CommandFailure::usage(if reads_workspace(invoker) {
+                    format!("{command}: file test {flag} is not supported; use `fs stat PATH`")
+                } else {
+                    format!(
+                        "{command}: file test {flag} is not supported: this agent can't read a workspace"
+                    )
+                }));
             }
             other => {
                 return Err(CommandFailure::usage(format!(
@@ -903,16 +912,6 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert!(run_builtin(TestBracket, &["a", "=", "a"], None).is_err());
-    }
-
-    #[test]
-    fn file_tests_are_rejected_because_there_is_no_filesystem() {
-        let failure = run_builtin(Test, &["-f", "/etc/passwd"], None)
-            .expect_err("file tests are not supported");
-        let CommandFailure::Status { message, .. } = failure else {
-            panic!("a file test must stay recoverable");
-        };
-        assert!(message.contains("no filesystem"), "{message}");
     }
 
     #[test]

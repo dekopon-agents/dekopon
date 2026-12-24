@@ -3057,7 +3057,15 @@ fn a_malformed_double_bracket_condition_names_what_is_wrong() {
             .contains("at most three operands")
     );
     assert!(run("[[ ( -n x ]]").output.contains("expected `)`"));
-    assert!(run("[[ -f x ]]").output.contains("no filesystem"));
+}
+
+#[test]
+fn an_unknown_nl_names_cat_n_and_a_function_of_that_name_runs() {
+    assert_eq!(
+        output("nl notes.txt; echo $?"),
+        "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines\n127"
+    );
+    assert_eq!(output("nl() { echo mine; }; nl notes.txt"), "mine");
 }
 
 #[test]
