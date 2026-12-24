@@ -28,7 +28,7 @@ pub(crate) use footer::Footer;
 pub(crate) use line::{FooterFields, TurnTiming};
 pub(crate) use policy::{
     CallFailure, Delivery, ProgressInputs, ProgressPolicy, Shown as ShownSign, SignInputs,
-    Terminal, Visibility, WaitingSign, bounded, session_status_renewal,
+    Terminal, Visibility, WaitingSign, active_stream, bounded, session_status_renewal,
 };
 pub(crate) use text::{ProgressDetail, ProgressText, Templates};
 
@@ -75,6 +75,26 @@ pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
         CancelSource::Budget {
             limit: BudgetLimit::WallClock,
         } => "budget:wall-clock",
+    }
+}
+
+const fn cancel_reason(source: CancelSource) -> &'static str {
+    match source {
+        CancelSource::User { .. } => "the person stopped it",
+        CancelSource::Operator => "the gateway stopped it",
+        CancelSource::Budget {
+            limit: BudgetLimit::WallClock,
+        } => "it reached its time limit",
+    }
+}
+
+pub(crate) fn stopped_partway(
+    source: CancelSource,
+    confirmed: usize,
+) -> dekopon_agent::arrival::PreviousTurn {
+    dekopon_agent::arrival::PreviousTurn::StoppedPartway {
+        rest: confirmed > 0,
+        reason: cancel_reason(source).to_owned(),
     }
 }
 
@@ -192,11 +212,10 @@ impl StopCause {
 impl StopCause {
     pub(crate) fn notice(self) -> dekopon_agent::arrival::PreviousTurn {
         let reason = match self {
-            Self::Cancelled(CancelSource::User { .. }) => "the person stopped it".to_owned(),
-            Self::Cancelled(CancelSource::Operator) => "the gateway stopped it".to_owned(),
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             }) => return dekopon_agent::arrival::PreviousTurn::TimedOut,
+            Self::Cancelled(source) => cancel_reason(source).to_owned(),
             Self::Model(kind, _) => format!("the model call failed ({})", kind.as_str()),
             Self::EmptyAnswer => "the model returned an empty answer".to_owned(),
             Self::MaxSteps => "it reached its step limit".to_owned(),

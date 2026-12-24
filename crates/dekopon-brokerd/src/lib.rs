@@ -233,6 +233,7 @@ where
     ));
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
+    let open_connections = server.open_connections();
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
     coordination.active().ready.policy_loaded();
     tracing::info!(event = "broker_started", "broker.started");
@@ -245,7 +246,11 @@ where
         tokio::select! {
             biased;
             () = shutdown => {}
-            ended = self_reload::reload_ended(&mut reload) => reload_stop = ended,
+            ended = self_reload::reload_ended(
+                &mut reload,
+                open_connections,
+                limits.shutdown_grace,
+            ) => reload_stop = ended,
         }
         deadline.start(limits.shutdown_grace);
         // Unlinking at admission close sends a new connect to NotFound, which clients retry,
@@ -801,6 +806,11 @@ impl Coordination {
                 }
             }
         };
+        for warning in &report.warnings {
+            if let StartupWarning::SecretLint(_) = warning {
+                warning.log();
+            }
+        }
         next.ready
             .scheduled
             .inspect_records(Some(&next.digest))

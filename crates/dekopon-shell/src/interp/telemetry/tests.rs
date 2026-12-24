@@ -78,44 +78,28 @@ impl CapabilityInvoker for Fixture {
         vec!["probe".into(), "save".into(), "fs".into()]
     }
 
-    fn run_holding_commit(
-        &self,
-        call: crate::RunCall,
-        streams: crate::Streams,
-        tree: &dekopon_process::TreeContext,
-    ) -> (crate::RunResult, Option<crate::HeldCommit<'_>>) {
-        if call.word != "save" {
-            return (self.run(call, streams, tree), None);
-        }
-        drop(streams);
-        let large = !call.argv.is_empty();
-        let provisional = crate::RunResult::Invoked {
-            capability: "fs.put".into(),
-            input: json!({}),
-            secret_use: None,
-            result: CapabilityCallResult::Succeeded,
-        };
-        (
-            provisional,
-            Some(crate::HeldCommit::new(move |decision| match decision {
-                crate::Settle::Commit if large => {
-                    CapabilityCallResult::SucceededWithStderr("x".repeat(16_777_216))
-                }
-                crate::Settle::Commit => CapabilityCallResult::Failed {
-                    error: "publish failed".to_owned(),
-                    detail: None,
-                },
-                crate::Settle::Discard => CapabilityCallResult::Succeeded,
-            })),
-        )
-    }
-
     fn run(
         &self,
         call: crate::RunCall,
         streams: crate::Streams,
         tree: &dekopon_process::TreeContext,
     ) -> crate::RunResult {
+        if call.word == "save" {
+            let result = if call.argv.is_empty() {
+                CapabilityCallResult::Failed {
+                    error: "publish failed".to_owned(),
+                    detail: None,
+                }
+            } else {
+                CapabilityCallResult::SucceededWithStderr("x".repeat(16_777_216))
+            };
+            return crate::RunResult::Invoked {
+                capability: "fs.put".into(),
+                input: json!({}),
+                secret_use: None,
+                result,
+            };
+        }
         let argv = call
             .argv
             .iter()
@@ -828,7 +812,7 @@ fn control_words_and_their_dispatcher_agree() {
 }
 
 #[test]
-fn merged_commit_diagnostics_count_the_newline_beyond_the_prefix() {
+fn merged_diagnostics_count_the_newline_beyond_the_prefix() {
     let outcome = Interpreter::new(Limits::default(), crate::test_threads())
         .with_tool_output(Arc::default())
         .run(": | save large 2>&1", &Fixture);
@@ -841,7 +825,7 @@ fn merged_commit_diagnostics_count_the_newline_beyond_the_prefix() {
 }
 
 #[test]
-fn publishing_failure_finishes_the_command_span_and_respects_stderr() {
+fn a_failed_last_command_of_a_pipe_finishes_its_span_and_respects_stderr() {
     for (script, expected) in [
         (": | save 2>/dev/null", ""),
         (
@@ -866,11 +850,10 @@ fn publishing_failure_finishes_the_command_span_and_respects_stderr() {
             .unwrap();
         assert_eq!(script_span.field("shell.script.failed_commands"), Some("1"));
     }
-    assert_eq!(capture("false | save 2>/dev/null").outcome.output, "");
 }
 
 #[test]
-fn a_fatal_producer_finishes_the_abandoned_writers_span() {
+fn a_fatal_producer_leaves_the_last_command_its_own_exit_code() {
     let telemetry = capture_with(
         "{ recurse() { recurse; }; recurse; } | save",
         Limits {
@@ -888,8 +871,8 @@ fn a_fatal_producer_finishes_the_abandoned_writers_span() {
         .iter()
         .find(|span| span.field("shell.command.name") == Some("save"))
         .unwrap();
-    assert_eq!(save.field("shell.command.exit_code"), Some("2"));
-    assert_eq!(save.field("outcome"), Some("limit-exceeded"));
+    assert_eq!(save.field("shell.command.exit_code"), Some("1"));
+    assert_eq!(save.field("outcome"), Some("failed"));
     let script = telemetry
         .spans
         .iter()

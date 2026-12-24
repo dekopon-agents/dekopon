@@ -81,6 +81,7 @@ use serde_json::Value;
 
 mod ast;
 mod builtins;
+pub use builtins::{BuiltinPage, builtin_pages};
 mod interp;
 mod job;
 pub use job::{
@@ -205,66 +206,6 @@ pub struct RunCall {
     pub argv: Vec<Arg>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Settle {
-    Commit,
-    Discard,
-}
-
-// Dropping it unsettled discards the write.
-pub struct HeldCommit<'a>(Box<dyn FnOnce(Settle) -> CapabilityCallResult + Send + 'a>);
-
-pub enum CommitOutcome<'a> {
-    Settled(&'a CapabilityCallResult),
-    Discarded,
-    Abandoned,
-}
-
-struct CommitObserver<F: FnOnce(CommitOutcome<'_>)>(Option<F>);
-
-impl<F: FnOnce(CommitOutcome<'_>)> CommitObserver<F> {
-    fn notify(&mut self, outcome: CommitOutcome<'_>) {
-        if let Some(observe) = self.0.take() {
-            observe(outcome);
-        }
-    }
-}
-
-impl<F: FnOnce(CommitOutcome<'_>)> Drop for CommitObserver<F> {
-    fn drop(&mut self) {
-        self.notify(CommitOutcome::Abandoned);
-    }
-}
-
-impl<'a> HeldCommit<'a> {
-    pub fn new(settle: impl FnOnce(Settle) -> CapabilityCallResult + Send + 'a) -> Self {
-        Self(Box::new(settle))
-    }
-
-    #[must_use]
-    pub fn settle(self, settle: Settle) -> CapabilityCallResult {
-        (self.0)(settle)
-    }
-
-    #[must_use]
-    pub fn observe(self, observe: impl FnOnce(CommitOutcome<'_>) + Send + 'a) -> Self {
-        let mut observer = CommitObserver(Some(observe));
-        Self::new(move |decision| {
-            let result = self.settle(decision);
-            // A successful discard acknowledges cleanup without publishing the staged write.
-            let outcome = match (decision, &result) {
-                (
-                    Settle::Discard,
-                    CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_),
-                ) => CommitOutcome::Discarded,
-                _ => CommitOutcome::Settled(&result),
-            };
-            observer.notify(outcome);
-            result
-        })
-    }
-}
-
 pub enum RunResult {
     Invoked {
         capability: String,
@@ -369,15 +310,6 @@ pub trait CapabilityInvoker: Send + Sync {
         render_run(call, None, streams)
     }
 
-    fn run_holding_commit(
-        &self,
-        call: RunCall,
-        streams: Streams,
-        tree: &TreeContext,
-    ) -> (RunResult, Option<HeldCommit<'_>>) {
-        (self.run(call, streams, tree), None)
-    }
-
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         let _ = capability;
         None
@@ -457,15 +389,6 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         self.as_ref().run(call, streams, tree)
-    }
-
-    fn run_holding_commit(
-        &self,
-        call: RunCall,
-        streams: Streams,
-        tree: &TreeContext,
-    ) -> (RunResult, Option<HeldCommit<'_>>) {
-        self.as_ref().run_holding_commit(call, streams, tree)
     }
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
@@ -743,25 +666,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, CommitOutcome,
-        ExitCode, HeldCommit, Interpreter,
+        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, ExitCode,
+        Interpreter,
     };
     use dekopon_process::{CallBudget, Limits, TreeContext};
-
-    #[test]
-    fn an_abandoned_hold_notifies_each_observer_without_settling() {
-        let notifications = AtomicU32::new(0);
-        let observe = |outcome: CommitOutcome<'_>| {
-            assert!(matches!(outcome, CommitOutcome::Abandoned));
-            notifications.fetch_add(1, Ordering::Relaxed);
-        };
-        let held = HeldCommit::new(|_| panic!("an abandoned write must not settle"))
-            .observe(observe)
-            .observe(observe);
-        assert_eq!(notifications.load(Ordering::Relaxed), 0);
-        drop(held);
-        assert_eq!(notifications.load(Ordering::Relaxed), 2);
-    }
 
     #[derive(Default)]
     enum Completion {
@@ -1027,13 +935,14 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_wakes_for_cancellation_without_waiting_for_the_deadline() {
+    fn a_stopped_sleep_ends_within_300_ms() {
         let (flip, cancelled) = dekopon_process::CancelSignal::pair();
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
+            let stopped = Instant::now();
             flip.cancel();
+            stopped
         });
-        let start = Instant::now();
         let outcome = Interpreter::new(
             Limits {
                 timeout: Duration::from_secs(310),
@@ -1042,9 +951,11 @@ mod tests {
             crate::test_threads(),
         )
         .run("sleep 300", &Cancellation(cancelled));
-        worker.join().expect("cancel worker");
+        let ended = Instant::now();
+        let stopped = worker.join().expect("cancel worker");
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
-        assert!(start.elapsed() < Duration::from_millis(1500));
+        let late = ended.duration_since(stopped);
+        assert!(late < Duration::from_millis(300), "{late:?}");
     }
 
     #[test]
@@ -1132,7 +1043,7 @@ mod tests {
             &tree,
         );
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert_eq!(*invoker.retained.lock(), vec![49, 73]);
+        assert_eq!(*invoker.retained.lock(), vec![50, 74]);
         assert_eq!(tree.value_bytes(), 0);
     }
 
@@ -1226,22 +1137,22 @@ mod tests {
             (
                 128,
                 "x=$(printf abcdefgh); retained; x=a; retained; unset x; retained",
-                vec![56, 49, 32],
+                vec![57, 50, 33],
             ),
             (
                 128,
                 "printf abcdefgh > buf; retained; : > buf; retained; render >> buf; retained; : > buf; retained",
-                vec![40, 32, 40, 32],
+                vec![41, 33, 41, 33],
             ),
             (
                 128,
                 "render > buf; retained; render >> buf; retained; : > buf; retained",
-                vec![40, 48, 32],
+                vec![41, 49, 33],
             ),
             (
                 128,
                 "cat <<EOF\n$(printf abcdefgh)\nEOF\nretained",
-                vec![32],
+                vec![33],
             ),
         ] {
             let limits = Limits {

@@ -806,6 +806,7 @@ impl DiscordTransport {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Default::default(),
             asset_overflow,
             input_refusal: None,

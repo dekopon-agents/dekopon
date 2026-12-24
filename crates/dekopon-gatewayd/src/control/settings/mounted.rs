@@ -58,9 +58,7 @@ impl SecretResolver for SettingsSigner {
             READ_SECRET => ("get", SETTINGS_READ_OPERATION),
             PATCH_SECRET => ("patch", SETTINGS_PATCH_OPERATION),
             _ => {
-                return Err(SecretResolutionError {
-                    category: "unknown-settings-fixture",
-                });
+                return Err(SecretResolutionError::permanent("unknown-settings-fixture"));
             }
         };
         Ok(SecretMaterial::control(
@@ -386,6 +384,7 @@ async fn broker(
     pin: LoopbackHttpsPin,
     signer: ConfirmedKey,
 ) -> Broker {
+    dekopon_broker_host::enable_test_component_memoization();
     let provider = "gateway-control"
         .parse::<dekopon_core::ProviderId>()
         .unwrap();
@@ -405,6 +404,7 @@ async fn broker(
             capabilities: [capability.clone()].into(),
             sink: SecretSinkKind::HttpBearer,
             basic_username: None,
+            header: None,
             allowed_hosts: vec![authority.clone()],
             allowed_methods: vec![method.to_owned()],
             allowed_paths: vec![HttpPathRule::Exact {

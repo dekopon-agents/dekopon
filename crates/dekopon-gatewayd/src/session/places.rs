@@ -136,8 +136,24 @@ pub(super) fn record_wait(outcome: &'static str, since: tokio::time::Instant) {
 
 pub(super) fn takes_a_waiting_place(message: &InboundMessage) -> bool {
     match message.message_id {
-        MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Github(_) => true,
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Github(_)
+        | MessageId::Subagent { .. } => true,
         MessageId::Wake { .. } | MessageId::Job { .. } | MessageId::Follow(..) => false,
+    }
+}
+
+// Refused at once, a subagent puts its question in its final answer instead.
+pub(super) fn refused_when_full(message: &InboundMessage) -> bool {
+    match message.message_id {
+        MessageId::Subagent { .. } => true,
+        MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
+        | MessageId::Github(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job { .. }
+        | MessageId::Follow(..) => false,
     }
 }
 

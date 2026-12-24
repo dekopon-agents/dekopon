@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use dekopon_broker::{
     AgentCredentials, AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext,
     Broker, BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, InvocationRequest, Leniency, PolicyEngine, PolicyWorld,
-    SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
-    StartupWarning,
+    ConstraintSet, IdentityDirectory, InvocationRequest, Leniency, LoginFailure, PolicyEngine,
+    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding, StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
@@ -270,13 +270,14 @@ impl SecretResolver for StaticSecretResolver {
 }
 
 #[derive(Debug)]
-struct MissingSecretResolver;
+struct FailingSecretResolver(LoginFailure);
 
 #[async_trait]
-impl SecretResolver for MissingSecretResolver {
+impl SecretResolver for FailingSecretResolver {
     async fn resolve(&self, _secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
         Err(SecretResolutionError {
-            category: "missing",
+            category: "fixture",
+            failure: self.0,
         })
     }
 }
@@ -990,6 +991,157 @@ async fn broker_request_policy_narrows_untemplated_post_and_admits_json_reply() 
             .all(|line| !line.to_ascii_lowercase().starts_with("authorization:")),
         "guest sent no credential"
     );
+    server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mail_request_span_names_its_reader_and_size_and_never_its_text() {
+    dekopon_broker_host::enable_test_component_memoization();
+    use dekopon_test_support::CaptureLayer;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("HTTP provider loads");
+    let server = LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    let uri = format!("http://{}/jmap", server.authority());
+    let mut constraints = loopback_constraints(server.authority());
+    constraints
+        .http
+        .as_mut()
+        .expect("HTTP grant")
+        .allowed_methods = vec!["POST".to_owned()];
+    let policies = format!(
+        "{}\n{}",
+        http_policy("caller", "provider-test", "http-probe.fetch"),
+        r#"@id("mail-pair")
+            forbid(principal, action == Dekopon::Action::"http-probe.fetch", resource)
+            when { context has request }
+            when { context.request has mail }
+            unless { context.request.mail.to == "reviewer@bob.example.test" };"#
+    );
+    let broker = TestBroker::new(
+        "broker-mail-span",
+        registry,
+        http_probe_engine(&policies),
+        catalog([("http-probe.fetch", set("http-probe", constraints))]),
+    )
+    .build()
+    .expect("mail fence loads");
+    let mail = |to: &str, extra: serde_json::Value| {
+        let mut draft = json!({
+            "mailboxIds": {"d": true}, "keywords": {"$seen": true},
+            "from": [{"email": "planner@alice.example.test"}], "to": [{"email": to}],
+            "subject": "SENTINEL-SUBJECT",
+            "textBody": [{"partId": "text", "type": "text/plain"}],
+            "bodyValues": {"text": {"value": "SENTINEL-TEXT"}},
+        });
+        draft
+            .as_object_mut()
+            .expect("draft")
+            .extend(extra.as_object().expect("extra fields").clone());
+        json!({"using": [], "methodCalls": [
+            ["Email/set", {"accountId": "a", "create": {"draft": draft}}, "0"],
+            ["EmailSubmission/set", {"accountId": "a", "create": {"send": {
+                "emailId": "#draft", "identityId": "i",
+                "envelope": {"mailFrom": {"email": "planner@alice.example.test"},
+                             "rcptTo": [{"email": to}]},
+            }}}, "1"],
+        ]})
+        .to_string()
+    };
+    let named = "reviewer@bob.example.test";
+    let other = "reviewer@carol.example.test";
+    let bytes = "SENTINEL-TEXT".len().to_string();
+    for (id, body, to, size, sent) in [
+        (
+            "other",
+            mail(other, json!({})),
+            other,
+            Some(bytes.as_str()),
+            false,
+        ),
+        (
+            "blind-copy",
+            mail(named, json!({"header:Bcc:asAddresses": [{"email": other}]})),
+            "opaque",
+            None,
+            false,
+        ),
+        (
+            "named",
+            mail(named, json!({})),
+            named,
+            Some(bytes.as_str()),
+            true,
+        ),
+    ] {
+        let capture = CaptureLayer::new();
+        let outcome = invoke_as(
+            &broker,
+            "caller",
+            "provider-test",
+            request(
+                id,
+                "http-probe.fetch",
+                json!({
+                    "uri": uri, "method": "POST",
+                    "headers": [{"name": "content-type", "value": "application/json"}],
+                    "body": body
+                }),
+            ),
+        )
+        .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+        .await
+        .expect("request accounted");
+        assert_eq!(
+            outcome.result.outcome == dekopon_capability::InvocationOutcome::Succeeded,
+            sent,
+            "{id}: {outcome:?}"
+        );
+        let records = capture.records();
+        let spans = records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    dekopon_test_support::Record::Span {
+                        name: "http.request",
+                        ..
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        let field = |name| spans.iter().find_map(|span| span.field(name));
+        assert_eq!(field("agent.message.route"), Some("mail"), "{id}");
+        assert_eq!(field("agent.message.to"), Some(to), "{id}");
+        assert_eq!(field("agent.message.bytes"), size, "{id}");
+        let opaque = capture.events_where(
+            "dekopon_broker::audit",
+            &[("audit.event", "policy.request.mail_opaque")],
+        );
+        assert_eq!(
+            opaque
+                .iter()
+                .map(|event| event.field("request.mail.reason"))
+                .collect::<Vec<_>>(),
+            if to == "opaque" {
+                vec![Some("not-one-plain-mail")]
+            } else {
+                Vec::new()
+            },
+            "{id}"
+        );
+        assert!(!format!("{spans:?}{opaque:?}").contains("SENTINEL"), "{id}");
+    }
+    let requests = std::iter::once(server.request())
+        .chain(server.recorded())
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 1);
     server.join();
 }
 
@@ -1807,6 +1959,7 @@ pub(super) fn secret_binding(
         capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
         sink: SecretSinkKind::HttpBearer,
         basic_username: None,
+        header: None,
         allowed_hosts: vec![authority.to_owned()],
         allowed_methods: vec!["GET".to_owned()],
         allowed_paths: vec![HttpPathRule::Exact {
@@ -1973,11 +2126,23 @@ async fn an_http_bot_default_injects_a_bot_authorization_header() {
     server.join();
 }
 
+#[derive(Debug)]
+struct SecretResolverByDrn(BTreeMap<SecretDrn, &'static str>);
+
+#[async_trait]
+impl SecretResolver for SecretResolverByDrn {
+    async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
+        Ok(SecretMaterial::new(self.0[secret].as_bytes().to_vec()))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
     dekopon_broker_host::enable_test_component_memoization();
     const APP_A: &str = "drn:secret:example/app-a";
     const APP_B: &str = "drn:secret:example/app-b";
+    const TOKEN_A: &str = "app-a-private-sentinel";
+    const TOKEN_B: &str = "app-b-private-sentinel";
     let server = LoopbackServer::serving(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
         4,
@@ -2014,7 +2179,10 @@ async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
                 secret_binding("app-a", APP_A, &authority, "/api/v1/thing"),
                 secret_binding("app-b", APP_B, &authority, "/api/v1/thing"),
             ],
-            Arc::new(StaticSecretResolver(b"default-private-sentinel")),
+            Arc::new(SecretResolverByDrn(BTreeMap::from([
+                (drn(APP_A), TOKEN_A),
+                (drn(APP_B), TOKEN_B),
+            ]))),
         )
         .expect("catalog"),
     )
@@ -2044,7 +2212,8 @@ async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
         .expect("a refusal is a result");
         assert_eq!(outcome(refused), Denied, "{agent_name} naming {named}");
     }
-    for (agent_name, default) in [("reader", APP_A), ("archivist", APP_B)] {
+    for (agent_name, default, token) in [("reader", APP_A, TOKEN_A), ("archivist", APP_B, TOKEN_B)]
+    {
         for (suffix, secret) in [("omits", None), ("names", Some(default))] {
             let served = invoke_as(
                 &broker,
@@ -2059,10 +2228,10 @@ async fn each_agent_spends_its_own_default_and_cannot_name_anothers() {
                 Succeeded,
                 "{agent_name} {suffix} {default}"
             );
+            let wire = server.request_text();
             assert!(
-                server
-                    .request_text()
-                    .contains("authorization: Bearer default-private-sentinel")
+                wire.contains(&format!("authorization: Bearer {token}")),
+                "{agent_name} {suffix} {default}: {wire}"
             );
         }
     }
@@ -2134,6 +2303,7 @@ async fn a_default_or_a_proposal_equal_to_it_needs_no_grant_but_still_needs_the_
                         capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                         sink: SecretSinkKind::HttpBearer,
                         basic_username: None,
+                        header: None,
                         allowed_hosts: vec![authority.clone()],
                         allowed_methods: vec!["GET".to_owned()],
                         allowed_paths: vec![HttpPathRule::Exact {
@@ -2251,6 +2421,7 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
                 capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
+                header: None,
                 allowed_hosts: vec![authority.clone()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {
@@ -2309,21 +2480,38 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
     dekopon_broker_host::enable_test_component_memoization();
     use dekopon_capability::InvocationOutcome::{Denied, Failed};
 
-    for (policy, resolver, outcome, error) in [
+    let permitted = r#"@id("caller-secret-use")
+        permit(principal == Dekopon::Principal::"caller",
+               action == Dekopon::Action::"secret.use",
+               resource == Dekopon::Secret::"drn:secret:http-probe/token");"#;
+    let failing = |failure, sentence| {
+        (
+            permitted,
+            Arc::new(FailingSecretResolver(failure)) as Arc<dyn SecretResolver>,
+            Failed,
+            "secret-resolution",
+            Some(sentence),
+        )
+    };
+    for (policy, resolver, outcome, error, sentence) in [
         (
             "",
             Arc::new(StaticSecretResolver(b"never-resolved")) as Arc<dyn SecretResolver>,
             Denied,
             "secret-denied",
+            None,
         ),
-        (
-            r#"@id("caller-secret-use")
-            permit(principal == Dekopon::Principal::"caller",
-                   action == Dekopon::Action::"secret.use",
-                   resource == Dekopon::Secret::"drn:secret:http-probe/token");"#,
-            Arc::new(MissingSecretResolver),
-            Failed,
-            "secret-resolution",
+        failing(
+            LoginFailure::Unanswered,
+            "The login service didn't answer. Try again in a few minutes.",
+        ),
+        failing(
+            LoginFailure::Refused,
+            "The login service refused. Try once more; if it refuses again, the operator has to look.",
+        ),
+        failing(
+            LoginFailure::Permanent,
+            "This login needs the operator. Trying again won't help.",
         ),
     ] {
         let registry = BrokerProviderRegistry::load(
@@ -2363,6 +2551,7 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
                     capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                     sink: SecretSinkKind::HttpBearer,
                     basic_username: None,
+                    header: None,
                     allowed_hosts: vec!["127.0.0.1:9".to_owned()],
                     allowed_methods: vec!["GET".to_owned()],
                     allowed_paths: vec![HttpPathRule::Exact {
@@ -2391,6 +2580,10 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
             .expect("refusal audited");
         assert_eq!(result.result.outcome, outcome);
         assert_eq!(result.result.error.as_deref(), Some(error));
+        if sentence.is_some() {
+            let detail = result.result.detail.as_ref();
+            assert_eq!(detail.map(|detail| detail.message.as_str()), sentence);
+        }
         let records = audit_records(&audit, ("invocation.id", "invoke-secret-refused"));
         if outcome == Denied {
             assert!(
@@ -2405,6 +2598,14 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
             assert_eq!(records.len(), 2, "decision plus terminal failed execution");
             assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
             assert_eq!(records[1].field("error"), Some("secret-resolution"));
+            let failures = audit.events_where(
+                "dekopon_broker",
+                &[
+                    ("event", "broker_secret_resolution_failed"),
+                    ("secret", secret_drn().as_str()),
+                ],
+            );
+            assert_eq!(failures.len(), 1, "{}", audit.text());
             assert_eq!(records[1].field("http.calls"), None);
             // A secret store that can't answer is a fault.
             assert_eq!(
@@ -2460,6 +2661,7 @@ fn basic_secret_broker(
                 capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                 sink: SecretSinkKind::HttpBasic,
                 basic_username: Some(username.to_owned()),
+                header: None,
                 allowed_hosts: vec![authority.to_owned()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {

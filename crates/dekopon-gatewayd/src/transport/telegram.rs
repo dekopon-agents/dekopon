@@ -268,6 +268,7 @@ impl TelegramTransport {
                 .map(str::to_owned),
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Default::default(),
             asset_overflow: false,
             input_refusal: None,
@@ -411,6 +412,14 @@ impl ChatTransport for TelegramTransport {
                 handle: Some(handle),
             })
         })
+    }
+
+    fn retryable(&self, error: &TransportError) -> bool {
+        // Telegram answers 401 to a revoked token and 404 to a malformed one.
+        !matches!(
+            error,
+            TransportError::Service { code } if matches!(code.as_str(), "http-401" | "http-404")
+        )
     }
 
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {

@@ -1,31 +1,59 @@
 use dekopon_process::{LimitExceeded, RetainedBytes};
-use serde_json::Value;
 
 use super::{
-    Budget, CommandFailure, Evaluator, ExpansionOutput, FatalError, ListItem, Number,
-    VALUE_NODE_BYTES, Word, appended_text, display, grow_charge, into_text, parse_subscript,
-    refund_charge, value_bytes,
+    ArithExpr, Budget, CommandFailure, Evaluator, ExpansionOutput, FatalError, ListItem, Number,
+    RetainedText, VALUE_NODE_BYTES, Value, Word, grow_charge, is_variable_name, parse_subscript,
+    refund_charge, text_bytes,
 };
+use crate::ast::ArithNode;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Binding {
-    Scalar(Value),
-    Indexed { items: Vec<Value>, count: usize },
+    Scalar(String),
+    Indexed(Array),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Array {
+    pub(super) items: Vec<Option<String>>,
+    count: usize,
+}
+
+impl FromIterator<String> for Array {
+    fn from_iter<T: IntoIterator<Item = String>>(texts: T) -> Self {
+        let items: Vec<_> = texts.into_iter().map(Some).collect();
+        Self {
+            count: items.len(),
+            items,
+        }
+    }
 }
 
 impl Binding {
-    pub(super) fn first(&self) -> Option<&Value> {
+    pub(super) fn element(&self, index: usize) -> Option<&str> {
         match self {
-            Self::Scalar(value) => Some(value),
-            Self::Indexed { items, .. } => items.first().filter(|v| !v.is_null()),
+            Self::Scalar(text) => (index == 0).then_some(text),
+            Self::Indexed(array) => array.items.get(index)?.as_deref(),
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        match self {
+            Self::Scalar(_) => 1,
+            Self::Indexed(array) => array.count,
         }
     }
 
     pub(super) fn bytes(&self) -> u64 {
         match self {
-            Self::Scalar(value) => value_bytes(value),
-            Self::Indexed { items, .. } => {
-                VALUE_NODE_BYTES + items.iter().map(value_bytes).sum::<u64>()
+            Self::Scalar(text) => text_bytes(text),
+            Self::Indexed(array) => {
+                VALUE_NODE_BYTES
+                    + array
+                        .items
+                        .iter()
+                        .map(|item| item.as_deref().map_or(VALUE_NODE_BYTES, text_bytes))
+                        .sum::<u64>()
             }
         }
     }
@@ -35,6 +63,59 @@ struct Write {
     index: Option<i64>,
     text: String,
     append: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TextAccess {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TextIndex<'a> {
+    variable: &'a str,
+    subscript: &'a str,
+    expression: &'a ArithExpr,
+    access: TextAccess,
+}
+
+impl TextIndex<'_> {
+    pub(super) fn refusal(self, unset: &str) -> CommandFailure {
+        let Self {
+            variable,
+            subscript,
+            expression,
+            access,
+        } = self;
+        let key = subscript.trim();
+        let (read, write) = if is_variable_name(key) {
+            (format!(".{key}"), format!(".{key}"))
+        } else {
+            let path = format!(".[{}]", Value::from(key));
+            (format!("'{path}'"), path)
+        };
+        let (effect, advice) = match access {
+            TextAccess::Read => (
+                "give",
+                format!("To read a JSON field: echo \"${variable}\" | jq -r {read}"),
+            ),
+            TextAccess::Write => (
+                "change",
+                format!(
+                    "To set a JSON field: {variable}=$(echo \"${variable}\" | jq '{write} = \"value\"')"
+                ),
+            ),
+        };
+        // A sum can land on another index; a lone unset name is always index 0, the whole text.
+        let effect = if matches!(expression.node(), ArithNode::Variable(_)) {
+            format!(", so this would {effect} all of {variable}")
+        } else {
+            String::new()
+        };
+        CommandFailure::Fatal(FatalError::Assertion(format!(
+            "{variable}[{key}]: {variable} holds text, not an array, and {unset} isn't set{effect}. {advice}"
+        )))
+    }
 }
 
 fn bad_subscript(name: &str, text: impl std::fmt::Display) -> CommandFailure {
@@ -57,7 +138,12 @@ pub(super) fn resolve(name: &str, index: i64, length: usize) -> Result<usize, Co
 }
 
 impl Evaluator<'_> {
-    pub(super) fn subscript(&mut self, name: &str, word: &Word) -> Result<i64, CommandFailure> {
+    pub(super) fn subscript(
+        &mut self,
+        name: &str,
+        word: &Word,
+        on_text: Option<TextAccess>,
+    ) -> Result<i64, CommandFailure> {
         let mark = self.expansion_charges.len();
         let fields = self.expand_word_with(word, ExpansionOutput::Legacy)?;
         let text = self.join_expanded(mark, fields)?;
@@ -71,7 +157,16 @@ impl Evaluator<'_> {
                 error.reason()
             )))
         })?;
-        match self.evaluate_arithmetic(&expression)? {
+        let text_index = match (self.binding(name), on_text) {
+            (Some(Binding::Scalar(_)), Some(access)) => Some(TextIndex {
+                variable: name,
+                subscript: &text,
+                expression: &expression,
+                access,
+            }),
+            (Some(Binding::Scalar(_)), None) | (Some(Binding::Indexed(_)) | None, _) => None,
+        };
+        match self.evaluate_arithmetic_with(&expression, text_index)? {
             Number::Integer(index) => Ok(index),
             Number::Float(_) => Err(CommandFailure::Fatal(FatalError::Unsupported(format!(
                 "{name}[{text}]: an array subscript must be a whole number"
@@ -85,11 +180,11 @@ impl Evaluator<'_> {
         subscript: &Word,
         word: &Word,
         append: bool,
+        on_text: Option<TextAccess>,
     ) -> Result<Write, CommandFailure> {
-        let index = self.subscript(name, subscript)?;
-        let mut result = self.expanded_assignment(word)?;
-        let text = appended_text(&self.budget, &mut result)?;
-        self.expansion_charges.extend(result.retained);
+        let index = self.subscript(name, subscript, on_text)?;
+        let RetainedText { text, retained } = self.expanded_assignment(word)?;
+        self.expansion_charges.extend(retained);
         Ok(Write {
             index: Some(index),
             text,
@@ -105,7 +200,7 @@ impl Evaluator<'_> {
         append: bool,
     ) -> Result<(), CommandFailure> {
         let mark = self.expansion_charges.len();
-        let write = self.element(name, subscript, word, append)?;
+        let write = self.element(name, subscript, word, append, Some(TextAccess::Write))?;
         self.expansion_charges.truncate(mark);
         self.write_array(name, [write], true)
     }
@@ -139,7 +234,7 @@ impl Evaluator<'_> {
                     value,
                     append,
                 } => {
-                    writes.push(self.element(name, subscript, value, *append)?);
+                    writes.push(self.element(name, subscript, value, *append, None)?);
                 }
             }
         }
@@ -159,76 +254,42 @@ impl Evaluator<'_> {
                 *slot = None;
                 charges.clear();
             }
-            let mut elements = Elements::bind(name, budget, slot, charges)?;
-            let mut next = elements.items.len();
-            for write in writes {
-                let index = match write.index {
-                    Some(index) => resolve(name, index, elements.items.len())?,
-                    None => next,
-                };
-                if elements.count.is_none() && index > elements.items.len() {
-                    return Err(CommandFailure::Fatal(FatalError::Unsupported(format!(
-                        "{name}[{index}]: a JSON array has no holes; set an index up to {}, or append with `{name}+=(value)`",
-                        elements.items.len()
-                    ))));
+            match slot {
+                Some(Binding::Indexed(_)) => {}
+                Some(Binding::Scalar(_)) | None => {
+                    grow_charge(budget, charges, VALUE_NODE_BYTES)?;
                 }
-                elements.put(budget, charges, index, write.text, write.append)?;
-                next = index.saturating_add(1);
             }
-            Ok(())
+            let mut array = match slot.take() {
+                Some(Binding::Indexed(array)) => array,
+                Some(Binding::Scalar(text)) => Array::from_iter([text]),
+                None => Array::default(),
+            };
+            let written = array.write(name, writes, budget, charges);
+            *slot = Some(Binding::Indexed(array));
+            written
         })
     }
 }
 
-pub(super) struct Elements<'a> {
-    items: &'a mut Vec<Value>,
-    count: Option<&'a mut usize>,
-}
-
-impl<'a> Elements<'a> {
-    pub(super) fn indexed(items: &'a mut Vec<Value>, count: &'a mut usize) -> Self {
-        Self {
-            items,
-            count: Some(count),
-        }
-    }
-
-    fn bind(
+impl Array {
+    fn write(
+        &mut self,
         name: &str,
-        budget: &Budget,
-        slot: &'a mut Option<Binding>,
+        writes: impl IntoIterator<Item = Write>,
+        budget: &mut Budget,
         charges: &mut Vec<RetainedBytes>,
-    ) -> Result<Self, CommandFailure> {
-        if slot.is_none() {
-            grow_charge(budget, charges, VALUE_NODE_BYTES)?;
-        }
-        let binding = slot.get_or_insert_with(|| Binding::Indexed {
-            items: Vec::new(),
-            count: 0,
-        });
-        if let Binding::Scalar(
-            scalar @ (Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_)),
-        ) = binding
-        {
-            let before = value_bytes(scalar);
-            let first = Value::String(into_text(std::mem::take(scalar)));
-            grow_charge(
-                budget,
-                charges,
-                VALUE_NODE_BYTES + value_bytes(&first) - before,
-            )?;
-            *binding = Binding::Indexed {
-                items: vec![first],
-                count: 1,
+    ) -> Result<(), CommandFailure> {
+        let mut next = self.items.len();
+        for write in writes {
+            let index = match write.index {
+                Some(index) => resolve(name, index, self.items.len())?,
+                None => next,
             };
+            self.put(budget, charges, index, write.text, write.append)?;
+            next = index.saturating_add(1);
         }
-        match binding {
-            Binding::Indexed { items, count } => Ok(Self::indexed(items, count)),
-            Binding::Scalar(Value::Array(items)) => Ok(Self { items, count: None }),
-            Binding::Scalar(_) => Err(CommandFailure::Fatal(FatalError::Unsupported(format!(
-                "{name}: cannot index a JSON object as an array"
-            )))),
-        }
+        Ok(())
     }
 
     pub(super) fn put(
@@ -242,26 +303,20 @@ impl<'a> Elements<'a> {
         let Self { items, count } = self;
         budget.charge_step()?;
         if let Some(current) = items.get_mut(index) {
-            if append && let Value::String(existing) = current {
-                grow_charge(budget, charges, text.len() as u64)?;
-                existing.push_str(&text);
-                return Ok(());
+            match current {
+                Some(existing) if append => {
+                    grow_charge(budget, charges, text.len() as u64)?;
+                    existing.push_str(&text);
+                }
+                Some(_) | None => {
+                    let before = current.as_ref().map_or(0, String::len) as u64;
+                    let after = text.len() as u64;
+                    grow_charge(budget, charges, after.saturating_sub(before))?;
+                    refund_charge(charges, before.saturating_sub(after));
+                    *count += usize::from(current.is_none());
+                    *current = Some(text);
+                }
             }
-            let element = Value::String(if append {
-                display(current) + &text
-            } else {
-                text
-            });
-            let before = value_bytes(current);
-            let after = value_bytes(&element);
-            grow_charge(budget, charges, after.saturating_sub(before))?;
-            refund_charge(charges, before.saturating_sub(after));
-            if current.is_null()
-                && let Some(count) = count
-            {
-                **count += 1;
-            }
-            *current = element;
         } else {
             let holes = index - items.len();
             let bytes = (holes as u64 + 1)
@@ -272,11 +327,9 @@ impl<'a> Elements<'a> {
                 budget.charge_step()?;
             }
             items.reserve(holes + 1);
-            items.resize(index, Value::Null);
-            items.push(Value::String(text));
-            if let Some(count) = count {
-                **count += 1;
-            }
+            items.resize(index, None);
+            items.push(Some(text));
+            *count += 1;
         }
         Ok(())
     }

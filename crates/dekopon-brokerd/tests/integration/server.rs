@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -794,6 +794,7 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
                 capabilities: ["cli-probe.upper".parse().unwrap()].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
+                header: None,
                 allowed_hosts: vec!["127.0.0.1:9".to_owned()],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {
@@ -3239,64 +3240,6 @@ fn published(root: &Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: FrameLimits) {
-    use dekopon_broker_protocol::{RunOutcome, StreamDescriptors};
-    use std::os::fd::AsFd as _;
-
-    for invalid_frame in [false, true] {
-        let mut stream = DescriptorStream::new(UnixStream::connect(socket).await.unwrap());
-        let (stdout, _read) = UnixStream::pair().unwrap();
-        let invocation: InvocationId = format!("abandon-held-{invalid_frame}").parse().unwrap();
-        let request = RequestEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::Run {
-                attestation: Some(claim.clone().bound_to(invocation.clone())),
-                trace_parent: TRACE_PARENT.parse().unwrap(),
-                invocation,
-                word: workspace_component::WORD.to_owned(),
-                argv: Vec::new(),
-                assets: Vec::new(),
-                sends_remaining: 0,
-                streams: StreamDescriptors { stdin: false },
-                hold_commit: true,
-            },
-        };
-        stream
-            .write_frame(&request, &[stdout.as_fd()], limits)
-            .await
-            .unwrap();
-        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
-        assert!(descriptors.is_empty());
-        let BrokerResponse::Ran {
-            outcome: RunOutcome::Held {
-                usage: Some(held), ..
-            },
-        } = reply.response
-        else {
-            panic!("expected a held write with its cost, received {reply:?}");
-        };
-        if invalid_frame {
-            stream
-                .write_frame(&RequestEnvelope::capabilities(None, None), &[], limits)
-                .await
-                .unwrap();
-        } else {
-            stream.shutdown().await.unwrap();
-        }
-        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
-        assert!(descriptors.is_empty());
-        let BrokerResponse::Ran {
-            outcome: RunOutcome::Invoked { result, .. },
-        } = reply.response
-        else {
-            panic!("expected a failed invocation, received {reply:?}");
-        };
-        assert_eq!(result.outcome, InvocationOutcome::Failed);
-        assert_eq!(result.error.as_deref(), Some("peer-disconnected"));
-        assert_eq!(result.usage, Some(held));
-    }
-}
-
 async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
     let seeded = client
         .invoke(
@@ -3304,7 +3247,7 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
             InvocationRequest {
                 capability: workspace_component::CAPABILITY.parse().unwrap(),
                 input: json!({"text": "old"}),
-                ..request("seed-held-workspace")
+                ..request("seed-workspace")
             },
             Default::default(),
             async |_| panic!("workspace writer does not upcall"),
@@ -3315,7 +3258,7 @@ async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
+async fn a_workspace_write_ending_a_pipeline_lands_when_an_earlier_command_fails() {
     use workspace_component::Writes;
     dekopon_broker_host::enable_test_component_memoization();
     for (writes, files) in [
@@ -3326,10 +3269,30 @@ async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_su
     }
 }
 
-async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize) {
-    use dekopon_capability::{
-        StorageAccess, StorageConstraints, StorageInterface, StorageIsolation, StorageScope,
-    };
+struct WorkspaceServer {
+    root: PathBuf,
+    claim: Attestation,
+    client: BrokerClient,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), ServerError>>,
+    _directory: tempfile::TempDir,
+}
+
+fn spawn_script(
+    leg: &Arc<BrokerLeg>,
+    script: &'static str,
+) -> tokio::task::JoinHandle<dekopon_shell::ScriptOutcome> {
+    let leg = Arc::clone(leg);
+    tokio::task::spawn_blocking(move || {
+        Interpreter::new(Limits::default(), dekopon_test_support::shell_threads()).run(script, &leg)
+    })
+}
+
+async fn serve_workspace(
+    writes: workspace_component::Writes,
+    interface: dekopon_capability::StorageInterface,
+) -> WorkspaceServer {
+    use dekopon_capability::{StorageAccess, StorageConstraints, StorageIsolation, StorageScope};
     use workspace_component::{CAPABILITY, PROVIDER};
     let uid = current_uid();
     let directory = private_directory();
@@ -3364,7 +3327,7 @@ async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 isolation: StorageIsolation::Shared,
-                interface: StorageInterface::Workspace,
+                interface,
                 access: StorageAccess::ReadWrite,
                 scope: StorageScope::SharedConversation,
                 namespace: None,
@@ -3398,7 +3361,7 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     install_capture();
     let broker = Broker::new(
         registry,
-        "broker-held-commit".parse().unwrap(),
+        "broker-workspace-commit".parse().unwrap(),
         PolicyEngine::new(&policy, &world).unwrap(),
         ConstraintCatalog::new([(CAPABILITY.parse().unwrap(), set)]).unwrap(),
         identities(),
@@ -3435,9 +3398,25 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
             delivery: None,
         },
     );
-    abandon_workspace_write(&socket, &claim, limits.frame).await;
-    assert!(published(&root).is_empty());
-    let client = BrokerClient::new(&socket, uid, limits.frame).unwrap();
+    WorkspaceServer {
+        root,
+        client: BrokerClient::new(&socket, uid, limits.frame).unwrap(),
+        claim,
+        stop,
+        task,
+        _directory: directory,
+    }
+}
+
+async fn check_pipeline_commit(writes: workspace_component::Writes, files: usize) {
+    let WorkspaceServer {
+        root,
+        claim,
+        client,
+        stop,
+        task,
+        _directory,
+    } = serve_workspace(writes, dekopon_capability::StorageInterface::Workspace).await;
     seed_workspace_write(&client, &claim).await;
     let paths = published(&root);
     assert_eq!(paths.len(), files);
@@ -3447,25 +3426,34 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
         }
     };
     assert_contents(br#"{"text":"old"}"#);
-    let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
+    let leg = Arc::new(
+        BrokerLeg::connect(client.clone(), Some(claim.clone()))
+            .await
+            .unwrap(),
+    );
     let prompt = leg.system_instructions(None).unwrap();
     assert!(prompt.contains("including unpushed changes"));
-    let run = |script: &'static str| {
-        let leg = Arc::clone(&leg);
-        tokio::task::spawn_blocking(move || {
-            Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
-                .run(script, &leg)
-        })
-    };
+    let run = |script| spawn_script(&leg, script);
 
     let failed =
         run("set -o pipefail; : | { echo first; exit 7; } | put; echo ${PIPESTATUS[@]} $?")
             .await
             .unwrap();
-    assert_eq!(
-        failed.output,
-        format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n0 7 0 7")
-    );
+    assert_eq!(failed.output, "0 7 0 7");
+    assert_eq!(published(&root), paths);
+    assert_contents(br#"{"text":"new"}"#);
+
+    seed_workspace_write(&client, &claim).await;
+    assert_contents(br#"{"text":"old"}"#);
+
+    let limited = run("recurse() { recurse; }; { echo first; recurse; } | put")
+        .await
+        .unwrap();
+    assert_eq!(limited.exit_code, ExitCode::SYNTAX, "{}", limited.output);
+    assert_eq!(published(&root), paths);
+    assert_contents(br#"{"text":"new"}"#);
+
+    seed_workspace_write(&client, &claim).await;
     assert_contents(br#"{"text":"old"}"#);
 
     let succeeded = run("echo first | put; echo ${PIPESTATUS[@]}")
@@ -3477,4 +3465,73 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
 
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_whose_storage_will_not_open_says_nothing_ran() {
+    dekopon_broker_host::enable_test_component_memoization();
+    let served = serve_workspace(
+        workspace_component::Writes::Staged,
+        dekopon_capability::StorageInterface::Workspace,
+    )
+    .await;
+    let leg = Arc::new(
+        BrokerLeg::connect(served.client, Some(served.claim))
+            .await
+            .unwrap(),
+    );
+    let pools = served.root.join("workspace");
+    fs::rename(&pools, served.root.join("moved")).unwrap();
+    fs::write(&pools, b"not a directory").unwrap();
+
+    let refused = spawn_script(&leg, "echo first | put").await.unwrap();
+    assert_eq!(
+        refused.output,
+        "put: failed: nothing ran: the broker couldn't open this chat's storage (storage-io). Tell the operator if it happens again."
+    );
+    assert_eq!(refused.exit_code, ExitCode::FAILURE);
+    assert!(published(&served.root).is_empty());
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_finds_damaged_storage_says_to_run_it_again() {
+    dekopon_broker_host::enable_test_component_memoization();
+    let served = serve_workspace(
+        workspace_component::Writes::Staged,
+        dekopon_capability::StorageInterface::Jsonl,
+    )
+    .await;
+    let leg = Arc::new(
+        BrokerLeg::connect(served.client, Some(served.claim))
+            .await
+            .unwrap(),
+    );
+    let opened = spawn_script(&leg, "put").await.unwrap();
+    assert!(!opened.output.contains("nothing ran"), "{}", opened.output);
+    let only_directory = |parent: &Path| {
+        fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap()
+    };
+    let namespace = only_directory(&served.root.join("namespaces"));
+    let stray = only_directory(&namespace).join("data").join("stray");
+    fs::write(&stray, b"stray").unwrap();
+    fs::set_permissions(&stray, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let reset = spawn_script(&leg, "put").await.unwrap();
+    assert_eq!(
+        reset.output,
+        "put: failed: nothing ran: the storage was damaged and has been reset. Run it again."
+    );
+    assert_eq!(reset.exit_code, ExitCode::FAILURE);
+    let retried = spawn_script(&leg, "put").await.unwrap();
+    assert_eq!(retried.output, opened.output);
+
+    served.stop.send(()).unwrap();
+    served.task.await.unwrap().unwrap();
 }

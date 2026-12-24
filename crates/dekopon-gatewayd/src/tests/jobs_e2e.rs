@@ -955,8 +955,9 @@ async fn a_job_with_no_matching_route_drops_the_notice_once() {
 fn a_full_notice_channel_drops_once_without_blocking_job_completion() {
     let (capture, _guard) = capture_spans();
     let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
-    drop(admitted(&jobs, "a", "first").unwrap());
-    drop(admitted(&jobs, "a", "second").unwrap());
+    for job in ["first", "second", "third"] {
+        drop(admitted(&jobs, "a", job).unwrap());
+    }
     let records = capture.events_where(
         "job",
         &[
@@ -1856,6 +1857,89 @@ fn admitted(
     .map(|admitted| admitted.run)
 }
 
+#[derive(Clone, Copy)]
+enum Unanswerable {
+    NoRoute,
+    JobKilled,
+    InvitationLapsed,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_no_turn_can_take_is_let_go() {
+    use crate::children::tests::{direct, route, routes};
+    use tracing::instrument::WithSubscriber as _;
+    let table = routes().await;
+    for (why, outcome) in [
+        (Unanswerable::NoRoute, "route-lost"),
+        (Unanswerable::JobKilled, "stopped"),
+        (Unanswerable::InvitationLapsed, "follow-inactive"),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+        let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+        runner.follow = Some(Arc::new(crate::follow::FollowTable::restored(
+            None,
+            Vec::new(),
+            SystemTime::now(),
+        )));
+        let runner = Arc::new(runner);
+        let bound = route(&table, "writer");
+        let mut inbound = message_from(crate::children::tests::SUBJECT, "start");
+        inbound.conversation = direct("second");
+        let routes = match why {
+            Unanswerable::NoRoute => Arc::default(),
+            Unanswerable::JobKilled => Arc::clone(&table),
+            Unanswerable::InvitationLapsed => {
+                inbound.message_id = MessageId::Follow("start".into(), 7);
+                Arc::clone(&table)
+            }
+        };
+        let owner = JobOwner::of(&inbound);
+        let _run = runner
+            .jobs
+            .admit(
+                (owner.clone(), inbound.received_at.into_std()),
+                crate::wake::Anchor::for_job(&inbound, &bound).unwrap(),
+                None,
+                Arc::from("sleep 5"),
+                &dekopon_test_support::shell_threads(),
+            )
+            .map(|admitted| admitted.run)
+            .expect("job admitted");
+        let id = runner.jobs.list(&owner)[0].id;
+        let answer = runner.jobs.ask(id, "which release?".to_owned(), None);
+        match why {
+            Unanswerable::JobKilled => runner.jobs.kill(&owner, id).unwrap(),
+            Unanswerable::NoRoute | Unanswerable::InvitationLapsed => {}
+        }
+        let (_sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 1);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(
+            crate::serve(
+                Arc::clone(&runner),
+                routes,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                receiver,
+                dekopon_test_support::shutdown_on(stopped),
+                Duration::from_secs(1),
+                crate::collection::Collector::new(&[], 4),
+            )
+            .with_current_subscriber(),
+        );
+        assert!(answer.expect("question sent").await.is_err());
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+        let let_go = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_input_disposition"), ("outcome", outcome)],
+        );
+        assert_eq!(let_go.len(), 1, "{outcome}");
+    }
+}
+
 pub(super) fn owned_by(subject_text: &str) -> JobOwner {
     let mut inbound = message(subject_text);
     inbound.subject =
@@ -2251,8 +2335,8 @@ pub(super) fn attested(
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }

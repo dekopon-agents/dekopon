@@ -3662,65 +3662,11 @@ fn a_run_with_more_asset_rows_than_the_limit_is_refused() {
         assets: vec![row; super::MAX_ASSET_DESCRIPTORS + 1],
         sends_remaining: 0,
         streams: super::StreamDescriptors { stdin: false },
-        hold_commit: false,
     };
     assert!(matches!(
         run.validate(),
         Err(ProtocolError::TooManyAssetRows)
     ));
-}
-
-#[test]
-fn a_held_commit_is_marked_on_the_wire_only_when_asked_for() {
-    let run = |hold_commit| {
-        serde_json::to_value(BrokerRequest::Run {
-            attestation: None,
-            trace_parent: sample_trace_parent(),
-            invocation: "run-test".parse().expect("valid invocation fixture"),
-            word: "put".to_owned(),
-            argv: Vec::new(),
-            assets: Vec::new(),
-            sends_remaining: 0,
-            streams: super::StreamDescriptors { stdin: true },
-            hold_commit,
-        })
-        .expect("request serializes")
-    };
-    let unmarked = run(false);
-    assert_eq!(unmarked.get("holdCommit"), None);
-    assert!(matches!(
-        serde_json::from_value(unmarked),
-        Ok(BrokerRequest::Run {
-            hold_commit: false,
-            ..
-        })
-    ));
-    assert_eq!(run(true).get("holdCommit"), Some(&json!(true)));
-    assert_eq!(
-        serde_json::from_value::<BrokerRequest>(json!({"operation": "settle", "write": "discard"}))
-            .expect("settle frame"),
-        BrokerRequest::Settle {
-            write: super::HeldWrite::Discard
-        }
-    );
-    assert_eq!(
-        serde_json::to_value(super::RunOutcome::Held {
-            capability: "fs.put".parse().expect("capability"),
-            input: json!({}),
-            secret_use: None,
-            usage: Some(super::CallUsage {
-                fuel: 9,
-                peak_memory_bytes: 65_536,
-            }),
-        })
-        .expect("outcome serializes"),
-        json!({
-            "type": "held",
-            "capability": "fs.put",
-            "input": {},
-            "usage": {"fuel": 9, "peakMemoryBytes": 65_536},
-        })
-    );
 }
 
 #[test]
@@ -3836,4 +3782,40 @@ fn spool_maintenance_frames_need_no_chat_claim_or_file_path() {
             request
         );
     }
+}
+
+#[test]
+fn a_question_about_more_requests_than_the_limit_is_refused() {
+    let invocation: InvocationId = "asking".parse().unwrap();
+    let claim = Attestation::for_subject(
+        dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u9xyz".parse().unwrap())
+            .unwrap(),
+        "planner".parse::<dekopon_core::AgentId>().unwrap(),
+    );
+    let ask = |count| {
+        BrokerRequest::WouldPass {
+            attestation: claim.bound_to(invocation.clone()),
+            trace_parent: sample_trace_parent(),
+            invocation: invocation.clone(),
+            question: super::SendQuestion {
+                provider: "mail".parse().unwrap(),
+                capability: "mail.send".parse().unwrap(),
+                requests: vec![
+                    super::AskedRequest {
+                        method: "POST".to_owned(),
+                        url: "https://mail.example/send".to_owned(),
+                        headers: std::collections::BTreeMap::new(),
+                        body: String::new(),
+                    };
+                    count
+                ],
+            },
+        }
+        .validate()
+    };
+    assert!(ask(super::SendQuestion::MAX_REQUESTS).is_ok());
+    assert!(matches!(
+        ask(super::SendQuestion::MAX_REQUESTS + 1),
+        Err(ProtocolError::TooManyAskedRequests)
+    ));
 }

@@ -511,7 +511,8 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                 install = install.with_logs(provider, OTEL_LOG_FILTER);
             }
             let deadline = dekopon_brokerd::ShutdownDeadline::default();
-            let serving = execute_server(config, deadline.clone());
+            // Inline, this future overflows a 2 MiB thread stack in a debug build, whatever the command.
+            let serving = Box::pin(execute_server(config, deadline.clone()));
             let work = async {
                 if exporter.is_some() {
                     tokio::select! {

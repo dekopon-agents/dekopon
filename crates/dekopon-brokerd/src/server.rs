@@ -14,22 +14,23 @@ use dekopon_broker::{
 use dekopon_broker_host::{ScriptRequest, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT,
-    ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, Generation,
-    GenerationOutcome, InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope,
-    ResponseEnvelope, Streams, TraceParent, UpcallExit, WorkLogin, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
+    ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
+    ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome, InvocationRequest,
+    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
+    UpcallExit, WorkLogin, write_frame,
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, CallUsage, CapabilityId, InvocationId, MAX_ACCEPT_BACKOFF_MS,
-    SecretDrn, SecretUseProposal, retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, SecretDrn, SecretUseProposal,
+    retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
 use tokio::{
     net::{UnixListener, UnixStream},
-    sync::{oneshot, watch},
+    sync::watch,
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -115,6 +116,7 @@ pub struct BrokerServer {
     source: ServerSource,
     limits: ServerLimits,
     deadline: ShutdownDeadline,
+    open_connections: watch::Sender<usize>,
 }
 
 enum ServerSource {
@@ -148,6 +150,7 @@ impl BrokerServer {
             },
             limits,
             deadline: ShutdownDeadline::default(),
+            open_connections: watch::Sender::new(0),
         })
     }
 
@@ -171,6 +174,10 @@ impl BrokerServer {
         self
     }
 
+    pub(crate) fn open_connections(&self) -> watch::Receiver<usize> {
+        self.open_connections.subscribe()
+    }
+
     pub async fn serve<F>(self, listener: UnixListener, shutdown: F) -> Result<(), ServerError>
     where
         F: Future<Output = ()> + Send,
@@ -184,6 +191,7 @@ impl BrokerServer {
         tokio::pin!(shutdown);
 
         loop {
+            self.open_connections.send_replace(tasks.len());
             tokio::select! {
                 () = &mut shutdown => break,
                 // Without this branch, a finished connection's outcome is only logged once the next
@@ -372,6 +380,7 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
         ProtocolError::DescriptorIndex => "descriptor-index",
         ProtocolError::DescriptorFlags { .. } => "descriptor-flags",
         ProtocolError::TooManyAssetRows => "too-many-asset-rows",
+        ProtocolError::TooManyAskedRequests => "too-many-asked-requests",
         ProtocolError::UnknownAssetIndex => "unknown-asset-index",
         ProtocolError::UnreferencedAsset => "unreferenced-asset",
         ProtocolError::DuplicateAssetRow => "duplicate-asset-row",
@@ -557,6 +566,22 @@ async fn handle(
             .await
             .map_err(ConnectionError::Write);
     }
+    if matches!(request.request, BrokerRequest::WouldPass { .. }) && !peer.is_reconciliation_owner()
+    {
+        dekopon_core::warn_event!(
+            event: "broker_question_refused",
+            class: "not-the-gateway",
+            peer.uid = uid
+        );
+        return stream
+            .write_frame(
+                &ResponseEnvelope::error(ERROR_UNAUTHENTICATED, "peer is not the gateway"),
+                &[],
+                limits,
+            )
+            .await
+            .map_err(ConnectionError::Write);
+    }
     let context = &peer.context;
     let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
     let mut workspace_lease = None;
@@ -687,7 +712,6 @@ async fn handle(
             assets,
             sends_remaining,
             streams: _,
-            hold_commit,
         } => {
             use dekopon_broker_protocol::{Arg, RunOutcome};
             if !claim_is_valid(attestation.as_ref(), Some(&invocation)) {
@@ -829,25 +853,6 @@ async fn handle(
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
-            let (hold, held) = if hold_commit {
-                let (held, signal) = oneshot::channel();
-                let (write, decision) = oneshot::channel();
-                (
-                    Some(dekopon_broker_host::CommitHold {
-                        held,
-                        write: decision,
-                    }),
-                    Some(HeldReply {
-                        signal,
-                        write,
-                        capability: reported.0.clone(),
-                        input: reported.1.clone(),
-                        secret_use: reported.2.clone(),
-                    }),
-                )
-            } else {
-                (None, None)
-            };
             let operation = broker
                 .invoke(
                     context,
@@ -861,7 +866,6 @@ async fn handle(
                         streams,
                         cancel: Some(signal),
                         upcalls: Some(upcalls),
-                        hold,
                     },
                 )
                 .instrument(span.clone());
@@ -872,7 +876,7 @@ async fn handle(
                 limits,
             };
             let outcome = upcaller
-                .converse_holding(&mut stream, operation, requests, &cancel, held)
+                .converse(&mut stream, operation, requests, &cancel)
                 .await;
             match outcome {
                 Ok(outcome) => {
@@ -924,7 +928,6 @@ async fn handle(
                         streams,
                         cancel: Some(signal),
                         upcalls: Some(upcalls),
-                        hold: None,
                     },
                 )
                 .instrument(span.clone());
@@ -973,7 +976,7 @@ async fn handle(
             Some(owner) => owner.state.lock().generation(GenerationOutcome::Active),
             None => crate::refused_generation(""),
         }),
-        BrokerRequest::UpcallResult { .. } | BrokerRequest::Settle { .. } => {
+        BrokerRequest::UpcallResult { .. } => {
             dekopon_core::warn_event!(
                 event: "broker_request_frame_invalid",
                 class: "unexpected-upcall-result"
@@ -1046,6 +1049,41 @@ async fn handle(
                     };
                     ResponseEnvelope::error(code, error.to_string())
                 }
+            }
+        }
+        BrokerRequest::WouldPass {
+            attestation,
+            trace_parent,
+            invocation,
+            question,
+        } => {
+            if !claim_is_valid(Some(&attestation), Some(&invocation)) {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            }
+            let span = tracing::info_span!(
+                "broker.question",
+                invocation = %invocation,
+                capability = %question.capability,
+                trace = %trace_parent.trace(),
+                subject = %attestation.subjects,
+                agent = %attestation.agent,
+            );
+            adopt_trace_parent(&span, trace_parent);
+            let answer = span.in_scope(|| {
+                broker.would_pass(
+                    context,
+                    peer.attestor.as_ref(),
+                    &attestation,
+                    &invocation,
+                    question,
+                )
+            });
+            match answer {
+                Ok(passes) => ResponseEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    response: dekopon_broker_protocol::BrokerResponse::WouldPass { passes },
+                },
+                Err(error) => ResponseEnvelope::error(ERROR_FOREIGN_CAPABILITY, error.to_string()),
             }
         }
         BrokerRequest::SpoolOutput {
@@ -1133,6 +1171,7 @@ fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLo
             SecretUseProposal::HttpBearer { secret }
         }
         Some(SecretUseProposal::HttpBot { .. }) => SecretUseProposal::HttpBot { secret },
+        Some(SecretUseProposal::HttpHeader { .. }) => SecretUseProposal::HttpHeader { secret },
         Some(SecretUseProposal::HttpBasic { username, .. }) => SecretUseProposal::HttpBasic {
             secret,
             username: username.clone(),
@@ -1141,26 +1180,14 @@ fn work_login(secret: SecretDrn, proposal: Option<&SecretUseProposal>) -> WorkLo
 }
 
 impl Upcaller<'_> {
-    async fn converse<F: Future>(
-        &self,
-        stream: &mut DescriptorStream,
-        operation: F,
-        requests: dekopon_concurrency::Receiver<UpcallRequest>,
-        cancel: &watch::Sender<bool>,
-    ) -> F::Output {
-        self.converse_holding(stream, operation, requests, cancel, None)
-            .await
-    }
-
     // The hangup detector consumes a byte, so it runs only between upcalls; while one is open the
     // reply read is what notices the gateway leaving.
-    async fn converse_holding<F: Future>(
+    async fn converse<F: Future>(
         &self,
         stream: &mut DescriptorStream,
         operation: F,
         mut requests: dekopon_concurrency::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
-        mut held: Option<HeldReply>,
     ) -> F::Output {
         tokio::pin!(operation);
         let mut finished = None;
@@ -1169,15 +1196,6 @@ impl Upcaller<'_> {
                 biased;
                 outcome = &mut operation => return outcome,
                 Some(request) = requests.recv() => request,
-                signal = held_signal(held.as_mut()) => {
-                    match (signal, held.take()) {
-                        (Ok(usage), Some(reply)) => {
-                            return Box::pin(self.hold(stream, operation.as_mut(), reply, usage))
-                                .await;
-                        }
-                        (Ok(_) | Err(_), _) => continue,
-                    }
-                }
                 () = stream.peer_disconnected() => break,
             };
             let exchanged = self
@@ -1202,74 +1220,6 @@ impl Upcaller<'_> {
             }
         }
         cancel.send_replace(true);
-        operation.await
-    }
-
-    // The guest has ended and its stdio is closed; only its committed workspace writes wait here.
-    async fn hold<F: Future>(
-        &self,
-        stream: &mut DescriptorStream,
-        mut operation: Pin<&mut F>,
-        reply: HeldReply,
-        usage: Option<CallUsage>,
-    ) -> F::Output {
-        let HeldReply {
-            write,
-            capability,
-            input,
-            secret_use,
-            ..
-        } = reply;
-        let frame = ResponseEnvelope {
-            api_version: ProtocolVersion::V1Alpha2,
-            response: dekopon_broker_protocol::BrokerResponse::Ran {
-                outcome: dekopon_broker_protocol::RunOutcome::Held {
-                    capability,
-                    input,
-                    secret_use,
-                    usage,
-                },
-            },
-        };
-        if let Err(error) = stream.write_frame(&frame, &[], self.limits).await {
-            dekopon_core::warn_event!(
-                event: "broker_held_write_failed",
-                class: protocol_error_kind(&error),
-                error: &error
-            );
-            drop(write);
-            return operation.await;
-        }
-        let read = stream.read_frame_when_ready::<RequestEnvelope>(self.limits);
-        tokio::pin!(read);
-        let received = tokio::select! {
-            received = &mut read => received,
-            outcome = operation.as_mut() => return outcome,
-        };
-        match received {
-            Ok((
-                RequestEnvelope {
-                    request: BrokerRequest::Settle { write: decision },
-                    ..
-                },
-                descriptors,
-            )) if descriptors.is_empty() => drop(write.send(decision)),
-            Ok(_) => {
-                dekopon_core::warn_event!(
-                    event: "broker_request_frame_invalid",
-                    class: "unexpected-settle"
-                );
-                drop(write);
-            }
-            Err(error) => {
-                tracing::debug!(
-                    event = "broker_held_write_abandoned",
-                    error.kind = protocol_error_kind(&error),
-                    "broker.held.write.abandoned"
-                );
-                drop(write);
-            }
-        }
         operation.await
     }
 
@@ -1363,29 +1313,12 @@ impl Upcaller<'_> {
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
-            | BrokerRequest::Settle { .. }
+            | BrokerRequest::WouldPass { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => Err(UpcallError::UnexpectedRequest),
         }
-    }
-}
-
-struct HeldReply {
-    signal: oneshot::Receiver<Option<CallUsage>>,
-    write: oneshot::Sender<dekopon_broker_protocol::HeldWrite>,
-    capability: CapabilityId,
-    input: serde_json::Value,
-    secret_use: Option<SecretUseProposal>,
-}
-
-async fn held_signal(
-    held: Option<&mut HeldReply>,
-) -> Result<Option<CallUsage>, oneshot::error::RecvError> {
-    match held {
-        Some(reply) => (&mut reply.signal).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -1415,15 +1348,17 @@ async fn write_broker_failure(
         (
             code,
             if error.storage_namespace_reset() {
-                "storage for this conversation was corrupt and has been reset; retry"
+                "the storage was damaged and has been reset. Run it again.".to_owned()
             } else {
-                "broker-owned provider storage failed before provider execution"
+                format!(
+                    "the broker couldn't open this chat's storage ({code}). Tell the operator if it happens again."
+                )
             },
         )
     } else {
         (
             ERROR_BROKER_UNAVAILABLE,
-            "broker could not durably complete the request",
+            "broker could not durably complete the request".to_owned(),
         )
     };
     stream
@@ -1539,8 +1474,8 @@ impl ReceivedRequest {
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
+            | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }
@@ -1631,6 +1566,11 @@ mod generation_tests {
         let uid = client.peer_cred().unwrap().uid();
         let identities = BTreeMap::from([(uid, mapped), (uid + 1, other)]);
         let limits = FrameLimits::default();
+        let api_version = if matches!(request, BrokerRequest::WouldPass { .. }) {
+            ProtocolVersion::V1Alpha2
+        } else {
+            ProtocolVersion::V1Alpha3
+        };
         let serve = Box::pin(handle(
             server,
             &active.ready.broker,
@@ -1643,7 +1583,7 @@ mod generation_tests {
             write_frame(
                 &mut client,
                 &RequestEnvelope {
-                    api_version: ProtocolVersion::V1Alpha3,
+                    api_version,
                     request,
                 },
                 limits,
@@ -1656,7 +1596,10 @@ mod generation_tests {
                 .response
         };
         let (served, response) = tokio::join!(serve, transact);
-        served.unwrap();
+        assert!(matches!(
+            served,
+            Ok(()) | Err(ConnectionError::InvalidRequest)
+        ));
         response
     }
 
@@ -1890,6 +1833,63 @@ mod generation_tests {
                 record.field("peer.uid"),
                 Some(crate::current_uid().to_string().as_str())
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_gateway_with_a_bound_claim_may_ask_what_would_pass() {
+        let fixture = ManagedBroker::gateway();
+        fixture.publish_lock('1');
+        let (active, report) =
+            crate::tests::candidate_or_refusal(&fixture.config(), Mode::Boot).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        let coordination = Coordination::new(fixture.config(), active.unwrap());
+        let gateway = coordination.active().ready.identities[&crate::current_uid()].clone();
+        let console = peer("dekopon-console", Some(AttestorGrant { namespaces: None }));
+        let invocation: dekopon_core::InvocationId = "asking".parse().unwrap();
+        let claim = Attestation::for_subject(
+            dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u9xyz".parse().unwrap())
+                .unwrap(),
+            "chat-agent".parse::<dekopon_core::AgentId>().unwrap(),
+        );
+        let question = |attestation: &Attestation, provider: &str| BrokerRequest::WouldPass {
+            attestation: attestation.clone(),
+            trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+            invocation: invocation.clone(),
+            question: dekopon_broker_protocol::SendQuestion {
+                provider: provider.parse().unwrap(),
+                capability: "cli-probe.upper".parse().unwrap(),
+                requests: vec![dekopon_broker_protocol::AskedRequest {
+                    method: "POST".to_owned(),
+                    url: "https://mail.example/send".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: String::new(),
+                }],
+            },
+        };
+        let bound = claim.bound_to(invocation.clone());
+        let ask = |peer: &MappedPeer, request| {
+            exchange(&coordination, peer.clone(), console.clone(), request)
+        };
+        for stranger in [&console, &peer("caller", None)] {
+            unauthenticated(ask(stranger, question(&bound, "cli-probe")).await);
+        }
+        assert_eq!(
+            ask(&gateway, question(&bound, "cli-probe")).await,
+            BrokerResponse::WouldPass {
+                passes: vec![false]
+            }
+        );
+        for (request, refusal) in [
+            (question(&claim, "cli-probe"), ERROR_INVALID_REQUEST),
+            (question(&bound, "mail"), ERROR_FOREIGN_CAPABILITY),
+        ] {
+            assert!(matches!(
+                ask(&gateway, request).await,
+                BrokerResponse::Error { code, .. } if code == refusal
+            ));
         }
     }
 

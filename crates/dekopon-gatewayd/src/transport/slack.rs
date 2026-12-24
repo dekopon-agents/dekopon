@@ -1,12 +1,15 @@
+mod cell;
 mod message;
 pub(crate) mod plan;
 pub(crate) mod question;
 mod reactions;
+mod removal;
 mod request;
 
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
+use removal::{Mark, Pauses, Removals, timed_out};
 
 use dekopon_concurrency::Mutex;
 use std::{
@@ -26,10 +29,7 @@ use dekopon_model_token_governor::UnixMillis;
 use dekopon_process::CancelSignal;
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
-use tokio::{
-    net::TcpStream,
-    time::{Instant, timeout},
-};
+use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
@@ -188,13 +188,18 @@ impl SlackTransport {
                 assistant_status_available: AtomicBool::new(true),
                 reaction_available: AtomicBool::new(true),
                 questions: Mutex::new("slack.questions", Tracked::new(DEDUP_CAPACITY)),
-                added_reactions: Mutex::new(
+                added_reactions: Arc::new(Mutex::new(
                     "slack.added_reactions",
                     Tracked::new(MAX_TRACKED_REACTIONS),
-                ),
+                )),
+                working_threads: Arc::new(Mutex::new(
+                    "slack.working_threads",
+                    Tracked::new(OWNED_THREAD_CAPACITY),
+                )),
                 answers: Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
                 posted: Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
-                progress_cooldown_until: Mutex::new("slack.progress_cooldown", None),
+                pauses: Arc::new(Pauses::new()),
+                removals: Removals::new(),
             }),
             socket: None,
             identity: TransportIdentity::default(),
@@ -982,6 +987,7 @@ impl SlackTransport {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking,
             asset_overflow: projection.asset_overflow,
             input_refusal: None,
@@ -1072,6 +1078,7 @@ impl SlackTransport {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Default::default(),
             asset_overflow: file_count > MAX_ATTACHMENTS,
             input_refusal: None,
@@ -1134,7 +1141,7 @@ impl SlackTransport {
         if channel.is_empty() || !channel.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             return Err(ChannelKindLookupError::InvalidChannelId);
         }
-        if self.replier.progress_cooldown().is_some() {
+        if self.replier.pauses.until("conversations.info").is_some() {
             return Err(ChannelKindLookupError::RateLimited);
         }
         let request = self
@@ -1151,7 +1158,7 @@ impl SlackTransport {
             .await
             .map_err(ChannelKindLookupError::Request)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.replier.begin_cooldown("conversations.info", &response);
+            self.replier.pauses.begin("conversations.info", &response);
             return Err(ChannelKindLookupError::RateLimited);
         }
         let status = response.status();
@@ -1359,6 +1366,22 @@ async fn open_socket(url: &str) -> Result<Socket, TransportError> {
     })
 }
 
+fn is_refused_login(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Service { code }
+            if matches!(
+                code.as_str(),
+                "account_inactive"
+                    | "invalid_auth"
+                    | "not_allowed_token_type"
+                    | "not_authed"
+                    | "token_expired"
+                    | "token_revoked"
+            )
+    )
+}
+
 impl ChatTransport for SlackTransport {
     fn name(&self) -> &str {
         &self.name
@@ -1377,12 +1400,8 @@ impl ChatTransport for SlackTransport {
         })
     }
 
-    fn reconnect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
-        Box::pin(async move {
-            self.socket = None;
-            self.open().await?;
-            Ok(self.identity.clone())
-        })
+    fn retryable(&self, error: &TransportError) -> bool {
+        !is_refused_login(error)
     }
 
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
@@ -1423,10 +1442,12 @@ pub(crate) struct SlackReplier {
     assistant_status_available: AtomicBool,
     reaction_available: AtomicBool,
     questions: Mutex<Tracked<question::State>>,
-    added_reactions: Mutex<Tracked<()>>,
+    added_reactions: Arc<Mutex<Tracked<()>>>,
+    working_threads: Arc<Mutex<Tracked<()>>>,
     answers: Mutex<Tracked<Answer>>,
     posted: Mutex<Tracked<String>>,
-    progress_cooldown_until: Mutex<Option<Instant>>,
+    pauses: Arc<Pauses>,
+    removals: Removals,
 }
 
 pub(crate) struct TextPosts<'a> {
@@ -1493,31 +1514,10 @@ impl TextPosts<'_> {
         }
         let mut confirmed = 0;
         for part in &parts {
-            let footer = if part.source.end == text.len() {
-                self.reply.footer.as_ref()
-            } else {
-                None
-            };
             let posted = match part.form {
                 Form::Blocks => {
-                    match self
-                        .post(target, &part.text, Formatting::Blocks(footer), stop, sent)
+                    self.post_blocks(target, part, stop, &mut confirmed, sent)
                         .await
-                    {
-                        Err(PostFailure::Lost(
-                            PostFate::Refused,
-                            TransportError::Service { code },
-                        )) if BLOCK_REFUSALS.contains(&code.as_str()) => {
-                            dekopon_core::warn_event!(
-                                event: "gateway_slack_answer_plain",
-                                class: "refused",
-                                slack.error = code.as_str()
-                            );
-                            self.post_plain(target, part, stop, &mut confirmed, sent)
-                                .await
-                        }
-                        posted => posted,
-                    }
                 }
                 Form::Plain => {
                     dekopon_core::warn_event!(
@@ -1534,6 +1534,40 @@ impl TextPosts<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn post_blocks(
+        &self,
+        target: &ReplyTarget,
+        part: &Part,
+        stop: &CancelSignal,
+        confirmed: &mut usize,
+        sent: &mut Sent,
+    ) -> Result<(), PostFailure> {
+        let last = part.source.end == self.reply.text.len();
+        let footer = self.reply.footer.as_ref().filter(|_| last);
+        let tables = Tables::of(&part.text);
+        let formatting = Formatting::Blocks(footer, tables);
+        let mut posted = self.post(target, &part.text, formatting, stop, sent).await;
+        if tables == Tables::Wrapped
+            && let Some(code) = posted.as_ref().err().and_then(PostFailure::refusal)
+        {
+            warn_table_refused(code);
+            let formatting = Formatting::Blocks(footer, Tables::Markdown);
+            posted = self.post(target, &part.text, formatting, stop, sent).await;
+        }
+        let refusal = posted.as_ref().err().and_then(PostFailure::refusal);
+        if let Some(code) = refusal
+            .filter(|code| tables == Tables::Wrapped || BLOCK_REFUSALS.contains(&code.as_str()))
+        {
+            dekopon_core::warn_event!(
+                event: "gateway_slack_answer_plain",
+                class: "refused",
+                slack.error = &*code.logged()
+            );
+            return self.post_plain(target, part, stop, confirmed, sent).await;
+        }
+        posted
     }
 
     async fn post_plain(
@@ -1592,8 +1626,24 @@ enum Form {
 
 #[derive(Clone, Copy)]
 enum Formatting<'a> {
-    Blocks(Option<&'a crate::progress::Footer>),
+    Blocks(Option<&'a crate::progress::Footer>, Tables),
     Plain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Tables {
+    Wrapped,
+    Markdown,
+}
+
+impl Tables {
+    fn of(text: &str) -> Self {
+        if Table::scan(text).iter().any(|table| table.fits) {
+            Self::Wrapped
+        } else {
+            Self::Markdown
+        }
+    }
 }
 
 enum PostFailure {
@@ -1602,6 +1652,13 @@ enum PostFailure {
 }
 
 impl PostFailure {
+    fn refusal(&self) -> Option<&dekopon_core::RemoteText> {
+        match self {
+            Self::Lost(PostFate::Refused, error) => refusal(error),
+            Self::Lost(PostFate::Unconfirmed, _) | Self::Stopped => None,
+        }
+    }
+
     fn after(self, confirmed: usize) -> TransportError {
         match self {
             Self::Stopped => TransportError::AnswerStopped { confirmed },
@@ -1612,6 +1669,27 @@ impl PostFailure {
             },
         }
     }
+}
+
+// Slack names no code for a table it refuses, so every code but a rate limit counts as one.
+fn refusal(error: &TransportError) -> Option<&dekopon_core::RemoteText> {
+    if let TransportError::Service { code } = error {
+        let rate_limited = matches!(
+            code.as_str(),
+            "http-429" | "ratelimited" | "rate_limited" | "message_limit_exceeded"
+        );
+        (!rate_limited).then_some(code)
+    } else {
+        None
+    }
+}
+
+fn warn_table_refused(code: &dekopon_core::RemoteText) {
+    dekopon_core::warn_event!(
+        event: "gateway_slack_table_refused",
+        class: "refused",
+        slack.error = &*code.logged()
+    );
 }
 
 // Refusals of the blocks alone: the same text without them can still post.
@@ -1703,6 +1781,7 @@ fn escaped_budget(text: &str) -> Option<usize> {
 
 struct Table {
     rows: Vec<TableRow>,
+    columns: Vec<Align>,
     end: usize,
     units: usize,
     fits: bool,
@@ -1713,6 +1792,23 @@ struct TableRow {
     cells: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+}
+
 impl Table {
     fn start(&self) -> usize {
         self.rows.first().map_or(self.end, |row| row.start)
@@ -1720,6 +1816,25 @@ impl Table {
 
     fn overlaps(&self, range: &std::ops::Range<usize>) -> bool {
         self.start() < range.end && range.start < self.end
+    }
+
+    fn block(&self, text: &str) -> Value {
+        let rows: Vec<Vec<_>> = self
+            .rows
+            .iter()
+            .map(|row| {
+                let line = text[row.start..].lines().next().unwrap_or_default();
+                let mut cells = table_cells(line).unwrap_or_default();
+                cells.resize(self.columns.len(), String::new());
+                cells.iter().map(|cell| cell::table_cell(cell)).collect()
+            })
+            .collect();
+        let columns: Vec<_> = self
+            .columns
+            .iter()
+            .map(|align| json!({ "is_wrapped": true, "align": align.as_str() }))
+            .collect();
+        json!({ "type": "table", "column_settings": columns, "rows": rows })
     }
 
     fn scan(text: &str) -> Vec<Self> {
@@ -1748,13 +1863,15 @@ impl Table {
             let Some(&(delimiter_start, delimiter)) = lines.get(index) else {
                 continue;
             };
-            if !prose(delimiter_start) || delimiter_columns(delimiter) != Some(header.len()) {
+            let Some(columns) = delimiter_columns(delimiter)
+                .filter(|columns| prose(delimiter_start) && columns.len() == header.len())
+            else {
                 continue;
-            }
+            };
             index += 1;
             let mut rows = vec![TableRow {
                 start,
-                cells: header.iter().sum(),
+                cells: cell_chars(&header),
             }];
             let mut longest = line.chars().count().max(delimiter.chars().count());
             let mut end = delimiter_start + delimiter.len();
@@ -1765,7 +1882,7 @@ impl Table {
                 index += 1;
                 rows.push(TableRow {
                     start: row_start,
-                    cells: cells.iter().sum(),
+                    cells: cell_chars(&cells),
                 });
                 longest = longest.max(row.chars().count());
                 end = row_start + row.len();
@@ -1777,6 +1894,7 @@ impl Table {
                 && longest <= MARKDOWN_MAX_CHARS;
             tables.push(Self {
                 rows,
+                columns,
                 end,
                 units,
                 fits,
@@ -1786,7 +1904,11 @@ impl Table {
     }
 }
 
-fn table_cells(line: &str) -> Option<Vec<usize>> {
+fn cell_chars(cells: &[String]) -> usize {
+    cells.iter().map(|cell| cell.chars().count()).sum()
+}
+
+fn table_cells(line: &str) -> Option<Vec<String>> {
     let line = line.trim();
     if line.is_empty() {
         return None;
@@ -1798,14 +1920,17 @@ fn table_cells(line: &str) -> Option<Vec<usize>> {
     for character in line.chars() {
         if character == '|' && !escaped {
             piped = true;
-            cells.push(cell.trim().chars().count());
+            cells.push(cell.trim().to_owned());
             cell.clear();
         } else {
+            if character == '|' {
+                cell.pop();
+            }
             cell.push(character);
         }
         escaped = character == '\\' && !escaped;
     }
-    cells.push(cell.trim().chars().count());
+    cells.push(cell.trim().to_owned());
     if !piped {
         return None;
     }
@@ -1818,17 +1943,22 @@ fn table_cells(line: &str) -> Option<Vec<usize>> {
     (!cells.is_empty()).then_some(cells)
 }
 
-fn delimiter_columns(line: &str) -> Option<usize> {
+fn delimiter_columns(line: &str) -> Option<Vec<Align>> {
     let line = line.trim();
     let line = line.strip_prefix('|').unwrap_or(line);
     let line = line.strip_suffix('|').unwrap_or(line);
-    let mut columns = 0;
+    let mut columns = Vec::new();
     for cell in line.split('|') {
-        let dashes = cell.trim().trim_start_matches(':').trim_end_matches(':');
+        let cell = cell.trim();
+        let dashes = cell.trim_start_matches(':').trim_end_matches(':');
         if dashes.is_empty() || !dashes.bytes().all(|byte| byte == b'-') {
             return None;
         }
-        columns += 1;
+        columns.push(match (cell.starts_with(':'), cell.ends_with(':')) {
+            (true, true) => Align::Center,
+            (false, true) => Align::Right,
+            (_, false) => Align::Left,
+        });
     }
     Some(columns)
 }
@@ -2058,7 +2188,7 @@ fn thread_attachment(
         .iter()
         .find(|file| file["id"].as_str() == Some(file_id))?;
     let asset = pending_assets(&Value::Array(vec![file.clone()])).pop()?;
-    (asset.source.is_some() && asset.mime.starts_with("image/")).then_some(asset)
+    asset.source.is_some().then_some(asset)
 }
 
 #[async_trait]
@@ -2078,13 +2208,23 @@ impl NativeStatus for SlackReplier {
                 code: "feature_disabled".into(),
             });
         }
-        let (state, initiator) = match status {
-            Status::Working => ("processing", Some(initiator_user_id.as_str())),
-            Status::Idle => ("active", None),
+        const METHOD: &str = "agents.sessions.setStatus";
+        let key = format!("{channel_id}:{thread_ts}");
+        let mut body = json!({ "channel_id": channel_id, "thread_ts": thread_ts });
+        let result = match status {
+            Status::Working => {
+                body["status"] = json!("processing");
+                body["initiator_user_id"] = json!(initiator_user_id);
+                self.working_threads.lock().insert(key, ());
+                self.liveness_call(METHOD, &body).await.map(|_| ())
+            }
+            Status::Idle => {
+                body["status"] = json!("active");
+                self.working_threads.lock().take(&key);
+                let shown = Arc::clone(&self.working_threads);
+                self.remove(METHOD, &body, Some(Mark { shown, key })).await
+            }
         };
-        let result = self
-            .set_agent_status(channel_id, thread_ts, state, initiator)
-            .await;
         if let Err(error) = &result
             && permanent_agent_error(error)
             && self.agent_status_available.swap(false, Ordering::AcqRel)
@@ -2136,12 +2276,12 @@ impl InboundReaction for SlackReplier {
             if self.added_reactions.lock().take(&key).is_none() {
                 return Ok(());
             }
+            let shown = Arc::clone(&self.added_reactions);
             return match self
-                .set_reaction(
-                    channel_id,
-                    message_ts,
+                .remove(
                     "reactions.remove",
-                    LIVENESS_REACTION,
+                    &reaction_body(channel_id, message_ts, LIVENESS_REACTION),
+                    Some(Mark { shown, key }),
                 )
                 .await
             {
@@ -2154,20 +2294,21 @@ impl InboundReaction for SlackReplier {
                 code: "missing_scope".into(),
             });
         }
-        match self
-            .set_reaction(channel_id, message_ts, "reactions.add", LIVENESS_REACTION)
-            .await
-        {
-            Ok(()) => {
-                self.added_reactions.lock().insert(key, ());
-                Ok(())
-            }
-            Err(TransportError::Service { code }) if code == "already_reacted" => Ok(()),
-            Err(error) => {
-                self.reaction_failed(&error);
-                Err(error)
-            }
+        // Remembered before it is sent, since a caller's deadline drops this call while Slack may
+        // still add the reaction.
+        let known = {
+            let mut added = self.added_reactions.lock();
+            let known = added.get(&key).is_some();
+            added.insert(key.clone(), ());
+            known
+        };
+        let added = self
+            .add_reaction(channel_id, message_ts, LIVENESS_REACTION)
+            .await;
+        if !known && added.as_ref().is_err_and(|error| !timed_out(error)) {
+            self.added_reactions.lock().take(&key);
         }
+        self.reaction_added(added)
     }
 }
 
@@ -2187,17 +2328,8 @@ impl SteerAck for SlackReplier {
                 code: "missing_scope".into(),
             });
         }
-        match self
-            .set_reaction(channel_id, message_ts, "reactions.add", "eyes")
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(TransportError::Service { code }) if code == "already_reacted" => Ok(()),
-            Err(error) => {
-                self.reaction_failed(&error);
-                Err(error)
-            }
-        }
+        let added = self.add_reaction(channel_id, message_ts, "eyes").await;
+        self.reaction_added(added)
     }
 }
 
@@ -2278,12 +2410,12 @@ impl ProgressMessage for SlackReplier {
         let LivenessTarget::Slack { channel_id, .. } = &message.target else {
             return Err(TransportError::Response);
         };
-        self.liveness_call(
+        self.remove(
             "chat.delete",
             &json!({ "channel": channel_id, "ts": message.id }),
+            None,
         )
         .await
-        .map(|_| ())
     }
 
     async fn finalize(
@@ -2313,7 +2445,12 @@ impl ProgressMessage for SlackReplier {
             "channel": channel_id,
             "ts": message.id,
             "text": reply.text,
-            "blocks": answer_blocks(&reply.text, reply.footer.as_ref(), footer_uuid)?,
+            "blocks": answer_blocks(
+                &reply.text,
+                reply.footer.as_ref(),
+                Tables::Wrapped,
+                footer_uuid,
+            )?,
         });
         self.change_message("chat.update", &body).await?;
         self.remember_answer(
@@ -2354,8 +2491,9 @@ impl TextPosts<'_> {
         };
         let mut body = json!({ "channel": channel, "text": text });
         match formatting {
-            Formatting::Blocks(footer) => {
-                body["blocks"] = answer_blocks(text, footer, footer_uuid).map_err(refused)?;
+            Formatting::Blocks(footer, tables) => {
+                body["blocks"] =
+                    answer_blocks(text, footer, tables, footer_uuid).map_err(refused)?;
             }
             // Without blocks Slack still renders `text` as mrkdwn unless told not to.
             Formatting::Plain => body["mrkdwn"] = Value::Bool(false),
@@ -2714,7 +2852,8 @@ impl SlackReplier {
             "channel_id": channel,
         });
         if footer.is_some() {
-            let blocks = answer_blocks(comment, footer, footer_uuid).map_err(refused)?;
+            let blocks =
+                answer_blocks(comment, footer, Tables::Markdown, footer_uuid).map_err(refused)?;
             body["blocks"] = Value::String(blocks.to_string());
         } else if !comment.is_empty() {
             body["initial_comment"] = Value::String(comment.to_owned());
@@ -2816,24 +2955,15 @@ impl SlackReplier {
         result
     }
 
-    async fn set_agent_status(
-        &self,
-        channel_id: &str,
-        thread_ts: &str,
-        status: &str,
-        initiator_user_id: Option<&str>,
-    ) -> Result<(), TransportError> {
-        let mut body = json!({
-            "channel_id": channel_id,
-            "thread_ts": thread_ts,
-            "status": status,
-        });
-        if let Some(initiator_user_id) = initiator_user_id {
-            body["initiator_user_id"] = Value::String(initiator_user_id.to_owned());
+    fn reaction_added(&self, added: Result<(), TransportError>) -> Result<(), TransportError> {
+        match added {
+            Err(TransportError::Service { code }) if code == "already_reacted" => Ok(()),
+            Err(error) => {
+                self.reaction_failed(&error);
+                Err(error)
+            }
+            Ok(()) => Ok(()),
         }
-        self.liveness_call("agents.sessions.setStatus", &body)
-            .await
-            .map(|_| ())
     }
 
     fn reaction_failed(&self, error: &TransportError) {
@@ -2850,23 +2980,15 @@ impl SlackReplier {
         }
     }
 
-    async fn set_reaction(
+    async fn add_reaction(
         &self,
         channel: &str,
         timestamp: &str,
-        method: &str,
         name: &str,
     ) -> Result<(), TransportError> {
-        self.liveness_call(
-            method,
-            &json!({
-                "channel": channel,
-                "timestamp": timestamp,
-                "name": name,
-            }),
-        )
-        .await
-        .map(|_| ())
+        self.liveness_call("reactions.add", &reaction_body(channel, timestamp, name))
+            .await
+            .map(|_| ())
     }
 
     fn progress_blocks(&self, text: &ProgressText, cancel: bool, conversation_id: &str) -> Value {
@@ -2889,40 +3011,56 @@ impl SlackReplier {
         Value::Array(blocks)
     }
 
-    fn begin_cooldown(&self, method: &str, refused: &request::Answer) {
-        let wait = retry_after(refused.headers());
-        *self.progress_cooldown_until.lock() = Some(Instant::now() + wait);
-        refused.span().in_scope(|| {
-            dekopon_core::warn_event!(
-                event: "gateway_slack_cooldown_started",
-                class: "rate-limited",
-                slack.method = method,
-                cooldown_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
-            );
-        });
-    }
-
     async fn lookup(&self, method: &str, query: &[(&str, &str)]) -> Result<Value, TransportError> {
         let request = self
             .http
             .get(format!("{}/api/{method}", self.endpoint))
-            .query(query);
-        self.liveness_request(method, request).await
+            .query(query)
+            .header(
+                "authorization",
+                format!("Bearer {}", self.bot_token.expose()),
+            );
+        self.pauses.call(method, request).await
     }
 
-    async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
+    fn json_request(
+        &self,
+        method: &str,
+        body: &Value,
+    ) -> Result<reqwest::RequestBuilder, TransportError> {
         #[allow(
             clippy::map_err_ignore,
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
                       and serde_json::Number rejects non-finite floats"
         )]
         let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let request = self
+        Ok(self
             .http
             .post(format!("{}/api/{method}", self.endpoint))
             .header("content-type", "application/json; charset=utf-8")
-            .body(encoded);
-        self.liveness_request(method, request).await
+            .header(
+                "authorization",
+                format!("Bearer {}", self.bot_token.expose()),
+            )
+            .body(encoded))
+    }
+
+    async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
+        self.pauses
+            .call(method, self.json_request(method, body)?)
+            .await
+    }
+
+    async fn remove(
+        &self,
+        method: &'static str,
+        body: &Value,
+        mark: Option<Mark>,
+    ) -> Result<(), TransportError> {
+        let request = self.json_request(method, body)?;
+        self.removals
+            .remove(&self.pauses, method, request, mark)
+            .await
     }
 
     // A change that may have reached Slack comes back as `Undelivered` and `Unconfirmed`, so an
@@ -2933,24 +3071,10 @@ impl SlackReplier {
             fate: PostFate::Unconfirmed,
             source: Box::new(source),
         };
-        if self.progress_cooldown().is_some() {
+        if self.pauses.until(method).is_some() {
             return Err(TransportError::ProgressCooldown);
         }
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
-                      and serde_json::Number rejects non-finite floats"
-        )]
-        let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let request = self
-            .http
-            .post(format!("{}/api/{method}", self.endpoint))
-            .header("content-type", "application/json; charset=utf-8")
-            .header(
-                "authorization",
-                format!("Bearer {}", self.bot_token.expose()),
-            )
-            .body(encoded);
+        let request = self.json_request(method, body)?;
         let response = match request::send(method, LIVENESS_REQUEST_TIMEOUT, request).await {
             Err(error) => {
                 return Err(match send_fate(&error) {
@@ -2959,7 +3083,7 @@ impl SlackReplier {
                 });
             }
             Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                self.begin_cooldown(method, &response);
+                self.pauses.begin(method, &response);
                 return Err(TransportError::Service {
                     code: "ratelimited".into(),
                 });
@@ -2971,30 +3095,6 @@ impl SlackReplier {
             Err((PostFate::Refused, error)) => Err(error),
             Err((PostFate::Unconfirmed, error)) => Err(unconfirmed(error)),
         }
-    }
-
-    async fn liveness_request(
-        &self,
-        method: &str,
-        request: reqwest::RequestBuilder,
-    ) -> Result<Value, TransportError> {
-        if self.progress_cooldown().is_some() {
-            return Err(TransportError::ProgressCooldown);
-        }
-        let request = request.header(
-            "authorization",
-            format!("Bearer {}", self.bot_token.expose()),
-        );
-        let response = request::send(method, LIVENESS_REQUEST_TIMEOUT, request)
-            .await
-            .map_err(super::request_failed)?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.begin_cooldown(method, &response);
-            return Err(TransportError::Service {
-                code: "ratelimited".into(),
-            });
-        }
-        check_ok(response).await
     }
 
     async fn history_page(
@@ -3260,7 +3360,7 @@ impl SlackReplier {
         method: &str,
         query: &[(&str, &str)],
     ) -> Result<request::Answer, TransportError> {
-        if self.progress_cooldown().is_some() {
+        if self.pauses.until(method).is_some() {
             return Err(TransportError::Service {
                 code: "ratelimited".into(),
             });
@@ -3277,18 +3377,17 @@ impl SlackReplier {
             .await
             .map_err(super::request_failed)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.begin_cooldown(method, &response);
+            self.pauses.begin(method, &response);
             return Err(TransportError::Service {
                 code: "ratelimited".into(),
             });
         }
         Ok(response)
     }
+}
 
-    fn progress_cooldown(&self) -> Option<Duration> {
-        let until = (*self.progress_cooldown_until.lock())?;
-        until.checked_duration_since(Instant::now())
-    }
+fn reaction_body(channel: &str, timestamp: &str, name: &str) -> Value {
+    json!({ "channel": channel, "timestamp": timestamp, "name": name })
 }
 
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
@@ -3300,12 +3399,16 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
 fn answer_blocks(
     text: &str,
     footer: Option<&crate::progress::Footer>,
+    tables: Tables,
     marker: impl FnOnce() -> Result<String, TransportError>,
 ) -> Result<Value, TransportError> {
     let mut blocks = if text.is_empty() && footer.is_some() {
         Vec::new()
     } else {
-        vec![markdown_block(text)]
+        match tables {
+            Tables::Wrapped => wrapped_blocks(text),
+            Tables::Markdown => vec![markdown_block(text)],
+        }
     };
     if let Some(footer) = footer {
         let uuid = marker()?;
@@ -3318,6 +3421,24 @@ fn answer_blocks(
         ]}));
     }
     Ok(Value::Array(blocks))
+}
+
+fn wrapped_blocks(text: &str) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut from = 0;
+    for table in Table::scan(text).iter().filter(|table| table.fits) {
+        let before = &text[from..table.start()];
+        if !before.trim().is_empty() {
+            blocks.push(markdown_block(before));
+        }
+        blocks.push(table.block(text));
+        from = table.end;
+    }
+    let rest = &text[from..];
+    if blocks.is_empty() || !rest.trim().is_empty() {
+        blocks.push(markdown_block(rest));
+    }
+    blocks
 }
 
 const FOOTER_CHEVRON: &str = "\u{203a} ";
@@ -4562,16 +4683,18 @@ mod driver_tests {
                 "slack.questions",
                 Tracked::new(DEDUP_CAPACITY),
             ),
-            added_reactions: dekopon_concurrency::Mutex::new(
+            added_reactions: Arc::new(dekopon_concurrency::Mutex::new(
                 "slack.added_reactions",
                 Tracked::new(MAX_TRACKED_REACTIONS),
-            ),
+            )),
+            working_threads: Arc::new(dekopon_concurrency::Mutex::new(
+                "slack.working_threads",
+                Tracked::new(DEDUP_CAPACITY),
+            )),
             answers: dekopon_concurrency::Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
             posted: dekopon_concurrency::Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
-            progress_cooldown_until: dekopon_concurrency::Mutex::new(
-                "slack.progress_cooldown",
-                None,
-            ),
+            pauses: Arc::new(super::Pauses::new()),
+            removals: super::Removals::new(),
         }
     }
 
@@ -5236,7 +5359,13 @@ mod driver_tests {
     fn an_attachment_only_answer_has_a_footer_without_an_empty_markdown_block() {
         let footer =
             crate::progress::Footer::new(&["model-a".into()], 1, std::time::Duration::from_secs(7));
-        let blocks = super::answer_blocks("", Some(&footer), super::footer_uuid).unwrap();
+        let blocks = super::answer_blocks(
+            "",
+            Some(&footer),
+            super::Tables::Wrapped,
+            super::footer_uuid,
+        )
+        .unwrap();
         let [block] = blocks.as_array().unwrap().as_slice() else {
             panic!("one footer block: {blocks}");
         };
@@ -5286,11 +5415,11 @@ mod driver_tests {
     fn a_footer_without_entropy_is_refused_rather_than_sent_unmarked() {
         let footer =
             crate::progress::Footer::new(&["model-a".into()], 1, std::time::Duration::from_secs(7));
-        let failed = super::answer_blocks("Answer.", Some(&footer), || {
+        let failed = super::answer_blocks("Answer.", Some(&footer), super::Tables::Wrapped, || {
             Err(TransportError::Entropy(getrandom::Error::UNSUPPORTED))
         });
         assert!(matches!(failed, Err(TransportError::Entropy(_))));
-        let unfooted = super::answer_blocks("Answer.", None, || {
+        let unfooted = super::answer_blocks("Answer.", None, super::Tables::Wrapped, || {
             Err(TransportError::Entropy(getrandom::Error::UNSUPPORTED))
         });
         assert_eq!(
@@ -5806,70 +5935,231 @@ mod driver_tests {
         })
     }
 
+    async fn question_generation(directory: &std::path::Path) -> crate::gateway::CurrentGeneration {
+        slack_generation(
+            directory,
+            json!([{"transport": "scientist-slack", "conversation": {"kind": "any"},
+                "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+        )
+        .await
+    }
+
+    fn asking_transport(mock: &SlackMock) -> SlackTransport {
+        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        transport.identity.user_id = Some(BOT_USER.to_owned());
+        transport.team_id = Some(TEAM.to_owned());
+        transport
+    }
+
+    fn pressed(transport: &SlackTransport, post: &Value, thread: &str) -> super::question::Press {
+        let button = &post["blocks"][1]["elements"][1];
+        transport
+            .question_press(
+                &json!({
+                    "type": "interactive",
+                    "envelope_id": "envelope-9",
+                    "payload": {
+                        "type": "block_actions",
+                        "team": { "id": TEAM },
+                        "user": { "id": USER },
+                        "channel": { "id": CHANNEL },
+                        "message": { "ts": POSTED_TS, "thread_ts": thread, "user": BOT_USER },
+                        "actions": [{
+                            "action_id": button["action_id"],
+                            "value": button["value"],
+                            "action_ts": STREAM_TS,
+                        }],
+                    },
+                }),
+                &Span::none(),
+            )
+            .unwrap()
+            .expect("the press is a question's")
+    }
+
+    fn first_post_answered(
+        status: u16,
+        response: Value,
+    ) -> impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static {
+        let posts = AtomicUsize::new(0);
+        move |path, body| {
+            if path == "/api/chat.postMessage" && posts.fetch_add(1, Ordering::SeqCst) == 0 {
+                (status, response.clone())
+            } else {
+                accepting(path, body)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_slack_may_have_posted_still_takes_its_press_once() {
+        use crate::progress::{ProgressPolicy, Terminal};
+        let directory = crate::tests::temporary();
+        let generation = question_generation(directory.path()).await;
+        let routes = &generation.load().routes;
+        for (status, response) in [
+            (1, Value::Null),
+            (0, Value::Null),
+            (503, json!({ "ok": false })),
+            (200, json!({ "ok": true })),
+        ] {
+            let case = format!("{status} {response}");
+            let mock = spawn_slack_mock(first_post_answered(status, response));
+            let transport = asking_transport(&mock);
+            let (mut policy, _sink) =
+                ProgressPolicy::start(reaction_progress_inputs(&transport, INBOUND_TS));
+            tokio::join!(policy.terminal(Terminal::Question(which_format())), async {
+                if status == 1 {
+                    while answer_posts(&mock).is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    crate::tests::step_clock(SLACK_REQUEST_TIMEOUT).await;
+                }
+            });
+            let posts = answer_posts(&mock);
+            assert_eq!(posts.len(), 2, "{case}: {posts:?}");
+            assert_eq!(
+                posts[1]["text"], "I may not have delivered my answer.",
+                "{case}"
+            );
+
+            let press = |thread| {
+                transport
+                    .replier
+                    .answer_question(pressed(&transport, &posts[0], thread), routes)
+            };
+            assert!(press(STREAM_TS).is_none(), "{case}: another thread's press");
+            let resolution = press(INBOUND_TS).expect("the press is taken");
+            assert_eq!(resolution.edit["ts"], POSTED_TS, "{case}");
+            let resumed = resolution
+                .message
+                .unwrap_or_else(|| panic!("{case}: the press resumes the task"));
+            assert!(resumed.text.contains("Selected: JSON"), "{}", resumed.text);
+            assert!(press(INBOUND_TS).is_none(), "{case}: a second press");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_slack_refused_is_dropped() {
+        let directory = crate::tests::temporary();
+        let generation = question_generation(directory.path()).await;
+        let mock = spawn_slack_mock(first_post_answered(
+            200,
+            json!({ "ok": false, "error": "channel_not_found" }),
+        ));
+        let transport = asking_transport(&mock);
+        transport
+            .replier
+            .ask(&target(), which_format())
+            .await
+            .expect_err("Slack refuses the question");
+        let resolution = transport
+            .replier
+            .answer_question(
+                pressed(&transport, &answer_posts(&mock)[0], INBOUND_TS),
+                &generation.load().routes,
+            )
+            .expect("the press is answered");
+        assert_eq!(resolution.edit["text"], "This question has lapsed.");
+        assert!(resolution.message.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_closes_a_question_slack_may_have_posted_and_its_press_says_so() {
+        let directory = crate::tests::temporary();
+        let mut doc = crate::tests::document(directory.path());
+        doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+            "appTokenEnv": "APP", "botTokenEnv": "BOT",
+            "indicators": {"templates": {"stopped": crate::tests::HALTED}}});
+        doc["routes"][0] = json!({"transport": "scientist-slack", "conversation": {"kind": "any"},
+            "agent": "reviewer", "memory": {"mode": "oneShot"}});
+        let (runner, routes) = crate::tests::idle_routing_loop_from(directory.path(), doc).await;
+        for while_posting in [true, false] {
+            let installed = Arc::new(std::sync::OnceLock::<Arc<SlackReplier>>::new());
+            let driver = Arc::clone(&installed);
+            let answered = first_post_answered(503, json!({ "ok": false }));
+            let mock = spawn_slack_mock(move |path, body| {
+                if while_posting && path == "/api/chat.postMessage" {
+                    driver.get().unwrap().cancel_questions(
+                        &super::CancelRequest {
+                            transport: "scientist-slack".to_owned(),
+                            place: crate::transport::StopPlace::Key(CONVERSATION.to_owned()),
+                            subject: SUBJECT.to_owned(),
+                            via: CancelVia::Button,
+                        },
+                        crate::transport::OwnerStop::All,
+                    );
+                }
+                answered(path, body)
+            });
+            let transport = asking_transport(&mock);
+            let replier = installed.get_or_init(|| Arc::clone(&transport.replier));
+            replier
+                .ask(&target(), which_format())
+                .await
+                .expect_err("Slack's answer is lost");
+            if !while_posting {
+                let mut dispatcher = crate::tests::Dispatcher::new(&runner, &routes).with_drivers(
+                    std::collections::BTreeMap::from([(
+                        "scientist-slack".to_owned(),
+                        Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
+                    )]),
+                );
+                dispatcher.dispatch(
+                    &["stop".to_owned()],
+                    crate::tests::owned_slack_message("stop", false),
+                );
+                while let Some(ended) = dispatcher.sessions.join_next().await {
+                    ended.unwrap();
+                }
+                assert_eq!(posted_texts(&mock)[1..], [crate::tests::HALTED]);
+            }
+            let press = || {
+                replier.answer_question(
+                    pressed(&transport, &answer_posts(&mock)[0], INBOUND_TS),
+                    &routes,
+                )
+            };
+            let resolution = press().expect("the press is answered");
+            assert_eq!(resolution.edit["ts"], POSTED_TS);
+            assert_eq!(resolution.edit["text"], "Question cancelled.");
+            assert!(resolution.message.is_none(), "{while_posting}");
+            assert!(press().is_none(), "{while_posting}: a second press");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_question_outlasts_a_slow_post_a_429_and_another_calls_cooldown_and_its_buttons_work()
     {
         let directory = crate::tests::temporary();
-        let generation = slack_generation(
-            directory.path(),
-            json!([{"transport": "scientist-slack", "conversation": {"kind": "any"},
-                "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
-        )
-        .await;
+        let generation = question_generation(directory.path()).await;
         for case in ["slow", "429", "cooldown"] {
             let tries = AtomicUsize::new(0);
             let mock = spawn_slack_mock(move |path, body| {
                 if path == "/api/chat.postMessage" && tries.fetch_add(1, Ordering::SeqCst) == 0 {
                     match case {
                         "slow" => std::thread::sleep(Duration::from_secs(4)),
-                        "429" => return (429, json!({ "ok": false })),
-                        _ => {}
+                        _ => return (429, json!({ "ok": false })),
                     }
                 }
                 accepting(path, body)
             });
-            let mut transport = transport(&mock.base, SlackExperience::Classic);
-            transport.identity.user_id = Some(BOT_USER.to_owned());
-            transport.team_id = Some(TEAM.to_owned());
+            let transport = asking_transport(&mock);
             if case == "cooldown" {
-                *transport.replier.progress_cooldown_until.lock() =
-                    Some(tokio::time::Instant::now() + Duration::from_secs(60));
+                let (working, _) = rendered();
+                ProgressMessage::post(&*transport.replier, &target(), &working, false)
+                    .await
+                    .expect_err("Slack throttles another call's post");
+                assert!(transport.replier.pauses.until("chat.postMessage").is_some());
             }
             transport
                 .replier
                 .ask(&target(), which_format())
                 .await
                 .unwrap_or_else(|error| panic!("{case}: {error:?}"));
-            assert_eq!(
-                answer_posts(&mock).len(),
-                if case == "429" { 2 } else { 1 },
-                "{case}"
-            );
-            let button = answer_posts(&mock)[0]["blocks"][1]["elements"][1].clone();
-            let press = transport
-                .question_press(
-                    &json!({
-                        "type": "interactive",
-                        "envelope_id": "envelope-9",
-                        "payload": {
-                            "type": "block_actions",
-                            "team": { "id": TEAM },
-                            "user": { "id": USER },
-                            "channel": { "id": CHANNEL },
-                            "message": {
-                                "ts": POSTED_TS, "thread_ts": INBOUND_TS, "user": BOT_USER
-                            },
-                            "actions": [{
-                                "action_id": button["action_id"],
-                                "value": button["value"],
-                                "action_ts": STREAM_TS,
-                            }],
-                        },
-                    }),
-                    &Span::none(),
-                )
-                .unwrap()
-                .expect("the press is a question's");
+            let posts = answer_posts(&mock);
+            assert_eq!(posts.len(), if case == "slow" { 1 } else { 2 }, "{case}");
+            let press = pressed(&transport, &posts[posts.len() - 1], INBOUND_TS);
             let resumed = transport
                 .replier
                 .answer_question(press, &generation.load().routes)
@@ -6230,7 +6520,11 @@ mod driver_tests {
                     .is_none()
             );
             assert_eq!(
-                transport.replier.progress_cooldown().is_some(),
+                transport
+                    .replier
+                    .pauses
+                    .until("conversations.info")
+                    .is_some(),
                 status == 429
             );
 
@@ -6365,10 +6659,23 @@ mod driver_tests {
             .collect()
     }
 
-    fn is_table_block(post: &Value) -> bool {
+    fn holds_table_block(post: &Value) -> bool {
+        block_types(post).contains(&"table")
+    }
+
+    fn holds_markdown_table(post: &Value) -> bool {
         post["blocks"][0]["text"]
             .as_str()
             .is_some_and(|text| text.lines().any(|line| line.starts_with('|')))
+    }
+
+    fn block_types(post: &Value) -> Vec<&str> {
+        post["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|block| block["type"].as_str().unwrap())
+            .collect()
     }
 
     #[tokio::test]
@@ -6387,7 +6694,8 @@ mod driver_tests {
             assert_eq!(posts.len(), 2, "cell width {cell}");
             let mut received = String::new();
             for (index, post) in posts.iter().enumerate() {
-                let markdown = post["blocks"][0]["text"].as_str().unwrap();
+                let markdown = post["text"].as_str().unwrap();
+                assert!(holds_table_block(post), "{post}");
                 assert!(markdown.chars().count() <= 12_000);
                 assert!(table_cell_chars(markdown) <= 10_000, "cell width {cell}");
                 assert!(
@@ -6470,7 +6778,282 @@ mod driver_tests {
         let posts = answer_posts(&mock);
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0]["text"], text.as_str());
-        assert_eq!(posts[0]["blocks"][0]["type"], "markdown");
+        assert_eq!(
+            block_types(&posts[0]),
+            ["markdown", "table", "markdown", "table", "context"]
+        );
+    }
+
+    fn raw(text: &str) -> Value {
+        json!({ "type": "raw_text", "text": text })
+    }
+
+    #[tokio::test]
+    async fn a_table_between_text_is_sent_as_a_wrapped_table_block() {
+        let text = "Compared:\n\n\
+            | Option | Notes | Cost |\n\
+            | :-- | :-: | --: |\n\
+            | [A](https://example.com/a) | run `x` **now** | 10 |\n\
+            | b\\|c | |\n\
+            | d | e | 2 | extra |\n\
+            \nPick A.";
+        let mock = spawn_slack_mock(accepting);
+        send_answer(&mock.base, &footed(text), &CancelSignal::never())
+            .await
+            .unwrap();
+        let posts = answer_posts(&mock);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["text"], text);
+        assert_eq!(
+            block_types(&posts[0]),
+            ["markdown", "table", "markdown", "context"]
+        );
+        let blocks = &posts[0]["blocks"];
+        assert_eq!(blocks[0]["text"], "Compared:\n\n");
+        assert_eq!(blocks[2]["text"], "\nPick A.");
+        assert_eq!(
+            blocks[1]["column_settings"],
+            json!([
+                { "is_wrapped": true, "align": "left" },
+                { "is_wrapped": true, "align": "center" },
+                { "is_wrapped": true, "align": "right" },
+            ])
+        );
+        let rich = |elements: Value| {
+            json!({ "type": "rich_text", "elements": [
+                { "type": "rich_text_section", "elements": elements }
+            ]})
+        };
+        assert_eq!(
+            blocks[1]["rows"],
+            json!([
+                [raw("Option"), raw("Notes"), raw("Cost")],
+                [
+                    rich(json!([{"type": "link", "url": "https://example.com/a", "text": "A"}])),
+                    rich(json!([
+                        {"type": "text", "text": "run "},
+                        {"type": "text", "text": "x", "style": {"code": true}},
+                        {"type": "text", "text": " "},
+                        {"type": "text", "text": "now", "style": {"bold": true}},
+                    ])),
+                    raw("10"),
+                ],
+                [raw("b|c"), raw(" "), raw(" ")],
+                [raw("d"), raw("e"), raw("2")],
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn two_tables_with_nothing_between_them_have_no_empty_block_between() {
+        let text = format!("{}\n{}", table(1, 2), table(2, 3));
+        let mock = spawn_slack_mock(accepting);
+        send_answer(
+            &mock.base,
+            &OutboundReply::text(&text),
+            &CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+        let posts = answer_posts(&mock);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(block_types(&posts[0]), ["table", "table"]);
+        for (block, rows) in [(0, 2), (1, 3)] {
+            let block = &posts[0]["blocks"][block];
+            assert_eq!(block["rows"].as_array().unwrap().len(), rows);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_shown_inside_a_code_fence_stays_in_its_markdown_block() {
+        let text = format!("```\n{}```\n", table(2, 3));
+        let mock = spawn_slack_mock(accepting);
+        send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+            .await
+            .unwrap();
+        assert_eq!(
+            block_types(&answer_posts(&mock)[0]),
+            ["markdown", "context"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_table_block_is_sent_once_more_as_a_markdown_table() {
+        for (code, logged) in [
+            ("invalid_blocks", "invalid_blocks"),
+            ("no_such_table", "[13 bytes of remote text]"),
+        ] {
+            let (capture, _guard) = crate::tests::capture_spans();
+            let text = format!("Before.\n\n{}\nAfter.", table(2, 5));
+            let mock = spawn_slack_mock(move |path, body| {
+                if path == "/api/chat.postMessage" && holds_table_block(body) {
+                    (200, json!({"ok": false, "error": code}))
+                } else {
+                    accepting(path, body)
+                }
+            });
+            send_answer(&mock.base, &footed(&text), &CancelSignal::never())
+                .await
+                .unwrap();
+            let posts = answer_posts(&mock);
+            assert_eq!(posts.len(), 2, "{code}");
+            assert!(holds_table_block(&posts[0]));
+            assert_eq!(block_types(&posts[1]), ["markdown", "context"]);
+            assert_eq!(posts[1]["blocks"][0]["text"], text.as_str());
+            let refused = capture.events_where(
+                "dekopon_gatewayd::transport::slack",
+                &[("event", "gateway_slack_table_refused")],
+            );
+            assert_eq!(refused.len(), 1);
+            assert_eq!(refused[0].field("slack.error"), Some(logged));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_table_is_not_sent_in_another_form() {
+        for (status, code, tries) in [
+            (200, "ratelimited", 1),
+            (200, "rate_limited", 1),
+            (200, "message_limit_exceeded", 1),
+            (429, "ratelimited", 2),
+        ] {
+            let (capture, _guard) = crate::tests::capture_spans();
+            let mock = spawn_slack_mock(move |path, body| match path {
+                "/api/chat.postMessage" => (status, json!({"ok": false, "error": code})),
+                _ => accepting(path, body),
+            });
+            let waits = async {
+                for _ in 1..tries {
+                    let limited = &[("event", "gateway_reply_rate_limited")];
+                    crate::tests::wait_for_events(&capture, limited, 1).await;
+                    crate::tests::step_clock(super::DEFAULT_PROGRESS_COOLDOWN).await;
+                }
+            };
+            let (reply, stop) = (footed(&table(2, 5)), CancelSignal::never());
+            let (sent, ()) = tokio::join!(send_answer(&mock.base, &reply, &stop), waits);
+            sent.unwrap_err();
+            let posts = answer_posts(&mock);
+            assert_eq!(posts.len(), tries, "{status} {code}");
+            assert!(posts.iter().all(holds_table_block));
+        }
+    }
+
+    async fn edit_answer(
+        mock: &SlackMock,
+        text: &str,
+    ) -> Result<Value, dekopon_agent::attachment::MessageError> {
+        let replier = replier(&mock.base, SlackExperience::Classic);
+        replier.remember_posted(CHANNEL, None, INBOUND_TS);
+        replier
+            .act_on_message(
+                &ReplyTarget::Slack {
+                    channel: CHANNEL.to_owned(),
+                    thread_ts: None,
+                },
+                dekopon_agent::attachment::MessageAction::Edit {
+                    ts: INBOUND_TS,
+                    text,
+                },
+            )
+            .await
+    }
+
+    fn edits(mock: &SlackMock) -> Vec<Value> {
+        mock.calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.update")
+            .map(|(_, body)| body)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_edit_whose_table_block_is_refused_is_made_with_a_markdown_table() {
+        for code in ["invalid_blocks", "no_such_table"] {
+            let mock = spawn_slack_mock(move |path, body| {
+                if path == "/api/chat.update" && holds_table_block(body) {
+                    (200, json!({"ok": false, "error": code}))
+                } else {
+                    accepting(path, body)
+                }
+            });
+            let text = format!("Now:\n\n{}", table(2, 5));
+            edit_answer(&mock, &text).await.unwrap();
+            let edits = edits(&mock);
+            assert_eq!(edits.len(), 2, "{code}");
+            assert_eq!(block_types(&edits[0]), ["markdown", "table"]);
+            assert_eq!(block_types(&edits[1]), ["markdown"]);
+            assert_eq!(edits[1]["blocks"][0]["text"], text.as_str());
+            assert_eq!(edits[1]["text"], text.as_str());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_is_throttled_unclear_or_without_a_table_block_is_sent_once() {
+        for (text, status, code) in [
+            (table(2, 5), 429, "ratelimited"),
+            (table(2, 5), 200, "internal_error"),
+            (table(2, 5), 503, "service_unavailable"),
+            (table(101, 3), 200, "invalid_blocks"),
+            ("No table.".to_owned(), 200, "invalid_blocks"),
+        ] {
+            let mock = spawn_slack_mock(move |path, body| match path {
+                "/api/chat.update" => (status, json!({"ok": false, "error": code})),
+                _ => accepting(path, body),
+            });
+            edit_answer(&mock, &text).await.unwrap_err();
+            assert_eq!(edits(&mock).len(), 1, "{status} {code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_refused_in_place_of_the_progress_message_is_posted_afresh_once() {
+        let mock = spawn_slack_mock(|path, body| {
+            if holds_table_block(body) {
+                (200, json!({"ok": false, "error": "no_such_table"}))
+            } else {
+                accepting(path, body)
+            }
+        });
+        let text = format!("Costs:\n\n{}", table(2, 5));
+        let delivery = finish_after_progress(
+            &mock,
+            crate::session::SessionCancellation::new(),
+            crate::progress::Terminal::Answered(OutboundReply::text(&text)),
+        )
+        .await;
+        assert!(
+            matches!(delivery, crate::progress::Delivery::Delivered),
+            "{delivery:?}"
+        );
+        assert!(edits(&mock).iter().any(holds_table_block));
+        let landed: Vec<_> = answer_posts(&mock)
+            .into_iter()
+            .filter(|post| post["text"] == text.as_str() && !holds_table_block(post))
+            .collect();
+        assert_eq!(landed.len(), 1);
+        assert_eq!(block_types(&landed[0]), ["markdown"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_shared_with_files_keeps_its_table_in_markdown() {
+        let mock = spawn_files_mock(|_, _| None);
+        let mut reply = footed(&format!("Costs:\n\n{}", table(2, 5)));
+        reply.images = two_kittens().images;
+        let text = reply.text.clone();
+        ChatDriver::reply(
+            &replier(&mock.base, SlackExperience::Classic),
+            &answer_target(),
+            reply,
+        )
+        .await
+        .unwrap();
+        let share = mock.body("/api/files.completeUploadExternal");
+        let blocks: Value = serde_json::from_str(share["blocks"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            block_types(&json!({ "blocks": blocks })),
+            ["markdown", "context"]
+        );
+        assert_eq!(blocks[0]["text"], text.as_str());
     }
 
     #[tokio::test]
@@ -6516,8 +7099,8 @@ mod driver_tests {
             "After the table. ".repeat(200)
         );
         let mock = spawn_slack_mock(|path, body| {
-            if path == "/api/chat.postMessage" && is_table_block(body) {
-                (200, json!({"ok": false, "error": "invalid_blocks"}))
+            if path == "/api/chat.postMessage" && body.get("blocks").is_some() {
+                (200, json!({"ok": false, "error": "no_such_table"}))
             } else {
                 accepting(path, body)
             }
@@ -6526,16 +7109,17 @@ mod driver_tests {
             .await
             .unwrap();
         let posts = answer_posts(&mock);
-        assert!(is_table_block(&posts[0]));
+        assert!(holds_table_block(&posts[0]));
+        assert!(holds_markdown_table(&posts[1]));
         let mut received = String::new();
-        for post in &posts[1..] {
+        for post in &posts[2..] {
             assert!(post.get("blocks").is_none());
             assert_eq!(post["mrkdwn"], false, "{post}");
             let text = post["text"].as_str().unwrap();
             assert!(text.chars().count() <= 4_000);
             received.push_str(text);
         }
-        assert!(posts.len() > 3, "the plain text needs several posts");
+        assert!(posts.len() > 4, "the plain text needs several posts");
         let received = received
             .strip_suffix(super::FORMATTING_DROPPED)
             .expect("the dropped-formatting line comes last");
@@ -6546,7 +7130,10 @@ mod driver_tests {
         );
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].field("error.type"), Some("refused"));
-        assert_eq!(fallback[0].field("slack.error"), Some("invalid_blocks"));
+        assert_eq!(
+            fallback[0].field("slack.error"),
+            Some("[13 bytes of remote text]")
+        );
     }
 
     #[tokio::test]
@@ -6582,6 +7169,8 @@ mod driver_tests {
         assert!(log.contains("[19 bytes of remote text]"), "{log}");
     }
 
+    const RETRIED: &[(&str, &str)] = &[("event", "gateway_slack_post_retried")];
+
     #[tokio::test]
     async fn a_post_that_never_reached_slack_is_tried_again() {
         let (capture, _guard) = crate::tests::capture_spans();
@@ -6589,24 +7178,17 @@ mod driver_tests {
         let address = reserved.local_addr().unwrap();
         drop(reserved);
         let endpoint = format!("http://{address}");
-        let retries = capture.clone();
-        let listening = tokio::spawn(async move {
-            while retries
-                .events_where(
-                    "dekopon_gatewayd::transport::slack",
-                    &[("event", "gateway_slack_post_retried")],
-                )
-                .len()
-                < 2
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting)
-        });
-        send_answer(&endpoint, &footed("Answer."), &CancelSignal::never())
-            .await
-            .unwrap();
-        let mock = listening.await.unwrap();
+        let waits = async {
+            crate::tests::wait_for_events(&capture, RETRIED, 1).await;
+            crate::tests::step_clock(Duration::from_secs(1)).await;
+            crate::tests::wait_for_events(&capture, RETRIED, 2).await;
+            let mock = serve_slack_mock(std::net::TcpListener::bind(address).unwrap(), accepting);
+            crate::tests::step_clock(Duration::from_secs(2)).await;
+            mock
+        };
+        let (reply, stop) = (footed("Answer."), CancelSignal::never());
+        let (sent, mock) = tokio::join!(send_answer(&endpoint, &reply, &stop), waits);
+        sent.unwrap();
         assert_eq!(answer_posts(&mock).len(), 1);
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
@@ -6618,13 +7200,19 @@ mod driver_tests {
     #[tokio::test]
     async fn a_post_that_never_connects_is_tried_three_times_then_refused() {
         let (capture, _guard) = crate::tests::capture_spans();
-        let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            send_answer(UNREACHABLE, &footed("Answer."), &CancelSignal::never()),
-        )
+        let waits = async {
+            for retry in 1..=2 {
+                crate::tests::wait_for_events(&capture, RETRIED, retry).await;
+                crate::tests::step_clock(Duration::from_secs(retry as u64)).await;
+            }
+        };
+        let (reply, stop) = (footed("Answer."), CancelSignal::never());
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(send_answer(UNREACHABLE, &reply, &stop), waits)
+        })
         .await
-        .expect("the retries are bounded")
-        .unwrap_err();
+        .expect("the retries are bounded");
+        let error = sent.unwrap_err();
         let TransportError::Undelivered {
             confirmed: 0,
             fate: super::PostFate::Refused,
@@ -6774,8 +7362,10 @@ mod driver_tests {
             assert!(posts.len() > 1);
             let mut received = String::new();
             for post in &posts {
-                let markdown = post["blocks"][0]["text"].as_str().unwrap();
-                assert!(markdown.chars().count() <= 12_000);
+                for block in post["blocks"].as_array().unwrap() {
+                    let markdown = block["text"].as_str().unwrap_or_default();
+                    assert!(markdown.chars().count() <= 12_000);
+                }
                 received.push_str(post["text"].as_str().unwrap());
             }
             assert!(
@@ -8756,6 +9346,7 @@ mod driver_tests {
     #[tokio::test]
     async fn imports_only_a_file_attached_to_the_exact_message_in_the_thread() {
         const FILE: &str = "F0199";
+        const REPORT: &str = "F0200";
         let mock = spawn_slack_mock(|_, _| {
             (
                 200,
@@ -8767,6 +9358,15 @@ mod driver_tests {
                         "name": "photo.HEIC",
                         "mimetype": "application/octet-stream",
                         "url_private_download": "https://files.slack.com/files-pri/team-file/photo.HEIC"
+                    }, {
+                        "id": REPORT,
+                        "name": "report.pdf",
+                        "mimetype": "application/pdf",
+                        "url_private_download": "https://files.slack.com/files-pri/team-file/report.pdf"
+                    }, {
+                        "id": "F0201",
+                        "name": "linkless.pdf",
+                        "mimetype": "application/pdf"
                     }]
                 }]}),
             )
@@ -8780,6 +9380,19 @@ mod driver_tests {
             .unwrap()
             .expect("the requested file belongs to that message");
         assert_eq!(asset.mime, "image/heic");
+        let report = driver
+            .attachment(&conversation, POSTED_TS, REPORT)
+            .await
+            .unwrap()
+            .expect("a document imports like a picture");
+        assert_eq!(report.name, "report.pdf");
+        assert!(
+            driver
+                .attachment(&conversation, POSTED_TS, "F0201")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             mock.calls()[0].0,
             format!(

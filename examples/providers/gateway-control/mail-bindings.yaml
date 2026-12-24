@@ -16,6 +16,15 @@
   allowedPaths:
     - match: segmentPrefix
       path: /v1/mail/read
+- id: mail-who
+  operation: mail.who
+  capabilities: [mail.who]
+  sink: httpBearer
+  allowedHosts: [gateway.example]
+  allowedMethods: [POST]
+  allowedPaths:
+    - match: segmentPrefix
+      path: /v1/mail/who
 - id: mail-send
   operation: mail.send
   capabilities: [mail.send]

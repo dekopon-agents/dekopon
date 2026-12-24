@@ -1,7 +1,11 @@
 use std::time::Duration;
 
 use dekopon_core::TaskOutcome;
-use tokio::{task::JoinSet, time::timeout_at};
+use tokio::{
+    sync::watch,
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
+};
 
 use crate::{
     BrokerdError, ShutdownDeadline,
@@ -21,13 +25,36 @@ pub(crate) async fn watch_lock(lock: LoadedLock, uid: u32, poll: Duration) -> Br
     }
 }
 
-pub(crate) async fn reload_ended(task: &mut JoinSet<BrokerStop>) -> Result<(), BrokerdError> {
+pub(crate) async fn reload_ended(
+    task: &mut JoinSet<BrokerStop>,
+    open_connections: watch::Receiver<usize>,
+    idle_bound: Duration,
+) -> Result<(), BrokerdError> {
     match task.join_next().await {
         None => std::future::pending().await,
-        Some(Ok(BrokerStop::LockChanged)) => Ok(()),
+        Some(Ok(BrokerStop::LockChanged)) => {
+            wait_until_idle(open_connections, idle_bound).await;
+            Ok(())
+        }
         Some(Ok(BrokerStop::Failed(cause))) => Err(cause),
         Some(Err(failure)) => Err(BrokerdError::ReloadTask(TaskOutcome::from(failure))),
     }
+}
+
+async fn wait_until_idle(mut open_connections: watch::Receiver<usize>, bound: Duration) {
+    let changed = Instant::now();
+    let idle = dekopon_concurrency::wait(
+        "broker.idle",
+        timeout(bound, open_connections.wait_for(|open| *open == 0)),
+    )
+    .await
+    .is_ok();
+    tracing::info!(
+        event = "broker_provider_lock_stop",
+        idle,
+        waited_ms = changed.elapsed().as_millis() as u64,
+        "broker stops to load the changed provider lock"
+    );
 }
 
 pub(crate) enum Drained {

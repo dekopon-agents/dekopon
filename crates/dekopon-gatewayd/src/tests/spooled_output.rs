@@ -316,7 +316,7 @@ async fn recording_broker(
                 | BrokerRequest::RecordDeliveredTurn { .. }
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
-                | BrokerRequest::Settle { .. }
+                | BrokerRequest::WouldPass { .. }
                 | BrokerRequest::PrepareGeneration { .. }
                 | BrokerRequest::CommitGeneration { .. }
                 | BrokerRequest::AbortGeneration { .. }

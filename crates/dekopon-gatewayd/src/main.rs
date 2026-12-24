@@ -92,6 +92,23 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Some(cli::Command::Chat(chat)) => {
+            if cli.config.is_some() {
+                eprintln!(
+                    "dekopon-gatewayd: chat talks to a running gateway and takes no --config; name its socket with --socket"
+                );
+                return ExitCode::from(2);
+            }
+            // A read of stdin cannot be cancelled, so waiting for it would outlive the answer.
+            return match bounded_runtime(builder, Duration::ZERO, dekopon_gatewayd::chat::run(chat))
+            {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Some(cli::Command::ToolOutput) => {
             return match serde_yaml::to_writer(
                 io::stdout().lock(),
@@ -533,6 +550,7 @@ async fn serve(
         settings.as_ref().map(|telemetry| &telemetry.settings),
         "dekopon-gatewayd",
     );
+    let logs_to_file = log.is_some();
     let mut install = Install::new(Console {
         format: ConsoleFormat::Json,
         writer: match log {
@@ -578,6 +596,9 @@ async fn serve(
                 class: "startup-or-serve",
                 error: &error
             );
+            if logs_to_file {
+                eprintln!("dekopon-gatewayd: {}", error_chain(&error));
+            }
             ExitCode::FAILURE
         }
     };

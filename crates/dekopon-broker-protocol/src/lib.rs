@@ -94,6 +94,7 @@ impl SessionRefusal {
 }
 
 pub const ERROR_INVALID_REQUEST: &str = "invalid-request";
+pub const ERROR_FOREIGN_CAPABILITY: &str = "foreign-capability";
 pub const ERROR_BROKER_UNAVAILABLE: &str = "broker-unavailable";
 
 pub const ERROR_STORAGE_QUOTA: &str = "storage-quota";
@@ -864,14 +865,6 @@ impl RequestEnvelope {
     }
 
     #[must_use]
-    pub const fn settle(write: HeldWrite) -> Self {
-        Self {
-            api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::Settle { write },
-        }
-    }
-
-    #[must_use]
     pub fn upcall_result(exit: UpcallExit) -> Self {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
@@ -921,12 +914,6 @@ pub enum BrokerRequest {
         #[serde(rename = "sendsRemaining")]
         sends_remaining: u8,
         streams: StreamDescriptors,
-        #[serde(
-            default,
-            rename = "holdCommit",
-            skip_serializing_if = "std::ops::Not::not"
-        )]
-        hold_commit: bool,
     },
     Invoke {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -966,8 +953,12 @@ pub enum BrokerRequest {
         stderr: String,
         usage: ChildUsage,
     },
-    Settle {
-        write: HeldWrite,
+    WouldPass {
+        attestation: Attestation,
+        #[serde(rename = "traceParent")]
+        trace_parent: TraceParent,
+        invocation: InvocationId,
+        question: SendQuestion,
     },
     // Prepare compares the active digest; its response names the newly prepared digest.
     PrepareGeneration {
@@ -983,6 +974,27 @@ pub enum BrokerRequest {
     ManageSpools {
         action: SpoolOperation,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendQuestion {
+    pub provider: ProviderId,
+    pub capability: CapabilityId,
+    pub requests: Vec<AskedRequest>,
+}
+
+impl SendQuestion {
+    pub const MAX_REQUESTS: usize = 64;
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1031,6 +1043,11 @@ impl BrokerRequest {
             Self::Invoke { assets, .. } if assets.len() > MAX_ASSET_ROWS => {
                 Err(ProtocolError::TooManyAssetRows)
             }
+            Self::WouldPass { question, .. }
+                if question.requests.len() > SendQuestion::MAX_REQUESTS =>
+            {
+                Err(ProtocolError::TooManyAskedRequests)
+            }
             Self::SpoolOutput { bytes, .. } if *bytes > dekopon_core::MAX_SPOOLED_OUTPUT_BYTES => {
                 Err(ProtocolError::SpoolTooLarge)
             }
@@ -1048,7 +1065,7 @@ impl BrokerRequest {
             | Self::ManageSpools { .. }
             | Self::SpoolOutput { .. }
             | Self::UpcallResult { .. }
-            | Self::Settle { .. }
+            | Self::WouldPass { .. }
             | Self::PrepareGeneration { .. }
             | Self::CommitGeneration { .. }
             | Self::AbortGeneration { .. }
@@ -1064,13 +1081,6 @@ fn valid_generation_digest(digest: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum HeldWrite {
-    Commit,
-    Discard,
-}
-
 pub struct RunRequest {
     pub invocation: InvocationId,
     pub trace_parent: TraceParent,
@@ -1082,74 +1092,6 @@ pub struct RunRequest {
 pub struct RunResponse {
     pub outcome: RunOutcome,
     pub descriptors: Vec<OwnedFd>,
-}
-
-#[cfg(unix)]
-pub enum RunReply {
-    Done(RunResponse),
-    Held(HeldRun),
-}
-
-#[cfg(unix)]
-pub struct HeldRun {
-    pub capability: CapabilityId,
-    pub input: Value,
-    pub secret_use: Option<SecretUseProposal>,
-    pub usage: Option<CallUsage>,
-    stream: DescriptorStream,
-    limits: FrameLimits,
-}
-
-#[cfg(unix)]
-impl HeldRun {
-    // Dropping a held run closes its socket, and the broker discards the write.
-    pub async fn settle(mut self, write: HeldWrite) -> Result<RunResponse, ClientError> {
-        // A broker whose hold already expired has written its answer and closed; read it anyway.
-        let sent = self
-            .stream
-            .write_frame(&RequestEnvelope::settle(write), &[], self.limits)
-            .await;
-        let received = self
-            .stream
-            .read_frame_when_ready::<ResponseEnvelope>(self.limits)
-            .await
-            .and_then(|(response, descriptors)| {
-                validate_response_descriptors(&response.response, descriptors.len())?;
-                Ok((response.response, descriptors))
-            });
-        let (response, descriptors) = match (received, sent) {
-            (Ok(received), _) => received,
-            (Err(_), Err(source)) | (Err(source), Ok(())) => return Err(response_failure(source)),
-        };
-        match response {
-            BrokerResponse::Ran { outcome } => run_response(outcome, descriptors),
-            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Capabilities { .. }
-            | BrokerResponse::Invocation { .. }
-            | BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
-            | BrokerResponse::Spools { .. }
-            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn run_response(
-    outcome: RunOutcome,
-    descriptors: Vec<OwnedFd>,
-) -> Result<RunResponse, ClientError> {
-    match outcome {
-        RunOutcome::Held { .. } => Err(ClientError::UnexpectedResponse),
-        outcome @ (RunOutcome::Rendered { .. }
-        | RunOutcome::Refused { .. }
-        | RunOutcome::NotFound
-        | RunOutcome::Invoked { .. }) => Ok(RunResponse {
-            outcome,
-            descriptors,
-        }),
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1216,15 +1158,6 @@ pub enum RunOutcome {
         #[serde(default)]
         sent: Vec<u64>,
     },
-    // The guest succeeded and its committed workspace writes wait for a `Settle` on this socket.
-    Held {
-        capability: CapabilityId,
-        input: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        secret_use: Option<SecretUseProposal>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<CallUsage>,
-    },
 }
 
 #[must_use]
@@ -1233,9 +1166,9 @@ pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
         "gateway-control.agent.spawn" => {
             reason.push_str("\nrun `dekopon agent models` to see what you can use")
         }
-        "gateway-control.agent.message" => {
-            reason.push_str("\nuse jobs to check progress while you wait for the answer")
-        }
+        gateway_control::MESSAGE_CAPABILITY => reason.push_str(
+            "\ncheck a subagent with jobs, or put a question for the agent that started you in your final answer",
+        ),
         _ => {}
     }
     reason
@@ -1487,6 +1420,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
         self
@@ -1503,6 +1437,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
         self
@@ -1519,6 +1454,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
         self
@@ -1537,6 +1473,7 @@ impl ResponseEnvelope {
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
         self
@@ -1746,6 +1683,10 @@ pub enum BrokerResponse {
         message: String,
     },
     Generation(Generation),
+    // One verdict for each asked request, in order.
+    WouldPass {
+        passes: Vec<bool>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2034,6 +1975,8 @@ pub enum ProtocolError {
     InvalidGenerationDigest,
     #[error("broker frame has too many asset rows")]
     TooManyAssetRows,
+    #[error("a question asks about too many requests")]
+    TooManyAskedRequests,
     #[error("unknown asset index")]
     UnknownAssetIndex,
     #[error("unreferenced asset row")]
@@ -2258,6 +2201,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }?;
         Ok((surface, descriptors.pop()))
@@ -2274,23 +2218,6 @@ impl BrokerClient {
         assets: InvokeAssets,
         upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
     ) -> Result<RunResponse, ClientError> {
-        match self
-            .run_reply(attestation, request, assets, false, upcalls)
-            .await?
-        {
-            RunReply::Done(response) => Ok(response),
-            RunReply::Held(_) => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn run_reply(
-        &self,
-        attestation: Option<Attestation>,
-        request: RunRequest,
-        assets: InvokeAssets,
-        hold_commit: bool,
-        upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
-    ) -> Result<RunReply, ClientError> {
         let attestation = attestation.map(|claim| claim.bound_to(request.invocation.clone()));
         let claim = self.work_sink.as_ref().and(attestation.clone());
         if assets.descriptors.len() > MAX_ASSET_DESCRIPTORS {
@@ -2328,7 +2255,6 @@ impl BrokerClient {
                             phase: ExchangePhase::Request,
                             source: ProtocolError::MissingStreamDescriptors,
                         })?,
-                        hold_commit,
                     },
                 },
                 &descriptors,
@@ -2337,25 +2263,10 @@ impl BrokerClient {
             .await?;
         let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
         match response {
-            BrokerResponse::Ran {
-                outcome:
-                    RunOutcome::Held {
-                        capability,
-                        input,
-                        secret_use,
-                        usage,
-                    },
-            } if hold_commit => Ok(RunReply::Held(HeldRun {
-                capability,
-                input,
-                secret_use,
-                usage,
-                stream,
-                limits: self.limits,
-            })),
-            BrokerResponse::Ran { outcome } => {
-                run_response(outcome, descriptors).map(RunReply::Done)
-            }
+            BrokerResponse::Ran { outcome } => Ok(RunResponse {
+                outcome,
+                descriptors,
+            }),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
@@ -2363,6 +2274,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2429,6 +2341,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2467,6 +2380,7 @@ impl BrokerClient {
                 | BrokerResponse::CommandRun { .. }
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
+                | BrokerResponse::WouldPass { .. }
                 | BrokerResponse::Generation(_)) => return Ok((response, descriptors)),
             };
             let streams = UpcallStreams::receive(stdin, descriptors).map_err(response_failure)?;
@@ -2502,6 +2416,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2538,6 +2453,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2586,6 +2502,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2603,12 +2520,47 @@ impl BrokerClient {
         {
             BrokerResponse::Spools { entries } => Ok(entries),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::Ran { .. }
+            BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn would_pass(
+        &self,
+        attestation: &Attestation,
+        trace_parent: TraceParent,
+        invocation: InvocationId,
+        question: SendQuestion,
+    ) -> Result<Vec<bool>, ClientError> {
+        let asked = question.requests.len();
+        match self
+            .exchange(RequestEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                request: BrokerRequest::WouldPass {
+                    attestation: attestation.bound_to(invocation.clone()),
+                    trace_parent,
+                    invocation,
+                    question,
+                },
+            })
+            .await?
+        {
+            BrokerResponse::WouldPass { passes } if passes.len() == asked => Ok(passes),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2645,7 +2597,7 @@ impl BrokerClient {
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. } => return Err(ClientError::UnexpectedResponse),
+            | BrokerRequest::WouldPass { .. } => return Err(ClientError::UnexpectedResponse),
         };
         match self
             .exchange(RequestEnvelope {
@@ -2667,7 +2619,8 @@ impl BrokerClient {
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::LeftWork { .. }
-            | BrokerResponse::Spools { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Spools { .. }
+            | BrokerResponse::WouldPass { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2866,13 +2819,10 @@ fn validate_response_descriptors(
             return Ok(());
         }
         BrokerResponse::Ran {
-            outcome:
-                RunOutcome::Rendered { .. }
-                | RunOutcome::Refused { .. }
-                | RunOutcome::NotFound
-                | RunOutcome::Held { .. },
+            outcome: RunOutcome::Rendered { .. } | RunOutcome::Refused { .. } | RunOutcome::NotFound,
         }
         | BrokerResponse::Spools { .. }
+        | BrokerResponse::WouldPass { .. }
         | BrokerResponse::CommandRun { .. }
         | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }

@@ -748,6 +748,90 @@ async fn a_message_in_a_saving_thread_holds_the_only_waiting_place_from_its_arri
     assert_eq!(asking.replies(), ["two"]);
 }
 
+fn asked(from: &InboundMessage) -> InboundMessage {
+    crate::wake::Anchor::for_job(from, &journal_route())
+        .unwrap()
+        .question_inbound(
+            dekopon_process::JobId::new(1),
+            "which release?".to_owned(),
+            None,
+            CancelSignal::never(),
+        )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagents_question_sent_during_its_threads_save_runs_when_a_place_frees() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("one"), answer("the May one")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    runner.gate.resize(1);
+    let saving = memory::hold_journal(runner.journal.as_ref().unwrap());
+    let remembering = persistent_route(model_config(), window());
+    let driver = signing_driver();
+    let first = start(&runner, &remembering, sent("a", "first"), &driver);
+    until("the first reply is posted", || driver.replies().len() == 1).await;
+    let held = fill(&runner);
+
+    let (landed, place) = tokio::sync::oneshot::channel();
+    let question = asked(&sent("a", ""));
+    tokio::spawn(
+        crate::session::run_session_serving(
+            Arc::clone(&runner),
+            remembering.clone(),
+            question.clone(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (
+                crate::session::Serving {
+                    digest: Default::default(),
+                    calls: None,
+                },
+                Some(crate::session::Asker::Subagent(landed)),
+                None,
+            ),
+            |_, _| None,
+        )
+        .with_current_subscriber(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(place.await, Ok(crate::jobs::Landed::NextTurn));
+
+    saving.release();
+    until("the question waits in line", || {
+        runner.gate.waits_in_line(&question)
+    })
+    .await;
+    assert!(!first.is_finished());
+    assert_eq!(models.requests(), 1);
+    drop(held);
+    finished(first).await;
+    assert_eq!(driver.replies(), ["one", "the May one"]);
+    assert!(
+        models
+            .prompt(1)
+            .last()
+            .unwrap()
+            .1
+            .contains("which release?")
+    );
+}
+
+#[test]
+fn a_subagent_hears_at_once_that_its_parents_thread_is_waiting() {
+    let gate = SessionGate::new(1);
+    let _held = gate
+        .admit_probe(("probe".to_owned(), "probe".to_owned()))
+        .unwrap();
+    let person = message_in("a", "");
+    let waiting = in_line(&gate, person.clone());
+    assert!(matches!(admit(&gate, asked(&person)), Admit::Saturated(..)));
+    drop(waiting);
+    assert!(!gate.has_waiting(&person));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_stopped_by_its_time_limit_gives_up_its_place_before_its_memory_is_saved() {
     let directory = temporary();

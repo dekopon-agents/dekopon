@@ -832,8 +832,8 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
-            | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }
@@ -986,14 +986,16 @@ async fn an_event_a_reload_stopped_listing_is_dropped_from_the_deliveries_that_w
     let events = opening_events(models.prompt(0));
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["delivery"], "review");
-    let removed: Vec<_> = admissions
+    // Each conversation's own task records it, so the two come in either order.
+    let mut removed: Vec<_> = admissions
         .0
         .lock()
         .iter()
         .filter(|row| row["busy.cause"] == "event-removed")
-        .map(|row| row["github.deliveries"].clone())
+        .map(|row| row["github.deliveries"].to_string())
         .collect();
-    assert_eq!(removed, [json!(["comment"]), json!(["lone-comment"])]);
+    removed.sort();
+    assert_eq!(removed, [r#"["comment"]"#, r#"["lone-comment"]"#]);
 }
 
 #[tokio::test]

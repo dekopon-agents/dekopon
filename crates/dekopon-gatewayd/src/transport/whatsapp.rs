@@ -725,6 +725,7 @@ fn parse_delivery(
                     native_group: None,
                     constituents: Vec::new(),
                     earlier: Vec::new(),
+                    waiting: None,
                     tracking: Default::default(),
                     asset_overflow: false,
                     input_refusal: refusal,

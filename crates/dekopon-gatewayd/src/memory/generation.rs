@@ -13,12 +13,8 @@ use super::{
     },
 };
 use crate::{
-    asset::{AssetAccess, AssetSourceRef},
-    config::memory::SummaryModel,
-    conversation::ConversationKey,
-    follow::PendingFollow,
-    routes::BoundRoute,
-    session::SessionRunner,
+    asset::AssetAccess, config::memory::SummaryModel, conversation::ConversationKey,
+    follow::PendingFollow, routes::BoundRoute, session::SessionRunner,
 };
 
 pub(crate) struct PostReply {
@@ -201,16 +197,12 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             } = reply;
             let stem = key.journal_stem();
             let next_asset_id = access.next_asset_id();
-            let mut inventory = store.inventory(&access);
-            let pending_end = match &room_message {
-                Some(_) => {
-                    inventory.retain(|asset| {
-                        matches!(asset.source, Some(AssetSourceRef::Generated { .. }))
-                    });
-                    // Room uploads live only in the active room and must survive journal maintenance.
-                    1
-                }
-                None => next_asset_id,
+            let inventory = store.inventory(&access);
+            let (arrivals, pending_end) = match &room_message {
+                // A moved room's history merges only without arrivals, and a background import can
+                // land between two saved turns, so maintenance must not end pending room files.
+                Some(_) => (Vec::new(), 1),
+                None => (arrivals, next_asset_id),
             };
             let grant = GrantDigest::of(&granted);
             let planned = plan.is_some();

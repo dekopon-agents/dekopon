@@ -320,7 +320,7 @@ pub(crate) struct ProgressInputs {
     pub sign: Option<WaitingSign>,
 }
 
-fn active_stream<'a>(
+pub(crate) fn active_stream<'a>(
     driver: &'a dyn ChatDriver,
     settings: LivenessSettings,
     target: Option<&LivenessTarget>,

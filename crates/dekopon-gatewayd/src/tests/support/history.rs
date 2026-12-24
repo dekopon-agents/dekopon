@@ -5,7 +5,7 @@ pub(crate) const FIDELITY_NOTICE: &str = "[gateway: memory]\nReplayed turns keep
 pub(crate) const JOURNAL_FIDELITY_NOTICE: &str = "[gateway: memory]\nReplayed turns keep the request, your replies and every tool call with its result; older turns may be summaries or envelopes, and reasoning replays only to the model that wrote it.\nA tool call missing from replayed turns is not evidence it did not run; your earlier replies record what you reported, so answer from them rather than retracting.\n";
 
 pub(crate) fn expected_instructions() -> String {
-    "Answer briefly.\n\n[gateway: 4 steps and 8 capability calls per message.]".to_owned()
+    "Answer briefly.".to_owned()
 }
 
 pub(crate) fn transcript(messages: &[(&str, &str)]) -> Vec<(String, String)> {

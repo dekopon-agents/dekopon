@@ -22,6 +22,10 @@ impl Activity {
     fn create(directory: &Path) -> io::Result<()> {
         let root = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
         private_dir(root)?;
+        // The caller holds the activity lock and has no entry for this folder, so one already here is a leftover without a lease.
+        if directory.try_exists()? {
+            Self::remove(directory)?;
+        }
         DirBuilder::new().mode(0o700).create(directory)?;
         OpenOptions::new()
             .create_new(true)
@@ -41,14 +45,14 @@ impl Activity {
         Ok(file)
     }
 
-    fn remove(&self) -> io::Result<()> {
-        for entry in fs::read_dir(&self.directory)? {
+    fn remove(directory: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(directory)? {
             let entry = entry?;
             if entry.file_name().to_str().is_some_and(marker) {
                 fs::remove_file(entry.path())?;
             }
         }
-        fs::remove_dir(&self.directory)
+        fs::remove_dir(directory)
     }
 
     pub(super) fn live(&mut self) -> bool {
@@ -69,7 +73,7 @@ impl Activity {
             }
             Ok(guard) => Some(guard),
         };
-        if let Err(error) = self.remove() {
+        if let Err(error) = Self::remove(&self.directory) {
             crate::trace_io_failure(&error);
         }
         false

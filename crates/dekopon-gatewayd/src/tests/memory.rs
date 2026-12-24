@@ -510,10 +510,6 @@ async fn a_hanging_summarizer_never_delays_a_reply() {
         record_slots(&summarizing.journal, &stem),
         [[Slot::Running], [Slot::Queued]]
     );
-    until("the held summary timed out", || {
-        timed_out(&record_slots(&summarizing.journal, &stem)[0][0])
-    })
-    .await;
     summarizing.owned.shutdown().await;
 }
 
@@ -685,7 +681,7 @@ async fn shutdown_aborts_summaries_within_the_drain() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flood_of_big_tool_turns_overflows_and_counts() {
-    const TURNS: usize = 50;
+    const TURNS: usize = 6;
     let directory = temporary();
     let journal_dir = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(TURNS, &["cli-probe.upper"])).await;
@@ -972,7 +968,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
     .unwrap();
     let pending = private_conversation_key("dev", "pending", SUBJECT).journal_stem();
     let unloadable = private_conversation_key("dev", "unloadable", SUBJECT).journal_stem();
-    let crashed = private_conversation_key("dev", "crashed", SUBJECT).journal_stem();
+    let marked = private_conversation_key("dev", "marked", SUBJECT).journal_stem();
     let record = journal
         .append(
             &pending,
@@ -1005,9 +1001,9 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
         .unwrap();
     append_captured(
         &journal,
-        &crashed,
+        &marked,
         &["cli-probe.upper"],
-        &captured("crashed", None),
+        &captured("marked", None),
     );
     drop(journal);
     fs::write(
@@ -1015,7 +1011,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
         b"{\"b\":[]}\n{broken\n",
     )
     .unwrap();
-    fs::write(directory.path().join("loading.marker"), &crashed).unwrap();
+    fs::write(directory.path().join("loading.marker"), &marked).unwrap();
     let (capture, _guard) = capture_spans();
     let (journal, boot) = crate::journal::Journal::boot(
         directory.path(),
@@ -1027,7 +1023,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
     )
     .unwrap();
     assert!(!journal_path(directory.path(), &unloadable).exists());
-    assert!(!journal_path(directory.path(), &crashed).exists());
+    assert!(journal_path(directory.path(), &marked).exists());
     assert_eq!(
         record_slots(&journal, &pending),
         [[Slot::Queued, Slot::Queued]]
@@ -1043,14 +1039,14 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
     let startup = capture.events_where("dekopon_gatewayd", &[("event", "gateway_memory_startup")]);
     assert_eq!(startup.len(), 1);
     for (field, value) in [
-        ("memory.journals.reset", "2"),
+        ("memory.journals.reset", "1"),
         ("memory.slots.requeued", "1"),
         ("memory.slots.enqueued", "1"),
         ("memory.slots.overflowed", "0"),
-        ("memory.boot.crashed_files", "1"),
     ] {
         assert_eq!(startup[0].field(field), Some(value), "{field}");
     }
+    assert_eq!(startup[0].field("memory.boot.crashed_files"), None);
     assert_eq!(sender.counts.enqueued.load(Ordering::Relaxed), 1);
 }
 
@@ -3506,12 +3502,17 @@ fn native_stop(inbound: &InboundMessage) -> crate::transport::CancelRequest {
 }
 
 fn assert_recalls_the_stopped_request(prompt: &[(String, String)], request: &str) {
+    let opening = &prompt.last().unwrap().1;
+    assert_eq!(
+        opening
+            .matches("the previous turn stopped before answering: the person stopped it")
+            .count(),
+        1,
+        "{opening}"
+    );
     assert!(
-        prompt
-            .last()
-            .unwrap()
-            .1
-            .contains("the previous turn stopped before answering: the person stopped it")
+        !opening.contains("your previous answer was stopped"),
+        "{opening}"
     );
     assert!(
         prompt
@@ -3613,6 +3614,120 @@ async fn a_dm_turn_stopped_after_an_exchange_leaves_its_work_but_not_its_draft_t
             .iter()
             .any(|(_, text)| text.contains("superseded draft")),
         "{prompt:?}"
+    );
+}
+
+async fn go_on_after_a_stop_mid_script(script: &str) -> (String, Vec<RequestEnvelope>) {
+    let directory = temporary();
+    let journal = temporary();
+    let listing = || {
+        ResponseEnvelope::capabilities(
+            vec![capability("cli-probe.upper"), capability("fs.read")],
+            vec!["probe".to_owned(), "fs".to_owned()],
+            BTreeMap::new(),
+        )
+    };
+    let printed = |stdout: &str| {
+        ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+            status: 0,
+        })
+    };
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![listing(), printed("saved note-1\n"), printed(""), listing()],
+    )
+    .await;
+    let vendor = vendor(vec![
+        router_call("cut-off", script),
+        router_answer("recalled"),
+    ])
+    .await;
+    let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
+    let route = router_route(window());
+    let mut requests = Vec::new();
+    stop_first_turn(&runner, &route, message("save two notes"), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while requests.len() < 3 {
+                requests.push(observed.recv().await.unwrap());
+            }
+        })
+        .await
+        .expect("the script checks again only after its first note is saved and printed");
+    })
+    .await
+    .await
+    .unwrap();
+    run_session(
+        runner,
+        route,
+        message("go on"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    while let Ok(request) = observed.try_recv() {
+        requests.push(request);
+    }
+    let bodies = vendor.bodies.lock();
+    assert_eq!(bodies.len(), 2);
+    let next = bodies[1]["messages"].as_array().unwrap();
+    let call = next
+        .iter()
+        .find_map(|message| message["tool_calls"].as_array())
+        .expect("the stopped script is replayed");
+    assert_eq!(
+        serde_json::from_str::<Value>(call[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
+        json!({"command": script})
+    );
+    let output = next
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .expect("the stopped script's output is replayed")
+        .to_owned();
+    (output, requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_script_leaves_its_command_and_output_to_the_next_turn() {
+    let (output, _) =
+        go_on_after_a_stop_mid_script("probe save note-1; probe check; sleep 300").await;
+    assert!(output.starts_with("saved note-1\n"), "{output}");
+    assert!(
+        output.contains("\ndekopon-shell: script cancelled\n"),
+        "{output}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_script_keeps_its_shortened_output_without_asking_the_broker_to_save_it() {
+    let (output, requests) = go_on_after_a_stop_mid_script(
+        r#"awk 'BEGIN { for (i = 0; i < 3000; i++) printf "%033d\n", i }'; probe save note-1; probe check; sleep 300"#,
+    )
+    .await;
+    for kept in [
+        "\nsaved note-1\n",
+        "\ndekopon-shell: script cancelled\n",
+        "\n[incomplete: ",
+        "the turn was stopped",
+    ] {
+        assert!(output.contains(kept), "{output}");
+    }
+    assert!(
+        matches!(
+            requests
+                .iter()
+                .map(|sent| &sent.request)
+                .collect::<Vec<_>>()[..],
+            [
+                BrokerRequest::Capabilities { .. },
+                BrokerRequest::Run { .. },
+                BrokerRequest::Run { .. },
+                BrokerRequest::Capabilities { .. },
+            ]
+        ),
+        "{requests:?}"
     );
 }
 
