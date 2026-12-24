@@ -263,11 +263,6 @@ impl TelegramTransport {
             receive_span: received.clone(),
             received_at: tokio::time::Instant::now(),
             arrival: None,
-            native_group: message
-                .get("media_group_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),

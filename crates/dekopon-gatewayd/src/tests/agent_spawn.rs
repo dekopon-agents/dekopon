@@ -1100,12 +1100,8 @@ impl AskingRoom {
         .with_live_calls(Arc::clone(&self.calls));
         let (sender, receiver) = dekopon_concurrency::Queue::refusing("gateway.inbound", 8);
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let served = tokio::spawn(gateway.serve(
-            receiver,
-            shutdown_on(stopped),
-            Duration::from_secs(5),
-            crate::collection::Collector::new(&[], 4),
-        ));
+        let served =
+            tokio::spawn(gateway.serve(receiver, shutdown_on(stopped), Duration::from_secs(5)));
         sender
             .try_send(TransportEvent::Message(Box::new(self.inbound.clone())))
             .unwrap();

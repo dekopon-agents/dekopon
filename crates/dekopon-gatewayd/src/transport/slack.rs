@@ -971,8 +971,6 @@ impl SlackTransport {
             receive_span: received.clone(),
             received_at: room_received_at.unwrap_or_else(tokio::time::Instant::now),
             arrival: observed.and_then(|first| arrival(ts, first.received_at)),
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking,
@@ -1029,7 +1027,7 @@ impl SlackTransport {
         let Some(forward) = forward_attachment(message) else {
             return LateEvent::Held;
         };
-        // A late forward skips the collector, so the message's combined files are bounded here as
+        // A late forward never reaches dispatch, so the message's combined files are bounded here as
         // an on-time forward's would be.
         if record.files + forward["files"].as_array().map_or(0, Vec::len) > MAX_ATTACHMENTS {
             crate::collection::disposition(received, "input-limit");
@@ -1063,8 +1061,6 @@ impl SlackTransport {
             receive_span: received.clone(),
             received_at: tokio::time::Instant::now(),
             arrival: arrival(ts, tokio::time::Instant::now()),
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),

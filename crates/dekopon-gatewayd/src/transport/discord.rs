@@ -817,8 +817,6 @@ impl DiscordTransport {
             receive_span: received,
             received_at: Instant::now(),
             arrival,
-            native_group: None,
-            constituents: Vec::new(),
             earlier: Vec::new(),
             waiting: None,
             tracking: Default::default(),

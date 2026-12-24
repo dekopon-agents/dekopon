@@ -452,7 +452,6 @@ where
         readers.abort_all();
     };
     let shutdown_grace = config.shutdown_grace;
-    let collector = collection::Collector::new(&config.transports, config.sessions.max_concurrent);
     let proxy_listener = config.proxy.clone();
     let control_listener = config.control_api.clone();
     let control_stores = control::Stores {
@@ -511,9 +510,7 @@ where
             enqueue_boot(&sender, boot).await;
         }
     }
-    let outcome = gateway
-        .serve(receiver, stopped, shutdown_grace, collector)
-        .await;
+    let outcome = gateway.serve(receiver, stopped, shutdown_grace).await;
     readers.abort_all();
     owned_tasks.shutdown().await;
     configured.drain_credentials().await;

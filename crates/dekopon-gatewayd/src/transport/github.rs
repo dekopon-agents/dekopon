@@ -299,8 +299,6 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         receive_span: receipt.clone(),
         received_at: tokio::time::Instant::now(),
         arrival: None,
-        native_group: None,
-        constituents: Vec::new(),
         earlier: Vec::new(),
         waiting: None,
         tracking: Default::default(),
