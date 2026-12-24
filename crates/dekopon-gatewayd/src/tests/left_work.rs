@@ -9,8 +9,8 @@ use axum::{
     routing::post,
 };
 use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
     SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
@@ -28,6 +28,9 @@ const LONG: Duration = Duration::from_secs(3600);
 const SOON: Duration = Duration::from_secs(20);
 
 const LOGINS: [(&str, &str); 2] = [("ann", "a"), ("ben", "b")];
+const NEEDS_NONE: &str = "none";
+const ELSEWHERE: &str = "elsewhere";
+const ELSEWHERE_HOST: &str = "elsewhere.example";
 
 fn login(id: &str) -> SecretDrn {
     format!("drn:secret:farm/{id}").parse().unwrap()
@@ -42,21 +45,30 @@ struct Logins;
 
 impl Logins {
     fn catalog(authority: &str) -> SecretCatalog {
-        let bindings = LOGINS.map(|(_, id)| SecretUseBinding {
+        let binding = |id: &str, sink, host: &str| SecretUseBinding {
             binding_id: format!("farm-{id}"),
             secret: login(id),
             capabilities: ALL.iter().map(|id| id.parse().unwrap()).collect(),
-            sink: SecretSinkKind::HttpBearer,
+            sink,
             basic_username: None,
-            allowed_hosts: vec![authority.to_owned()],
+            header: None,
+            allowed_hosts: vec![host.to_owned()],
             allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
             allowed_paths: vec![HttpPathRule::SegmentPrefix {
                 path: "/jobs".to_owned(),
             }],
             allow_query: false,
             max_injections: 1,
-        });
-        SecretCatalog::new(bindings.into(), Arc::new(Self)).unwrap()
+        };
+        let bindings = LOGINS
+            .map(|(_, id)| binding(id, SecretSinkKind::HttpBearer, authority))
+            .into_iter()
+            .chain([
+                binding(NEEDS_NONE, SecretSinkKind::Nothing, authority),
+                binding(ELSEWHERE, SecretSinkKind::HttpBearer, ELSEWHERE_HOST),
+            ])
+            .collect();
+        SecretCatalog::new(bindings, Arc::new(Self)).unwrap()
     }
 }
 
@@ -289,14 +301,13 @@ fn farm_component(authority: &str) -> Vec<u8> {
 fn constraints(provider: &ProviderId, effect: EffectKind, http: Option<&str>) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
-        route: CapabilityRoute::Generic,
         provider: provider.clone(),
         effect,
         risk: RiskLevel::Low,
         constraints: ExecutionConstraints {
             timeout_ms: 30_000,
             http: http.map(|authority| HttpConstraints {
-                allowed_hosts: vec![authority.to_owned()],
+                allowed_hosts: vec![authority.to_owned(), ELSEWHERE_HOST.to_owned()],
                 allowed_methods: ["GET", "POST", "DELETE"].map(str::to_owned).to_vec(),
                 max_requests: 1,
                 max_request_bytes: 1024,
@@ -309,6 +320,12 @@ fn constraints(provider: &ProviderId, effect: EffectKind, http: Option<&str>) ->
             ..ExecutionConstraints::default()
         },
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Defaults {
+    One,
+    ByHost,
 }
 
 struct Room {
@@ -337,13 +354,18 @@ impl Room {
             granted,
             cancellers,
             logins,
-            json!({"pick": LOGINS.map(|(_, id)| login(id))}),
+            json!({"default": [login(NEEDS_NONE)], "pick": LOGINS.map(|(_, id)| login(id))}),
         )
         .await
     }
 
-    async fn with_default() -> Self {
-        Self::with_credentials(ALL, &["ann"], &LOGINS, json!([login("a"), login("b")])).await
+    async fn with_default(defaults: Defaults) -> Self {
+        let default = match defaults {
+            Defaults::One => vec![login("a")],
+            Defaults::ByHost => vec![login("a"), login(ELSEWHERE)],
+        };
+        let credentials = json!({"default": default, "pick": [login("b")]});
+        Self::with_credentials(ALL, &["ann"], &LOGINS, credentials).await
     }
 
     async fn with_credentials(
@@ -373,32 +395,24 @@ impl Room {
 
         let component = directory.path().join("farm.wasm");
         fs::write(&component, farm_component(&authority)).unwrap();
-        let actions = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/providers/gateway-actions-provider.wasm");
-        let registry =
-            BrokerProviderRegistry::load([component, actions], BrokerHostLimits::default())
-                .await
-                .expect("providers load");
-        let (farm_id, actions_id): (ProviderId, ProviderId) =
-            ("farm".parse().unwrap(), "gateway-actions".parse().unwrap());
+        let registry = BrokerProviderRegistry::load([component], BrokerHostLimits::default())
+            .await
+            .expect("providers load");
+        let farm_id: ProviderId = "farm".parse().unwrap();
         let capabilities: Vec<(CapabilityId, ConstraintSet)> = [
-            ("farm.start", &farm_id, EffectKind::ExternalWrite),
-            ("farm.wait", &farm_id, EffectKind::ReadOnly),
-            ("farm.cancel", &farm_id, EffectKind::ExternalWrite),
-            (
-                "gateway-actions.start-job",
-                &actions_id,
-                EffectKind::LocalWrite,
-            ),
+            ("farm.start", EffectKind::ExternalWrite),
+            ("farm.wait", EffectKind::ReadOnly),
+            ("farm.cancel", EffectKind::ExternalWrite),
         ]
         .into_iter()
-        .map(|(id, provider, effect)| {
-            let http = (provider == &farm_id).then_some(authority.as_str());
-            (id.parse().unwrap(), constraints(provider, effect, http))
+        .map(|(id, effect)| {
+            (
+                id.parse().unwrap(),
+                constraints(&farm_id, effect, Some(&authority)),
+            )
         })
         .collect();
         let people: [PrincipalId; 2] = ["ann".parse().unwrap(), "ben".parse().unwrap()];
-        let names = LOGINS.map(|(_, id)| login(id));
         let world = PolicyWorld::new(
             people.clone(),
             capabilities
@@ -406,8 +420,8 @@ impl Room {
                 .map(|(id, set)| (id.clone(), set.provider.clone())),
         )
         .unwrap()
-        .with_secrets(names.clone());
-        let mut policy: String = ["agent.prompt", "gateway-actions.start-job"]
+        .with_secrets(["a", "b", NEEDS_NONE, ELSEWHERE].map(login));
+        let mut policy: String = ["agent.prompt"]
             .iter()
             .chain(granted)
             .flat_map(|action| {
@@ -478,6 +492,7 @@ impl Room {
             frame,
             max_connections: 16,
             shutdown_grace: Duration::from_secs(2),
+            call_allowance: Duration::MAX,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(
@@ -491,6 +506,7 @@ impl Room {
                 socket_path: socket,
                 server_uid: crate::current_uid(),
                 frame,
+                connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
             },
             directory,
             farm,
@@ -613,12 +629,14 @@ async fn direct_invocation_distinguishes_named_default_and_absent_logins_without
     use std::os::fd::AsFd as _;
 
     let room = Room::with_logins(ALL, &["ann"], &LOGINS).await;
-    let default = Room::with_default().await;
+    let default = Room::with_default(Defaults::One).await;
+    let by_host = Room::with_default(Defaults::ByHost).await;
     let ids = dekopon_agent::IdSequence::for_session();
     let claim = Attestation::for_subject(from("a", "start").subject, "reviewer".parse().unwrap());
     for (broker, secret_use, declared) in [
         (&room.broker, None, None),
         (&default.broker, None, Some(json!({"default":login("a")}))),
+        (&by_host.broker, None, Some(json!({"default":login("a")}))),
         (
             &default.broker,
             Some(SecretUseProposal::HttpBearer { secret: login("a") }),
@@ -675,13 +693,23 @@ async fn direct_invocation_distinguishes_named_default_and_absent_logins_without
             }
         ));
     }
+    by_host.close().await;
     default.close().await;
     room.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_matches_the_default_login_whether_start_or_wait_names_it() {
-    let room = Room::with_default().await;
+    stop_matches_the_default(Defaults::One).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_matches_a_default_picked_by_host_whether_start_or_wait_names_it() {
+    stop_matches_the_default(Defaults::ByHost).await;
+}
+
+async fn stop_matches_the_default(defaults: Defaults) {
+    let room = Room::with_default(defaults).await;
     let runner = room.runner([
         script_call("farm start j1; farm start j2 a"),
         answer("running"),
@@ -705,12 +733,21 @@ async fn stop_matches_the_default_login_whether_start_or_wait_names_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_replays_only_the_starting_proposal_after_the_default_is_removed() {
+    stop_replays_the_starting_proposal(Defaults::One).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_replays_only_the_starting_proposal_when_the_default_was_picked_by_host() {
+    stop_replays_the_starting_proposal(Defaults::ByHost).await;
+}
+
+async fn stop_replays_the_starting_proposal(defaults: Defaults) {
     for (start, wait, expected) in [
         ("farm start j1", "farm wait j1 a", "j1"),
         ("farm start j1 a", "farm wait j1", "a/j1"),
     ] {
         let without_default = Room::with_logins(ALL, &["ann"], &LOGINS).await;
-        let room = Room::with_default().await;
+        let room = Room::with_default(defaults).await;
         let runner = room.runner([script_call(start), answer("running"), script_call(wait)]);
         Room::finish_turn(&runner, from("a", "start")).await;
         assert!(room.farm.runs("a/j1"));
@@ -735,7 +772,16 @@ async fn stop_replays_only_the_starting_proposal_after_the_default_is_removed() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_starts_and_endings_share_the_default_login() {
-    let room = Room::with_default().await;
+    starts_and_endings_share_the_default(Defaults::One).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_starts_and_endings_share_a_default_picked_by_host() {
+    starts_and_endings_share_the_default(Defaults::ByHost).await;
+}
+
+async fn starts_and_endings_share_the_default(defaults: Defaults) {
+    let room = Room::with_default(defaults).await;
     let runner = room.runner([script_call(
         "farm start j1 a; farm start j1; farm start j2; farm cancel j2 a; farm wait xx",
     )]);

@@ -4,7 +4,7 @@ use super::*;
 async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
     use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
     use dekopon_model_token_governor::{
-        Call, Estimate, ModelUsage, Outcome, Tokens, UnixMillis, Via,
+        Call, Estimate, ModelUsage, NotAdmitted, Outcome, Tokens, UnixMillis, Via,
     };
     use dekopon_test_support::BrokerFixture;
 
@@ -57,6 +57,11 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
             },
         )
     };
+    let remaining = |n| match admit(n) {
+        Err(NotAdmitted::OverBudget(refusal)) => refusal.remaining,
+        Err(NotAdmitted::Unsaved(unsaved)) => panic!("{unsaved}"),
+        Ok(_) => panic!("{n} tokens fit"),
+    };
     let balances = || {
         metering
             .statuses(&call.agent)
@@ -72,16 +77,16 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
         ..Default::default()
     });
     first.settle(Outcome::Succeeded);
-    assert_eq!(admit(20).err().unwrap().remaining, -10);
+    assert_eq!(remaining(20), -10);
 
     config["metering"]["budgets"]["reviewer"]["meters"] = meters(150);
     write_config(root.path(), &config);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_eq!(balances(), [(100, 110); 4]);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let held = admit(30).unwrap();
     assert_eq!(balances(), [(150, 110); 4]);
-    assert_eq!(admit(20).err().unwrap().remaining, 10);
+    assert_eq!(remaining(20), 10);
 
     let digest = gateway.digest_for_test();
     fs::write(&path, "metering: [").unwrap();
@@ -92,15 +97,15 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
 
     config["metering"]["budgets"]["reviewer"]["meters"] = meters(100);
     write_config(root.path(), &config);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
-    assert_eq!(admit(20).err().unwrap().remaining, -40);
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_eq!(remaining(20), -40);
     held.observe_usage(ModelUsage {
         input_tokens: Some(15),
         ..Default::default()
     });
     held.settle(Outcome::Succeeded);
     assert_eq!(balances(), [(100, 125); 4]);
-    assert_eq!(admit(20).err().unwrap().remaining, -25);
+    assert_eq!(remaining(20), -25);
 }
 
 #[tokio::test]
@@ -175,7 +180,7 @@ async fn an_unchanged_configuration_emits_no_indicator_records_on_reload_ticks()
     tick.reset();
     for _ in 0..3 {
         tick.tick().await;
-        reconcile_to_prepare(&mut gateway, &mut broker).await;
+        reconcile_to_observe(&mut gateway, &mut broker).await;
         assert_eq!(records().len(), expected);
     }
 }
@@ -236,7 +241,7 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
         route["indicators"] = json!({"mode": "off"});
     }
     write_config(root.path(), &config);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let indicators = capture.events_where(
         "dekopon_gatewayd",
         &[("event", "gateway_indicators_effective")],
@@ -394,7 +399,7 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
             response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }],
     );
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     let applied = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].field("category.count"), Some("0"));
@@ -579,7 +584,7 @@ async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_di
 }
 
 #[tokio::test]
-async fn a_monitor_outcome_does_not_mask_a_later_refusal_for_the_same_sources() {
+async fn each_broker_failure_is_reported_once_and_holds_the_gateways_change_until_it_answers() {
     use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
     use dekopon_test_support::BrokerFixture;
     let root = catalog_root();
@@ -589,6 +594,7 @@ async fn a_monitor_outcome_does_not_mask_a_later_refusal_for_the_same_sources() 
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
     let mut gateway = reloading_gateway(runner, path, candidate, BTreeMap::new());
+    let held = gateway.digest_for_test();
     config["routes"][0]["steering"] = json!("boundary");
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
@@ -602,32 +608,53 @@ async fn a_monitor_outcome_does_not_mask_a_later_refusal_for_the_same_sources() 
         failed[0].field("cause"),
         Some("could not inspect broker socket (NotFound)")
     );
-    let response = ResponseEnvelope {
+    let response = |outcome| ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Refused)),
+        response: BrokerResponse::Generation(broker_generation(outcome)),
     };
     let busy = ResponseEnvelope::error(
         dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
         "private-body https://example.invalid",
     );
+    let unknown = ResponseEnvelope::error("private-code", "private-body");
     let mut broker = BrokerFixture::answering(
         root.path(),
-        [busy.clone(), busy, response.clone(), response],
+        [
+            busy.clone(),
+            busy,
+            unknown.clone(),
+            unknown,
+            response(GenerationOutcome::Refused),
+            response(GenerationOutcome::Refused),
+            response(GenerationOutcome::Active),
+        ],
     );
-    for _ in 0..4 {
-        reconcile_to_prepare(&mut gateway, &mut broker).await;
+    for _ in 0..6 {
+        reconcile_to_observe(&mut gateway, &mut broker).await;
     }
     let failed = capture.events_where(
         "dekopon_gatewayd",
         &[("event", "gateway_reload_monitor_failed")],
     );
-    assert_eq!(failed.len(), 2);
-    assert_eq!(failed[1].field("cause"), Some("capacity-exhausted"));
-    assert!(!capture.events_text().contains("private-body"));
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
-    assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].field("error.type"), Some("broker-prepare"));
-    assert_eq!(refused[0].field("cause"), Some("refused"));
+    assert_eq!(
+        failed[1..]
+            .iter()
+            .map(|event| event.field("cause").unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "capacity-exhausted",
+            "remote-error",
+            "broker returned an unexpected response variant"
+        ]
+    );
+    assert!(!capture.events_text().contains("private-"));
+    let applied =
+        || capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+    assert!(applied().is_empty());
+    assert_eq!(gateway.digest_for_test(), held);
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_eq!(applied().len(), 1);
+    assert_ne!(gateway.digest_for_test(), held);
 }
 
 #[tokio::test]
@@ -906,7 +933,7 @@ async fn replacing_a_model_ca_at_the_same_path_activates_new_client_trust() {
             response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
         }],
     );
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_ne!(gateway.digest_for_test(), before);
     let current = gateway.generation_for_test();
     let model = current.routes.models.values().next().unwrap();

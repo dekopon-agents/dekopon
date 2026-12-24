@@ -336,7 +336,7 @@ impl<'a> Lexer<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Bracket {
+pub(crate) enum Bracket {
     Outside,
     First,
     AfterCaret,
@@ -346,7 +346,7 @@ enum Bracket {
 }
 
 impl Bracket {
-    fn starts_class(self, c: char, next: Option<char>) -> bool {
+    pub(crate) fn starts_class(self, c: char, next: Option<char>) -> bool {
         match self {
             Self::First | Self::AfterCaret | Self::Inside => {
                 c == '[' && next.is_some_and(|c| ":=.".contains(c))
@@ -354,7 +354,7 @@ impl Bracket {
             Self::Outside | Self::Class(_) | Self::ClassEnd(_) => false,
         }
     }
-    fn character(&mut self, c: char, escaped: bool) {
+    pub(crate) fn character(&mut self, c: char, escaped: bool) {
         *self = match *self {
             Self::Outside => {
                 if c == '[' && !escaped {

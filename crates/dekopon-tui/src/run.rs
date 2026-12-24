@@ -9,15 +9,10 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use dekopon_agent::{
-    ShellRuntime,
-    prompt::{History, HistoryLimits, ScriptRuntime},
-};
+use dekopon_agent::{ShellRuntime, prompt::ScriptRuntime as _};
 use dekopon_broker_protocol::BrokerClient;
 use dekopon_concurrency::offload;
-use dekopon_model::model::ChatModel;
-use dekopon_process::CallBudget;
-use dekopon_process::CancelSignal;
+use dekopon_process::{CallBudget, CancelSignal, DEFAULT_MAX_CAPABILITY_CALLS};
 use futures_util::StreamExt as _;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -25,11 +20,10 @@ use tracing::Instrument as _;
 
 use crate::{
     app::{App, Mode, Notice, Pane, ShellEntry},
-    record::{RecordingProgress, SessionEvent},
     report::ErrorReport,
     session::{
-        AgentSession, ConsoleOptions, LegHandle, SessionError, StopFlag, build_model,
-        open_agent_with_assets, session_channel,
+        AgentSession, ConsoleOptions, LegHandle, SessionError, StopFlag, open_agent_with_assets,
+        session_channel,
     },
     ui,
 };
@@ -85,9 +79,8 @@ fn restore() {
 }
 
 pub(crate) struct RunningTurn {
-    pub(crate) events: UnboundedReceiver<SessionEvent>,
-    pub(crate) handle: tokio::task::JoinHandle<Result<History, SessionError>>,
-    pub(crate) shell: bool,
+    pub(crate) events: UnboundedReceiver<ShellEntry>,
+    pub(crate) handle: tokio::task::JoinHandle<Result<(), SessionError>>,
 }
 
 pub async fn run(
@@ -100,7 +93,6 @@ pub async fn run(
     let stop = StopFlag::default();
     let mut keys = EventStream::new();
     let mut running: Option<RunningTurn> = None;
-    let mut history = History::new(options.history_limits);
     if options.initial_agent.is_some() {
         dispatch(
             &mut app,
@@ -108,7 +100,6 @@ pub async fn run(
             &client,
             &mut options,
             &mut running,
-            &mut history,
             &stop,
         )
         .await;
@@ -121,7 +112,6 @@ pub async fn run(
         &mut options,
         &mut keys,
         &mut running,
-        &mut history,
         &stop,
     )
     .await;
@@ -145,12 +135,11 @@ async fn drive_event_loop(
     options: &mut ConsoleOptions,
     keys: &mut EventStream,
     running: &mut Option<RunningTurn>,
-    history: &mut History,
     stop: &StopFlag,
 ) -> Result<(), ConsoleExit> {
     loop {
         if let Ok(size) = terminal.size() {
-            app.shell_viewport = (size.width.saturating_sub(2), size.height.saturating_sub(11));
+            app.shell_viewport = (size.width.saturating_sub(2), size.height.saturating_sub(10));
         }
         if let Err(error) = terminal.draw(|frame| ui::draw(frame, app)) {
             stop_running(running, stop).await;
@@ -161,18 +150,17 @@ async fn drive_event_loop(
             return Ok(());
         }
 
-        // One select over both inputs, so a churning turn keeps redrawing while keys stay live —
+        // One select over both inputs, so a churning command keeps redrawing while keys stay live —
         // which is what makes Esc able to stop it.
         tokio::select! {
             key = keys.next() => match key {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                     if let Some(action) = on_key(app, key, stop) {
-                        dispatch(app, action, client, options, running,
-                                 history, stop).await;
+                        dispatch(app, action, client, options, running, stop).await;
                     }
                 }
                 Some(Ok(Event::Resize(width, height))) => {
-                    app.shell_viewport = (width.saturating_sub(2), height.saturating_sub(11));
+                    app.shell_viewport = (width.saturating_sub(2), height.saturating_sub(10));
                 }
                 Some(Ok(_)) => {}
                 Some(Err(error)) => { stop_running(running, stop).await; return Err(ConsoleExit::Terminal(error)); },
@@ -180,10 +168,8 @@ async fn drive_event_loop(
             },
             event = recv(running) => {
                 match event {
-                    Some(SessionEvent::Progress(message)) => app.notice = Some(Notice::info(message)),
-                    Some(SessionEvent::ShellFinished(entry)) => app.finish_shell(entry),
-                    Some(event) => app.on_session_event(event),
-                    None => finish_turn(app, running, history, stop).await,
+                    Some(entry) => app.finish_shell(entry),
+                    None => finish_turn(app, running, stop).await,
                 }
             }
         }
@@ -202,78 +188,53 @@ async fn stop_running(running: &mut Option<RunningTurn>, stop: &StopFlag) {
     }
 }
 
-async fn recv(running: &mut Option<RunningTurn>) -> Option<SessionEvent> {
+async fn recv(running: &mut Option<RunningTurn>) -> Option<ShellEntry> {
     match running {
         Some(turn) => turn.events.recv().await,
         None => std::future::pending().await,
     }
 }
 
-async fn finish_turn(
-    app: &mut App,
-    running: &mut Option<RunningTurn>,
-    history: &mut History,
-    stop: &StopFlag,
-) {
+async fn finish_turn(app: &mut App, running: &mut Option<RunningTurn>, stop: &StopFlag) {
     let Some(turn) = running.take() else {
         return;
     };
     let joined = turn.handle.await;
-    settle_turn(app, turn.shell, joined, history, stop);
+    settle_turn(app, joined, stop);
 }
 
 pub(crate) fn settle_turn(
     app: &mut App,
-    shell: bool,
-    joined: Result<Result<History, SessionError>, tokio::task::JoinError>,
-    history: &mut History,
+    joined: Result<Result<(), SessionError>, tokio::task::JoinError>,
     stop: &StopFlag,
 ) {
     match joined {
-        Ok(Ok(returned)) => *history = returned,
-        // The session's own history is lost, so the model's replay window is now a guess. Saying so
-        // is better than silently continuing against a window that no longer matches the screen.
-        Ok(Err(error)) if shell => {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
             app.fail_shell(ErrorReport::from_error("run shell command", &error));
         }
-        Err(error) if shell => app.fail_shell(ErrorReport::from_error(
+        Err(error) => app.fail_shell(ErrorReport::from_error(
             "run shell command (the shell task died)",
             &error,
         )),
-        Ok(Err(error)) => {
-            let report = app.report(ErrorReport::from_error("run model turn", &error));
-            app.raise(report);
-        }
-        Err(error) => {
-            let report = app.report(ErrorReport::from_error(
-                "run model turn (the session task died)",
-                &error,
-            ));
-            app.raise(report);
-        }
     }
     stop.reset();
-    if shell {
-        if app
-            .shell_history
-            .last()
-            .is_some_and(|entry| entry.exit_code.is_none())
-        {
-            app.fail_shell(ErrorReport::from_message(
-                "run shell command",
-                "shell ended without reporting an outcome",
-            ));
-        }
-        app.busy = false;
-    } else {
-        app.on_session_complete(history.len());
+    if app
+        .shell_history
+        .last()
+        .is_some_and(|entry| entry.exit_code.is_none())
+    {
+        app.fail_shell(ErrorReport::from_message(
+            "run shell command",
+            "shell ended without reporting an outcome",
+        ));
     }
+    app.busy = false;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
     Enter,
-    Turn(String),
     Shell(String),
 }
 
@@ -411,49 +372,37 @@ fn on_composing_key(app: &mut App, key: KeyEvent, stop: &StopFlag) -> Option<Act
 #[cfg(test)]
 mod tests;
 
-fn clear_agent_context(app: &mut App, history: &mut History, limits: HistoryLimits) {
+fn clear_agent_context(app: &mut App) {
     app.session = None;
     app.assets = None;
     app.broker_trace = None;
-    app.transcript = Default::default();
     app.shell_history.clear();
     app.shell_top = None;
     app.composer.clear();
     app.mode = Mode::Browsing;
-    *history = History::new(limits);
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the dispatcher borrows the existing event loop state for one action"
-)]
 pub(crate) async fn dispatch(
     app: &mut App,
     action: Action,
     client: &BrokerClient,
     options: &mut ConsoleOptions,
     running: &mut Option<RunningTurn>,
-    history: &mut History,
     stop: &StopFlag,
 ) {
     let span = match &action {
         Action::Enter => tracing::Span::none(),
-        Action::Turn(_) => console_turn_span("model"),
-        Action::Shell(_) => console_turn_span("shell"),
+        Action::Shell(_) => console_turn_span(),
     };
-    dispatch_in_context(app, action, client, options, running, history, stop)
+    dispatch_in_context(app, action, client, options, running, stop)
         .instrument(span)
         .await;
 }
 
-pub fn console_turn_span(kind: &'static str) -> tracing::Span {
-    tracing::info_span!(parent: None, "console.turn", console.origin = "dekopon-console", console.kind = kind)
+pub fn console_turn_span() -> tracing::Span {
+    tracing::info_span!(parent: None, "console.turn", console.origin = "dekopon-console", console.kind = "shell")
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the dispatcher borrows the existing event loop state for one action"
-)]
 #[expect(
     clippy::too_many_lines,
     reason = "one exhaustive action dispatcher preserves the console state transitions"
@@ -464,14 +413,13 @@ async fn dispatch_in_context(
     client: &BrokerClient,
     options: &mut ConsoleOptions,
     running: &mut Option<RunningTurn>,
-    history: &mut History,
     stop: &StopFlag,
 ) {
     match action {
         Action::Enter => {
             if app.busy {
                 app.notice = Some(Notice::refusal(
-                    "stop the current turn before switching agents",
+                    "stop the current command before switching agents",
                 ));
                 return;
             }
@@ -508,16 +456,10 @@ async fn dispatch_in_context(
                 .or_else(|| matches.first().copied())
             {
                 options.subject = profile.subject.clone();
-                (options.model, options.model_source) = crate::session::selected_model(
-                    options.model_override.as_deref(),
-                    profile.model.as_deref(),
-                );
-                options.prompt_limits.max_steps =
-                    options.steps_override.or(profile.max_steps).unwrap_or(8);
-                options.prompt_limits.max_capability_calls = options
+                options.shell_limits.max_capability_calls = options
                     .calls_override
                     .or(profile.max_capability_calls)
-                    .unwrap_or(16);
+                    .unwrap_or(DEFAULT_MAX_CAPABILITY_CALLS);
                 app.profile = Some(profile.name.clone());
             } else if !options.profiles.is_empty() {
                 app.notice = Some(Notice::refusal(format!(
@@ -527,16 +469,14 @@ async fn dispatch_in_context(
             }
             options.scope = options.smoke_conversation.then(crate::session::smoke_claim);
             // A hop (including a refused hop) must never leave
-            // the prior agent usable under the newly selected subject/model.
-            clear_agent_context(app, history, options.history_limits);
+            // the prior agent usable under the newly selected subject.
+            clear_agent_context(app);
             app.subject = options.subject.to_string();
             app.scope_label = options
                 .scope
                 .as_ref()
                 .map(|s| serde_json::to_string(s).expect("typed scope serializes"))
                 .unwrap_or_else(|| "subject-only".into());
-            app.model = options.model.clone();
-            app.model_source = options.model_source;
             let assets = Arc::new(crate::session::assets::ConsoleAssets::default());
             match open_agent_with_assets(
                 client.clone(),
@@ -552,7 +492,7 @@ async fn dispatch_in_context(
                     app.raise(report);
                 }
                 Ok(leg) => {
-                    app.enter(AgentSession::new(agent, leg, options.history_limits));
+                    app.enter(AgentSession::new(agent, leg));
                     app.assets = Some(assets);
                 }
                 Err(error) => {
@@ -561,83 +501,6 @@ async fn dispatch_in_context(
                 }
             }
         }
-        Action::Turn(prompt) => {
-            let Some(session) = app.session.as_ref() else {
-                return;
-            };
-            let Some(assets) = app.assets.clone() else {
-                return;
-            };
-            let leg = match open_agent_with_assets(
-                client.clone(),
-                options.subject.clone(),
-                session.agent.clone(),
-                options.scope.clone(),
-                assets,
-            )
-            .await
-            {
-                Ok(leg) if !leg.effective_capabilities().is_empty() => leg,
-                Ok(_) => {
-                    let report = empty_surface(app, "open broker session for a model turn");
-                    refuse_turn(app, report);
-                    return;
-                }
-                Err(error) => {
-                    let report =
-                        session_refusal(app, "open broker session for a model turn", &error);
-                    refuse_turn(app, report);
-                    return;
-                }
-            };
-            app.broker_trace = Some(leg.session_trace().to_string());
-            let model = match build_model(options, stop) {
-                Ok(model) => Arc::new(model),
-                Err(error) => {
-                    let report = app.report(ErrorReport::from_error("build model client", &error));
-                    refuse_turn(app, report);
-                    return;
-                }
-            };
-            let (sender, receiver) = session_channel();
-            let progress = Arc::new(RecordingProgress::new(sender.clone()));
-            stop.reset();
-            let (handle_cancel, signal) = CancelSignal::pair();
-            stop.bind_broker(handle_cancel);
-            let turn = crate::session::run_turn(
-                leg.with_cancel_signal(signal),
-                Arc::clone(&model) as Arc<dyn ChatModel + Send + Sync>,
-                prompt,
-                instructions(app),
-                app.agents
-                    .iter()
-                    .find(|agent| agent.metadata.name == session.agent.as_str())
-                    .expect("session catalog agent")
-                    .clone(),
-                options.clone(),
-                std::mem::replace(history, History::new(options.history_limits)),
-                stop.clone(),
-                progress,
-                sender,
-            );
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "owner: RunningTurn joined on completion or shutdown; bound: one active turn admitted by app.busy and running, including its credential drain"
-            )]
-            let handle = tokio::spawn(
-                async move {
-                    let result = turn.await;
-                    model.drain_credentials().await;
-                    result
-                }
-                .in_current_span(),
-            );
-            *running = Some(RunningTurn {
-                events: receiver,
-                handle,
-                shell: false,
-            });
-        }
         Action::Shell(line) => {
             let Some(session) = app.session.as_ref() else {
                 app.notice = Some(Notice::refusal("hop into an agent first"));
@@ -645,58 +508,11 @@ async fn dispatch_in_context(
             };
             if app.busy {
                 app.notice = Some(Notice::refusal(
-                    "another command or turn is running; press Esc to stop it",
+                    "another command is running; press Esc to stop it",
                 ));
                 return;
             }
             let agent = session.agent.clone();
-            if let Some(text) = line.strip_prefix(":smoke record ") {
-                if !options.smoke_conversation {
-                    app.notice = Some(Notice::refusal(
-                        "restart with --smoke-conversation to record a synthetic turn",
-                    ));
-                    return;
-                }
-                let Some(text) = text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
-                    app.notice = Some(Notice::refusal("use :smoke record '<text>'"));
-                    return;
-                };
-                let result = if text.len() <= 64 * 1024 {
-                    crate::session::smoke_record(
-                        client,
-                        options.subject.clone(),
-                        agent,
-                        text.to_owned(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-                } else {
-                    Err("smoke text exceeds 64 KiB".into())
-                };
-                let output = match &result {
-                    Ok((message, _)) => message.clone(),
-                    Err(error) => format!("refused: {error}"),
-                };
-                app.start_shell(line.clone());
-                app.finish_shell(ShellEntry {
-                    input: line,
-                    output,
-                    exit_code: Some(if result.as_ref().is_ok_and(|(_, succeeded)| *succeeded) {
-                        0
-                    } else {
-                        1
-                    }),
-                    truncated: false,
-                });
-                app.busy = false;
-                return;
-            }
-            if line.starts_with(":smoke") {
-                app.notice = Some(Notice::refusal(
-                    "unknown local smoke command; use :smoke record '<text>'",
-                ));
-                return;
-            }
             if let Some(command) = line.strip_prefix(":asset ") {
                 let Some(assets) = app.assets.as_ref() else {
                     return;
@@ -762,7 +578,6 @@ async fn dispatch_in_context(
             stop.reset();
             let (handle_cancel, signal) = CancelSignal::pair();
             stop.bind_broker(handle_cancel);
-            let previous = std::mem::replace(history, History::new(options.history_limits));
             let span = tracing::Span::current();
             #[expect(clippy::disallowed_methods, reason = "owner: RunningTurn retained by the event loop and joined on completion or shutdown; bound: one active turn admitted by app.busy and running")]
             let handle = tokio::spawn(async move {
@@ -779,17 +594,16 @@ async fn dispatch_in_context(
                     }.run_script(&line, None);
                     tracing::info!(target: "dekopon_tui::audit", output = outcome.output.as_str(), exit_code = outcome.exit_code.get(), "console manual output");
                     if sender
-                        .send(SessionEvent::ShellFinished(ShellEntry {
+                        .send(ShellEntry {
                             input: line,
                             output: outcome.output,
                             exit_code: Some(outcome.exit_code.get()),
                             truncated: outcome.truncated,
-                        }))
+                        })
                         .is_err()
                     {
                         tracing::debug!("shell output lost because the terminal closed");
                     }
-                    previous
                 })
                 .await
                 .map_err(|error| SessionError::Task(error.into()))
@@ -797,15 +611,9 @@ async fn dispatch_in_context(
             *running = Some(RunningTurn {
                 events: receiver,
                 handle,
-                shell: true,
             });
         }
     }
-}
-
-fn refuse_turn(app: &mut App, report: ErrorReport) {
-    app.on_session_event(SessionEvent::Finished(Box::new(Err(report.to_string()))));
-    app.raise(report);
 }
 
 fn session_refusal(app: &App, operation: &str, error: &SessionError) -> ErrorReport {
@@ -831,7 +639,7 @@ fn session_refusal(app: &App, operation: &str, error: &SessionError) -> ErrorRep
 fn empty_surface(app: &App, operation: &str) -> ErrorReport {
     let report = app.report(ErrorReport::from_message(
         operation,
-        "broker grants no capabilities for this context; no model call or command will be sent",
+        "broker grants no capabilities for this context; no command will be sent",
     ));
     let note = format!(
         "the broker accepted the attestation and permitted agent.prompt, but Cedar authorizes no \
@@ -842,14 +650,6 @@ fn empty_surface(app: &App, operation: &str) -> ErrorReport {
         report.fact("scope").unwrap_or_default(),
     );
     report.with_note(note)
-}
-
-fn instructions(app: &App) -> Option<String> {
-    let session = app.session.as_ref()?;
-    app.agents
-        .iter()
-        .find(|agent| agent.metadata.name == session.agent.as_str())
-        .and_then(|agent| agent.spec.instructions.clone())
 }
 
 #[derive(Debug, thiserror::Error)]

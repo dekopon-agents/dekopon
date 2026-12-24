@@ -1,4 +1,4 @@
-# Local socket, as rendered by examples/native-readonly/render.py: write JSON lines to the socket.
+# Local socket, as rendered by examples/native-readonly/render.py; talk to it with `dekopon-gatewayd chat`.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:

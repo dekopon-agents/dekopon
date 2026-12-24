@@ -16,7 +16,7 @@ use dekopon_broker_protocol::{AssetEncoding, AssetRow, DerivedAsset};
 use dekopon_capability::{
     AssetConstraints, AuthorizedInvocation, ExecutionConstraints, broker::AuthorizationGate,
 };
-use dekopon_core::{Actor, AgentId, InvocationId, PrincipalId, TraceId};
+use dekopon_core::{Actor, AgentId, InvocationId, TraceId};
 use dekopon_http_host::asset::AssetDirectory;
 use serde_json::{Value, json};
 
@@ -159,9 +159,6 @@ fn authorized(capability: &str, input: Value) -> AuthorizedInvocation {
         .authorize(
             proposal,
             "stand-in".parse().unwrap(),
-            "decision-test".to_owned(),
-            "broker-test".parse::<PrincipalId>().unwrap(),
-            "a".repeat(64),
             ExecutionConstraints {
                 asset: Some(AssetConstraints {
                     attach: true,

@@ -89,27 +89,16 @@ async fn both_steering_flavors_consume_the_second_message_before_one_final_reply
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn oversized_steered_text_is_recorded_with_a_marked_prefix_and_the_exact_answer() {
-    let (capture, _subscriber) = capture_spans();
+async fn oversized_steered_text_is_journaled_with_marked_prefixes_and_the_exact_answer() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![
-            memory_surface_response(),
-            ResponseEnvelope::invocation(
-                record_result(InvocationOutcome::Succeeded, None),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        ],
-    )
-    .await;
+    let (broker, mut observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let accepted = "delivered 🦀";
     let models = InterruptibleModel::new([answer("draft"), answer(accepted)]);
-    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let journal = temporary();
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
     let driver = Arc::new(RecordingDriver::default());
-    let mut route = route(model_config());
+    let mut route = journal_route();
     route.steering = Steering::Boundary;
     let first = "α".repeat(8 * 1024);
     let steer = "🦀".repeat(4 * 1024);
@@ -135,31 +124,14 @@ async fn oversized_steered_text_is_recorded_with_a_marked_prefix_and_the_exact_a
     models.release();
     finish_run(held).await;
     assert_eq!(driver.replies(), [accepted]);
-    assert!(matches!(
-        observed.recv().await.expect("surface request").request,
-        BrokerRequest::Capabilities { .. }
-    ));
-    let record = observed.recv().await.expect("bounded record request");
-    let BrokerRequest::RecordDeliveredTurn { turn, .. } = record.request else {
-        panic!("expected delivered turn: {record:?}");
-    };
-    assert!(turn.is_bounded());
-    assert_eq!(turn.assistant().as_str(), accepted);
-    let aggregate = [first.as_str(), &steer, &steer, &steer].join("\n\n");
-    let budget = 64 * 1024 - accepted.len() - "[…]".len();
-    assert!(aggregate.len() > 64 * 1024);
-    assert!(!aggregate.is_char_boundary(budget));
-    let end = aggregate.floor_char_boundary(budget);
-    assert_eq!(turn.user(), format!("{}[…]", &aggregate[..end]));
-    assert!(
-        capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("event", "gateway_memory_record_failed")]
-            )
-            .is_empty()
+    assert_eq!(capability_listings(&mut observed), 1);
+    let saved = only_saved_turn(journal.path(), &route);
+    assert_eq!(
+        saved.matches("[message truncated by the gateway]").count(),
+        4
     );
-    assert!(observed.try_recv().is_err(), "record once, without a retry");
+    assert_eq!(saved.matches("{\"steer\":").count(), 3);
+    assert!(saved.contains(accepted));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -235,6 +207,48 @@ async fn a_photo_steer_is_acknowledged_and_offers_fetch_in_the_retried_turn() {
     );
     assert_eq!(driver.replies(), ["photo received"]);
     assert_eq!(capability_listings(&mut observed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_a_running_turn_takes_is_listed_below_the_one_sent_before_it() {
+    let directory = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = InterruptibleModel::new([answer("both received")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let driver = Arc::new(RecordingDriver::default().with_steer_ack());
+    let mut config = model_config();
+    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut config {
+        *modalities = vec![crate::config::Modality::Image];
+    }
+    let route = persistent_route(config, window());
+    let photo = |name: &str| {
+        let mut photo = burst_photo("");
+        photo.assets = vec![pending(name, "image/png", 12)];
+        photo
+    };
+    let held = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        photo("open.png"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    models.wait_until_entered().await;
+    run_session(
+        runner,
+        route,
+        photo("closed.png"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    finish_run(held).await;
+    assert_eq!(models.requests(), 2);
+    let prompt = models.prompt(1);
+    assert!(
+        prompt.iter().any(|(role, text)| role == "user"
+            && text.contains("[gateway: files in this conversation\n  chat-asset:1 — open.png (image/png, 12 B)\n  chat-asset:2 — closed.png (image/png, 12 B) — attached to this message\n")),
+        "{prompt:?}"
+    );
 }
 
 pub(super) struct HeldReplyDriver {
@@ -334,7 +348,6 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
     let route = persistent_route(model_config(), window());
     let mut first = message("A's input");
     first.receive_span = tracing::info_span!(target: "dekopon_gatewayd::tests", "holder_receipt");
-    first.constituents = vec![first.receive_span.clone()];
     let held = tokio::spawn(
         run_session(
             Arc::clone(&runner),
@@ -347,7 +360,6 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
     models.wait_until_entered().await;
     let mut next = message_from(OTHER, "B's input");
     next.receive_span = tracing::info_span!(target: "dekopon_gatewayd::tests", "followup_receipt");
-    next.constituents = vec![next.receive_span.clone()];
     run_session(
         runner,
         route,
@@ -475,7 +487,7 @@ async fn the_pending_message_past_capacity_gets_busy_with_the_mailbox_cause() {
         )
         .await;
     }
-    assert_eq!(driver.replies(), [BUSY_REPLY]);
+    assert_eq!(driver.replies(), [CAPACITY_REPLY]);
     let events = capture.events();
     let admission = events
         .iter()
@@ -496,7 +508,7 @@ async fn the_pending_message_past_capacity_gets_busy_with_the_mailbox_cause() {
     ));
     models.release();
     finish_run(held).await;
-    assert_eq!(driver.replies(), [BUSY_REPLY, "finished"]);
+    assert_eq!(driver.replies(), [CAPACITY_REPLY, "finished"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -525,7 +537,7 @@ async fn a_user_stop_discards_a_boundary_steer_without_starting_a_followup() {
     .await;
     let stopped = runner.gate.cancel(&cancel(SUBJECT, CancelVia::StopReply));
     assert_eq!(stopped.running, CancelOutcome::Cancelled);
-    assert!(stopped.dropped);
+    assert!(!stopped.dropped.is_empty());
     finish_run(held).await;
     assert_eq!(driver.replies(), [STOPPED_REPLY]);
     assert_eq!(models.requests(), 1);

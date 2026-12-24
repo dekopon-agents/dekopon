@@ -41,6 +41,19 @@ pub enum InferenceError {
     Cancelled,
     #[error("{0}")]
     OverBudget(dekopon_model_token_governor::Refusal),
+    #[error(transparent)]
+    Unsaved(dekopon_model_token_governor::Unsaved),
+}
+
+impl From<dekopon_model_token_governor::NotAdmitted> for InferenceError {
+    fn from(error: dekopon_model_token_governor::NotAdmitted) -> Self {
+        match error {
+            dekopon_model_token_governor::NotAdmitted::OverBudget(refusal) => {
+                Self::OverBudget(refusal)
+            }
+            dekopon_model_token_governor::NotAdmitted::Unsaved(unsaved) => Self::Unsaved(unsaved),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,6 +69,7 @@ pub enum InferenceErrorKind {
     DeadlineExceeded,
     Cancelled,
     OverBudget,
+    Unsaved,
 }
 
 impl InferenceErrorKind {
@@ -72,6 +86,7 @@ impl InferenceErrorKind {
             Self::DeadlineExceeded => "deadline-exceeded",
             Self::Cancelled => "cancelled",
             Self::OverBudget => "over-budget",
+            Self::Unsaved => "budget-unsaved",
         }
     }
 }
@@ -96,6 +111,7 @@ impl InferenceError {
             Self::DeadlineExceeded => InferenceErrorKind::DeadlineExceeded,
             Self::Cancelled => InferenceErrorKind::Cancelled,
             Self::OverBudget(_) => InferenceErrorKind::OverBudget,
+            Self::Unsaved(_) => InferenceErrorKind::Unsaved,
         }
     }
 }
@@ -114,8 +130,6 @@ pub enum RequestError {
     InvalidApiKey(#[source] http::header::InvalidHeaderValue),
     #[error("model credential must not be blank")]
     EmptyCredential,
-    #[error("explicitPrefix requires a leading system message")]
-    CacheAnchor,
     #[error("invalid OpenRouter setting: {0}")]
     OpenRouterSetting(crate::openrouter::settings::SettingsProblem),
     #[error("model deadline exceeds the clock range")]

@@ -50,6 +50,7 @@ pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         follow: false,
         trigger: None,
         wake_on_thumbs_up: false,
+        mail_notices: crate::config::MailNotices::Gateway,
     }
 }
 
