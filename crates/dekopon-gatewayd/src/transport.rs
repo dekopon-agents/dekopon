@@ -3,7 +3,7 @@ use std::{
     fmt,
     ops::Range,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     progress::ProgressText,
-    wake::WakeOrigin,
+    wake::{Owed, WakeOrigin},
 };
 use futures_util::future::BoxFuture;
 use thiserror::Error;
@@ -65,10 +65,31 @@ pub(crate) struct InboundMessage {
     pub liveness: Option<LivenessTarget>,
     pub receive_span: tracing::Span,
     pub received_at: tokio::time::Instant,
-    pub native_group: Option<String>,
-    pub constituents: Vec<tracing::Span>,
+    pub arrival: Option<Arrival>,
     pub earlier: Vec<String>,
+    pub waiting: Option<Box<InboundMessage>>,
     pub tracking: crate::message_status::Tracking,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arrival {
+    sent: SystemTime,
+    pub(crate) took: Duration,
+}
+
+impl Arrival {
+    pub(crate) fn new(sent_since_epoch: Duration, received: tokio::time::Instant) -> Option<Self> {
+        let sent = SystemTime::UNIX_EPOCH.checked_add(sent_since_epoch)?;
+        let received = SystemTime::now().checked_sub(received.elapsed())?;
+        Some(Self {
+            sent,
+            took: received.duration_since(sent).unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.sent.elapsed().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +124,17 @@ impl InboundMessage {
                 == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
     }
 
+    pub(crate) fn opens_slack_thread(&self) -> bool {
+        self.transport_kind == ChatTransportKind::Slack
+            && matches!(&self.message_id, MessageId::Native(id)
+                if self.conversation.thread.as_ref() == Some(id))
+            && match self.conversation.kind {
+                ConversationKind::DirectMessage => true,
+                ConversationKind::Channel => self.addressed == Some(true),
+                ConversationKind::Thread | ConversationKind::GroupDirectMessage => false,
+            }
+    }
+
     pub(crate) fn is_slack_room(&self) -> bool {
         self.is_slack_group_dm() || self.slack_private_follow
     }
@@ -121,6 +153,13 @@ impl InboundMessage {
         self.assets.extend(late.assets);
     }
 
+    pub(crate) fn refusal(&self) -> Option<InputRefusal> {
+        self.input_refusal.or_else(|| {
+            (self.asset_overflow || self.assets.len() > crate::asset::MAX_ASSETS_PER_MESSAGE)
+                .then_some(InputRefusal::TooMuch)
+        })
+    }
+
     pub(crate) fn unheld(&self) {
         self.receive_span
             .record("drop.reason", "late-forward-unheld");
@@ -137,12 +176,25 @@ pub enum MediaRefusal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InputRefusal {
     Unsupported,
+    TooMuch,
 }
 
 impl InputRefusal {
     pub(crate) const fn reason(self) -> &'static str {
         match self {
             Self::Unsupported => "unsupported-message",
+            Self::TooMuch => "input-limit",
+        }
+    }
+
+    pub(crate) const fn reply(self) -> &'static str {
+        match self {
+            Self::Unsupported => {
+                "Please resend as text, a voice note or other audio, a video, a PNG, JPEG, WebP, HEIC or HEIF image, a sticker, a location, a contact card, or a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file."
+            }
+            Self::TooMuch => {
+                "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece."
+            }
         }
     }
 }
@@ -157,20 +209,147 @@ pub(crate) enum MessageId {
         id: WakeId,
         notice: String,
         origin: WakeOrigin,
+        owed: Owed,
+        turn: crate::wake::WakeTurn,
     },
     Job {
         origin: crate::session::JobOrigin,
         receipt: Option<crate::jobs::JobNotice>,
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
+        ended: std::time::SystemTime,
+        withdrawn: dekopon_process::CancelSignal,
+    },
+    Subagent {
+        origin: crate::session::JobOrigin,
+        asker: dekopon_process::SubagentId,
+        agent: dekopon_core::AgentId,
+        asked: std::time::SystemTime,
+        ended: dekopon_process::CancelSignal,
     },
 }
 
+// A moved room's journal is sorted by this id, among Slack's `seconds.micros` ones.
+fn job_room_id(job: dekopon_process::JobId, at: std::time::SystemTime) -> String {
+    let at = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}.{:06}-job-{job}", at.as_secs(), at.subsec_micros())
+}
+
 impl MessageId {
+    pub(crate) fn withdrawn(&self) -> bool {
+        match self {
+            Self::Subagent { ended, .. } => ended.is_cancelled(),
+            Self::Job { withdrawn, .. } => withdrawn.is_cancelled(),
+            Self::Wake { turn, .. } => turn.is_cancelled(),
+            Self::Native(_) | Self::QuestionAnswer(_) | Self::Github(_) | Self::Follow(..) => false,
+        }
+    }
+
+    pub(crate) fn starts_its_turn(&self) -> bool {
+        match self {
+            Self::Wake { turn, .. } => turn.starts(),
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Job { .. }
+            | Self::Subagent { .. } => !self.withdrawn(),
+        }
+    }
+
+    pub(crate) const fn is_from_job(&self) -> bool {
+        match self {
+            Self::Job { .. } | Self::Subagent { .. } => true,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Wake { .. } => false,
+        }
+    }
+
+    pub(crate) fn asked_under(&self) -> Option<(&str, u64)> {
+        use crate::session::JobOrigin;
+        match self {
+            Self::Subagent {
+                origin: JobOrigin::Live { cause, .. },
+                ..
+            } => cause.invitation(),
+            Self::Subagent {
+                origin: JobOrigin::Restored,
+                ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Wake { .. }
+            | Self::Job { .. } => None,
+        }
+    }
+
+    pub(crate) fn room_id(&self) -> Option<String> {
+        match self {
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id.clone()),
+            Self::Subagent { asker, asked, .. } => Some(job_room_id(asker.job(), *asked)),
+            Self::Job { id, ended, .. } => Some(job_room_id(*id, *ended)),
+            Self::Github(_) | Self::Wake { .. } => None,
+        }
+    }
+
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
-            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } | Self::Subagent { .. } => None,
+        }
+    }
+
+    pub(crate) fn reminder(&self) -> Option<&str> {
+        match self {
+            Self::Wake {
+                notice,
+                origin: WakeOrigin::Scheduled,
+                ..
+            } => Some(notice),
+            Self::Wake {
+                origin: WakeOrigin::Repeat | WakeOrigin::Subscription(_) | WakeOrigin::Digest(_),
+                ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
+        }
+    }
+
+    pub(crate) const fn is_reoffered(&self) -> bool {
+        match self {
+            Self::Wake { .. } | Self::Job { .. } => true,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. } => false,
+        }
+    }
+
+    pub(crate) fn owed_post(&self) -> Option<&str> {
+        match self {
+            Self::Wake {
+                owed: Owed::Post(text),
+                ..
+            } => Some(text),
+            Self::Wake {
+                owed: Owed::Turn, ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
         }
     }
 
@@ -181,6 +360,7 @@ impl MessageId {
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
+            | Self::Subagent { .. }
             | Self::Job { .. } => None,
         }
     }
@@ -198,7 +378,7 @@ impl MessageId {
                 origin: WakeOrigin::Scheduled | WakeOrigin::Repeat | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
-            Self::Job { .. } => Trigger::Job,
+            Self::Job { .. } | Self::Subagent { .. } => Trigger::Job,
         }
     }
 }
@@ -212,6 +392,7 @@ impl fmt::Display for MessageId {
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
+            Self::Subagent { asker, .. } => write!(formatter, "job-{asker}-question"),
         }
     }
 }
@@ -317,20 +498,22 @@ pub(crate) enum StopPlace {
     Conversation(Conversation),
     // A chat service's own control names only the key, which that service never gives twice.
     Key(String),
+    DirectMessages {
+        container: Option<String>,
+        id: String,
+    },
 }
 
 impl StopPlace {
-    pub(crate) fn key(&self) -> String {
-        match self {
-            Self::Conversation(conversation) => conversation.key(),
-            Self::Key(key) => key.clone(),
-        }
-    }
-
     pub(crate) fn is(&self, conversation: &Conversation) -> bool {
         match self {
             Self::Conversation(place) => same_conversation(place, conversation),
             Self::Key(key) => *key == conversation.key(),
+            Self::DirectMessages { container, id } => {
+                conversation.kind == ConversationKind::DirectMessage
+                    && *container == conversation.container
+                    && *id == conversation.id
+            }
         }
     }
 }
@@ -350,11 +533,7 @@ pub(crate) fn same_conversation(left: &Conversation, right: &Conversation) -> bo
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
-#[serde(
-    deny_unknown_fields,
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum ThreadClaim {
     Slack {
         team_id: String,
@@ -541,7 +720,6 @@ pub(crate) struct CancelPress {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
-    deny_unknown_fields,
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
@@ -757,6 +935,14 @@ pub(crate) trait ProgressMessage: Send + Sync {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<(), TransportError>;
+    // The last edit of a message that stays.
+    async fn settle(
+        &self,
+        message: &MessageRef,
+        text: &ProgressText,
+    ) -> Result<(), TransportError> {
+        self.edit(message, text, false).await
+    }
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError>;
     async fn finalize(
         &self,

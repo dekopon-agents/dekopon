@@ -4,22 +4,24 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginFailure, LoginRefusal, LoginRequest,
-    SECRET_DENIED, SECRET_UNBOUND, WorkByHost,
+    HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, SECRET_DENIED,
+    SECRET_UNBOUND, UnusableLogin, WorkByHost,
 };
 use dekopon_broker_protocol::pre_execution_denial;
 use dekopon_concurrency::Receiver;
 use dekopon_core::{
     Actor, CapabilityId, InvocationId, ProviderFailureDetail, SecretDrn, SecretSinkKind,
+    SecretUseProposal,
 };
 use dekopon_policy::SecretSelection;
 use tracing::Instrument as _;
 
 use crate::{
     AuditEvent, AuthenticatedContext, Broker, CapabilityDecision, ConstraintSet, CredentialFailure,
-    EvaluatedDecision, InvocationRequest, Refusal, SecretUseBinding, actor_id,
+    EvaluatedDecision, LoginFailure, Refusal, SecretUseBinding, actor_id, broker_stopping,
     credentials::{CommandLogin, SelectedSecret},
     decision_authority, denial_reason, determined_refusal, emit_audit_event, joined, mark_fault,
+    warn_unusable_secret,
 };
 
 const NEEDS_NAME: &str = "name a login with --secret";
@@ -43,6 +45,16 @@ fn missing_login(
         ))),
         secrets: listed.iter().cloned().collect(),
         ..determined_refusal(SECRET_UNBOUND, policy_ids)
+    }
+}
+
+fn naming(refusal: Refusal, secret_use: Option<&SecretUseProposal>) -> Refusal {
+    match secret_use {
+        Some(proposal) if refusal.secrets.is_empty() => Refusal {
+            secrets: vec![proposal.secret().clone()],
+            ..refusal
+        },
+        Some(_) | None => refusal,
     }
 }
 
@@ -138,7 +150,7 @@ impl LoginDesk<'_> {
                 %error,
                 "broker.work.undeclared"
             );
-            LoginRefusal::Failed(LoginFailure {
+            LoginRefusal::Failed(UnusableLogin {
                 code: "work-undeclared",
                 detail: None,
             })
@@ -229,27 +241,24 @@ fn login_span(actor: &Actor, capability: &CapabilityId, host: &str, secret: &str
 pub(crate) fn credential_failure(
     error: CredentialFailure,
     invocation: &InvocationId,
-) -> LoginFailure {
+) -> UnusableLogin {
     let (code, detail) = match error {
-        CredentialFailure::Resolution(source) => {
+        CredentialFailure::Resolution { secret, source } => {
             dekopon_core::warn_event!(
                 event: "broker_secret_resolution_failed",
                 class: source.category,
                 error: &source,
+                secret = %secret,
                 invocation = %invocation
             );
-            ("secret-resolution", None)
+            ("secret-resolution", Some(source.failure.detail()))
         }
         CredentialFailure::Binding => ("secret-authorization", None),
+        CredentialFailure::Stopping => ("broker-stopping", Some(broker_stopping())),
         CredentialFailure::Preconditions(detail) => ("vm-precondition-failed", Some(detail)),
-        CredentialFailure::Material(source) => {
-            dekopon_core::warn_event!(
-                event: "broker_secret_credential_failed",
-                class: "invalid-material",
-                error: &source,
-                invocation = %invocation
-            );
-            ("secret-credential", None)
+        CredentialFailure::Material { secret, source } => {
+            warn_unusable_secret(&secret, &source, invocation);
+            ("secret-credential", Some(LoginFailure::Permanent.detail()))
         }
         CredentialFailure::Egress(source) => {
             dekopon_core::warn_event!(
@@ -259,48 +268,120 @@ pub(crate) fn credential_failure(
                 invocation = %invocation,
                 profile = source.profile().map(SecretDrn::as_str)
             );
-            (
-                source.category(),
-                Some(ProviderFailureDetail::new(
-                    source.category(),
-                    &source.to_string(),
-                )),
-            )
+            let detail = if source.profile().is_some() {
+                LoginFailure::Permanent.detail()
+            } else {
+                ProviderFailureDetail::new(source.category(), &source.to_string())
+            };
+            (source.category(), Some(detail))
         }
     };
-    LoginFailure { code, detail }
+    UnusableLogin { code, detail }
 }
 
 impl Broker {
+    pub(crate) fn command_login(
+        &self,
+        actor: &Actor,
+        capability: &CapabilityId,
+        secret_use: &mut Option<SecretUseProposal>,
+    ) -> CommandLogin<'_> {
+        if secret_use.is_some() {
+            return CommandLogin::Named;
+        }
+        let login = self.unnamed_login(actor, capability);
+        if let CommandLogin::One { binding, .. } = &login {
+            *secret_use = binding.proposal();
+        }
+        login
+    }
+
+    pub fn check_login(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        mut secret_use: Option<SecretUseProposal>,
+        decision: &mut CapabilityDecision,
+    ) -> Result<(), Refusal> {
+        let login = self.command_login(context.actor(), capability, &mut secret_use);
+        match &login {
+            CommandLogin::ByHost { bindings, .. } => {
+                self.one_open_login(context, capability, bindings, decision)
+            }
+            CommandLogin::Named
+            | CommandLogin::Anonymous
+            | CommandLogin::One { .. }
+            | CommandLogin::Unbound(_)
+            | CommandLogin::NeedsName(_) => self
+                .bind_login(context, capability, secret_use.as_ref(), &login, decision)
+                .map_err(|refusal| naming(refusal, secret_use.as_ref())),
+        }
+    }
+
+    fn one_open_login(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        bindings: &[&SecretUseBinding],
+        decision: &CapabilityDecision,
+    ) -> Result<(), Refusal> {
+        let mut policy_ids = decision.policy_ids.clone();
+        for binding in bindings {
+            let evaluated = self.authorize_secret_sink(
+                context,
+                capability,
+                &decision.set,
+                (&binding.secret, binding.sink),
+                SecretSelection::Default,
+            );
+            if evaluated.allowed {
+                return Ok(());
+            }
+            policy_ids.extend(evaluated.policy.determining_policy_ids);
+        }
+        policy_ids.sort();
+        policy_ids.dedup();
+        Err(Refusal {
+            detail: Some(Box::new(told(
+                SECRET_DENIED,
+                capability,
+                LOGIN_CLOSED.to_owned(),
+            ))),
+            secrets: bindings
+                .iter()
+                .map(|binding| binding.secret.clone())
+                .collect(),
+            ..determined_refusal(SECRET_DENIED, policy_ids)
+        })
+    }
+
     pub(crate) fn bind_login(
         &self,
         context: &AuthenticatedContext,
-        request: &InvocationRequest,
+        capability: &CapabilityId,
+        secret_use: Option<&SecretUseProposal>,
         login: &CommandLogin<'_>,
         decision: &mut CapabilityDecision,
     ) -> Result<(), Refusal> {
         match login {
             CommandLogin::Unbound(listed) => Err(missing_login(
                 LOGIN_UNBOUND,
-                &request.capability,
+                capability,
                 listed,
                 decision.policy_ids.clone(),
             )),
             CommandLogin::NeedsName(listed) => Err(missing_login(
                 NEEDS_NAME,
-                &request.capability,
+                capability,
                 listed,
                 decision.policy_ids.clone(),
             )),
             CommandLogin::Named
             | CommandLogin::Anonymous
             | CommandLogin::One { .. }
-            | CommandLogin::ByHost { .. } => self.bind_secret_use(
-                context,
-                &request.capability,
-                decision,
-                request.secret_use.as_ref(),
-            ),
+            | CommandLogin::ByHost { .. } => {
+                self.bind_secret_use(context, capability, decision, secret_use)
+            }
         }
     }
 

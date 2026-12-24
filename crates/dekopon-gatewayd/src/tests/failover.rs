@@ -3,7 +3,9 @@ use crate::{
     routes::BoundRoute,
     session::{self, ConfiguredModels},
 };
+use dekopon_test_support::CaptureLayer;
 use tokio::time::advance;
+use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 fn settings(base: &str) -> Value {
     let mut config = document(Path::new("/tmp"));
@@ -277,10 +279,190 @@ async fn failover_retries_only_unframed_truncation_before_output() {
     }
 }
 
+fn answer_events(text: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{"content":text}}]})
+    )
+}
+
+fn dropped_after(sent: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sent}",
+        sent.len() + 1
+    )
+    .into_bytes()
+}
+
+fn streamed_done() -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}data: {}\n\ndata: [DONE]\n\n",
+        answer_events("done"),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]})
+    )
+    .into_bytes()
+}
+
+fn streaming_settings(base: &str) -> Value {
+    let mut config = settings(base);
+    config["models"][0]["stream"] = json!(true);
+    config
+}
+
 #[tokio::test(start_paused = true)]
-async fn failover_never_replays_a_partial_answer() {
-    let response = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
-    assert_stream_failover(response.to_vec(), 1, 0, FAILURE_REPLY).await;
+async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
+    let streaming = || RecordingDriver::default().with_stream(2_000, Duration::from_millis(10));
+    for (driver, stream, calls, partial) in [
+        (
+            RecordingDriver::default(),
+            true,
+            &["first", "first", "first", "second"][..],
+            Some("true"),
+        ),
+        (
+            streaming(),
+            false,
+            &["first", "first", "first", "second"],
+            Some("true"),
+        ),
+        (streaming(), true, &["first"], None),
+    ] {
+        let models = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&models);
+        let base = serve_http(move |_, _, body| {
+            let model = serde_json::from_str::<Value>(body).unwrap()["model"].clone();
+            observed.lock().push(model.clone());
+            if model == "first" {
+                dropped_after(&answer_events("partial"))
+            } else {
+                done()
+            }
+        });
+        let mut route = chain(streaming_settings(&base));
+        route.indicators.insert(
+            ConversationKind::DirectMessage,
+            Arc::new(ResolvedLiveness {
+                settings: LivenessSettings {
+                    mode: LivenessMode::Native,
+                    stream,
+                    ..LivenessSettings::default()
+                },
+                ..ResolvedLiveness::default()
+            }),
+        );
+        let mut inbound = message("question");
+        inbound.liveness = Some(LivenessTarget::Discord {
+            channel_id: "200000000000000001".into(),
+            message_id: "300000000000000002".into(),
+            conversation_id: inbound.conversation.key(),
+        });
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+        let driver = Arc::new(driver);
+        let capture = CaptureLayer::workspace();
+        let subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        turn(
+            &runner,
+            &route,
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        drop(subscriber);
+        assert_eq!(*models.lock(), calls);
+        let switches = capture.events_where(
+            "dekopon_gatewayd::session::failover",
+            &[("event", "gateway_model_failover")],
+        );
+        assert_eq!(
+            switches
+                .iter()
+                .map(|event| event.field("output.partial"))
+                .collect::<Vec<_>>(),
+            partial.map(Some).into_iter().collect::<Vec<_>>()
+        );
+        if partial.is_some() {
+            assert_eq!(driver.replies(), ["done"]);
+            assert!(!driver.rendered().concat().contains("partial"));
+        } else {
+            assert!(
+                driver
+                    .rendered()
+                    .concat()
+                    .contains(session::MODEL_PROVIDER_REPLY)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_lost_out_of_sight_is_posted_once_from_the_second_try_and_the_half_forgotten() {
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let observed = Arc::clone(&requests);
+    let base = serve_http(move |_, _, body| {
+        let mut requests = observed.lock();
+        requests.push(serde_json::from_str(body).unwrap());
+        if requests.len() == 1 {
+            dropped_after(&answer_events(&"half ".repeat(100)))
+        } else {
+            streamed_done()
+        }
+    });
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+    let route = chain(streaming_settings(&base));
+    let driver = Arc::new(RecordingDriver::default());
+    for text in ["question", "next question"] {
+        turn(
+            &runner,
+            &route,
+            message(text),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["done"; 2]);
+    let requests = requests.lock();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0], requests[1]);
+    let remembered = requests[2]["messages"].to_string();
+    assert!(remembered.contains("done"), "{remembered}");
+    assert!(!remembered.contains("half half"), "{remembered}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_the_second_try_at_a_lost_answer_ends_the_turn() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observed, stopping) = (Arc::clone(&calls), Arc::clone(&runner));
+    let base = serve_http(move |_, _, _| {
+        if observed.fetch_add(1, Ordering::Relaxed) == 1 {
+            assert_eq!(
+                stopping
+                    .gate
+                    .cancel(&cancel(SUBJECT, CancelVia::NativeStop))
+                    .running,
+                CancelOutcome::Cancelled
+            );
+        }
+        dropped_after(&answer_events("partial"))
+    });
+    let driver = Arc::new(RecordingDriver::default());
+    turn(
+        &runner,
+        &chain(streaming_settings(&base)),
+        message("question"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(driver.replies(), [session::STOPPED_REPLY]);
 }
 
 async fn assert_stream_failover(response: Vec<u8>, attempts: usize, switches: usize, reply: &str) {
@@ -529,8 +711,9 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
                         .inbound(
                             dekopon_agent::wake::WakeId(1),
                             "reminder".into(),
-                            "scheduled".into(),
+                            ("scheduled".into(), crate::wake::Owed::Turn),
                             crate::wake::WakeOrigin::Scheduled,
+                            crate::wake::WakeTurn::default(),
                         ),
                 ),
                 _ => None,

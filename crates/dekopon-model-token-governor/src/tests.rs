@@ -542,6 +542,26 @@ fn used(metering: &Metering) -> u64 {
 }
 
 #[test]
+fn a_call_past_the_limit_is_charged_and_leaves_the_next_one_refused() {
+    let (metering, _) = metering(100);
+    assert!(metering.admit(call("astra"), estimate(95)).is_err());
+    let admission = metering.admit_past_limit(call("astra"), estimate(95));
+    assert_eq!(
+        metering
+            .admit(call("astra"), estimate(1))
+            .err()
+            .unwrap()
+            .remaining,
+        -5
+    );
+    admission.settle(Outcome::Succeeded);
+    assert_eq!(used(&metering), 95);
+    assert!(metering.admit(call("astra"), estimate(1)).is_err());
+    drop(metering.admit_past_limit(call("uncovered"), estimate(95)));
+    assert_eq!(used(&metering), 95);
+}
+
+#[test]
 fn a_settled_call_charges_once_and_emits_one_record() {
     let (records, _guard) = capture();
     let (metering, _) = metering(1_000);

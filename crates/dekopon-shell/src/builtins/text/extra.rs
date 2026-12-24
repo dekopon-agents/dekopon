@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use clap::{Arg, ArgAction, Command};
 
 use crate::{
-    builtins::{CommandFailure, parse_flags},
+    builtins::{CommandFailure, files, named_files, parse_flags},
     limits::Budget,
 };
 
@@ -20,15 +20,12 @@ pub(crate) fn run_parsed(
     mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<ExitCode, CommandFailure> {
     let count_chunks = match &operation {
-        Operation::Wc { .. } => true,
+        Operation::Wc(_) => true,
         Operation::Cut { .. } | Operation::Uniq { .. } | Operation::Sort { .. } => false,
     };
     let mut state = State::new(operation);
     if count_chunks {
-        while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
-            budget.charge_step()?;
-            state.count_chunk(&chunk)?;
-        }
+        state.count(reader, budget)?;
     } else {
         let mut pending = Vec::new();
         let mut pending_charge = None;
@@ -66,16 +63,66 @@ pub(crate) enum Operation {
         duplicates: bool,
         unique: bool,
     },
-    Wc {
-        lines: bool,
-        words: bool,
-        bytes: bool,
-    },
+    Wc(WcColumns),
     Sort {
         reverse: bool,
         numeric: bool,
         unique: bool,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WcColumns {
+    lines: bool,
+    words: bool,
+    bytes: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WcCounts {
+    lines: usize,
+    words: usize,
+    bytes: usize,
+}
+
+impl WcColumns {
+    fn chosen(self, counts: WcCounts) -> Vec<usize> {
+        [
+            (self.lines, counts.lines),
+            (self.words, counts.words),
+            (self.bytes, counts.bytes),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, count)| enabled.then_some(count))
+        .collect()
+    }
+
+    pub(crate) fn row(self, counts: WcCounts, name: Option<&str>) -> String {
+        let chosen = match self.chosen(counts) {
+            none if none.is_empty() => vec![counts.lines, counts.words, counts.bytes],
+            chosen => chosen,
+        };
+        let mut row: Vec<String> = chosen.iter().map(ToString::to_string).collect();
+        row.extend(name.map(str::to_owned));
+        row.join(" ") + "\n"
+    }
+}
+
+pub(crate) fn wc_row(
+    columns: WcColumns,
+    (name, total): (&str, &mut WcCounts),
+    reader: &mut PipeReader<StageObservation>,
+    budget: &mut Budget,
+    emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+) -> Result<(), CommandFailure> {
+    let mut state = State::new(Operation::Wc(columns));
+    state.count(reader, budget)?;
+    let counts = state.counts()?;
+    super::sed::emit_chunks(columns.row(counts, Some(name)).as_bytes(), budget, emit)?;
+    total.lines = total.lines.saturating_add(counts.lines);
+    total.words = total.words.saturating_add(counts.words);
+    total.bytes = total.bytes.saturating_add(counts.bytes);
+    Ok(())
 }
 
 pub(crate) enum CutMode {
@@ -158,8 +205,9 @@ pub(crate) fn uniq(args: &[String]) -> Result<(Operation, Option<String>), Comma
     };
     Ok((operation, matches.get_one::<String>("input").cloned()))
 }
-pub(crate) fn wc(args: &[String]) -> Result<(Operation, Option<String>), CommandFailure> {
-    let matches = flags(
+pub(crate) fn wc(args: &[String]) -> Result<(WcColumns, Vec<String>), CommandFailure> {
+    let matches = flags_over(
+        files(),
         crate::builtins::Builtin::Wc,
         args,
         &[
@@ -169,12 +217,12 @@ pub(crate) fn wc(args: &[String]) -> Result<(Operation, Option<String>), Command
         ],
     )?;
     let flag = |id| matches.get_flag(id);
-    let operation = Operation::Wc {
+    let columns = WcColumns {
         lines: flag("lines"),
         words: flag("words"),
         bytes: flag("bytes"),
     };
-    Ok((operation, matches.get_one::<String>("input").cloned()))
+    Ok((columns, named_files(&matches)))
 }
 pub(crate) fn sort(args: &[String]) -> Result<(Operation, Option<String>), CommandFailure> {
     let matches = flags(
@@ -199,6 +247,14 @@ fn flags(
     args: &[String],
     options: &[(&'static str, char, &'static str, bool)],
 ) -> Result<clap::ArgMatches, CommandFailure> {
+    flags_over(Arg::new("input"), command, args, options)
+}
+fn flags_over(
+    operands: Arg,
+    command: crate::builtins::Builtin,
+    args: &[String],
+    options: &[(&'static str, char, &'static str, bool)],
+) -> Result<clap::ArgMatches, CommandFailure> {
     let mut grammar = Command::new(command.name());
     for &(id, short, long, value) in options {
         let mut arg = Arg::new(id).short(short).long(long);
@@ -209,12 +265,7 @@ fn flags(
         };
         grammar = grammar.arg(arg);
     }
-    parse_flags(
-        grammar.arg(Arg::new("input")),
-        args,
-        command.name(),
-        command.help(),
-    )
+    parse_flags(grammar.arg(operands), args, command.name(), command.help())
 }
 
 type SortedLine = (Vec<u8>, RetainedBytes);
@@ -230,7 +281,6 @@ struct State {
     bytes: usize,
     in_word: bool,
     utf8: Vec<u8>,
-    ended: bool,
 }
 
 impl State {
@@ -246,8 +296,32 @@ impl State {
             bytes: 0,
             in_word: false,
             utf8: Vec::new(),
-            ended: true,
         }
+    }
+
+    fn count(
+        &mut self,
+        reader: &mut PipeReader<StageObservation>,
+        budget: &mut Budget,
+    ) -> Result<(), CommandFailure> {
+        while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
+            budget.charge_step()?;
+            self.count_chunk(&chunk)?;
+        }
+        Ok(())
+    }
+
+    fn counts(&self) -> Result<WcCounts, CommandFailure> {
+        if !self.utf8.is_empty() {
+            return Err(CommandFailure::failed(
+                "standard input is not valid UTF-8 text",
+            ));
+        }
+        Ok(WcCounts {
+            lines: self.lines,
+            words: self.words,
+            bytes: self.bytes,
+        })
     }
 
     fn count_chunk(&mut self, chunk: &[u8]) -> Result<(), CommandFailure> {
@@ -255,18 +329,19 @@ impl State {
         self.lines = self
             .lines
             .saturating_add(chunk.iter().filter(|byte| **byte == b'\n').count());
-        self.ended = chunk.ends_with(b"\n");
         if matches!(
             self.operation,
-            Operation::Wc {
-                words: false,
-                lines: true,
-                ..
-            } | Operation::Wc {
-                words: false,
-                bytes: true,
-                ..
-            }
+            Operation::Wc(
+                WcColumns {
+                    words: false,
+                    lines: true,
+                    ..
+                } | WcColumns {
+                    words: false,
+                    bytes: true,
+                    ..
+                }
+            )
         ) {
             return Ok(());
         }
@@ -310,14 +385,8 @@ impl State {
         )?;
         match &self.operation {
             Operation::Cut { delimiter, mode } => {
-                if !emit_cut(line, *delimiter, mode, budget, emit)? {
-                    return Ok(false);
-                }
-                if bytes.ends_with(b"\n") {
-                    super::sed::emit_chunks(b"\n", budget, emit)
-                } else {
-                    Ok(true)
-                }
+                Ok(emit_cut(line, *delimiter, mode, budget, emit)?
+                    && super::sed::emit_chunks(b"\n", budget, emit)?)
             }
             Operation::Uniq { .. } => {
                 if self.run > 0
@@ -335,12 +404,11 @@ impl State {
                 Ok(true)
             }
             Operation::Sort { .. } => {
-                self.ended = bytes.ends_with(b"\n");
                 let charge = budget.charge_entry::<SortedLine>(Some(charge), 0)?;
                 self.sorted.push((bytes, charge));
                 Ok(true)
             }
-            Operation::Wc { .. } => unreachable!(),
+            Operation::Wc(_) => unreachable!(),
         }
     }
 
@@ -367,6 +435,9 @@ impl State {
                 return Ok(false);
             }
             if !super::sed::emit_chunks(&self.previous, budget, emit)? {
+                return Ok(false);
+            }
+            if !self.previous.ends_with(b"\n") && !super::sed::emit_chunks(b"\n", budget, emit)? {
                 return Ok(false);
             }
         }
@@ -421,47 +492,17 @@ impl State {
                     {
                         continue;
                     }
-                    if last.is_some() && !super::sed::emit_chunks(b"\n", budget, emit)? {
-                        return Ok(());
-                    }
-                    if !super::sed::emit_chunks(line, budget, emit)? {
+                    if !super::sed::emit_chunks(line, budget, emit)?
+                        || !super::sed::emit_chunks(b"\n", budget, emit)?
+                    {
                         return Ok(());
                     }
                     last = Some(line);
                 }
-                if last.is_some() && self.ended {
-                    super::sed::emit_chunks(b"\n", budget, emit)?;
-                }
             }
-            Operation::Wc {
-                lines,
-                words,
-                bytes,
-            } => {
-                if !self.utf8.is_empty() {
-                    return Err(CommandFailure::failed(
-                        "standard input is not valid UTF-8 text",
-                    ));
-                }
-                let line_count = self.lines + usize::from(self.bytes > 0 && !self.ended);
-                let selected = [
-                    (lines, line_count),
-                    (words, self.words),
-                    (bytes, self.bytes),
-                ];
-                let chosen: Vec<_> = selected
-                    .iter()
-                    .filter(|(enabled, _)| *enabled)
-                    .map(|(_, count)| *count)
-                    .collect();
-                let result = match chosen.as_slice() {
-                    [] => {
-                        serde_json::json!({"lines": line_count, "words": self.words, "bytes": self.bytes})
-                    }
-                    [one] => serde_json::json!(one),
-                    _ => serde_json::json!(chosen),
-                };
-                super::sed::emit_chunks(format!("{result}\n").as_bytes(), budget, emit)?;
+            Operation::Wc(columns) => {
+                let row = columns.row(self.counts()?, None);
+                super::sed::emit_chunks(row.as_bytes(), budget, emit)?;
             }
             Operation::Cut { .. } => {}
         }

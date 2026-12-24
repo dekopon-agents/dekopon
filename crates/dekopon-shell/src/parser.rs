@@ -1535,7 +1535,7 @@ mod tests {
                 Word {
                     parts: vec![WordPart::Parameter(crate::ast::Parameter::Named {
                         name: "x".to_owned(),
-                        indices: vec![],
+                        index: None,
                         length: false,
                         modifier: crate::ast::Modifier::Default {
                             colon: true,
@@ -1559,7 +1559,7 @@ mod tests {
                     parts: vec![WordPart::DoubleQuoted(vec![WordPart::Parameter(
                         crate::ast::Parameter::Named {
                             name: "x".to_owned(),
-                            indices: vec![],
+                            index: None,
                             length: false,
                             modifier: crate::ast::Modifier::Default {
                                 colon: true,
@@ -1920,7 +1920,7 @@ mod tests {
             .as_ref()
             .and_then(crate::ast::HereDocument::body)
             .expect("a here-document");
-        assert_eq!(body.as_literal(), Some("{\"a\": 1}"));
+        assert_eq!(body.as_literal(), Some("{\"a\": 1}\n"));
     }
 
     #[test]

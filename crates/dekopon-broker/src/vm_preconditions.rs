@@ -9,7 +9,7 @@ use dekopon_broker_host::{
 };
 use dekopon_capability::{HttpPathRule, SecretUseGrant};
 use dekopon_core::{
-    CapabilityId, ProviderFailureDetail, SecretBytes, SecretSinkKind, VmPrecondition,
+    CapabilityId, InvocationId, ProviderFailureDetail, SecretBytes, SecretSinkKind, VmPrecondition,
     base64::{Engine as _, URL_SAFE_NO_PAD},
 };
 use serde::Serialize;
@@ -17,8 +17,8 @@ use thiserror::Error;
 use tracing::Instrument as _;
 
 use crate::{
-    Broker, CredentialFailure, SecretResolutionError, SecretUseBinding,
-    credentials::same_destination,
+    Broker, CredentialFailure, LoginFailure, SecretResolutionError, SecretUseBinding,
+    credentials::same_destination, warn_unusable_secret,
 };
 
 const PREFIX: &str = "v1.";
@@ -68,13 +68,13 @@ enum RunnerFailure {
     Denied,
     #[error("{} (retryable=false)", LOGIN_CLOSED)]
     Closed,
-    #[error("{0}. Check the runner secret source before retrying")]
+    #[error("{}", .0.failure)]
     Resolution(#[from] SecretResolutionError),
     #[error("use a runner bearer (retryable=false)")]
     WrongSource,
     #[error("could not check VM login expiry: {0} (retryable=true)")]
     Clock(std::time::SystemTimeError),
-    #[error("{0} (retryable=false)")]
+    #[error("{}", LoginFailure::Permanent)]
     Invalid(#[from] HttpConfigurationError),
 }
 
@@ -210,17 +210,20 @@ struct Entry<'a> {
 impl Broker {
     async fn runner_bearer(
         &self,
+        invocation: &InvocationId,
         bearer: &SecretUseGrant,
     ) -> Result<BoundCredential, RunnerFailure> {
         let runner = self.secrets.resolver.resolve(&bearer.secret).await?;
         if runner.control.is_some() || runner.chatgpt_account.is_some() {
             return Err(RunnerFailure::WrongSource);
         }
-        Ok(BoundCredential::secret_bearer(runner.bytes, bearer)?)
+        Ok(BoundCredential::secret_bearer(runner.bytes, bearer)
+            .inspect_err(|error| warn_unusable_secret(&bearer.secret, error, invocation))?)
     }
 
     pub(super) async fn resolve_preconditions(
         &self,
+        invocation: &InvocationId,
         capability: &CapabilityId,
         bearer: &SecretUseGrant,
         slots: &[VmPrecondition],
@@ -311,7 +314,7 @@ impl Broker {
                 ),
             );
         }
-        let runner = match self.runner_bearer(bearer).await {
+        let runner = match self.runner_bearer(invocation, bearer).await {
             Ok(runner) => Some(runner),
             Err(error) => {
                 failures.runner = Some(error);
@@ -341,11 +344,12 @@ impl Broker {
         json.push(b']');
         let mut header = PREFIX.to_owned();
         URL_SAFE_NO_PAD.encode_string(&json, &mut header);
-        Ok(runner
+        runner
             .ok_or(CredentialFailure::Binding)?
             .with_vm_preconditions(
                 SecretBytes::new(header.into_bytes()),
                 logins.into_values().collect(),
-            )?)
+            )
+            .map_err(|source| CredentialFailure::material(&bearer.secret, source))
     }
 }

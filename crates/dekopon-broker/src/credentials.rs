@@ -258,6 +258,8 @@ pub struct BoundCapability {
     pub effect: EffectKind,
     pub sink: SecretSinkKind,
     pub hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -306,7 +308,11 @@ impl CredentialRow {
                     formatter.write_str("\twrite")?;
                 }
             }
-            write!(formatter, "\t{} on {}", bound.sink, bound.hosts.join(", "))?;
+            write!(formatter, "\t{}", bound.sink)?;
+            if let Some(header) = &bound.header {
+                write!(formatter, " {header}")?;
+            }
+            write!(formatter, " on {}", bound.hosts.join(", "))?;
         }
         for capability in &self.egress_profiles {
             write!(formatter, "\n{indent}egress profile\t{capability}")?;
@@ -458,6 +464,7 @@ impl SecretCatalog {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
+                    | SecretSinkKind::HttpHeader
                     | SecretSinkKind::Nothing => true,
                     SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
                 }
@@ -852,19 +859,24 @@ impl Broker {
             .iter()
             .filter(|binding| &binding.secret == secret)
             .flat_map(|binding| {
-                binding
-                    .capabilities
-                    .iter()
-                    .map(move |capability| (capability, binding.sink, &binding.allowed_hosts))
+                binding.capabilities.iter().map(move |capability| {
+                    (
+                        capability,
+                        binding.sink,
+                        &binding.allowed_hosts,
+                        binding.header.as_ref(),
+                    )
+                })
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter_map(|(capability, sink, hosts)| {
+            .filter_map(|(capability, sink, hosts, header)| {
                 Some(BoundCapability {
                     capability: capability.clone(),
                     effect: self.constraints.get(capability)?.effect,
                     sink,
                     hosts: hosts.clone(),
+                    header: header.cloned(),
                 })
             })
             .collect();

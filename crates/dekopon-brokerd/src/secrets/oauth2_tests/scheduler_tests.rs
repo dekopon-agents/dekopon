@@ -5,6 +5,70 @@ use crate::{ShutdownDeadline, refresh_scheduler, secrets::ScheduledCatalog};
 
 mod integrate_tests;
 
+#[tokio::test]
+async fn a_check_passes_only_a_login_its_next_use_could_mint() {
+    let dir = tempfile::tempdir().unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    let private = |name: &str, contents: String| {
+        let path = dir.path().join(name);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    let spent = "spent-seed-private-sentinel";
+    let digest = super::super::hex_sha256(spent.as_bytes());
+    let sealed = private(
+        "sealed.json",
+        json!({"version":2,"state":"sealed","since":10,"cause":"reauthorization-required","adoptedSeedSha256":digest})
+            .to_string(),
+    );
+    let live = dir.path().join("live.json");
+    write_record(&live, 1);
+    let malformed = private("malformed.json", "{}".to_owned());
+    let absent = dir.path().join("absent.json");
+    let spent = private("spent.seed", spent.to_owned());
+    let fresh = private("fresh.seed", "fresh-seed-private-sentinel".to_owned());
+    for (record, seed, reason) in [
+        (&live, None, None),
+        (&sealed, Some(&fresh), None),
+        (&absent, Some(&fresh), None),
+        (
+            &sealed,
+            Some(&spent),
+            Some("source requires reauthorization"),
+        ),
+        (&sealed, None, Some("source requires reauthorization")),
+        (&malformed, None, Some("source response is malformed")),
+        (
+            &absent,
+            None,
+            Some("neither the record nor a seed file exists"),
+        ),
+        (
+            &absent,
+            Some(&absent),
+            Some("neither the record nor a seed file exists"),
+        ),
+    ] {
+        let mut value = source_value(record, "https://login.example.test/token");
+        if let Some(seed) = seed {
+            value["seedPath"] = json!(seed);
+        }
+        let source = serde_json::from_value(value).unwrap();
+        let checked = super::super::check_material(drn("one"), source, uid)
+            .await
+            .map_err(|error| error.to_string());
+        assert_eq!(
+            checked,
+            reason.map_or(Ok(()), |reason| Err(format!(
+                "{} recordPath {}: {reason}",
+                drn("one"),
+                record.display()
+            )))
+        );
+    }
+}
+
 #[test]
 fn boot_inspection_reports_each_sealed_drn_and_malformed_record_without_values() {
     let dir = tempfile::tempdir().unwrap();
@@ -23,6 +87,7 @@ fn boot_inspection_reports_each_sealed_drn_and_malformed_record_without_values()
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             super::super::oauth2::inspect_boot(
                 &path,
+                None,
                 rustix::process::geteuid().as_raw(),
                 &drn(name),
             );
@@ -32,6 +97,7 @@ fn boot_inspection_reports_each_sealed_drn_and_malformed_record_without_values()
         fs::set_permissions(&malformed, fs::Permissions::from_mode(0o600)).unwrap();
         super::super::oauth2::inspect_boot(
             &malformed,
+            None,
             rustix::process::geteuid().as_raw(),
             &drn("malformed"),
         );
@@ -159,8 +225,8 @@ async fn scheduled_and_authorized_use_share_the_record_lock() {
     let now: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 22 * 3600);
     let key = drn("one");
     let due = scheduled.refresh(&key, Arc::clone(&now));
-    let use_attempt =
-        super::super::oauth2::resolve_with_clock(super::super::oauth2::RefreshInputs {
+    let use_attempt = super::super::oauth2::resolve_with_clock(
+        super::super::oauth2::RefreshInputs {
             credential: Some(drn("one")),
             path: path.clone(),
             seed_path: None,
@@ -171,7 +237,9 @@ async fn scheduled_and_authorized_use_share_the_record_lock() {
             client: reqwest::Client::new(),
             clock: now,
             scheduled: false,
-        });
+        },
+        None,
+    );
     let (scheduled_result, use_result) = tokio::join!(due, use_attempt);
     assert!(scheduled_result.is_ok());
     assert_eq!(use_result.unwrap(), NEW_ACCESS.as_bytes());
@@ -491,21 +559,24 @@ async fn idle_scheduler_rotates_without_provider_traffic_and_stops_with_server()
     let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(record["lastRefresh"], 66 * 3600);
     assert_eq!(record["expiresAt"], 90 * 3600);
-    let access = super::super::oauth2::resolve_with_clock(super::super::oauth2::RefreshInputs {
-        credential: Some(drn("one")),
-        path: path.clone(),
-        seed_path: None,
-        endpoint: api.endpoint.clone(),
-        client_id: "public-client-id".to_owned(),
-        timeout: Duration::from_secs(5),
-        uid: rustix::process::geteuid().as_raw(),
-        client: reqwest::Client::new(),
-        clock: Arc::new({
-            let now = Arc::clone(&now);
-            move || now.load(Ordering::SeqCst)
-        }),
-        scheduled: false,
-    })
+    let access = super::super::oauth2::resolve_with_clock(
+        super::super::oauth2::RefreshInputs {
+            credential: Some(drn("one")),
+            path: path.clone(),
+            seed_path: None,
+            endpoint: api.endpoint.clone(),
+            client_id: "public-client-id".to_owned(),
+            timeout: Duration::from_secs(5),
+            uid: rustix::process::geteuid().as_raw(),
+            client: reqwest::Client::new(),
+            clock: Arc::new({
+                let now = Arc::clone(&now);
+                move || now.load(Ordering::SeqCst)
+            }),
+            scheduled: false,
+        },
+        None,
+    )
     .await
     .unwrap();
     assert_eq!(access, b"access-3");

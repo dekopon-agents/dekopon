@@ -41,15 +41,10 @@ spec:
     metadata:
       annotations:
         {{- /*
-          Projected broker content is reloaded by gateway reconciliation, so a checksum would
-          bypass live reload. With the gateway disabled nothing drives that reconciliation, and
-          an inline source changes only through a pod roll.
+          Each daemon reloads its own projected content, so a checksum would bypass live reload.
           Neither ChatGPT seed contributes a checksum because the Secret goes stale at the first
           refresh. Reseed values change the init arguments and roll the pod themselves.
         */}}
-        {{- if and (not .Values.gateway.enabled) (include "dekopon.hasInlineConfig" .) }}
-        checksum/config: {{ include (print $.Template.BasePath "/secret-config.yaml") . | sha256sum }}
-        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

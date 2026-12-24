@@ -165,35 +165,48 @@ async fn append_failure_preserves_the_delivered_reply_without_a_journal_record()
     assert_eq!(failed[0].field("error.type"), Some("io"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn post_commit_maintenance_failure_does_not_report_an_append_failure() {
+    use tracing::instrument::WithSubscriber as _;
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let journal_dir = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let model = ModelScript::new([answer("delivered")]);
-    let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal_dir.path());
-    runner
-        .assets
+    let asset_dir = temporary();
+    let model = BlockedModel::new("delivered");
+    let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal_dir.path());
+    let store = Arc::new(asset_store().with_storage(asset_dir.path()).unwrap());
+    store
         .attach_journal(runner.journal.as_ref().unwrap())
         .unwrap();
-    let malformed = journal_dir.path().join(format!(
-        "{}.jsonl",
-        private_conversation_key("dev", "malformed", SUBJECT).journal_stem()
-    ));
-    fs::create_dir_all(malformed.parent().unwrap()).unwrap();
-    fs::write(malformed, b"{broken\n").unwrap();
+    Arc::get_mut(&mut runner).unwrap().assets = Arc::clone(&store);
     let route = persistent_route(model_config(), window());
-    let inbound = message("question");
-    let stem = private_conversation_key("dev", &inbound.conversation.key(), SUBJECT).journal_stem();
+    let mut inbound = message("question");
+    inbound.assets = vec![pending("upload.png", "image/png", 3)];
+    let key = private_conversation_key("dev", &inbound.conversation.key(), SUBJECT);
+    let stem = key.journal_stem();
     let driver = Arc::new(RecordingDriver::default());
-    run_session(
-        Arc::clone(&runner),
-        route,
-        inbound,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
+    let session = tokio::spawn(
+        run_session(
+            Arc::clone(&runner),
+            route,
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .with_current_subscriber(),
+    );
+    model.wait_until_entered().await;
+    let seed = begin_owned(
+        &runner.conversations,
+        &key,
+        &granted(&["cli-probe.upper"]),
+        Instant::now(),
+    );
+    drop(store.admit(&seed.assets, 1, b"aaa").unwrap());
+    drop(seed.lease);
+    fs::create_dir(asset_dir.path().join("index.pending")).unwrap();
+    model.release();
+    session.await.unwrap();
     assert_eq!(driver.replies(), ["delivered"]);
     assert!(journal_dir.path().join(format!("{stem}.jsonl")).is_file());
     assert!(
@@ -209,9 +222,9 @@ async fn post_commit_maintenance_failure_does_not_report_an_append_failure() {
         &[("event", "gateway_asset_reclaim_failed")],
     );
     assert!(!failed.is_empty());
-    assert_eq!(failed[0].field("error.type"), Some("corrupt"));
+    assert_eq!(failed[0].field("error.type"), Some("io"));
     assert_eq!(
         failed[0].field("error"),
-        Some("a conversation journal file did not parse and was discarded")
+        Some("could not read or write the conversation journal (invalid data)")
     );
 }

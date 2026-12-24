@@ -12,9 +12,11 @@ use crate::session::{
 };
 
 mod adapter;
+mod card;
 mod footer;
 mod line;
 mod policy;
+mod template;
 mod text;
 
 #[cfg(test)]
@@ -25,12 +27,16 @@ pub(crate) use tests::{note_event, producer_events};
 
 pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
-pub(crate) use line::{FooterFields, TurnTiming};
+pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
-    CallFailure, Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded,
-    session_status_renewal,
+    AnswerPlace, CallFailure, Delivery, ProgressInputs, ProgressPolicy, Shown as ShownSign,
+    SignInputs, Terminal, Visibility, WaitingSign, active_stream, bounded, session_status_renewal,
+    shows_card,
 };
-pub(crate) use text::{ProgressDetail, ProgressText, Templates};
+pub(crate) use template::{
+    FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
+};
+pub(crate) use text::{ProgressDetail, ProgressText, Templates, retry_line};
 
 pub(crate) fn switch(to: &str, from: &str) -> String {
     format!("{to} (switched from {from})")
@@ -39,6 +45,7 @@ pub(crate) fn switch(to: &str, from: &str) -> String {
 pub(crate) const DEFAULT_KEEP_ALIVE_AT: [u64; 2] = [15, 45];
 pub(crate) const DEFAULT_KEEP_ALIVE_EVERY: u64 = 60;
 pub(crate) const DEFAULT_KEEP_ALIVE_MAX: u32 = 10;
+pub(crate) const UNDELIVERED_REPLY: &str = "I couldn't deliver my answer.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct KeepAlive {
@@ -71,10 +78,33 @@ pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
         CancelSource::User {
             via: CancelVia::StopReply,
         } => "user:stop-reply",
+        CancelSource::User {
+            via: CancelVia::MainBox,
+        } => "user:main-box",
         CancelSource::Operator => "operator",
         CancelSource::Budget {
             limit: BudgetLimit::WallClock,
         } => "budget:wall-clock",
+    }
+}
+
+const fn cancel_reason(source: CancelSource) -> &'static str {
+    match source {
+        CancelSource::User { .. } => "the person stopped it",
+        CancelSource::Operator => "the gateway stopped it",
+        CancelSource::Budget {
+            limit: BudgetLimit::WallClock,
+        } => "it reached its time limit",
+    }
+}
+
+pub(crate) fn stopped_partway(
+    source: CancelSource,
+    confirmed: usize,
+) -> dekopon_agent::arrival::PreviousTurn {
+    dekopon_agent::arrival::PreviousTurn::StoppedPartway {
+        rest: confirmed > 0,
+        reason: cancel_reason(source).to_owned(),
     }
 }
 
@@ -97,7 +127,7 @@ impl UndeliveredAnswer {
 
     pub(crate) const fn line(&self) -> &'static str {
         match (self.fate, self.rest) {
-            (PostFate::Refused, false) => "I couldn't deliver my answer.",
+            (PostFate::Refused, false) => UNDELIVERED_REPLY,
             (PostFate::Refused, true) => "I couldn't deliver the rest of my answer.",
             (PostFate::Unconfirmed, false) => "I may not have delivered my answer.",
             (PostFate::Unconfirmed, true) => "I may not have delivered the rest of my answer.",
@@ -192,11 +222,10 @@ impl StopCause {
 impl StopCause {
     pub(crate) fn notice(self) -> dekopon_agent::arrival::PreviousTurn {
         let reason = match self {
-            Self::Cancelled(CancelSource::User { .. }) => "the person stopped it".to_owned(),
-            Self::Cancelled(CancelSource::Operator) => "the gateway stopped it".to_owned(),
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             }) => return dekopon_agent::arrival::PreviousTurn::TimedOut,
+            Self::Cancelled(source) => cancel_reason(source).to_owned(),
             Self::Model(kind, _) => format!("the model call failed ({})", kind.as_str()),
             Self::EmptyAnswer => "the model returned an empty answer".to_owned(),
             Self::MaxSteps => "it reached its step limit".to_owned(),

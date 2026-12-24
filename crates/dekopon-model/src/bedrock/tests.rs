@@ -260,3 +260,49 @@ async fn bedrock_auth_failure_redacts_the_reflected_credential() {
     assert!(!format!("{failure:?} {}", call.trace.text()).contains("fixture-bearer"));
     assert!(call.retries.is_empty());
 }
+
+#[tokio::test]
+async fn tool_calls_and_reasoning_are_first_content_and_empty_blocks_are_not() {
+    let opened = event("messageStart", json!({"role":"assistant"}));
+    let tool = event(
+        "contentBlockStart",
+        json!({"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"call_1","name":"bash"}}}),
+    );
+    let malformed = event("contentBlockStop", json!("malformed"));
+    let unknown = event(
+        "contentBlockStart",
+        json!({"contentBlockIndex":0,"start":{}}),
+    );
+    let reasoning = |text| {
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"text":text}}}),
+        )
+    };
+    let signature = event(
+        "contentBlockDelta",
+        json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"signed"}}}),
+    );
+    for (first, content) in [
+        (Vec::new(), false),
+        (text(""), false),
+        (unknown, false),
+        (reasoning(""), false),
+        (signature, false),
+        (reasoning("First"), true),
+        (tool, true),
+    ] {
+        let server = MockServer::start(vec![MockResponse::event_stream(
+            [opened.clone(), first, malformed.clone()].concat(),
+        )]);
+        let mut call = ModelCall::default();
+        call.generate(&client(&server), &control())
+            .await
+            .unwrap_err();
+        assert!(call.trace.field("timing.first_event_ms").is_some());
+        assert_eq!(
+            call.trace.field("timing.first_content_ms").is_some(),
+            content
+        );
+    }
+}

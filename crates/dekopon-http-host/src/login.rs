@@ -5,8 +5,8 @@ use tokio::{sync::oneshot, time::timeout};
 
 use super::{
     AssertionScope, BoundCredential, BufferedHttpClient, DEFAULT_HTTPS_PORT, ErrorCode, HttpError,
-    PreparedRequest, authority_matches, canonical_host, http_error, secret_allows_request,
-    secret_raw_path_is_ambiguous, single_content_type,
+    PreparedRequest, authority_matches, canonical_host, destination_denied, http_error,
+    secret_allows_request, secret_raw_path_is_ambiguous, single_content_type,
 };
 
 pub const SECRET_UNBOUND: &str = "secret-unbound";
@@ -18,11 +18,11 @@ pub const LOGIN_CLOSED: &str = "this login isn't open to the person asking";
 pub enum LoginRefusal {
     Unbound { host: String },
     Closed,
-    Failed(LoginFailure),
+    Failed(UnusableLogin),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LoginFailure {
+pub struct UnusableLogin {
     pub code: &'static str,
     pub detail: Option<ProviderFailureDetail>,
 }
@@ -95,19 +95,19 @@ impl HostLogins {
 }
 
 pub(super) fn refused(refusal: LoginRefusal) -> HttpError {
-    let (code, message) = match &refusal {
+    let error = match &refusal {
         LoginRefusal::Unbound { host } => {
-            (ErrorCode::Denied, format!("{LOGIN_UNBOUND} for {host}"))
+            destination_denied(format!("{LOGIN_UNBOUND} for {host}"), LOGIN_UNBOUND)
         }
-        LoginRefusal::Closed => (ErrorCode::Denied, LOGIN_CLOSED.to_owned()),
-        LoginRefusal::Failed(_) => (
+        LoginRefusal::Closed => http_error(ErrorCode::Denied, LOGIN_CLOSED),
+        LoginRefusal::Failed(_) => http_error(
             ErrorCode::Internal,
-            "this command's login could not be used".to_owned(),
+            "this command's login could not be used",
         ),
     };
     HttpError {
         login: Some(Box::new(refusal)),
-        ..http_error(code, message)
+        ..error
     }
 }
 

@@ -15,9 +15,9 @@ use std::{
 };
 
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
-    PolicyWorld, SecretResolver as _,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
+    SecretResolver as _,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{
@@ -171,6 +171,7 @@ fn resolver(path: &Path, endpoint: &str, suffixes: &[&str]) -> MapResolver {
             })
             .collect::<BTreeMap<_, _>>(),
         expected_uid: rustix::process::geteuid().as_raw(),
+        rotations: Default::default(),
     }
 }
 
@@ -230,6 +231,7 @@ fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
             },
             rustix::process::geteuid().as_raw(),
             &client,
+            None,
         )
     };
     runtime.block_on(async {
@@ -381,6 +383,7 @@ async fn sealed_and_malformed_records_refuse_without_affecting_another_secret() 
             },
             rustix::process::geteuid().as_raw(),
             &reqwest::Client::new(),
+            None,
         )
         .await;
         if invalid["state"] == "sealed" {
@@ -769,7 +772,6 @@ async fn two_invocations_of_one_record_share_one_refresh() {
         "http-probe.fetch".parse().unwrap(),
         ConstraintSet {
             egress_profile: None,
-            route: CapabilityRoute::Generic,
             provider: "http-probe".parse().unwrap(),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
@@ -1285,7 +1287,9 @@ async fn injected_clock_drives_record_expiry_and_refresh_time() {
         scheduled: false,
     };
     assert_eq!(
-        super::oauth2::resolve_with_clock(inputs).await.unwrap(),
+        super::oauth2::resolve_with_clock(inputs, None,)
+            .await
+            .unwrap(),
         NEW_ACCESS.as_bytes()
     );
     let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

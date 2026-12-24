@@ -4,7 +4,6 @@ use dekopon_broker::{
     AssetInvocationResult, Attestation, CredentialAccess, CredentialWarning, LoginGap,
 };
 use dekopon_broker_host::{Streams, asset::AssetInputs};
-use dekopon_broker_protocol::GenerationOutcome;
 use dekopon_capability::InvocationOutcome::{self, Denied, Failed, Succeeded};
 use dekopon_core::{AttestedSubject, SecretUseProposal};
 use dekopon_test_support::{CaptureLayer, provider_fixture};
@@ -12,9 +11,12 @@ use serde_json::{Value, json};
 use tracing_subscriber::prelude::*;
 
 use crate::{
-    BrokerdError, Candidate, Coordination, Mode, RECONCILIATION_OWNER,
+    BrokerdError, Candidate, Coordination, Mode, RECONCILIATION_OWNER, StartupWarning,
     test_tls::{TestTls, TokenApi, response},
-    tests::{candidate_or_refusal, generation_invocation, write_config, write_owner_only},
+    tests::{
+        Reload, candidate_or_refusal, generation_invocation, reloaded, write_config,
+        write_owner_only,
+    },
 };
 
 const LOGIN_A: &str = "drn:secret:example/service-a";
@@ -237,32 +239,46 @@ impl Deployment {
 
     async fn reload(&self, broker: &Coordination) {
         self.write();
-        let uid = crate::current_uid();
-        let (_, report) =
-            candidate_or_refusal(&self.config(), Mode::Reload(&broker.active())).await;
-        assert!(report.problems.is_empty(), "{report:?}");
-        let prepared = broker.prepare(&broker.active().digest.clone(), uid).await;
-        assert_eq!(prepared.outcome, GenerationOutcome::Prepared);
-        assert_eq!(
-            broker.commit(&prepared.digest, uid).outcome,
-            GenerationOutcome::Applied
-        );
+        let (_, outcome) = reloaded(broker).await;
+        assert!(matches!(outcome, Reload::Applied), "{outcome:?}");
     }
 
-    async fn checked(&self) -> Vec<CredentialWarning> {
+    async fn checked(&self) -> Checked {
         self.write();
-        crate::check(self.config(), None, None)
-            .await
-            .problems
-            .into_iter()
-            .map(|problem| {
-                let BrokerdError::CredentialAccess(warning) = problem else {
-                    panic!("only credential warnings: {problem:?}");
-                };
-                warning
-            })
-            .collect()
+        let report = crate::check(self.config(), None, None).await;
+        Checked {
+            problems: report
+                .problems
+                .into_iter()
+                .map(|problem| {
+                    let BrokerdError::CredentialAccess(warning) = problem else {
+                        panic!("only credential problems: {problem:?}");
+                    };
+                    warning
+                })
+                .collect(),
+            refused: report
+                .warnings
+                .into_iter()
+                .filter_map(|warning| {
+                    if let StartupWarning::RefusedCommand(warning) = warning {
+                        return Some(warning);
+                    }
+                    assert!(
+                        matches!(warning, StartupWarning::ScopeKinds { .. }),
+                        "only refused commands: {warning:?}"
+                    );
+                    None
+                })
+                .collect(),
+        }
     }
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Checked {
+    problems: Vec<CredentialWarning>,
+    refused: Vec<CredentialWarning>,
 }
 
 fn binding(id: &str, sink: &str, commands: &[&str], hosts: &[&str]) -> Value {
@@ -435,7 +451,7 @@ async fn a_host_no_login_covers_is_refused_until_it_is_marked_as_needing_none() 
 async fn a_misspelled_default_is_named_when_its_host_is_refused_beside_one_or_two_others() {
     let tls = TestTls::new();
     for bound in [&[LOGIN_A][..], &[LOGIN_A, LOGIN_B]] {
-        let [a, b, c] = [0, 0, 0].map(|calls| Service::ok(&tls, calls));
+        let [a, b, c] = [0, 0, 1].map(|calls| Service::ok(&tls, calls));
         let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
         let mut deployment = Deployment::two_logins(&tls, &hosts);
         let listed = [&[MISSPELLED], bound].concat();
@@ -459,7 +475,7 @@ async fn a_misspelled_default_is_named_when_its_host_is_refused_beside_one_or_tw
 #[tokio::test(flavor = "multi_thread")]
 async fn an_egress_push_rides_whichever_login_the_host_picks_and_never_an_empty_one() {
     let tls = TestTls::new();
-    let [a, b, c] = [1, 1, 0].map(|calls| Service::ok(&tls, calls));
+    let [a, b, c] = [1, 1, 1].map(|calls| Service::ok(&tls, calls));
     let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
     let mut deployment = Deployment::two_logins(&tls, &hosts);
     deployment.needs_none(&[FETCH], &hosts[2..]);
@@ -664,7 +680,7 @@ async fn cli_probe_upper_without_web_access_runs_though_its_login_covers_only_cl
     let mut deployment = Deployment::new(&tls, &["localhost:9"]);
     deployment.login(LOGIN_A, "service-a", &[COUNT], "localhost:9");
     deployment.list("cli-probe", json!([LOGIN_A]));
-    assert_eq!(deployment.checked().await, []);
+    assert_eq!(deployment.checked().await, Checked::default());
     let broker = deployment.serving().await;
 
     let (result, printed) = run(&broker.active(), UPPER, json!({"text": "log"}), None).await;
@@ -707,20 +723,21 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
             .collect(),
         gap,
     };
-    let refusals = |warnings: Vec<CredentialWarning>| {
-        warnings
-            .into_iter()
-            .filter(|warning| warning.reason() == "refused-command")
-            .collect::<Vec<_>>()
-    };
     let mut deployment = Deployment::new(&TestTls::new(), &hosts);
     deployment.login(LOGIN_A, "service-a", &[FETCH], hosts[0]);
     deployment.login(LOGIN_B, "service-b", &[FETCH], hosts[1]);
     deployment.list("http-probe", json!({"default": [LOGIN_A, LOGIN_B]}));
     deployment.list("cli-probe", json!(["drn:secret:example/servce-a"]));
 
-    let faults = refusals(deployment.checked().await);
+    let Checked {
+        problems,
+        refused: faults,
+    } = deployment.checked().await;
 
+    let [CredentialWarning::Unbound { secret, .. }] = problems.as_slice() else {
+        panic!("only the misspelled default fails the check: {problems:?}");
+    };
+    assert_eq!(secret.as_str(), "drn:secret:example/servce-a");
     assert_eq!(
         faults,
         [
@@ -741,6 +758,16 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
         );
     }
 
+    deployment.list("cli-probe", json!([]));
+    assert_eq!(
+        deployment.checked().await,
+        Checked {
+            problems: Vec::new(),
+            refused: faults[1..].to_vec(),
+        },
+        "a refused command alone doesn't fail the check"
+    );
+
     deployment.secrets[0]["bindings"][0]["capabilities"] = json!([FETCH, PURGE]);
     deployment.secrets[1]["bindings"][0]["capabilities"] = json!([FETCH, PURGE]);
     deployment.needs_none(&[FETCH, PURGE, COUNT], &hosts[2..]);
@@ -755,7 +782,7 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
         json!({"default": [LOGIN_A, LOGIN_B, NO_LOGIN]}),
     );
     deployment.list("cli-probe", json!([NO_LOGIN]));
-    assert_eq!(deployment.checked().await, []);
+    assert_eq!(deployment.checked().await, Checked::default());
 
     let broker = deployment.serving().await;
     let access: CredentialAccess = broker
