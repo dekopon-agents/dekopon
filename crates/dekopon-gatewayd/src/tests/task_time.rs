@@ -277,6 +277,48 @@ impl Adapter {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_agent_without_instructions_is_answered_through_each_real_adapter() {
+    for adapter in [
+        Adapter::Codex,
+        Adapter::Chatgpt,
+        Adapter::Openai,
+        Adapter::Openrouter,
+    ] {
+        let server = LoopbackServer::serving(&adapter.response(), 1);
+        let directory = temporary();
+        let auth = synthetic_auth(directory.path());
+        let client = adapter.client(&server.url(), &auth);
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            runner_with(broker, Arc::new(WireModels(Arc::new(client))), 1),
+            crate::routes::BoundRoute {
+                instructions: None,
+                ..route(model_config())
+            },
+            message("first"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(driver.replies(), ["done"], "{adapter:?}");
+        assert_eq!(server.recorded().len(), 1, "{adapter:?}");
+    }
+}
+
+fn synthetic_auth(directory: &Path) -> PathBuf {
+    let auth = directory.join("synthetic-auth.json");
+    fs::write(
+        &auth,
+        json!({"version":1,"access":"synthetic-access","refresh":"synthetic-refresh",
+        "expiresAt":4_000_000_000_u64,"accountId":"synthetic-account"})
+        .to_string(),
+    )
+    .unwrap();
+    auth
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn gateway_task_time_reaches_each_real_adapter_after_the_stable_prefix() {
     for adapter in [
         Adapter::Codex,
@@ -286,14 +328,7 @@ async fn gateway_task_time_reaches_each_real_adapter_after_the_stable_prefix() {
     ] {
         let server = LoopbackServer::serving(&adapter.response(), 2);
         let directory = temporary();
-        let auth = directory.path().join("synthetic-auth.json");
-        fs::write(
-            &auth,
-            json!({"version":1,"access":"synthetic-access","refresh":"synthetic-refresh",
-            "expiresAt":4_000_000_000_u64,"accountId":"synthetic-account"})
-            .to_string(),
-        )
-        .unwrap();
+        let auth = synthetic_auth(directory.path());
         let client = adapter.client(&server.url(), &auth);
         let (broker, _observed) =
             stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;

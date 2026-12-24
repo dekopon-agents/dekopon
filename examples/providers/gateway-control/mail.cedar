@@ -3,7 +3,8 @@ permit(principal == Dekopon::Principal::"alice",
        action in [Dekopon::Action::"mail.list", Dekopon::Action::"mail.read",
                   Dekopon::Action::"mail.who"],
        resource == Dekopon::Provider::"mail")
-when { context.via == "dekopon-gatewayd" && ["planner", "reviewer"].contains(context.agent) };
+when { context.via == "dekopon-gatewayd" && ["planner", "reviewer"].contains(context.agent)
+    && context has conversation && context.conversation.kind == "directMessage" };
 
 @id("planner-sends-mail")
 permit(principal == Dekopon::Principal::"alice",

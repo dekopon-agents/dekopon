@@ -676,8 +676,8 @@ async fn a_changing_memory_notice_leaves_the_marked_system_prefix_byte_identical
 }
 
 #[tokio::test]
-async fn zero_leading_system_messages_refuses_explicit_cache_before_sending() {
-    let server = MockServer::start(Vec::new());
+async fn an_explicit_cache_request_without_instructions_is_sent_with_only_its_text_marked() {
+    let server = MockServer::start(vec![MockResponse::sse(ANSWER), MockResponse::sse(ANSWER)]);
     let client = client(
         &server,
         Settings {
@@ -688,16 +688,33 @@ async fn zero_leading_system_messages_refuses_explicit_cache_before_sending() {
             ..Default::default()
         },
     );
-    for messages in [
-        vec![],
-        vec![ModelMessage::user("go"), ModelMessage::system("late")],
+    let marked = json!({"role":"user","content":[
+        {"type":"text","text":"go","cache_control":{"type":"ephemeral"}}
+    ]});
+    let notice = "Turns before record 3 are not shown.";
+    for (messages, expected) in [
+        (vec![ModelMessage::user("go")], json!([marked])),
+        (
+            vec![ModelMessage::system(notice), ModelMessage::user("go")],
+            json!([{"role":"system","content":notice}, marked]),
+        ),
     ] {
-        assert!(matches!(
-            generate(&client, &messages).await,
-            Err(InferenceError::InvalidRequest(RequestError::CacheAnchor))
-        ));
+        client
+            .generate(
+                GenerateRequest {
+                    messages: &messages,
+                    tools: &[],
+                    options: &CompletionOptions::default().with_stable_system(0),
+                },
+                &mut |_| ControlFlow::Continue(()),
+                &control(),
+            )
+            .await
+            .unwrap();
+        let requests = server.requests();
+        assert_eq!(request_json(requests.last().unwrap())["messages"], expected);
     }
-    assert!(server.requests().is_empty());
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[tokio::test]

@@ -50,6 +50,7 @@ pub const DEFAULT_MAX_CAPABILITY_CALLS: u32 = 256;
 pub const DEFAULT_SCRIPT_TIMEOUT_MS: u64 = 330_000;
 const DEFAULT_MAX_DURATION: Duration = Duration::from_millis(1_800_000);
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_CONNECT_WINDOW: Duration = Duration::from_secs(30);
 pub const DEFAULT_CONVERSATION_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_CONVERSATION_MAX_TURNS: usize = 12;
 pub const DEFAULT_CONVERSATION_MAX_BYTES: usize = 64 * 1024;
@@ -402,6 +403,23 @@ pub struct GatewaydConfig {
     pub control_api: Option<crate::control::ControlConfig>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub probe: ProbeConfig,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub agent_mail: AgentMailConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgentMailConfig {
+    #[serde(default)]
+    pub notices: MailNotices,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum MailNotices {
+    #[default]
+    Gateway,
+    Command,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -434,6 +452,8 @@ pub struct BrokerConfig {
     pub max_frame_bytes: Option<usize>,
     #[serde(default)]
     pub io_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub connect_window_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -605,6 +625,19 @@ impl TransportConfig {
             Self::CheckWebhook { .. } => "checkWebhook",
             Self::TelegramLongPoll { .. } => "telegramLongPoll",
             Self::Local { .. } => "local",
+        }
+    }
+
+    pub(crate) fn local_socket(&self) -> Option<&Path> {
+        match self {
+            Self::Local { socket_path, .. } => Some(socket_path),
+            Self::Fauxlack { .. }
+            | Self::SlackSocketMode { .. }
+            | Self::DiscordGateway { .. }
+            | Self::TelegramLongPoll { .. }
+            | Self::WhatsappCloudApi { .. }
+            | Self::GithubWebhook { .. }
+            | Self::CheckWebhook { .. } => None,
         }
     }
 
@@ -1538,13 +1571,14 @@ pub struct ResolvedBroker {
     pub socket_path: PathBuf,
     pub server_uid: u32,
     pub frame: FrameLimits,
+    pub connect_window: Duration,
 }
 
 impl ResolvedBroker {
     pub fn leg_client(&self) -> Result<BrokerClient, ClientError> {
         Ok(
             BrokerClient::new(&self.socket_path, self.server_uid, self.frame)?
-                .with_connect_window(self.frame.io_timeout),
+                .with_connect_window(self.connect_window),
         )
     }
 }
@@ -1608,6 +1642,7 @@ pub struct ResolvedConfig {
     pub proxy: Option<crate::proxy::ResolvedProxy>,
     pub control_api: Option<crate::control::ResolvedControl>,
     pub probe: ProbeConfig,
+    pub agent_mail: AgentMailConfig,
 }
 
 impl ResolvedConfig {
@@ -2038,6 +2073,7 @@ impl GatewaySources {
             ("privatePromptOverrides", "routes"),
             ("privateThreadModels", "routes"),
             ("listenModels", "routes"),
+            ("agentMail", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -2210,7 +2246,7 @@ fn journal_projection_changes_reload_without_restarting_session_infrastructure()
 
 #[cfg(test)]
 #[test]
-fn private_prompt_and_thread_model_settings_reload_without_a_restart() {
+fn private_prompt_thread_model_and_mail_settings_reload_without_a_restart() {
     let snapshot = |yaml: &str| GatewaySources {
         config: SourceSnapshot(BTreeMap::from([(
             PathBuf::from("gateway.yaml"),
@@ -2225,11 +2261,13 @@ fn private_prompt_and_thread_model_settings_reload_without_a_restart() {
     let choices =
         snapshot("systemInstructions: Shared.\nprivateThreadModels: {reviewer: [alternate]}");
     let listening = snapshot("systemInstructions: Shared.\nlistenModels: {reviewer: ears}");
+    let counting = snapshot("systemInstructions: Shared.\nagentMail: {notices: command}");
     for (before, after) in [
         (&omitted, &enabled),
         (&enabled, &disabled),
         (&choices, &omitted),
         (&omitted, &listening),
+        (&omitted, &counting),
     ] {
         let changes = before.changes(after).unwrap();
         assert_eq!(changes.swap, ["routes"]);
@@ -3626,6 +3664,13 @@ fn resolve_with_service(
             None
         }
     };
+    let connect_window = config
+        .broker
+        .connect_window_ms
+        .map_or(DEFAULT_CONNECT_WINDOW, Duration::from_millis);
+    if connect_window.is_zero() {
+        problems.push(ConfigProblem::ZeroConnectWindow);
+    }
     let socket_path = match config.broker.socket_path {
         Some(path) => Some(resolve_path(path)),
         None => match discovery.resolve().map(ResolvedBrokerSocket::into_path) {
@@ -3675,6 +3720,7 @@ fn resolve_with_service(
                     socket_path,
                     server_uid: config.broker.server_uid.unwrap_or(current_uid),
                     frame,
+                    connect_window,
                 },
                 transports,
                 models: config.models,
@@ -3692,6 +3738,7 @@ fn resolve_with_service(
                 proxy,
                 control_api,
                 probe: config.probe,
+                agent_mail: config.agent_mail,
             })
         }
         _ => Err(ConfigError::Invalid {
@@ -4342,6 +4389,11 @@ pub enum ConfigProblem {
         source: ProtocolError,
     },
     #[error(
+        "broker.connectWindowMs must be greater than zero; omit it to wait {} ms for an absent broker",
+        DEFAULT_CONNECT_WINDOW.as_millis()
+    )]
+    ZeroConnectWindow,
+    #[error(
         "could not determine the broker socket path; set broker.socketPath or DEKOPON_BROKER_SOCKET"
     )]
     BrokerSocketUnresolved,
@@ -4379,7 +4431,7 @@ fn refuse_route_wakes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::E
 
 fn refuse_job_timeout<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(
-        "limits.jobTimeoutMs was renamed to backgroundJobMaxRuntimeMs; register and grant gateway-actions job capabilities in Cedar to enable jobs",
+        "limits.jobTimeoutMs was renamed to backgroundJobMaxRuntimeMs",
     ))
 }
 

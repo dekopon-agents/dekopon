@@ -4,16 +4,16 @@ use std::{
 };
 
 use dekopon_agent::{
-    BrokerLeg, current_trace_parent,
+    BrokerLeg, IdSequence, current_trace_parent,
     prompt::ReviewProgress,
-    wake::{WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
+    wake::{WakeId, WakeList, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary},
 };
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, Conversation, TraceParent, Trigger,
 };
 use dekopon_core::{AgentId, AttestedSubject, Subject, SubjectKind, TransportId};
 use dekopon_process::Limits as ShellLimits;
-use dekopon_process::{ExitCode, TreeContext};
+use dekopon_process::{CancelSignal, ExitCode, TreeContext};
 use dekopon_shell::{CapabilityInvoker, Interpreter, ProbeRun, ScriptOutcome};
 
 use crate::{
@@ -44,13 +44,11 @@ const WHATSAPP_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) fn space_wake(message: &InboundMessage) -> bool {
     message.subject.name().principal_kind() == dekopon_core::PrincipalKind::Space
         && match message.message_id {
-            MessageId::Wake { .. } => true,
+            MessageId::Wake { .. } | MessageId::Subagent { .. } | MessageId::Job { .. } => true,
             MessageId::Native(_)
             | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
-            | MessageId::Follow(..)
-            | MessageId::Subagent { .. }
-            | MessageId::Job { .. } => false,
+            | MessageId::Follow(..) => false,
         }
 }
 
@@ -217,11 +215,24 @@ impl Anchor {
     }
 
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        self.same_chat(other) && self.subject == other.subject
+    }
+
+    pub(crate) fn same_chat(&self, other: &Self) -> bool {
         self.agent == other.agent
             && self.transport == other.transport
-            && self.subject == other.subject
             && self.conversation.container == other.conversation.container
             && self.conversation.id == other.conversation.id
+    }
+
+    pub(crate) const fn is_direct_message(&self) -> bool {
+        use dekopon_broker_protocol::ConversationKind;
+        match self.conversation.kind {
+            ConversationKind::DirectMessage => true,
+            ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel
+            | ConversationKind::Thread => false,
+        }
     }
 
     #[cfg(test)]
@@ -256,6 +267,11 @@ impl Anchor {
             level: route.claim_level(),
             room: SlackRoom::of(message),
         })
+    }
+
+    pub(crate) fn unstored(mut self) -> Self {
+        self.durability = Durability::Memory;
+        self
     }
 
     pub(crate) const fn durability(&self) -> Durability {
@@ -397,6 +413,7 @@ impl Anchor {
             native_group: None,
             constituents: Vec::new(),
             earlier: Vec::new(),
+            waiting: None,
             tracking: Default::default(),
         }
     }
@@ -405,6 +422,7 @@ impl Anchor {
         &self,
         broker: &ResolvedBroker,
         runtime: &tokio::runtime::Handle,
+        stopping: &CancelSignal,
     ) -> Option<BrokerLeg> {
         let client = broker
             .leg_client()
@@ -417,7 +435,13 @@ impl Anchor {
             })
             .ok()?;
         runtime
-            .block_on(BrokerLeg::connect(client, Some(self.claim(Trigger::Probe))))
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => None,
+                    leg = BrokerLeg::connect(client, Some(self.claim(Trigger::Probe))) => Some(leg),
+                }
+            })?
             .inspect_err(|error| {
                 dekopon_core::warn_event!(
                     event: "gateway_wake_probe_unavailable",
@@ -426,6 +450,7 @@ impl Anchor {
                 );
             })
             .ok()
+            .map(|leg| leg.with_cancel_signal(stopping.clone()))
     }
 }
 
@@ -560,6 +585,7 @@ impl From<ScriptOutcome> for Verdict {
 pub(crate) struct SessionWakes {
     anchor: Anchor,
     turn_received_at: std::time::Instant,
+    identifiers: IdSequence,
     store: Arc<WakeStore>,
     bounds: WakeBounds,
     broker: ResolvedBroker,
@@ -575,20 +601,21 @@ pub(crate) struct SessionWakes {
 impl SessionWakes {
     pub(crate) fn new(
         (anchor, turn_received_at): (Anchor, std::time::Instant),
+        identifiers: IdSequence,
         store: Arc<WakeStore>,
         broker: ResolvedBroker,
-        runtime: tokio::runtime::Handle,
         shell: Interpreter,
         job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
     ) -> Self {
         Self {
             job_control,
             turn_received_at,
+            identifiers,
             bounds: store.bounds(),
             anchor,
             store,
             broker,
-            runtime,
+            runtime: tokio::runtime::Handle::current(),
             shell,
             started: SystemTime::now(),
             space_access: false,
@@ -630,21 +657,26 @@ impl SessionWakes {
         tree: &TreeContext,
     ) -> Result<Probe, WakeRefusal> {
         let mut leg = anchor
-            .probe_leg(&self.broker, &self.runtime)
-            .ok_or(WakeRefusal::Unavailable)?;
+            .probe_leg(&self.broker, &self.runtime, &CancelSignal::never())
+            .ok_or(WakeRefusal::Unavailable)?
+            .with_identifiers(self.identifiers.clone());
         if let Some(invitation) = &self.invitation {
             leg = leg
                 .with_cancel_signal(invitation.signal.clone())
                 .with_send_gate(invitation.gate.clone());
         }
-        if let Some((jobs, limits)) = self.job_control.as_ref() {
+        let run = self
+            .job_control
+            .as_ref()
+            .map(|(jobs, limits)| (crate::jobs::ReadOnlyRun::begin(Arc::clone(jobs)), limits));
+        if let Some((run, limits)) = &run {
             leg = leg.with_job_control(Arc::new(
                 crate::jobs::JobContext::from_probe(
-                    Arc::clone(jobs),
+                    run,
                     anchor.clone(),
                     self.broker.clone(),
                     self.runtime.clone(),
-                    *limits,
+                    **limits,
                     self.turn_received_at,
                 )
                 .with_invitation(self.invitation.clone())
@@ -793,15 +825,20 @@ impl WakeRegistrar for SessionWakes {
         Ok(summary)
     }
 
-    fn list(&self) -> Vec<WakeSummary> {
-        self.store.list_for(
+    fn list(&self) -> WakeList {
+        let summaries = self.store.list_for(
             &self.anchor,
             self.space_access
                 .then(|| self.anchor.as_space())
                 .flatten()
                 .as_ref(),
             SystemTime::now(),
-        )
+        );
+        if self.anchor.is_direct_message() {
+            WakeList::AllChats(summaries)
+        } else {
+            WakeList::ThisChat(summaries)
+        }
     }
 
     fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
@@ -832,7 +869,7 @@ pub(crate) fn run_tick(
             exit: ExitCode::DENIED,
             output: "[gateway: no route answers this chat as its scheduled agent]".to_owned(),
         },
-        Some(shell) => match tick.anchor().probe_leg(broker, runtime) {
+        Some(shell) => match tick.anchor().probe_leg(broker, runtime, store.stopping()) {
             Some(mut leg) => {
                 if let Some(jobs) = job_control {
                     leg = leg.with_job_control(Arc::new(jobs));
@@ -853,6 +890,20 @@ pub(crate) fn run_tick(
             },
         },
     };
+    // A cut script can still exit 0 or 1, so no verdict is trusted once the gateway is stopping.
+    if store.stopping().is_cancelled() {
+        let result = match tick.put_back(store) {
+            Ok(()) => TickResult::Cut,
+            Err(crate::store::StoreFailed) => TickResult::Gone,
+        };
+        tracing::info!(
+            event = "gateway_wake_tick_skipped",
+            wake.id = %wake,
+            reason = "stopping",
+            "gateway.wake.tick.skipped"
+        );
+        return TickEnd { wake, result };
+    }
     let failed = match verdict {
         Verdict::Failed { .. } => true,
         Verdict::Fire { .. } | Verdict::Wait { .. } => false,
@@ -874,18 +925,23 @@ pub(crate) fn run_tick(
     TickEnd { wake, result }
 }
 
-pub(crate) fn digest_reply(text: &str) -> String {
+pub(crate) fn digest_reply(text: &str, limit: Option<&str>) -> String {
     const MAXIMUM: usize = 1_900;
     const MARKER: &str = "\n[truncated]";
+    if let Some(line) = limit {
+        let room = MAXIMUM.saturating_sub(line.len() + "\n\n".len());
+        return dekopon_agent::prompt::line_under(&digest_text(text, room, MARKER), line);
+    }
+    digest_text(text, MAXIMUM, MARKER)
+}
+
+fn digest_text(text: &str, maximum: usize, marker: &str) -> String {
     let escaped = text.replace('<', "&lt;").replace('>', "&gt;");
-    if escaped.len() <= MAXIMUM {
+    if escaped.len() <= maximum {
         return escaped;
     }
-    let mut end = MAXIMUM - MARKER.len();
-    while !escaped.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{MARKER}", &escaped[..end])
+    let end = escaped.floor_char_boundary(maximum.saturating_sub(marker.len()));
+    format!("{}{marker}", &escaped[..end])
 }
 
 pub(crate) fn fired_text(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> String {

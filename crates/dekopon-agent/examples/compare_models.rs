@@ -180,7 +180,8 @@ fn main() -> Result<(), ExampleError> {
                 )
                 .with_system(Some(
                     "Tools return fixed synthetic data; no script or external effect is executed.",
-                )),
+                ))
+                .without_closing_answer(),
                 &[],
             )
             .0

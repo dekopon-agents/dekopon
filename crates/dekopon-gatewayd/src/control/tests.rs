@@ -580,7 +580,17 @@ fn assert_inspect_outcome(
             (InvocationOutcome::Failed, Some("provider-failure"))
         }
         Expected::Echo => {
-            assert!(result.evidence.iter().any(|item| item.kind == "http-calls"));
+            let records = capture.events_where(
+                "dekopon_broker::audit",
+                &[
+                    ("audit.event", "broker.execution"),
+                    ("invocation.id", result.invocation.as_str()),
+                ],
+            );
+            assert_eq!(records.len(), 1, "{records:?}");
+            let calls: Vec<serde_json::Value> =
+                serde_json::from_str(records[0].field("http.calls").unwrap()).unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
             (InvocationOutcome::Denied, Some("denied"))
         }
     };
@@ -798,6 +808,7 @@ async fn mounted_broker(
                 capabilities: [capability.clone()].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
+                header: None,
                 allowed_hosts: vec![authority],
                 allowed_methods: vec!["GET".to_owned()],
                 allowed_paths: vec![HttpPathRule::Exact {
@@ -1705,7 +1716,7 @@ async fn a_signed_message_needs_only_its_owners_scope_and_a_steer_interrupts_the
         listener.message(&sender, "1", message.clone()).await,
         (
             409,
-            "the subagent in job 1 has finished; job 1 is still running".into()
+            "the subagent in job 1 has finished or is writing its last reply; job 1 is still running".into()
         )
     );
     job.stop().await;

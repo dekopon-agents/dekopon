@@ -156,6 +156,7 @@ impl ChatTransport for FauxlackTransport {
                     native_group: None,
                     constituents: Vec::new(),
                     earlier: Vec::new(),
+                    waiting: None,
                     tracking: Default::default(),
                 })));
             }
@@ -336,6 +337,7 @@ impl AssetFetcher for Driver {
             }
             AssetSourceRef::Fauxlack { .. }
             | AssetSourceRef::Generated { .. }
+            | AssetSourceRef::Local { .. }
             | AssetSourceRef::Slack { .. }
             | AssetSourceRef::Discord { .. }
             | AssetSourceRef::WhatsApp { .. }

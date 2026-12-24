@@ -64,7 +64,7 @@ impl<'a> Dispatcher<'a> {
         self
     }
 
-    pub(crate) fn dispatch(&mut self, stop_words: &[String], message: InboundMessage) {
+    fn gateway(&self, stop_words: &[String]) -> crate::gateway::Gateway {
         crate::gateway::Gateway::new(
             Arc::clone(self.runner),
             Arc::clone(self.routes),
@@ -72,7 +72,18 @@ impl<'a> Dispatcher<'a> {
             Arc::new(self.drivers.clone()),
             Arc::new(stop_words.to_vec()),
         )
-        .dispatch(
+    }
+
+    pub(crate) fn press_stop(&mut self, request: &crate::transport::CancelRequest) {
+        self.gateway(NO_STOP_WORDS).stop_by_button(
+            &mut self.sessions,
+            &mut self.collector,
+            request,
+        );
+    }
+
+    pub(crate) fn dispatch(&mut self, stop_words: &[String], message: InboundMessage) {
+        self.gateway(stop_words).dispatch(
             &mut self.sessions,
             &mut self.collector,
             &mut self.pending,

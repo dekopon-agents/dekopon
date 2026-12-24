@@ -23,6 +23,8 @@ import render  # noqa: E402
 
 CREDENTIAL = "native-readonly-loopback-credential"
 UNMAPPED = "drn:tel:number::15550000002"
+UNLISTED = "drn:tel:number::15550000003"
+FILE = "+ a line only the attached diff has"
 REMEMBER = "Earlier you said HELLO."
 REFUSAL = "cli-probe.reverse isn't granted"
 SUMMARY = "Write only new additive summary information"
@@ -68,6 +70,8 @@ class Model:
         self.calls = []
         self.summaries = 0
         self.failures = []
+        self.held = threading.Event()
+        self.release = threading.Event()
         model = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -91,13 +95,20 @@ class Model:
                         if "fail this turn" in request["messages"][-1].get("content", ""):
                             self.send_error(400, "deliberate model refusal")
                             return
-                        message = model.answer(request["messages"])
+                        if "hold this turn" in request["messages"][-1].get("content", ""):
+                            model.held.set()
+                            expect(model.release.wait(60), "a held turn was never released")
+                            message = {"role": "assistant", "content": "a draft", "tool_calls": []}
+                        else:
+                            message = model.answer(request["messages"])
                     body = json.dumps({"choices": [{"message": message}]}).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    expect(model.held.is_set(), "the gateway hung up on a turn nobody stopped")
                 except Exception as error:
                     model.failures.append(f"{type(error).__name__}: {error}")
                     self.send_error(500, "stand-in rejected request")
@@ -121,10 +132,15 @@ class Model:
             expect("HELLO" in history, "the earlier turn did not survive the restart")
             return {"role": "assistant", "content": REMEMBER, "tool_calls": []}
         command = re.search(r"`(probe .*?)`", text)
-        command = command.group(1) if command else "probe upper --text " + re.search(r"shout (\w+)", text).group(1)
+        shout = re.search(r"shout (\w+)", text)
+        command = command.group(1) if command else "probe upper --text " + (shout.group(1) if shout else "hello")
+        calls = [("bash", {"command": command})]
+        attached = re.search(r"chat-asset:(\d+)", text)
+        if attached:
+            calls.insert(0, ("fetch_chat_asset", {"id": int(attached.group(1))}))
         return {"role": "assistant", "content": None, "tool_calls": [{
-            "id": f"call-{len(messages)}", "type": "function", "function": {
-                "name": "bash", "arguments": json.dumps({"command": command})}}]}
+            "id": f"call-{len(messages)}-{name}", "type": "function", "function": {
+                "name": name, "arguments": json.dumps(arguments)}} for name, arguments in calls]}
 
     def models_block(self):
         return f"""\
@@ -373,7 +389,7 @@ def validate(binaries, directory):
         run.ready(gateway, local)
         reply = turn("unlisted", render.SUBJECT, "shout hello")
         run.stop(gateway)
-        expect(reply == "This subject is not listed in allowedSubjects.", f"unexpected refusal {reply}")
+        expect(reply.startswith("This subject is not listed in allowedSubjects."), f"unexpected refusal {reply}")
         expect(not model.calls and not model.summaries and not model.failures,
                "model contacted for a broker-mapped but unlisted subject")
 
@@ -424,6 +440,87 @@ def validate(binaries, directory):
                + json.dumps([[m.get("role"), (m.get("content") or "")[:60]] for c in model.calls[before:]
                              for m in c["messages"][-2:]]))
 
+    def chat(*arguments, subject=render.SUBJECT):
+        return subprocess.Popen(
+            [run.binary("dekopon-gatewayd"), "chat", "--as", subject, "-c", "review",
+             "--socket", str(local), *arguments],
+            env=run.env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True)
+
+    def ended(process, code, out="", err=""):
+        stdout, stderr = process.communicate(timeout=60)
+        expect(process.returncode == code and stdout == out and err in stderr,
+               f"exit {process.returncode}, wanted {code}: {stdout!r} {stderr!r}")
+        return stderr
+
+    def chat_with_file():
+        diff = directory / "diff.txt"
+        diff.write_text(FILE + "\n")
+        # The turn before this one may still be writing its history in the one session there is.
+        for _ in range(50):
+            asked = chat("--file", str(diff), "What would bite us here?")
+            if asked.wait(timeout=60) != 3:
+                break
+            asked.communicate()
+            time.sleep(0.2)
+        stderr = ended(asked, 0, "HELLO\n")
+        expect(not model.failures, "; ".join(model.failures))
+        expect(FILE in json.dumps(model.calls[-1]["messages"]), "the agent never read the file")
+        traces["chat"] = re.match(r"trace ([0-9a-f]{32})\n", stderr).group(1)
+        return traces["chat"]
+
+    def chat_json():
+        stdout, stderr = chat("--json", "shout hello").communicate(timeout=60)
+        lines = [json.loads(line) for line in stdout.splitlines()]
+        expect(lines and lines[-1].get("outcome") == "answered", f"unexpected lines {stdout!r} {stderr!r}")
+        named = {line.get("traceId") for line in lines}
+        expect(len(named) == 1 and None not in named, f"one turn named {named}")
+        traces["json"] = named.pop()
+        return traces["json"]
+
+    def held_turn():
+        model.held.clear()
+        model.release.clear()
+        process = chat("hold this turn")
+        run.processes.append(process)
+        expect(model.held.wait(60), "the held turn never reached the model")
+        return process
+
+    def chat_steers():
+        def admissions():
+            return run.log("gatewayd.log").count('"audit.event":"gateway.admission"')
+
+        first = held_turn()
+        before = admissions()
+        second = chat("only the tests")
+        run.processes.append(second)
+        end = time.monotonic() + 20
+        while admissions() == before and time.monotonic() < end:
+            time.sleep(0.1)
+        model.release.set()
+        ended(second, 0, err="Joined the turn")
+        ended(first, 0, "HELLO\n")
+        expect(any("only the tests" in json.dumps(call["messages"][-1]) for call in model.calls),
+               "the second message never reached the running turn")
+
+    def chat_stops():
+        first = held_turn()
+        ended(chat("--stop"), 0)
+        ended(first, 4, err="Stopped.")
+        model.release.set()
+
+    def chat_refuses():
+        before = len(model.calls)
+        ended(chat("hello", subject=UNLISTED), 2, err="not listed in allowedSubjects")
+        ended(chat("x" * 20000), 2, err="send it as a file")
+        for extra, reason in (({"colour": "red"}, "unknown field `colour`"),
+                              ({"conversation": {"kind": "channel", "id": "nowhere"}}, "No route")):
+            request = json.dumps({"subject": render.SUBJECT, "text": "hello", **extra})
+            out = subprocess.run([run.binary("dekopon-gatewayd"), "chat", "--pipe", "--socket", str(local)],
+                                 env=run.env(), input=request, capture_output=True, text=True, timeout=60)
+            expect(out.returncode == 2 and reason in out.stdout, f"{out.returncode}: {out.stdout}{out.stderr}")
+        expect(len(model.calls) == before, "a refused message reached the model")
+
     def failed_turn():
         before = len(model.calls)
         reply = turn("failure", render.SUBJECT, "fail this turn")
@@ -442,7 +539,8 @@ def validate(binaries, directory):
         expect(not any(r.get("trace_id") == traces["unlisted"] for r in broker),
                "unlisted subject reached the broker")
         for name, outcome in (("unmapped", "unauthorized"), ("hello", "answered"),
-                              ("recall", "answered"), ("failure", "failed")):
+                              ("recall", "answered"), ("failure", "failed"), ("chat", "answered"),
+                              ("json", "answered")):
             trace = traces[name]
             expect(any(r.get("trace_id") == trace and r.get("audit.event") == "reply.delivered"
                        and r.get("outcome") == outcome for r in gateway), f"{name}: missing gateway reply")
@@ -476,6 +574,11 @@ def validate(binaries, directory):
         run.step("durable state survives the restart", state_survived)
         run.step("journal recall survives the restart", survived)
         run.step("model failure returns a trace ID", failed_turn)
+        run.step("chat: a question with a file is answered", chat_with_file)
+        run.step("chat: --json gives every line of a turn one trace id", chat_json)
+        run.step("chat: a second terminal steers the running turn", chat_steers)
+        run.step("chat: --stop ends the turn with exit 4", chat_stops)
+        run.step("chat: every refusal says why, exits 2 and asks no model", chat_refuses)
         run.step("both stop cleanly after restart", stop_both)
         run.step("reply trace IDs find the matching daemon logs", correlated)
     except Exception:

@@ -115,6 +115,7 @@ async fn shutdown_deadline_waits_for_a_started_rotation() {
             clock: Arc::new(|| 22 * 3600),
             scheduled: false,
         },
+        None,
     )
     .await
     .unwrap();

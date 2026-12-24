@@ -55,13 +55,13 @@ echo 'OpenRouter key:' && OPENROUTER_API_KEY="$(read -rs key && printf %s "$key"
 nc -U ~/dekopon-try/local.sock
 ```
 
-Paste into `nc` and leave it open until `HELLO` returns:
+Paste into `nc`, then wait for `HELLO`:
 
 ```json
 {"subject": "drn:tel:number::15550000001", "text": "shout hello"}
 ```
 
-Then this, refused because `policies.cedar` and `broker.yaml` grant only `upper`:
+Then this, refused because only `upper` is granted:
 
 ```json
 {"subject": "drn:tel:number::15550000001", "text": "run `probe reverse --text hello` and quote what it prints"}
@@ -85,7 +85,7 @@ brew pin dekopon
 
 [Release archives](https://github.com/dekopon-agents/dekopon/releases) cover Apple silicon and Linux
 on ARM64 and x86-64. [Deploy](docs/deploy.md) covers configuration, accounts, credentials, the Slack
-app and upgrades for both paths.
+app and upgrades.
 Neither the archives nor the formula include providers; each comes from its own release.
 
 ## Contributing

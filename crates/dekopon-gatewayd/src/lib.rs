@@ -43,6 +43,7 @@ mod threads;
 mod transport;
 mod wake;
 
+pub mod chat;
 pub mod cli;
 
 use std::{
@@ -85,7 +86,7 @@ use crate::{
         model_bearer_token,
     },
     transport::{
-        AssetFetcher, CancelRequest, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
+        AssetFetcher, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
         discord::{DiscordTransport, MessageContent},
         github::GithubTransport,
         local::LocalTransport,
@@ -105,6 +106,47 @@ const ONE_SHOT_ASSET_IDLE: Duration = Duration::from_secs(60 * 60);
 #[must_use]
 pub fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+fn open_command_sockets(
+    config: &ResolvedConfig,
+    generation: &gateway::CurrentGeneration,
+    tasks: &mut JoinSet<()>,
+) -> std::io::Result<Option<tempfile::TempDir>> {
+    let has_slack = config.transports.iter().any(|transport| {
+        transport.chat_kind() == dekopon_broker_protocol::ChatTransportKind::Slack
+    });
+    let chats: Vec<_> = config
+        .transports
+        .iter()
+        .filter_map(TransportConfig::local_socket)
+        .collect();
+    if !has_slack && chats.is_empty() {
+        return Ok(None);
+    }
+    let opened = message_status::directory().and_then(|directory| {
+        message_status::link_chats(directory.path(), chats.into_iter())?;
+        Ok(directory)
+    });
+    match opened {
+        Ok(directory) => {
+            if has_slack {
+                let history = Arc::clone(generation.messages());
+                message_status::listen(directory.path(), history, tasks)?;
+            }
+            Ok(Some(directory))
+        }
+        Err(error) if has_slack => Err(error),
+        // `chat --socket` still reaches this gateway.
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "gateway_chat_discovery_failed",
+                class: error.kind(),
+                error: &error
+            );
+            Ok(None)
+        }
+    }
 }
 
 pub async fn telemetry_settings(
@@ -415,14 +457,8 @@ where
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
-    if config
-        .transports
-        .iter()
-        .any(|transport| transport.chat_kind() == dekopon_broker_protocol::ChatTransportKind::Slack)
-    {
-        message_status::listen(Arc::clone(generation.messages()), &mut owned_tasks)
-            .map_err(GatewaydError::MessageStatus)?;
-    }
+    let _command_sockets = open_command_sockets(config, &generation, &mut owned_tasks)
+        .map_err(GatewaydError::MessageStatus)?;
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -474,7 +510,6 @@ where
         .await;
     readers.abort_all();
     owned_tasks.shutdown().await;
-    thread_owner.shutdown().await;
     configured.drain_credentials().await;
     assets.shutdown().await;
     while let Some(result) = readers.join_next().await {
@@ -708,7 +743,6 @@ async fn enqueue_boot(sender: &memory::engine::Sender, boot: memory::journal::re
         memory.slots.requeued = boot.requeued,
         memory.slots.enqueued = enqueued,
         memory.slots.overflowed = boot.overflowed,
-        memory.boot.crashed_files = boot.crashed_files,
         "gateway.memory.startup"
     );
 }
@@ -1268,9 +1302,10 @@ fn spawn_tick(
     });
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();
+    let run = jobs::ReadOnlyRun::begin(Arc::clone(&runner.jobs));
     let job_control = routes.route_for_anchor(tick.anchor()).map(|route| {
         jobs::JobContext::from_probe(
-            Arc::clone(&runner.jobs),
+            &run,
             tick.anchor().clone(),
             broker.clone(),
             runtime.clone(),
@@ -1287,6 +1322,7 @@ fn spawn_tick(
     let result = ticket
         .spawn(threads::Work::Tick, move || {
             let _admission = admission;
+            let _run = run;
             wake::run_tick(tick, &store, &broker, &runtime, shell, job_control)
         })
         .map_err(|error| {
@@ -1321,26 +1357,6 @@ fn spawn_tick(
         }
     });
     Ok(())
-}
-
-fn cancel_session(runner: &Arc<SessionRunner>, request: &CancelRequest) {
-    runner.jobs.cancel_owner(request);
-    match runner.gate.cancel(request).running.ignored_reason() {
-        None => tracing::info!(
-            event = "gateway_session_stop_requested",
-            transport = %request.transport,
-            via = via_label(request.via),
-            "gateway.session.stop.requested"
-        ),
-        // Ignored here since only the subject that started a session may stop it, and a session
-        // that already ended has nothing left to stop.
-        Some(reason) => tracing::debug!(
-            event = "gateway_session_stop_ignored",
-            transport = %request.transport,
-            reason,
-            "gateway.session.stop.ignored"
-        ),
-    }
 }
 
 const fn via_label(via: dekopon_agent::CancelVia) -> &'static str {
