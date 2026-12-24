@@ -28,7 +28,7 @@ An argument to keep or add code on any of these grounds is rejected.
 
 - **Idempotency, exactly-once, duplicate-effect defense, automatic command retries.** A failed command
   goes back to the model, which decides whether to try again. The client may retry a model call
-  that produced no output.
+  whose output nobody saw.
 - **Crash durability, reconciliation, quarantine, tamper detection.** A failure fails fast, leaves
   one trace record and has a reset path. Detection that can't fix anything isn't built.
 - **An authorized endpoint that transforms what it received.** The broker refuses a response that
