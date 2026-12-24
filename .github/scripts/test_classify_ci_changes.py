@@ -17,6 +17,7 @@ CASES = [
     (".github/scripts/classify_ci_changes.py", EVERY),
     ("README.md", "docs"),
     ("docs/design.md", "docs"),
+    ("docs/authorization.md", "rust docs"),
     ("docs/diagram.svg", "docs"),
     ("LICENSE-MIT", ""),
     ("crates/dekopon-policy/src/lib.rs", "rust"),

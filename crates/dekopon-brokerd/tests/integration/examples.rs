@@ -471,11 +471,12 @@ fn copy_broker_example(root: &std::path::Path, name: &str) -> PathBuf {
     config
 }
 
-fn assert_broker_check_passes(name: &str, config: &std::path::Path) {
+fn assert_broker_check_passes(name: &str, config: &std::path::Path, options: &[&str]) {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
         .arg("check")
         .arg(config)
         .args(["--output", "json"])
+        .args(options)
         .env_clear()
         .output()
         .expect("run broker check");
@@ -493,7 +494,7 @@ fn copied_broker_examples_pass_check() {
 
     let temporary = tempfile::tempdir().expect("fixture root");
     let base = copy_broker_example(temporary.path(), "thread-reader");
-    assert_broker_check_passes("examples/thread-reader", &base);
+    assert_broker_check_passes("examples/thread-reader", &base, &[]);
 
     let base = read_file(&base)
         .replace("policiesPath: policies.cedar\n", "")
@@ -536,8 +537,96 @@ fn copied_broker_examples_pass_check() {
         ] {
             write_broker_fixture(&directory.join(file), &contents);
         }
-        assert_broker_check_passes(fragment, &directory);
+        assert_broker_check_passes(fragment, &directory, &[]);
     }
+}
+
+fn printed_login_blocks() -> [String; 3] {
+    let page = read_file(&repository_root().join("docs/authorization.md"));
+    let (_, section) = page
+        .split_once("\n## Give one agent a login\n")
+        .expect("the page has the section");
+    let section = section.split("\n## ").next().expect("section text");
+    ["sh", "yaml", "cedar"].map(|language| {
+        let (_, block) = section
+            .split_once(&format!("   ```{language}\n"))
+            .expect("the section prints this block");
+        block
+            .lines()
+            .take_while(|line| line.trim() != "```")
+            .map(|line| format!("{}\n", line.strip_prefix("   ").unwrap_or(line)))
+            .collect()
+    })
+}
+
+#[test]
+fn the_login_section_works_as_printed_and_overwrites_nothing() {
+    use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _, process::Stdio};
+
+    let [script, config, policy] = printed_login_blocks();
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let root = temporary.path().canonicalize().expect("canonical root");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+    let run = |key: &str| {
+        let mut shell = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run the printed script");
+        shell
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(key.as_bytes())
+            .expect("type the key");
+        shell.wait_with_output().expect("the script ends")
+    };
+    let first = run("made-up-fixture-key\n");
+    assert!(first.status.success(), "{first:?}");
+    let written = ["api-key", "secret-map.yaml"].map(|name| root.join(name));
+    let before = written.each_ref().map(|path| {
+        let mode = fs::metadata(path)
+            .expect("written file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        read_file(path)
+    });
+    assert_eq!(before[0], "made-up-fixture-key");
+
+    fs::create_dir(root.join("providers")).expect("provider directory");
+    fs::copy(
+        provider_fixture("http-probe-provider.wasm"),
+        root.join("providers/http-probe-provider.wasm"),
+    )
+    .expect("copy the provider");
+    let own = format!(
+        r#"apiVersion: {}
+socketPath: broker.sock
+policiesPath: policies.cedar
+strict: true
+identities:
+  - uid: {}
+    principal: {GATEWAY}
+    actor: {{type: service, principal: {GATEWAY}}}
+    attestor: {{namespaces: ["drn:tel:number:*:*"]}}
+principals:
+  you:
+    subjects: ["drn:tel:number::15550000001"]
+{config}"#,
+        dekopon_brokerd::CONFIG_API_VERSION,
+        dekopon_brokerd::current_uid(),
+    );
+    let broker = root.join("broker.yaml");
+    write_broker_fixture(&broker, &own);
+    write_broker_fixture(&root.join("policies.cedar"), &policy);
+    assert_broker_check_passes("docs/authorization.md", &broker, &["--materialized"]);
+
+    let again = run("another-made-up-key\n");
+    assert!(!again.status.success());
+    assert_eq!(before, written.each_ref().map(|path| read_file(path)));
 }
 
 fn chart_values(name: &str) -> serde_json::Value {
@@ -607,7 +696,11 @@ fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
 
     let temporary = tempfile::tempdir().expect("fixture root");
     let path = write_chart_sample_broker(temporary.path(), &sample, |_| {});
-    assert_broker_check_passes("charts/dekopon/values-pr-summarizer-linter.yaml", &path);
+    assert_broker_check_passes(
+        "charts/dekopon/values-pr-summarizer-linter.yaml",
+        &path,
+        &[],
+    );
 }
 
 fn github_stand_in(head: &'static str) -> LoopbackServer {

@@ -59,9 +59,8 @@ add one in the `unless` line; the token and secret map must allow it too.
   grant. Inline configuration writes it into the broker's `identities` itself and sets the gateway's
   `broker.socketPath: /run/dekopon/broker.sock` and `broker.serverUid: 65532`; otherwise the broker
   refuses the gateway.
-- **Broker file updates.** The broker reloads its own projected configuration (including
-  `broker.d`), policy and secret maps. Restart the pod for restart-required changes and credentials
-  copied by init. `prepare-files` needs
+- **Broker file updates.** The broker reloads projected files, `broker.d` included. Restart the pod
+  for [other edits](#mac) and credentials copied by init. `prepare-files` needs
   `CHOWN` and `FOWNER` to create owner-only credential files. Admit it with Pod Security `baseline`.
 - **The image's providers belong to `65532`**, and the broker loads only components it owns.
 - **A hook Job syncs the provider set.** With `broker.providerSet` and `broker.providerSync`, a
@@ -83,8 +82,8 @@ add one in the `unless` line; the token and secret map must allow it too.
 
 ## Mac
 
-Copy the [thread reader](authorization.md#limit-reads-to-the-current-thread) to limit requests,
-grant reads without writes and give one agent a different credential.
+[Give one agent a login](authorization.md#give-one-agent-a-login), and copy the
+[thread reader](authorization.md#limit-reads-to-the-current-thread) to limit what it reads.
 
 On Apple silicon:
 
@@ -96,18 +95,17 @@ brew pin dekopon
 The pin keeps `brew upgrade` away from running services. Anything running as your login can replace
 Homebrew's binaries; the release archives can be installed root-owned instead. Dekopon creates no
 accounts or services. Start each daemon with `--log-file`, since launchd never rotates stdout, and
-keep the Mac awake. The broker reloads an edited secret map, policy file or `broker.yaml` key listed
-in `SWAP` ([`config.rs`](../crates/dekopon-brokerd/src/config.rs)) within seconds, and refuses any
-other change until a restart.
+keep the Mac awake. The broker applies an edited secret map, policy file, or `broker.yaml` peers,
+people, agents, capabilities or `strict` within seconds. It refuses any other edit until a restart:
+providers, their settings, lock and compilation, CA bundles, the socket path, and HTTP, limit,
+asset, storage, chat memory and telemetry settings.
 
 ### One account
 
-Both daemons run as your login, so you edit configuration in place and an agent running as you
-can read it. The gateway and anything else running as you can read the credentials
-and rewrite policy.
+The gateway and anything else running as you can read the credentials and rewrite policy.
 
 1. Keep the secret map, credentials, the socket, the journal and logs in a `0700` directory the
-   checkout ignores; git writes tracked files `0644`.
+   checkout ignores.
 2. Map only your UID in the broker's `identities`, as `dekopon-gatewayd` with its `attestor` grant;
    the gateway's `broker.serverUid` defaults to its own UID.
 3. Run both once in the foreground, since under `KeepAlive` a refused start only loops, then
@@ -132,8 +130,7 @@ administrator:
    login, failing the [ancestor check](#files).
 3. Create each credential file empty, `0600`, owned by its daemon, then edit it with
    `sudo -u <account> -e`: chat and model tokens in the gateway's `--env-file`, provider
-   secrets in the files the broker's secret map names. The broker reads no credential from its
-   environment.
+   secrets [in the broker's](authorization.md#give-one-agent-a-login).
 4. Map both UIDs in the broker's `identities`, the gateway's and its own for `probe`, and set the
    gateway's `broker.serverUid`.
 5. Run each daemon's `check` as its account, then both once in the foreground.
@@ -160,8 +157,7 @@ administrator:
 Upgrade both daemons together from one release; their protocol has no cross-release negotiation.
 
 1. Run the new release's `dekopon-brokerd check` and `dekopon-gatewayd check` on the configuration
-   each will serve. For a broker tree with its credential files mounted or copied into place,
-   pass `--materialized` to the broker check. Start both daemons after the checks pass.
+   each will serve. With its credential files in place, pass `--materialized` to the broker check.
 2. Stop the gateway, then the broker.
 3. Replace both binaries; with a managed provider set, run the new broker's `provider precompile`.
 4. Start the broker, wait for its `probe`, then start the gateway.

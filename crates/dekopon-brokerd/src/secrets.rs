@@ -3099,10 +3099,6 @@ fn parse_token(bytes: Vec<u8>) -> Result<Redacted<String>, SourceError> {
     Ok(Redacted::new(text.to_owned()))
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
 async fn read_private_file(path: &Path, uid: u32, maximum: usize) -> Result<Vec<u8>, SourceError> {
     let owned = path.to_path_buf();
     offload(move || {
@@ -3113,14 +3109,25 @@ async fn read_private_file(path: &Path, uid: u32, maximum: usize) -> Result<Vec<
     })
     .await
     .map_err(|join| classified(SourceError::Internal, &join))?
-    .map_err(|error| {
-        let mapped = match error {
-            FileHygieneError::Io { ref source, .. } => unread(source),
-            FileHygieneError::TooLarge { .. } => SourceError::TooLarge,
-            _ => SourceError::Insecure,
-        };
-        classified(mapped, &error)
-    })
+    .map_err(refused_file)
+}
+
+fn refused_file(error: FileHygieneError) -> SourceError {
+    trace_source_cause(file_category(&error), &error);
+    SourceError::File(error)
+}
+
+fn file_category(error: &FileHygieneError) -> &'static str {
+    match error {
+        FileHygieneError::Io { source, .. } => unread(source).category(),
+        FileHygieneError::TooLarge { .. } => SourceError::TooLarge.category(),
+        FileHygieneError::NotRegular { .. }
+        | FileHygieneError::InsecureMode { .. }
+        | FileHygieneError::WrongOwner { .. }
+        | FileHygieneError::HardLinked { .. }
+        | FileHygieneError::UnsafeAncestor { .. }
+        | FileHygieneError::UntrustedAncestorOwner { .. } => SourceError::Insecure.category(),
+    }
 }
 
 fn unread(error: &std::io::Error) -> SourceError {
@@ -3584,6 +3591,8 @@ pub enum SourceError {
     Config,
     #[error("source file is insecure")]
     Insecure,
+    #[error(transparent)]
+    File(FileHygieneError),
     #[error("source I/O failed")]
     Io,
     #[error("source request timed out")]
@@ -3707,6 +3716,7 @@ impl SourceError {
             Self::Rejected => LoginFailure::Refused,
             Self::Config
             | Self::Insecure
+            | Self::File(_)
             | Self::Io
             | Self::ReauthorizationRequired
             | Self::Missing
@@ -3720,10 +3730,11 @@ impl SourceError {
         }
     }
 
-    pub(crate) const fn category(&self) -> &'static str {
+    pub(crate) fn category(&self) -> &'static str {
         match self {
             Self::Config => "configuration",
             Self::Insecure => "insecure-file",
+            Self::File(error) => file_category(error),
             Self::Io => "io",
             Self::Timeout => "timeout",
             Self::Transport => "transport",
@@ -3849,13 +3860,14 @@ mod tests {
             .expect("test runtime");
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("token");
-        std::os::unix::fs::symlink(directory.path(), &path).expect("link to directory fixture");
+        fs::write(&path, b"secret-bytes").expect("fixture file");
+        let path = path.join("beneath");
 
         let expected = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
-            .expect_err("opening the fixture without following the link fails")
+            .expect_err("nothing opens beneath a regular file")
             .raw_os_error()
             .expect("an unreadable file fails with an errno");
 
@@ -3866,7 +3878,7 @@ mod tests {
                 .expect_err("an unreadable secret file is refused")
         });
 
-        assert!(matches!(refused, super::SourceError::Io), "{refused:?}");
+        assert_eq!(refused.category(), "io", "{refused:?}");
         let records = capture.events_where(
             "dekopon_brokerd::secrets",
             &[("event", "secret_source_cause_classified")],
@@ -5336,7 +5348,9 @@ secrets:
         assert_eq!(loaded.catalog.drns().count(), 1);
         assert!(matches!(
             super::read_private_file(&root.join("token"), owner, 4096).await,
-            Err(super::SourceError::Io)
+            Err(super::SourceError::File(
+                super::FileHygieneError::NotRegular { .. }
+            ))
         ));
     }
 

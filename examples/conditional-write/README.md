@@ -5,8 +5,8 @@ capabilities to the sender and agent. The broker injects the API token outside
 the model and provider.
 
 1. Create an app from the [Slack manifest](../slack/manifest.yaml).
-2. Copy `secret-map.yaml.example` and add a token file. Set the map and token to `0600`.
-3. Replace the UID, socket, Slack IDs and API host in both configs. Use a `0700` socket directory and `0600` config and policy files.
+2. Copy `secret-map.yaml.example` and add its [token file](../../docs/authorization.md#give-one-agent-a-login).
+3. Replace the UID, socket, Slack IDs and API host in both configs. Use a `0700` socket directory and `0600` files.
 4. Start the model endpoint, then run:
 
    ```console

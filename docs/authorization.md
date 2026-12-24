@@ -77,16 +77,10 @@ fences that capability only, not the agent's Slack replies.
 
 ## Limit reads to the current thread
 
-In a fresh checkout's `examples/thread-reader`, check [broker.yaml](../examples/thread-reader/broker.yaml)
-and [policies.cedar](../examples/thread-reader/policies.cedar). Install the
-[example map](../examples/thread-reader/secret-map.yaml.example) to check bindings.
-
-```sh
-install -m 600 secret-map.yaml.example secret-map.yaml
-dekopon-brokerd check broker.yaml
-```
-
-Replace the UID, Slack IDs and paths before deployment. Use one workspace's credentials.
+Copy [broker.yaml](../examples/thread-reader/broker.yaml),
+[policies.cedar](../examples/thread-reader/policies.cedar) and the
+[map](../examples/thread-reader/secret-map.yaml.example), as `secret-map.yaml`, all mode `0600`.
+Replace the UID, Slack IDs and paths. Use one workspace's credentials.
 Ask the agent for replies in a Slack thread.
 
 ```sh
@@ -103,12 +97,90 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
 |---|---|
 | `action in Dekopon::Action::"http-probe:read-only"` | `action in Dekopon::Action::"http-probe:*"` |
 
-Replace broader permits with `:read-only`.
+## Give one agent a login
+
+The broker adds the key to one agent's requests to one host; the agent never sees it. These steps
+give `starter`, from [Try it](../README.md#try-it), a key for `api.example.com`. Use your own agent,
+person, path and host, with its port unless that is 443. DRN means Dekopon resource name: the
+`drn:` name configuration and policy give a secret or a chat sender.
+
+1. As the broker's account, in the folder that holds `broker.yaml`, paste this, then the key and
+   Enter. It won't overwrite a secret map you have; add the entry there yourself.
+
+   ```sh
+   (
+   set -C; umask 077
+   read -rs key && printf %s "$key" > api-key
+   cat > secret-map.yaml <<END
+   apiVersion: dekopon.dev/secret-map/v1alpha1
+   mapRevision: first-login
+   secrets:
+     - drn: drn:secret:example/api-key
+       source: {kind: secureFile, path: "$PWD/api-key"}
+       destinations: [api.example.com]
+       bindings:
+         - id: example-api
+           capabilities: [http-probe.fetch]
+           sink: httpBearer
+           allowedHosts: [api.example.com]
+           allowedMethods: [GET]
+           allowedPaths: [{match: segmentPrefix, path: /v1}]
+           allowQuery: true
+   END
+   )
+   ```
+
+2. Copy `http-probe-provider.wasm` from `examples/providers` into `providers`, and merge this into
+   `broker.yaml`. Only agents under `agents` get the key.
+
+   ```yaml
+   secretMapPath: secret-map.yaml
+   providers:
+     - providers/http-probe-provider.wasm
+   capabilities:
+     http-probe:
+       constraints:
+         timeoutMs: 10000
+         http:
+           allowedHosts: [api.example.com]
+           allowedMethods: [GET]
+           maxRequests: 1
+           maxRequestBytes: 16384
+           maxResponseBytes: 1048576
+       capabilities:
+         http-probe.fetch: {}
+   agents:
+     starter:
+       credentials:
+         http-probe: ["drn:secret:example/api-key"]
+   ```
+
+3. Add this to `policies.cedar`:
+
+   ```cedar
+   @id("starter-fetches")
+   permit(principal == Dekopon::Principal::"you",
+          action == Dekopon::Action::"http-probe.fetch",
+          resource == Dekopon::Provider::"http-probe")
+   when { context.via == "dekopon-gatewayd" && context.agent == "starter" };
+   ```
+
+4. Run `dekopon-brokerd check --materialized broker.yaml`, which reads the key file too. Restart
+   the broker for the new provider, then ask the agent:
+
+   ```text
+   run `httpprobe fetch --uri https://api.example.com/v1/me` and quote what it prints
+   ```
+
+To change the key, write the new one into `api-key`; the next call uses it.
+
+To take the login back, delete the agent's entry under `agents` and the permit; with the permit
+left, requests go out without a key. Both apply within seconds. Then delete `api-key` and the map
+entry; if it was the only one, delete `secret-map.yaml` and the `secretMapPath` line. Revoke the key.
 
 ## `secret.use` and public DRNs
 
-An agent holds only the credentials its config lists, so a broad Cedar permit can't lend it
-another's account. The broker's own `secret.use` permit covers listed defaults alone.
+The broker's own `secret.use` permit covers listed defaults alone.
 
 List one default per host. A host none binds is refused, so a missing login never becomes an
 anonymous request. Where none is needed, list a secret-map entry with `sink: none` and no `source`.
@@ -117,14 +189,7 @@ As `reader`, append `--bearer drn:secret:slack/archive`. A pick requires an owne
 (`reader-may-select-archive`) and a binding.
 Refusals conceal which unlisted names exist, but a public DRN can reveal its purpose.
 
-Custom key header:
-
-```yaml
-- id: search
-  capabilities: [search.web]
-  sink: httpHeader
-  header: X-Subscription-Token
-```
+For a custom key header, bind `sink: httpHeader` and `header: X-Subscription-Token`.
 
 For two GitHub organizations, install the app in each and create one `githubApp` entry per
 installation. Both reach one host, so list one as the default and the other under `pick`. Select it
@@ -145,8 +210,7 @@ A shared chat keeps what an agent reads there, mail included, for the next perso
 
 ## Give one agent's VMs a login
 
-[`examples/vm-login`](../examples/vm-login/) is the whole configuration, with a made-up token: only
-`builder`'s VMs use the Claude login. The broker sends it to vm-runner in `x-dekopon-egress-push`,
+In [`examples/vm-login`](../examples/vm-login/), only `builder`'s VMs use the Claude login. The broker sends it to vm-runner in `x-dekopon-egress-push`,
 so the runner must be a version that reads that header. The agent and the VM never see the token,
 but anyone allowed to run `builder`'s VM commands can spend it.
 
@@ -175,22 +239,9 @@ Upstream token scope bounds effects.
 
 ## Example
 
-Alice may drive `reviewer`, whose pull-request comments must name `dekopon-agents` as owner:
+Whatever the permits say, pull-request comments must name `dekopon-agents` as owner:
 
 ```cedar
-@id("alice-may-prompt-reviewer")
-permit(principal == Dekopon::Principal::"alice",
-       action == Dekopon::Action::"agent.prompt",
-       resource == Dekopon::Agent::"reviewer")
-when { context.via == "dekopon-gatewayd" };
-
-@id("reviewer-reads-and-comments")
-permit(principal == Dekopon::Principal::"alice",
-       action in [Dekopon::Action::"gh.pull-request.read",
-                  Dekopon::Action::"gh.pull-request.comment"],
-       resource == Dekopon::Provider::"gh")
-when { context.via == "dekopon-gatewayd" && context.agent == "reviewer" };
-
 @id("comments-stay-in-dekopon-agents")
 forbid(principal, action == Dekopon::Action::"gh.pull-request.comment", resource)
 when { context has request }

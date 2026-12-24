@@ -7,8 +7,7 @@ use std::{
 
 use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard, OffloadTrace, offload};
 use dekopon_core::{
-    FileHygieneError, FileTier, Redacted, SecretDrn, private_file::open_lock_file,
-    read_trusted_file,
+    FileTier, Redacted, SecretDrn, private_file::open_lock_file, read_trusted_file,
 };
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
@@ -284,19 +283,8 @@ fn valid_digest(digest: &Option<String>) -> bool {
 }
 
 fn read_record(path: &Path, uid: u32) -> Result<OAuth2Record, SourceError> {
-    let bytes = read_trusted_file(path, uid, FileTier::Private, RECORD_BYTES).map_err(|error| {
-        let mapped = match error {
-            FileHygieneError::Io { .. } => SourceError::Io,
-            FileHygieneError::TooLarge { .. } => SourceError::TooLarge,
-            FileHygieneError::NotRegular { .. }
-            | FileHygieneError::InsecureMode { .. }
-            | FileHygieneError::WrongOwner { .. }
-            | FileHygieneError::HardLinked { .. }
-            | FileHygieneError::UnsafeAncestor { .. }
-            | FileHygieneError::UntrustedAncestorOwner { .. } => SourceError::Insecure,
-        };
-        classified(mapped, &error)
-    })?;
+    let bytes = read_trusted_file(path, uid, FileTier::Private, RECORD_BYTES)
+        .map_err(super::refused_file)?;
     let record: OAuth2Record = serde_json::from_slice(&bytes)
         .map_err(|source| classified(SourceError::Malformed, &source))?;
     let valid = match &record {
@@ -330,7 +318,7 @@ fn read_record(path: &Path, uid: u32) -> Result<OAuth2Record, SourceError> {
 fn stored_record(path: &Path, uid: u32) -> Result<Option<OAuth2Record>, SourceError> {
     match read_record(path, uid) {
         Ok(record) => Ok(Some(record)),
-        Err(SourceError::Io) if absent(path) => Ok(None),
+        Err(SourceError::File(_)) if absent(path) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -415,6 +403,7 @@ async fn run(inputs: RefreshInputs, span: tracing::Span) -> Result<Vec<u8>, Sour
                     SourceError::ReauthorizationRequired => "reauth-required",
                     SourceError::Config
                     | SourceError::Insecure
+                    | SourceError::File(_)
                     | SourceError::Io
                     | SourceError::Timeout
                     | SourceError::Transport
