@@ -40,6 +40,7 @@ impl From<ResponsesUsage> for ModelUsage {
                 .output_tokens_details
                 .and_then(|details| details.reasoning_tokens),
             total_tokens: usage.total_tokens,
+            cost: None,
         }
     }
 }
@@ -83,6 +84,7 @@ impl<CacheWrite> From<ChatUsage<CacheWrite>> for ModelUsage {
                 .completion_tokens_details
                 .and_then(|details| details.reasoning_tokens),
             total_tokens: usage.total_tokens,
+            cost: None,
         }
     }
 }
@@ -149,6 +151,7 @@ impl From<MessagesUsage> for ModelUsage {
             total_tokens: input_tokens
                 .zip(usage.output_tokens)
                 .map(|(input, output)| input.saturating_add(output)),
+            cost: None,
         }
     }
 }
@@ -567,6 +570,7 @@ mod tests {
                 output_tokens: Some(30),
                 reasoning_output_tokens: Some(7),
                 total_tokens: Some(150),
+                cost: None,
             }
         );
     }
@@ -603,6 +607,7 @@ mod tests {
                 output_tokens: Some(1),
                 reasoning_output_tokens: None,
                 total_tokens: Some(32_026),
+                cost: None,
             }
         );
     }

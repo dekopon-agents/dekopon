@@ -34,6 +34,7 @@ pub struct AttemptTiming {
     pub duration: Duration,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum AttemptOutcome {
     Succeeded(Option<ModelUsage>),
     Cancelled(Option<ModelUsage>),
@@ -152,11 +153,13 @@ impl InferenceError {
         match self {
             Self::DeadlineExceeded
             | Self::Transport(TransportFailure::Credential(ChatGptError::Request(_))) => true,
+            Self::Provider(context) if context.refused_by_policy() => false,
+            Self::Provider(context) if context.blames_upstream() => true,
             Self::Provider(context) | Self::Transport(TransportFailure::Http { context, .. })
                 if context.status == Some(402)
                     || context.billing == crate::error::Billing::OutOfCredit =>
             {
-                self.kind() != InferenceErrorKind::Declined
+                true
             }
             Self::Provider(_) | Self::RateLimited(_) | Self::Transport(_) | Self::Protocol(_) => {
                 retry_delay(self, StreamEnd::Read(None)).is_some()

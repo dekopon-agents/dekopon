@@ -46,12 +46,24 @@ impl RepeatRow {
     fn every(&self) -> Duration {
         Duration::from_secs(self.every_seconds.get().into())
     }
+
+    fn next_after(&self, due: SystemTime, now: SystemTime) -> SystemTime {
+        let Ok(late) = now.duration_since(due) else {
+            return due;
+        };
+        let into = Duration::new(
+            late.as_secs() % u64::from(self.every_seconds.get()),
+            late.subsec_nanos(),
+        );
+        now + (self.every() - into)
+    }
 }
 
 pub(crate) enum Schedule {
     Repeat {
         probe: Option<Probe>,
         every_seconds: NonZeroU32,
+        first: Option<Duration>,
     },
     Once {
         after: Duration,
@@ -69,6 +81,7 @@ struct Wake {
     anchor: Anchor,
     note: String,
     next_at: SystemTime,
+    retry_at: Option<SystemTime>,
     kind: WakeKind,
     run_as: Option<RunAs>,
     pending: Option<Pending>,
@@ -192,12 +205,17 @@ impl Wake {
         }
     }
 
+    fn due_at(&self) -> SystemTime {
+        self.retry_at.unwrap_or(self.next_at)
+    }
+
     fn summary(&self, now: SystemTime) -> WakeSummary {
         let until = |at: SystemTime| at.duration_since(now).unwrap_or_default();
         WakeSummary {
             id: self.id,
             note: self.note.clone(),
-            due_in: until(self.next_at),
+            due_at: self.due_at(),
+            due_in: until(self.due_at()),
             watch: match &self.kind {
                 WakeKind::Once | WakeKind::Subscription { .. } => None,
                 WakeKind::Repeat(repeat) => Some(WatchSummary::Repeat {
@@ -238,10 +256,9 @@ impl Wake {
     fn origin(&self, pending: &Pending) -> WakeOrigin {
         match &self.kind {
             WakeKind::Subscription { target } => WakeOrigin::Subscription(target.clone()),
-            WakeKind::Repeat(repeat) => match repeat.check.as_ref().map(|check| check.state) {
-                Some(CheckState::Ready) => WakeOrigin::Repeat,
-                Some(CheckState::Failed) | None => WakeOrigin::Scheduled,
-            },
+            WakeKind::Repeat(repeat) => {
+                WakeOrigin::Repeat(repeat.check.as_ref().map(|check| check.state))
+            }
             WakeKind::Watch { .. } if self.is_digest() => {
                 WakeOrigin::Digest(pending.delivery.digest_check)
             }
@@ -357,6 +374,7 @@ impl Wake {
             anchor,
             note: row.note,
             next_at: at(row.next_at_ms),
+            retry_at: None,
             kind,
             run_as,
             pending: row.pending.map(|delivery| Pending {
@@ -517,7 +535,7 @@ impl Fired {
                 "[gateway: daily space digest] Verify the waiting items through granted reads. Post one concise threaded digest of stale PRs, unanswered review requests and unassigned issues only if nonempty and changed. Write GitHub logins as plain text so nobody gets pinged. Otherwise call decline_chat_reply, including after read work. This turn runs as the space alone.\n{}",
                 self.text
             ),
-            WakeOrigin::Scheduled | WakeOrigin::Repeat => self.text,
+            WakeOrigin::Scheduled | WakeOrigin::Repeat(_) => self.text,
         };
         self.anchor.inbound(
             self.id,
@@ -688,7 +706,7 @@ impl Tick {
                     }
                     WakeOrigin::Digest(CheckState::Ready)
                     | WakeOrigin::Scheduled
-                    | WakeOrigin::Repeat
+                    | WakeOrigin::Repeat(_)
                     | WakeOrigin::Subscription(_) => {
                         record_digest(self.id, WakeOperation::Fired, None);
                     }
@@ -970,6 +988,7 @@ impl WakeStore {
                     anchor,
                     note: format!("PR subscription {}#{}", target.repository, target.number),
                     next_at: now + expiry,
+                    retry_at: None,
                     kind: WakeKind::Subscription { target },
                     run_as: Some(RunAs::Space),
                     pending: None,
@@ -1173,6 +1192,7 @@ impl WakeStore {
             Schedule::Repeat {
                 probe,
                 every_seconds,
+                first,
             } => {
                 self.check_repeat(&anchor, every_seconds)?;
                 let repeat = RepeatRow {
@@ -1183,7 +1203,10 @@ impl WakeStore {
                         prev: probe.prev,
                     }),
                 };
-                (now + repeat.every(), WakeKind::Repeat(repeat))
+                (
+                    now + first.unwrap_or(repeat.every()),
+                    WakeKind::Repeat(repeat),
+                )
             }
             Schedule::Once { after } => (now + after, WakeKind::Once),
             Schedule::Watch {
@@ -1199,7 +1222,6 @@ impl WakeStore {
                 },
             ),
         };
-        let maximum = self.bounds.max_per_subject;
         let summary = self.mutate_with_id(
             |_| WakeOperation::Expired,
             |wakes, next_id| {
@@ -1215,21 +1237,13 @@ impl WakeStore {
                 {
                     return Err(WakeRefusal::DigestExists);
                 }
-                let pending = wakes
-                    .iter()
-                    .filter(|wake| {
-                        wake.anchor.subject() == anchor.subject() && !wake.is_subscription()
-                    })
-                    .count();
-                if pending >= maximum {
-                    return Err(WakeRefusal::Full { maximum });
-                }
                 let wake = Wake {
                     id: next_id.take(),
                     _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note,
                     next_at,
+                    retry_at: None,
                     kind,
                     run_as,
                     pending: None,
@@ -1324,7 +1338,7 @@ impl WakeStore {
         let state = self.state.lock();
         let wakes = state.wakes.iter().filter_map(|wake| match &wake.pending {
             Some(pending) => pending.offer.at(),
-            None => Some(wake.next_at),
+            None => Some(wake.due_at()),
         });
         let jobs = state.jobs.iter().filter_map(EndedJob::next_at);
         wakes.chain(jobs).min()
@@ -1351,14 +1365,15 @@ impl WakeStore {
                         }
                         return true;
                     }
-                    if wake.next_at > now {
+                    if wake.due_at() > now {
                         return true;
                     }
+                    wake.retry_at = None;
                     let due = wake.next_at;
                     match &wake.kind {
                         WakeKind::Subscription { .. } => false,
                         WakeKind::Repeat(repeat) => {
-                            wake.next_at = now + repeat.every();
+                            wake.next_at = repeat.next_after(wake.next_at, now);
                             if let Some(check) = &repeat.check {
                                 ticks.push(Tick {
                                     id: wake.id,
@@ -1433,7 +1448,16 @@ impl WakeStore {
                     .iter_mut()
                     .find(|wake| wake.id == id && wake.pending.is_none())
                 {
-                    wake.next_at = at;
+                    match &wake.kind {
+                        // The skipped time stays stored, because later ones count from it.
+                        WakeKind::Repeat(repeat) => {
+                            wake.next_at -= repeat.every();
+                            wake.retry_at = Some(at);
+                        }
+                        WakeKind::Once | WakeKind::Subscription { .. } | WakeKind::Watch { .. } => {
+                            wake.next_at = at;
+                        }
+                    }
                 }
             },
         )
@@ -1443,39 +1467,61 @@ impl WakeStore {
         &self,
         ticket: DeliveryTicket,
         disposition: DeliveryDisposition,
-    ) -> Result<(), StoreFailed> {
+    ) -> Result<Option<String>, StoreFailed> {
         let (conversation, delivered) = ticket.settled();
-        match disposition {
-            DeliveryDisposition::Handled | DeliveryDisposition::Orphaned => {}
+        let now = SystemTime::now();
+        let lost = match disposition {
+            DeliveryDisposition::Handled => None,
+            DeliveryDisposition::Orphaned => Some("its agent no longer answers here"),
+            DeliveryDisposition::Refused => {
+                Some("the person or channel it ran for no longer has access here")
+            }
             DeliveryDisposition::Rejected => {
-                self.reoffer(delivered, SystemTime::now());
-                return Ok(());
+                self.reoffer(delivered, now);
+                return Ok(None);
             }
             DeliveryDisposition::Unposted(text) => {
                 let saved = match delivered {
                     Delivered::Wake(id) => self.owe_post(id, text),
                     Delivered::Job(_) => Ok(()),
                 };
-                self.reoffer(delivered, SystemTime::now());
-                return saved;
+                self.reoffer(delivered, now);
+                return saved.map(|()| None);
             }
-        }
+        };
         match delivered {
-            Delivered::Wake(id) => self.mutate(
-                |_| WakeOperation::Fired,
-                |wakes| {
-                    if let Some(index) = wakes.iter().position(|wake| wake.id == id) {
+            Delivered::Wake(id) => {
+                let removed = self.mutate(
+                    |_| WakeOperation::Fired,
+                    |wakes| {
+                        let index = wakes.iter().position(|wake| wake.id == id)?;
                         if wakes[index].removed_once_delivered() {
                             wakes.remove(index);
-                        } else {
-                            wakes[index].pending = None;
+                            return None;
                         }
-                    }
-                },
-            ),
-            Delivered::Job(id) => self.retire_jobs(&mut self.state.lock(), |job| {
-                job.id() == id && job.key == conversation
-            }),
+                        let wake = &mut wakes[index];
+                        wake.pending = None;
+                        if let WakeKind::Repeat(repeat) = &wake.kind {
+                            if lost.is_some() {
+                                wakes.remove(index);
+                                return lost;
+                            }
+                            wake.next_at = repeat.next_after(wake.next_at, now);
+                        }
+                        None
+                    },
+                )?;
+                Ok(removed.map(|reason| {
+                    tracing::info!(event = "gateway_wake_removed", wake.id = %id, reason, "gateway.wake.removed");
+                    // The note stays out: it can hold what this chat may no longer read.
+                    format!("I removed repeating wake {id}, because {reason}.")
+                }))
+            }
+            Delivered::Job(id) => self
+                .retire_jobs(&mut self.state.lock(), |job| {
+                    job.id() == id && job.key == conversation
+                })
+                .map(|()| None),
         }
     }
 

@@ -5,7 +5,7 @@ use std::{
 
 use dekopon_capability::EffectKind;
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUseProposal,
+    Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUse,
 };
 use dekopon_policy::{
     DEFAULT_SECRET_USE_POLICY_ID, SecretSelection, SecretUseEffect, SecretUsePolicy,
@@ -456,7 +456,7 @@ impl SecretCatalog {
             .collect()
     }
 
-    fn http_binding(
+    pub(crate) fn http_binding(
         &self,
         capability: &CapabilityId,
         secret: &SecretDrn,
@@ -464,14 +464,7 @@ impl SecretCatalog {
         self.bindings.iter().find(|binding| {
             &binding.secret == secret
                 && binding.capabilities.contains(capability)
-                && match binding.sink {
-                    SecretSinkKind::HttpBearer
-                    | SecretSinkKind::HttpBasic
-                    | SecretSinkKind::HttpBot
-                    | SecretSinkKind::HttpHeader
-                    | SecretSinkKind::Nothing => true,
-                    SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
-                }
+                && binding.serves_http()
         })
     }
 
@@ -603,6 +596,19 @@ impl SecretCatalog {
     }
 }
 
+impl SecretUseBinding {
+    pub(crate) const fn serves_http(&self) -> bool {
+        match self.sink {
+            SecretSinkKind::HttpBearer
+            | SecretSinkKind::HttpBasic
+            | SecretSinkKind::HttpBot
+            | SecretSinkKind::HttpHeader
+            | SecretSinkKind::Nothing => true,
+            SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
+        }
+    }
+}
+
 pub(crate) fn same_destination(left: &str, right: &str) -> bool {
     fn host(authority: &str) -> &str {
         authority.strip_suffix(":443").unwrap_or(authority)
@@ -662,6 +668,7 @@ pub(crate) enum CommandLogin<'a> {
     },
     Unbound(&'a BTreeSet<SecretDrn>),
     NeedsName(&'a BTreeSet<SecretDrn>),
+    NeedsRunner(Option<&'a BTreeSet<SecretDrn>>),
 }
 
 pub(crate) struct SelectedSecret<'a> {
@@ -674,14 +681,14 @@ impl Broker {
         &self,
         actor: &Actor,
         capability: &CapabilityId,
-    ) -> Vec<SecretUseProposal> {
+    ) -> Vec<SecretUse> {
         self.constraints
             .get(capability)
             .and_then(|set| self.constraints.listed(actor, &set.provider))
             .map(|list| self.secrets.default_bindings(list, capability))
             .unwrap_or_default()
             .into_iter()
-            .filter_map(SecretUseBinding::proposal)
+            .filter_map(SecretUseBinding::secret_use)
             .collect()
     }
 
@@ -704,13 +711,13 @@ impl Broker {
         &self,
         actor: &Actor,
         capability: &CapabilityId,
-        proposal: &SecretUseProposal,
+        secret_use: &SecretUse,
     ) -> Option<SelectedSecret<'_>> {
         let binding = self
             .secrets
             .bindings
             .iter()
-            .find(|binding| binding.matches(capability, proposal))?;
+            .find(|binding| binding.matches(capability, secret_use))?;
         self.select_binding(actor, capability, binding)
     }
 
@@ -780,7 +787,9 @@ impl Broker {
                     {
                         (Some(UnnamedCall::NeedsName), Some(LoginGap::Unnamed))
                     }
-                    CommandLogin::NeedsName(_) | CommandLogin::Unbound(_) => {
+                    CommandLogin::NeedsName(_)
+                    | CommandLogin::NeedsRunner(_)
+                    | CommandLogin::Unbound(_) => {
                         (Some(UnnamedCall::Refused), Some(LoginGap::EveryHost))
                     }
                     CommandLogin::One { binding, .. } => (None, uncovered(&[binding], http)),

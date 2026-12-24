@@ -343,11 +343,16 @@ impl MessageId {
         match self {
             Self::Wake {
                 notice,
-                origin: WakeOrigin::Scheduled,
+                origin:
+                    WakeOrigin::Scheduled
+                    | WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed)),
                 ..
             } => Some(notice),
             Self::Wake {
-                origin: WakeOrigin::Repeat | WakeOrigin::Subscription(_) | WakeOrigin::Digest(_),
+                origin:
+                    WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))
+                    | WakeOrigin::Subscription(_)
+                    | WakeOrigin::Digest(_),
                 ..
             }
             | Self::Native(_)
@@ -422,7 +427,7 @@ impl MessageId {
                 ..
             } => Trigger::Probe,
             Self::Wake {
-                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat | WakeOrigin::Subscription(_),
+                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
             Self::Job { .. } | Self::Subagent { .. } => Trigger::Job,

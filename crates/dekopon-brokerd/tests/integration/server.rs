@@ -688,55 +688,6 @@ pub(super) async fn wait_for_socket(
     panic!("broker fixture socket did not become owner-only within thirty seconds");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_attested_invoke_over_the_socket_succeeds_for_an_attestor_peer() {
-    let uid = current_uid();
-    let directory = private_directory();
-    let socket_path = directory.path().join("broker.sock");
-    let listener = bind_fixture(&socket_path);
-    let broker = broker("broker-attested-invoke").await;
-    let mut identities = BTreeMap::new();
-    identities.insert(
-        uid,
-        MappedPeer {
-            context: context("caller"),
-            attestor: Some(attestor_grant()),
-        },
-    );
-    let limits = server_limits();
-    let server = BrokerServer::new(broker, identities, limits).expect("server limits valid");
-    let (shutdown_send, shutdown_receive) = oneshot::channel::<()>();
-    let task = tokio::spawn(server.serve(listener, shutdown_on(shutdown_receive)));
-
-    let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client starts");
-    let (streams, stdout) = stdio(None);
-    let result = client
-        .invoke(
-            Some(session()),
-            request("invoke-attested-socket"),
-            streams,
-            async |_upcall| unreachable!(),
-        )
-        .await
-        .expect("attested invocation completes");
-    assert_eq!(
-        stdout.join().unwrap(),
-        b"{\"text\":\"HELLO THROUGH BROKER\"}\n"
-    );
-    assert_eq!(result.result.outcome, InvocationOutcome::Succeeded);
-
-    let records = audit_records(("invocation.id", "invoke-attested-socket"));
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[0].field("principal"), Some("cpetersen"));
-    assert_eq!(records[0].field("via"), Some("caller"));
-    assert_eq!(records[0].field("subject"), Some(SLACK_SUBJECT));
-
-    shutdown_send.send(()).expect("signal clean shutdown");
-    task.await
-        .expect("server task exits")
-        .expect("server shuts down");
-}
-
 #[derive(Debug)]
 struct PanickingResolver;
 
@@ -980,6 +931,10 @@ async fn an_attested_invoke_from_a_peer_without_a_grant_is_denied_not_erred() {
         Some("caller"),
         "an unauthorized claim is recorded against the peer that made it"
     );
+    assert_eq!(records[0].field("actor.kind"), Some("agent"));
+    assert_eq!(records[0].field("actor.id"), Some("brokerd-test"));
+    assert_eq!(records[0].field("subject"), Some(SLACK_SUBJECT));
+    assert_eq!(records[0].field("via"), None);
     assert_eq!(
         records[0].field("decision.reason"),
         Some("attestation-denied")
@@ -1101,55 +1056,13 @@ async fn unsolicited_upcall_result_is_an_invalid_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn attested_capabilities_over_the_socket() {
+async fn an_attested_inspection_from_a_peer_without_a_grant_is_refused() {
     let uid = current_uid();
     let directory = private_directory();
     let limits = server_limits();
-
-    let granted_path = directory.path().join("granted.sock");
-    let granted_listener = bind_fixture(&granted_path);
-    let granted_broker = broker("broker-granted-capabilities").await;
-    let mut identities = BTreeMap::new();
-    identities.insert(
-        uid,
-        MappedPeer {
-            context: context("caller"),
-            attestor: Some(attestor_grant()),
-        },
-    );
-    let granted =
-        BrokerServer::new(granted_broker, identities, limits).expect("server limits valid");
-    let (granted_stop, granted_stopped) = oneshot::channel::<()>();
-    let granted_task = tokio::spawn(granted.serve(granted_listener, shutdown_on(granted_stopped)));
-
-    let client = BrokerClient::new(&granted_path, uid, limits.frame).expect("client starts");
-    let surface = client
-        .session_surface(Some(session()))
-        .await
-        .expect("an attestor peer may inspect the attested context");
-    assert_eq!(surface.capabilities.len(), 1);
-    assert_eq!(
-        surface.capabilities[0].capability.id.as_str(),
-        "cli-probe.upper"
-    );
-    assert_eq!(
-        surface
-            .participant
-            .as_ref()
-            .map(|speaker| speaker.principal.as_str()),
-        Some("cpetersen"),
-        "the attested subject's one principal is named for display"
-    );
-
-    granted_stop.send(()).expect("signal clean shutdown");
-    granted_task
-        .await
-        .expect("server task exits")
-        .expect("server shuts down");
-
-    let ungranted_path = directory.path().join("ungranted.sock");
-    let ungranted_listener = bind_fixture(&ungranted_path);
-    let ungranted_broker = broker("broker-ungranted-capabilities").await;
+    let socket_path = directory.path().join("broker.sock");
+    let listener = bind_fixture(&socket_path);
+    let broker = broker("broker-ungranted-capabilities").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -1158,13 +1071,11 @@ async fn attested_capabilities_over_the_socket() {
             attestor: None,
         },
     );
-    let ungranted =
-        BrokerServer::new(ungranted_broker, identities, limits).expect("server limits valid");
-    let (ungranted_stop, ungranted_stopped) = oneshot::channel::<()>();
-    let ungranted_task =
-        tokio::spawn(ungranted.serve(ungranted_listener, shutdown_on(ungranted_stopped)));
+    let server = BrokerServer::new(broker, identities, limits).expect("server limits valid");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
 
-    let client = BrokerClient::new(&ungranted_path, uid, limits.frame).expect("client starts");
+    let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client starts");
     let refused = client
         .session_surface(Some(session()))
         .await
@@ -1174,9 +1085,8 @@ async fn attested_capabilities_over_the_socket() {
     };
     assert_eq!(code, ERROR_UNAUTHENTICATED);
 
-    ungranted_stop.send(()).expect("signal clean shutdown");
-    ungranted_task
-        .await
+    stop.send(()).expect("signal clean shutdown");
+    task.await
         .expect("server task exits")
         .expect("server shuts down");
 }
@@ -1621,10 +1531,11 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
     assert!(!sent_stdout.join().unwrap().is_empty());
     assert_eq!(sent_ids, vec![1]);
     assert!(sent.descriptors.is_empty());
-    assert_eq!(
-        audit_records(("authorized.by", "broker-asset-descriptors")).len(),
-        4
-    );
+    let records = audit_records(("authorized.by", "broker-asset-descriptors"));
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0].field("principal"), Some("cpetersen"));
+    assert_eq!(records[0].field("via"), Some("caller"));
+    assert_eq!(records[0].field("subject"), Some(SLACK_SUBJECT));
 
     let mut invocation = request("caught-over-budget");
     invocation.capability = capability.clone();

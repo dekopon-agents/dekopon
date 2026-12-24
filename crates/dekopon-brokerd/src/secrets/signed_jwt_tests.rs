@@ -694,7 +694,7 @@ async fn vm_broker_with(
         )])
         .unwrap()
         .with_agent_credentials(
-            serde_json::from_value(json!({"agent": {"vm": {"pick": [PERSONA, SECOND_PERSONA, RUNNER_DRN, SECOND_RUNNER]}}}))
+            serde_json::from_value(json!({"agent": {"vm": {"default": [RUNNER_DRN], "pick": [PERSONA, SECOND_PERSONA, SECOND_RUNNER]}}}))
                 .unwrap(),
         );
     let broker = Broker::new(
@@ -718,6 +718,26 @@ async fn boot(
     user: &str,
     runner: &str,
     change: impl FnOnce(&mut Vec<dekopon_core::VmPrecondition>),
+) -> (dekopon_capability::InvocationResult, Vec<u8>) {
+    boot_proposing(broker, user, |secret_use| {
+        let dekopon_core::SecretUseProposal::VmPreconditions {
+            secret,
+            preconditions,
+        } = secret_use
+        else {
+            panic!("expected VM preconditions")
+        };
+        assert_eq!(secret.as_str(), RUNNER_DRN);
+        *secret = runner.parse().unwrap();
+        change(preconditions);
+    })
+    .await
+}
+
+async fn boot_proposing(
+    broker: &Broker,
+    user: &str,
+    change: impl FnOnce(&mut dekopon_core::SecretUseProposal),
 ) -> (dekopon_capability::InvocationResult, Vec<u8>) {
     let actor = AuthenticatedContext::new(
         "gateway".parse().unwrap(),
@@ -750,16 +770,7 @@ async fn boot(
         panic!("expected the vm proposal")
     };
     let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
-    let dekopon_core::SecretUseProposal::VmPreconditions {
-        secret,
-        preconditions,
-    } = &mut secret_use
-    else {
-        panic!("expected VM preconditions")
-    };
-    assert_eq!(secret.as_str(), RUNNER_DRN);
-    *secret = runner.parse().unwrap();
-    change(preconditions);
+    change(&mut secret_use);
     let invocation = format!("vm-boot-{user}")
         .parse::<dekopon_core::InvocationId>()
         .unwrap();
@@ -1021,6 +1032,86 @@ async fn two_callers_boot_with_their_own_bearers_and_the_same_two_logins() {
         }
     }
     assert_eq!(server.recorded().len(), 4);
+    server.join();
+}
+
+#[tokio::test]
+async fn a_left_out_runner_sends_what_naming_the_default_runner_sends() {
+    let (_, jwks) = published();
+    let server = LoopbackServer::sequence(vec![http_json(&jwks); 2]);
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) =
+        vm_broker(directory.path(), &format!("{}/jwks", server.url()), "").await;
+    let site = json!([{ "name": "site", "secret": PERSONA }]);
+    let mut seen = Vec::new();
+    for proposal in [
+        json!({ "kind": "vmPreconditions", "preconditions": site }),
+        json!({ "kind": "vmPreconditions", "secret": RUNNER_DRN, "preconditions": site }),
+    ] {
+        let captured = CaptureLayer::workspace();
+        let (result, _) = boot_proposing(&broker, "u123", |secret_use| {
+            *secret_use = serde_json::from_value(proposal).unwrap();
+        })
+        .with_subscriber(tracing_subscriber::registry().with(captured.clone()))
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let decisions = captured.events_where(
+            "dekopon_broker::audit",
+            &[("decision.point", "invocation"), ("secret", RUNNER_DRN)],
+        );
+        assert_eq!(decisions.len(), 1, "{}", captured.events_text());
+        assert!(captured.records().iter().any(|record| {
+            record.field("slot") == Some("site") && record.field("secret") == Some(PERSONA)
+        }));
+        let sent = transport
+            .requests()
+            .into_iter()
+            .skip(seen.len() * 2)
+            .map(|request| {
+                let headers = request
+                    .sent
+                    .headers
+                    .iter()
+                    .map(|header| {
+                        let value = String::from_utf8(header.value.clone()).unwrap();
+                        let Some(encoded) = value.strip_prefix("v1.") else {
+                            return (header.name.clone(), json!(value));
+                        };
+                        let mut logins: Value =
+                            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap())
+                                .unwrap();
+                        // Each signing mints its own token, id and expiry.
+                        for login in logins.as_array_mut().unwrap() {
+                            for minted in ["value", "id", "expiresAt"] {
+                                assert!(login.as_object_mut().unwrap().remove(minted).is_some());
+                            }
+                        }
+                        (header.name.clone(), logins)
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    request.sent.method,
+                    request.sent.uri,
+                    headers,
+                    request.sent.body,
+                )
+            })
+            .collect::<Vec<_>>();
+        let [(_, _, create, _), (_, _, exec, _)] = sent.as_slice() else {
+            panic!("expected a reservation and an exec: {sent:?}")
+        };
+        let bearer = (
+            "authorization".to_owned(),
+            json!(format!("Bearer {RUNNER_BEARER}")),
+        );
+        assert!(create.contains(&bearer) && exec.contains(&bearer));
+        assert!(exec.contains(&(
+            "x-dekopon-vm-precondition".to_owned(),
+            json!([{ "name": "site", "kind": "jwt" }])
+        )));
+        seen.push(sent);
+    }
+    assert_eq!(seen[0], seen[1]);
     server.join();
 }
 

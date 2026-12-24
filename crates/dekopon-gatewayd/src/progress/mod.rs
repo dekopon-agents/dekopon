@@ -14,6 +14,7 @@ use crate::session::{
 
 mod adapter;
 mod card;
+mod cost;
 mod footer;
 mod line;
 mod live_answer;
@@ -28,6 +29,7 @@ mod tests;
 pub(crate) use tests::{note_event, producer_events};
 
 pub(crate) use adapter::ProgressAdapter;
+pub(crate) use cost::Tally;
 pub(crate) use footer::Footer;
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
 pub(crate) use policy::{
@@ -176,7 +178,9 @@ impl StopCause {
             InferenceError::DeadlineExceeded => ModelReply::Fixed(MODEL_DEADLINE_REPLY),
             InferenceError::RateLimited(_) => ModelReply::Fixed(MODEL_RATE_LIMITED_REPLY),
             InferenceError::Authentication(_) => ModelReply::Fixed(MODEL_AUTHENTICATION_REPLY),
-            InferenceError::Provider(context) if matches!(context.status, Some(400..=499)) => {
+            InferenceError::Provider(context)
+                if matches!(context.status, Some(400..=499)) && !context.blames_upstream() =>
+            {
                 ModelReply::Failed(FAILURE_REPLY)
             }
             InferenceError::Provider(_)

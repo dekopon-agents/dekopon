@@ -626,6 +626,11 @@ async fn each_use_reaches_cedar_with_its_own_selection() {
             Some(vm_proposal(APP_A)),
             &["proposed", "default"],
         ),
+        (
+            "a persona on the default runner",
+            Some(vm_proposal_on_default()),
+            &["proposed", "default"],
+        ),
     ] {
         for admitted in [&["default"][..], &["proposed"], &["proposed", "default"]] {
             let upstream = private_upstream(1, r#"{"ok":true}"#);
@@ -705,6 +710,122 @@ fn vm_proposal(runner: &str) -> SecretUseProposal {
             secret: drn(LOGIN),
         }],
     }
+}
+
+fn vm_proposal_on_default() -> SecretUseProposal {
+    SecretUseProposal::VmPreconditionsWithDefault {
+        preconditions: vec![dekopon_core::VmPrecondition {
+            name: "site".into(),
+            secret: drn(LOGIN),
+        }],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vm_login_without_a_default_bearer_is_told_to_name_the_runner() {
+    let upstream = LoopbackServer::stalled();
+    let authority = upstream.authority().to_owned();
+    let elsewhere = "127.0.0.1:10";
+    let app_b = |sink, host: &str| SecretUseBinding {
+        sink,
+        basic_username: (sink == SecretSinkKind::HttpBasic).then(|| "user-a".to_owned()),
+        ..secret_binding("app-b", APP_B, host, PATH)
+    };
+    for (case, list, binding, listed) in [
+        (
+            "nothing listed",
+            json!({}),
+            app_b(SecretSinkKind::HttpBearer, &authority),
+            None,
+        ),
+        (
+            "only picks",
+            json!({ "pick": [LOGIN, RUNNER] }),
+            app_b(SecretSinkKind::HttpBearer, &authority),
+            Some("drn:secret:example/login,drn:secret:example/runner"),
+        ),
+        (
+            "a default for another capability",
+            json!({ "default": [APP_B], "pick": [LOGIN, RUNNER] }),
+            SecretUseBinding {
+                capabilities: [PURGE.parse().expect("capability")].into(),
+                ..app_b(SecretSinkKind::HttpBearer, &authority)
+            },
+            Some(APP_B),
+        ),
+        (
+            "a Basic default",
+            json!({ "default": [APP_B], "pick": [LOGIN, RUNNER] }),
+            app_b(SecretSinkKind::HttpBasic, &authority),
+            Some(APP_B),
+        ),
+        (
+            "a default that sends nothing",
+            json!({ "default": [APP_B], "pick": [LOGIN, RUNNER] }),
+            app_b(SecretSinkKind::Nothing, &authority),
+            Some(APP_B),
+        ),
+        (
+            "a default for each host",
+            json!({ "default": [APP_A, APP_B], "pick": [LOGIN, RUNNER] }),
+            app_b(SecretSinkKind::HttpBearer, elsewhere),
+            Some("drn:secret:example/app-a,drn:secret:example/app-b"),
+        ),
+    ] {
+        let broker = Setup::new(&authority, json!({ "reader": { "http-probe": list } }))
+            .with_policy(ANY_SECRET)
+            .with_bindings([binding])
+            .with_persona(&authority)
+            .build_allowing(&authority, &[&authority, elsewhere])
+            .await
+            .expect("broker");
+        let (audit, _guard) = audit_capture();
+
+        let proposal = Some(vm_proposal_on_default());
+        let (refused, _) = call(&broker, "reader", FETCH, &authority, proposal).await;
+
+        assert_unbound(
+            &refused,
+            "no default login for the runner: name the runner's secret with --secret",
+        );
+        let records = audit_records(&audit, ("invocation.id", "invoke-reader"));
+        assert_eq!(records[0].field("secret"), listed, "{case}: {records:?}");
+        assert_eq!(records[0].field("decision.reason"), Some("secret-unbound"));
+    }
+    assert!(upstream.recorded().is_empty(), "nothing left the broker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_runner_does_not_open_a_vm_login_and_the_refusal_names_its_slot() {
+    let upstream = LoopbackServer::stalled();
+    let authority = upstream.authority().to_owned();
+    for (pick, reason) in [
+        (
+            json!([LOGIN]),
+            "this login isn't open to the person asking (retryable=false)",
+        ),
+        (json!([]), "secret-denied (retryable=false)"),
+    ] {
+        let broker = Setup::new(
+            &authority,
+            json!({ "reader": { "http-probe": { "default": [RUNNER], "pick": pick } } }),
+        )
+        .with_persona(&authority)
+        .build(&authority)
+        .await
+        .expect("broker");
+        for proposal in [vm_proposal_on_default(), vm_proposal(RUNNER)] {
+            let case = format!("{proposal:?}");
+            let (refused, _) = call(&broker, "reader", FETCH, &authority, Some(proposal)).await;
+            assert_secret_denied(&refused, &case);
+            assert_eq!(
+                refused.result.detail.map(|detail| detail.message),
+                Some(format!("site: {reason}")),
+                "{case}"
+            );
+        }
+    }
+    assert!(upstream.recorded().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
