@@ -1,5 +1,5 @@
 use crate::store::{
-    DurableSettings, LegacyInputs, SyncMode,
+    DurableSettings, SyncMode,
     testing::{MigrationStep, STEPS, acquire_with},
 };
 
@@ -21,7 +21,7 @@ fn durable(directory: &std::path::Path, steps: &[MigrationStep]) -> crate::store
         path: directory.join("state.sqlite"),
         sync: SyncMode::Normal,
     };
-    acquire_with(&settings, &LegacyInputs::default(), steps).unwrap()
+    acquire_with(&settings, steps).unwrap()
 }
 
 fn id(delivery: Result<Delivery, StoreFailed>) -> MailId {
@@ -95,7 +95,7 @@ fn mail_survives_the_step_from_the_schema_before_it_and_a_restart_and_an_older_g
         sync: SyncMode::Normal,
     };
     assert!(matches!(
-        acquire_with(&settings, &LegacyInputs::default(), before),
+        acquire_with(&settings, before),
         Err(StoreError::SchemaTooNew { found, known })
             if found == SchemaVersion::CURRENT && known == SchemaVersion::new(4)
     ));

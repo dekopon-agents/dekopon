@@ -1,4 +1,3 @@
-mod convert;
 mod lock;
 mod mail;
 mod record;
@@ -26,7 +25,6 @@ use tokio::sync::oneshot;
 
 use crate::{memory::journal::FollowMarker, transport::ThreadClaim};
 
-pub(crate) use convert::{Conversion, FollowConversion, LegacyInputs};
 pub use record::ConversationKey;
 use record::RecordVersion;
 pub(crate) use record::Snapshot;
@@ -84,10 +82,6 @@ pub enum StoreError {
         records: Vec<ConversationKey>,
         backup: PathBuf,
     },
-    #[error(
-        "legacy wake store line {line} did not parse; remove {path} to reset every pending wake"
-    )]
-    LegacyWakes { path: PathBuf, line: usize },
     #[error("a durable record did not parse")]
     Corrupt { conversation: ConversationKey },
 }
@@ -102,7 +96,6 @@ impl StoreError {
             Self::MigrationFailed { .. } => "migration-failed",
             Self::UpgradeUndone { .. } => "upgrade-undone",
             Self::Unupgradable { .. } => "unupgradable",
-            Self::LegacyWakes { .. } => "legacy-wakes",
             Self::Corrupt { .. } => "corrupt",
         }
     }
@@ -117,7 +110,6 @@ impl StoreError {
             | Self::MigrationFailed { .. }
             | Self::UpgradeUndone { .. }
             | Self::Unupgradable { .. }
-            | Self::LegacyWakes { .. }
             | Self::Corrupt { .. } => {}
         }
         self
@@ -237,7 +229,7 @@ pub(crate) struct Restored {
 pub(crate) struct BootReport {
     pub(crate) schema: SchemaVersion,
     pub(crate) migration: Option<Migrated>,
-    pub(crate) conversion: Option<Conversion>,
+    pub(crate) old_wakes: Option<PathBuf>,
 }
 
 pub(crate) struct Migrated {
@@ -262,40 +254,24 @@ pub(crate) enum Raised {
 }
 
 impl Persistence {
-    pub(crate) fn at_boot(
-        settings: Option<&DurableSettings>,
-        legacy: &LegacyInputs,
-    ) -> Result<Self, StoreError> {
+    pub(crate) fn at_boot(settings: Option<&DurableSettings>) -> Result<Self, StoreError> {
         match settings {
-            Some(settings) => Ok(Self::Durable(Box::new(DurableStore::acquire(
-                settings, legacy,
-            )?))),
+            Some(settings) => Ok(Self::Durable(Box::new(DurableStore::acquire(settings)?))),
             None => Ok(Self::Memory),
         }
     }
 }
 
 impl DurableStore {
-    pub(crate) fn acquire(
-        settings: &DurableSettings,
-        legacy: &LegacyInputs,
-    ) -> Result<Acquired, StoreError> {
-        Self::acquire_with(settings, legacy, STEPS)
+    pub(crate) fn acquire(settings: &DurableSettings) -> Result<Acquired, StoreError> {
+        Self::acquire_with(settings, STEPS)
     }
 
-    fn acquire_with(
-        settings: &DurableSettings,
-        legacy: &LegacyInputs,
-        steps: &[Step],
-    ) -> Result<Acquired, StoreError> {
-        Self::open(settings, legacy, steps).map_err(|error| error.at(&settings.path))
+    fn acquire_with(settings: &DurableSettings, steps: &[Step]) -> Result<Acquired, StoreError> {
+        Self::open(settings, steps).map_err(|error| error.at(&settings.path))
     }
 
-    fn open(
-        settings: &DurableSettings,
-        legacy: &LegacyInputs,
-        steps: &[Step],
-    ) -> Result<Acquired, StoreError> {
+    fn open(settings: &DurableSettings, steps: &[Step]) -> Result<Acquired, StoreError> {
         let path = &settings.path;
         if let Some(parent) = path
             .parent()
@@ -319,24 +295,6 @@ impl DurableStore {
         )?;
         lock::own(&mut connection, path, settings.sync)?;
         let (schema, migration) = upgrade(&mut connection, path, steps)?;
-        let now_ms = millis(SystemTime::now());
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let conversion = legacy.convert(&transaction, now_ms)?;
-        transaction.commit()?;
-        if let Some(conversion) = &conversion {
-            legacy.retire();
-            tracing::info!(
-                event = "gateway_store_converted",
-                store.conversations = conversion.conversations.len(),
-                store.wakes = conversion.wakes,
-                store.follows.retained = match conversion.follows {
-                    FollowConversion::None => 0,
-                    FollowConversion::Retained { markers } => markers,
-                },
-                store.ownership.lost = 0,
-                "gateway.store.converted"
-            );
-        }
         let (sender, receiver) = oneshot::channel();
         Ok(Acquired {
             store: Arc::new(Self {
@@ -351,7 +309,8 @@ impl DurableStore {
             report: BootReport {
                 schema,
                 migration,
-                conversion,
+                old_wakes: Some(path.with_file_name("wakes.jsonl"))
+                    .filter(|old| old != path && fs::symlink_metadata(old).is_ok()),
             },
             fatal: FatalWatch(receiver),
         })
@@ -872,16 +831,15 @@ impl DurableStore {
 pub(crate) mod testing {
     use std::path::{Path, PathBuf};
 
-    use super::{Acquired, DurableSettings, DurableStore, LegacyInputs, StoreError, schema::Step};
+    use super::{Acquired, DurableSettings, DurableStore, StoreError, schema::Step};
 
     pub(crate) use super::schema::{STEPS, SchemaVersion, Step as MigrationStep};
 
     pub(crate) fn acquire_with(
         settings: &DurableSettings,
-        legacy: &LegacyInputs,
         steps: &[Step],
     ) -> Result<Acquired, StoreError> {
-        DurableStore::acquire_with(settings, legacy, steps)
+        DurableStore::acquire_with(settings, steps)
     }
 
     pub(crate) fn backup(

@@ -66,13 +66,10 @@ fn wake_bounds(horizon: Duration) -> WakeBounds {
 }
 
 pub(super) fn restored_wakes(directory: &Path, bounds: WakeBounds) -> Arc<WakeStore> {
-    let acquired = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.join("wakes").join("state.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let acquired = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.join("wakes").join("state.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .expect("the store opens");
     let rows = acquired
         .store
@@ -1696,44 +1693,6 @@ fn a_wake_or_job_from_a_github_turn_re_attests_the_stored_twin() {
         .pop()
         .expect("restored wake");
     assert_eq!(fired.fired.into_inbound().subject, twin);
-}
-
-#[test]
-fn a_pre_drn_legacy_wake_line_refuses_conversion_naming_the_line() {
-    let directory = temporary();
-    let folder = directory.path().join("wakes");
-    fs::create_dir_all(&folder).expect("folder");
-    let path = folder.join("wakes.jsonl");
-    for legacy in ["slack.t0123abc.w9xyz", "github.owner.repo"] {
-        let line = json!({
-            "id": 1,
-            "transport": "dev",
-            "kind": "slack",
-            "subject": legacy,
-            "conversation": {"kind": "directMessage", "id": "d0123abc"},
-            "reply": {"slack": {"channel": "d0123abc"}},
-            "agent": "reviewer",
-            "note": "kept",
-            "nextAtMs": 1,
-        });
-        let text = format!("{line}\n");
-        fs::write(&path, &text).expect("pre-DRN store");
-
-        assert!(matches!(
-            crate::store::DurableStore::acquire(
-                &crate::store::DurableSettings {
-                    path: folder.join("state.sqlite"),
-                    sync: crate::store::SyncMode::Normal,
-                },
-                &crate::store::LegacyInputs {
-                    wakes: Some(path.clone()),
-                    journal: None,
-                },
-            ),
-            Err(crate::store::StoreError::LegacyWakes { line: 1, .. })
-        ));
-        assert_eq!(fs::read_to_string(&path).expect("store text"), text);
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

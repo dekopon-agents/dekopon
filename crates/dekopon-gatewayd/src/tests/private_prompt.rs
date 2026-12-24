@@ -3,13 +3,10 @@ use super::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset() {
     let directory = temporary();
-    let store = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let owner = "alice".parse().unwrap();
@@ -142,11 +139,7 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
         path: directory.path().join("settings.sqlite"),
         sync: crate::store::SyncMode::Normal,
     };
-    let open_store = || {
-        crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
-            .unwrap()
-            .store
-    };
+    let open_store = || crate::store::DurableStore::acquire(&options).unwrap().store;
     let owner = "alice".parse().unwrap();
     let agent = "reviewer".parse().unwrap();
     let patch = |store: &crate::store::DurableStore, value| {
@@ -310,13 +303,10 @@ async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_tur
         };
         Some((response, Vec::new()))
     });
-    let store = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: root.path().join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: root.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store;
     store

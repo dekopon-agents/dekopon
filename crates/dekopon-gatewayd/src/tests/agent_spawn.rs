@@ -430,13 +430,10 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
     let broker = mounted.broker.clone();
     let serving = mounted.serve(&generation, &fixture.live, Arc::clone(&fixture.children));
-    let store = crate::store::DurableStore::acquire(
-        &crate::store::DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: crate::store::SyncMode::Normal,
-        },
-        &crate::store::LegacyInputs::default(),
-    )
+    let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    })
     .unwrap()
     .store;
     let mut bound = route(&routes, "writer");
@@ -1800,13 +1797,10 @@ impl Priced {
             }),
             &directory.path().join("journal"),
         );
-        let store = crate::store::DurableStore::acquire(
-            &crate::store::DurableSettings {
-                path: directory.path().join("settings.sqlite"),
-                sync: crate::store::SyncMode::Normal,
-            },
-            &crate::store::LegacyInputs::default(),
-        )
+        let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
         .unwrap()
         .store;
         store

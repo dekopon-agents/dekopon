@@ -1272,13 +1272,10 @@ mod tests {
     }
 
     fn acquire(dir: &std::path::Path) -> Arc<DurableStore> {
-        DurableStore::acquire(
-            &crate::store::DurableSettings {
-                path: dir.join("state.sqlite"),
-                sync: crate::store::SyncMode::Normal,
-            },
-            &crate::store::LegacyInputs::default(),
-        )
+        DurableStore::acquire(&crate::store::DurableSettings {
+            path: dir.join("state.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        })
         .expect("the store opens")
         .store
     }
