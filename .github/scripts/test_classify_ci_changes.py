@@ -164,6 +164,16 @@ class ClassifyCiChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assert_selected([path], "run_rust", "run_otel")
 
+    def test_slack_question_test_inputs_select_the_rust_lane(self) -> None:
+        for path in (
+            "ci/model_fixture.py",
+            "ci/slack-questions-requirements.txt",
+            "ci/slack_socket_fixture.py",
+            "ci/test_slack_questions.py",
+        ):
+            with self.subTest(path=path):
+                self.assert_selected([path], "run_rust", "run_otel")
+
     def test_ci_control_changes_fail_open_to_every_lane(self) -> None:
         self.assert_selected([".github/workflows/ci.yml"], *CATEGORIES)
 

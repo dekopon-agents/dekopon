@@ -343,22 +343,6 @@ def run_native(root, binary, fixtures):
     return native_result(root, binary, artifacts, output)
 
 
-@contextmanager
-def measure_phase(name):
-    if os.environ.get("MEASURE_CACHE_PHASES") != "true":
-        yield
-        return
-    started = time.monotonic()
-    try:
-        yield
-    finally:
-        try:
-            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                print(f"{name}_seconds={time.monotonic() - started:.3f}", file=output)
-        except (KeyError, OSError) as error:
-            print(f"Cache phase unavailable: {type(error).__name__}", file=sys.stderr)
-
-
 def build(root, args):
     if in_actions() and args.messages:
         raise Error("workflows must build their own Cargo test executables")
@@ -375,8 +359,7 @@ def build(root, args):
         with source.open("xb") as stream:
             command = (*profile.TEST_COMMAND, "--no-run", "--message-format=json-render-diagnostics")
             print(" ".join(command), flush=True)
-            with measure_phase("compile"):
-                subprocess.run(command, cwd=root, stdout=stream, check=True)
+            subprocess.run(command, cwd=root, stdout=stream, check=True)
     with source.open(encoding="utf-8") as stream:
         messages = [json.loads(line) for line in stream if line.startswith("{")]
     if [event.get("success") for event in messages if event.get("reason") == "build-finished"] != [True]:
@@ -408,8 +391,7 @@ def build(root, args):
         gateway = binaries[GATEWAY]
         path = gateway["executable"]
         manifest["files"][path] = record(workspace_path(root, path))
-        with measure_phase("gateway"):
-            manifest["builder"] = run_native(root, gateway, fixture_env)
+        manifest["builder"] = run_native(root, gateway, fixture_env)
         file_matches(workspace_path(root, path), manifest["files"][path])
         assigned_to_builder.add(GATEWAY)
     groups = partition(binaries.keys() - assigned_to_builder, args.count, weights)
