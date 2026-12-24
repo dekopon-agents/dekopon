@@ -33,8 +33,10 @@ async fn chat_reminder_and_job_turns_offer_the_same_base_tools() {
             id: dekopon_agent::wake::WakeId(42),
             notice: "scheduled".into(),
             origin: crate::wake::WakeOrigin::Scheduled,
+            owed: crate::wake::Owed::Turn,
         },
         MessageId::Job {
+            withdrawn: dekopon_process::CancelSignal::never(),
             origin: crate::session::JobOrigin::live(&journal_route(), &message("")),
             receipt: None,
             id: dekopon_process::JobId::new(9),

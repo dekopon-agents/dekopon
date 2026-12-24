@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     progress::ProgressText,
-    wake::WakeOrigin,
+    wake::{Owed, WakeOrigin},
 };
 use futures_util::future::BoxFuture;
 use thiserror::Error;
@@ -209,6 +209,7 @@ pub(crate) enum MessageId {
         id: WakeId,
         notice: String,
         origin: WakeOrigin,
+        owed: Owed,
     },
     Job {
         origin: crate::session::JobOrigin,
@@ -216,6 +217,7 @@ pub(crate) enum MessageId {
         id: dekopon_process::JobId,
         agent: dekopon_core::AgentId,
         ended: std::time::SystemTime,
+        withdrawn: dekopon_process::CancelSignal,
     },
     Subagent {
         origin: crate::session::JobOrigin,
@@ -236,12 +238,12 @@ impl MessageId {
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
+            Self::Job { withdrawn, .. } => withdrawn.is_cancelled(),
             Self::Native(_)
             | Self::QuestionAnswer(_)
             | Self::Github(_)
             | Self::Follow(..)
-            | Self::Wake { .. }
-            | Self::Job { .. } => false,
+            | Self::Wake { .. } => false,
         }
     }
 
@@ -289,6 +291,55 @@ impl MessageId {
         match self {
             Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } | Self::Subagent { .. } => None,
+        }
+    }
+
+    pub(crate) fn reminder(&self) -> Option<&str> {
+        match self {
+            Self::Wake {
+                notice,
+                origin: WakeOrigin::Scheduled,
+                ..
+            } => Some(notice),
+            Self::Wake {
+                origin: WakeOrigin::Repeat | WakeOrigin::Subscription(_) | WakeOrigin::Digest(_),
+                ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
+        }
+    }
+
+    pub(crate) const fn is_reoffered(&self) -> bool {
+        match self {
+            Self::Wake { .. } | Self::Job { .. } => true,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. } => false,
+        }
+    }
+
+    pub(crate) fn owed_post(&self) -> Option<&str> {
+        match self {
+            Self::Wake {
+                owed: Owed::Post(text),
+                ..
+            } => Some(text),
+            Self::Wake {
+                owed: Owed::Turn, ..
+            }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Subagent { .. }
+            | Self::Job { .. } => None,
         }
     }
 

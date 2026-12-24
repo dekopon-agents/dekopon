@@ -486,7 +486,7 @@ async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
         let wake = Anchor::from_inbound(&person, &bound).unwrap().inbound(
             dekopon_agent::wake::WakeId(1),
             "check".into(),
-            "check".into(),
+            ("check".into(), crate::wake::Owed::Turn),
             origin,
         );
         let running = runner_with(broker, Arc::new(Arc::clone(&models)), 4);
@@ -516,7 +516,7 @@ fn only_a_persons_turn_lends_its_jobs_a_sign() {
         anchor.inbound(
             dekopon_agent::wake::WakeId(1),
             "check".into(),
-            "check".into(),
+            ("check".into(), crate::wake::Owed::Turn),
             crate::wake::WakeOrigin::Repeat,
         )
     });

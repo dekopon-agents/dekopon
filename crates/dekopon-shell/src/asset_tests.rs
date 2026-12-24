@@ -237,6 +237,7 @@ fn a_render_failure_records_its_io_cause_once() {
             | CapabilityCallResult::SucceededWithStderr(_)
             | CapabilityCallResult::Exited { .. }
             | CapabilityCallResult::Denied { .. }
+            | CapabilityCallResult::Unanswered { .. }
             | CapabilityCallResult::NotFound,
         ) => panic!("a closed stdout must return a failure"),
     }

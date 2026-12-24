@@ -312,20 +312,14 @@ impl Plan {
         Self { lands, voice }
     }
 
-    pub(super) fn request(
-        route: &BoundRoute,
-        message: &mut InboundMessage,
-        receipts: &Dispositions,
-    ) -> Self {
+    pub(super) fn request(route: &BoundRoute, message: &mut InboundMessage) -> Self {
         let mut who = runs_as(route, message);
         let text = std::mem::take(&mut message.text);
         match &message.message_id {
             MessageId::Github(_) => Self::of(Delivery { who }, &mut message.text),
             MessageId::Job { agent, origin, .. } => {
                 who.agent = agent.clone();
-                if let JobOrigin::Live { .. } = origin
-                    && receipts.deliveries.is_empty()
-                {
+                if let JobOrigin::Live { .. } = origin {
                     Self::of(JobFinished { who, text }, &mut message.text)
                 } else {
                     Self::of(Separate { who, text }, &mut message.text)
@@ -430,7 +424,11 @@ impl Plan {
         }
     }
 
-    pub(super) fn take(self, mut message: InboundMessage) -> Queued {
+    pub(super) fn take(
+        self,
+        mut message: InboundMessage,
+        deliveries: Vec<crate::wake::DeliveryTicket>,
+    ) -> Queued {
         match self.voice {
             Voice::Said(Speaker::Person(ref by)) if self.post() && by == message.subject.name() => {
                 Queued::Request(message)
@@ -440,7 +438,7 @@ impl Plan {
                 message.text = by.render(&message.text);
                 Queued::Speech(message)
             }
-            Voice::Result | Voice::Fact => Queued::Notice(message),
+            Voice::Result | Voice::Fact => Queued::Notice(message, deliveries),
             Voice::Mail => Queued::Mail,
         }
     }
@@ -600,6 +598,7 @@ mod tests {
         for id in [1, 2] {
             let mut receipt = message(&format!("output {id}"));
             receipt.message_id = MessageId::Job {
+                withdrawn: dekopon_process::CancelSignal::never(),
                 origin: crate::session::JobOrigin::live(&route, &receipt),
                 receipt: None,
                 id: dekopon_process::JobId::new(id),
