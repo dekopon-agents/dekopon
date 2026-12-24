@@ -1,10 +1,11 @@
+use std::io::Write as _;
 use std::os::fd::BorrowedFd;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::Arc;
 
 use dekopon_broker_protocol::DEFAULT_MAX_FRAME_BYTES;
 use dekopon_concurrency::{AsyncMutex, Backpressure};
-use dekopon_process::{CallBudget, ShellThreads};
+use dekopon_process::{CallBudget, Lender, ShellThreads};
 use tokio::{runtime::Handle, sync::oneshot};
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -16,7 +17,7 @@ use crate::{
 
 const SCRIPT_THREAD: ThreadName = ThreadName::new("sh-script");
 const PRINT_BYTES: usize = 64 * 1024;
-const ORPHAN_GRACE: Duration = Duration::from_secs(5);
+const GATEWAY_FIRST: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct TooLarge {
@@ -77,9 +78,25 @@ impl Control {
     }
 }
 
+// This process leads its group, so a `jq` it started goes too. Its stderr went with the gateway, so
+// only the exit status can carry a failure.
+fn end_group() -> ! {
+    match rustix::process::kill_current_process_group(rustix::process::Signal::KILL) {
+        Ok(()) => std::process::exit(1),
+        Err(error) => std::process::exit(error.raw_os_error()),
+    }
+}
+
 fn gateway_gone(error: &ProtocolError) -> ! {
-    eprintln!("the gateway stopped answering: {}", error_chain(error));
-    std::process::exit(1)
+    let said = writeln!(
+        std::io::stderr(),
+        "the gateway stopped answering: {}",
+        error_chain(error)
+    );
+    match said {
+        Ok(()) => std::process::exit(1),
+        Err(_unread) => end_group(),
+    }
 }
 
 #[derive(Clone)]
@@ -162,9 +179,11 @@ impl CapabilityInvoker for Gateway {
         });
     }
 
-    fn run(&self, call: RunCall, streams: Streams, _: &TreeContext) -> RunResult {
+    fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         let word = call.word.clone();
         let span = tracing::Span::current().id().map(|id| id.into_u64());
+        // A script that this command's provider starts draws on the same turn.
+        self.control.tell(&Message::Return(tree.take_unused()));
         let asked = self
             .control
             .ask(&Message::Run { span, call }, Some(&streams));
@@ -245,6 +264,9 @@ fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), 
         .as_fd()
         .try_clone_to_owned()
         .map_err(|error| format!("could not open the gateway's socket: {error}"))?;
+    let gateway = socket
+        .try_clone()
+        .map_err(|error| format!("could not watch the gateway's socket: {error}"))?;
     let (start, stream) = runtime.block_on(async {
         let mut stream = framed(UnixStream::from(socket))
             .map_err(|error| format!("could not open the gateway's socket: {error}"))?;
@@ -292,7 +314,15 @@ fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), 
             })
             .map_err(|error| format!("could not start the script: {error}"))?;
         // Every other thread's socket waits are driven from here.
-        runtime.block_on(async { drop(finished.await) });
+        runtime.block_on(async {
+            let gateway = framed(UnixStream::from(gateway))
+                .map_err(|error| format!("could not watch the gateway's socket: {error}"))?;
+            tokio::select! {
+                _ = finished => Ok::<_, String>(()),
+                // The gateway writes only the start, so nothing else makes this socket readable.
+                () = gateway.peer_disconnected() => end_group(),
+            }
+        })?;
         script
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -300,19 +330,35 @@ fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), 
     })
 }
 
+fn lender(control: &Arc<Control>, kind: Borrowed) -> Lender {
+    let control = Arc::clone(control);
+    Box::new(
+        move |short| match control.ask(&Message::Borrow { kind, short }, None) {
+            Ok(Ok(granted)) => granted,
+            Ok(Err(TooLarge { .. })) => None,
+            Err(error) => {
+                Streams::open_failed(&error);
+                None
+            }
+        },
+    )
+}
+
 fn interpret(start: Start, control: &Arc<Control>, threads: ShellThreads) {
-    // The gateway stops this process at the time limit and says so. This later deadline ends only a
-    // process whose gateway is gone.
+    // The gateway stops this process at the time limit and says so, so this deadline stays behind it.
     let limits = Limits {
-        timeout: start.remaining.saturating_add(ORPHAN_GRACE),
+        timeout: start.remaining.saturating_add(GATEWAY_FIRST),
         ..start.tree_limits
     };
     let mut tree = TreeContext::new(
         limits,
         CallBudget::resume(start.calls_used, start.calls_maximum),
         threads,
+    )
+    .borrowing(
+        lender(control, Borrowed::Steps),
+        lender(control, Borrowed::ValueBytes),
     );
-    tree.add_steps(start.steps_used);
     tree.tool_output = start.tool_output.map(Arc::new);
     let printer = Printer(Arc::clone(control));
     let budget = Budget::start_tree(start.limits, tree.clone())
@@ -332,8 +378,6 @@ fn interpret(start: Start, control: &Arc<Control>, threads: ShellThreads) {
             ExitCode::SYNTAX
         }
     };
-    control.tell(&Message::Ended {
-        exit: exit.get(),
-        steps: tree.steps().saturating_sub(start.steps_used),
-    });
+    control.tell(&Message::Return(tree.take_unused()));
+    control.tell(&Message::Ended { exit: exit.get() });
 }

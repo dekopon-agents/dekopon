@@ -2513,10 +2513,10 @@ mod env_file;
 #[path = "gateway/fauxlack.rs"]
 mod fauxlack;
 
-#[cfg(feature = "fauxlack")]
 #[path = "gateway/script_process.rs"]
 mod script_process;
 
+#[cfg(feature = "fauxlack")]
 #[path = "gateway/subscriptions.rs"]
 mod subscriptions;
 

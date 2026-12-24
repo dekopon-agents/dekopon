@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     pin::Pin,
     sync::{
         Arc,
@@ -9,6 +10,7 @@ use std::{
 };
 
 use crate::{CancelSignal, LimitExceeded, Limits, ShellThreads, UsageMeter};
+use serde::{Deserialize, Serialize};
 use tokio::time::Sleep;
 
 #[derive(Clone, Debug)]
@@ -91,14 +93,101 @@ impl JobAssets {
     }
 }
 
+pub type Lender = Box<dyn Fn(u64) -> Option<u64> + Send + Sync>;
+
+struct Allowance {
+    used: AtomicU64,
+    maximum: u64,
+    lender: Option<Lender>,
+}
+
+impl fmt::Debug for Allowance {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Allowance")
+            .field("used", &self.used)
+            .field("maximum", &self.maximum)
+            .field("borrowed", &self.lender.is_some())
+            .finish()
+    }
+}
+
+impl Allowance {
+    fn own(maximum: u64) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicU64::new(0),
+            maximum,
+            lender: None,
+        })
+    }
+
+    // Everything counts as used until the lender grants some of it.
+    fn borrowed(maximum: u64, lender: Lender) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicU64::new(maximum),
+            maximum,
+            lender: Some(lender),
+        })
+    }
+
+    fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    fn take(&self, amount: u64) -> bool {
+        loop {
+            let taken = self
+                .used
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(amount)
+                        .filter(|next| *next <= self.maximum)
+                });
+            let Err(used) = taken else { return true };
+            let short = amount.saturating_sub(self.maximum.saturating_sub(used));
+            match self.lender.as_ref().and_then(|lend| lend(short)) {
+                Some(granted) => self.give(granted),
+                None => return false,
+            }
+        }
+    }
+
+    fn give(&self, amount: u64) {
+        self.used.fetch_sub(amount, Ordering::Relaxed);
+    }
+
+    fn lend(&self, short: u64, batch: u64) -> Option<u64> {
+        let granted = |used: u64| {
+            let free = self.maximum.saturating_sub(used);
+            (free >= short).then(|| free.min(short.max(batch)))
+        };
+        self.used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                granted(used).map(|granted| used.saturating_add(granted))
+            })
+            .ok()
+            .and_then(granted)
+    }
+
+    fn take_unused(&self) -> u64 {
+        self.maximum
+            .saturating_sub(self.used.swap(self.maximum, Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct Unused {
+    pub steps: u64,
+    pub value_bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct TreeContext {
     cancel: Vec<CancelSignal>,
     cancel_deadline: Option<Arc<Pin<Box<Sleep>>>>,
     deadline: Instant,
     calls: CallBudget,
-    steps: Arc<AtomicU64>,
-    retained: Arc<AtomicU64>,
+    steps: Arc<Allowance>,
+    retained: Arc<Allowance>,
     limits: Limits,
     threads: ShellThreads,
     usage: UsageMeter,
@@ -109,9 +198,8 @@ pub struct TreeContext {
 #[derive(Debug)]
 #[must_use]
 pub struct RetainedBytes {
-    used: Arc<AtomicU64>,
+    allowance: Arc<Allowance>,
     bytes: u64,
-    maximum: u64,
 }
 
 impl RetainedBytes {
@@ -122,25 +210,29 @@ impl RetainedBytes {
     pub fn shrink(&mut self, bytes: u64) {
         debug_assert!(bytes <= self.bytes);
         self.bytes -= bytes;
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        self.allowance.give(bytes);
     }
 
     pub fn grow(&mut self, bytes: u64) -> Result<(), LimitExceeded> {
-        self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|next| *next <= self.maximum)
-            })
-            .map_err(|_used| LimitExceeded::ValueBytes {
-                maximum: self.maximum,
-            })?;
+        if !self.allowance.take(bytes) {
+            return Err(LimitExceeded::ValueBytes {
+                maximum: self.allowance.maximum,
+            });
+        }
         self.bytes += bytes;
         Ok(())
+    }
+
+    pub fn lend(&mut self, short: u64, batch: u64) -> Option<u64> {
+        let granted = self.allowance.lend(short, batch)?;
+        self.bytes += granted;
+        Some(granted)
     }
 }
 
 impl Drop for RetainedBytes {
     fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.allowance.give(self.bytes);
     }
 }
 
@@ -153,8 +245,8 @@ impl TreeContext {
             cancel_deadline: None,
             deadline: started.checked_add(limits.timeout).unwrap_or(started),
             calls,
-            steps: Arc::new(AtomicU64::new(0)),
-            retained: Arc::new(AtomicU64::new(0)),
+            steps: Allowance::own(limits.max_steps),
+            retained: Allowance::own(limits.max_value_bytes),
             limits,
             threads,
             usage: UsageMeter::default(),
@@ -163,8 +255,26 @@ impl TreeContext {
         }
     }
 
-    pub fn add_steps(&self, steps: u64) {
-        self.steps.fetch_add(steps, Ordering::Relaxed);
+    #[must_use]
+    pub fn borrowing(mut self, steps: Lender, value_bytes: Lender) -> Self {
+        self.steps = Allowance::borrowed(self.limits.max_steps, steps);
+        self.retained = Allowance::borrowed(self.limits.max_value_bytes, value_bytes);
+        self
+    }
+
+    pub fn take_unused(&self) -> Unused {
+        Unused {
+            steps: self.steps.take_unused(),
+            value_bytes: self.retained.take_unused(),
+        }
+    }
+
+    pub fn lend_steps(&self, short: u64, batch: u64) -> Option<u64> {
+        self.steps.lend(short, batch)
+    }
+
+    pub fn return_steps(&self, steps: u64) {
+        self.steps.give(steps);
     }
 
     #[must_use]
@@ -235,39 +345,30 @@ impl TreeContext {
                 timeout_ms: self.limits.timeout.as_millis(),
             });
         }
-        self.steps
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(1)
-                    .filter(|next| *next <= self.limits.max_steps)
-            })
-            .map(|_| ())
-            .map_err(|_used| LimitExceeded::Steps {
+        if self.steps.take(1) {
+            Ok(())
+        } else {
+            Err(LimitExceeded::Steps {
                 maximum: self.limits.max_steps,
             })
+        }
     }
 
     pub fn retain(&self, bytes: u64) -> Result<RetainedBytes, LimitExceeded> {
-        self.retained
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes)
-                    .filter(|next| *next <= self.limits.max_value_bytes)
-            })
-            .map_err(|_used| LimitExceeded::ValueBytes {
-                maximum: self.limits.max_value_bytes,
-            })?;
-        Ok(RetainedBytes {
-            used: Arc::clone(&self.retained),
-            bytes,
-            maximum: self.limits.max_value_bytes,
-        })
+        let mut retained = RetainedBytes {
+            allowance: Arc::clone(&self.retained),
+            bytes: 0,
+        };
+        retained.grow(bytes)?;
+        Ok(retained)
     }
 
     pub fn steps(&self) -> u64 {
-        self.steps.load(Ordering::Relaxed)
+        self.steps.used()
     }
 
     pub fn value_bytes(&self) -> u64 {
-        self.retained.load(Ordering::Relaxed)
+        self.retained.used()
     }
 
     pub fn check_active(&self) -> Result<(), LimitExceeded> {

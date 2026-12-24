@@ -39,11 +39,13 @@ impl CapabilityInvoker for Provider {
     }
 
     fn granted(&self) -> Vec<String> {
-        vec!["probe.upper".to_owned()]
+        ["probe.upper", "fs.read"].map(str::to_owned).into()
     }
 
     fn command_words(&self) -> Vec<String> {
-        ["upper", "hold", "huge"].map(str::to_owned).into()
+        ["upper", "hold", "huge", "fs", "nested-call", "nested-steps"]
+            .map(str::to_owned)
+            .into()
     }
 
     fn command_word_help(&self) -> BTreeMap<String, String> {
@@ -88,6 +90,18 @@ impl CapabilityInvoker for Provider {
                 CapabilityCallResult::Unanswered {
                     reason: "stopped while running; it may have completed".to_owned(),
                 }
+            }
+            "nested-call" => {
+                tree.calls().charge().unwrap();
+                CapabilityCallResult::Succeeded
+            }
+            "nested-steps" => {
+                let taken = (0..3_000)
+                    .take_while(|_| tree.charge_step().is_ok())
+                    .count();
+                let mut stdout = UnixStream::from(streams.stdout);
+                writeln!(stdout, "{taken} taken").unwrap();
+                CapabilityCallResult::Succeeded
             }
             "huge" => CapabilityCallResult::SucceededWithStderr("e".repeat(3 << 20)),
             _ => return dekopon_shell::render_run(call, None, streams),
@@ -387,4 +401,179 @@ fn a_background_job_in_a_check_runs_in_the_foreground_and_is_traced() {
         outcome.output,
         "no background slots here, so this job runs in the foreground\n[1]\na\n1"
     );
+}
+
+#[test]
+fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answers() {
+    let limits = Limits::default();
+    let shell = interpreter(limits);
+
+    // A provider's command in a pipe, and a file a builtin reads through one.
+    for refused in ["upper x | wc -c", "wc -c report.txt | cat"] {
+        let threads = shell_threads();
+        let full = TreeContext::new(limits, CallBudget::new(9), threads.clone());
+        let held = threads
+            .reserve_many(threads.maximum() as usize)
+            .expect("nothing else uses these threads");
+        let outcome = shell.run_probe(
+            &format!("echo said; {refused}"),
+            ProbeRun::Initial(&full),
+            &Provider::default(),
+        );
+        drop(held);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{outcome:?}");
+        assert!(
+            outcome.output.starts_with("said\ndekopon-shell: all "),
+            "{outcome:?}"
+        );
+        assert_eq!(full.calls().used(), 0);
+
+        let spent = TreeContext::new(limits, CallBudget::new(2), shell_threads());
+        let outcome = shell.run_probe(
+            &format!("nested-call; {refused}"),
+            ProbeRun::Initial(&spent),
+            &Provider::default(),
+        );
+        assert_eq!(
+            (outcome.output.as_str(), outcome.exit_code),
+            (
+                "dekopon-shell: the turn's capability-call budget of 2 is spent",
+                ExitCode::SYNTAX
+            ),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn a_check_shares_its_turns_memory_and_steps_with_everything_else_in_the_turn() {
+    let limits = Limits {
+        max_steps: 5_000,
+        ..Limits::default()
+    };
+    let shell = interpreter(limits);
+    let tree = || TreeContext::new(limits, CallBudget::new(9), shell_threads());
+    let check = |script: &str, tree: &TreeContext| {
+        let outcome = shell.run_probe(script, ProbeRun::Initial(tree), &Provider::default());
+        (outcome.output, outcome.exit_code)
+    };
+    let holds_12_mib = "x=aaaaaaaaaaaa; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; \
+                        do x=\"$x$x\"; done; echo ${#x}";
+    let alone = tree();
+    assert_eq!(
+        check(holds_12_mib, &alone),
+        ("12582912".to_owned(), ExitCode::SUCCESS)
+    );
+    assert_eq!(alone.value_bytes(), 0);
+    let shared = tree();
+    let held = shared.retain(24 << 20).unwrap();
+    let (output, exit) = check(holds_12_mib, &shared);
+    assert_eq!(exit, ExitCode::SYNTAX, "{output}");
+    assert!(
+        output.contains(&limits.max_value_bytes.to_string()),
+        "{output}"
+    );
+    assert_eq!(shared.value_bytes(), held.bytes());
+
+    // `loops(150)` takes 1,812 steps, and is lent 2,048.
+    // `nested-steps` takes 3,000 of the turn's steps, as a script a provider starts does.
+    let loops = |count: u32| format!("i=0; while [ $i -lt {count} ]; do i=$((i+1)); done");
+    let turn = tree();
+    let (output, exit) = check(&format!("nested-steps; {}", loops(300)), &turn);
+    assert_eq!(exit, ExitCode::SYNTAX, "{output}");
+    assert_eq!(turn.steps(), limits.max_steps);
+    let turn = tree();
+    assert_eq!(
+        check(&format!("{}; nested-steps", loops(150)), &turn),
+        ("3000 taken".to_owned(), ExitCode::SUCCESS)
+    );
+}
+
+#[test]
+fn a_check_that_is_killed_has_spent_its_steps_and_holds_no_memory() {
+    let limits = Limits {
+        timeout: Duration::from_millis(700),
+        max_steps: u64::MAX,
+        ..Limits::default()
+    };
+    let tree = TreeContext::new(limits, CallBudget::new(1), shell_threads());
+    let outcome = interpreter(limits).run_probe(
+        "x=some; while true; do :; done",
+        ProbeRun::Initial(&tree),
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
+    assert!(tree.steps() > 1_000, "{}", tree.steps());
+    assert_eq!(tree.value_bytes(), 0);
+}
+
+#[test]
+fn two_checks_in_one_trace_never_share_a_pipeline_number() {
+    let seen = Spans::default();
+    let subscriber = tracing_subscriber::registry().with(
+        seen.clone()
+            .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        check("echo a | cat");
+        check("echo b | cat");
+    });
+    let mut stages = BTreeMap::new();
+    for (_, fields) in seen.0.lock().iter() {
+        if let Some(pipeline) = fields.get("shell.command.pipeline_id") {
+            *stages.entry(pipeline.clone()).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(stages.into_values().collect::<Vec<_>>(), [2, 2]);
+}
+
+#[test]
+fn a_check_ends_with_everything_it_started_when_its_gateway_dies() {
+    const GATEWAY: &str = "TEST_IS_THE_GATEWAY";
+    if std::env::var_os(GATEWAY).is_some() {
+        check("jq -n 'def f: f; f' | hold");
+        return;
+    }
+    let mut gateway = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_check_ends_with_everything_it_started_when_its_gateway_dies",
+        ])
+        .env(GATEWAY, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let listed = |column: usize, wanted: u32| {
+        let listed = std::process::Command::new("ps")
+            .args(["-axo", "ppid=,pgid=,pid=,stat="])
+            .output()
+            .unwrap();
+        String::from_utf8(listed.stdout)
+            .unwrap()
+            .lines()
+            // An ended process stays listed until its new parent collects it.
+            .filter(|line| !line.contains('Z'))
+            .map(|line| {
+                line.split_whitespace()
+                    .take(3)
+                    .map(|number| number.parse::<u32>().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|row| row[column] == wanted)
+            .map(|row| row[2])
+            .collect::<Vec<_>>()
+    };
+    let within = |wanted: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !wanted() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    within(&|| !listed(0, gateway.id()).is_empty());
+    let process = listed(0, gateway.id())[0];
+    within(&|| listed(1, process).len() == 2);
+    gateway.kill().unwrap();
+    gateway.wait().unwrap();
+    within(&|| listed(1, process).is_empty());
 }

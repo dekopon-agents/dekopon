@@ -9,10 +9,14 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
-use super::{COMMAND_SPAN, SCRIPT_SPAN, labelled_command_span, record_job_finished, script_span};
+use super::{
+    COMMAND_SPAN, SCRIPT_SPAN, labelled_command_span, next_pipeline, record_job_finished,
+    script_span,
+};
 
 const OUTCOME: &str = "outcome";
 const CLOSE_REASON: &str = "shell.command.close_reason";
+const PIPELINE: &str = "shell.command.pipeline_id";
 const JOB_FINISHED: &str = "job.finished";
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -163,11 +167,14 @@ struct OpenSpan {
 }
 
 #[derive(Default)]
-pub(crate) struct Replay(BTreeMap<u64, OpenSpan>);
+pub(crate) struct Replay {
+    open: BTreeMap<u64, OpenSpan>,
+    pipelines: BTreeMap<u64, u64>,
+}
 
 impl Replay {
     pub(crate) fn span(&self, id: Option<u64>) -> tracing::Span {
-        id.and_then(|id| self.0.get(&id))
+        id.and_then(|id| self.open.get(&id))
             .map_or_else(tracing::Span::current, |open| open.span.clone())
     }
 
@@ -194,16 +201,21 @@ impl Replay {
                         unsettled: vec![OUTCOME, CLOSE_REASON],
                     },
                 });
-                self.0.insert(id, open);
+                self.open.insert(id, open);
             }
-            TraceEvent::Record { id, fields } => {
-                if let Some(open) = self.0.get_mut(&id) {
+            TraceEvent::Record { id, mut fields } => {
+                // Every process counts its pipelines from 1, and one trace can hold several.
+                if let Some(theirs) = fields.0.get(PIPELINE).and_then(Value::as_u64) {
+                    let ours = *self.pipelines.entry(theirs).or_insert_with(next_pipeline);
+                    fields.0.insert(PIPELINE.to_owned(), ours.into());
+                }
+                if let Some(open) = self.open.get_mut(&id) {
                     open.unsettled.retain(|name| !fields.0.contains_key(*name));
                     fields.record_on(&open.span);
                 }
             }
             TraceEvent::Close { id } => {
-                self.0.remove(&id);
+                self.open.remove(&id);
             }
             TraceEvent::Log {
                 span,
@@ -215,7 +227,7 @@ impl Replay {
     }
 
     pub(crate) fn close_all(&mut self, reason: &str) {
-        for open in std::mem::take(&mut self.0).into_values().rev() {
+        for open in std::mem::take(&mut self.open).into_values().rev() {
             for field in open.unsettled {
                 open.span.record(field, reason);
             }

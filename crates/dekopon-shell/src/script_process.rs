@@ -17,7 +17,8 @@ use std::{
 use dekopon_broker_protocol::{DescriptorStream, FrameLimits, ProtocolError};
 use dekopon_core::{env_file::SCRIPT_PROCESS_MARKER, error_chain, tool_output::Strategy};
 use dekopon_process::{
-    CancelHandle, CancelSignal, ExitCode, LimitExceeded, Limits, ThreadName, TreeContext,
+    CancelHandle, CancelSignal, ExitCode, LimitExceeded, Limits, RetainedBytes, ThreadName,
+    TreeContext, Unused,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -40,6 +41,8 @@ pub(crate) mod worker;
 
 const COMMAND_THREAD: ThreadName = ThreadName::new("sh-command");
 const STDERR_BYTES: u64 = 4096;
+const LENT_STEPS: u64 = 1024;
+const LENT_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub(crate) enum ProcessError {
@@ -64,7 +67,6 @@ struct Start {
     remaining: Duration,
     calls_used: u32,
     calls_maximum: u32,
-    steps_used: u64,
     shell_threads: u32,
     tool_output: Option<Strategy>,
     executable: PathBuf,
@@ -79,10 +81,18 @@ enum Message {
     Trace(TraceEvent),
     Print(String),
     Run { span: Option<u64>, call: RunCall },
+    Borrow { kind: Borrowed, short: u64 },
+    Return(Unused),
     Help,
     Describe(String),
     Note { text: String, eta: Option<Duration> },
-    Ended { exit: u8, steps: u64 },
+    Ended { exit: u8 },
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum Borrowed {
+    Steps,
+    ValueBytes,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -176,6 +186,41 @@ impl Drop for CancelOnPanic<'_> {
     }
 }
 
+struct Loans<'env> {
+    tree: &'env TreeContext,
+    steps: u64,
+    value_bytes: RetainedBytes,
+}
+
+impl<'env> Loans<'env> {
+    fn new(tree: &'env TreeContext) -> Result<Self, LimitExceeded> {
+        Ok(Self {
+            tree,
+            steps: 0,
+            value_bytes: tree.retain(0)?,
+        })
+    }
+
+    fn lend(&mut self, kind: Borrowed, short: u64) -> Option<u64> {
+        match kind {
+            Borrowed::Steps => {
+                let granted = self.tree.lend_steps(short, LENT_STEPS)?;
+                self.steps = self.steps.saturating_add(granted);
+                Some(granted)
+            }
+            Borrowed::ValueBytes => self.value_bytes.lend(short, LENT_BYTES),
+        }
+    }
+
+    fn settle(&mut self, unused: Unused) {
+        let steps = unused.steps.min(self.steps);
+        self.steps -= steps;
+        self.tree.return_steps(steps);
+        self.value_bytes
+            .shrink(unused.value_bytes.min(self.value_bytes.bytes()));
+    }
+}
+
 enum End {
     Finished(ExitCode),
     Stopped(LimitExceeded),
@@ -213,6 +258,10 @@ impl<'env> Host<'env> {
         output: &mut OutputBuffer,
         replay: &mut Replay,
     ) -> End {
+        let mut loans = match Loans::new(self.tree) {
+            Ok(loans) => loans,
+            Err(limit) => return End::Stopped(limit),
+        };
         let stopped = self.stopped();
         tokio::pin!(stopped);
         let mut limit = None;
@@ -252,10 +301,18 @@ impl<'env> Host<'env> {
                     let stdin = descriptors.next();
                     if limit.is_none() {
                         let span = replay.span(span);
-                        self.start(scope, span, call, Streams { stdin, stdout }, reply)
-                            .await;
+                        let streams = Streams { stdin, stdout };
+                        if let Err(end) = self.start(scope, span, call, streams, reply).await {
+                            return end;
+                        }
                     }
                 }
+                Message::Borrow { kind, short } => {
+                    if let Some(reply) = descriptors.next() {
+                        sent(answer(reply, &loans.lend(kind, short)).await);
+                    }
+                }
+                Message::Return(unused) => loans.settle(unused),
                 Message::Help => {
                     if let Some(reply) = descriptors.next() {
                         sent(answer(reply, &self.invoker.command_word_help()).await);
@@ -268,10 +325,7 @@ impl<'env> Host<'env> {
                     }
                 }
                 Message::Note { text, eta } => self.invoker.note(&text, eta),
-                Message::Ended { exit, steps } => {
-                    self.tree.add_steps(steps);
-                    return End::Finished(ExitCode::from(exit));
-                }
+                Message::Ended { exit } => return End::Finished(ExitCode::from(exit)),
             }
         }
     }
@@ -283,31 +337,24 @@ impl<'env> Host<'env> {
         call: RunCall,
         streams: Streams,
         reply: OwnedFd,
-    ) {
-        let refused = |limit| Answer {
-            ran: Ran::Returned,
-            result: CapabilityCallResult::Denied {
-                reason: fatal_message(&FatalError::Limit(limit)),
-            },
-        };
-        if let Err(limit) = self.tree.calls().charge() {
-            return sent(answer(reply, &refused(limit)).await);
-        }
-        let permit = match self.tree.shell_threads().reserve() {
-            Ok([permit]) => permit,
-            Err(limit) => {
-                self.tree.calls().refund();
-                return sent(answer(reply, &refused(limit)).await);
-            }
-        };
-        let unstarted = reply.try_clone();
+    ) -> Result<(), End> {
+        // Ending the check here, unanswered, is what keeps a later stage from reading a refused
+        // command's empty output as its answer.
+        let [permit] = self.tree.shell_threads().reserve().map_err(End::Stopped)?;
+        let unstarted = reply.try_clone().map_err(|error| {
+            End::Unreadable(format!(
+                "a command's streams could not be opened: {}",
+                error_chain(&error)
+            ))
+        })?;
+        self.tree.calls().charge().map_err(End::Stopped)?;
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         let started = permit.spawn(scope, COMMAND_THREAD, move || {
             tracing::dispatcher::with_default(&dispatcher, || {
                 span.in_scope(|| self.run(call, streams, reply))
             })
         });
-        if let (Err(error), Ok(reply)) = (started, unstarted) {
+        if let Err(error) = started {
             self.tree.calls().refund();
             let failed = Answer {
                 ran: Ran::Returned,
@@ -315,15 +362,17 @@ impl<'env> Host<'env> {
                     reason: format!("its call thread could not start: {error}"),
                 },
             };
-            sent(answer(reply, &failed).await);
+            sent(answer(unstarted, &failed).await);
         }
+        Ok(())
     }
 
     fn run(self, call: RunCall, streams: Streams, reply: OwnedFd) {
         let _cancel = CancelOnPanic(self.over);
         let word = call.word.clone();
         let result = self.invoker.run(call, streams, self.tree);
-        if self.tree.check_active().is_err() {
+        let over = self.tree.check_active().is_err();
+        if over {
             self.stopped_calls.lock().push(stopped_call(&word, &result));
         }
         let (ran, result) = match result {
@@ -336,19 +385,24 @@ impl<'env> Host<'env> {
                 (Ran::Returned, result)
             }
         };
+        if over {
+            // The process is about to be killed; an answer could let it go on first.
+            return;
+        }
         let mut finished = Answer { ran, result };
         self.tree.shell_threads().runtime().block_on(async {
-            let again = reply.try_clone();
-            let mut written = answer(reply, &finished).await;
-            if let (Err(ProtocolError::FrameTooLarge { maximum, .. }), Ok(reply)) =
-                (&written, again)
-            {
+            let mut reply = match framed(UnixStream::from(reply)) {
+                Ok(reply) => reply,
+                Err(source) => return sent(Err(ProtocolError::Io { source })),
+            };
+            let mut written = reply.write_frame(&finished, &[], FrameLimits::default()).await;
+            if let Err(ProtocolError::FrameTooLarge { maximum, .. }) = &written {
                 finished.result = CapabilityCallResult::Denied {
                     reason: format!(
                         "it ran, but its answer is over the {maximum}-byte limit for one message; do not run it again to see it"
                     ),
                 };
-                written = answer(reply, &finished).await;
+                written = reply.write_frame(&finished, &[], FrameLimits::default()).await;
             }
             sent(written);
         });
@@ -376,7 +430,6 @@ fn start_frame(
         remaining: tree.remaining(),
         calls_used: tree.calls().used(),
         calls_maximum: tree.calls().maximum(),
-        steps_used: tree.steps(),
         shell_threads: tree.shell_threads().maximum(),
         tool_output: tree.tool_output.as_deref().cloned(),
         executable: jq_worker::executable()
