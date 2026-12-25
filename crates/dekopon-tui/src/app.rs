@@ -56,7 +56,6 @@ pub struct ShellEntry {
     pub input: String,
     pub output: String,
     pub exit_code: Option<u8>,
-    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -242,7 +241,6 @@ impl App {
             input,
             output: String::new(),
             exit_code: None,
-            truncated: false,
         });
     }
 

@@ -558,8 +558,8 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
         if held == "chat.delete" {
             let showing = slack.thread().len();
             assert_eq!(showing, before.len(), "{case}: it shows until it can go");
-            pass(PAUSE).await;
         }
+        pass(PAUSE).await;
         let (delivery, accepted) = answering.await.expect("the turn ends");
         settle().await;
         let thread = slack.thread();

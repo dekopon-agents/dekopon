@@ -188,17 +188,19 @@ impl Answer {
         self.request.read(self.response.chunk()).await
     }
 
-    pub(super) async fn json(self) -> Result<Value, TransportError> {
-        let Self {
-            mut request,
-            response,
-        } = self;
-        let bytes = request.read(response.bytes()).await?;
-        parse(&mut request, &bytes)
-    }
-
-    pub(super) fn parse(&mut self, bytes: &[u8]) -> Result<Value, TransportError> {
-        parse(&mut self.request, bytes)
+    pub(super) async fn json(mut self, max_bytes: usize) -> Result<Value, TransportError> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            if chunk.len() > max_bytes - bytes.len() {
+                self.too_large();
+                return Err(TransportError::AssetTooLarge {
+                    size: bytes.len().saturating_add(chunk.len()) as u64,
+                    limit: max_bytes as u64,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        parse(&mut self.request, &bytes)
     }
 }
 

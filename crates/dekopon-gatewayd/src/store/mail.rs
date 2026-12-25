@@ -77,7 +77,6 @@ impl TryFrom<String> for MailText {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Delivery {
     Stored(MailId),
-    NoReader,
     Full,
 }
 
@@ -133,33 +132,6 @@ impl MailStore {
                 })
             }
         }
-    }
-
-    pub(crate) fn opened(&self, by: &MailAddress) -> Result<Option<UnreadMail>, StoreFailed> {
-        self.run(|connection| {
-            connection.execute(
-                "INSERT OR IGNORE INTO agent_mailbox (agent, principal) VALUES (?1, ?2)",
-                params![by.agent.as_str(), by.principal.as_str()],
-            )?;
-            unread(connection, by)
-        })
-    }
-
-    pub(crate) fn others(&self, than: &MailAddress) -> Result<Vec<MailAddress>, StoreFailed> {
-        self.run(|connection| {
-            let others = connection
-                .prepare_cached(
-                    "SELECT agent, principal FROM agent_mailbox
-                     WHERE NOT (agent = ?1 AND principal = ?2)
-                     ORDER BY principal <> ?2, principal, agent",
-                )?
-                .query_map(
-                    params![than.agent.as_str(), than.principal.as_str()],
-                    |row| address(row, 0),
-                )?
-                .collect::<Result<_, _>>()?;
-            Ok(others)
-        })
     }
 
     pub(crate) fn unread(&self, reader: &MailAddress) -> Result<Option<UnreadMail>, StoreFailed> {
@@ -235,14 +207,6 @@ fn put(
 ) -> Result<Delivery, StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mailbox = params![to.agent.as_str(), to.principal.as_str()];
-    let read_here: bool = transaction.query_row(
-        "SELECT EXISTS (SELECT 1 FROM agent_mailbox WHERE agent = ?1 AND principal = ?2)",
-        mailbox,
-        |row| row.get(0),
-    )?;
-    if !read_here {
-        return Ok(Delivery::NoReader);
-    }
     let held: i64 = transaction.query_row(
         "SELECT count(*) FROM agent_mail WHERE agent = ?1 AND principal = ?2",
         mailbox,

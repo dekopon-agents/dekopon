@@ -4718,6 +4718,34 @@ async fn managed_to_direct_provider_checks_candidate_manifest() {
     );
 }
 
+#[tokio::test]
+async fn observe_names_the_people_and_no_other_principal_and_follows_a_reload() {
+    let broker = ManagedBroker::new();
+    broker.publish_lock('1');
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(broker.config()).unwrap()).unwrap();
+    document["principals"] = json!({
+        "cpetersen": {"subjects": ["drn:slack:user:t0123abc:u9xyz", "drn:github:user::octocat"]},
+        "team": {"subjects": ["drn:slack:channel:t0123abc:c0123abc"]},
+        "project": {"subjects": ["drn:github:repo-id::42"]},
+        "nobody": {"subjects": []}
+    });
+    write_config(&broker.config(), &document);
+    let (active, report) = candidate_or_refusal(&broker.config(), super::Mode::Boot).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let owner = super::Coordination::new(broker.config(), active.unwrap());
+    let people = || {
+        let people = owner.observed().people;
+        people.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(people(), ["cpetersen"]);
+
+    document["principals"]["bob"] = json!({"subjects": ["drn:slack:user:t0123abc:u0bob"]});
+    write_config(&broker.config(), &document);
+    assert_eq!(reloaded(&owner).await.1, Reload::Applied);
+    assert_eq!(people(), ["bob", "cpetersen"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn observe_names_the_served_files_and_follows_the_brokers_own_reload() {
     use dekopon_broker_protocol::{BrokerClient, FrameLimits, GenerationOutcome};

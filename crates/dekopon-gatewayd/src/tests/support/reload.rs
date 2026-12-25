@@ -7,6 +7,7 @@ pub(crate) fn broker_generation(
         digest: "b".repeat(64),
         outcome,
         files: Vec::new(),
+        people: Default::default(),
     }
 }
 

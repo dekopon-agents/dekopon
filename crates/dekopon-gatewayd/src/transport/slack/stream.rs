@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use dekopon_process::CancelSignal;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::{
@@ -9,12 +10,11 @@ use tokio::{
 
 use super::{
     DEFAULT_PROGRESS_COOLDOWN, PROGRESS_MAX_CHARS, SlackReplier, Tables, TextPosts, answer_blocks,
+    call::{Call, Failed, Retry},
     footer_uuid,
     removal::{Mark, StreamRemoval},
 };
-use crate::transport::{
-    LivenessTarget, MessageRef, OutboundReply, PostFate, ReplyTarget, TransportError,
-};
+use crate::transport::{LivenessTarget, MessageRef, OutboundReply, ReplyTarget, TransportError};
 
 // Slack counts every start, append and stop of one stream toward this.
 pub(crate) const STREAM_MAX_CHARS: usize = super::MARKDOWN_MAX_CHARS;
@@ -99,7 +99,9 @@ impl SlackReplier {
             "recipient_team_id": initiator_team_id,
             "markdown_text": text,
         });
-        let answer = self.stream_call("chat.startStream", &body).await?;
+        let answer = self
+            .stream_call(Call::now("chat.startStream"), &body)
+            .await?;
         match (answer["channel"].as_str(), answer["ts"].as_str()) {
             (Some(channel), Some(ts))
                 if channel == channel_id && super::canonical_timestamp(ts) =>
@@ -120,7 +122,7 @@ impl SlackReplier {
     ) -> Result<(), StreamFailure> {
         let mut body = message_body(message).map_err(StreamFailure::Refused)?;
         body["markdown_text"] = json!(text);
-        self.stream_call("chat.appendStream", &body)
+        self.stream_call(Call::now("chat.appendStream"), &body)
             .await
             .map(|_| ())
     }
@@ -137,9 +139,7 @@ impl SlackReplier {
         if self.shows_working(message) {
             body["session_status"] = json!("processing");
         }
-        self.patient_call("chat.stopStream", &body)
-            .await
-            .map(|_| ())
+        self.end_call("chat.stopStream", &body).await.map(|_| ())
     }
 
     pub(crate) fn fits_one_message(&self, reply: &OutboundReply) -> bool {
@@ -166,7 +166,7 @@ impl SlackReplier {
             footer_uuid,
         )
         .map_err(StreamFailure::Refused)?;
-        self.patient_call("chat.update", &body).await.map(|_| ())
+        self.end_call("chat.update", &body).await.map(|_| ())
     }
 
     pub(crate) fn remember_streamed(&self, message: &MessageRef, reply: &OutboundReply) {
@@ -233,44 +233,38 @@ impl SlackReplier {
     }
 
     // The end of an answer waits out a 429, since a second message would show the text twice.
-    async fn patient_call(&self, method: &str, body: &Value) -> Result<Value, StreamFailure> {
-        let mut again = true;
-        loop {
-            while let Some(until) = self.paused_until(method) {
-                tokio::time::sleep_until(until).await;
-            }
-            match self.stream_call(method, body).await {
-                Err(StreamFailure::Held(_)) if again => again = false,
-                called => return called,
-            }
-        }
+    async fn end_call(&self, method: &str, body: &Value) -> Result<Value, StreamFailure> {
+        let never = CancelSignal::never();
+        self.stream_call(Call::waiting(method, &never, Retry::Throttled), body)
+            .await
     }
 
-    async fn stream_call(&self, method: &str, body: &Value) -> Result<Value, StreamFailure> {
-        self.change_message(method, body).await.map_err(|error| {
-            let held = || {
-                let pause = self.paused_until(method);
-                StreamFailure::Held(pause.unwrap_or(Instant::now() + DEFAULT_PROGRESS_COOLDOWN))
-            };
-            if let TransportError::ProgressCooldown = error {
-                held()
-            } else if let TransportError::Undelivered {
-                fate: PostFate::Unconfirmed,
-                source,
-                ..
-            } = error
-            {
-                StreamFailure::MayHaveLanded(*source)
-            } else if let TransportError::Service { code } = &error {
-                match code.as_str() {
-                    "ratelimited" => held(),
-                    "stopped_by_user" => StreamFailure::StoppedByReader,
-                    "message_not_in_streaming_state" => StreamFailure::Closed,
-                    _ => StreamFailure::Refused(error),
+    async fn stream_call(&self, call: Call<'_>, body: &Value) -> Result<Value, StreamFailure> {
+        let method = call.method;
+        let request = self
+            .json_request(method, body)
+            .map_err(StreamFailure::Refused)?;
+        let held = || {
+            let pause = self.paused_until(method);
+            StreamFailure::Held(pause.unwrap_or(Instant::now() + DEFAULT_PROGRESS_COOLDOWN))
+        };
+        let sent = self.pauses.send(call, || request.try_clone()).await;
+        sent.map_err(|failed| match failed {
+            Failed::Paused => held(),
+            Failed::Unclear(error) => StreamFailure::MayHaveLanded(error),
+            Failed::Refused { error, .. } => {
+                if let TransportError::Service { code } = &error {
+                    match code.as_str() {
+                        "ratelimited" => held(),
+                        "stopped_by_user" => StreamFailure::StoppedByReader,
+                        "message_not_in_streaming_state" => StreamFailure::Closed,
+                        _ => StreamFailure::Refused(error),
+                    }
+                } else {
+                    StreamFailure::Refused(error)
                 }
-            } else {
-                StreamFailure::Refused(error)
             }
+            Failed::Stopped => StreamFailure::Refused(failed.into()),
         })
     }
 }

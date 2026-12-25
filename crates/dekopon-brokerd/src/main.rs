@@ -233,9 +233,6 @@ enum ProviderCommand {
 const OTEL_TRACE_FILTER: &str = "dekopon_brokerd=trace,dekopon_broker=trace,dekopon_broker_host=trace,dekopon_http_host=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,sync=trace,hyper=off,h2=off,reqwest=off";
 
 #[cfg(unix)]
-const OTEL_LOG_FILTER: &str = OTEL_TRACE_FILTER;
-
-#[cfg(unix)]
 fn blocking_threads(cli: &Cli) -> usize {
     cli.blocking_threads
         .map_or(512, std::num::NonZeroUsize::get)
@@ -508,7 +505,7 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             })
             .with_trace_settings(exporter, "dekopon-brokerd", OTEL_TRACE_FILTER);
             if let Some(provider) = logger_provider {
-                install = install.with_logs(provider, OTEL_LOG_FILTER);
+                install = install.with_logs(provider, dekopon_brokerd::OTEL_LOG_FILTER);
             }
             let deadline = dekopon_brokerd::ShutdownDeadline::default();
             // Inline, this future overflows a 2 MiB thread stack in a debug build, whatever the command.

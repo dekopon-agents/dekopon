@@ -4168,9 +4168,9 @@ async fn session_turn(
     }
     // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
     let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
-    let mailbox = mail::TurnMail::of(runner, route, &leg);
     let mail = match route.mail_notices {
         MailNotices::Gateway => {
+            let mailbox = mail::TurnMail::of(runner, route, &leg);
             if let Some(mail) = &mailbox
                 && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
             {
@@ -4179,13 +4179,7 @@ async fn session_turn(
             }
             mailbox
         }
-        MailNotices::Command => {
-            // `mail who` finds the agents that read mail by their mailboxes, whichever store keeps the mail.
-            if let Some(mailbox) = mailbox {
-                mailbox.open_mailbox().await;
-            }
-            None
-        }
+        MailNotices::Command => None,
     };
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled
@@ -4282,6 +4276,7 @@ async fn session_turn(
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
+    let mentions_only_others = message.mentions_only_others;
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
     let unaddressed = is_follow
         || match &message.trigger_instructions {
@@ -5097,7 +5092,11 @@ async fn session_turn(
             } else if subagent_asked {
                 inputs = inputs.with_subagent_question();
             } else if reply_optional {
-                inputs = inputs.with_optional_reply();
+                inputs = if mentions_only_others {
+                    inputs.with_optional_reply_for_another()
+                } else {
+                    inputs.with_optional_reply()
+                };
             }
             let failover = chain.as_ref().map(|chain| failover::Model {
                 chain,

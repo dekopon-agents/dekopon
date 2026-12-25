@@ -3337,8 +3337,11 @@ mod tests {
             registry_ca_bundle_refusal(&linked).await,
             RegistryCaBundleCause::File(file) if matches!(
                 *file,
-                ProviderManagerError::Io { ref source, .. }
-                    if source.raw_os_error() == Some(libc::ELOOP)
+                ProviderManagerError::FileSecurity { source: Some(ref hygiene), .. }
+                    if matches!(
+                        hygiene.downcast_ref::<FileHygieneError>(),
+                        Some(FileHygieneError::NotRegular { .. })
+                    )
             )
         ));
     }
