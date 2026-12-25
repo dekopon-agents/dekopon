@@ -743,9 +743,22 @@ pub trait ChatAssetSource: Send + Sync {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OtherThreads {
+    Granted,
+    NotGranted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportReach {
+    CurrentThread(OtherThreads),
+    NamedThread,
+}
+
 pub trait ThreadAssetImport: Send + Sync {
     fn import(
         &self,
+        reach: ImportReach,
         input: &serde_json::Value,
         streams: dekopon_shell::Streams,
         tree: &dekopon_process::TreeContext,

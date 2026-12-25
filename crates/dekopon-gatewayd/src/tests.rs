@@ -186,6 +186,7 @@ mod slack_room_stop;
 mod slack_sender;
 mod slack_socket;
 mod slack_stream;
+mod slack_thread_import;
 mod slack_threads;
 mod slack_uploads;
 pub(crate) mod spooled_output;
