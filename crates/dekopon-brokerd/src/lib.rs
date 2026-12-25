@@ -965,7 +965,10 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             &runtime.secrets,
             None,
         )
-        .and_then(|world| PolicyEngine::new_lenient(&config.policies, &world));
+        .and_then(|world| {
+            let world = world.with_memories(config.memories.keys().cloned(), []);
+            PolicyEngine::new_lenient(&config.policies, &world)
+        });
         if let Err(source) = policy {
             report.problems.push(BrokerdError::Policy {
                 path: config.policies_path.map(PathBuf::into_boxed_path),
@@ -1738,6 +1741,19 @@ async fn prepare(
         }))
         .map_err(BrokerdError::Broker),
     );
+    let (constraint_sets, capability_problems) =
+        capabilities::constraint_sets(&config.capabilities, |provider| {
+            let declared = registry
+                .capabilities()
+                .filter(|(owner, _)| *owner == provider)
+                .map(|(_, capability)| capabilities::ManifestCapability {
+                    id: &capability.id,
+                    effect: capability.effect,
+                    risk: capability.risk,
+                })
+                .collect::<Vec<_>>();
+            (!declared.is_empty()).then_some(declared)
+        });
     let world = keep(
         &mut problems,
         policy_world(
@@ -1747,6 +1763,15 @@ async fn prepare(
             &runtime.secrets,
             Some(&registry),
         )
+        .map(|world| {
+            world.with_memories(
+                config.memories.keys().cloned(),
+                constraint_sets
+                    .iter()
+                    .filter(|(_, set)| set.takes_memory())
+                    .map(|(capability, _)| capability.clone()),
+            )
+        })
         .map_err(|source| BrokerdError::Policy { path: None, source }),
     );
     let secrets_unchecked = match &runtime.secrets {
@@ -1780,19 +1805,6 @@ async fn prepare(
         .as_ref()
         .filter(|_| !secrets_unchecked)
         .map(|policy| policy.digest().to_owned());
-    let (constraint_sets, capability_problems) =
-        capabilities::constraint_sets(&config.capabilities, |provider| {
-            let declared = registry
-                .capabilities()
-                .filter(|(owner, _)| *owner == provider)
-                .map(|(_, capability)| capabilities::ManifestCapability {
-                    id: &capability.id,
-                    effect: capability.effect,
-                    risk: capability.risk,
-                })
-                .collect::<Vec<_>>();
-            (!declared.is_empty()).then_some(declared)
-        });
     let (tolerable, fatal): (Vec<_>, Vec<_>) = capability_problems
         .into_iter()
         .partition(|problem| problem.is_unloaded_name() && !config.strict);
@@ -1830,7 +1842,9 @@ async fn prepare(
                 .into_iter()
                 .map(|(agent, binding)| (agent, binding.credentials))
                 .collect(),
-        );
+        )
+        .with_memories(config.memories)
+        .map_err(|error| vec![BrokerdError::Broker(error)])?;
     let leniency = if config.strict {
         Leniency::Strict
     } else {

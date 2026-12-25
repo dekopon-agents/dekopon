@@ -135,6 +135,7 @@ async fn assert_refused(
             .parse()
             .expect("trace"),
         input: serde_json::json!({}),
+        memory: None,
         secret_use: None,
     };
     let chat = claim.scope.is_some();

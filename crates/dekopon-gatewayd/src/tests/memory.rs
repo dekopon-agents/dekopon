@@ -6,6 +6,8 @@ use crate::memory::{
 
 #[path = "learned.rs"]
 mod learned;
+#[path = "memories.rs"]
+mod memories;
 
 #[tokio::test]
 async fn a_partial_turn_write_loses_only_that_turn_and_logs_the_io_kind() {

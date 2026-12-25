@@ -338,7 +338,7 @@ impl Provider for TypedStorage {
     const COMMAND_WORDS: &'static [&'static str] = &["storageprobe"];
     const DESCRIPTION: &'static str = "Durable files conformance fixture";
     type Args = NoArgs;
-    type Capabilities = (StorageRun,);
+    type Capabilities = (StorageRun, ReadNote, WriteNote);
     fn propose(_: NoArgs, _: bool) -> Result<Proposal<Self>, Usage> {
         Ok(Proposal::to::<StorageRun>(StorageInput { mode: None }))
     }
@@ -355,6 +355,42 @@ impl Capability for StorageRun {
     fn run(_: StorageInput, _: Storage<DurableFiles>, out: &mut Stdout) -> Result<(), Self::Error> {
         let value = Ok(json!({}));
         emit(out, value)
+    }
+}
+struct ReadNote;
+struct WriteNote;
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoInput {}
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Note {
+    text: String,
+}
+impl Capability for ReadNote {
+    type Provider = TypedStorage;
+    const NAME: &'static str = "read-note";
+    const DESCRIPTION: &'static str = "Reads a note";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = NoInput;
+    type Needs = Storage<DurableFiles>;
+    type Error = Gone;
+    fn run(_: NoInput, _: Storage<DurableFiles>, out: &mut Stdout) -> Result<(), Self::Error> {
+        emit(out, Ok(json!({})))
+    }
+}
+impl Capability for WriteNote {
+    type Provider = TypedStorage;
+    const NAME: &'static str = "write-note";
+    const DESCRIPTION: &'static str = "Writes a note";
+    const EFFECT: EffectKind = EffectKind::LocalWrite;
+    const RISK: RiskLevel = RiskLevel::Medium;
+    type Input = Note;
+    type Needs = Storage<DurableFiles>;
+    type Error = Gone;
+    fn run(_: Note, _: Storage<DurableFiles>, out: &mut Stdout) -> Result<(), Self::Error> {
+        emit(out, Ok(json!({})))
     }
 }
 #[test]

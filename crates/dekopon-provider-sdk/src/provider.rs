@@ -41,7 +41,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    CapabilityId, CommandAlias, CommandRunOutcome, ComponentFailure, EffectKind,
+    CapabilityId, CommandAlias, CommandRunOutcome, ComponentFailure, EffectKind, MemoryName,
     ProviderApiVersion, ProviderCapability, ProviderId, ProviderManifest, Reuse, RiskLevel,
     SecretUseProposal,
 };
@@ -264,6 +264,7 @@ pub struct Proposal<P: Provider> {
     capability: &'static str,
     input: Result<Value, serde_json::Error>,
     secret_use: Option<SecretUseProposal>,
+    memory: Option<MemoryName>,
     provider: PhantomData<fn() -> P>,
 }
 
@@ -274,6 +275,7 @@ impl<P: Provider> Proposal<P> {
             capability: C::NAME,
             input: serde_json::to_value(input),
             secret_use: None,
+            memory: None,
             provider: PhantomData,
         }
     }
@@ -282,6 +284,14 @@ impl<P: Provider> Proposal<P> {
     pub fn with_secret_use(self, secret_use: SecretUseProposal) -> Self {
         Self {
             secret_use: Some(secret_use),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub fn with_memory(self, memory: MemoryName) -> Self {
+        Self {
+            memory: Some(memory),
             ..self
         }
     }
@@ -650,6 +660,7 @@ fn proposed<P: Provider>(proposal: Proposal<P>) -> CommandRunOutcome {
         capability,
         input,
         secret_use: proposal.secret_use,
+        memory: proposal.memory,
     }
 }
 

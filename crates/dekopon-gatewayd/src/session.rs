@@ -84,6 +84,7 @@ mod failover;
 pub(crate) use failover::Failover;
 mod learned;
 mod mail;
+mod memories;
 pub(crate) use mail::MailRoom;
 mod participants;
 mod places;
@@ -4663,7 +4664,8 @@ async fn session_turn(
         && leg.participant().is_some()
         && leg.has_command_word("turso");
     let team_notes = leg.is_granted("turso.team-exec");
-    let notes = (personal_notes || team_notes).then(|| {
+    let open_memories = !leg.memories().is_empty();
+    let notes = (personal_notes || team_notes || open_memories).then(|| {
         (
             arrivals::runs_as(route, message),
             ShellRuntime {
@@ -5041,6 +5043,7 @@ async fn session_turn(
                 if team_notes {
                     learned::append_team(&mut text, &notes, &who);
                 }
+                memories::append(&mut text, &notes, &who);
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_receipt(receipt)

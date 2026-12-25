@@ -122,6 +122,7 @@ async fn a_proposal_past_the_cap_is_recorded_truncated_beside_its_full_length() 
                 capability: capability(),
                 trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
                 input,
+                memory: None,
                 secret_use: None,
             },
             dekopon_broker_host::asset::AssetInputs {

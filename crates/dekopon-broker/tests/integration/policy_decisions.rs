@@ -424,8 +424,11 @@ async fn mapped_channels_and_their_threads_require_both_principals_and_list_the_
         let grant = AttestorGrant { namespaces: None };
         let (context, refusal) = broker.resolve_context(&gateway(), Some(&grant), &claim);
         assert!(refusal.is_none());
-        let decision =
-            broker.authorize_invocation(&context, &request(index, "cli-probe.reverse").capability);
+        let decision = broker.authorize_invocation(
+            &context,
+            &request(index, "cli-probe.reverse").capability,
+            None,
+        );
         if denied {
             assert_eq!(
                 decision.err().expect("space denial").reason,
@@ -512,7 +515,7 @@ async fn a_space_can_distinguish_a_persons_message_from_a_wake() {
         assert!(refusal.is_none());
         assert_eq!(
             broker
-                .authorize_invocation(&context, &capability("cli-probe.reverse"))
+                .authorize_invocation(&context, &capability("cli-probe.reverse"), None)
                 .is_ok(),
             allowed
         );
@@ -551,7 +554,7 @@ async fn a_permit_on_an_author_set_fact_never_allows() {
         assert!(refusal.is_none());
         assert_eq!(
             broker
-                .authorize_invocation(&context, &capability("cli-probe.reverse"))
+                .authorize_invocation(&context, &capability("cli-probe.reverse"), None)
                 .is_ok(),
             expected
         );
@@ -573,7 +576,7 @@ async fn a_coalesced_turn_is_allowed_only_if_every_event_is() {
         assert!(refusal.is_none());
         assert_eq!(
             broker
-                .authorize_invocation(&context, &capability("cli-probe.reverse"))
+                .authorize_invocation(&context, &capability("cli-probe.reverse"), None)
                 .is_ok(),
             expected
         );

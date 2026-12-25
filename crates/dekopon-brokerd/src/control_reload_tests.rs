@@ -309,6 +309,7 @@ async fn inspect(
                 input: operation
                     .body
                     .map_or_else(|| json!({}), |body| json!({"json": body})),
+                memory: None,
                 secret_use: None,
             },
             dekopon_broker_host::asset::AssetInputs {

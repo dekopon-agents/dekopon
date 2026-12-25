@@ -1,5 +1,6 @@
 mod broker;
 mod credentials;
+mod memories;
 mod policy_decisions;
 mod storage_retention;
 mod watch_probe;

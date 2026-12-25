@@ -1,20 +1,47 @@
-use dekopon_provider_sdk::clap::Parser;
+use dekopon_provider_sdk::clap::{self, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
     Capability, Code, DurableFiles, Failure, Proposal, Provider, Stdout, Storage, Usage,
     durable_files::{Durability, OpenOptions, StorageError},
 };
-use dekopon_provider_sdk::{EffectKind, RiskLevel};
+use dekopon_provider_sdk::{EffectKind, MemoryName, RiskLevel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write;
 
+const NOTE: &str = "note.txt";
+
 struct StorageProbe;
 struct Run;
+struct ReadNote;
+struct WriteNote;
 
 #[derive(Parser)]
 #[command(name = "storageprobe")]
-struct Args {}
+struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Read a note, or write one when text is given
+    Note {
+        #[arg(long)]
+        memory: Option<MemoryName>,
+        text: Option<String>,
+    },
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoInput {}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Note {
+    text: String,
+}
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -79,9 +106,56 @@ impl Provider for StorageProbe {
     const COMMAND_WORDS: &'static [&'static str] = &["storageprobe"];
     const DESCRIPTION: &'static str = "Exercises every durable-files contract family";
     type Args = Args;
-    type Capabilities = (Run,);
-    fn propose(_: Args, _: bool) -> Result<Proposal<Self>, Usage> {
-        Ok(Proposal::to::<Run>(Input { mode: None }))
+    type Capabilities = (Run, ReadNote, WriteNote);
+    fn propose(args: Args, _: bool) -> Result<Proposal<Self>, Usage> {
+        let Some(Command::Note { memory, text }) = args.command else {
+            return Ok(Proposal::to::<Run>(Input { mode: None }));
+        };
+        let proposal = match text {
+            Some(text) => Proposal::to::<WriteNote>(Note { text }),
+            None => Proposal::to::<ReadNote>(NoInput {}),
+        };
+        Ok(match memory {
+            Some(memory) => proposal.with_memory(memory),
+            None => proposal,
+        })
+    }
+}
+impl Capability for ReadNote {
+    type Provider = StorageProbe;
+    const NAME: &'static str = "read-note";
+    const DESCRIPTION: &'static str = "Reads the note its storage holds";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = NoInput;
+    type Needs = Storage<DurableFiles>;
+    type Error = ProbeError;
+    fn run(_: NoInput, storage: Storage<DurableFiles>, out: &mut Stdout) -> Result<(), ProbeError> {
+        let note = match storage.open(NOTE, OpenOptions::new().read(true)) {
+            Ok(file) => file.read_at(0, 4_096).map_err(map)?,
+            Err(StorageError::NotFound) => b"empty".to_vec(),
+            Err(error) => return Err(map(error)),
+        };
+        out.write_all(&note).map_err(|_| ProbeError::StorageError)
+    }
+}
+impl Capability for WriteNote {
+    type Provider = StorageProbe;
+    const NAME: &'static str = "write-note";
+    const DESCRIPTION: &'static str = "Replaces the note its storage holds";
+    const EFFECT: EffectKind = EffectKind::LocalWrite;
+    const RISK: RiskLevel = RiskLevel::Medium;
+    type Input = Note;
+    type Needs = Storage<DurableFiles>;
+    type Error = ProbeError;
+    fn run(note: Note, storage: Storage<DurableFiles>, out: &mut Stdout) -> Result<(), ProbeError> {
+        let file = storage
+            .open(NOTE, OpenOptions::new().write(true).create(true))
+            .map_err(map)?;
+        file.truncate(0).map_err(map)?;
+        file.write_at(0, note.text.as_bytes()).map_err(map)?;
+        file.sync(Durability::Full).map_err(map)?;
+        writeln!(out, "written").map_err(|_| ProbeError::StorageError)
     }
 }
 impl Capability for Run {
@@ -316,6 +390,17 @@ mod tests {
         assert!(
             matches!(provider::command::<StorageProbe>(&[], false), CommandRunOutcome::Proposed { input, .. } if input == json!({}))
         );
+        for (args, name) in [
+            (&["note"][..], None),
+            (&["note", "--memory", "house", "milk"], Some("house")),
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            assert!(matches!(
+                provider::command::<StorageProbe>(&args, false),
+                CommandRunOutcome::Proposed { memory, .. }
+                    if memory.as_ref().map(MemoryName::as_str) == name
+            ));
+        }
         assert_eq!(
             manifest.capabilities[0].input_schema["additionalProperties"],
             false
