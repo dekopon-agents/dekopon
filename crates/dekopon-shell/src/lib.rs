@@ -647,10 +647,7 @@ impl Interpreter {
         run: ProbeRun<'_>,
         invoker: &dyn CapabilityInvoker,
     ) -> ScriptOutcome {
-        let limits = Limits {
-            max_output_lines: self.limits.max_output_bytes,
-            ..self.limits
-        };
+        let limits = self.limits;
         let (prev, mut tree) = match run {
             ProbeRun::Initial(parent) => (None, parent.clone().with_timeout(limits.timeout)),
             ProbeRun::Tick(prev) => (

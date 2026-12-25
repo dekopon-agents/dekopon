@@ -250,9 +250,6 @@ fn traced(run: impl FnOnce() -> ScriptOutcome) -> (ScriptOutcome, Vec<Closed>) {
     let mut spans = std::mem::take(&mut *spans.0.lock());
     let mut pipelines = BTreeMap::new();
     for (_, fields) in &mut spans {
-        if fields.contains_key("shell.command.duration_ns") {
-            fields.insert("shell.command.duration_ns".to_owned(), "some".to_owned());
-        }
         if let Some(pipeline) = fields.get_mut("shell.command.pipeline_id") {
             let next = pipelines.len();
             *pipeline = pipelines

@@ -2962,17 +2962,14 @@ fn output_ceilings_truncate_keeping_head_and_tail() {
     let outcome = run_with(
         "i=0\nwhile [ $i -lt 60 ]; do echo line-$i; i=$(( i + 1 )); done",
         Limits {
-            max_output_lines: 10,
+            max_output_bytes: 64,
             ..Limits::default()
         },
     );
     assert!(outcome.truncated);
-    assert!(outcome.output.starts_with("line-0\n"), "{}", outcome.output);
-    assert!(outcome.output.ends_with("line-59"), "{}", outcome.output);
-    assert!(
-        outcome.output.contains("Output truncated"),
-        "{}",
-        outcome.output
+    assert_eq!(
+        outcome.output,
+        "line-0\nline-1\nline-2\nline-3\n...\nline-57\nline-58\nline-59"
     );
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
 }
@@ -2983,7 +2980,6 @@ fn a_single_oversized_line_cannot_bypass_the_byte_ceiling() {
         "echo start\nx=$(echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)\necho \"$x$x$x$x\"",
         Limits {
             max_output_bytes: 64,
-            max_output_lines: 100_000,
             ..Limits::default()
         },
     );
@@ -3107,16 +3103,11 @@ fn rendered_output_obeys_the_output_ceiling() {
         "probe --help",
         Limits {
             max_output_bytes: 16,
-            max_output_lines: 100_000,
             ..Limits::default()
         },
     );
     assert!(outcome.truncated, "{}", outcome.output);
-    assert!(
-        outcome.output.contains("Output truncated"),
-        "{}",
-        outcome.output
-    );
+    assert!(outcome.output.len() <= 16, "{}", outcome.output);
 }
 
 #[test]

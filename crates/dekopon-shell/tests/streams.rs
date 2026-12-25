@@ -152,27 +152,6 @@ fn quiet_grep_drops_the_flood_reader_after_the_first_match() {
 }
 
 #[test]
-fn the_truncation_hints_find_and_read_an_omitted_line() {
-    let run = |filter: &str| {
-        let limits = Limits {
-            max_output_lines: 4,
-            ..Limits::default()
-        };
-        let script = format!("printf '%s\\n' 1 2 3 4 answer=42 6 7 8 9 10 {filter}");
-        Interpreter::new(limits, shell_threads()).run(&script, &Processes::default())
-    };
-    let whole = run("");
-    assert!(whole.truncated);
-    assert!(!whole.output.contains("answer"));
-    assert!(whole.output.contains("6 of 10 lines omitted"), "{whole:?}");
-    assert!(whole.output.contains("| grep -n PATTERN"), "{whole:?}");
-    assert!(whole.output.contains("| sed -n 'A,Bp'"), "{whole:?}");
-
-    assert_eq!(run("| grep -n answer").output, "5:answer=42");
-    assert_eq!(run("| sed -n '4,6p'").output, "4\nanswer=42\n6");
-}
-
-#[test]
 fn sed_reads_a_named_buffer_and_refuses_a_missing_one() {
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
         "printf 'a\\nb\\nc\\n' > buf; sed -n '2p' buf",

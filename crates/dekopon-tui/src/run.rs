@@ -9,10 +9,11 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use dekopon_agent::{ShellRuntime, prompt::ScriptRuntime as _};
+use dekopon_agent::ShellRuntime;
 use dekopon_broker_protocol::BrokerClient;
 use dekopon_concurrency::offload;
 use dekopon_process::{CallBudget, CancelSignal, DEFAULT_MAX_CAPABILITY_CALLS};
+use dekopon_shell::Kept;
 use futures_util::StreamExt as _;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -532,7 +533,6 @@ async fn dispatch_in_context(
                     input: label,
                     output,
                     exit_code: Some(if result.is_ok() { 0 } else { 1 }),
-                    truncated: false,
                 });
                 app.busy = false;
                 return;
@@ -586,19 +586,22 @@ async fn dispatch_in_context(
                     let script = tracing::info_span!("console.script");
                     let _script = script.enter();
                     tracing::info!(target: "dekopon_tui::audit", script = line.as_str(), "console manual script");
-                    let outcome = ShellRuntime {
+                    let mut outcome = ShellRuntime {
                         invoker: LegHandle(Arc::new(leg.with_cancel_signal(signal))),
                         limits,
                         calls: CallBudget::new(limits.max_capability_calls),
                         threads,
-                    }.run_script(&line, None);
+                    }.run_for_model(&line, Default::default());
+                    if let Some(whole) = outcome.whole.take() {
+                        let (preview, receipt) = whole.settle(Kept::Nowhere);
+                        outcome.output = format!("{preview}\n{receipt}");
+                    }
                     tracing::info!(target: "dekopon_tui::audit", output = outcome.output.as_str(), exit_code = outcome.exit_code.get(), "console manual output");
                     if sender
                         .send(ShellEntry {
                             input: line,
                             output: outcome.output,
                             exit_code: Some(outcome.exit_code.get()),
-                            truncated: outcome.truncated,
                         })
                         .is_err()
                     {

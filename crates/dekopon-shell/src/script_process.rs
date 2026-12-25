@@ -575,7 +575,7 @@ impl<'env> Host<'env> {
 
     fn print(self, printed: Printed, output: &mut OutputBuffer) {
         match printed {
-            Printed::Bytes(bytes) => crate::interp::push_lossy_bytes(output, &bytes),
+            Printed::Bytes(bytes) => output.capture(&bytes),
             Printed::Omitted(counts) => output.omitted(counts),
             Printed::Preview(id) => {
                 if let Some(result) = self.desk.result(id) {
@@ -1100,7 +1100,7 @@ impl StartedSeed {
         } = seed;
         // The process has read them, and an open file keeps its space on the disk.
         drop(variables);
-        let mut output = OutputBuffer::for_job(&limits, progress);
+        let mut output = OutputBuffer::for_job(progress);
         let script = Script {
             text: &text,
             invoker,
