@@ -52,7 +52,7 @@ use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
 use dekopon_broker_protocol::{Generation, GenerationOutcome, gateway_control::ConfigFile};
 use dekopon_capability::EffectKind;
 use dekopon_concurrency::offload;
-use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
+use dekopon_core::{AgentId, PrincipalId, PrincipalKind, SecretDrn, bounded_problems, error_chain};
 use thiserror::Error;
 
 pub use config::{
@@ -1883,7 +1883,23 @@ async fn prepare(
             },
         );
     }
-    let people = config.principals.keys().cloned().collect();
+    // A principal's subjects are all of one kind, or the configuration is refused.
+    let people = config
+        .principals
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .subjects
+                .first()
+                .is_some_and(|subject| match subject.principal_kind() {
+                    PrincipalKind::Person => true,
+                    PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
+                        false
+                    }
+                })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     let github_logins = config
         .principals
         .into_iter()

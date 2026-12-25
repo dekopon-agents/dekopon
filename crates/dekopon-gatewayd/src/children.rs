@@ -760,12 +760,13 @@ pub(crate) mod tests {
             .unwrap();
         let base = crate::tests::catalog_text(true, Some("reasoning"));
         let second = base.replace("name: reviewer", "name: writer");
-        let unrouted = base
+        let third = base
             .replace("name: reviewer", "name: helper")
             .replace("Reviews things", "Helps out");
+        let unrouted = base.replace("name: reviewer", "name: unrouted");
         let catalog = LocalCatalog::from_str(
             Path::new("catalog.yaml"),
-            &format!("{base}\n---\n{second}\n---\n{unrouted}"),
+            &format!("{base}\n---\n{second}\n---\n{third}\n---\n{unrouted}"),
         )
         .unwrap();
         Arc::new(RoutingTable::bind(&config, &catalog).unwrap())

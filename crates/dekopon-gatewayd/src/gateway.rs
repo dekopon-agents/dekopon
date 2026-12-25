@@ -13,7 +13,8 @@ use dekopon_broker_protocol::{
 };
 use dekopon_concurrency::offload;
 use dekopon_core::{
-    MAX_RENDERED_PROBLEMS, PrincipalId, Subject, bounded_problems, error_chain, github::GithubBatch,
+    AgentId, MAX_RENDERED_PROBLEMS, PrincipalId, Subject, bounded_problems, error_chain,
+    github::GithubBatch,
 };
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
 use dekopon_model_token_governor::Metering;
@@ -194,22 +195,16 @@ pub(crate) struct ServingGeneration {
 
 impl ServingGeneration {
     pub(crate) fn has_mailbox(&self, address: &MailAddress) -> bool {
-        self.people.contains(&address.principal)
-            && self
-                .routes
-                .routes()
-                .iter()
-                .any(|route| route.agent == address.agent)
+        self.people.contains(&address.principal) && self.routed_agents().contains(&address.agent)
     }
 
-    /// Every address but `than`, the same person's first.
+    fn routed_agents(&self) -> BTreeSet<&AgentId> {
+        let routes = self.routes.routes().iter();
+        routes.map(|route| &route.agent).collect()
+    }
+
     pub(crate) fn other_mailboxes(&self, than: &MailAddress) -> Vec<MailAddress> {
-        let agents: BTreeSet<_> = self
-            .routes
-            .routes()
-            .iter()
-            .map(|route| &route.agent)
-            .collect();
+        let agents = self.routed_agents();
         let (own, others): (Vec<_>, Vec<_>) = self
             .people
             .iter()
@@ -285,10 +280,9 @@ impl CurrentGeneration {
     }
 
     #[cfg(test)]
-    pub(crate) fn name_people_for_test(&self, people: &[&str]) {
-        let people = people.iter().map(|person| person.parse().unwrap());
+    pub(crate) fn replace_people_for_test(&self, people: BTreeSet<PrincipalId>) {
         self.0.store(Arc::new(ServingGeneration {
-            people: Arc::new(people.collect()),
+            people: Arc::new(people),
             ..(*self.load()).clone()
         }));
     }

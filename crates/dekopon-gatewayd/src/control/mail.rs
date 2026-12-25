@@ -172,32 +172,29 @@ async fn deliver(
     let name = to.as_seen_by(&from.principal);
     let sender = from.to_string();
     let recipient = to.to_string();
-    if !state.generation.load().has_mailbox(&to) {
-        tracing::info!(
-            event = "gateway_mail_sent",
-            mail.from = sender,
-            mail.to = recipient,
-            outcome = "no-such-agent",
-            "gateway.mail.sent"
-        );
-        return text(
-            StatusCode::NOT_FOUND,
-            format!("there is no agent at {name}, so nothing was stored; check the name"),
-        );
-    }
-    // Storing and announcing share one closure, so a caller that hangs up can't separate them.
-    let delivery = match stored(move || state.mail.send(&from, &to, &body)).await {
-        Ok(delivery) => delivery,
-        Err(response) => return response,
+    let delivery = if state.generation.load().has_mailbox(&to) {
+        // Storing and announcing share one closure, so a caller that hangs up can't separate them.
+        match stored(move || state.mail.send(&from, &to, &body)).await {
+            Ok(delivery) => Some(delivery),
+            Err(response) => return response,
+        }
+    } else {
+        None
     };
     let (status, line, outcome, id) = match delivery {
-        Delivery::Stored(id) => (
+        Some(Delivery::Stored(id)) => (
             StatusCode::OK,
             format!("stored for {name}"),
             "stored",
             Some(id.row()),
         ),
-        Delivery::Full => (
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("there is no agent at {name}, so nothing was stored; check the name"),
+            "no-such-agent",
+            None,
+        ),
+        Some(Delivery::Full) => (
             StatusCode::CONFLICT,
             format!(
                 "the mailbox of {name} is full of unread mail, so nothing was stored; send this again after some is read"
@@ -309,7 +306,7 @@ fn sending(
                 "200": plain("The mail is stored"),
                 "400": plain("Invalid mail"),
                 "401": {"description": UNSIGNED},
-                "404": plain("Nobody reads mail at that name"),
+                "404": plain("There is no agent at that name"),
                 "409": plain("The mailbox is full of unread mail"),
                 "503": plain(UNAVAILABLE)
             }

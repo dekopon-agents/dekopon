@@ -53,7 +53,7 @@ struct Template {
 struct Reachable {
     /// The address, written the way a send names it.
     to: String,
-    /// What the agent is for, from its configuration; absent once it has left the configuration.
+    /// What the agent is for, from its configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     about: Option<String>,
 }
@@ -268,7 +268,7 @@ pub(in crate::control) fn describe() -> serde_json::Value {
                 "401": {"description": UNSIGNED},
                 "403": plain("A request names another provider's capability"),
                 "404": plain("No live call for the assertion's invocation"),
-                "503": plain("The mailboxes, the broker or the verifier clock is unavailable")
+                "503": plain("The broker or the verifier clock is unavailable")
             }
         }
     })

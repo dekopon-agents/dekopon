@@ -155,6 +155,7 @@ fn config(root: &Path, gateway: &str, server: &str, defaults: &[&str]) -> Value 
         "principals": {
             "alice": {"subjects": [SUBJECT]},
             "bob": {"subjects": ["drn:slack:user:t0123abc:u0bob"]},
+            "team": {"subjects": ["drn:slack:channel:t0123abc:c0team"]},
         },
         "agents": {"writer": {"credentials": {"http-probe": {
             "default": defaults, "pick": [WHO],
@@ -214,15 +215,7 @@ impl Rig {
         let routes = routes().await;
         let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
         let observed = children.client().unwrap().observe_generation().await;
-        let people = observed.unwrap().people;
-        assert_eq!(
-            people
-                .iter()
-                .map(dekopon_core::PrincipalId::as_str)
-                .collect::<Vec<_>>(),
-            ["alice", "bob"]
-        );
-        generation.name_people_for_test(&["alice", "bob"]);
+        generation.replace_people_for_test(observed.unwrap().people);
         let answers = Arc::new(Mutex::new(Vec::new()));
         let answered = Arc::clone(&answers);
         let tokens = Arc::new(Mutex::new(BTreeSet::new()));
@@ -638,12 +631,13 @@ async fn a_mail_servers_recipients_in_the_body_are_listed_as_a_send_reaches_them
 
     const EXTRA: usize = 2 * dekopon_broker_protocol::SendQuestion::MAX_REQUESTS + 2;
     let extra = (0..EXTRA).map(|extra| format!("extra-{extra}"));
-    let people = ["alice".to_owned(), "bob".to_owned()]
-        .into_iter()
-        .chain(extra)
-        .collect::<Vec<_>>();
-    rig.generation
-        .name_people_for_test(&people.iter().map(String::as_str).collect::<Vec<_>>());
+    let people = ["alice".to_owned(), "bob".to_owned()].into_iter();
+    rig.generation.replace_people_for_test(
+        people
+            .chain(extra)
+            .map(|person| person.parse().unwrap())
+            .collect(),
+    );
     rig.reload(&policy(ANYONE, "")).await;
     let listed = rig.who(Store::Server).await;
     assert_eq!(listed.len(), 3 * EXTRA + 5);
