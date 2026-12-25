@@ -250,7 +250,7 @@ async fn a_second_terminal_steers_the_turn_and_the_first_prints_the_answer() {
     );
     let answered = wait(first).await;
     assert_eq!(answered.status.code(), Some(0), "{}", err(&answered));
-    assert_eq!(out(&answered), "Both read.\n");
+    assert_eq!(out(&answered), "a draft\n\nBoth read.\n");
     fixture.shutdown().await;
 }
 

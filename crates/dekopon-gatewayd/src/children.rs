@@ -1575,7 +1575,11 @@ pub(crate) mod tests {
 
         assert_eq!(
             *fixture.script.tools.lock(),
-            vec![vec!["bash".to_owned(), "suggest_improvement".to_owned()]]
+            vec![vec![
+                "bash".to_owned(),
+                "suggest_improvement".to_owned(),
+                "drop_unsent_reply".to_owned(),
+            ]]
         );
     }
 }

@@ -18,9 +18,9 @@ use crate::{
 };
 
 #[derive(Default)]
-struct Chat {
+pub(super) struct Chat {
     pending: Mutex<Option<WakeSummary>>,
-    questions: Questions,
+    pub(super) questions: Questions,
     invoked: Mutex<Vec<String>>,
 }
 
@@ -106,7 +106,7 @@ impl WakeRegistrar for Chat {
     }
 }
 
-fn runtime() -> ShellRuntime<Chat> {
+pub(super) fn runtime() -> ShellRuntime<Chat> {
     ShellRuntime {
         invoker: Chat::default(),
         limits: Limits::default(),

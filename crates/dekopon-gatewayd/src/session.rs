@@ -5963,6 +5963,7 @@ async fn session_turn(
                     | PromptError::ArgumentsNotObject { .. }
                     | PromptError::AgentConfigArgumentsNotEmpty { .. }
                     | PromptError::DeclineReplyArgumentsNotEmpty { .. }
+                    | PromptError::DropReplyArgumentsNotEmpty { .. }
                     | PromptError::InvalidBash(_)
                     | PromptError::UnknownSkill
                     | PromptError::UnknownSkillResource

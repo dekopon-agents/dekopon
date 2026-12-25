@@ -638,7 +638,7 @@ async fn a_stop_is_refused_once_the_whole_answer_is_on_its_way_into_the_chat() {
 #[derive(Clone)]
 struct PostsThenStreams {
     script: Arc<ModelScript>,
-    written: String,
+    written: BTreeMap<usize, String>,
     showing: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
@@ -661,8 +661,8 @@ impl ChatModel for PostsThenStreams {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        if self.script.requests() == 1 {
-            assert!(on_event(delta(&self.written)).is_continue());
+        if let Some(written) = self.written.get(&self.script.requests()) {
+            assert!(on_event(delta(written)).is_continue());
             self.showing
                 .lock()
                 .recv_timeout(Duration::from_secs(10))
@@ -699,7 +699,7 @@ async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_
     let (show, showing) = std::sync::mpsc::channel();
     let model = PostsThenStreams {
         script: Arc::clone(&script),
-        written: written.clone(),
+        written: BTreeMap::from([(1, written.clone())]),
         showing: Arc::new(Mutex::new(showing)),
     };
     let journal = temporary();
@@ -751,6 +751,52 @@ async fn text_put_back_after_a_stop_shows_below_the_turns_own_post_and_the_next_
     assert!(
         opening.contains("The person saw only the part kept above."),
         "{opening}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_answer_a_message_held_back_ends_above_the_next_one_with_one_copy_of_each() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let report = words("report", 80);
+    let aside = words("aside", 80);
+    let (show, showing) = std::sync::mpsc::channel();
+    let model = PostsThenStreams {
+        script: ModelScript::new([answer(&report), answer(&aside)]),
+        written: BTreeMap::from([(0, report.clone()), (1, aside.clone())]),
+        showing: Arc::new(Mutex::new(showing)),
+    };
+    let runner = runner_with(broker, Arc::new(model), 4);
+    let slack = taken();
+    let driver = slack_with(
+        &slack.base,
+        SlackExperience::Classic,
+        LivenessConfig::default(),
+    )
+    .driver();
+    let mut route = streaming_route();
+    route.steering = crate::config::Steering::Boundary;
+    let inbound = asked_in_a_thread();
+    let mut next = inbound.clone();
+    next.message_id = MessageId::Native("next".into());
+    let session = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        inbound,
+        Arc::clone(&driver),
+    ));
+    slack.reached("chat.startStream", 1).await;
+    run_session(runner, route, next, driver).await;
+    show.send(()).expect("the first answer waits");
+    slack.reached("chat.startStream", 2).await;
+    show.send(()).expect("the second answer waits");
+    session.await.unwrap();
+    settle().await;
+    let thread = slack.thread();
+    assert_eq!(thread.len(), 1, "{thread:?}");
+    assert_eq!(
+        thread[0]["blocks"][0]["text"],
+        format!("{report}\n\n{aside}")
     );
 }
 

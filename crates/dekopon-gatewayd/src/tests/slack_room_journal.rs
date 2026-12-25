@@ -6073,8 +6073,27 @@ async fn a_record_forgotten_in_one_thread_no_longer_replays_in_a_sibling_thread(
 mod reasoning;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() {
-    for step in [answer("Unsent draft."), script_call("ask Decide Yes No")] {
+async fn a_group_keeps_authored_messages_and_the_reply_as_delivered_without_the_notice() {
+    for (steps, note, delivered) in [
+        (
+            vec![answer("Finished first.")],
+            steering_e2e::KEPT,
+            "Finished first.\n\nDelivered.",
+        ),
+        (
+            vec![
+                answer("Finished first."),
+                tool_call("drop", "drop_unsent_reply", json!({})),
+            ],
+            steering_e2e::KEPT,
+            "Delivered.",
+        ),
+        (
+            vec![script_call("ask Decide Yes No")],
+            steering_e2e::WITHHELD,
+            "Delivered.",
+        ),
+    ] {
         let directory = temporary();
         let journal = temporary();
         let (broker, _) = host_action_responses(
@@ -6083,7 +6102,7 @@ async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() 
             &["gateway-actions.ask"],
         )
         .await;
-        let models = InterruptibleModel::new([step, answer("Delivered.")]);
+        let models = InterruptibleModel::new(steps.into_iter().chain([answer("Delivered.")]));
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
         let mut route = room_route();
         route.steering = crate::config::Steering::Boundary;
@@ -6121,10 +6140,7 @@ async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() 
         assert_eq!(yes_role, "user");
         assert!(yes.ends_with("Yes."), "{yes}");
         assert_eq!(today_role, "user");
-        assert!(
-            today.ends_with(&format!("Today.\n\n{}", steering_e2e::WITHHELD)),
-            "{today}"
-        );
+        assert!(today.ends_with(&format!("Today.\n\n{note}")), "{today}");
         assert!(
             http.calls()
                 .iter()
@@ -6147,7 +6163,7 @@ async fn a_group_keeps_authored_messages_without_the_withheld_reply_or_notice() 
                 "[gateway: authenticated participant: alice]\nToday."
             ]
         );
-        assert_eq!(texts("assistant"), ["Delivered."]);
+        assert_eq!(texts("assistant"), [delivered]);
     }
 }
 
