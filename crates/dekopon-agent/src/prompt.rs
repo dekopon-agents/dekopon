@@ -1017,16 +1017,7 @@ where
         memory_tools,
         native_asset_bytes,
     } = extensions;
-    let mut script = script_tool(
-        &runtime.command_words(),
-        &runtime.command_word_help(),
-        &runtime.builtin_help(),
-    );
-    if runtime.fs_put_available() {
-        script
-            .description
-            .insert_str(SCRIPT_TOOL_DESCRIPTION.len(), KEEP_FILE_DESCRIPTION);
-    }
+    let mut script = bash_tool(runtime, &runtime.builtin_help());
     if progress_notes {
         script.description.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
     }
@@ -2022,6 +2013,39 @@ impl<'a> Rejections<'a> {
         }
         if answered { Ok(()) } else { Err(*error) }
     }
+}
+
+// Not `ShellRuntime`'s own `builtin_help`: a subagent runs on that with its parent's grants, and has
+// neither buttons nor a scheduler behind these words.
+#[must_use]
+pub fn turn_builtin_help(
+    invoker: &impl dekopon_shell::CapabilityInvoker,
+) -> BTreeMap<&'static str, String> {
+    dekopon_shell::builtin_pages()
+        .filter(|page| {
+            page.offered_for
+                .iter()
+                .any(|capability| invoker.is_granted(capability))
+        })
+        .map(|page| (page.name, page.text))
+        .collect()
+}
+
+#[must_use]
+pub fn bash_tool<R: ScriptRuntime + ?Sized>(
+    runtime: &R,
+    builtin_help: &BTreeMap<&'static str, String>,
+) -> ModelTool {
+    let mut tool = script_tool(
+        &runtime.command_words(),
+        &runtime.command_word_help(),
+        builtin_help,
+    );
+    if runtime.fs_put_available() {
+        tool.description
+            .insert_str(SCRIPT_TOOL_DESCRIPTION.len(), KEEP_FILE_DESCRIPTION);
+    }
+    tool
 }
 
 fn script_tool(

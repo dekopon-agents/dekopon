@@ -15,8 +15,8 @@ pub mod profile;
 pub mod redact;
 pub mod report;
 pub mod run;
+pub mod script;
 pub mod session;
-pub mod structured;
 pub mod ui;
 
 pub use app::{App, Mode, Notice, Pane, ShellEntry};

@@ -144,6 +144,66 @@ async fn the_first_request_bounds_each_grants_page_and_a_typed_help_prints_it_wh
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_turn_sends_the_consoles_tool_text_and_adds_only_status_words() {
+    let directory = temporary();
+    let root = directory.path().canonicalize().unwrap();
+    let component = root.join("fs.wasm");
+    fs::write(&component, fs_component()).unwrap();
+    let config = json!({
+        "providers": [component, dekopon_test_support::provider_fixture("gateway-actions-provider.wasm")],
+        "principals": {"alice":{"subjects":["drn:slack:user:t0123abc:u9xyz"]}},
+        "capabilities":{
+            "fs":{"constraints":{"timeoutMs":30000},
+                "capabilities":{"fs.read":{}, "fs.write":{}}},
+            "gateway-actions":{"constraints":{"timeoutMs":30000},
+                "capabilities":{"gateway-actions.ask":{}, "gateway-actions.list-wakes":{}}},
+        }
+    });
+    let policy = r#"@id("all") permit(principal, action, resource);"#;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) = start_chat_broker(&root, policy, config, stopped).await;
+    let models = ModelScript::new([answer("Done")]);
+    let runner = runner(broker.clone(), Arc::clone(&models), 1);
+    let route = participants::shared_route();
+    let speaker = participants::speaker(9, "Check files");
+    let options = dekopon_tui::ConsoleOptions::new(
+        speaker.subject.name().clone(),
+        dekopon_test_support::shell_threads(),
+    );
+    let agent = route.agent.clone();
+    run_settled(runner, route, speaker, Arc::new(RecordingDriver::default())).await;
+    let console = dekopon_tui::script::tool_text(broker.leg_client().unwrap(), &options, agent)
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap();
+
+    for text in [
+        "`CMD | fs put NAME`",
+        "--help for `fs`:",
+        "--help for `ask`:",
+        "--help for `wake`:",
+    ] {
+        assert!(console.contains(text), "{text}: {console}");
+    }
+    let tools = models.tools.lock();
+    let turn = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
+    let added = turn.description.strip_prefix(&console).unwrap_or_else(|| {
+        panic!(
+            "a turn sends:\n{}\nthe console prints:\n{console}",
+            turn.description
+        )
+    });
+    for paragraph in added.split("\n\n").filter(|text| !text.is_empty()) {
+        assert!(
+            paragraph.starts_with("`progress ")
+                || paragraph.starts_with("The person watches a card"),
+            "{paragraph}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_speakers_share_one_tool_page_and_each_types_help_for_their_own_logins() {
     const HOST: &str = "api.example.com";
     let directory = temporary();
