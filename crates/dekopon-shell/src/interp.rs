@@ -2788,16 +2788,22 @@ impl<'a> Evaluator<'a> {
     }
 
     fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), CommandFailure> {
+        let mut opened: Vec<(&String, Change, CapturedBytes)> = Vec::with_capacity(sinks.len());
         for sink in sinks {
             if let Sink::Buffer { name, append } = sink {
-                let (change, bytes) = match (*append, self.buffers.contains_key(name)) {
+                let open = self.buffers.contains_key(name)
+                    || opened.iter().any(|(earlier, ..)| *earlier == name);
+                let (change, bytes) = match (*append, open) {
                     (true, true) => continue,
                     (true, false) => (Change::Created, self.file_to_append(name)?),
                     (false, _) => (Change::Replaced, CapturedBytes::default()),
                 };
-                Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
-                self.jobs.written.mark_command(name, change);
+                opened.push((name, change, bytes));
             }
+        }
+        for (name, change, bytes) in opened {
+            Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
+            self.jobs.written.mark_command(name, change);
         }
         Ok(())
     }
@@ -3374,7 +3380,7 @@ impl<'a> Evaluator<'a> {
                 result
             }
             crate::RunResult::Uncertain(result) => result,
-            crate::RunResult::Returned(result) => {
+            crate::RunResult::Returned(result) | crate::RunResult::NotRun(result) => {
                 self.budget.refund_capability_call();
                 result
             }
@@ -5184,6 +5190,9 @@ pub(crate) fn stopped_call(word: &str, result: &crate::RunResult) -> String {
     match result {
         RunResult::Returned(
             CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason },
+        )
+        | RunResult::NotRun(
+            CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason },
         ) => {
             format!("{word}: did not run: {reason}")
         }
@@ -5195,7 +5204,9 @@ pub(crate) fn stopped_call(word: &str, result: &crate::RunResult) -> String {
         RunResult::Invoked {
             capability, result, ..
         } => ended_call(capability, result),
-        RunResult::Returned(result) | RunResult::Uncertain(result) => ended_call(word, result),
+        RunResult::Returned(result) | RunResult::NotRun(result) | RunResult::Uncertain(result) => {
+            ended_call(word, result)
+        }
     }
 }
 

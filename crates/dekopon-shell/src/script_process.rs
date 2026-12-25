@@ -182,6 +182,7 @@ struct Reply<T> {
 enum Ran {
     Invoked { capability: String },
     Returned,
+    NotRun,
     Uncertain,
 }
 
@@ -195,7 +196,7 @@ struct Answer {
 impl Answer {
     fn unrun(reason: String) -> Self {
         Self {
-            ran: Ran::Returned,
+            ran: Ran::NotRun,
             result: CapabilityCallResult::Denied { reason },
             assets: Vec::new(),
         }
@@ -723,6 +724,10 @@ impl<'env> Host<'env> {
                 self.tree.calls().refund();
                 (Ran::Returned, result)
             }
+            RunResult::NotRun(result) => {
+                self.tree.calls().refund();
+                (Ran::NotRun, result)
+            }
         };
         let assets = match (in_job, &tree.job_assets) {
             (true, Some(assets)) => assets.take_changes(),
@@ -748,7 +753,7 @@ impl<'env> Host<'env> {
             .write_frame(&finished, &[], FrameLimits::default())
             .await;
         if let Err(ProtocolError::FrameTooLarge { maximum, .. }) = &written {
-            finished.value.result = CapabilityCallResult::Denied {
+            finished.value.result = CapabilityCallResult::Unanswered {
                 reason: format!(
                     "it ran, but its answer is over the {maximum}-byte limit for one message; do not run it again to see it"
                 ),

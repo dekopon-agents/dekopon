@@ -163,6 +163,12 @@ impl CapabilityInvoker for Provider {
             }
             "fs" => {
                 let path = call.argv.last().unwrap().to_string();
+                if path == "busy.md" {
+                    return RunResult::NotRun(CapabilityCallResult::Exited {
+                        status: std::num::NonZeroU8::MIN,
+                        stderr: "out of memory".to_owned(),
+                    });
+                }
                 assert_eq!(path, "notes.md");
                 let mut stdout = UnixStream::from(streams.stdout);
                 stdout.write_all(b"old\n").unwrap();
@@ -763,6 +769,19 @@ fn an_append_in_a_jobs_own_process_starts_from_the_workspace_files_text() {
     let outcome = job.run(&provider, &tree);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
     assert_eq!(outcome.output.render(), "old\nnew");
+}
+
+#[test]
+fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
+    let outcome = interpreter(Limits::default()).run(
+        "echo new >> busy.md; echo $?; cat busy.md",
+        &Provider::default(),
+    );
+    assert_eq!(
+        outcome.output,
+        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n1\ncat: out of memory"
+    );
+    assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
 }
 
 #[test]

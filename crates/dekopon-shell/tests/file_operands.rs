@@ -83,6 +83,7 @@ struct Workspace {
     word: bool,
     grants: &'static [&'static str],
     rg: bool,
+    busy: Mutex<Option<CapabilityCallResult>>,
     proposals: Mutex<Vec<Value>>,
 }
 
@@ -92,6 +93,7 @@ impl Default for Workspace {
             word: true,
             grants: &["fs.read"],
             rg: false,
+            busy: Mutex::default(),
             proposals: Mutex::default(),
         }
     }
@@ -104,6 +106,10 @@ fn big_text() -> String {
             format!("{line:05} {mark} {}\n", "x".repeat(48))
         })
         .collect()
+}
+
+fn long_name() -> String {
+    format!("a': not-found: {}", "b".repeat(1_100))
 }
 
 fn failed(stderr: &str) -> CapabilityCallResult {
@@ -146,6 +152,19 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
             return Err(failed("fs cat: 'a': not-found: b': is-a-directory\n"));
         }
         "./-n" => "dashed\n".to_owned(),
+        "stopped-early.txt" => {
+            serve(b"one\n", stdout)?;
+            return Err(CapabilityCallResult::Exited {
+                status: NonZeroU8::new(141).unwrap(),
+                stderr: String::new(),
+            });
+        }
+        path if path == long_name() => {
+            let whole = format!("fs cat: '{path}': name-too-long\n");
+            return Err(failed(
+                &dekopon_core::ProviderFailureDetail::new("provider-exit", &whole).message,
+            ));
+        }
         "bytes.bin" => return serve(b"\xff\n", stdout),
         "unanswered.txt" => {
             return Err(CapabilityCallResult::Unanswered {
@@ -210,6 +229,9 @@ impl CapabilityInvoker for Workspace {
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         assert_eq!(call.word, "fs");
+        if let Some(result) = self.busy.lock().take() {
+            return RunResult::NotRun(result);
+        }
         let argv = call
             .argv
             .iter()
@@ -1039,6 +1061,11 @@ fn an_append_with_no_file_to_start_from_starts_empty_and_says_nothing() {
 
 #[test]
 fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
+    let long = long_name();
+    let long_refusal = format!(
+        "{}\u{2026}[truncated]",
+        &format!("fs cat: '{long}")[..dekopon_core::MAX_FAILURE_MESSAGE_BYTES]
+    );
     for (path, cause, status) in [
         (
             "huge.txt",
@@ -1054,6 +1081,12 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
         ),
         ("unanswered.txt", "fs.read: denied: nobody answered", 126),
         ("lost.txt", "fs: denied: the broker went away", 126),
+        (
+            "stopped-early.txt",
+            "stopped-early.txt: `fs cat` exited with status 141",
+            141,
+        ),
+        (&long, long_refusal.trim_end(), 1),
     ] {
         let refusal = format!(
             "`>> {path}` did not run: {cause}; a name that isn't in the workspace starts empty"
@@ -1075,4 +1108,76 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
         let (outcome, _) = run(&format!("true >> \"{path}\"; cat \"{path}\""));
         assert_ne!(outcome.exit_code.get(), 0, "{path}: {outcome:?}");
     }
+}
+
+#[test]
+fn an_append_whose_read_never_ran_stops_the_command_and_a_retry_finds_the_file() {
+    let exited = |stderr: &str| CapabilityCallResult::Exited {
+        status: NonZeroU8::new(2).unwrap(),
+        stderr: stderr.to_owned(),
+    };
+    let denied = CapabilityCallResult::Denied {
+        reason: "its call thread could not start".to_owned(),
+    };
+    for (result, cause, status) in [
+        (exited("out of memory"), "out of memory", 2),
+        (denied, "fs: denied: its call thread could not start", 126),
+    ] {
+        for append in [
+            "echo new >> two.rs",
+            "{ echo new; } >> two.rs",
+            "{ echo new >&2; } 2>> two.rs",
+        ] {
+            let workspace = Workspace {
+                busy: Mutex::new(Some(result.clone())),
+                ..Workspace::default()
+            };
+            let outcome = run_in(
+                &workspace,
+                &format!("{append}; echo $?; {append}; cat two.rs"),
+            );
+            assert_eq!(
+                outcome.output,
+                format!(
+                    "`>> two.rs` did not run: {cause}; a name that isn't in the workspace starts empty\n{status}\nhit b\nq\nnew"
+                ),
+                "{append}"
+            );
+            assert_eq!(outcome.capability_calls, 1, "{append}: {outcome:?}");
+        }
+    }
+}
+
+#[test]
+fn a_command_whose_second_redirect_is_refused_leaves_the_first_as_it_was() {
+    let refusal = "`>> src` did not run: fs: src: is a directory; a name that isn't in the workspace starts empty";
+    for (script, left) in [
+        ("echo a > out; echo b > out 2>> src; cat out", "a"),
+        (
+            "echo b >> fresh 2>> src; cat fresh",
+            "cat: fs cat: 'fresh': not-found: no such file or directory",
+        ),
+    ] {
+        let (outcome, _) = run(script);
+        assert_eq!(outcome.output, format!("{refusal}\n{left}"), "{script}");
+    }
+}
+
+#[test]
+fn one_file_opened_for_both_streams_is_read_once() {
+    let (outcome, proposals) = run("{ echo a; echo b >&2; } >> two.rs 2>> two.rs; cat two.rs");
+    assert_eq!(outcome.output, "hit b\nq\na\nb", "{outcome:?}");
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+}
+
+#[test]
+fn two_jobs_that_append_to_one_name_never_see_each_others_line() {
+    let (outcome, proposals) = run(
+        "{ echo a >> two.rs; sleep 0.1; cat two.rs > first; } & { echo b >> two.rs; sleep 0.1; cat two.rs > second; } & wait; cat first; echo --; cat second",
+    );
+    assert!(
+        outcome.output.ends_with("hit b\nq\na\n--\nhit b\nq\nb"),
+        "{outcome:?}"
+    );
+    assert_eq!(proposals.len(), 2, "{proposals:?}");
 }

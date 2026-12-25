@@ -166,20 +166,20 @@ impl Evaluator<'_> {
                 &mut |bytes| {
                     // Output computed at the end of input, such as a count, is wrong if the read failed.
                     if ended.load(atomic::Ordering::Relaxed)
-                        && let Some(failure) = read_failure(command, (path, pointer), &result)
+                        && let Some(failure) =
+                            read_failure(command, (path, pointer), &result, &ended)
                     {
                         return Err(failure);
                     }
                     output.write(&mut target, bytes)
                 },
             );
-            let outcome =
-                outcome.and_then(
-                    |status| match read_failure(command, (path, pointer), &result) {
-                        Some(failure) => Err(failure),
-                        None => Ok(status),
-                    },
-                );
+            let outcome = outcome.and_then(|status| {
+                match read_failure(command, (path, pointer), &result, &ended) {
+                    Some(failure) => Err(failure),
+                    None => Ok(status),
+                }
+            });
 
             let (_, returned) = called(&result);
             let status = ExitCode::from(returned);
@@ -192,7 +192,9 @@ impl Evaluator<'_> {
                 }
             }
             match &*result {
-                crate::RunResult::Returned(_) => self.budget.refund_capability_call(),
+                crate::RunResult::Returned(_) | crate::RunResult::NotRun(_) => {
+                    self.budget.refund_capability_call();
+                }
                 crate::RunResult::Invoked { .. } | crate::RunResult::Uncertain(_) => {}
             }
             match outcome {
@@ -213,7 +215,9 @@ fn called(result: &crate::RunResult) -> (&str, &CapabilityCallResult) {
         crate::RunResult::Invoked {
             capability, result, ..
         } => (capability, result),
-        crate::RunResult::Uncertain(result) | crate::RunResult::Returned(result) => (WORD, result),
+        crate::RunResult::Uncertain(result)
+        | crate::RunResult::Returned(result)
+        | crate::RunResult::NotRun(result) => (WORD, result),
     }
 }
 
@@ -222,9 +226,13 @@ fn no_file(result: &crate::RunResult) -> bool {
     match result {
         crate::RunResult::Invoked { result, .. } => match result {
             CapabilityCallResult::Denied { .. } => true,
-            CapabilityCallResult::Exited { stderr, .. } => stderr
-                .rsplit_once("': ")
-                .is_some_and(|(_, cause)| cause.trim_end().split(':').next() == Some("not-found")),
+            // A path in a message cut at the limit could pass for the code.
+            CapabilityCallResult::Exited { stderr, .. } => {
+                stderr.len() <= dekopon_core::MAX_FAILURE_MESSAGE_BYTES
+                    && stderr.rsplit_once("': ").is_some_and(|(_, cause)| {
+                        cause.trim_end().split(':').next() == Some("not-found")
+                    })
+            }
             CapabilityCallResult::Succeeded
             | CapabilityCallResult::SucceededWithStderr(_)
             | CapabilityCallResult::Unanswered { .. }
@@ -239,7 +247,7 @@ fn no_file(result: &crate::RunResult) -> bool {
             | CapabilityCallResult::Failed { .. }
             | CapabilityCallResult::NotFound => false,
         },
-        crate::RunResult::Uncertain(_) => false,
+        crate::RunResult::NotRun(_) | crate::RunResult::Uncertain(_) => false,
     }
 }
 
@@ -254,6 +262,7 @@ fn read_failure(
     command: &str,
     (path, pointer): (&str, Option<&str>),
     result: &crate::RunResult,
+    ended: &AtomicBool,
 ) -> Option<CommandFailure> {
     let (capability, result) = called(result);
     let message = match result {
@@ -261,7 +270,11 @@ fn read_failure(
             return None;
         }
         // The command took what it needed and closed the pipe, as `head` does.
-        CapabilityCallResult::Exited { status, .. } if status.get() == READER_GONE => return None,
+        CapabilityCallResult::Exited { status, .. }
+            if status.get() == READER_GONE && !ended.load(atomic::Ordering::Relaxed) =>
+        {
+            return None;
+        }
         CapabilityCallResult::Exited { status, stderr } => match stderr.trim_end() {
             "" => format!("{path}: `{WORD} cat` exited with status {status}"),
             stderr => stderr.to_owned(),

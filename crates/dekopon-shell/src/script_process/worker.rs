@@ -344,11 +344,12 @@ impl CapabilityInvoker for Gateway {
                         result,
                     },
                     Ran::Returned => RunResult::Returned(result),
+                    Ran::NotRun => RunResult::NotRun(result),
                     Ran::Uncertain => RunResult::Uncertain(result),
                 }
             }
             // Bash's status for an argument list that is too long; 1 would read as "not yet" in a check.
-            Ok(Err(TooLarge { maximum })) => RunResult::Returned(CapabilityCallResult::Exited {
+            Ok(Err(TooLarge { maximum })) => RunResult::NotRun(CapabilityCallResult::Exited {
                 status: std::num::NonZeroU8::MIN.saturating_add(125),
                 stderr: format!(
                     "{word}: its arguments are over the {maximum}-byte limit for one command, so it did not run. Send long text through a pipe instead."
@@ -356,7 +357,7 @@ impl CapabilityInvoker for Gateway {
             }),
             Err(error) => {
                 Streams::open_failed(&error);
-                RunResult::Returned(CapabilityCallResult::Denied {
+                RunResult::NotRun(CapabilityCallResult::Denied {
                     reason: "its answer stream could not be opened".to_owned(),
                 })
             }

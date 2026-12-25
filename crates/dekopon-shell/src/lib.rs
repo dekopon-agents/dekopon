@@ -240,6 +240,7 @@ pub enum RunResult {
         result: CapabilityCallResult,
     },
     Returned(CapabilityCallResult),
+    NotRun(CapabilityCallResult),
     Uncertain(CapabilityCallResult),
 }
 
