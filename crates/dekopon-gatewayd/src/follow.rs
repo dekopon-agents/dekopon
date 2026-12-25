@@ -4,7 +4,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_agent::arrival::{Arrival, Lands, Speaker, Words, companion};
+use dekopon_agent::arrival::{Arrival, Lands, Speaker, Words};
 use dekopon_concurrency::Mutex;
 use dekopon_core::asset::AssetKind;
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
@@ -24,11 +24,9 @@ use crate::{
 
 const LAPSE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TICKETS: usize = 1024;
-const QUIET: Duration = Duration::from_secs(30);
-const MAX_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
 
-pub(crate) struct Overheard<'a>(pub &'a mut InboundMessage);
+pub(crate) struct Overheard<'a>(pub &'a InboundMessage);
 
 impl Arrival for Overheard<'_> {
     fn lands(&self) -> Lands {
@@ -37,20 +35,24 @@ impl Arrival for Overheard<'_> {
 
     fn words(self) -> Words {
         let post = self.0;
-        // The files come first because a long post is cut at its end.
-        let mut lines: Vec<_> = post
-            .assets
-            .iter()
-            .map(|file| posted(file, &post.message_id))
-            .collect();
-        if lines.is_empty() || !post.text.is_empty() {
-            lines.push(std::mem::take(&mut post.text));
-        }
         Words::Said {
             by: Speaker::Person(post.subject.name().clone()),
-            text: lines.join("\n"),
+            text: beside_its_files(post, &post.text),
         }
     }
+}
+
+pub(crate) fn beside_its_files(post: &InboundMessage, text: &str) -> String {
+    // The files come first because a long post is cut at its end.
+    let mut lines: Vec<_> = post
+        .assets
+        .iter()
+        .map(|file| posted(file, &post.message_id))
+        .collect();
+    if lines.is_empty() || !text.is_empty() {
+        lines.push(text.to_owned());
+    }
+    lines.join("\n")
 }
 
 fn posted(file: &PendingAsset, message: &MessageId) -> String {
@@ -65,128 +67,6 @@ fn posted(file: &PendingAsset, message: &MessageId) -> String {
         return format!("[posted a file: {name}; Slack message {ts}, file {file_id}]");
     }
     format!("[posted a file: {name}]")
-}
-
-struct Pending {
-    invitation: u64,
-    message: InboundMessage,
-    first: tokio::time::Instant,
-    latest: tokio::time::Instant,
-}
-
-impl Pending {
-    fn into_message(self) -> InboundMessage {
-        let mut message = self.message;
-        if let MessageId::Native(id) = message.message_id {
-            message.message_id = MessageId::Follow(id, self.invitation);
-        }
-        message
-    }
-}
-
-fn carry(from: &mut InboundMessage, to: &mut InboundMessage) -> bool {
-    let Some(line) = companion(Overheard(from)) else {
-        return false;
-    };
-    to.earlier = std::mem::take(&mut from.earlier);
-    to.earlier.push(line);
-    true
-}
-
-#[derive(Default)]
-pub(crate) struct Debounce {
-    pending: HashMap<String, Pending>,
-}
-
-impl Debounce {
-    pub(crate) fn offer(
-        &mut self,
-        key: String,
-        invitation: u64,
-        mut message: InboundMessage,
-        now: tokio::time::Instant,
-    ) -> bool {
-        if self
-            .pending
-            .get(&key)
-            .is_some_and(|pending| pending.invitation != invitation)
-        {
-            self.pending.remove(&key);
-        }
-        if let Some(pending) = self.pending.get_mut(&key) {
-            if pending.message.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
-                return false;
-            }
-            if !carry(&mut pending.message, &mut message) {
-                return false;
-            }
-            message
-                .tracking
-                .absorb(std::mem::take(&mut pending.message.tracking));
-            pending.message = message;
-            pending.latest = now;
-            return true;
-        }
-        if self.pending.len() == MAX_TICKETS {
-            return false;
-        }
-        self.pending.insert(
-            key,
-            Pending {
-                invitation,
-                message,
-                first: now,
-                latest: now,
-            },
-        );
-        true
-    }
-
-    pub(crate) fn hand_over(
-        &mut self,
-        key: &str,
-        ticket: FollowTicket,
-        mention: &mut InboundMessage,
-    ) {
-        let Some(pending) = self.pending.remove(key) else {
-            return;
-        };
-        // An agent that leaves by its own command suspends the ticket without clearing this entry.
-        if ticket.invitation() != Some(pending.invitation) {
-            return;
-        }
-        let waiting = pending.into_message();
-        let mut copy = waiting.clone();
-        if copy.earlier.len() >= crate::session::MAILBOX_CAPACITY - 1 {
-            copy.earlier.remove(0);
-        }
-        carry(&mut copy, mention);
-        mention.waiting = Some(Box::new(waiting));
-    }
-
-    pub(crate) fn remove(&mut self, key: &str) {
-        self.pending.remove(key);
-    }
-
-    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.pending
-            .values()
-            .map(|pending| (pending.latest + QUIET).min(pending.first + MAX_WAIT))
-            .min()
-    }
-
-    pub(crate) fn due(&mut self, now: tokio::time::Instant) -> Vec<InboundMessage> {
-        let keys: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| (pending.latest + QUIET).min(pending.first + MAX_WAIT) <= now)
-            .map(|(key, _)| key.clone())
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| self.pending.remove(&key))
-            .map(Pending::into_message)
-            .collect()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

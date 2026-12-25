@@ -33,6 +33,7 @@ pub(super) struct Line {
     waiters: VecDeque<Waiter>,
     doors: Doors,
     last: u64,
+    pub(super) changed: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -228,6 +229,7 @@ impl Line {
         holders: &BTreeMap<AdmissionKey, Holder>,
         permits: &Semaphore<Refuse>,
     ) {
+        self.changed.notify_one();
         for index in 0..self.waiters.len() {
             match self.waiters[index].call {
                 Call::Pending(_) if !self.held_back(index, holders) => {}
@@ -269,7 +271,7 @@ impl Line {
         self.waiters.remove(at)
     }
 
-    // Takes a waiter that no place was given to, with everything its thread sent.
+    // Takes a waiter that no place was given to, with its thread's requests and what rides along.
     fn withdraw(
         &mut self,
         id: WaiterId,
@@ -281,7 +283,7 @@ impl Line {
             return Some((waiter.call, Vec::new()));
         };
         let entries = mailbox.take_thread(&thread);
-        if mailbox.active.is_empty() && !self.waits_on(&thread.key) {
+        if mailbox.spent() && !self.waits_on(&thread.key) {
             holders.remove(&thread.key);
         }
         Some((waiter.call, entries))
@@ -291,10 +293,8 @@ impl Line {
 impl Mailbox {
     pub(super) fn take_thread(&mut self, thread: &Thread) -> Vec<FollowUp> {
         let mut requests = Vec::new();
-        for entry in std::mem::take(&mut self.line) {
-            if !thread.owns(&entry.message) {
-                self.line.push_back(entry);
-            } else if entry.plan.starts().is_some() {
+        for entry in self.withdraw(|_, entry| thread.owns(&entry.message) && !entry.untagged()) {
+            if entry.plan.starts().is_some() {
                 requests.push(entry);
             } else {
                 entry.message.unheld();
@@ -379,7 +379,7 @@ impl Waiting {
                 let asked = floor.asks(&thread);
                 let next = self.gate.start_ready(
                     &mut floor,
-                    &thread.key,
+                    (&thread.key, tokio::time::Instant::now()),
                     (Some(&thread), permit),
                     resolve,
                     withheld,
@@ -453,6 +453,7 @@ impl SessionGate {
         };
         let next_in_thread = mailbox.line.iter().any(|queued| {
             queued.plan.starts().is_some()
+                && !queued.untagged()
                 && !line.holds(key, &queued.message)
                 && !mailbox.active.iter().any(|turn| {
                     !turn.owns(cancellation)

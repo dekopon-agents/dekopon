@@ -144,14 +144,18 @@ async fn thumbs_up_revisits_only_the_selected_answer_once_as_the_reactor() {
     let mut waiting = owned_slack_message("waiting follow-up", false);
     waiting.subject = wake.subject.clone();
     waiting.addressed = Some(false);
-    let key = routes.routes()[0].follow_key(&waiting.conversation);
-    assert!(
-        dispatcher
-            .pending
-            .offer(key, 1, waiting, tokio::time::Instant::now())
-    );
+    waiting.message_id = MessageId::Follow("waiting".into(), 1);
+    assert!(matches!(
+        running.gate.admit_due(
+            &routes.routes()[0],
+            waiting,
+            crate::collection::Dispositions::new(Vec::new()),
+            crate::session::Due::WhenQuiet,
+        ),
+        crate::session::Admit::Queued
+    ));
     dispatch(&mut dispatcher, wake).await;
-    assert!(dispatcher.pending.deadline().is_some());
+    assert_eq!(dispatcher.untagged(), 1);
     assert_eq!(models.requests(), 3);
     let prompt = models.prompt(2);
     assert!(prompt.iter().any(|(role, text)| role == "user"

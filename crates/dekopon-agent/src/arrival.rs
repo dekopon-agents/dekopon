@@ -464,10 +464,12 @@ pub fn companion(input: impl Arrival) -> Option<String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Expects {
     Nothing,
+    // Ends a turn's silence only where a subagent's question allowed it.
     Reply,
+    Answer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -492,6 +494,13 @@ impl Shown {
     pub fn expecting_reply(text: String) -> Self {
         Self {
             expects: Expects::Reply,
+            ..Self::new(text)
+        }
+    }
+
+    pub fn requiring_answer(text: String) -> Self {
+        Self {
+            expects: Expects::Answer,
             ..Self::new(text)
         }
     }

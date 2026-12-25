@@ -122,8 +122,6 @@ impl SessionGate {
                 rider: Box::new(InboundMessage {
                     text: String::new(),
                     assets: Vec::new(),
-                    earlier: Vec::new(),
-                    waiting: None,
                     receive_span: tracing::Span::none(),
                     tracking: Tracking::default(),
                     ..message.clone()
