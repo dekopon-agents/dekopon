@@ -308,6 +308,12 @@ impl ProgressSink for ProgressAdapter {
         if matches!(event, ProgressEvent::Steered { .. }) {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
             self.text.send_modify(StreamedText::restart);
+        }
+        // The next words start the text again: a retry and a switch keep the turn's number.
+        if matches!(
+            event,
+            ProgressEvent::Steered { .. } | ProgressEvent::RetryAnswered
+        ) {
             self.turn.store(NO_TURN, Ordering::Relaxed);
         }
         // Text that led to a command was not the answer, so the message it was written in goes.
