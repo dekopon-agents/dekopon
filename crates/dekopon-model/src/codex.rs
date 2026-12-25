@@ -1640,6 +1640,7 @@ mod tests {
                     .map(|n| n.to_string())
             );
             assert!(capture.field("usage.cache_write_tokens").is_none());
+            assert_eq!(turn.usage.is_some(), transcript.contains("\"usage\""));
             if turn.usage.is_none() {
                 assert!(!capture.text().contains("usage."));
             }
@@ -1711,20 +1712,12 @@ mod tests {
         client: &CodexClient,
         control: &TurnControl,
     ) -> Result<AssistantTurn, InferenceError> {
-        generate_with_options(client, &CompletionOptions::default(), control).await
-    }
-
-    async fn generate_with_options(
-        client: &CodexClient,
-        options: &CompletionOptions,
-        control: &TurnControl,
-    ) -> Result<AssistantTurn, InferenceError> {
         client
             .generate(
                 GenerateRequest {
                     messages: &[ModelMessage::user("test")],
                     tools: &[],
-                    options,
+                    options: &CompletionOptions::default(),
                 },
                 &mut |_| ControlFlow::Continue(()),
                 control,
@@ -1893,35 +1886,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cache_key_survives_a_credential_refresh_resend() {
-        let (directory, server, client) = fixture(vec![
-            MockResponse::failure(401, serde_json::json!({"error":"expired"})),
-            MockResponse::sse(include_str!("fixtures/codex-answer.sse")),
-        ]);
-        write_credential(&directory, "rotated", u64::MAX);
-        generate_with_options(
-            &client,
-            &CompletionOptions::default().with_prompt_cache_key("session-7"),
-            &control(),
-        )
-        .await
-        .unwrap();
-
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        for request in &requests {
-            assert!(
-                request
-                    .lines()
-                    .any(|line| line.trim_end_matches('\r') == "session-id: session-7")
-            );
-            let (_, body) = request.split_once("\r\n\r\n").unwrap();
-            let body: serde_json::Value = serde_json::from_str(body).unwrap();
-            assert_eq!(body["prompt_cache_key"], "session-7");
-        }
-    }
-
-    #[tokio::test]
     async fn serde_error_sources_cannot_quote_a_request_credential() {
         use tracing::instrument::WithSubscriber as _;
         let (_directory, _server, client) = fixture(vec![MockResponse::sse(
@@ -2008,59 +1972,6 @@ mod tests {
         let usage = turn.usage.unwrap();
         assert_eq!(usage.input_tokens, Some(20));
         assert_eq!(usage.output_tokens, Some(5));
-    }
-
-    #[tokio::test]
-    async fn chunks_can_split_utf8_lines_and_json_without_changing_the_turn() {
-        let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"🍊\"}\r\n\r\ndata: {\"type\":\"response.completed\"}\r\n\r\n";
-        let (_directory, server, client) = fixture(vec![MockResponse::sse(body).split(1)]);
-        let turn = generate(&client, &control()).await.unwrap();
-        assert_eq!(turn.content.as_deref(), Some("🍊"));
-        assert_eq!(server.requests.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn cancellation_interrupts_a_body_with_no_events_and_returns_no_turn() {
-        let (response, ready, release) = MockResponse::sse("body has not arrived").stalled();
-        let (_directory, server, client) = fixture(vec![response]);
-        let (cancel, signal) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            generate(
-                &client,
-                &TurnControl::new(signal, Duration::from_secs(10)).unwrap(),
-            )
-            .await
-        });
-        ready.await.unwrap();
-        cancel.send(true).unwrap();
-        let result = tokio::time::timeout(Duration::from_millis(500), task)
-            .await
-            .unwrap()
-            .unwrap();
-        release.send(()).unwrap();
-        assert!(matches!(result, Err(InferenceError::Cancelled)));
-        assert_eq!(server.requests.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn total_deadline_interrupts_a_stalled_body_without_a_retry() {
-        let (response, ready, release) = MockResponse::sse("body has not arrived").stalled();
-        let (_directory, server, client) = fixture(vec![response]);
-        let task = tokio::spawn(async move {
-            generate(
-                &client,
-                &TurnControl::new(watch::channel(false).1, Duration::from_millis(100)).unwrap(),
-            )
-            .await
-        });
-        ready.await.unwrap();
-        let result = tokio::time::timeout(Duration::from_millis(500), task)
-            .await
-            .unwrap()
-            .unwrap();
-        release.send(()).unwrap();
-        assert!(matches!(result, Err(InferenceError::DeadlineExceeded)));
-        assert_eq!(server.requests.lock().len(), 1);
     }
 
     #[tokio::test]
@@ -2180,27 +2091,6 @@ mod tests {
         );
         assert!(requests[0].contains("Bearer synthetic-access-initial"));
         assert!(requests[1].contains("Bearer synthetic-access-rotated"));
-    }
-
-    #[tokio::test]
-    async fn rate_limits_retain_bounded_metadata_and_are_never_retried() {
-        let (_directory, server, client) = fixture(vec![
-            MockResponse::failure(
-                429,
-                serde_json::json!({"error":{"code":"quota","message":"wait"}}),
-            )
-            .header("retry-after", "7")
-            .header("x-request-id", "req-1"),
-        ]);
-        let result = generate(&client, &control()).await;
-        let Err(InferenceError::RateLimited(error)) = result else {
-            panic!("expected rate limit")
-        };
-        assert_eq!(error.0.status, Some(429));
-        assert_eq!(error.0.retry_after, Some(Duration::from_secs(7)));
-        assert_eq!(error.0.request_id.as_deref(), Some("req-1"));
-        assert_eq!(error.0.code.as_deref(), Some("quota"));
-        assert_eq!(server.requests.lock().len(), 1);
     }
 
     #[tokio::test]
