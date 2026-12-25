@@ -84,7 +84,7 @@ pub enum FileHygieneError {
 fn wanted_mode(tier: FileTier, forbidden: u32) -> String {
     match tier {
         FileTier::Private => "a private file needs mode 0600".to_owned(),
-        FileTier::NotWorldWritable | FileTier::MountScoped => {
+        FileTier::NotWorldWritable => {
             format!("a {tier} file must clear {forbidden:03o}")
         }
     }

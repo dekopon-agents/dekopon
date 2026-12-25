@@ -541,68 +541,40 @@ fn copied_broker_examples_pass_check() {
     }
 }
 
-fn printed_login_blocks() -> [String; 4] {
+fn printed_login_blocks() -> [String; 3] {
     let page = read_file(&repository_root().join("docs/authorization.md"));
     let (_, section) = page
         .split_once("\n## Give one agent a login\n")
         .expect("the page has the section");
-    let section = section.split("\n## ").next().expect("section text");
-    ["   ```sh", "   ```yaml", "   ```cedar", "```sh"].map(|fence| {
-        let (_, block) = section
-            .split_once(&format!("\n{fence}\n"))
+    let mut rest = section.split("\n## ").next().expect("section text");
+    ["yaml", "yaml", "cedar"].map(|language| {
+        let (_, after) = rest
+            .split_once(&format!("\n   ```{language}\n"))
             .expect("the section prints this block");
+        let (block, after) = after.split_once("\n   ```\n").expect("the block ends");
+        rest = after;
         block
             .lines()
-            .take_while(|line| line.trim() != "```")
             .map(|line| format!("{}\n", line.strip_prefix("   ").unwrap_or(line)))
             .collect()
     })
 }
 
 #[test]
-fn the_login_section_works_as_printed_and_overwrites_nothing() {
-    use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _, process::Stdio};
-
-    let [install, config, policy, change] = printed_login_blocks();
+fn the_login_section_works_as_printed() {
+    let [map, config, policy] = printed_login_blocks();
     let temporary = tempfile::tempdir().expect("fixture root");
     let root = temporary.path().canonicalize().expect("canonical root");
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
-    let run = |script: &str, key: &str| {
-        let mut shell = std::process::Command::new("bash")
-            .args(["-c", script])
-            .current_dir(&root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run the printed script");
-        shell
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(key.as_bytes())
-            .expect("type the key");
-        shell.wait_with_output().expect("the script ends")
-    };
-    let mode = |path: &std::path::Path| {
-        let metadata = fs::symlink_metadata(path).expect("written file");
-        assert!(metadata.is_file(), "{}", path.display());
-        metadata.permissions().mode() & 0o777
-    };
-    let written = ["api-key", "secret-map.yaml"].map(|name| root.join(name));
-    let blank = run(&install, "\n");
-    assert!(!blank.status.success());
-    assert!(!written.iter().any(|path| path.exists()));
-    let first = run(&install, "made-up-fixture-key\n");
-    assert!(first.status.success(), "{first:?}");
-    let before = written.each_ref().map(|path| {
-        assert_eq!(mode(path), 0o600, "{}", path.display());
-        read_file(path)
-    });
-    assert_eq!(before[0], "made-up-fixture-key");
-
-    fs::create_dir(root.join("providers")).expect("provider directory");
-    fs::copy(
+    let key = root.join("api-key");
+    write_broker_fixture(&key, "made-up-fixture-key\n");
+    assert!(map.contains("/path/to/api-key"), "{map}");
+    write_broker_fixture(
+        &root.join("secret-map.yaml"),
+        &map.replace("/path/to/api-key", key.to_str().expect("UTF-8 path")),
+    );
+    write_broker_fixture(&root.join("policies.cedar"), &policy);
+    std::fs::create_dir(root.join("providers")).expect("provider directory");
+    std::fs::copy(
         provider_fixture("http-probe-provider.wasm"),
         root.join("providers/http-probe-provider.wasm"),
     )
@@ -626,44 +598,7 @@ principals:
     );
     let broker = root.join("broker.yaml");
     write_broker_fixture(&broker, &own);
-    write_broker_fixture(&root.join("policies.cedar"), &policy);
     assert_broker_check_passes("docs/authorization.md", &broker, &["--materialized"]);
-
-    let [key, map] = &written;
-    assert!(!run(&install, "another-made-up-key\n").status.success());
-    assert_eq!(before, written.each_ref().map(|path| read_file(path)));
-    fs::remove_file(map).expect("leave only the key file");
-    assert!(!run(&install, "another-made-up-key\n").status.success());
-    assert!(!map.exists(), "the old key was bound to the new host");
-    assert_eq!(read_file(key), before[0]);
-    fs::remove_file(key).expect("leave only the map");
-    write_broker_fixture(map, &before[1]);
-    assert!(!run(&install, "another-made-up-key\n").status.success());
-    assert!(!key.exists(), "the old map sent the new key to its host");
-    assert_eq!(read_file(map), before[1]);
-
-    let umask = format!("umask 022\n{change}");
-    assert!(run(&umask, "made-up-fixture-key\n").status.success());
-    assert_eq!((mode(key), read_file(key)), (0o600, before[0].clone()));
-    for refused in ["\n", "", "cut-off-key"] {
-        assert!(!run(&change, refused).status.success(), "{refused:?}");
-        assert_eq!(read_file(key), before[0], "{refused:?}");
-    }
-    let elsewhere = tempfile::NamedTempFile::new().expect("a file outside the folder");
-    fs::remove_file(key).expect("make way for a link");
-    std::os::unix::fs::symlink(elsewhere.path(), key).expect("link the key elsewhere");
-    assert!(run(&umask, "another-made-up-key\n").status.success());
-    assert_eq!(
-        (mode(key), read_file(key).as_str()),
-        (0o600, "another-made-up-key")
-    );
-    assert_eq!(read_file(elsewhere.path()), "");
-    let left = fs::read_dir(&root)
-        .expect("list the folder")
-        .map(|entry| entry.expect("folder entry").file_name())
-        .filter(|name| name.to_string_lossy().starts_with("api-key"))
-        .count();
-    assert_eq!(left, 1, "a refused or finished change leaves no copy");
 }
 
 fn chart_values(name: &str) -> serde_json::Value {

@@ -104,22 +104,22 @@ give `starter`, from [Try it](../README.md#try-it), a key for `api.example.com`.
 person, path and host, with its port unless 443. A DRN, or Dekopon resource name, is the `drn:` name
 of a secret or chat sender.
 
-1. As the broker's account, in the folder that holds `broker.yaml`, paste and run this. When it
-   prints `Key:`, paste the key and press Enter. It overwrites nothing. If you have a secret map, add
-   the entry there with a new file name, and set that as `file` in the last script to write it.
+1. As the broker's account, in `broker.yaml`'s folder, make an empty private file with a new name,
+   open it in your editor, paste the key and save:
 
    ```sh
-   (
-   set -Ce; umask 077
-   [ -e secret-map.yaml ] && { echo 'secret-map.yaml exists'; exit 1; }
-   printf 'Key: '; read -rs key
-   printf %s "${key:?none}" > api-key
-   cat > secret-map.yaml <<END
+   install -m 600 /dev/null api-key
+   ```
+
+   Add this entry to your secret map, or make `secret-map.yaml` the same way, with this in it.
+   `path` is the key file's absolute path.
+
+   ```yaml
    apiVersion: dekopon.dev/secret-map/v1alpha1
    mapRevision: first-login
    secrets:
      - drn: drn:secret:example/api-key
-       source: {kind: secureFile, path: "$PWD/api-key"}
+       source: {kind: secureFile, path: /path/to/api-key}
        destinations: [api.example.com]
        bindings:
          - id: example-api
@@ -129,8 +129,6 @@ of a secret or chat sender.
            allowedMethods: [GET]
            allowedPaths: [{match: segmentPrefix, path: /v1}]
            allowQuery: true
-   END
-   )
    ```
 
 2. Copy `http-probe-provider.wasm` from `examples/providers` into `providers`, and merge this into
@@ -178,17 +176,7 @@ of a secret or chat sender.
    {"subject": "drn:tel:number::15550000001", "text": "run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it"}
    ```
 
-To change the key, run this in the same folder; the next call uses it:
-
-```sh
-(
-set -e; file=api-key
-printf 'New key: '; read -rs key; : "${key:?none}"
-new=$(mktemp "$file.XXXXXX")
-printf %s "$key" >| "$new"
-mv -f "$new" "$file"
-)
-```
+To change the key, edit its file; the next call uses it.
 
 To take the login back, delete the permit first, or requests go out without a key; keep it if the
 agent has another `http-probe` login. Then remove the DRN from the agent. A list's first login is
@@ -209,12 +197,9 @@ only open pick goes without being named.
 Refusals conceal which unlisted names exist, but a public DRN can reveal its purpose. `--help` lists
 the speaker's own logins, and a shared chat keeps that list for everyone in it.
 
-For a custom key header, bind `sink: httpHeader` and `header: X-Subscription-Token`.
-
 For two GitHub organizations, install the app in each and create one `githubApp` entry per
-installation. Both reach one host, so list one as the default and the other under `pick`. While the
-default is open to the person, select the pick with `--secret`
-([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
+installation. Both reach one host, so list one as the default and the other under `pick`, chosen with
+`--secret` ([GitHub provider README](https://github.com/dekopon-agents/dekopon-provider-gh#readme)).
 
 ## Message and mail agents
 
@@ -263,7 +248,7 @@ Upstream token scope bounds effects.
 
 ## Example
 
-Whatever the permits say, pull-request comments must name `dekopon-agents` as owner:
+Pull-request comments must name `dekopon-agents` as owner:
 
 ```cedar
 @id("comments-stay-in-dekopon-agents")
