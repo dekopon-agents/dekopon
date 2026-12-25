@@ -1,18 +1,18 @@
 use super::*;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-type ServiceInput = Result<InboundMessage, Instant>;
+pub(super) type ServiceInput = Result<InboundMessage, Instant>;
 
-struct FakeTransport {
+pub(super) struct FakeTransport {
     name: String,
     inbound: mpsc::Receiver<ServiceInput>,
     offline_until: Option<Instant>,
     failures_left: u32,
-    driver: Arc<RecordingDriver>,
+    pub(super) driver: Arc<RecordingDriver>,
 }
 
 impl FakeTransport {
-    fn new(name: &str) -> (mpsc::Sender<ServiceInput>, Self) {
+    pub(super) fn new(name: &str) -> (mpsc::Sender<ServiceInput>, Self) {
         let (people, inbound) = mpsc::channel(4);
         (
             people,

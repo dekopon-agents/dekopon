@@ -223,15 +223,15 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     );
 }
 
-struct DiscordFollow {
-    directory: tempfile::TempDir,
-    routes: Arc<RoutingTable>,
-    table: Arc<crate::follow::FollowTable>,
+pub(super) struct DiscordFollow {
+    pub(super) directory: tempfile::TempDir,
+    pub(super) routes: Arc<RoutingTable>,
+    pub(super) table: Arc<crate::follow::FollowTable>,
     key: String,
 }
 
 impl DiscordFollow {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let directory = temporary();
         let mut document = document(directory.path());
         document["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
@@ -263,7 +263,7 @@ impl DiscordFollow {
     }
 }
 
-fn discord_post(user: &str, id: &str, text: &str, addressed: bool) -> InboundMessage {
+pub(super) fn discord_post(user: &str, id: &str, text: &str, addressed: bool) -> InboundMessage {
     let mut post = message(text);
     post.transport = "discord".into();
     post.transport_kind = dekopon_broker_protocol::ChatTransportKind::Discord;
@@ -280,7 +280,7 @@ fn discord_post(user: &str, id: &str, text: &str, addressed: bool) -> InboundMes
     post
 }
 
-const ALICE: &str = "123456789012345678";
+pub(super) const ALICE: &str = "123456789012345678";
 const BOB: &str = "223456789012345678";
 
 fn user_texts(prompt: Vec<(String, String)>) -> Vec<String> {
@@ -453,11 +453,11 @@ async fn a_mention_refused_for_too_many_files_leaves_the_lines_waiting() {
 
 const CAROL: &str = "323456789012345678";
 
-fn unmapped() -> ResponseEnvelope {
+pub(super) fn unmapped() -> ResponseEnvelope {
     ResponseEnvelope::session_refused(&dekopon_broker_protocol::SessionRefusal::UnmappedSubject)
 }
 
-fn denied() -> ResponseEnvelope {
+pub(super) fn denied() -> ResponseEnvelope {
     ResponseEnvelope::session_refused(&dekopon_broker_protocol::SessionRefusal::AgentDenied {
         principal: "bob".parse().expect("valid principal fixture"),
     })

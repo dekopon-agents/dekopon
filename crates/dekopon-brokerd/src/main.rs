@@ -10,6 +10,8 @@
 #[cfg(unix)]
 mod observed;
 #[cfg(unix)]
+mod secret_prompt;
+#[cfg(unix)]
 use observed::observed;
 
 #[cfg(unix)]
@@ -75,10 +77,35 @@ enum Command {
     /// Run startup validation on a configuration without serving: no socket is bound and no
     /// secret source, asset root or storage root is read or created.
     Check(CheckArgs),
+    /// Give the broker a key for a login its secret map already names.
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
     /// Maintain provider storage with the broker stopped.
     Storage {
         #[command(subcommand)]
         command: StorageCommand,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Debug, Subcommand)]
+enum SecretCommand {
+    /// Ask for a key without showing it, or read it from a pipe, and save it in the login's
+    /// secureFile. A running broker uses it on the next call.
+    ///
+    /// Run as the broker's UID and pass --config before secret:
+    ///
+    ///   dekopon-brokerd --config broker.yaml secret set drn:secret:example/api-key
+    ///
+    /// Type or paste the key and press Enter, or Ctrl-C to stop. A JSON or YAML document of many
+    /// lines can be pasted or piped whole. A key the broker could not use is refused and the old
+    /// one stays.
+    #[command(verbatim_doc_comment)]
+    Set {
+        /// Name of an entry in the secret map whose source is a secureFile.
+        drn: dekopon_core::SecretDrn,
     },
 }
 
@@ -403,7 +430,7 @@ fn validate_cli(cli: &Cli) -> Result<(), clap::Error> {
             ErrorKind::MissingRequiredArgument,
             "--config <PATH> is required for storage maintenance",
         )),
-        (Some(Command::Storage { .. }), Some(_)) => Ok(()),
+        (Some(Command::Storage { .. } | Command::Secret { .. }), Some(_)) => Ok(()),
         (Some(_), Some(_)) => Err(Cli::command().error(
             ErrorKind::ArgumentConflict,
             "--config cannot be used with an offline operator command",
@@ -471,6 +498,24 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             });
             observed(install, execute_check(check), None).await
         }
+        Some(Command::Secret {
+            command: SecretCommand::Set { drn },
+        }) => {
+            let Some(config) = cli.config else {
+                let missing = Cli::command().error(
+                    ErrorKind::MissingRequiredArgument,
+                    "--config <PATH> is required before secret, to find the secret map",
+                );
+                return dekopon_core::render_cli_error(missing, Cli::command());
+            };
+            match set_secret(&config, &drn).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("dekopon-brokerd: {}", error_chain(&error));
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(Command::Storage { command }) => {
             let config = cli
                 .config
@@ -524,6 +569,24 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             observed(install, work, Some(deadline)).await
         }
     }
+}
+
+#[cfg(unix)]
+async fn set_secret(
+    config: &std::path::Path,
+    drn: &dekopon_core::SecretDrn,
+) -> Result<(), AppError> {
+    let slot = dekopon_brokerd::SecretSlot::open(config, drn).await?;
+    let login = format!("{}, sent to {}", slot.logins(), slot.recipients());
+    let prompt = format!("{} for {login} (hidden): ", slot.wanted());
+    dekopon_concurrency::offload(move || {
+        let key = secret_prompt::read_key(&prompt).map_err(AppError::KeyRead)?;
+        Ok::<_, AppError>(slot.store(&key)?)
+    })
+    .await
+    .map_err(AppError::SecretWorker)??;
+    println!("saved {login}");
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1021,6 +1084,12 @@ enum AppError {
     StorageConfig(#[source] dekopon_brokerd::ConfigError),
     #[error("broker configuration has no storage block")]
     MissingStorage,
+    #[error(transparent)]
+    Secret(#[from] dekopon_brokerd::SecretSlotError),
+    #[error("could not read the key")]
+    KeyRead(#[source] io::Error),
+    #[error("setting the key failed")]
+    SecretWorker(#[source] dekopon_concurrency::OffloadError),
     #[error("storage maintenance worker failed")]
     StorageWorker(#[source] dekopon_concurrency::OffloadError),
     #[error("could not copy the agent database")]

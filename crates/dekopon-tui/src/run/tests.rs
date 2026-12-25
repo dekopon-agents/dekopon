@@ -715,7 +715,7 @@ async fn a_refused_hop_opens_the_broker_refusal_in_full() {
             "open broker session failed",
             "subject: drn:slack:user:t0123abc:u9xyz",
             "agent: ville-github",
-            "scope: subject-only",
+            "scope: console-smoke",
             "error: could not open a broker session for this subject and agent: broker returned \
              unauthenticated: attestation refused: no attestor authority for this subject",
             "broker refusal code: unauthenticated",

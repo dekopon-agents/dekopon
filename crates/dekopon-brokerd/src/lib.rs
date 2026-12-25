@@ -16,6 +16,7 @@ const EGRESS_USER_AGENT: &str = concat!("dekopon-brokerd/", env!("CARGO_PKG_VERS
 const BROKER_PRINCIPAL: &str = "dekopon-broker";
 const RECONCILIATION_OWNER: &str = "dekopon-gatewayd";
 mod config;
+mod decode_refusal;
 mod github_app;
 mod lock_watch;
 #[cfg(test)]
@@ -52,7 +53,7 @@ use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
 use dekopon_broker_protocol::{Generation, GenerationOutcome, gateway_control::ConfigFile};
 use dekopon_capability::EffectKind;
 use dekopon_concurrency::offload;
-use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
+use dekopon_core::{AgentId, PrincipalId, PrincipalKind, SecretDrn, bounded_problems, error_chain};
 use thiserror::Error;
 
 pub use config::{
@@ -70,8 +71,9 @@ pub use provider_manager::{
     ProviderSet, ProviderSetApiVersion, ProviderSkillStatus, ProviderStatus, ProviderSyncReport,
 };
 pub use secrets::{
-    HARD_MAX_SECRET_BYTES, HARD_MAX_SECRET_MAP_BYTES, HARD_MAX_SECRETS, SECRET_MAP_API_VERSION,
-    SecretMapError, SourceError,
+    HARD_MAX_SECRET_BYTES, HARD_MAX_SECRET_MAP_BYTES, HARD_MAX_SECRETS,
+    HARD_MAX_SOURCE_RESPONSE_BYTES, SECRET_MAP_API_VERSION, SecretMapError, SecretSlot,
+    SecretSlotError, SourceError,
 };
 pub use server::{BrokerServer, MappedPeer, ServerError, ServerLimits, ShutdownDeadline};
 pub use socket::{SocketError, SocketGuard, current_uid};
@@ -602,6 +604,7 @@ impl Coordination {
         Generation {
             digest: state.active.digest.clone(),
             files: state.active_files.to_vec(),
+            people: state.active.ready.people.clone(),
             outcome: GenerationOutcome::Active,
         }
     }
@@ -1570,6 +1573,7 @@ struct Runtime {
 type GithubLogins = BTreeMap<PrincipalId, dekopon_core::github::GithubLogin>;
 
 struct Ready {
+    people: BTreeSet<PrincipalId>,
     github_logins: GithubLogins,
     identity_digest: String,
     broker: Arc<Broker>,
@@ -1882,6 +1886,23 @@ async fn prepare(
             },
         );
     }
+    // A principal's subjects are all of one kind, or the configuration is refused.
+    let people = config
+        .principals
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .subjects
+                .first()
+                .is_some_and(|subject| match subject.principal_kind() {
+                    PrincipalKind::Person => true,
+                    PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
+                        false
+                    }
+                })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     let github_logins = config
         .principals
         .into_iter()
@@ -1894,6 +1915,7 @@ async fn prepare(
         Some(broker.credential_access())
     };
     Ok(Ready {
+        people,
         github_logins,
         identity_digest: identity_digest.expect("a ready policy has an identity world"),
         broker: Arc::new(broker),

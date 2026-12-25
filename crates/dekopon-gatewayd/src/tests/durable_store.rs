@@ -62,7 +62,7 @@ fn bounds() -> WakeBounds {
     }
 }
 
-fn anchor() -> Anchor {
+pub(super) fn anchor() -> Anchor {
     Anchor::from_inbound(&wakes::slack_message("anchor"), &journal_route()).expect("anchorable")
 }
 
@@ -145,7 +145,7 @@ fn digest(store: &WakeStore, now: SystemTime) -> WakeId {
         .id
 }
 
-fn job(anchor: &Anchor, id: u64, deadline_ms: u64) -> JobRow {
+pub(super) fn job(anchor: &Anchor, id: u64, deadline_ms: u64) -> JobRow {
     JobRow {
         id: JobId::new(id),
         anchor: anchor.row(),

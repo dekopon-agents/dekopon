@@ -108,6 +108,7 @@ async fn gateway_publishes_its_change_beside_the_active_broker_generation() {
             api_version: ProtocolVersion::V1Alpha2,
             response: BrokerResponse::Generation(dekopon_broker_protocol::Generation {
                 files: vec![policy.clone()],
+                people: Default::default(),
                 digest: next_broker.clone(),
                 outcome,
             }),
@@ -302,6 +303,7 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
             api_version: ProtocolVersion::V1Alpha2,
             response: BrokerResponse::Generation(dekopon_broker_protocol::Generation {
                 files: Vec::new(),
+                people: Default::default(),
                 digest: broker_digest.clone(),
                 outcome: GenerationOutcome::Active,
             }),

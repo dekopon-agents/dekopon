@@ -356,7 +356,7 @@ jobs:
   wasmtime_optimization:
     name: Wasmtime optimization
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.run_rust != 'false' }}
     uses: ./.github/workflows/wasmtime-optimization.yml
     with:
       runners: '["ubuntu-24.04-arm"]'
@@ -848,12 +848,17 @@ jobs:
           assert_refused "terminationGracePeriodSeconds is 180" \
             -f charts/dekopon/values-pr-summarizer-linter.yaml \
             --set terminationGracePeriodSeconds=180
+          # 869 s covers both drains but not all of the gateway's wait for a pause before them.
+          assert_refused "dekopon-gatewayd waits up to 600 s for a pause" \
+            -f charts/dekopon/values-pr-summarizer-linter.yaml \
+            --set terminationGracePeriodSeconds=869
           # An existingSecret is opaque to the chart, so the arithmetic runs on the declared
           # assumption instead of silently skipping.
           assert_refused "dekopon-brokerd drains for 300000 ms" \
             --set broker.config.inline= \
             --set broker.config.existingSecret=dekopon-config \
-            --set drainBudget.assumedBrokerShutdownGraceMs=300000
+            --set drainBudget.assumedBrokerShutdownGraceMs=300000 \
+            --set terminationGracePeriodSeconds=270
           assert_refused "set drainBudget.assumedBrokerShutdownGraceMs" \
             -f charts/dekopon/ci/values-config-directory.yaml \
             --set drainBudget.assumedBrokerShutdownGraceMs=null

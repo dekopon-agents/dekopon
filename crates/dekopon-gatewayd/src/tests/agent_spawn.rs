@@ -1298,6 +1298,31 @@ async fn assert_asks_and_finishes(parent: ParentTurn) {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subagent_that_outlives_its_parents_turn_still_holds_a_stop() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Write the notes.").await;
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen 'Write them.' &"))
+        .then(|_| answer("Started."))
+        .then(|_| answer("Posted."));
+    let (seen, running) = std::sync::mpsc::channel();
+    let (settled, runner) = (room.settled(), Arc::clone(&room.runner));
+    reviewer.then(move |_| {
+        settled(1);
+        let (turns, jobs) = (runner.gate.activity(), runner.jobs.activity());
+        seen.send((turns.running, jobs.running)).unwrap();
+        answer("Notes.")
+    });
+    room.converse(2).await;
+    assert_eq!(running.recv().unwrap(), (0, 1));
+    assert_eq!(room.runner.jobs.activity().running, 0);
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
+        .await;
+}
+
 const NOBODY_ANSWERED: &str =
     "[gateway: nobody answered your question; put it in your final answer]";
 

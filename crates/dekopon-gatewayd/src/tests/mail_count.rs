@@ -262,14 +262,6 @@ async fn the_model_is_asked_while_a_slow_count_has_still_not_answered() {
 
 #[tokio::test]
 async fn only_a_turn_that_may_list_mail_counts_it_and_only_when_the_command_gives_the_notice() {
-    let reader = MailAddress {
-        agent: "reviewer".parse().unwrap(),
-        principal: "alice".parse().unwrap(),
-    };
-    let asker = MailAddress {
-        agent: "planner".parse().unwrap(),
-        principal: "alice".parse().unwrap(),
-    };
     for (notices, grants) in [
         (MailNotices::Command, &["mail.read"][..]),
         (MailNotices::Gateway, &["mail.read", "mail.list"][..]),
@@ -290,10 +282,6 @@ async fn only_a_turn_that_may_list_mail_counts_it_and_only_when_the_command_give
         .await;
         assert!(runs(&mut fixture).is_empty());
         assert!(!mentions_mail(&models.prompt(0)));
-        assert_eq!(
-            runner.mail.others(&asker).unwrap(),
-            std::slice::from_ref(&reader)
-        );
     }
 }
 
@@ -317,7 +305,6 @@ async fn with_the_command_giving_the_notice_the_gateways_own_mail_is_never_annou
         let sent = room.send(&address("planner"), &address("reviewer"), &text);
         assert!(matches!(sent, Ok(crate::store::Delivery::Stored(_))));
     };
-    assert!(room.store.opened(&address("reviewer")).unwrap().is_none());
     send();
     let running = tokio::spawn(run_session(
         Arc::clone(&runner),

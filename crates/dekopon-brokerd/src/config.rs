@@ -33,7 +33,11 @@ use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
 
-use crate::{capabilities::ProviderCapabilities, lock_watch::LoadedLock};
+use crate::{
+    capabilities::ProviderCapabilities,
+    decode_refusal::{self, DecodeRefusal},
+    lock_watch::LoadedLock,
+};
 use thiserror::Error;
 use url::{Position, Url};
 
@@ -468,7 +472,7 @@ pub(crate) struct ConfigSnapshot(BTreeMap<String, (Disposition, serde_yaml::Valu
 impl ConfigSnapshot {
     fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ConfigError> {
         let mapping = yaml::from_slice::<serde_yaml::Mapping>(bytes)
-            .map_err(|error| ConfigError::yaml(path, error))?;
+            .map_err(|error| ConfigError::refused(path, error, None))?;
         Ok(Self::from_mapping(&mapping))
     }
 
@@ -868,13 +872,14 @@ pub async fn load_in(
         return load_directory(path, projection, expected_uid, mode).await;
     }
     let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-    let config = match yaml::from_slice::<BrokerdConfig>(&bytes) {
+    let config = match decode_refusal::decode(&bytes) {
         Ok(config) => config,
-        Err(error) => {
-            let keys = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
-                .map_or_else(|_| Vec::new(), |raw| retired_keys(&path, &raw));
+        Err((error, place)) => {
+            let raw = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
+                .map_err(|error| ConfigError::refused(&path, error, None))?;
+            let keys = retired_keys(&path, &raw);
             return Err(if keys.is_empty() {
-                ConfigError::yaml(&path, error)
+                ConfigError::refused(&path, error, Some(&place))
             } else {
                 ConfigError::RetiredKeys { keys }
             });
@@ -888,7 +893,7 @@ pub async fn load_in(
     let mut resolved = resolve(config, path, expected_uid, mode).await?;
     resolved.credential_files.record(
         &file,
-        &yaml::from_slice(&bytes).map_err(|error| ConfigError::yaml(&file, error))?,
+        &yaml::from_slice(&bytes).map_err(|error| ConfigError::refused(&file, error, None))?,
     );
     resolved.snapshot = snapshot;
     resolved.files.push(ConfigFile::at_root(&file, &bytes));
@@ -970,29 +975,20 @@ async fn load_directory(
         })?;
     let mut files = Vec::with_capacity(fragments.len() + policy_files.len());
     let mut parsed = Vec::with_capacity(fragments.len());
+    let mut sources = Vec::with_capacity(fragments.len());
     let mut credential_files = CredentialFiles::default();
     let mut retired = Vec::new();
     for path in fragments {
         let bytes = read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await?;
         files.push(ConfigFile::at_root(&path, &bytes));
-        let mapping = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
-            Ok(mapping) => mapping,
-            Err(YamlError::Expansion { budget }) => {
-                return Err(ConfigError::Expansion { path, budget });
-            }
-            Err(YamlError::Syntax(source)) => {
-                let location = source.location();
-                return Err(ConfigError::DecodeFragment {
-                    line: location.as_ref().map(serde_yaml::Location::line),
-                    column: location.as_ref().map(serde_yaml::Location::column),
-                });
-            }
-        };
+        let mapping = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
+            .map_err(|error| ConfigError::refused(&path, error, None))?;
         let file = path
             .file_name()
             .map_or_else(|| path.clone(), |name| directory.join(name));
         credential_files.record(&file, &mapping);
         retired.extend(retired_keys(&file, &mapping));
+        sources.push((path.clone(), serde_yaml::Value::Mapping(mapping.clone())));
         parsed.push((path, mapping));
     }
     if !retired.is_empty() {
@@ -1008,7 +1004,10 @@ async fn load_directory(
     let snapshot = ConfigSnapshot::from_mapping(&merged);
     let config = match serde_yaml::from_value::<BrokerdConfig>(serde_yaml::Value::Mapping(merged)) {
         Ok(config) => config,
-        Err(source) => return Err(later(ConfigError::decode(source), refusal)),
+        Err(source) => {
+            let error = ConfigError::refused_fragment(directory, sources, &source);
+            return Err(later(error, refusal));
+        }
     };
     if config.policies_path.is_some() {
         return Err(later(ConfigError::PoliciesPathInDirectory, refusal));
@@ -1784,14 +1783,15 @@ pub enum ConfigError {
     },
     #[error("broker configuration is {length} bytes; maximum is {maximum}")]
     TooLarge { length: u64, maximum: usize },
-    #[error(
-        "broker configuration is not strict valid YAML/JSON (line {}, column {})",
-        line.map_or_else(|| "unknown".to_owned(), |line| line.to_string()),
-        column.map_or_else(|| "unknown".to_owned(), |column| column.to_string())
-    )]
+    #[error("broker configuration in {}{}{refusal}", name(file), match refusal {
+        DecodeRefusal::Document => position(*line, *column),
+        DecodeRefusal::Setting { .. } => position(*line, None),
+    })]
     Decode {
+        file: PathBuf,
         line: Option<usize>,
         column: Option<usize>,
+        refusal: DecodeRefusal,
     },
     #[error("secret map references could not be decoded: {diagnostic}")]
     SecretMapDecode { diagnostic: String },
@@ -1862,15 +1862,6 @@ pub enum ConfigError {
     PeersCollision,
     #[error("configuration directory {path} holds no *.yaml fragment")]
     EmptyConfigDirectory { path: PathBuf },
-    #[error(
-        "broker configuration is not strict valid YAML/JSON (line {}, column {})",
-        line.map_or_else(|| "unknown".to_owned(), |line| line.to_string()),
-        column.map_or_else(|| "unknown".to_owned(), |column| column.to_string())
-    )]
-    DecodeFragment {
-        line: Option<usize>,
-        column: Option<usize>,
-    },
     #[error(transparent)]
     Fragments(#[from] FragmentError),
     #[error("broker policy file is not valid UTF-8: {path}")]
@@ -1945,10 +1936,32 @@ pub enum ConfigError {
     },
 }
 
+fn name(file: &Path) -> std::path::Display<'_> {
+    file.file_name().map_or(file, Path::new).display()
+}
+
+fn position(line: Option<usize>, column: Option<usize>) -> String {
+    match (line, column) {
+        (Some(line), Some(column)) => format!(", line {line}, column {column}"),
+        (Some(line), None) => format!(", line {line}"),
+        (None, _) => String::new(),
+    }
+}
+
 impl ConfigError {
-    fn yaml(path: &Path, error: YamlError) -> Self {
+    fn refused(path: &Path, error: YamlError, place: Option<&serde_path_to_error::Path>) -> Self {
         match error {
-            YamlError::Syntax(source) => Self::decode(source),
+            YamlError::Syntax(source) => {
+                let location = source.location();
+                Self::Decode {
+                    file: path.to_path_buf(),
+                    line: location.as_ref().map(serde_yaml::Location::line),
+                    column: location.as_ref().map(serde_yaml::Location::column),
+                    refusal: place.map_or(DecodeRefusal::Document, |place| {
+                        DecodeRefusal::at(place, &source)
+                    }),
+                }
+            }
             YamlError::Expansion { budget } => Self::Expansion {
                 path: path.to_path_buf(),
                 budget,
@@ -1956,11 +1969,24 @@ impl ConfigError {
         }
     }
 
-    fn decode(source: serde_yaml::Error) -> Self {
-        let location = source.location();
+    fn refused_fragment(
+        directory: PathBuf,
+        fragments: Vec<(PathBuf, serde_yaml::Value)>,
+        merged: &serde_yaml::Error,
+    ) -> Self {
+        let (file, refusal) = fragments
+            .into_iter()
+            .find_map(|(file, fragment)| {
+                DecodeRefusal::of(&fragment)
+                    .filter(|refusal| !refusal.is_missing_from_document())
+                    .map(|refusal| (file, refusal))
+            })
+            .unwrap_or_else(|| (directory, DecodeRefusal::at_top_level(merged)));
         Self::Decode {
-            line: location.as_ref().map(serde_yaml::Location::line),
-            column: location.as_ref().map(serde_yaml::Location::column),
+            file,
+            line: None,
+            column: None,
+            refusal,
         }
     }
 }
@@ -2080,30 +2106,152 @@ providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}",
             single_file(&format!("{base}strict: \"open\n")).await,
             ConfigError::Decode {
                 line: Some(4),
-                column: Some(1)
+                column: Some(1),
+                ..
             }
         ));
         assert!(matches!(
             single_file(&format!("{base}strict: maybe\n")).await,
             ConfigError::Decode {
                 line: Some(3),
-                column: Some(9)
+                column: Some(9),
+                ..
             }
         ));
         assert!(matches!(
             directory(&[("00-base.yaml", base), ("10-bad.yaml", "strict: \"open\n")]).await,
-            ConfigError::DecodeFragment {
+            ConfigError::Decode {
                 line: Some(2),
-                column: Some(1)
+                column: Some(1),
+                ..
             }
         ));
         assert!(matches!(
             directory(&[("00-base.yaml", base), ("10-bad.yaml", "strict: maybe\n")]).await,
             ConfigError::Decode {
                 line: None,
-                column: None
+                column: None,
+                ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_refused_setting_names_its_place_and_nothing_the_file_wrote() {
+        const WRITTEN: &str = "sentinel-7b4e926a";
+        const NUMBER: &str = "4155550100";
+        let base = "apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: /run/broker.sock\n";
+        for (document, expected) in [
+            (
+                format!("strict: true\n{WRITTEN}: 1\n"),
+                "line 4, at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("{NUMBER}: 1\n"),
+                "line 3, at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("\"x: missing field `{WRITTEN}`\": 1\n"),
+                "line 3, at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("hostLimits: {{\"x: missing field `{WRITTEN}\": 1}}\n"),
+                "line 3, under hostLimits: a key dekopon doesn't know",
+            ),
+            (
+                format!("hostLimits:\n  fuel: 1\n  {WRITTEN}: 1\n"),
+                "line 5, under hostLimits: a key dekopon doesn't know",
+            ),
+            (
+                format!("strict: {WRITTEN}\n"),
+                "line 3, under strict: a value dekopon can't use",
+            ),
+            (
+                "identities:\n  - uid: 1\n".to_owned(),
+                "line 4, under identities: missing key principal",
+            ),
+            (
+                format!(
+                    "telemetry: {{endpoint: 12, serviceName: a, exportTimeoutMs: 1}}\n{WRITTEN}: 1\n"
+                ),
+                "line 4, at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("identities: [{{uid: 1, principal: {NUMBER}}}, {{uid: 2}}]\n"),
+                "line 3, under identities: missing key principal",
+            ),
+            (
+                format!("{WRITTEN}: 1\nstrict: \"open\n"),
+                "line 5, column 1: not strict valid YAML/JSON",
+            ),
+        ]
+        .map(|(settings, expected)| (format!("{base}{settings}"), expected))
+        .into_iter()
+        .chain([(
+            format!("apiVersion: !x%3A%20missing%20field%20%60{WRITTEN}%60%20at%20y example\n"),
+            "line 1, under apiVersion: a value dekopon can't use",
+        )]) {
+            let error = single_file(&document).await;
+            assert_eq!(
+                error.to_string(),
+                format!("broker configuration in brokerd.yaml, {expected}")
+            );
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains(WRITTEN) && !debug.contains(NUMBER),
+                "{debug}"
+            );
+        }
+        for (settings, expected) in [
+            (
+                format!("hostLimits: {{{WRITTEN}: 1}}"),
+                "under hostLimits: a key dekopon doesn't know",
+            ),
+            (
+                format!("{WRITTEN}: 1"),
+                "at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("{NUMBER}: 1"),
+                "at the top level: a key dekopon doesn't know",
+            ),
+            (
+                format!("capabilities: {{{WRITTEN}: {{constraints: {{http: {{{WRITTEN}: 1}}}}}}}}"),
+                "under capabilities: a key dekopon doesn't know",
+            ),
+            (
+                "identities: [{uid: 2}]".to_owned(),
+                "under identities: missing key principal",
+            ),
+        ] {
+            let error = directory(&[
+                ("00-base.yaml", base),
+                ("10-peers.yaml", "identities: [{uid: 1, principal: alice}]"),
+                ("20-bad.yaml", &settings),
+            ])
+            .await;
+            assert_eq!(
+                error.to_string(),
+                format!("broker configuration in 20-bad.yaml, {expected}")
+            );
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains(WRITTEN) && !debug.contains(NUMBER),
+                "{debug}"
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("broker.d");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        owner_only(
+            &folder.join("base.yaml"),
+            "apiVersion: dekopon.dev/brokerd/v1alpha1",
+        );
+        assert_eq!(
+            refusal(&folder).await.to_string(),
+            "broker configuration in broker.d, at the top level: missing key socketPath"
+        );
     }
 
     #[tokio::test]

@@ -252,6 +252,7 @@ async fn policy_and_constraint_configuration_is_resolved_and_owner_only() {
         Err(config::ConfigError::Decode {
             line: Some(1),
             column: Some(_),
+            ..
         })
     ));
 }
@@ -284,14 +285,16 @@ async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
                     config::ConfigError::Decode {
                         line: Some(1),
                         column: Some(1),
+                        ..
                     },
                     false,
                     _,
                 )
                 | (
-                    config::ConfigError::DecodeFragment {
+                    config::ConfigError::Decode {
                         line: Some(1),
                         column: Some(1),
+                        ..
                     },
                     true,
                     true,
@@ -300,6 +303,7 @@ async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
                     config::ConfigError::Decode {
                         line: None,
                         column: None,
+                        ..
                     },
                     true,
                     false,
@@ -481,6 +485,7 @@ async fn managed_provider_configuration_is_strict_and_network_free() {
             config::ConfigError::Decode {
                 line: Some(1),
                 column: Some(_),
+                ..
             }
         ),
         "{error:?}"
@@ -890,6 +895,7 @@ async fn plaintext_hosts_are_validated_at_startup() {
             config::ConfigError::Decode {
                 line: Some(1),
                 column: Some(_),
+                ..
             }
         ),
         "unexpected error: {error}"
@@ -1283,6 +1289,7 @@ async fn aggregate_memory_defaults_and_partial_limits_are_resolved_and_validated
         Err(config::ConfigError::Decode {
             line: Some(1),
             column: Some(_),
+            ..
         })
     ));
 }
@@ -3306,7 +3313,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
             "..broken",
             "bad.yaml",
             "strict: \"open\n",
-            "broker configuration is invalid: broker configuration is not strict valid YAML/JSON (line 2, column 1)",
+            "broker configuration is invalid: broker configuration in bad.yaml, line 2, column 1: not strict valid YAML/JSON",
         ),
     ] {
         publish(name, &[("grant.cedar", grant), (key, body)]);
@@ -4716,6 +4723,34 @@ async fn managed_to_direct_provider_checks_candidate_manifest() {
             .any(|problem| matches!(problem, super::BrokerdError::Host(_))),
         "{report:?}"
     );
+}
+
+#[tokio::test]
+async fn observe_names_the_people_and_no_other_principal_and_follows_a_reload() {
+    let broker = ManagedBroker::new();
+    broker.publish_lock('1');
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(broker.config()).unwrap()).unwrap();
+    document["principals"] = json!({
+        "cpetersen": {"subjects": ["drn:slack:user:t0123abc:u9xyz", "drn:github:user::octocat"]},
+        "team": {"subjects": ["drn:slack:channel:t0123abc:c0123abc"]},
+        "project": {"subjects": ["drn:github:repo-id::42"]},
+        "nobody": {"subjects": []}
+    });
+    write_config(&broker.config(), &document);
+    let (active, report) = candidate_or_refusal(&broker.config(), super::Mode::Boot).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let owner = super::Coordination::new(broker.config(), active.unwrap());
+    let people = || {
+        let people = owner.observed().people;
+        people.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(people(), ["cpetersen"]);
+
+    document["principals"]["bob"] = json!({"subjects": ["drn:slack:user:t0123abc:u0bob"]});
+    write_config(&broker.config(), &document);
+    assert_eq!(reloaded(&owner).await.1, Reload::Applied);
+    assert_eq!(people(), ["bob", "cpetersen"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

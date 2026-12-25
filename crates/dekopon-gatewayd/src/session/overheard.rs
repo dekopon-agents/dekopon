@@ -328,6 +328,10 @@ impl Floor {
 }
 
 impl SessionGate {
+    pub(crate) fn holds_untagged(&self) -> bool {
+        self.in_flight.lock().untagged().next().is_some()
+    }
+
     fn next_untagged(&self) -> Option<tokio::time::Instant> {
         let floor = self.in_flight.lock();
         let now = tokio::time::Instant::now();

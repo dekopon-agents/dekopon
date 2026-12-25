@@ -640,11 +640,10 @@ class SemverFloorTests(unittest.TestCase):
             "rust: r4; rust: r5; rust: r6; config: c; and 2 more in semver-floor.json)",
         )
 
-    def test_main_pushes_do_not_cancel_each_other(self) -> None:
+    def test_only_pushes_to_main_run_and_none_cancels_another(self) -> None:
         text = WORKFLOW.read_text()
-        concurrency = text[text.index("concurrency:") :].split("\n\n")[0]
-        self.assertIn("github.event_name == 'pull_request' && github.ref || github.sha", concurrency)
-        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", concurrency)
+        self.assertIn("\non:\n  push:\n    branches: [main]\n\n", text)
+        self.assertIn("\nconcurrency:\n  group: semver-floor-${{ github.sha }}\n\n", text)
         self.assertIn('test "$head" = "$GITHUB_SHA"', text)
         self.assertIn('git rev-parse --verify "refs/tags/$tag^{commit}"', text)
         self.assertIn('--baseline-rev "$BASE_SHA"', text)

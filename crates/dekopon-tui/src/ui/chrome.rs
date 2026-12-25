@@ -40,7 +40,10 @@ pub fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 rustix::process::geteuid().as_raw()
             ),
         ),
-        (scope, format!("session: {}", app.scope_label)),
+        (
+            scope,
+            format!("session: {}", crate::session::CONSOLE_CONVERSATION),
+        ),
     ] {
         frame.render_widget(
             Paragraph::new(crate::redact::sanitize_line(&label)).wrap(Wrap { trim: true }),

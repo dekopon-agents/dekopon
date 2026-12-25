@@ -75,7 +75,7 @@ impl CapabilityInvoker for Workspace {
             }
             None => CapabilityCallResult::Exited {
                 status: NonZeroU8::MIN,
-                stderr: format!("fs cat: '{path}': not-found\n"),
+                stderr: format!("fs cat: '{path}': not-found: no such file or directory\n"),
             },
         }
     }
@@ -127,11 +127,29 @@ fn a_redirected_file_ends_with_its_script_and_one_saved_with_fs_put_does_not() {
         results,
         [
             "diff\n[exit code: 0]",
-            "cat: fs cat: 'd.txt': not-found\n[exit code: 1]",
+            "cat: fs cat: 'd.txt': not-found: no such file or directory\n[exit code: 1]",
             "[exit code: 0]",
             "diff\n[exit code: 0]",
         ]
     );
+}
+
+#[test]
+fn a_line_appended_to_a_workspace_file_and_saved_back_keeps_the_rest_of_the_file() {
+    let (_, results) = session(
+        true,
+        &["fs.read", "fs.write"],
+        &[
+            "printf 'one\\ntwo\\nthree\\n' | fs put notes.md",
+            "echo '- call Ann' >> notes.md; cat notes.md",
+            "cat notes.md",
+            "echo '- call Ann' >> notes.md\ncat notes.md\ncat notes.md | fs put notes.md",
+            "cat notes.md",
+        ],
+    );
+    let before = "one\ntwo\nthree\n[exit code: 0]";
+    let after = "one\ntwo\nthree\n- call Ann\n[exit code: 0]";
+    assert_eq!(results, ["[exit code: 0]", after, before, after, after]);
 }
 
 #[test]
