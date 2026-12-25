@@ -33,12 +33,6 @@ fn lines(app: &App) -> Vec<Line<'static>> {
                     Theme::DENIED
                 }),
             ));
-            if entry.truncated {
-                lines.push(Line::styled(
-                    "[output truncated by interpreter limits]",
-                    Style::default().fg(Theme::DENIED),
-                ));
-            }
         } else {
             lines.push(Line::styled(
                 "[running · Esc requests stop]",

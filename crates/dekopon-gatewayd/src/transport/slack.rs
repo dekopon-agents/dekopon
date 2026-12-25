@@ -1,3 +1,4 @@
+mod call;
 pub(crate) mod card;
 mod cell;
 mod message;
@@ -8,11 +9,12 @@ mod removal;
 mod request;
 mod stream;
 
+use call::{Call, Failed, Pauses, Retry};
 pub(crate) use message::Sent;
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 pub(crate) use removal::WorkingCard;
-use removal::{Again, Mark, Pauses, Removals, WorkingCards, timed_out};
+use removal::{Again, Mark, Removals, WorkingCards, request_error, timed_out};
 use stream::ReaderStop;
 pub(crate) use stream::{STREAM_MAX_CHARS, StreamFailure};
 
@@ -242,6 +244,7 @@ impl SlackTransport {
 
     async fn auth_test(&mut self) -> Result<(String, String), TransportError> {
         let body = post_form(
+            &self.replier.pauses,
             &self.http,
             &self.endpoint,
             "auth.test",
@@ -255,6 +258,7 @@ impl SlackTransport {
 
     async fn open(&mut self) -> Result<(), TransportError> {
         let body = post_form(
+            &self.replier.pauses,
             &self.http,
             &self.endpoint,
             "apps.connections.open",
@@ -861,8 +865,9 @@ impl SlackTransport {
         let mut addressed = explicitly_addressed;
         let bot = self.identity.user_id.as_deref();
         let poster_text = bound_inbound(top_text);
-        let names_bot =
+        let mentions_agent =
             explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
+        let mentions_only_others = !mentions_agent && mentions_another_user(&poster_text, bot);
         let continuation = (kind != ConversationKind::DirectMessage
             && self.experience == SlackExperience::Agent)
             .then(|| {
@@ -872,9 +877,9 @@ impl SlackTransport {
                     thread_ts: root_ts.clone(),
                     user_id: user.to_owned(),
                 };
-                let inherited = !names_bot
+                let inherited = !mentions_agent
                     && !ambient
-                    && !mentions_another_user(&poster_text, bot)
+                    && !mentions_only_others
                     && self.thread_ownership.owns(&claim);
                 ThreadContinuation { claim, inherited }
             });
@@ -920,7 +925,7 @@ impl SlackTransport {
                 continuation
             }
             (true, SlackExperience::Agent) => {
-                addressed = names_bot;
+                addressed = mentions_agent;
                 let inherited = continuation
                     .as_ref()
                     .is_some_and(|continuation| continuation.inherited);
@@ -978,6 +983,7 @@ impl SlackTransport {
             text: projection.text,
             assets: projection.assets,
             addressed: Some(addressed),
+            mentions_only_others,
             thread_continuation,
             reply: ReplyTarget::Slack {
                 channel: channel.to_owned(),
@@ -1077,6 +1083,7 @@ impl SlackTransport {
             slack_room_text: None,
             assets,
             addressed: late.addressed,
+            mentions_only_others: late.mentions_only_others,
             thread_continuation: late.thread_continuation,
             reply: late.reply,
             liveness: late.liveness,
@@ -1145,45 +1152,13 @@ impl SlackTransport {
         if channel.is_empty() || !channel.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             return Err(ChannelKindLookupError::InvalidChannelId);
         }
-        if self.replier.pauses.until("conversations.info").is_some() {
-            return Err(ChannelKindLookupError::RateLimited);
-        }
-        let request = self
-            .http
-            .get(format!(
-                "{}/api/conversations.info?channel={channel}",
-                self.endpoint
-            ))
-            .header(
-                "authorization",
-                format!("Bearer {}", self.replier.bot_token.expose()),
-            );
-        let response = request::send("conversations.info", LIVENESS_REQUEST_TIMEOUT, request)
-            .await
-            .map_err(ChannelKindLookupError::Request)?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.replier.pauses.begin("conversations.info", &response);
-            return Err(ChannelKindLookupError::RateLimited);
-        }
-        let status = response.status();
-        let body = response
-            .json()
-            .await
-            .map_err(ChannelKindLookupError::Response)?;
-        if let Err(error) = check_status(status, &body) {
-            if let TransportError::Service { code } = &error
-                && code == "missing_scope"
-            {
-                return Err(ChannelKindLookupError::MissingScope {
-                    needed: body["needed"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|scope| !scope.is_empty())
-                        .map(|scope| dekopon_core::bounded_attribute(scope).into_owned()),
-                });
-            }
-            return Err(ChannelKindLookupError::Response(error));
-        }
+        const METHOD: &str = "conversations.info";
+        let request = self.replier.get_request(METHOD, &[("channel", channel)]);
+        let body = self
+            .replier
+            .pauses
+            .send(Call::now(METHOD), || request.try_clone())
+            .await?;
         if body["channel"]["id"].as_str() != Some(channel) {
             return Err(ChannelKindLookupError::Flags);
         }
@@ -1236,10 +1211,35 @@ impl SlackTransport {
 enum ChannelKindLookupError {
     InvalidChannelId,
     RateLimited,
-    Request(reqwest::Error),
+    Request(TransportError),
     MissingScope { needed: Option<String> },
     Response(TransportError),
     Flags,
+}
+
+impl From<Failed> for ChannelKindLookupError {
+    fn from(failed: Failed) -> Self {
+        let (error, needed) = match failed {
+            Failed::Paused => return Self::RateLimited,
+            Failed::Refused {
+                error,
+                needed_scope,
+            } => (error, needed_scope),
+            Failed::Unclear(error) => (error, None),
+            Failed::Stopped => (failed.into(), None),
+        };
+        if let TransportError::Request(_) = &error {
+            return Self::Request(error);
+        }
+        if let TransportError::Service { code } = &error {
+            match code.as_str() {
+                "ratelimited" => return Self::RateLimited,
+                "missing_scope" => return Self::MissingScope { needed },
+                _ => {}
+            }
+        }
+        Self::Response(error)
+    }
 }
 
 impl ChannelKindLookupError {
@@ -1255,8 +1255,7 @@ impl ChannelKindLookupError {
         let mut needed = None;
         let mut hint = None;
         let error = match self {
-            Self::Request(error) => Some(dekopon_core::cause_chain(error)),
-            Self::Response(error) => Some(dekopon_core::cause_chain(error)),
+            Self::Request(error) | Self::Response(error) => Some(dekopon_core::cause_chain(error)),
             Self::InvalidChannelId
             | Self::RateLimited
             | Self::MissingScope { .. }
@@ -1265,9 +1264,16 @@ impl ChannelKindLookupError {
         let (cause, cause_type) = match self {
             Self::InvalidChannelId => ("channel-id", None),
             Self::RateLimited => ("rate-limited", None),
-            Self::Request(error) if error.is_timeout() => ("request", Some("timeout")),
-            Self::Request(error) if error.is_connect() => ("request", Some("connect")),
-            Self::Request(_) => ("request", None),
+            Self::Request(error) => (
+                "request",
+                request_error(error).and_then(|error| {
+                    if error.is_timeout() {
+                        Some("timeout")
+                    } else {
+                        error.is_connect().then_some("connect")
+                    }
+                }),
+            ),
             Self::MissingScope { needed: scope } => {
                 slack_error = Some("missing_scope".into());
                 needed = scope.as_deref();
@@ -2159,8 +2165,9 @@ impl ChatHistory for SlackReplier {
         {
             return Ok(None);
         }
-        let mut response = self
-            .history_response(
+        const MAX_METADATA_BYTES: usize = 512 * 1024;
+        let page = self
+            .history_call(
                 "conversations.replies",
                 &[
                     ("channel", &channel),
@@ -2169,23 +2176,9 @@ impl ChatHistory for SlackReplier {
                     ("inclusive", "true"),
                     ("limit", "10"),
                 ],
+                MAX_METADATA_BYTES,
             )
             .await?;
-        const MAX_METADATA_BYTES: usize = 512 * 1024;
-        let status = response.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
-                response.too_large();
-                return Err(TransportError::AssetTooLarge {
-                    size: bytes.len().saturating_add(chunk.len()) as u64,
-                    limit: MAX_METADATA_BYTES as u64,
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let page = response.parse(&bytes)?;
-        check_status(status, &page)?;
         Ok(thread_attachment(&page, root, message_ts, file_id))
     }
 }
@@ -2542,68 +2535,22 @@ impl SlackReplier {
         body: &Value,
         stop: &CancelSignal,
     ) -> Result<String, PostFailure> {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "serializing a serde_json::Value cannot fail: it holds no non-string map \
-                      keys and serde_json::Number rejects non-finite floats"
-        )]
-        let encoded = serde_json::to_vec(body)
-            .map_err(|_| PostFailure::Lost(PostFate::Refused, TransportError::Response))?;
-        let mut connect_retries = CONNECT_RETRY_DELAYS.iter().enumerate();
-        let mut rate_limit = super::RateLimitRetry::Once;
-        let response = loop {
-            if stop.is_cancelled() {
-                return Err(PostFailure::Stopped);
-            }
-            let request = self
-                .http
-                .post(format!("{}/api/chat.postMessage", self.endpoint))
-                .header(
-                    "authorization",
-                    format!("Bearer {}", self.bot_token.expose()),
-                )
-                .header("content-type", "application/json; charset=utf-8")
-                .body(encoded.clone());
-            let answered = request::send("chat.postMessage", SLACK_REQUEST_TIMEOUT, request).await;
-            let delay = match answered {
-                Err(error) => match (send_fate(&error), connect_retries.next()) {
-                    (PostFate::Refused, Some((retry, delay))) => {
-                        dekopon_core::warn_event!(
-                            event: "gateway_slack_post_retried",
-                            class: "connect",
-                            retry = retry + 1,
-                            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
-                        );
-                        *delay
-                    }
-                    (fate, _) => {
-                        return Err(PostFailure::Lost(fate, super::request_failed(error)));
-                    }
-                },
-                Ok(response)
-                    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        && rate_limit.take() =>
-                {
-                    let backoff = retry_after(response.headers());
-                    dekopon_core::warn_event!(
-                        event: "gateway_reply_rate_limited",
-                        class: "rate-limited",
-                        transport = "slack",
-                        retry_after_seconds = backoff.as_secs()
-                    );
-                    backoff
-                }
-                Ok(response) => break response,
-            };
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => return Err(PostFailure::Stopped),
-                () = tokio::time::sleep(delay) => {}
-            }
+        const METHOD: &str = "chat.postMessage";
+        let request = self
+            .json_request(METHOD, body)
+            .map_err(|error| PostFailure::Lost(PostFate::Refused, error))?;
+        let call = Call {
+            limit: SLACK_REQUEST_TIMEOUT,
+            ..Call::waiting(METHOD, stop, Retry::Post)
         };
-        let body = judge_answer(response)
-            .await
-            .map_err(|(fate, error)| PostFailure::Lost(fate, error))?;
+        let sent = self.pauses.send(call, || request.try_clone()).await;
+        let body = sent.map_err(|failed| match failed {
+            Failed::Stopped => PostFailure::Stopped,
+            Failed::Paused | Failed::Refused { .. } | Failed::Unclear(_) => {
+                let (fate, error) = failed.into_parts();
+                PostFailure::Lost(fate, error)
+            }
+        })?;
         let response_channel = body["channel"].as_str();
         let timestamp = body["ts"].as_str().filter(|ts| canonical_timestamp(ts));
         let (Some(response_channel), Some(timestamp)) = (response_channel, timestamp) else {
@@ -2730,7 +2677,7 @@ impl SlackReplier {
             }
             let index = uploaded.len() + missing.len();
             let upload = match read {
-                Ok((_, image)) => self.upload_file(image).await,
+                Ok((_, image)) => self.upload_file(image, stop.signal).await,
                 Err(error) => Err(error),
             };
             match upload {
@@ -2886,24 +2833,25 @@ impl SlackReplier {
     async fn upload_file(
         &self,
         image: super::hydration::HydratedImage,
+        stop: &CancelSignal,
     ) -> Result<UploadedFile, TransportError> {
+        const DESCRIBE: &str = "files.getUploadURLExternal";
         super::hydration::validate_file_type(&image.media_type)?;
         let filename = image.filename;
         let length = image.bytes.len().to_string();
         let request = self
             .http
-            .post(format!("{}/api/files.getUploadURLExternal", self.endpoint))
+            .post(format!("{}/api/{DESCRIBE}", self.endpoint))
             .header(
                 "authorization",
                 format!("Bearer {}", self.bot_token.expose()),
             )
             .form(&[("filename", filename.as_str()), ("length", length.as_str())]);
-        let described = check_ok(
-            request::send("files.getUploadURLExternal", SLACK_REQUEST_TIMEOUT, request)
-                .await
-                .map_err(super::request_failed)?,
-        )
-        .await?;
+        let call = Call {
+            limit: SLACK_REQUEST_TIMEOUT,
+            ..Call::waiting(DESCRIBE, stop, Retry::Throttled)
+        };
+        let described = self.pauses.send(call, || request.try_clone()).await?;
         let upload_url = described["upload_url"]
             .as_str()
             .ok_or(TransportError::Response)?;
@@ -2965,37 +2913,19 @@ impl SlackReplier {
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
         }
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
-                      and serde_json::Number rejects non-finite floats"
-        )]
-        let encoded = serde_json::to_vec(&body).map_err(|_| refused(TransportError::Response))?;
-        let request = self
-            .http
-            .post(format!(
-                "{}/api/files.completeUploadExternal",
-                self.endpoint
-            ))
-            .header(
-                "authorization",
-                format!("Bearer {}", self.bot_token.expose()),
-            )
-            .header("content-type", "application/json; charset=utf-8")
-            .body(encoded);
-        // A post out of time drops this call, and Slack may already hold the request.
-        sent.files = PostFate::Unconfirmed;
-        let answered = match request::send(
-            "files.completeUploadExternal",
-            SLACK_REQUEST_TIMEOUT,
-            request,
-        )
-        .await
-        {
-            Ok(response) => judge_answer(response).await,
-            Err(error) => Err((send_fate(&error), super::request_failed(error))),
+        const METHOD: &str = "files.completeUploadExternal";
+        let request = self.json_request(METHOD, &body).map_err(refused)?;
+        let never = CancelSignal::never();
+        let call = Call {
+            limit: SLACK_REQUEST_TIMEOUT,
+            fate: Some(&mut sent.files),
+            ..Call::waiting(METHOD, &never, Retry::Throttled)
         };
-        let completed = answered.inspect_err(|(fate, _)| sent.files = *fate)?;
+        let completed = self
+            .pauses
+            .send(call, || request.try_clone())
+            .await
+            .map_err(Failed::into_parts)?;
         let shared = completed["files"].as_array();
         let confirmed = files.iter().all(|file| {
             shared.is_some_and(|shared| shared.iter().any(|entry| entry["id"] == file.id.as_str()))
@@ -3276,15 +3206,19 @@ impl SlackReplier {
     }
 
     async fn lookup(&self, method: &str, query: &[(&str, &str)]) -> Result<Value, TransportError> {
-        let request = self
-            .http
+        let request = self.get_request(method, query);
+        let sent = self.pauses.send(Call::now(method), || request.try_clone());
+        Ok(sent.await?)
+    }
+
+    fn get_request(&self, method: &str, query: &[(&str, &str)]) -> reqwest::RequestBuilder {
+        self.http
             .get(format!("{}/api/{method}", self.endpoint))
             .query(query)
             .header(
                 "authorization",
                 format!("Bearer {}", self.bot_token.expose()),
-            );
-        self.pauses.call(method, request).await
+            )
     }
 
     fn json_request(
@@ -3310,9 +3244,9 @@ impl SlackReplier {
     }
 
     async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
-        self.pauses
-            .call(method, self.json_request(method, body)?)
-            .await
+        let request = self.json_request(method, body)?;
+        let sent = self.pauses.send(Call::now(method), || request.try_clone());
+        Ok(sent.await?)
     }
 
     async fn remove(
@@ -3336,36 +3270,17 @@ impl SlackReplier {
     // A change that may have reached Slack comes back as `Undelivered` and `Unconfirmed`, so an
     // answer's edit is never sent again.
     async fn change_message(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
-        let unconfirmed = |source| TransportError::Undelivered {
-            confirmed: 0,
-            fate: PostFate::Unconfirmed,
-            files: PostFate::Refused,
-            source: Box::new(source),
-        };
-        if self.pauses.until(method).is_some() {
-            return Err(TransportError::ProgressCooldown);
-        }
         let request = self.json_request(method, body)?;
-        let response = match request::send(method, LIVENESS_REQUEST_TIMEOUT, request).await {
-            Err(error) => {
-                return Err(match send_fate(&error) {
-                    PostFate::Refused => super::request_failed(error),
-                    PostFate::Unconfirmed => unconfirmed(super::request_failed(error)),
-                });
-            }
-            Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                self.pauses.begin(method, &response);
-                return Err(TransportError::Service {
-                    code: "ratelimited".into(),
-                });
-            }
-            Ok(response) => response,
-        };
-        match judge_answer(response).await {
-            Ok(body) => Ok(body),
-            Err((PostFate::Refused, error)) => Err(error),
-            Err((PostFate::Unconfirmed, error)) => Err(unconfirmed(error)),
-        }
+        let sent = self.pauses.send(Call::now(method), || request.try_clone());
+        sent.await.map_err(|failed| match failed {
+            Failed::Unclear(source) => TransportError::Undelivered {
+                confirmed: 0,
+                fate: PostFate::Unconfirmed,
+                files: PostFate::Refused,
+                source: Box::new(source),
+            },
+            Failed::Refused { .. } | Failed::Paused | Failed::Stopped => failed.into(),
+        })
     }
 
     async fn history_page(
@@ -3373,7 +3288,7 @@ impl SlackReplier {
         method: &str,
         query: &[(&str, &str)],
     ) -> Result<Value, TransportError> {
-        check_ok(self.history_response(method, query).await?).await
+        self.history_call(method, query, usize::MAX).await
     }
 
     async fn move_page(
@@ -3626,45 +3541,30 @@ impl SlackReplier {
             }))
     }
 
-    async fn history_response(
+    async fn history_call(
         &self,
         method: &str,
         query: &[(&str, &str)],
-    ) -> Result<request::Answer, TransportError> {
-        if self.pauses.until(method).is_some() {
-            return Err(TransportError::Service {
+        max_bytes: usize,
+    ) -> Result<Value, TransportError> {
+        let request = self.get_request(method, query);
+        let call = Call {
+            limit: SLACK_REQUEST_TIMEOUT,
+            max_bytes,
+            ..Call::now(method)
+        };
+        let sent = self.pauses.send(call, || request.try_clone()).await;
+        sent.map_err(|failed| match failed {
+            Failed::Paused => TransportError::Service {
                 code: "ratelimited".into(),
-            });
-        }
-        let request = self
-            .http
-            .get(format!("{}/api/{method}", self.endpoint))
-            .query(query)
-            .header(
-                "authorization",
-                format!("Bearer {}", self.bot_token.expose()),
-            );
-        let response = request::send(method, SLACK_REQUEST_TIMEOUT, request)
-            .await
-            .map_err(super::request_failed)?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.pauses.begin(method, &response);
-            return Err(TransportError::Service {
-                code: "ratelimited".into(),
-            });
-        }
-        Ok(response)
+            },
+            Failed::Refused { .. } | Failed::Unclear(_) | Failed::Stopped => failed.into(),
+        })
     }
 }
 
 fn reaction_body(channel: &str, timestamp: &str, name: &str) -> Value {
     json!({ "channel": channel, "timestamp": timestamp, "name": name })
-}
-
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
-    request::requested_wait(headers)
-        .unwrap_or(DEFAULT_PROGRESS_COOLDOWN)
-        .min(MAX_PROGRESS_COOLDOWN)
 }
 
 fn answer_blocks(
@@ -4082,6 +3982,7 @@ struct LateForward {
     reply: ReplyTarget,
     liveness: Option<LivenessTarget>,
     addressed: Option<bool>,
+    mentions_only_others: bool,
     thread_continuation: Option<ThreadContinuation>,
 }
 
@@ -4095,6 +3996,7 @@ impl LateForward {
             reply: message.reply.clone(),
             liveness: message.liveness.clone(),
             addressed: message.addressed,
+            mentions_only_others: message.mentions_only_others,
             thread_continuation: message.thread_continuation.clone(),
         }
     }
@@ -4594,6 +4496,7 @@ pub(crate) fn is_slack_upload_url(url: &str, endpoint: &str) -> bool {
 }
 
 async fn post_form(
+    pauses: &Pauses,
     http: &reqwest::Client,
     endpoint: &str,
     method: &str,
@@ -4604,10 +4507,11 @@ async fn post_form(
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Vec::new());
-    let response = request::send(method, SLACK_REQUEST_TIMEOUT, request)
-        .await
-        .map_err(super::request_failed)?;
-    check_ok(response).await
+    let call = Call {
+        limit: SLACK_REQUEST_TIMEOUT,
+        ..Call::now(method)
+    };
+    Ok(pauses.send(call, || request.try_clone()).await?)
 }
 
 fn move_marker(row: &Value) -> Option<MoveMarker> {
@@ -4719,82 +4623,6 @@ pub(crate) fn canonical_timestamp(value: &str) -> bool {
             && !seconds.starts_with('0')
             && seconds.bytes().all(|byte| byte.is_ascii_digit())
             && fraction.bytes().all(|byte| byte.is_ascii_digit())
-    })
-}
-
-// Judges the response to a post, edit or file share of an answer: refused when Slack turned it
-// down, and unconfirmed when it may have taken it.
-async fn judge_answer(response: request::Answer) -> Result<Value, (PostFate, TransportError)> {
-    let status = response.status();
-    if !status.is_success() {
-        let code = dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16()));
-        let fate = if status.is_client_error() {
-            PostFate::Refused
-        } else {
-            PostFate::Unconfirmed
-        };
-        return Err((fate, TransportError::Service { code }));
-    }
-    let body = response
-        .json()
-        .await
-        .map_err(|error| (PostFate::Unconfirmed, error))?;
-    match body["ok"].as_bool() {
-        Some(true) => Ok(body),
-        Some(false) => {
-            let code = slack_error(&body);
-            if let Some(messages) = body["response_metadata"]["messages"].as_array() {
-                let said = dekopon_core::RemoteText::new(
-                    messages
-                        .iter()
-                        .map(|message| message.as_str().unwrap_or_default())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-                dekopon_core::warn_event!(
-                    event: "gateway_slack_post_refused",
-                    class: "service",
-                    slack.error = &*code.logged(),
-                    slack.messages = &*said.logged()
-                );
-            }
-            // chat.postMessage documents that these two may have partly succeeded.
-            let fate = match code.as_str() {
-                "internal_error" | "fatal_error" => PostFate::Unconfirmed,
-                _ => PostFate::Refused,
-            };
-            Err((fate, TransportError::Service { code }))
-        }
-        None => Err((PostFate::Unconfirmed, TransportError::Response)),
-    }
-}
-
-// Only a connection that never opened proves Slack never saw the request.
-fn send_fate(error: &reqwest::Error) -> PostFate {
-    if error.is_connect() {
-        PostFate::Refused
-    } else {
-        PostFate::Unconfirmed
-    }
-}
-
-async fn check_ok(response: request::Answer) -> Result<Value, TransportError> {
-    let status = response.status();
-    let body = response.json().await?;
-    check_status(status, &body)?;
-    Ok(body)
-}
-
-fn check_status(status: reqwest::StatusCode, body: &Value) -> Result<(), TransportError> {
-    if status.is_success() && body["ok"] == Value::Bool(true) {
-        return Ok(());
-    }
-    Err(TransportError::Service {
-        code: if status.is_success() {
-            slack_error(body)
-        } else {
-            dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16()))
-        },
     })
 }
 
@@ -5983,11 +5811,89 @@ mod driver_tests {
             );
             assert_eq!(post["thread_ts"], INBOUND_TS);
             assert_eq!(post["blocks"][1]["type"], "context", "the footer stays");
-            assert_eq!(
-                shares(&mock),
-                usize::from(refused == "/api/files.completeUploadExternal")
-            );
+            let tries = match (refused, status) {
+                (SHARE, 429) => 2,
+                (SHARE, _) => 1,
+                _ => 0,
+            };
+            assert_eq!(shares(&mock), tries, "{refused} {status}");
         }
+    }
+
+    #[tokio::test]
+    async fn files_slack_throttles_are_shared_once_after_the_pause_another_share_started() {
+        for (throttled, tries) in [("/api/files.getUploadURLExternal", 2), (SHARE, 3)] {
+            let refused = AtomicBool::new(false);
+            let mock = spawn_files_mock(move |path, _| {
+                (path == throttled && !refused.swap(true, Ordering::SeqCst))
+                    .then(|| (429, json!({ "ok": false, "error": "ratelimited" })))
+            });
+            let replier = replier(&mock.base, SlackExperience::Classic);
+            let method = throttled.trim_start_matches("/api/");
+            let target = answer_target();
+            let first = ChatDriver::reply(&replier, &target, two_kittens());
+            let second = async {
+                while replier.pauses.until(method).is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                ChatDriver::reply(&replier, &target, two_kittens()).await
+            };
+            let (first, second) = tokio::join!(first, second);
+            first.unwrap_or_else(|error| panic!("{throttled}: {error:?}"));
+            second.unwrap_or_else(|error| panic!("{throttled}: {error:?}"));
+            assert_eq!(shares(&mock), tries, "{throttled}");
+            assert!(answer_posts(&mock).is_empty(), "{throttled}: all attached");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_post_cut_off_while_its_share_waits_out_a_pause_sent_no_files() {
+        let mock = spawn_files_mock(|path, _| (path == SHARE).then(|| (429, Value::Null)));
+        let replier = replier(&mock.base, SlackExperience::Classic);
+        let (target, stop) = (answer_target(), CancelSignal::never());
+        // The first post waits after its own refusal, and the second before its first try.
+        for _ in 0..2 {
+            let mut sent = super::Sent::default();
+            tokio::select! {
+                posted = replier.post_now(&target, two_kittens(), &stop, &mut sent) => {
+                    panic!("{posted:?}")
+                }
+                () = async {
+                    while replier.pauses.until("files.completeUploadExternal").is_none() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                } => {}
+            }
+            assert_eq!(sent.files, super::PostFate::Refused);
+            assert_eq!(shares(&mock), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_an_upload_waits_out_a_pause_shares_nothing() {
+        const DESCRIBE: &str = "/api/files.getUploadURLExternal";
+        let (handle, stop) = CancelSignal::pair();
+        let mock = spawn_files_mock(move |path, _| {
+            (path == DESCRIBE).then(|| {
+                handle.cancel();
+                (429, Value::Null)
+            })
+        });
+        let stopped = replier(&mock.base, SlackExperience::Classic)
+            .post_now(
+                &answer_target(),
+                two_kittens(),
+                &stop,
+                &mut super::Sent::default(),
+            )
+            .await;
+        assert!(
+            matches!(stopped, Err(dekopon_agent::attachment::PostError::Stopped)),
+            "{stopped:?}"
+        );
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
     }
 
     #[tokio::test]
@@ -9559,6 +9465,87 @@ mod driver_tests {
                 .expect("an addressed GIF is delivered");
             assert_eq!(addressed.text, GIF_LINE);
             assert_eq!(addressed.addressed, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_followed_slack_chat_knows_a_message_mentions_only_somebody_else() {
+        for experience in [SlackExperience::Agent, SlackExperience::Classic] {
+            let directory = crate::tests::temporary();
+            let generation = slack_generation(
+                directory.path(),
+                json!([{"transport": "scientist-slack",
+                    "conversation": {"kind": ["groupDirectMessage", "channel"]},
+                    "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+            )
+            .await;
+            let table = Arc::new(crate::follow::FollowTable::restored(
+                None,
+                Vec::new(),
+                std::time::SystemTime::now(),
+            ));
+            generation.set_follow(Some(Arc::clone(&table)));
+            let route = generation.load().routes_for_test().routes()[0].clone();
+            let mut transport = transport(UNREACHABLE, experience).with_generation(generation);
+            transport.identity.user_id = Some(BOT_USER.to_owned());
+            let rooms = [
+                (ConversationKind::GroupDirectMessage, "G0MPIM", "mpim", None),
+                (
+                    ConversationKind::Thread,
+                    "G0PRIVATE",
+                    "group",
+                    Some(INBOUND_TS),
+                ),
+                (
+                    ConversationKind::Thread,
+                    CHANNEL,
+                    "channel",
+                    Some(INBOUND_TS),
+                ),
+            ];
+            let mut posts = 0;
+            for (kind, channel, channel_type, thread) in rooms {
+                let conversation = Conversation {
+                    kind,
+                    container: Some(TEAM.to_ascii_lowercase()),
+                    id: channel.to_ascii_lowercase(),
+                    thread: Some(INBOUND_TS.to_owned()),
+                };
+                table
+                    .stay_and_write(
+                        &route.follow_key(&conversation),
+                        crate::follow::FollowHome::Retained,
+                        std::time::SystemTime::now(),
+                    )
+                    .expect("follow recorded");
+                for (text, expected) in [
+                    ("what broke?", false),
+                    ("<@UOTHER> what broke?", true),
+                    ("<!here> what broke?", false),
+                    ("<!subteam^S0123|@reviewers> what broke?", false),
+                    ("done\n*Sent using* <@UAPP|connector>", false),
+                    ("<@UBOT123> <@UOTHER> what broke?", false),
+                    ("<@UBOT123|bot> <@UOTHER> what broke?", false),
+                ] {
+                    posts += 1;
+                    let mut event = json!({
+                        "type": "message", "channel": channel, "channel_type": channel_type,
+                        "user": USER, "ts": format!("1700000001.{posts:06}"), "text": text,
+                    });
+                    if let Some(thread) = thread {
+                        event["thread_ts"] = json!(thread);
+                    }
+                    let inbound = transport
+                        .routable(TEAM, &event, &Span::none())
+                        .await
+                        .expect("readable")
+                        .expect("a followed chat admits every message");
+                    assert_eq!(
+                        inbound.mentions_only_others, expected,
+                        "{experience:?} {channel_type}: {text}"
+                    );
+                }
+            }
         }
     }
 

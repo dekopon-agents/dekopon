@@ -1,0 +1,153 @@
+#![allow(clippy::unwrap_used)]
+
+use std::{fs, io::Read as _, net::TcpListener, process::Output, time::Duration};
+
+use dekopon_test_support::LoopbackServer;
+use serde_json::{Value, json};
+
+use crate::env_file::{
+    broker, config_document, finished, finished_within, output_text, private_directory,
+    write_config,
+};
+
+const ABSENT: &str = "cli-probe.absent";
+// A debug build compiles a component many times slower with export on than without.
+const COMPILES: Duration = Duration::from_secs(120);
+
+fn telemetry(endpoint: &str, timeout_ms: u64) -> Value {
+    json!({"endpoint": endpoint, "serviceName": "broker-test", "exportTimeoutMs": timeout_ms})
+}
+
+fn collector() -> LoopbackServer {
+    LoopbackServer::until_stopped(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    )
+}
+
+fn name_an_absent_capability(document: &mut Value) {
+    document["capabilities"]["cli-probe"]["capabilities"][ABSENT] = json!({});
+}
+
+fn exit_cause(log: &str) -> String {
+    let exits: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|record: &Value| record["event"] == "broker_exit")
+        .collect();
+    let [exit] = exits.as_slice() else {
+        panic!("one broker_exit record: {log}");
+    };
+    exit["error"].as_str().unwrap().to_owned()
+}
+
+fn refused(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(1), "{}", output_text(output));
+    exit_cause(std::str::from_utf8(&output.stderr).unwrap())
+}
+
+#[test]
+fn a_refused_start_reaches_the_collector_with_the_cause_stderr_shows() {
+    let directory = private_directory();
+    let collector = collector();
+    let mut document = config_document(directory.path());
+    document["telemetry"] = telemetry(&collector.url(), 10_000);
+    name_an_absent_capability(&mut document);
+    let config = write_config(directory.path(), &document);
+    let output = finished_within(broker().arg("--config").arg(&config), COMPILES);
+    let cause = refused(&output);
+    assert!(cause.contains(ABSENT), "{cause}");
+    assert_eq!(
+        exit_cause(std::str::from_utf8(&output.stdout).unwrap()),
+        cause
+    );
+    let exported = collector.stop();
+    let bodies: Vec<_> = exported
+        .iter()
+        .map(|request| String::from_utf8_lossy(request))
+        .collect();
+    let count = |text: &str| {
+        bodies
+            .iter()
+            .map(|body| body.matches(text).count())
+            .sum::<usize>()
+    };
+    assert_eq!(count("broker_exit"), 1);
+    assert_eq!(count(&cause), 1, "{cause}");
+}
+
+#[test]
+fn a_log_file_and_stderr_both_hold_the_reason_for_a_refused_start() {
+    let directory = private_directory();
+    let mut document = config_document(directory.path());
+    name_an_absent_capability(&mut document);
+    let config = write_config(directory.path(), &document);
+    let log = directory.path().join("broker.log");
+    let output = finished_within(
+        broker()
+            .arg("--config")
+            .arg(&config)
+            .arg("--log-file")
+            .arg(&log),
+        COMPILES,
+    );
+    let cause = refused(&output);
+    assert!(cause.contains(ABSENT), "{cause}");
+    assert_eq!(exit_cause(&fs::read_to_string(&log).unwrap()), cause);
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn a_log_filter_for_another_crate_leaves_the_reason_on_stderr() {
+    let directory = private_directory();
+    let mut document = config_document(directory.path());
+    name_an_absent_capability(&mut document);
+    let config = write_config(directory.path(), &document);
+    let output = finished_within(
+        broker()
+            .env("RUST_LOG", "dekopon_policy=info")
+            .arg("--config")
+            .arg(&config),
+        COMPILES,
+    );
+    let cause = refused(&output);
+    assert!(cause.contains(ABSENT), "{cause}");
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn settings_that_do_not_parse_are_refused_in_the_log_and_sent_nowhere() {
+    let directory = private_directory();
+    let collector = collector();
+    let mut document = config_document(directory.path());
+    document["telemetry"] = telemetry(&collector.url(), 10_000);
+    document["hostLimits"] = json!({"misspelled": 1});
+    let config = write_config(directory.path(), &document);
+    let output = finished(broker().arg("--config").arg(&config));
+    let cause = refused(&output);
+    assert_eq!(
+        exit_cause(std::str::from_utf8(&output.stdout).unwrap()),
+        cause
+    );
+    assert_eq!(collector.stop().len(), 0, "{cause}");
+}
+
+#[test]
+fn a_collector_that_never_answers_does_not_keep_a_refused_broker_alive() {
+    let directory = private_directory();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut document = config_document(directory.path());
+    document["telemetry"] = telemetry(&format!("http://{}", silent.local_addr().unwrap()), 1000);
+    document["secretMapPath"] = json!(directory.path().join("absent.yaml"));
+    let config = write_config(directory.path(), &document);
+    // The flush may take five seconds for logs, five for traces and one for the console.
+    refused(&finished_within(
+        broker().arg("--config").arg(&config),
+        Duration::from_secs(12),
+    ));
+    silent.set_nonblocking(true).unwrap();
+    let (mut unanswered, _) = silent.accept().unwrap();
+    let mut start = [0; 9];
+    unanswered.set_nonblocking(false).unwrap();
+    unanswered.read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"POST /v1/");
+}

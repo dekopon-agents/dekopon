@@ -249,6 +249,7 @@ impl TelegramTransport {
             text: bound_inbound(text),
             assets,
             addressed: None,
+            mentions_only_others: false,
             thread_continuation: None,
             reply: ReplyTarget::Telegram {
                 chat_id,

@@ -130,9 +130,9 @@ fn printing(
         };
         let result = match rows(db, sql) {
             Ok(rows) => {
-                fs::File::from(descriptors.pop().unwrap())
-                    .write_all(print(sql, rows).as_bytes())
-                    .unwrap();
+                let mut stdout = fs::File::from(descriptors.pop().unwrap());
+                let printed = print(sql, rows);
+                std::thread::spawn(move || stdout.write_all(printed.as_bytes()).unwrap());
                 record_success()
             }
             Err(error) => record_result(InvocationOutcome::Failed, Some(&error.to_string())),
@@ -421,6 +421,42 @@ async fn a_failed_fact_lookup_still_answers_with_available_procedures() {
         .unwrap();
     assert_eq!(failure.field("skill"), Some("learned-facts"));
     assert_eq!(failure.field("exit_code"), Some("1"));
+}
+
+#[tokio::test]
+async fn notes_that_came_back_too_long_are_not_used() {
+    let (capture, _guard) = capture_spans();
+    let dir = temporary();
+    let broker = databases(
+        dir.path(),
+        "CREATE TABLE agent_fact(key TEXT, value TEXT, source TEXT, updated TEXT);
+         CREATE TABLE agent_skill(name TEXT, description TEXT, body TEXT);
+         INSERT INTO agent_fact VALUES ('address', replace(hex(zeroblob(50000)), '0', 'x'), 'asked', 'today');
+         INSERT INTO agent_skill VALUES ('weekly-release','Draft the notes','Sort fixes first');",
+    );
+    let models = ModelScript::new([answer("ready")]);
+    let mut route = route(model_config());
+    route.skills = learned_skills();
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        runner(endpoint(&broker), Arc::clone(&models), 4),
+        route,
+        message("hello"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["ready"]);
+    let prompt = models.prompt(0);
+    let current = &prompt.last().unwrap().1;
+    assert!(current.contains("Draft the notes"));
+    assert!(!current.contains("address") && !current.contains("xxx"));
+    let records = capture.records();
+    let failures = records
+        .iter()
+        .filter(|record| record.field("event") == Some("gateway_learned_lookup_failed"))
+        .map(|record| ["skill", "exit_code", "truncated"].map(|name| record.field(name)))
+        .collect::<Vec<_>>();
+    assert_eq!(failures, [[Some("learned-facts"), Some("0"), Some("true")]]);
 }
 
 #[tokio::test]

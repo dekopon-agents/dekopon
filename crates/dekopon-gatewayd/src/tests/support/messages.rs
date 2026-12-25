@@ -78,6 +78,7 @@ pub(crate) fn message(text: &str) -> InboundMessage {
         text: text.to_owned(),
         assets: Vec::new(),
         addressed: None,
+        mentions_only_others: false,
         thread_continuation: None,
         reply: ReplyTarget::Local {
             connection: 1,
@@ -129,6 +130,7 @@ pub(crate) fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage
         text: text.to_owned(),
         assets: Vec::new(),
         addressed: Some(!inherited),
+        mentions_only_others: false,
         thread_continuation: Some(slack_thread_continuation(inherited)),
         reply: ReplyTarget::Slack {
             channel: "c0123abc".to_owned(),

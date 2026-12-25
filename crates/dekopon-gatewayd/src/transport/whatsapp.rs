@@ -712,6 +712,7 @@ fn parse_delivery(
                     text: bound_inbound(&admission.text),
                     assets,
                     addressed: None,
+                    mentions_only_others: false,
                     thread_continuation: None,
                     reply: ReplyTarget::WhatsApp {
                         recipient: sender.to_owned(),

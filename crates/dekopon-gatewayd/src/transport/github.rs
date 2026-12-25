@@ -293,6 +293,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         asset_overflow: false,
         input_refusal: None,
         addressed: Some(true),
+        mentions_only_others: false,
         thread_continuation: None,
         reply: ReplyTarget::GithubTrace,
         liveness: None,

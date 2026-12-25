@@ -8,8 +8,9 @@ use super::{
     Arrival, AttestedSubject, CancelRequest, ChatTransportKind, Conversation, InboundMessage,
     LivenessTarget, MessageId, Ordering, PostFailure, PostFate, ReplyTarget, SlackReplier,
     SlackTransport, Span, Subject, TransportError, Value, arrival, bound_inbound,
+    call::{Call, Failed, Retry},
     canonical_timestamp, json, push_decoded, record_conversation,
-    removal::{already_gone, worth_a_second_try},
+    removal::already_gone,
 };
 use crate::collection::disposition;
 
@@ -541,6 +542,7 @@ impl SlackReplier {
             asset_overflow: false,
             input_refusal: None,
             addressed: Some(true),
+            mentions_only_others: false,
             thread_continuation: None,
             liveness: Some(LivenessTarget::Slack {
                 channel_id: press.channel.clone(),
@@ -642,38 +644,28 @@ impl SlackReplier {
 
     async fn edit_question(&self, edit: &Value) -> Edited {
         const METHOD: &str = "chat.update";
-        let mut throttled = false;
-        let mut lost = false;
-        let error = loop {
-            let Err(error) = self.change_message(METHOD, edit).await else {
-                return Edited::MayShow;
-            };
-            if unconfirmed(&error) {
-                if std::mem::replace(&mut lost, true) {
-                    break error;
-                }
-                dekopon_core::warn_event!(
-                    event: "slack_question_edit_retried",
-                    class: error.category(),
-                    error: &error
-                );
-            } else if !worth_a_second_try(&error) || std::mem::replace(&mut throttled, true) {
-                break error;
-            }
-            while let Some(until) = self.pauses.until(METHOD) {
-                tokio::time::sleep_until(until).await;
-            }
+        let never = CancelSignal::never();
+        let call = Call::waiting(METHOD, &never, Retry::ThrottledOrUnclear);
+        let sent = match self.json_request(METHOD, edit) {
+            Ok(request) => self.pauses.send(call, || request.try_clone()).await,
+            Err(error) => Err(Failed::Refused {
+                error,
+                needed_scope: None,
+            }),
         };
+        let Err(failed) = sent else {
+            return Edited::MayShow;
+        };
+        let (fate, error) = failed.into_parts();
         dekopon_core::warn_event!(
             event: "slack_question_edit_failed",
             class: error.category(),
             error: &error
         );
-        // One lost try may have taken the buttons away, whatever Slack said to the others.
-        if lost || already_gone(&error) {
-            Edited::MayShow
-        } else {
-            Edited::Refused
+        match fate {
+            PostFate::Unconfirmed => Edited::MayShow,
+            PostFate::Refused if already_gone(&error) => Edited::MayShow,
+            PostFate::Refused => Edited::Refused,
         }
     }
 }
@@ -694,16 +686,6 @@ pub(crate) enum Settled {
 enum Edited {
     MayShow,
     Refused,
-}
-
-fn unconfirmed(error: &TransportError) -> bool {
-    matches!(
-        error,
-        TransportError::Undelivered {
-            fate: PostFate::Unconfirmed,
-            ..
-        }
-    )
 }
 
 pub(crate) struct Resolution {

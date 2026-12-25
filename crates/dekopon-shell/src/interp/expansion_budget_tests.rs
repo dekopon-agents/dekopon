@@ -95,7 +95,6 @@ pub(super) fn allow_growth(bytes: usize) {
 }
 
 fn run_within(growth: usize, after_mark: usize, script: &str) -> ScriptOutcome {
-    crate::supply_jq_worker();
     let limits = Limits {
         max_steps: STEPS,
         ..Limits::default()
@@ -315,24 +314,21 @@ fn small_objects_printed_by_jq_are_held_as_text() {
     ) {
         return;
     }
-    assert_small_objects_stay_text("jq -n '[range(100000)|{a:0}]' | wc -c", |output| {
-        // The test program that serves as `jq` prints a little of its own first.
-        assert!(output.trim().parse::<u32>().unwrap() >= 800_002, "{output}");
+    assert_small_objects_stay_text("jq -n 'range(100000)|{a:0}' | wc -c", |output| {
+        assert_eq!(output, "800000")
     });
 }
 
 #[test]
-fn small_objects_slurped_by_jq_are_held_as_text() {
-    if ran_alone(
-        module_path!(),
-        "small_objects_slurped_by_jq_are_held_as_text",
-    ) {
+fn small_objects_read_by_jq_are_held_as_text() {
+    if ran_alone(module_path!(), "small_objects_read_by_jq_are_held_as_text") {
         return;
     }
     let documents = "{\"a\":0}\n".repeat(65_536);
-    assert_small_objects_stay_text(&format!("jq -s length <<'EOF'\n{documents}EOF"), |output| {
-        assert!(output.ends_with("65536"), "{output}")
-    });
+    assert_small_objects_stay_text(
+        &format!("jq -c . <<'EOF' | wc -l\n{documents}EOF"),
+        |output| assert_eq!(output, "65536"),
+    );
 }
 
 #[test]

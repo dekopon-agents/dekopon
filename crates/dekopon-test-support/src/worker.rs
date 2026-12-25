@@ -20,9 +20,7 @@ macro_rules! script_worker {
 }
 
 pub fn serve_as_the_worker(limit_allocator: impl FnOnce(u64) -> Result<(), String>) {
-    let served = dekopon_shell::run_jq_worker_if_requested()
-        .or_else(|| dekopon_shell::run_script_process_if_requested(limit_allocator));
-    if let Some(code) = served {
+    if let Some(code) = dekopon_shell::run_script_process_if_requested(limit_allocator) {
         std::process::exit(i32::from(code != ExitCode::SUCCESS));
     }
 }
@@ -32,7 +30,7 @@ pub fn supply_worker() {
     let _supplied = dekopon_shell::set_worker_executable(worker_program());
 }
 
-pub fn worker_program() -> PathBuf {
+fn worker_program() -> PathBuf {
     static WORKER: LazyLock<PathBuf> = LazyLock::new(|| {
         let program = std::env::current_exe().expect("this program's path");
         let script = format!(

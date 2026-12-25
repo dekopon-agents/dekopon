@@ -191,7 +191,6 @@ fn completed_shell_commands_render_zero_and_nonzero_boundaries() {
             input: "probe".into(),
             output: "result".into(),
             exit_code: Some(status),
-            truncated: false,
         });
     }
     let drawn = shell_rows(&app, 80, 20).join("\n");
@@ -216,21 +215,19 @@ fn shell_command_output_and_prompt_share_one_wrapped_viewport() {
         input: "echo abcdefghijklmnop".into(),
         output: "漢字 test   spaced  \u{1b}[2Ktail\nxyz01234567890123456789".into(),
         exit_code: Some(7),
-        truncated: true,
     });
     let rows = shell_rows(&app, 32, 22);
     let drawn = rows.join("\n");
     assert!(drawn.contains("echo abcdefghijklmnop"));
     assert!(drawn.contains("test   spaced"), "{drawn}");
     assert!(drawn.contains("[exit code: 7]"));
-    assert!(drawn.contains("[output truncated"));
     assert!(!drawn.contains('\u{1b}'));
     let prompt = rows.iter().rposition(|row| row.contains("│> ")).unwrap();
     assert!(
         prompt
             > rows
                 .iter()
-                .position(|row| row.contains("truncated"))
+                .position(|row| row.contains("[exit code: 7]"))
                 .unwrap()
     );
 }
@@ -248,7 +245,6 @@ fn visual_row_paging_and_resize_clamp_without_losing_input() {
             input: format!("cmd{index}長長長長"),
             output: "a long unbroken output value  ".into(),
             exit_code: Some(0),
-            truncated: false,
         });
     }
     dekopon_tui::ui::shell::home(&mut app);

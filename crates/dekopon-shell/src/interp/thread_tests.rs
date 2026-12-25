@@ -119,9 +119,12 @@ fn a_provider_call_past_the_thread_cap_is_refused_before_it_is_charged() {
 }
 
 #[test]
-fn a_jq_past_the_thread_cap_is_refused_with_the_typed_limit() {
-    let threads = test_threads_up_to(2);
-    assert_eq!(execute(&Probe::default(), &threads, "jq -n ."), refused(2));
+fn a_jq_takes_no_thread_beyond_its_stage() {
+    let threads = test_threads_up_to(1);
+    assert_eq!(
+        execute(&Probe::default(), &threads, "echo 1 | jq . > /dev/null"),
+        Ok(())
+    );
 }
 
 #[test]

@@ -5567,6 +5567,8 @@ async fn a_room_upload_used_in_its_own_turn_stays_on_disk_for_the_next_participa
     assert_eq!(uploads.fetches.load(Ordering::SeqCst), 1);
 }
 
+const THROTTLE: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, PartialEq)]
 enum Interruption {
     Stop,
@@ -5591,7 +5593,7 @@ async fn slack_agent_posts_an_interruption_notice_in_the_original_thread() {
         Interruption::SingleRateLimit,
     ] {
         tokio::time::timeout(
-            Duration::from_secs(10),
+            THROTTLE + Duration::from_secs(10),
             check_interrupted_answer(room_route(), interruption, Notice::Agent),
         )
         .await
@@ -5639,7 +5641,7 @@ async fn an_answer_stopped_before_any_part_lands_leaves_only_its_note_to_the_nex
     resident_route.memory_knobs = None;
     for route in [resident_route, persistent_route(model_config(), window())] {
         tokio::time::timeout(
-            Duration::from_secs(10),
+            THROTTLE + Duration::from_secs(10),
             check_interrupted_answer(route, Interruption::SingleRateLimit, Notice::Agent),
         )
         .await
@@ -5734,6 +5736,19 @@ async fn check_interrupted_answer(
                 tokio::task::yield_now().await;
             }
             assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+            if notice == Notice::Agent {
+                let posts = || {
+                    let calls = calls.lock();
+                    let posts = calls
+                        .iter()
+                        .filter(|(path, _)| path == "/api/chat.postMessage");
+                    posts.count()
+                };
+                let sent = posts();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(posts(), sent, "the notice waits out the pause");
+                step_clock(THROTTLE).await;
+            }
         }
     };
     tokio::join!(turn, during_backoff);
@@ -5836,7 +5851,11 @@ fn interrupted_slack(
             } else if (part == 1 && interruption == Interruption::RateLimit)
                 || (part == 0 && interruption == Interruption::SingleRateLimit)
             {
-                return b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                return format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    THROTTLE.as_secs()
+                )
+                .into_bytes();
             } else if part == 1 && interruption == Interruption::Reject {
                 response = json!({"ok":false, "error":"msg_too_long"});
             }

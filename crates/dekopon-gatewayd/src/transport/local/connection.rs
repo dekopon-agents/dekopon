@@ -378,6 +378,7 @@ impl Connection {
             text,
             assets,
             addressed: Some(true),
+            mentions_only_others: false,
             thread_continuation: None,
             reply: ReplyTarget::Local {
                 connection: self.id,
