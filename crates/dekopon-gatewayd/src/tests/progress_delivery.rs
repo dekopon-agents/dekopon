@@ -33,10 +33,10 @@ async fn an_empty_answer_with_a_progress_message_posts_a_fresh_reply() {
         tokio::task::yield_now().await;
     }
     assert!(
-        driver.calls().iter().any(|call| matches!(
-            call,
-            dekopon_test_support::DriverCall::Progress(ProgressCall::Post { .. })
-        )),
+        driver
+            .calls()
+            .iter()
+            .any(|call| matches!(call, DriverCall::Progress(ProgressCall::Post { .. }))),
         "{:?}",
         driver.calls()
     );
@@ -45,22 +45,23 @@ async fn an_empty_answer_with_a_progress_message_posts_a_fresh_reply() {
     let calls = driver.calls();
     let deleted = calls
         .iter()
+        .position(|call| matches!(call, DriverCall::Progress(ProgressCall::Delete { .. })))
+        .expect("the progress surface was removed");
+    let replied = calls
+        .iter()
         .position(|call| {
             matches!(
                 call,
-                dekopon_test_support::DriverCall::Progress(ProgressCall::Delete { .. })
+                DriverCall::Reply { text, .. } if text == crate::session::EMPTY_ANSWER_REPLY
             )
         })
-        .expect("the progress surface was removed");
-    let replied = calls.iter().position(|call| matches!(
-        call,
-        dekopon_test_support::DriverCall::Reply { text, .. } if text == crate::session::EMPTY_ANSWER_REPLY
-    )).expect("the stop line was a fresh reply");
+        .expect("the stop line was a fresh reply");
     assert!(deleted < replied, "{calls:?}");
-    assert!(!calls.iter().any(|call| matches!(
-        call,
-        dekopon_test_support::DriverCall::Progress(ProgressCall::Finalize { .. })
-    )));
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, DriverCall::Progress(ProgressCall::Finalize { .. })))
+    );
     assert_eq!(driver.replies(), [crate::session::EMPTY_ANSWER_REPLY]);
 }
 

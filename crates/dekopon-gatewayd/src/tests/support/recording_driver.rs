@@ -1,4 +1,307 @@
+use std::ops::Range;
+
 use crate::tests::*;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DriverCall {
+    Reply {
+        text: String,
+        images: Vec<usize>,
+    },
+    Typing {
+        target: String,
+    },
+    Status {
+        target: String,
+        status: &'static str,
+    },
+    Progress(ProgressCall),
+    Stream(StreamCall),
+    Reaction {
+        target: String,
+        present: bool,
+    },
+    Seen {
+        target: String,
+    },
+    CancelAck {
+        subject: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ProgressCall {
+    Post {
+        target: String,
+        text: String,
+        cancel: bool,
+    },
+    Edit {
+        message: String,
+        text: String,
+        cancel: bool,
+    },
+    Delete {
+        message: String,
+    },
+    Finalize {
+        message: String,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StreamCall {
+    Show {
+        target: String,
+        message: Option<String>,
+        text: String,
+        truncated: bool,
+        cancel: bool,
+    },
+    Finalize {
+        message: String,
+        text: String,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FailureKind {
+    Response,
+}
+
+#[derive(Default)]
+pub(crate) struct PartCalls {
+    log: Arc<Mutex<Vec<DriverCall>>>,
+    count: AtomicUsize,
+    counted: tokio::sync::Notify,
+    failures: Vec<(Range<usize>, FailureKind)>,
+}
+
+impl PartCalls {
+    pub(crate) fn failing_call(mut self, index: usize, kind: FailureKind) -> Self {
+        self.failures.push((index..index + 1, kind));
+        self
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_calls(&self, count: usize) {
+        while self.calls() < count {
+            self.counted.notified().await;
+        }
+    }
+
+    fn record(&self, call: DriverCall) {
+        self.log.lock().push(call);
+    }
+
+    fn count(&self) -> Result<(), TransportError> {
+        let index = self.count.fetch_add(1, Ordering::SeqCst);
+        self.counted.notify_one();
+        match self.failures.iter().find(|(at, _)| at.contains(&index)) {
+            Some((_, FailureKind::Response)) => Err(TransportError::Response),
+            None => Ok(()),
+        }
+    }
+
+    fn count_then_record(&self, call: DriverCall) -> Result<(), TransportError> {
+        let outcome = self.count();
+        self.record(call);
+        outcome
+    }
+
+    // Tests wait on the count and then read the list, so the call is in the list first.
+    fn record_then_count(&self, call: DriverCall) -> Result<(), TransportError> {
+        self.record(call);
+        self.count()
+    }
+}
+
+struct RecordingTyping {
+    calls: PartCalls,
+    interval: Duration,
+}
+
+struct RecordingStatus(PartCalls);
+
+struct RecordingProgress {
+    calls: PartCalls,
+    limits: ProgressLimits,
+}
+
+struct RecordingStream {
+    calls: PartCalls,
+    limits: StreamLimits,
+}
+
+struct RecordingReaction(PartCalls);
+
+struct RecordingSteerAck(PartCalls);
+
+struct RecordingCancelButton(PartCalls);
+
+#[derive(Default)]
+pub(crate) struct RecordingDriver {
+    replies: PartCalls,
+    typing: Option<RecordingTyping>,
+    status: Option<RecordingStatus>,
+    progress: Option<RecordingProgress>,
+    stream: Option<RecordingStream>,
+    reaction: Option<RecordingReaction>,
+    steer_ack: Option<RecordingSteerAck>,
+    cancel_button: Option<RecordingCancelButton>,
+}
+
+impl RecordingDriver {
+    fn part(&self) -> PartCalls {
+        PartCalls {
+            log: Arc::clone(&self.replies.log),
+            ..PartCalls::default()
+        }
+    }
+
+    pub(crate) fn with_typing(mut self, interval: Duration) -> Self {
+        let calls = self.part();
+        self.typing = Some(RecordingTyping { calls, interval });
+        self
+    }
+
+    pub(crate) fn with_status(mut self) -> Self {
+        self.status = Some(RecordingStatus(self.part()));
+        self
+    }
+
+    pub(crate) fn with_progress(mut self, max_chars: usize, min_edit_interval: Duration) -> Self {
+        self.progress = Some(RecordingProgress {
+            calls: self.part(),
+            limits: ProgressLimits {
+                max_chars,
+                min_edit_interval,
+            },
+        });
+        self
+    }
+
+    pub(crate) fn with_stream(mut self, max_chars: usize, min_interval: Duration) -> Self {
+        self.stream = Some(RecordingStream {
+            calls: self.part(),
+            limits: StreamLimits {
+                min_interval,
+                max_chars,
+            },
+        });
+        self
+    }
+
+    pub(crate) fn with_reaction(mut self) -> Self {
+        self.reaction = Some(RecordingReaction(self.part()));
+        self
+    }
+
+    pub(crate) fn with_steer_ack(mut self) -> Self {
+        self.steer_ack = Some(RecordingSteerAck(self.part()));
+        self
+    }
+
+    pub(crate) fn with_cancel_button(mut self) -> Self {
+        self.cancel_button = Some(RecordingCancelButton(self.part()));
+        self
+    }
+
+    pub(crate) fn configure_reaction(
+        mut self,
+        configure: impl FnOnce(PartCalls) -> PartCalls,
+    ) -> Self {
+        let RecordingReaction(calls) = self.reaction.expect("the reaction part is present");
+        self.reaction = Some(RecordingReaction(configure(calls)));
+        self
+    }
+
+    pub(crate) fn failing_replies_from(mut self, index: usize, kind: FailureKind) -> Self {
+        self.replies.failures.push((index..usize::MAX, kind));
+        self
+    }
+
+    pub(crate) fn status_object(&self) -> Option<&PartCalls> {
+        self.status.as_ref().map(|status| &status.0)
+    }
+
+    pub(crate) fn stream_object(&self) -> Option<&PartCalls> {
+        self.stream.as_ref().map(|stream| &stream.calls)
+    }
+
+    pub(crate) fn reaction_object(&self) -> Option<&PartCalls> {
+        self.reaction.as_ref().map(|reaction| &reaction.0)
+    }
+
+    pub(crate) fn calls(&self) -> Vec<DriverCall> {
+        self.replies.log.lock().clone()
+    }
+
+    pub(crate) fn rendered(&self) -> Vec<String> {
+        self.calls().into_iter().map(render).collect()
+    }
+
+    pub(crate) fn replies(&self) -> Vec<String> {
+        self.replied().map(|(text, _)| text).collect()
+    }
+
+    pub(crate) fn image_bytes(&self) -> Vec<Vec<usize>> {
+        self.replied().map(|(_, images)| images).collect()
+    }
+
+    fn replied(&self) -> impl Iterator<Item = (String, Vec<usize>)> {
+        self.calls().into_iter().filter_map(|call| {
+            if let DriverCall::Reply { text, images } = call {
+                Some((text, images))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+fn render(call: DriverCall) -> String {
+    match call {
+        DriverCall::Reply { text, images } if images.is_empty() => format!("reply:{text}"),
+        DriverCall::Reply { text, images } => format!("reply:{text}+{}", images.len()),
+        DriverCall::Typing { .. } => "typing".to_owned(),
+        DriverCall::Status { status, .. } => format!("status:{status}"),
+        DriverCall::Progress(ProgressCall::Post { text, cancel, .. }) => {
+            format!("progress.post:{text}{}", affordance(cancel))
+        }
+        DriverCall::Progress(ProgressCall::Edit { text, cancel, .. }) => {
+            format!("progress.edit:{text}{}", affordance(cancel))
+        }
+        DriverCall::Progress(ProgressCall::Delete { .. }) => "progress.delete".to_owned(),
+        DriverCall::Progress(ProgressCall::Finalize { text, .. }) => {
+            format!("progress.finalize:{text}")
+        }
+        DriverCall::Stream(StreamCall::Show {
+            text,
+            truncated,
+            cancel,
+            ..
+        }) => format!(
+            "stream.show:{text}{}{}",
+            if truncated { "+truncated" } else { "" },
+            affordance(cancel)
+        ),
+        DriverCall::Stream(StreamCall::Finalize { text, .. }) => format!("stream.finalize:{text}"),
+        DriverCall::Reaction { present, .. } => {
+            format!("reaction:{}", if present { "set" } else { "cleared" })
+        }
+        DriverCall::Seen { .. } => "seen".to_owned(),
+        DriverCall::CancelAck { subject } => format!("cancel.ack:{subject}"),
+    }
+}
+
+fn affordance(cancel: bool) -> &'static str {
+    if cancel { "+stop" } else { "" }
+}
 
 pub(crate) fn rendered_target(target: &LivenessTarget) -> String {
     match target {
@@ -31,18 +334,8 @@ pub(crate) fn rendered_target(target: &LivenessTarget) -> String {
     }
 }
 
-pub(crate) fn rendered_message(message: &MessageRef) -> String {
+fn rendered_message(message: &MessageRef) -> String {
     format!("{}#{}", rendered_target(&message.target), message.id)
-}
-
-pub(crate) fn injected(kind: FailureKind) -> TransportError {
-    match kind {
-        FailureKind::Response => TransportError::Response,
-        FailureKind::RateLimited => TransportError::Service {
-            code: "ratelimited".into(),
-        },
-        FailureKind::Closed => TransportError::Closed,
-    }
 }
 
 #[async_trait]
@@ -56,10 +349,10 @@ impl ChatDriver for RecordingDriver {
 
     async fn reply(
         &self,
-        _target: &ReplyTarget,
+        target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        match _target {
+        match target {
             ReplyTarget::GithubTrace | ReplyTarget::Check | ReplyTarget::Local { .. } => {
                 assert!(reply.footer.is_none());
             }
@@ -69,86 +362,73 @@ impl ChatDriver for RecordingDriver {
             | ReplyTarget::Telegram { .. }
             | ReplyTarget::WhatsApp { .. } => {}
         }
-        if let Some(kind) = self.charge_reply() {
-            return Err(injected(kind));
-        }
-        self.record_reply(
-            reply.text,
-            reply.images.iter().map(|image| image.len()).collect(),
-        );
+        self.replies.count()?;
+        self.replies.record(DriverCall::Reply {
+            text: reply.text,
+            images: reply.images.iter().map(|image| image.len()).collect(),
+        });
         Ok(())
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
-        self.typing_object()
-            .map(|object| object as &dyn TypingLease)
+        self.typing.as_ref().map(|part| part as _)
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
-        self.status_object()
-            .map(|object| object as &dyn NativeStatus)
+        self.status.as_ref().map(|part| part as _)
     }
 
     fn progress(&self) -> Option<&dyn ProgressMessage> {
-        self.progress_object()
-            .map(|object| object as &dyn ProgressMessage)
+        self.progress.as_ref().map(|part| part as _)
     }
 
     fn stream(&self) -> Option<&dyn TextStream> {
-        self.stream_object().map(|object| object as &dyn TextStream)
+        self.stream.as_ref().map(|part| part as _)
     }
 
     fn reaction(&self) -> Option<&dyn InboundReaction> {
-        self.reaction_object()
-            .map(|object| object as &dyn InboundReaction)
+        self.reaction.as_ref().map(|part| part as _)
     }
 
     fn steer_ack(&self) -> Option<&dyn SteerAck> {
-        self.steer_ack_object()
-            .map(|object| object as &dyn SteerAck)
+        self.steer_ack.as_ref().map(|part| part as _)
     }
 
     fn cancel_button(&self) -> Option<&dyn CancelButton> {
-        self.cancel_button_object()
-            .map(|object| object as &dyn CancelButton)
+        self.cancel_button.as_ref().map(|part| part as _)
     }
 }
 
 #[async_trait]
 impl TypingLease for RecordingTyping {
     fn renew_every(&self) -> Duration {
-        RecordingTyping::renew_every(self)
+        self.interval
     }
 
     async fn renew(&self, target: &LivenessTarget) -> Result<(), TransportError> {
-        let failure = self.charge();
-        self.record(rendered_target(target));
-        failure.map_or(Ok(()), |kind| Err(injected(kind)))
+        self.calls.count_then_record(DriverCall::Typing {
+            target: rendered_target(target),
+        })
     }
 }
 
 #[async_trait]
 impl NativeStatus for RecordingStatus {
     async fn set(&self, target: &LivenessTarget, status: Status) -> Result<(), TransportError> {
-        self.record(
-            rendered_target(target),
-            match status {
+        self.0.record_then_count(DriverCall::Status {
+            target: rendered_target(target),
+            status: match status {
                 Status::Working => "working",
                 Status::Idle => "idle",
             },
-        );
-        let failure = self.charge();
-        failure.map_or(Ok(()), |kind| Err(injected(kind)))
+        })
     }
 }
 
 #[async_trait]
 impl ProgressMessage for RecordingProgress {
     fn limits(&self) -> ProgressLimits {
-        ProgressLimits {
-            max_chars: self.max_chars(),
-            min_edit_interval: self.min_edit_interval(),
-        }
+        self.limits
     }
 
     async fn post(
@@ -157,18 +437,15 @@ impl ProgressMessage for RecordingProgress {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
-        let failure = self.charge();
-        self.record(ProgressCall::Post {
-            target: rendered_target(target),
-            text: text.as_str().to_owned(),
-            cancel,
-        });
-        if let Some(kind) = failure {
-            return Err(injected(kind));
-        }
+        self.calls
+            .count_then_record(DriverCall::Progress(ProgressCall::Post {
+                target: rendered_target(target),
+                text: text.as_str().to_owned(),
+                cancel,
+            }))?;
         Ok(MessageRef {
             target: target.clone(),
-            id: format!("progress-{}", self.calls()),
+            id: format!("progress-{}", self.calls.calls()),
         })
     }
 
@@ -178,21 +455,19 @@ impl ProgressMessage for RecordingProgress {
         text: &ProgressText,
         cancel: bool,
     ) -> Result<(), TransportError> {
-        let failure = self.charge();
-        self.record(ProgressCall::Edit {
-            message: rendered_message(message),
-            text: text.as_str().to_owned(),
-            cancel,
-        });
-        failure.map_or(Ok(()), |kind| Err(injected(kind)))
+        self.calls
+            .count_then_record(DriverCall::Progress(ProgressCall::Edit {
+                message: rendered_message(message),
+                text: text.as_str().to_owned(),
+                cancel,
+            }))
     }
 
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
-        let failure = self.charge();
-        self.record(ProgressCall::Delete {
-            message: rendered_message(message),
-        });
-        failure.map_or(Ok(()), |kind| Err(injected(kind)))
+        self.calls
+            .count_then_record(DriverCall::Progress(ProgressCall::Delete {
+                message: rendered_message(message),
+            }))
     }
 
     async fn finalize(
@@ -200,22 +475,18 @@ impl ProgressMessage for RecordingProgress {
         message: &MessageRef,
         reply: &OutboundReply,
     ) -> Result<(), TransportError> {
-        let failure = self.charge();
-        self.record(ProgressCall::Finalize {
-            message: rendered_message(message),
-            text: reply.text.clone(),
-        });
-        failure.map_or(Ok(()), |kind| Err(injected(kind)))
+        self.calls
+            .count_then_record(DriverCall::Progress(ProgressCall::Finalize {
+                message: rendered_message(message),
+                text: reply.text.clone(),
+            }))
     }
 }
 
 #[async_trait]
 impl TextStream for RecordingStream {
     fn limits(&self) -> StreamLimits {
-        StreamLimits {
-            min_interval: self.min_interval(),
-            max_chars: self.max_chars(),
-        }
+        self.limits
     }
 
     async fn show(
@@ -225,17 +496,14 @@ impl TextStream for RecordingStream {
         text: &StreamedText,
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
-        let failure = self.charge();
-        self.record(StreamCall::Show {
-            target: rendered_target(target),
-            message: message.map(rendered_message),
-            text: text.text.as_str().to_owned(),
-            truncated: text.truncated,
-            cancel,
-        });
-        if let Some(kind) = failure {
-            return Err(injected(kind));
-        }
+        self.calls
+            .count_then_record(DriverCall::Stream(StreamCall::Show {
+                target: rendered_target(target),
+                message: message.map(rendered_message),
+                text: text.text.as_str().to_owned(),
+                truncated: text.truncated,
+                cancel,
+            }))?;
         Ok(message.cloned().unwrap_or_else(|| MessageRef {
             target: target.clone(),
             id: "stream".to_owned(),
@@ -248,28 +516,30 @@ impl TextStream for RecordingStream {
         reply: &OutboundReply,
         _generation: u64,
     ) -> Result<(), TransportError> {
-        let failure = self.charge();
-        self.record(StreamCall::Finalize {
-            message: rendered_message(message),
-            text: reply.text.clone(),
-        });
-        failure.map_or(Ok(()), |kind| Err(injected(kind)))
+        self.calls
+            .count_then_record(DriverCall::Stream(StreamCall::Finalize {
+                message: rendered_message(message),
+                text: reply.text.clone(),
+            }))
     }
 }
 
 #[async_trait]
 impl InboundReaction for RecordingReaction {
     async fn set(&self, target: &LivenessTarget, present: bool) -> Result<(), TransportError> {
-        self.record(rendered_target(target), present);
-        let failure = self.charge();
-        failure.map_or(Ok(()), |kind| Err(injected(kind)))
+        self.0.record_then_count(DriverCall::Reaction {
+            target: rendered_target(target),
+            present,
+        })
     }
 }
 
 #[async_trait]
 impl SteerAck for RecordingSteerAck {
     async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError> {
-        self.record(rendered_target(target));
+        self.0.record(DriverCall::Seen {
+            target: rendered_target(target),
+        });
         Ok(())
     }
 }
@@ -277,9 +547,9 @@ impl SteerAck for RecordingSteerAck {
 #[async_trait]
 impl CancelButton for RecordingCancelButton {
     async fn ack(&self, press: &CancelPress) -> Result<(), TransportError> {
-        let failure = self.charge();
-        self.record(press.subject.clone());
-        failure.map_or(Ok(()), |kind| Err(injected(kind)))
+        self.0.count_then_record(DriverCall::CancelAck {
+            subject: press.subject.clone(),
+        })
     }
 }
 

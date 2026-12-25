@@ -141,7 +141,6 @@ async fn a_hung_cosmetic_call_cannot_hold_the_answer_and_cleanup_follows_it() {
 }
 
 async fn first_indicator(driver: &RecordingDriver) {
-    use dekopon_test_support::DriverCall;
     tokio::time::timeout(Duration::from_secs(10), async {
         while !driver.calls().iter().any(|call| {
             matches!(
@@ -158,8 +157,6 @@ async fn first_indicator(driver: &RecordingDriver) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
-    use dekopon_test_support::DriverCall;
-
     for (working, status, typing, status_off, typing_off, reaction_expected) in [
         (WorkingReaction::Off, false, false, false, false, false),
         (WorkingReaction::On, true, false, false, false, true),
@@ -302,8 +299,6 @@ async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
 
 #[tokio::test]
 async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
-    use dekopon_test_support::{DriverCall, FailureKind};
-
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -383,8 +378,6 @@ async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers() {
-    use dekopon_test_support::DriverCall;
-
     for transport in ["slack", "discord", "whatsapp"] {
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;

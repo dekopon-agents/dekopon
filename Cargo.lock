@@ -1928,7 +1928,6 @@ dependencies = [
 name = "dekopon-test-support"
 version = "0.131.0"
 dependencies = [
- "dekopon-agent",
  "dekopon-broker-protocol",
  "dekopon-concurrency",
  "dekopon-model",

@@ -12,19 +12,11 @@ homepage.workspace = true
 # dependency tree CI checks for broker crates inside `dekopon-gatewayd`.
 publish = false
 
-[features]
-agent-runtime = ["dep:dekopon-agent"]
-
-[[test]]
-name = "chat_fixtures"
-required-features = ["agent-runtime"]
-
 [dependencies]
 parking_lot.workspace = true
 # Every dekopon crate here is already a normal dependency of `dekopon-gatewayd`, and this crate
 # reaches every consumer as a dev-dependency only, so `cargo tree --edges normal` for
 # `dekopon-gatewayd` and `dekopon-brokerd` is unchanged by their presence here.
-dekopon-agent = { workspace = true, optional = true }
 dekopon-broker-protocol.workspace = true
 dekopon-model.workspace = true
 dekopon-process.workspace = true

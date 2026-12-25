@@ -344,9 +344,7 @@ async fn every_origin_stops_a_session_between_the_deltas_of_a_stream() {
             .calls()
             .into_iter()
             .filter_map(|call| match call {
-                dekopon_test_support::DriverCall::Stream(StreamCall::Show { text, .. }) => {
-                    Some(text)
-                }
+                DriverCall::Stream(StreamCall::Show { text, .. }) => Some(text),
                 _ => None,
             })
             .collect::<Vec<_>>();
