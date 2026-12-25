@@ -11,27 +11,17 @@ fn run_input(script: &str, input: Vec<u8>, limits: Limits) -> crate::ChildOutcom
         None,
         crate::interp::telemetry::stage_read,
     );
-    run_reader(script, reader, limits)
-}
-
-fn run_reader(
-    script: &str,
-    reader: dekopon_process::pipe::PipeReader<crate::interp::telemetry::StageObservation>,
-    limits: Limits,
-) -> crate::ChildOutcome {
     let tree = dekopon_process::TreeContext::new(
         limits,
         dekopon_process::CallBudget::new(1),
         crate::test_threads(),
     );
-    let outcome = Interpreter::new(limits, crate::test_threads()).run_child(
+    Interpreter::new(limits, crate::test_threads()).run_child(
         script,
         Some(crate::ChildStdin(reader)),
         &NoCapabilities,
         &tree,
-    );
-    assert_eq!(tree.value_bytes(), 0);
-    outcome
+    )
 }
 
 #[test]
@@ -95,35 +85,6 @@ fn dynamic_formats_fail_at_the_current_record_with_their_refusal_variant() {
     };
     assert_eq!(outcome.exit_code, status);
     assert_eq!(outcome.output, format!("{message}\n").as_bytes());
-}
-
-#[test]
-fn regex_literal_charges_refuse_before_the_inherited_reader_opens() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static READ: AtomicUsize = AtomicUsize::new(0);
-    let reader =
-        dekopon_process::pipe::PipeReader::from_bytes(b"hi\n".to_vec(), None, |bytes, _| {
-            READ.fetch_add(bytes, Ordering::Relaxed);
-        });
-    let program = "/(.{1,90}){1,8}z/;".repeat(200);
-    let outcome = run_reader(
-        &format!("awk {}", quote(&program)),
-        reader,
-        Limits::default(),
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert_eq!(READ.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        std::str::from_utf8(&outcome.output)
-            .unwrap()
-            .strip_suffix('\n')
-            .unwrap(),
-        crate::interp::fatal_message(&crate::builtins::FatalError::Limit(
-            dekopon_process::LimitExceeded::ValueBytes {
-                maximum: Limits::default().max_value_bytes
-            }
-        ))
-    );
 }
 
 #[test]
@@ -818,32 +779,13 @@ fn invalid_utf8_input_fails_after_preserving_earlier_output() {
 }
 
 #[test]
-fn retained_results_and_loop_steps_are_fatal_through_interpreter() {
+fn loop_steps_are_fatal_through_interpreter() {
     use dekopon_process::LimitExceeded;
-    let limits = Limits::default();
-    for program in [
-        "BEGIN{s=\"x\";while(1)s=s s}",
-        "BEGIN{s=\"a\";for(i=0;i<20;i++)s=s s;t=s;gsub(/x*/,t,s)}",
-        "BEGIN{s=\"x\";for(i=0;i<23;i++)s=s s;OFS=s;NF=65536}",
-        "BEGIN{s=\"x\";for(i=0;i<24;i++)s=s s;t=sprintf(\"%s%s%s\",s,s,s)}",
-    ] {
-        let outcome = run(&format!("awk {}", quote(program)), limits);
-        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{program}");
-        assert_eq!(
-            outcome.output,
-            crate::interp::fatal_message(&crate::builtins::FatalError::Limit(
-                LimitExceeded::ValueBytes {
-                    maximum: limits.max_value_bytes
-                }
-            )),
-            "{program}"
-        );
-    }
     let outcome = run(
         "awk 'BEGIN{while(1);}'",
         Limits {
             max_steps: 100,
-            ..limits
+            ..Limits::default()
         },
     );
     assert_eq!(

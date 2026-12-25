@@ -232,13 +232,9 @@ impl Pattern {
         Ok(None)
     }
 
-    pub(crate) fn matches_charged(
-        &self,
-        line: &str,
-        budget: &crate::limits::Budget,
-    ) -> Result<bool, dekopon_process::LimitExceeded> {
+    pub(crate) fn matches(&self, line: &str) -> bool {
         let (needle, anchored_start, anchored_end, ignore_case) = match self {
-            Self::Regex(regex) => return Ok(regex.is_match(line)),
+            Self::Regex(regex) => return regex.is_match(line),
             Self::Literal {
                 needle,
                 anchored_start,
@@ -246,29 +242,14 @@ impl Pattern {
                 ignore_case,
             } => (needle, *anchored_start, *anchored_end, *ignore_case),
         };
-        let folded_len = if ignore_case {
-            folded_chars(line).map(char::len_utf8).sum::<usize>()
-        } else {
-            0
-        };
-        let _charge = budget.charge_value_bytes(folded_len as u64)?;
         let folded = ignore_case.then(|| folded_chars(line).collect::<String>());
         let candidate = folded.as_deref().unwrap_or(line);
-        Ok(match (anchored_start, anchored_end) {
+        match (anchored_start, anchored_end) {
             (true, true) => candidate == needle,
             (true, false) => candidate.starts_with(needle),
             (false, true) => candidate.ends_with(needle),
             (false, false) => candidate.contains(needle),
-        })
-    }
-
-    #[cfg(test)]
-    fn matches(&self, line: &str) -> bool {
-        self.matches_charged(
-            line,
-            &crate::limits::Budget::start(dekopon_process::Limits::default()),
-        )
-        .expect("test pattern fits the default retention budget")
+        }
     }
 }
 

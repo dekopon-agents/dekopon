@@ -46,8 +46,6 @@ pub(super) fn evaluator_in(
         limits,
         output: OutputBuffer::new(&limits),
         globals: Arc::new(BTreeMap::new()),
-        global_charges: BTreeMap::new(),
-        buffer_charges: BTreeMap::new(),
         frames: Vec::new(),
         functions: BTreeMap::new(),
         function_names: BTreeSet::new(),
@@ -56,13 +54,11 @@ pub(super) fn evaluator_in(
         active_buffer: None,
         discard_capture_depth: None,
         diagnostics_depth: None,
-        expansion_charges: Vec::new(),
         script_stdin: false,
         stdin: Vec::new(),
         stdout: None,
         reader_gone: false,
         stdout_redirected: false,
-        shared_charges: Vec::new(),
         options: ShellOptions::default(),
         testing_status: 0,
         loop_depth: 0,
@@ -182,7 +178,7 @@ fn nested_errors_refund_depth_and_pipeline_stages_inherit_it() {
                 crate::interp::telemetry::stage_read,
                 crate::interp::telemetry::stage_write,
             );
-            let mut child = this.snapshot(writer)?;
+            let mut child = this.snapshot(writer);
             child.nested(|child| {
                 assert!(matches!(
                     child.nested(|_| Ok::<_, super::FatalError>(())),
@@ -237,6 +233,6 @@ fn a_capture_frees_the_newlines_it_drops() {
         .expect("two printf commands");
     let mut evaluator = evaluator(&NoCalls, Limits::default());
     let captured = evaluator.run_substitution(&program).expect("captured text");
-    assert_eq!(captured.text, r"x\n");
-    assert_eq!(captured.text.capacity(), captured.text.len());
+    assert_eq!(captured, r"x\n");
+    assert_eq!(captured.capacity(), captured.len());
 }

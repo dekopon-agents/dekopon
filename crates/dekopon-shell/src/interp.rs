@@ -1,8 +1,7 @@
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{self, PipeReader, PipeWriter, ReadOutcome, WriteOutcome};
 use dekopon_process::{
-    ExitCode, JobId, JobOutcome, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
-    TreeContext,
+    ExitCode, JobId, JobOutcome, LimitExceeded, Limits, ThreadName, ThreadPermit,
 };
 mod array;
 use array::{Binding, TextAccess, TextIndex};
@@ -160,7 +159,7 @@ impl ParsedStream<'_> {
             | Self::Jq(_)
             | Self::Number(_) => {}
         }
-        let (mut reader, _charge) = input.open();
+        let mut reader = input.open();
         match self {
             Self::Lines(selection) => {
                 builtins::text::lines::run(selection, &mut reader, budget, emit)
@@ -259,7 +258,7 @@ impl ParsedStream<'_> {
 }
 
 enum TextInput<'a> {
-    Stream(StageInput, Option<dekopon_process::RetainedBytes>),
+    Stream(StageInput),
     File(&'a str),
 }
 
@@ -288,11 +287,7 @@ impl Builtin {
             }
             Self::Printf => {
                 drop(input);
-                let result = builtins::misc::printf(
-                    &mut evaluator.budget,
-                    arguments,
-                    &mut evaluator.expansion_charges,
-                );
+                let result = builtins::misc::printf(&mut evaluator.budget, arguments);
                 return evaluator.completed(result);
             }
             Self::Test => {
@@ -392,8 +387,6 @@ impl Builtin {
         evaluator.run_stream(self.name(), parsed, input, stdout_sink)
     }
 }
-
-const STAGE_STACK_BYTES: usize = ShellThreads::STACK_BYTES;
 
 const STAGE_THREAD: ThreadName = ThreadName::new("sh-stage");
 const CALL_THREAD: ThreadName = ThreadName::new("sh-call");
@@ -544,7 +537,7 @@ fn record_compound_outcome(span: Option<&tracing::Span>, executed: &Result<Execu
 
 struct StageOutcome {
     forwarded: Vec<crate::job::Waited>,
-    files: Result<Files, LimitExceeded>,
+    files: Files,
     targets: BTreeMap<JobId, Started>,
     status: Result<ExitCode, FatalError>,
     diagnostics: CapturedBytes,
@@ -553,13 +546,8 @@ struct StageOutcome {
 }
 
 enum Stage<'scope> {
-    Running {
-        handle: ScopedJoinHandle<'scope, StageOutcome>,
-        _stack: dekopon_process::RetainedBytes,
-    },
-    Refused {
-        message: String,
-    },
+    Running(ScopedJoinHandle<'scope, StageOutcome>),
+    Refused { message: String },
 }
 
 enum StageFailure {
@@ -567,10 +555,18 @@ enum StageFailure {
 }
 
 impl Stage<'_> {
+    fn unstarted(index: usize, error: &std::io::Error) -> Self {
+        Self::Refused {
+            message: format!(
+                "dekopon-shell: pipeline stage {index} did not run: its thread could not start: {error}; run fewer stages at once, or retry later"
+            ),
+        }
+    }
+
     fn join(self) -> Result<StageOutcome, StageFailure> {
         match self {
             Self::Refused { message } => Err(StageFailure::Refused(message)),
-            Self::Running { handle, _stack } => match handle.join() {
+            Self::Running(handle) => match handle.join() {
                 Ok(outcome) => Ok(outcome),
                 Err(panic) => std::panic::resume_unwind(panic),
             },
@@ -588,10 +584,6 @@ pub(crate) struct CapturedBytes {
 use crate::window::Counts as Omitted;
 
 impl CapturedBytes {
-    pub(crate) fn held(&self) -> u64 {
-        self.prefix.len() as u64
-    }
-
     fn require_complete(&self) -> Result<(), FatalError> {
         match self.omitted.bytes {
             0 => Ok(()),
@@ -635,27 +627,18 @@ struct StderrCapture {
 
 #[derive(Debug)]
 enum Hold {
-    Shown {
-        max_lines: usize,
-        max_bytes: usize,
-    },
-    Bytes {
-        maximum: usize,
-        charge: dekopon_process::RetainedBytes,
-    },
+    Shown { max_lines: usize, max_bytes: usize },
+    Bytes { maximum: usize },
 }
 
 impl StderrCapture {
     fn new(limits: &Limits, budget: &Budget, destination: Destination) -> Self {
-        let shown = Hold::Shown {
-            max_lines: limits.max_output_lines,
-            max_bytes: limits.max_output_bytes,
-        };
         let hold = match budget.capture_limit() {
-            Some(maximum) => budget
-                .charge_value_bytes(0)
-                .map_or(shown, |charge| Hold::Bytes { maximum, charge }),
-            None => shown,
+            Some(maximum) => Hold::Bytes { maximum },
+            None => Hold::Shown {
+                max_lines: limits.max_output_lines,
+                max_bytes: limits.max_output_bytes,
+            },
         };
         Self {
             destination,
@@ -673,17 +656,13 @@ impl StderrCapture {
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        if let Hold::Bytes { maximum, charge } = &mut self.hold {
+        if let Hold::Bytes { maximum } = &self.hold {
             let room = maximum.saturating_sub(self.held.len());
-            let mut take = if self.omitted.bytes == 0 {
+            let take = if self.omitted.bytes == 0 {
                 bytes.len().min(room)
             } else {
                 0
             };
-            if let Err(limit) = charge.grow(take as u64) {
-                tracing::debug!(event = "shell_diagnostics_unheld", error = ?limit);
-                take = 0;
-            }
             let (held, rest) = bytes.split_at(take);
             self.held.extend_from_slice(held);
             self.omitted.push(rest);
@@ -733,30 +712,11 @@ enum FrameKind {
     Prefix,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Frame {
     kind: FrameKind,
     locals: BTreeMap<String, Option<Binding>>,
     positional: Vec<Value>,
-    #[serde(skip)]
-    local_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
-    #[serde(skip)]
-    _positional_charges: Vec<dekopon_process::RetainedBytes>,
-}
-
-impl Frame {
-    fn charge(&mut self, tree: &TreeContext) -> Result<(), LimitExceeded> {
-        for (name, value) in &self.locals {
-            let charge = tree.retain(value.as_ref().map_or(0, Binding::bytes))?;
-            self.local_charges.insert(name.clone(), vec![charge]);
-        }
-        self._positional_charges = self
-            .positional
-            .iter()
-            .map(|value| tree.retain(value_bytes(value)))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -838,8 +798,6 @@ pub(crate) fn execute(
                 .map(|(name, text)| (name, Binding::Scalar(text)))
                 .collect(),
         ),
-        global_charges: BTreeMap::new(),
-        buffer_charges: BTreeMap::new(),
         frames: Vec::new(),
         functions: BTreeMap::new(),
         function_names: BTreeSet::new(),
@@ -848,7 +806,6 @@ pub(crate) fn execute(
         active_buffer: None,
         discard_capture_depth: None,
         diagnostics_depth: None,
-        expansion_charges: Vec::new(),
         options: ShellOptions::default(),
         testing_status: 0,
         loop_depth: 0,
@@ -858,7 +815,6 @@ pub(crate) fn execute(
         stdout: None,
         reader_gone: false,
         stdout_redirected: false,
-        shared_charges: Vec::new(),
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status: ExitCode::SUCCESS,
@@ -976,8 +932,6 @@ fn evaluate_job(
         limits,
         output,
         globals,
-        global_charges: BTreeMap::new(),
-        buffer_charges: BTreeMap::new(),
         frames,
         functions: scope.functions,
         function_names,
@@ -986,7 +940,6 @@ fn evaluate_job(
         active_buffer: None,
         discard_capture_depth: None,
         diagnostics_depth: None,
-        expansion_charges: Vec::new(),
         options,
         testing_status: 0,
         loop_depth: 0,
@@ -996,7 +949,6 @@ fn evaluate_job(
         stdout: None,
         reader_gone: false,
         stdout_redirected: false,
-        shared_charges: Vec::new(),
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status,
@@ -1008,18 +960,6 @@ fn evaluate_job(
         stopped_calls: Vec::new(),
     };
     let (mut exit_code, limit) = conclude(&mut evaluator, &execution, |evaluator| {
-        evaluator.adopt()?;
-        match &execution {
-            Execution::Root => {
-                let tree = evaluator.budget.tree();
-                evaluator
-                    .frames
-                    .iter_mut()
-                    .try_for_each(|frame| frame.charge(tree))?;
-            }
-            // The copy was charged when it was made.
-            Execution::Foreground(..) => {}
-        }
         evaluator.execute_statement(&statement)
     });
     let files = evaluator.finished_files().unwrap_or_else(|error| {
@@ -1086,21 +1026,6 @@ fn conclude(
     (exit_code, limit)
 }
 
-#[derive(Debug)]
-struct RetainedText {
-    text: String,
-    retained: Vec<dekopon_process::RetainedBytes>,
-}
-
-impl From<String> for RetainedText {
-    fn from(text: String) -> Self {
-        Self {
-            text,
-            retained: Vec::new(),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum ExpansionOutput {
     Legacy,
@@ -1155,17 +1080,11 @@ enum Protection {
     Checked,
 }
 
-enum SpanContent {
+enum ExpansionSpan {
     Text(String, Protection),
     Elements(Vec<Value>, String),
     Boundary(String),
     SplitSpace,
-}
-
-struct ExpansionSpan {
-    content: SpanContent,
-    charge: dekopon_process::RetainedBytes,
-    retained: Vec<dekopon_process::RetainedBytes>,
 }
 
 #[derive(Default)]
@@ -1182,8 +1101,6 @@ struct Evaluator<'a> {
     limits: Limits,
     output: OutputBuffer,
     globals: Arc<BTreeMap<String, Binding>>,
-    global_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
-    buffer_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     frames: Vec<Frame>,
     functions: BTreeMap<String, Arc<Program>>,
     function_names: BTreeSet<String>,
@@ -1192,13 +1109,11 @@ struct Evaluator<'a> {
     active_buffer: Option<(String, usize)>,
     discard_capture_depth: Option<usize>,
     diagnostics_depth: Option<usize>,
-    expansion_charges: Vec<dekopon_process::RetainedBytes>,
     script_stdin: bool,
     stdin: Vec<PipeReader<StageObservation>>,
     stdout: Option<PipeWriter<StageObservation>>,
     reader_gone: bool,
     stdout_redirected: bool,
-    shared_charges: Vec<dekopon_process::RetainedBytes>,
     options: ShellOptions,
     testing_status: u32,
     loop_depth: u32,
@@ -1242,9 +1157,6 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
         FatalError::Limit(LimitExceeded::CapabilityCalls { maximum }) => {
             format!("dekopon-shell: the turn's capability-call budget of {maximum} is spent")
         }
-        FatalError::Limit(LimitExceeded::ValueBytes { maximum }) => format!(
-            "dekopon-shell: script tried to hold more than {maximum} bytes of values in variables, buffers, and substitutions"
-        ),
         FatalError::Limit(LimitExceeded::ShellThreads { maximum }) => format!(
             "dekopon-shell: all {maximum} shell threads this process allows are busy; run fewer pipeline stages or provider calls at once, or retry later"
         ),
@@ -1351,20 +1263,13 @@ impl<'a> Evaluator<'a> {
         self.binding(name).and_then(|binding| binding.element(0))
     }
 
-    fn assign(&mut self, name: &str, value: RetainedText) -> Result<(), LimitExceeded> {
-        let RetainedText { text, mut retained } = value;
-        self.with_binding(name, |budget, slot, charges| match slot {
-            Some(Binding::Indexed(array)) => {
-                retained.clear();
-                array.put(budget, charges, 0, text, false)
+    fn assign(&mut self, name: &str, text: String) -> Result<(), LimitExceeded> {
+        self.with_binding(name, |budget, slot| {
+            match slot {
+                Some(Binding::Indexed(array)) => array.put(budget, 0, text, false)?,
+                Some(Binding::Scalar(_)) | None => *slot = Some(Binding::Scalar(text)),
             }
-            Some(Binding::Scalar(_)) | None => {
-                charges.clear();
-                retain_bytes(budget, text_bytes(&text), &mut retained)?;
-                *slot = Some(Binding::Scalar(text));
-                *charges = retained;
-                Ok(())
-            }
+            Ok(())
         })
     }
 
@@ -1388,31 +1293,19 @@ impl<'a> Evaluator<'a> {
     fn with_binding<E: From<LimitExceeded>>(
         &mut self,
         name: &str,
-        change: impl FnOnce(
-            &mut Budget,
-            &mut Option<Binding>,
-            &mut Vec<dekopon_process::RetainedBytes>,
-        ) -> Result<(), E>,
+        change: impl FnOnce(&mut Budget, &mut Option<Binding>) -> Result<(), E>,
     ) -> Result<(), E> {
         let budget = &mut self.budget;
-        let local = self.frames.iter_mut().rev().find_map(|frame| {
-            let Frame {
-                locals,
-                local_charges,
-                ..
-            } = frame;
-            locals
-                .get_mut(name)
-                .map(|slot| (slot, local_charges.entry(name.to_owned()).or_default()))
-        });
-        if let Some((slot, charges)) = local {
-            return change(budget, slot, charges);
+        let frames = self.frames.iter_mut().rev();
+        let local = frames
+            .map(|frame| &mut frame.locals)
+            .find_map(|locals| locals.get_mut(name));
+        if let Some(slot) = local {
+            return change(budget, slot);
         }
-        self.unshare_globals()?;
         let globals = Arc::make_mut(&mut self.globals);
         let mut slot = globals.remove(name);
-        let charges = self.global_charges.entry(name.to_owned()).or_default();
-        let changed = change(&mut self.budget, &mut slot, charges);
+        let changed = change(budget, &mut slot);
         if let Some(binding) = slot {
             globals.insert(name.to_owned(), binding);
         }
@@ -1435,69 +1328,27 @@ impl<'a> Evaluator<'a> {
         let appends = assignment.append && self.declared(&assignment.name);
         let value = self.expanded_assignment(word)?;
         let value = match self.lookup(&assignment.name) {
-            Some(current) if appends => prefix_append(&self.budget, current, value)?,
+            Some(current) if appends => [current, &value].concat(),
             Some(_) | None => value,
         };
         Ok(self.assign_prefix(&assignment.name, value, restore)?)
     }
 
-    fn append(&mut self, name: &str, value: RetainedText) -> Result<(), LimitExceeded> {
-        let RetainedText { text, retained } = value;
-        drop(retained);
-        self.with_binding(name, |budget, slot, charges| {
+    fn append(&mut self, name: &str, text: String) -> Result<(), LimitExceeded> {
+        self.with_binding(name, |budget, slot| {
             match slot {
-                Some(Binding::Indexed(array)) => {
-                    array.put(budget, charges, 0, text, true)?;
-                }
-                Some(Binding::Scalar(current)) => {
-                    grow_charge(budget, charges, text.len() as u64)?;
-                    current.push_str(&text);
-                }
-                None => {
-                    grow_charge(budget, charges, text_bytes(&text))?;
-                    *slot = Some(Binding::Scalar(text));
-                }
+                Some(Binding::Indexed(array)) => array.put(budget, 0, text, true)?,
+                Some(Binding::Scalar(current)) => current.push_str(&text),
+                None => *slot = Some(Binding::Scalar(text)),
             }
             Ok(())
         })
     }
 
-    fn unshare_globals(&mut self) -> Result<(), LimitExceeded> {
-        if Arc::strong_count(&self.globals) > 1 {
-            let copied = self
-                .globals
-                .iter()
-                .map(|(name, binding)| {
-                    let charge = self.budget.charge_value_bytes(binding.bytes())?;
-                    Ok((name.clone(), vec![charge]))
-                })
-                .collect::<Result<BTreeMap<_, _>, LimitExceeded>>()?;
-            // Other holders still read the original map, so its charges last until this pipeline ends.
-            let original = std::mem::replace(&mut self.global_charges, copied);
-            self.shared_charges.extend(original.into_values().flatten());
-        }
-        Arc::make_mut(&mut self.globals);
-        Ok(())
-    }
-
-    fn unshare_buffers(&mut self) -> Result<(), LimitExceeded> {
-        if Arc::strong_count(&self.buffers) > 1 {
-            let bytes = self
-                .buffers
-                .values()
-                .map(|bytes| bytes.prefix.len() as u64)
-                .sum();
-            self.shared_charges
-                .push(self.budget.charge_value_bytes(bytes)?);
-        }
-        Arc::make_mut(&mut self.buffers);
-        Ok(())
-    }
-
     fn assign_prefix(
         &mut self,
         name: &str,
-        value: RetainedText,
+        value: String,
         scope: &mut Option<usize>,
     ) -> Result<(), LimitExceeded> {
         if scope.is_none() {
@@ -1513,13 +1364,13 @@ impl<'a> Evaluator<'a> {
         self.assign(name, value)
     }
 
-    fn declare_local(&mut self, name: &str, value: Option<String>) -> Result<(), LimitExceeded> {
+    fn declare_local(&mut self, name: &str, value: Option<String>) {
         let Some(index) = self
             .frames
             .iter()
             .rposition(|frame| frame.kind == FrameKind::Function)
         else {
-            return Ok(());
+            return;
         };
         let prefix = self
             .frames
@@ -1528,21 +1379,12 @@ impl<'a> Evaluator<'a> {
             .find(|frame| frame.locals.contains_key(name))
             .filter(|frame| frame.kind == FrameKind::Prefix);
         if value.is_none() && prefix.is_none() && self.frames[index].locals.contains_key(name) {
-            return Ok(());
+            return;
         }
-        let value = value.map(Binding::Scalar);
-        let borrowed = value
-            .as_ref()
-            .or_else(|| prefix.and_then(|frame| frame.locals.get(name).and_then(Option::as_ref)));
-        let charge = self
-            .budget
-            .charge_value_bytes(borrowed.map_or(0, Binding::bytes))?;
-        let value =
-            value.or_else(|| prefix.and_then(|frame| frame.locals.get(name).cloned().flatten()));
-        let frame = &mut self.frames[index];
-        frame.locals.insert(name.to_owned(), value);
-        frame.local_charges.insert(name.to_owned(), vec![charge]);
-        Ok(())
+        let value = value
+            .map(Binding::Scalar)
+            .or_else(|| prefix.and_then(|frame| frame.locals.get(name).cloned().flatten()));
+        self.frames[index].locals.insert(name.to_owned(), value);
     }
 
     fn positional(&self) -> &[Value] {
@@ -1559,10 +1401,7 @@ impl<'a> Evaluator<'a> {
     )]
     fn execute_program(&mut self, program: &Program) -> Result<Flow, FatalError> {
         for statement in &program.statements {
-            let parent = std::mem::take(&mut self.expansion_charges);
-            let result = self.execute_statement(statement);
-            self.expansion_charges = parent;
-            match result? {
+            match self.execute_statement(statement)? {
                 Flow::Normal => {}
                 other => return Ok(other),
             }
@@ -1628,11 +1467,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn execute_case(&mut self, statement: &CaseStatement) -> Result<Flow, FatalError> {
-        let (subject, _subject_charge) = match self
-            .expand_preserved_fields(&statement.subject.parts, ExpansionOutput::Unsplit)
-            .and_then(|expanded| Ok(self.joined(expanded)?))
-        {
-            Ok(joined) => joined,
+        let subject = match self.expand_quoted(&statement.subject.parts) {
+            Ok(subject) => subject,
             Err(failure) => {
                 let status = self.absorb(failure)?;
                 self.last_status = status;
@@ -1643,11 +1479,9 @@ impl<'a> Evaluator<'a> {
         for clause in &statement.clauses {
             for pattern in &clause.patterns {
                 self.budget.charge_step()?;
-                let mark = self.expansion_charges.len();
                 let matched = self
                     .expand_case_pattern(pattern)
                     .and_then(|expanded| case_pattern::matches(&expanded, &subject, &self.budget));
-                self.expansion_charges.truncate(mark);
                 let matched = match matched {
                     Ok(matched) => matched,
                     Err(failure) => {
@@ -1688,7 +1522,7 @@ impl<'a> Evaluator<'a> {
         let mut body_status = ExitCode::SUCCESS;
         for item in items {
             self.budget.charge_step()?;
-            self.assign(&statement.variable, item.into())?;
+            self.assign(&statement.variable, item)?;
             let flow = self.execute_program(&statement.body)?;
             body_status = self.last_status;
             match flow {
@@ -1839,7 +1673,6 @@ impl<'a> Evaluator<'a> {
         };
         let mut text = String::new();
         let mut protected = Vec::new();
-        let mut retained = self.budget.charge_value_bytes(0)?;
         let mut escaped = false;
         let mut terminated = false;
         loop {
@@ -1849,8 +1682,7 @@ impl<'a> Evaluator<'a> {
                 None => None,
             };
             let Some(line) = line else { break };
-            let (bytes, _charges) = line.into_parts();
-            let line = std::str::from_utf8(&bytes).map_err(|_not_utf8| {
+            let line = std::str::from_utf8(&line).map_err(|_not_utf8| {
                 CommandFailure::failed("read: input is not valid UTF-8 text")
             })?;
             for character in line.chars() {
@@ -1859,9 +1691,6 @@ impl<'a> Evaluator<'a> {
                     if character == '\n' {
                         continue;
                     }
-                    retained.grow(
-                        (size_of::<std::ops::Range<usize>>() + character.len_utf8()) as u64,
-                    )?;
                     protected.push(text.len()..text.len() + character.len_utf8());
                     text.push(character);
                 } else if !raw && character == '\\' {
@@ -1869,7 +1698,6 @@ impl<'a> Evaluator<'a> {
                 } else if character == '\n' {
                     terminated = true;
                 } else {
-                    retained.grow(character.len_utf8() as u64)?;
                     text.push(character);
                 }
             }
@@ -1878,18 +1706,12 @@ impl<'a> Evaluator<'a> {
             }
         }
         if names.is_empty() {
-            self.assign("REPLY", text.into())?;
+            self.assign("REPLY", text)?;
         } else {
-            let ifs = self.ifs()?;
+            let ifs = self.ifs();
             let fields = ifs.read_fields(&text, &protected, names.len(), &mut self.budget)?;
             for (index, name) in names.iter().enumerate() {
-                let field = fields.get(&text, index)?;
-                let charge = self.budget.charge_value_bytes(field.len() as u64)?;
-                let value = RetainedText {
-                    text: field.to_owned(),
-                    retained: vec![charge],
-                };
-                self.assign(name, value)?;
+                self.assign(name, fields.get(&text, index)?.to_owned())?;
             }
         }
         Ok(CommandResult::status(if terminated {
@@ -1970,15 +1792,9 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn record_pipe_statuses(&mut self, stages: Vec<ExitCode>) -> Result<(), LimitExceeded> {
-        self.unshare_globals()?;
+    fn record_pipe_statuses(&mut self, stages: Vec<ExitCode>) {
         let binding = Binding::Indexed(stages.into_iter().map(|stage| stage.to_string()).collect());
-        self.global_charges.remove("PIPESTATUS");
-        let charge = self.budget.charge_value_bytes(binding.bytes())?;
         Arc::make_mut(&mut self.globals).insert("PIPESTATUS".to_owned(), binding);
-        self.global_charges
-            .insert("PIPESTATUS".to_owned(), vec![charge]);
-        Ok(())
     }
 
     fn looping(
@@ -2100,7 +1916,6 @@ impl<'a> Evaluator<'a> {
             let outcomes = self.join_stages(running);
             (outcomes, diagnostics, executed, last_trace)
         });
-        self.shared_charges.clear();
         if let Some(before) = written_before {
             self.protect_last_writes(before);
         }
@@ -2164,7 +1979,7 @@ impl<'a> Evaluator<'a> {
         {
             status = *failed;
         }
-        self.record_pipe_statuses(stages)?;
+        self.record_pipe_statuses(stages);
         if pipeline.negated {
             status = invert(status);
         }
@@ -2185,12 +2000,12 @@ impl<'a> Evaluator<'a> {
     fn land_stage(
         &mut self,
         forwarded: Vec<crate::job::Waited>,
-        files: Result<Files, LimitExceeded>,
+        files: Files,
         pending: Option<&FatalError>,
     ) -> Result<(), FatalError> {
         // A command's own writes land on top of the files of the jobs it waited for.
         self.collect_waited(forwarded, pending)?;
-        self.keep_files(files?, None)?;
+        self.keep_files(files, None);
         Ok(())
     }
 
@@ -2219,21 +2034,7 @@ impl<'a> Evaluator<'a> {
             meter,
             permit,
         } = setup;
-        let refused = |reason: &dyn std::fmt::Display| Stage::Refused {
-            message: format!("dekopon-shell: pipeline stage {}: {reason}", position.index),
-        };
-        let stack = match self.budget.charge_value_bytes(STAGE_STACK_BYTES as u64) {
-            Ok(stack) => stack,
-            Err(_limit) => {
-                return refused(&format_args!(
-                    "cannot reserve {STAGE_STACK_BYTES} bytes of stack within the retained-value budget"
-                ));
-            }
-        };
-        let mut stage = match self.snapshot(writer) {
-            Ok(stage) => stage,
-            Err(limit) => return refused(&format_args!("{limit:?}")),
-        };
+        let mut stage = self.snapshot(writer);
         stage.script_stdin =
             matches!(input, StageInput::Inherited) && self.provider_reads_script_stdin();
         let enclosing = match input {
@@ -2296,9 +2097,8 @@ impl<'a> Evaluator<'a> {
                     }
                 });
                 stage.jobs.written.drop_files_of_jobs();
-                let tree = stage.budget.tree().clone();
                 StageOutcome {
-                    files: stage.take_written(&tree),
+                    files: stage.take_written(),
                     forwarded: stage.jobs.forwarded.unwrap_or_default(),
                     targets,
                     status,
@@ -2309,11 +2109,8 @@ impl<'a> Evaluator<'a> {
             })
         });
         match spawned {
-            Ok(handle) => Stage::Running {
-                handle,
-                _stack: stack,
-            },
-            Err(error) => refused(&error),
+            Ok(handle) => Stage::Running(handle),
+            Err(error) => Stage::unstarted(position.index, &error),
         }
     }
 
@@ -2321,27 +2118,8 @@ impl<'a> Evaluator<'a> {
         self.script_stdin && self.stdin.len() == 1
     }
 
-    fn copy_frames(&self) -> Result<Vec<Frame>, LimitExceeded> {
-        self.frames
-            .iter()
-            .map(|frame| {
-                let mut copy = Frame {
-                    kind: frame.kind,
-                    locals: frame.locals.clone(),
-                    positional: frame.positional.clone(),
-                    ..Frame::default()
-                };
-                copy.charge(self.budget.tree()).map(|()| copy)
-            })
-            .collect()
-    }
-
-    fn snapshot(
-        &mut self,
-        writer: PipeWriter<StageObservation>,
-    ) -> Result<Evaluator<'a>, LimitExceeded> {
-        let frames = self.copy_frames()?;
-        Ok(Evaluator {
+    fn snapshot(&mut self, writer: PipeWriter<StageObservation>) -> Evaluator<'a> {
+        Evaluator {
             script: Arc::clone(&self.script),
             invoker: self.invoker,
             budget: self.budget.fork(),
@@ -2349,9 +2127,7 @@ impl<'a> Evaluator<'a> {
             limits: self.limits,
             output: OutputBuffer::new(&self.limits),
             globals: Arc::clone(&self.globals),
-            global_charges: BTreeMap::new(),
-            buffer_charges: BTreeMap::new(),
-            frames,
+            frames: self.frames.clone(),
             functions: self.functions.clone(),
             function_names: self.function_names.clone(),
             buffers: Arc::clone(&self.buffers),
@@ -2359,7 +2135,6 @@ impl<'a> Evaluator<'a> {
             active_buffer: None,
             discard_capture_depth: None,
             diagnostics_depth: None,
-            expansion_charges: Vec::new(),
             options: self.options,
             testing_status: self.testing_status,
             loop_depth: 0,
@@ -2369,7 +2144,6 @@ impl<'a> Evaluator<'a> {
             stdout: Some(writer),
             reader_gone: false,
             stdout_redirected: false,
-            shared_charges: Vec::new(),
             stderr_capture: vec![self.capture_stderr(&Sink::Diagnostics)],
             counters: telemetry::ScriptCounters::default(),
             last_status: self.last_status,
@@ -2389,33 +2163,21 @@ impl<'a> Evaluator<'a> {
                 ..Default::default()
             },
             stopped_calls: Vec::new(),
-        })
+        }
     }
 
-    fn adopt(&mut self) -> Result<(), LimitExceeded> {
-        for (name, binding) in self.globals.iter() {
-            let charge = self.budget.charge_value_bytes(binding.bytes())?;
-            self.global_charges.insert(name.clone(), vec![charge]);
-        }
-        for (name, bytes) in self.buffers.iter() {
-            let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
-            self.buffer_charges.insert(name.clone(), vec![charge]);
-        }
-        Ok(())
-    }
-
-    fn scope(&self) -> Result<JobScope, LimitExceeded> {
-        Ok(JobScope {
+    fn scope(&self) -> JobScope {
+        JobScope {
             functions: self.functions.clone(),
             variables: Variables {
                 globals: Arc::clone(&self.globals),
                 buffers: Arc::clone(&self.buffers),
                 function_names: self.function_names.clone(),
-                frames: self.copy_frames()?,
+                frames: self.frames.clone(),
                 options: self.options,
                 last_status: self.last_status,
             },
-        })
+        }
     }
 
     fn seed(
@@ -2427,7 +2189,7 @@ impl<'a> Evaluator<'a> {
         let JobScope {
             functions,
             variables,
-        } = self.scope()?;
+        } = self.scope();
         let definitions = &self.script.definitions;
         let functions = functions
             .into_iter()
@@ -2515,7 +2277,7 @@ impl<'a> Evaluator<'a> {
         let job = JobCopy {
             script: Arc::clone(&self.script),
             statement: Arc::clone(&background.statement),
-            scope: self.scope()?,
+            scope: self.scope(),
         };
         let started = std::time::Instant::now();
         let (ran, limit) = evaluate_job(
@@ -2540,8 +2302,7 @@ impl<'a> Evaluator<'a> {
                     LimitExceeded::Steps { .. }
                     | LimitExceeded::CapabilityCalls { .. }
                     | LimitExceeded::RecursionDepth { .. }
-                    | LimitExceeded::ShellThreads { .. }
-                    | LimitExceeded::ValueBytes { .. },
+                    | LimitExceeded::ShellThreads { .. },
                 ) => JobOutcome::Failed,
             },
             output: ran
@@ -2679,15 +2440,11 @@ impl<'a> Evaluator<'a> {
         let files = finished
             .into_iter()
             .map(|(name, FinishedFile { written, bytes })| {
-                let file = ReturnedFile {
-                    written,
-                    charge: self.budget.charge_value_bytes(bytes.held())?,
-                    bytes: bytes.into_owned(),
-                };
-                Ok((name, file))
+                let bytes = bytes.into_owned();
+                (name, ReturnedFile { written, bytes })
             })
-            .collect::<Result<Files, LimitExceeded>>()?;
-        self.keep_files(files, Some(id))?;
+            .collect();
+        self.keep_files(files, Some(id));
         Ok(())
     }
 
@@ -2706,30 +2463,21 @@ impl<'a> Evaluator<'a> {
         (!files.is_empty()).then(|| Stored::of(&files)).transpose()
     }
 
-    fn take_written(&mut self, tree: &TreeContext) -> Result<Files, LimitExceeded> {
+    fn take_written(&mut self) -> Files {
         if self.jobs.written.is_empty() {
-            return Ok(Files::new());
+            return Files::new();
         }
-        self.buffer_charges.clear();
-        self.shared_charges.clear();
         let mut buffers = Arc::unwrap_or_clone(std::mem::take(&mut self.buffers));
         std::mem::take(&mut self.jobs.written)
             .into_files()
             .filter_map(|(name, written)| {
                 let bytes = buffers.remove(&name)?;
-                Some(tree.retain(bytes.prefix.len() as u64).map(|charge| {
-                    let file = ReturnedFile {
-                        written,
-                        bytes,
-                        charge,
-                    };
-                    (name, file)
-                }))
+                Some((name, ReturnedFile { written, bytes }))
             })
             .collect()
     }
 
-    fn keep_files(&mut self, files: Files, job: Option<JobId>) -> Result<(), LimitExceeded> {
+    fn keep_files(&mut self, files: Files, job: Option<JobId>) {
         for (name, file) in files {
             let mut written = file.written;
             if let Some(id) = job {
@@ -2752,12 +2500,9 @@ impl<'a> Evaluator<'a> {
             if self.jobs.last_command_outranks_file(&name, job) {
                 continue;
             }
-            self.unshare_buffers()?;
             self.jobs.written.mark(&name, written);
-            self.buffer_charges.insert(name.clone(), vec![file.charge]);
             Arc::make_mut(&mut self.buffers).insert(name, file.bytes);
         }
-        Ok(())
     }
 
     fn copy_stdin(
@@ -2790,16 +2535,13 @@ impl<'a> Evaluator<'a> {
         command: &Command,
         input: StageInput,
     ) -> Result<Executed, FatalError> {
-        let parent = std::mem::take(&mut self.expansion_charges);
-        let result = match command {
+        match command {
             Command::Simple(command) => self.execute_simple_command(command, input),
             Command::Compound {
                 statement,
                 redirects,
             } => self.nested(|this| this.execute_compound_command(statement, redirects, input)),
-        };
-        self.expansion_charges = parent;
-        result
+        }
     }
 
     fn execute_compound_command(
@@ -2815,7 +2557,7 @@ impl<'a> Evaluator<'a> {
                 return self.failed(failure);
             }
         };
-        self.open_buffers(&[&stdout, &stderr])?;
+        self.open_buffers(&[&stdout, &stderr]);
         let capturing = stderr != Sink::Diagnostics;
         if capturing {
             self.stderr_capture.push(self.capture_stderr(&stderr));
@@ -2876,14 +2618,13 @@ impl<'a> Evaluator<'a> {
         let mut result = CommandResult::status(status);
         if stderr == Sink::Value {
             if let Sink::Buffer { name, .. } = &stdout {
-                self.append_buffer(name, diagnostics)?;
+                self.append_buffer(name, diagnostics);
             } else {
                 merge_diagnostics(&mut result, diagnostics);
             }
         } else {
-            self.route_diagnostics(diagnostics, &stderr)?;
+            self.route_diagnostics(diagnostics, &stderr);
         }
-        retain_value(&self.budget, &result.value, &mut result.retained)?;
 
         match stdout {
             Sink::Value => Ok(Executed::Result(result)),
@@ -2908,9 +2649,7 @@ impl<'a> Evaluator<'a> {
                     Some(WordPart::Literal(text)) if text.split_once('=').is_some_and(|(name, _)| is_variable_name(name))
                 );
             let expanded = if assignment {
-                let RetainedText { text, retained } = self.expanded_assignment(word)?;
-                self.expansion_charges.extend(retained);
-                vec![text]
+                vec![self.expanded_assignment(word)?]
             } else {
                 self.expand_word(word)?
             };
@@ -2961,30 +2700,14 @@ impl<'a> Evaluator<'a> {
             substitution_status = self.last_substitution_status;
         }
 
-        let mut here_doc_charges = Vec::new();
-        let start = self.expansion_charges.len();
         let input = match command.here_doc.as_ref().and_then(HereDocument::body) {
             None => input,
-            Some(body) => match self.expand_preserved_fields(&body.parts, ExpansionOutput::Unsplit)
-            {
-                Ok(fields) => {
-                    here_doc_charges = self.expansion_charges.split_off(start);
-                    let text = match self.joined(fields) {
-                        Ok((text, charge)) => {
-                            here_doc_charges.push(charge);
-                            text
-                        }
-                        Err(limit) => {
-                            self.restore_all(restore);
-                            return Err(limit.into());
-                        }
-                    };
-                    StageInput::Piped(PipeReader::from_bytes(
-                        text.into_bytes(),
-                        None,
-                        crate::interp::telemetry::stage_read,
-                    ))
-                }
+            Some(body) => match self.expand_quoted(&body.parts) {
+                Ok(text) => StageInput::Piped(PipeReader::from_bytes(
+                    text.into_bytes(),
+                    None,
+                    crate::interp::telemetry::stage_read,
+                )),
                 Err(failure) => {
                     self.restore_all(restore);
                     return self.failed(failure);
@@ -3000,7 +2723,7 @@ impl<'a> Evaluator<'a> {
             }
         };
 
-        self.open_buffers(&[&stdout, &stderr])?;
+        self.open_buffers(&[&stdout, &stderr]);
         if argv.is_empty() {
             return Ok(Executed::Result(CommandResult::status(substitution_status)));
         }
@@ -3031,7 +2754,6 @@ impl<'a> Evaluator<'a> {
             .map(StderrCapture::finish)
             .unwrap_or_default();
         self.restore_all(restore);
-        drop(here_doc_charges);
         let executed = executed?;
         let Executed::Result(mut result) = executed else {
             self.route_flow_diagnostics(diagnostics, &stdout, &stderr)?;
@@ -3041,7 +2763,7 @@ impl<'a> Evaluator<'a> {
         if stderr == Sink::Value {
             merge_diagnostics(&mut result, diagnostics);
         } else {
-            self.route_diagnostics(diagnostics, &stderr)?;
+            self.route_diagnostics(diagnostics, &stderr);
         }
 
         self.redirect_result(result, &stdout)
@@ -3062,7 +2784,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), LimitExceeded> {
+    fn open_buffers(&mut self, sinks: &[&Sink]) {
         for sink in sinks {
             if let Sink::Buffer { name, append } = sink {
                 let change = match (*append, self.buffers.contains_key(name)) {
@@ -3070,13 +2792,10 @@ impl<'a> Evaluator<'a> {
                     (true, false) => Change::Created,
                     (false, _) => Change::Replaced,
                 };
-                self.unshare_buffers()?;
                 Arc::make_mut(&mut self.buffers).insert(name.clone(), CapturedBytes::default());
                 self.jobs.written.mark_command(name, change);
-                self.buffer_charges.remove(name);
             }
         }
-        Ok(())
     }
 
     fn resolve_redirects(
@@ -3129,34 +2848,30 @@ impl<'a> Evaluator<'a> {
         stderr: &Sink,
     ) -> Result<(), FatalError> {
         if *stderr != Sink::Value || diagnostics.is_empty() {
-            return self.route_diagnostics(diagnostics, stderr);
+            self.route_diagnostics(diagnostics, stderr);
+            return Ok(());
         }
         if *stdout != Sink::Value {
-            return self.route_diagnostics(diagnostics, stdout);
+            self.route_diagnostics(diagnostics, stdout);
+            return Ok(());
         }
         let mut result = CommandResult::status(ExitCode::SUCCESS);
         merge_diagnostics(&mut result, diagnostics);
-        retain_value(&self.budget, &result.value, &mut result.retained)?;
         self.emit(result)?;
         Ok(())
     }
 
-    fn route_diagnostics(
-        &mut self,
-        diagnostics: CapturedBytes,
-        sink: &Sink,
-    ) -> Result<(), FatalError> {
+    fn route_diagnostics(&mut self, diagnostics: CapturedBytes, sink: &Sink) {
         if diagnostics.is_empty() {
-            return Ok(());
+            return;
         }
         match sink {
             Sink::Discard => {}
             Sink::Diagnostics | Sink::Value => {
                 diagnostics.write(&mut self.stderr_capture, &mut self.output);
             }
-            Sink::Buffer { name, .. } => self.append_buffer(name, diagnostics)?,
+            Sink::Buffer { name, .. } => self.append_buffer(name, diagnostics),
         }
-        Ok(())
     }
 
     fn restore_all(&mut self, restore: Option<usize>) {
@@ -3165,7 +2880,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn flush_buffer_diagnostics(&mut self, name: &str) -> Result<(), LimitExceeded> {
+    fn flush_buffer_diagnostics(&mut self, name: &str) {
         for index in 0..self.stderr_capture.len() {
             let capture = &mut self.stderr_capture[index];
             if let Destination::Buffer(target, _) = &capture.destination
@@ -3174,54 +2889,24 @@ impl<'a> Evaluator<'a> {
                 let next =
                     StderrCapture::new(&self.limits, &self.budget, capture.destination.clone());
                 let pending = std::mem::replace(capture, next).finish();
-                self.append_buffer(name, pending)?;
+                self.append_buffer(name, pending);
             }
         }
-        Ok(())
     }
 
-    fn append_buffer(&mut self, name: &str, bytes: CapturedBytes) -> Result<(), LimitExceeded> {
+    fn append_buffer(&mut self, name: &str, bytes: CapturedBytes) {
         if bytes.is_empty() {
-            return Ok(());
+            return;
         }
-        self.unshare_buffers()?;
         let buffer = Arc::make_mut(&mut self.buffers)
             .entry(name.to_owned())
             .or_default();
-        if buffer.omitted.bytes == 0 {
-            let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
-            self.buffer_charges
-                .entry(name.to_owned())
-                .or_default()
-                .push(charge);
-        }
         if buffer.is_empty() {
             *buffer = bytes;
         } else {
             buffer.append(&bytes.prefix, bytes.omitted);
         }
         self.jobs.written.mark_command(name, Change::Appended);
-        Ok(())
-    }
-
-    fn append_charged_buffer_bytes(
-        &mut self,
-        name: &str,
-        bytes: &[u8],
-        charges: Vec<dekopon_process::RetainedBytes>,
-    ) -> Result<(), LimitExceeded> {
-        append_charged_buffer(
-            &self.budget,
-            BufferStorage {
-                buffers: &mut self.buffers,
-                charges: &mut self.buffer_charges,
-                shared_charges: &mut self.shared_charges,
-                written: &mut self.jobs.written,
-            },
-            name,
-            bytes,
-            charges,
-        )
     }
 
     fn run_argv(
@@ -3405,12 +3090,12 @@ impl<'a> Evaluator<'a> {
         let failure_status = parsed.failure_status();
         let ran = match self.text_input(command, operand, input)? {
             TextInput::File(path) => self.run_on_file(command, path, parsed, output),
-            TextInput::Stream(input, charge) => {
+            TextInput::Stream(input) => {
                 use builtins::awk::StageReader;
                 let mut budget = self.budget.fork();
                 let (stdin, mut target) = WriteTarget::split(self);
                 let input = match input {
-                    StageInput::Piped(reader) => StageReader::Ready(reader, charge),
+                    StageInput::Piped(reader) => StageReader::Ready(reader),
                     StageInput::Inherited => StageReader::Inherited(stdin.last_mut()),
                 };
                 parsed.run(input, &mut budget, &mut |bytes| {
@@ -3439,22 +3124,18 @@ impl<'a> Evaluator<'a> {
         input: StageInput,
     ) -> Result<TextInput<'n>, CommandFailure> {
         let Some(name) = name.filter(|name| *name != "-") else {
-            return Ok(TextInput::Stream(input, None));
+            return Ok(TextInput::Stream(input));
         };
         check_buffer_operand(command, name)?;
         if name == DEV_NULL {
-            return Ok(TextInput::Stream(
-                StageInput::Piped(PipeReader::default()),
-                None,
-            ));
+            return Ok(TextInput::Stream(StageInput::Piped(PipeReader::default())));
         }
         let Some(bytes) = self.buffers.get(name) else {
             return Ok(TextInput::File(name));
         };
         bytes.require_complete().map_err(CommandFailure::Fatal)?;
-        let charge = self.budget.charge_value_bytes(bytes.prefix.len() as u64)?;
         let reader = PipeReader::from_bytes(bytes.prefix.clone(), None, telemetry::stage_read);
-        Ok(TextInput::Stream(StageInput::Piped(reader), Some(charge)))
+        Ok(TextInput::Stream(StageInput::Piped(reader)))
     }
 
     fn failed(&mut self, failure: CommandFailure) -> Result<Executed, FatalError> {
@@ -3472,26 +3153,12 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn append_named_buffer(
-        &mut self,
-        source: &str,
-        destination: &str,
-    ) -> Result<(), LimitExceeded> {
-        self.unshare_buffers()?;
+    fn append_named_buffer(&mut self, source: &str, destination: &str) {
         let length = self
             .buffers
             .get(source)
             .map_or(0, |buffer| buffer.prefix.len());
         let buffers = Arc::make_mut(&mut self.buffers);
-        let save = buffers
-            .get(destination)
-            .is_none_or(|target| target.omitted.bytes == 0);
-        if save {
-            self.buffer_charges
-                .entry(destination.to_owned())
-                .or_default()
-                .push(self.budget.charge_value_bytes(length as u64)?);
-        }
         if source == destination {
             if let Some(bytes) = buffers.get_mut(source) {
                 if bytes.omitted.bytes == 0 {
@@ -3514,7 +3181,6 @@ impl<'a> Evaluator<'a> {
                 .written
                 .mark_command(destination, Change::Appended);
         }
-        Ok(())
     }
 
     fn run_simple_builtin(
@@ -3845,9 +3511,9 @@ impl<'a> Evaluator<'a> {
                 for argument in arguments {
                     match argument.split_once('=') {
                         Some((name, text)) => {
-                            self.declare_local(name, Some(text.to_owned()))?;
+                            self.declare_local(name, Some(text.to_owned()));
                         }
-                        None => self.declare_local(argument, None)?,
+                        None => self.declare_local(argument, None),
                     }
                 }
                 Executed::Result(CommandResult::status(ExitCode::SUCCESS))
@@ -3872,7 +3538,6 @@ impl<'a> Evaluator<'a> {
                     Executed::Result(CommandResult::status(ExitCode::FAILURE))
                 } else {
                     frame.positional.drain(..count);
-                    frame._positional_charges.drain(..count);
                     Executed::Result(CommandResult::status(ExitCode::SUCCESS))
                 }
             }
@@ -3904,16 +3569,10 @@ impl<'a> Evaluator<'a> {
                 .iter()
                 .map(|argument| Value::String(argument.clone()))
                 .collect::<Vec<_>>();
-            let positional_charges = positional
-                .iter()
-                .map(|argument| this.budget.charge_value_bytes(value_bytes(argument)))
-                .collect::<Result<Vec<_>, _>>()?;
             this.frames.push(Frame {
                 kind: FrameKind::Function,
                 locals: BTreeMap::new(),
                 positional,
-                local_charges: BTreeMap::new(),
-                _positional_charges: positional_charges,
             });
             let piped = match input {
                 StageInput::Piped(reader) => {
@@ -3947,7 +3606,6 @@ impl<'a> Evaluator<'a> {
         let flow = flow?;
 
         let mut result = CommandResult::status(self.last_status);
-        retain_value(&self.budget, &result.value, &mut result.retained)?;
         Ok(match flow? {
             Flow::Return(status) => {
                 result.status = status;
@@ -3964,7 +3622,6 @@ impl<'a> Evaluator<'a> {
         input: StageInput,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
-        let _template_charges = std::mem::take(&mut self.expansion_charges);
         let template = match xargs::parse(arguments) {
             Ok(template) => template,
             Err(failure) => {
@@ -3977,7 +3634,6 @@ impl<'a> Evaluator<'a> {
         };
         let mut status = ExitCode::SUCCESS;
         let mut pieces = template.pieces();
-        let mut open_charge = self.budget.charge_value_bytes(0)?;
         let mut calls_on_line = 0_usize;
         loop {
             let line = match piped.as_mut().or_else(|| self.stdin.last_mut()) {
@@ -3985,13 +3641,13 @@ impl<'a> Evaluator<'a> {
                 None => None,
             };
             let ended = line.is_none();
-            let (bytes, _charges) = match line {
+            let bytes = match line {
                 Some(line) => {
                     self.budget.charge_step()?;
                     calls_on_line = 0;
-                    line.into_parts()
+                    line
                 }
-                None => (b"\n".to_vec(), Vec::new()),
+                None => b"\n".to_vec(),
             };
             let Ok(text) = String::from_utf8(bytes) else {
                 status = self.absorb(CommandFailure::failed(
@@ -4013,13 +3669,6 @@ impl<'a> Evaluator<'a> {
                     self.budget.charge_step()?;
                 }
                 calls_on_line += 1;
-                let Some(bytes) = template.expanded_bytes(&piece) else {
-                    let status = self.absorb(CommandFailure::failed(
-                        "xargs: expanded arguments exceed the retained budget",
-                    ))?;
-                    return Ok(Executed::Result(CommandResult::status(status)));
-                };
-                let _argv_charge = self.budget.charge_value_bytes(bytes)?;
                 let mut invocation = template
                     .expand(piece)
                     .into_iter()
@@ -4046,53 +3695,18 @@ impl<'a> Evaluator<'a> {
             if ended {
                 break;
             }
-            open_charge.shrink(open_charge.bytes());
-            open_charge.grow(pieces.open_bytes())?;
         }
         Ok(Executed::Result(CommandResult::status(status)))
     }
 
-    fn expanded_assignment(&mut self, word: &Word) -> Result<RetainedText, CommandFailure> {
-        if let [WordPart::CommandSubstitution(program)] = word.parts.as_slice() {
-            return self.run_substitution(program);
-        }
-        let start = self.expansion_charges.len();
-        let text = match word.parts.as_slice() {
+    fn expanded_assignment(&mut self, word: &Word) -> Result<String, CommandFailure> {
+        match word.parts.as_slice() {
+            [WordPart::CommandSubstitution(program)] => self.run_substitution(program),
             [WordPart::Parameter(parameter)] => {
                 let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
-                self.assigned_text(value, start)?
+                Ok(assigned_text(value))
             }
-            _ => {
-                let expanded =
-                    self.expand_preserved_fields(&word.parts, ExpansionOutput::Unsplit)?;
-                let (text, charge) = self.joined(expanded)?;
-                self.expansion_charges.push(charge);
-                text
-            }
-        };
-        Ok(RetainedText {
-            text,
-            retained: self.expansion_charges.split_off(start),
-        })
-    }
-
-    fn assigned_text(&mut self, value: Value, mark: usize) -> Result<String, LimitExceeded> {
-        let charge = self.charge_uncovered(&value, mark)?;
-        self.expansion_charges.push(charge);
-        match value {
-            Value::String(text) => Ok(text),
-            value @ (Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::Array(_)
-            | Value::Object(_)) => {
-                let bytes = quoted_bytes(&value, self.budget.max_value_bytes())?;
-                self.expansion_charges
-                    .push(self.budget.charge_value_bytes(bytes)?);
-                let mut text = String::with_capacity(usize::try_from(bytes).unwrap_or_default());
-                push_quoted(&mut text, &value);
-                Ok(text)
-            }
+            _ => self.expand_quoted(&word.parts),
         }
     }
 
@@ -4104,42 +3718,10 @@ impl<'a> Evaluator<'a> {
         match word.parts.as_slice() {
             [WordPart::Parameter(parameter)] => self.parameter_value_with(parameter, output),
             [WordPart::CommandSubstitution(program)] => {
-                let RetainedText { text, retained } = self.run_substitution(program)?;
-                self.expansion_charges.extend(retained);
-                Ok(Value::String(text))
+                Ok(Value::String(self.run_substitution(program)?))
             }
-            _ => {
-                let mark = self.expansion_charges.len();
-                let fields = self.expand_word_with(word, output)?;
-                Ok(Value::String(self.join_expanded(mark, fields)?))
-            }
+            _ => Ok(Value::String(joined(self.expand_word_with(word, output)?))),
         }
-    }
-
-    fn charge_uncovered(
-        &self,
-        value: &Value,
-        mark: usize,
-    ) -> Result<dekopon_process::RetainedBytes, LimitExceeded> {
-        let covered = self.expansion_charges[mark..]
-            .iter()
-            .map(dekopon_process::RetainedBytes::bytes)
-            .sum::<u64>();
-        self.budget
-            .charge_value_bytes(value_bytes(value).saturating_sub(covered))
-    }
-
-    fn join_expanded(&mut self, mark: usize, fields: Vec<String>) -> Result<String, LimitExceeded> {
-        if fields.len() <= 1 {
-            return Ok(fields.into_iter().next().unwrap_or_default());
-        }
-        let bytes =
-            fields.iter().map(|field| field.len() as u64).sum::<u64>() + (fields.len() - 1) as u64;
-        let charge = self.budget.charge_value_bytes(bytes)?;
-        let joined = fields.join(" ");
-        self.expansion_charges.truncate(mark);
-        self.expansion_charges.push(charge);
-        Ok(joined)
     }
 
     fn expand_word(&mut self, word: &Word) -> Result<Vec<String>, CommandFailure> {
@@ -4158,9 +3740,7 @@ impl<'a> Evaluator<'a> {
             ExpansionOutput::Fields | ExpansionOutput::Value => {
                 let mut spans = Vec::new();
                 for part in &word.parts {
-                    let mark = self.expansion_charges.len();
                     self.collect_field_part(part, &mut spans, output, FieldContext::Fields)?;
-                    self.expansion_charges.truncate(mark);
                 }
                 let resplit = word.parts.iter().any(|part| match part {
                     WordPart::Parameter(_)
@@ -4182,9 +3762,7 @@ impl<'a> Evaluator<'a> {
                 });
                 if resplit {
                     for span in &mut spans {
-                        if let SpanContent::Text(_, protection @ Protection::Quoted) =
-                            &mut span.content
-                        {
+                        if let ExpansionSpan::Text(_, protection @ Protection::Quoted) = span {
                             *protection = Protection::Checked;
                         }
                     }
@@ -4203,83 +3781,58 @@ impl<'a> Evaluator<'a> {
         word: &Word,
         output: PreservedExpansion,
     ) -> Result<Vec<String>, CommandFailure> {
-        let maximum = self.budget.max_value_bytes();
-        let mut charge = self.budget.charge_value_bytes(0)?;
-        let mut moved_charges = Vec::new();
         let mut fields = Vec::new();
         let mut separated = Boundary::Start;
         for part in &word.parts {
             match part {
                 WordPart::Literal(text) | WordPart::SingleQuoted(text) => {
-                    append_field_charged(&mut fields, &mut separated, &mut charge, text)?;
+                    append_field(&mut fields, &mut separated, text);
                 }
                 WordPart::Asset(number) => {
                     let text = number.to_string();
-                    append_field_charged(&mut fields, &mut separated, &mut charge, &text)?;
+                    append_field(&mut fields, &mut separated, &text);
                 }
                 WordPart::Arithmetic(expression) => {
                     let text = render_number(self.evaluate_arithmetic(expression)?);
-                    append_field_charged(&mut fields, &mut separated, &mut charge, &text)?;
+                    append_field(&mut fields, &mut separated, &text);
                 }
                 WordPart::DoubleQuoted(parts) => {
-                    let (expanded, mut moved) = self.expand_quoted_fields(parts)?;
-                    let mut expanded = expanded.into_iter();
+                    let mut expanded = self
+                        .expand_preserved_fields(parts, ExpansionOutput::Unsplit)?
+                        .into_iter();
                     if let Some(first) = expanded.next() {
-                        append_field_charged(&mut fields, &mut separated, &mut charge, &first)?;
-                        moved.shrink(moved.bytes().min(first.len() as u64));
+                        append_field(&mut fields, &mut separated, &first);
                     }
                     fields.extend(expanded);
-                    moved_charges.push(moved);
                 }
                 WordPart::Parameter(parameter) => {
                     let output = match output {
                         PreservedExpansion::Legacy => ExpansionOutput::Legacy,
                         PreservedExpansion::Unsplit => ExpansionOutput::Unsplit,
                     };
-                    let mark = self.expansion_charges.len();
                     let value = self.parameter_value_with(parameter, output)?;
-                    append_unsplit_value(
-                        &mut fields,
-                        &mut separated,
-                        &mut charge,
-                        &value,
-                        maximum,
-                    )?;
-                    self.expansion_charges.truncate(mark);
+                    append_unsplit_value(&mut fields, &mut separated, &value);
                 }
                 WordPart::CommandSubstitution(program) => {
                     let captured = self.run_substitution(program)?;
-                    if captured.text.is_empty() {
+                    if captured.is_empty() {
                         continue;
                     }
                     match output {
                         PreservedExpansion::Legacy => {
-                            let mut lines = captured.text.split('\n');
+                            let mut lines = captured.split('\n');
                             if let Some(first) = lines.next() {
-                                append_field_charged(
-                                    &mut fields,
-                                    &mut separated,
-                                    &mut charge,
-                                    first,
-                                )?;
+                                append_field(&mut fields, &mut separated, first);
                             }
-                            for line in lines {
-                                charge.grow(line.len() as u64 + size_of::<String>() as u64)?;
-                                fields.push(line.to_owned());
-                            }
+                            fields.extend(lines.map(str::to_owned));
                         }
-                        PreservedExpansion::Unsplit => append_field_charged(
-                            &mut fields,
-                            &mut separated,
-                            &mut charge,
-                            &captured.text,
-                        )?,
+                        PreservedExpansion::Unsplit => {
+                            append_field(&mut fields, &mut separated, &captured);
+                        }
                     }
                 }
             }
         }
-        self.expansion_charges.push(charge);
-        self.expansion_charges.extend(moved_charges);
         Ok(fields)
     }
 
@@ -4290,66 +3843,30 @@ impl<'a> Evaluator<'a> {
         protection: Protection,
     ) -> Result<(), CommandFailure> {
         self.budget.charge_step()?;
-        let charge = self
-            .budget
-            .charge_value_bytes((text.len() + size_of::<ExpansionSpan>()) as u64)?;
-        spans.push(ExpansionSpan {
-            content: SpanContent::Text(text.to_owned(), protection),
-            charge,
-            retained: Vec::new(),
-        });
-        Ok(())
-    }
-
-    fn record_capture(
-        &mut self,
-        spans: &mut Vec<ExpansionSpan>,
-        captured: RetainedText,
-        protection: Protection,
-    ) -> Result<(), CommandFailure> {
-        let RetainedText { text, retained } = captured;
-        let held = retained
-            .iter()
-            .map(dekopon_process::RetainedBytes::bytes)
-            .sum::<u64>();
-        let charge = self.budget.charge_value_bytes(
-            size_of::<ExpansionSpan>() as u64 + (text.len() as u64).saturating_sub(held),
-        )?;
-        spans.push(ExpansionSpan {
-            content: SpanContent::Text(text, protection),
-            charge,
-            retained,
-        });
+        spans.push(ExpansionSpan::Text(text.to_owned(), protection));
         Ok(())
     }
 
     fn expand_case_pattern(&mut self, word: &Word) -> Result<Vec<PatternChar>, CommandFailure> {
         let mut spans = Vec::new();
         for part in &word.parts {
-            let mark = self.expansion_charges.len();
             self.collect_field_part(
                 part,
                 &mut spans,
                 ExpansionOutput::Unsplit,
                 FieldContext::CasePattern,
             )?;
-            self.expansion_charges.truncate(mark);
         }
         let mut characters = Vec::new();
         for span in spans {
-            let (text, protection) = match span.content {
-                SpanContent::Text(text, protection) => (text, protection),
-                SpanContent::Elements(items, _) => {
+            let (text, protection) = match span {
+                ExpansionSpan::Text(text, protection) => (text, protection),
+                ExpansionSpan::Elements(items, _) => {
                     (quoted_text(&Value::Array(items)), Protection::Unquoted)
                 }
-                SpanContent::Boundary(_) => break,
-                SpanContent::SplitSpace => continue,
+                ExpansionSpan::Boundary(_) => break,
+                ExpansionSpan::SplitSpace => continue,
             };
-            self.expansion_charges.push(
-                self.budget.charge_value_bytes(
-                    text.len().saturating_mul(size_of::<PatternChar>()) as u64,
-                )?,
-            );
             characters.reserve_exact(text.chars().count());
             characters.extend(text.chars().map(|character| match protection {
                 Protection::Unquoted | Protection::EmptyIfs => PatternChar::Unquoted(character),
@@ -4397,14 +3914,7 @@ impl<'a> Evaluator<'a> {
         match value {
             Value::Array(items) => {
                 let separator = self.ifs_separator();
-                let charge = self.budget.charge_value_bytes(
-                    value_bytes(value) + (size_of::<ExpansionSpan>() + separator.len()) as u64,
-                )?;
-                spans.push(ExpansionSpan {
-                    content: SpanContent::Elements(items.clone(), separator),
-                    charge,
-                    retained: Vec::new(),
-                });
+                spans.push(ExpansionSpan::Elements(items.clone(), separator));
             }
             Value::Null => {}
             Value::String(text) => self.record_split_text(spans, text)?,
@@ -4420,7 +3930,7 @@ impl<'a> Evaluator<'a> {
         spans: &mut Vec<ExpansionSpan>,
         text: &str,
     ) -> Result<(), CommandFailure> {
-        let ifs = self.ifs()?;
+        let ifs = self.ifs();
         let mut start = 0;
         let mut protection = None;
         for (offset, character) in text.char_indices() {
@@ -4461,16 +3971,16 @@ impl<'a> Evaluator<'a> {
                         self.record_text(spans, text, Protection::Quoted)?
                     }
                 }
-                self.expansion_text(text, output)
+                Ok(expansion_text(text, output))
             }
             WordPart::SingleQuoted(text) => {
                 self.record_text(spans, text, Protection::Quoted)?;
-                self.expansion_text(text, output)
+                Ok(expansion_text(text, output))
             }
             WordPart::Asset(number) => {
                 let text = number.to_string();
                 self.record_text(spans, &text, Protection::Quoted)?;
-                self.expansion_text(&text, output)
+                Ok(expansion_text(&text, output))
             }
             WordPart::Arithmetic(expression) => {
                 let text = render_number(self.evaluate_arithmetic(expression)?);
@@ -4486,24 +3996,14 @@ impl<'a> Evaluator<'a> {
                 self.collect_quoted_parts(parts, spans, context.quoted())?;
                 match output {
                     ExpansionOutput::Value => {
-                        let bytes = spans[start..]
-                            .iter()
-                            .map(|span| match &span.content {
-                                SpanContent::Text(part, _) => part.len(),
-                                SpanContent::Boundary(_) => 1,
-                                SpanContent::Elements(_, _) | SpanContent::SplitSpace => 0,
-                            })
-                            .sum::<usize>();
-                        let charge = self.budget.charge_value_bytes(bytes as u64)?;
-                        let mut text = String::with_capacity(bytes);
+                        let mut text = String::new();
                         for span in &spans[start..] {
-                            match &span.content {
-                                SpanContent::Text(part, _) => text.push_str(part),
-                                SpanContent::Boundary(_) => text.push(' '),
-                                SpanContent::Elements(_, _) | SpanContent::SplitSpace => {}
+                            match span {
+                                ExpansionSpan::Text(part, _) => text.push_str(part),
+                                ExpansionSpan::Boundary(_) => text.push(' '),
+                                ExpansionSpan::Elements(_, _) | ExpansionSpan::SplitSpace => {}
                             }
                         }
-                        self.expansion_charges.push(charge);
                         Ok(Value::String(text))
                     }
                     ExpansionOutput::Fields
@@ -4523,22 +4023,13 @@ impl<'a> Evaluator<'a> {
                     | Parameter::LastJob => false,
                 };
                 if context == FieldContext::Fields && joined && self.ifs_separator().is_empty() {
-                    let charge = self
-                        .budget
-                        .charge_value_bytes(size_of::<ExpansionSpan>() as u64)?;
-                    spans.push(ExpansionSpan {
-                        content: SpanContent::SplitSpace,
-                        charge,
-                        retained: Vec::new(),
-                    });
+                    spans.push(ExpansionSpan::SplitSpace);
                 }
                 self.expand_parameter_fields(parameter, spans, context)
             }
             WordPart::CommandSubstitution(program) => {
-                let RetainedText { text, retained } = self.run_substitution(program)?;
-                let value = Value::String(text);
+                let value = Value::String(self.run_substitution(program)?);
                 self.record_expanded_value(spans, &value, context)?;
-                self.expansion_charges.extend(retained);
                 Ok(value)
             }
         }
@@ -4569,13 +4060,11 @@ impl<'a> Evaluator<'a> {
                     self.record_text(spans, &text, Protection::Quoted)?;
                 }
                 WordPart::Parameter(parameter) => {
-                    let mark = self.expansion_charges.len();
                     self.expand_parameter_fields(parameter, spans, context)?;
-                    self.expansion_charges.truncate(mark);
                 }
                 WordPart::CommandSubstitution(program) => {
                     let captured = self.run_substitution(program)?;
-                    self.record_capture(spans, captured, Protection::Quoted)?;
+                    spans.push(ExpansionSpan::Text(captured, Protection::Quoted));
                 }
             }
         }
@@ -4604,17 +4093,10 @@ impl<'a> Evaluator<'a> {
                 if separator.is_empty() {
                     separator.push(' ');
                 }
-                let charge = self
-                    .budget
-                    .charge_value_bytes((size_of::<ExpansionSpan>() + separator.len()) as u64)?;
-                spans.push(ExpansionSpan {
-                    content: if literal_separator {
-                        SpanContent::Text(separator, protection)
-                    } else {
-                        SpanContent::Boundary(separator)
-                    },
-                    charge,
-                    retained: Vec::new(),
+                spans.push(if literal_separator {
+                    ExpansionSpan::Text(separator, protection)
+                } else {
+                    ExpansionSpan::Boundary(separator)
                 });
             }
             self.record_text(spans, &display(element), protection)?;
@@ -4623,29 +4105,29 @@ impl<'a> Evaluator<'a> {
     }
 
     fn split_spans(&mut self, spans: Vec<ExpansionSpan>) -> Result<Vec<String>, CommandFailure> {
-        let force_space = spans.iter().any(|span| match span.content {
-            SpanContent::SplitSpace => true,
-            SpanContent::Text(_, _) | SpanContent::Elements(_, _) | SpanContent::Boundary(_) => {
-                false
-            }
+        let force_space = spans.iter().any(|span| match span {
+            ExpansionSpan::SplitSpace => true,
+            ExpansionSpan::Text(_, _)
+            | ExpansionSpan::Elements(_, _)
+            | ExpansionSpan::Boundary(_) => false,
         });
         let ifs = if force_space {
-            Ifs::new(" ", &self.budget)?
+            Ifs::new(" ")
         } else {
-            self.ifs()?
+            self.ifs()
         };
         let split_elements = force_space || !self.ifs_separator().is_empty();
         let mut fields = Vec::new();
         let mut separated = Boundary::Start;
-        for mut span in spans {
-            match span.content {
-                SpanContent::Text(text, Protection::Unquoted) => {
+        for span in spans {
+            match span {
+                ExpansionSpan::Text(text, Protection::Unquoted) => {
                     self.split_text_with(&mut fields, &mut separated, &text, &ifs)?
                 }
-                SpanContent::Text(text, Protection::EmptyIfs) => {
+                ExpansionSpan::Text(text, Protection::EmptyIfs) => {
                     self.split_protected_spaces(&mut fields, &mut separated, &text, &ifs)?;
                 }
-                SpanContent::Text(text, protection) => {
+                ExpansionSpan::Text(text, protection) => {
                     match protection {
                         Protection::Checked => ifs.check_quoted(&text)?,
                         Protection::Quoted | Protection::Unquoted | Protection::EmptyIfs => {}
@@ -4655,19 +4137,16 @@ impl<'a> Evaluator<'a> {
                         Action::Start => fields.push(text),
                         Action::Empty | Action::Separate => {}
                     }
-                    span.charge.shrink(size_of::<ExpansionSpan>() as u64);
-                    self.expansion_charges.push(span.charge);
-                    self.expansion_charges.extend(span.retained);
                 }
-                SpanContent::Boundary(separator) => {
+                ExpansionSpan::Boundary(separator) => {
                     if split_elements {
                         self.split_text_with(&mut fields, &mut separated, &separator, &ifs)?;
                     } else {
                         separated = Boundary::Start;
                     }
                 }
-                SpanContent::SplitSpace => {}
-                SpanContent::Elements(values, separator) => {
+                ExpansionSpan::SplitSpace => {}
+                ExpansionSpan::Elements(values, separator) => {
                     if separated == Boundary::Start {
                         separated = Boundary::ArrayStart;
                     }
@@ -4727,10 +4206,6 @@ impl<'a> Evaluator<'a> {
             let part = &text[start..end];
             if space {
                 self.budget.charge_step()?;
-                self.expansion_charges.push(
-                    self.budget
-                        .charge_value_bytes((part.len() + size_of::<String>()) as u64)?,
-                );
                 append_field(fields, separated, part);
             } else {
                 self.split_text_with(fields, separated, part, ifs)?;
@@ -4738,23 +4213,6 @@ impl<'a> Evaluator<'a> {
             start = end;
         }
         Ok(())
-    }
-
-    fn expansion_text(
-        &mut self,
-        text: &str,
-        output: ExpansionOutput,
-    ) -> Result<Value, CommandFailure> {
-        match output {
-            ExpansionOutput::Legacy | ExpansionOutput::Unsplit | ExpansionOutput::Fields => {
-                Ok(Value::Null)
-            }
-            ExpansionOutput::Value => {
-                self.expansion_charges
-                    .push(self.budget.charge_value_bytes(text.len() as u64)?);
-                Ok(Value::String(text.to_owned()))
-            }
-        }
     }
 
     fn expand_parameter_fields(
@@ -4876,11 +4334,10 @@ impl<'a> Evaluator<'a> {
         let mut text = String::new();
         for part in &word.parts {
             let start = spans.len();
-            let mark = self.expansion_charges.len();
             let value = match part {
                 WordPart::Literal(literal) => {
                     self.record_split_text(spans, literal)?;
-                    self.expansion_text(literal, ExpansionOutput::Value)?
+                    expansion_text(literal, ExpansionOutput::Value)
                 }
                 WordPart::Asset(_)
                 | WordPart::SingleQuoted(_)
@@ -4893,7 +4350,7 @@ impl<'a> Evaluator<'a> {
             };
             if matches!(part, WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_)) {
                 for span in &mut spans[start..] {
-                    if let SpanContent::Text(_, protection) = &mut span.content {
+                    if let ExpansionSpan::Text(_, protection) = span {
                         *protection = Protection::Checked;
                     }
                 }
@@ -4901,40 +4358,13 @@ impl<'a> Evaluator<'a> {
             if word.parts.len() == 1 {
                 return Ok(value);
             }
-            let copied = match &value {
-                Value::String(part) => {
-                    let charge = self.budget.charge_value_bytes(part.len() as u64)?;
-                    text.push_str(part);
-                    charge
-                }
-                Value::Null
-                | Value::Bool(_)
-                | Value::Number(_)
-                | Value::Array(_)
-                | Value::Object(_) => {
-                    let mut charge = self
-                        .budget
-                        .charge_value_bytes(value_bytes(&value).saturating_mul(12))?;
-                    let rendered = quoted_text(&value);
-                    let bytes = rendered.len() as u64;
-                    charge.shrink(charge.bytes().saturating_sub(bytes.saturating_mul(2)));
-                    text.push_str(&rendered);
-                    charge.shrink(bytes);
-                    charge
-                }
-            };
-            drop(value);
-            self.expansion_charges.truncate(mark);
-            self.expansion_charges.push(copied);
+            push_quoted(&mut text, &value);
         }
         Ok(Value::String(text))
     }
 
-    fn ifs(&self) -> Result<Ifs, LimitExceeded> {
-        match self.lookup("IFS") {
-            Some(text) => Ifs::new(text, &self.budget),
-            None => Ifs::new(DEFAULT_IFS, &self.budget),
-        }
+    fn ifs(&self) -> Ifs {
+        Ifs::new(self.lookup("IFS").unwrap_or(DEFAULT_IFS))
     }
 
     fn ifs_separator(&self) -> String {
@@ -4948,31 +4378,9 @@ impl<'a> Evaluator<'a> {
         )
     }
 
-    fn ifs_join(&mut self, values: &[Value]) -> Result<String, LimitExceeded> {
-        let (text, charge) = self.ifs_joined(values)?;
-        self.expansion_charges.push(charge);
-        Ok(text)
-    }
-
-    fn ifs_joined(
-        &self,
-        values: &[Value],
-    ) -> Result<(String, dekopon_process::RetainedBytes), LimitExceeded> {
-        let separator = self.ifs_separator();
-        let bytes = values
-            .iter()
-            .map(value_bytes)
-            .sum::<u64>()
-            .saturating_mul(12)
-            + (values.len().saturating_sub(1) * separator.len()) as u64;
-        let mut charge = self.budget.charge_value_bytes(bytes)?;
-        let text = values
-            .iter()
-            .map(display)
-            .collect::<Vec<_>>()
-            .join(&separator);
-        charge.shrink(charge.bytes().saturating_sub(text.len() as u64));
-        Ok((text, charge))
+    fn ifs_join(&self, values: &[Value]) -> String {
+        let texts = values.iter().map(display).collect::<Vec<_>>();
+        texts.join(&self.ifs_separator())
     }
 
     fn split_text_with(
@@ -4992,8 +4400,6 @@ impl<'a> Evaluator<'a> {
                     match ifs.byte_kind(*byte) {
                         Kind::Delimiter => {
                             self.budget.charge_step()?;
-                            self.expansion_charges
-                                .push(self.budget.charge_value_bytes(size_of::<String>() as u64)?);
                             fields.push(String::new());
                         }
                         Kind::Text | Kind::LeadingByte | Kind::Whitespace => {
@@ -5011,10 +4417,6 @@ impl<'a> Evaluator<'a> {
                     } else {
                         &text[range]
                     };
-                    self.expansion_charges.push(
-                        self.budget
-                            .charge_value_bytes((field.len() + size_of::<String>()) as u64)?,
-                    );
                     match action {
                         Action::Append => append(fields, field),
                         Action::Start | Action::Empty => fields.push(field.to_owned()),
@@ -5027,32 +4429,9 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn expand_quoted(
-        &mut self,
-        parts: &[WordPart],
-    ) -> Result<(String, dekopon_process::RetainedBytes), CommandFailure> {
-        let expanded = self.expand_quoted_fields(parts)?;
-        Ok(self.joined(expanded)?)
-    }
-
-    fn expand_quoted_fields(
-        &mut self,
-        parts: &[WordPart],
-    ) -> Result<(Vec<String>, dekopon_process::RetainedBytes), CommandFailure> {
-        self.expand_preserved_fields(parts, ExpansionOutput::Unsplit)
-    }
-
-    fn joined(
-        &self,
-        (fields, charge): (Vec<String>, dekopon_process::RetainedBytes),
-    ) -> Result<(String, dekopon_process::RetainedBytes), LimitExceeded> {
-        if fields.len() <= 1 {
-            return Ok((fields.into_iter().next().unwrap_or_default(), charge));
-        }
-        let bytes =
-            fields.iter().map(|field| field.len() as u64).sum::<u64>() + (fields.len() - 1) as u64;
-        let joined = self.budget.charge_value_bytes(bytes)?;
-        Ok((fields.join(" "), joined))
+    fn expand_quoted(&mut self, parts: &[WordPart]) -> Result<String, CommandFailure> {
+        let fields = self.expand_preserved_fields(parts, ExpansionOutput::Unsplit)?;
+        Ok(joined(fields))
     }
 
     #[expect(
@@ -5063,28 +4442,24 @@ impl<'a> Evaluator<'a> {
         &mut self,
         parts: &[WordPart],
         output: ExpansionOutput,
-    ) -> Result<(Vec<String>, dekopon_process::RetainedBytes), CommandFailure> {
-        let maximum = self.budget.max_value_bytes();
-        let mut charge = self.budget.charge_value_bytes(0)?;
+    ) -> Result<Vec<String>, CommandFailure> {
         let mut fields = vec![String::new()];
         for part in parts {
             match part {
                 WordPart::Asset(number) => {
-                    append_charged(&mut fields, &mut charge, &number.to_string())?;
+                    append(&mut fields, &number.to_string());
                 }
                 WordPart::Literal(literal) | WordPart::SingleQuoted(literal) => {
-                    append_charged(&mut fields, &mut charge, literal)?;
+                    append(&mut fields, literal);
                 }
                 WordPart::DoubleQuoted(inner) => {
-                    let (inner, _inner_charge) = self.expand_quoted(inner)?;
-                    append_charged(&mut fields, &mut charge, &inner)?;
+                    append(&mut fields, &self.expand_quoted(inner)?);
                 }
                 WordPart::Arithmetic(expression) => {
                     let number = self.evaluate_arithmetic(expression)?;
-                    append_charged(&mut fields, &mut charge, &render_number(number))?;
+                    append(&mut fields, &render_number(number));
                 }
                 WordPart::Parameter(parameter) if splits_inside_quotes(parameter) => {
-                    let mark = self.expansion_charges.len();
                     let value = self.parameter_value_with(parameter, output)?;
                     let elements = match value {
                         Value::Array(items) => items,
@@ -5093,36 +4468,24 @@ impl<'a> Evaluator<'a> {
                     };
                     let mut elements = elements.iter();
                     let Some(first) = elements.next() else {
-                        self.expansion_charges.truncate(mark);
                         if parts.len() == 1 {
-                            return Ok((Vec::new(), charge));
+                            return Ok(Vec::new());
                         }
                         continue;
                     };
-                    let bytes = rendered_bytes(first, maximum)?;
-                    append_rendered(&mut fields, &mut charge, bytes, first, push_display)?;
-                    for element in elements {
-                        fields.push(String::new());
-                        let bytes = rendered_bytes(element, maximum)?
-                            .saturating_add(size_of::<String>() as u64);
-                        append_rendered(&mut fields, &mut charge, bytes, element, push_display)?;
-                    }
-                    self.expansion_charges.truncate(mark);
+                    push_display(last_field(&mut fields), first);
+                    fields.extend(elements.map(display));
                 }
                 WordPart::Parameter(parameter) => {
-                    let mark = self.expansion_charges.len();
                     let value = self.parameter_value_with(parameter, output)?;
-                    let bytes = quoted_bytes(&value, maximum)?;
-                    append_rendered(&mut fields, &mut charge, bytes, &value, push_quoted)?;
-                    self.expansion_charges.truncate(mark);
+                    push_quoted(last_field(&mut fields), &value);
                 }
                 WordPart::CommandSubstitution(program) => {
-                    let captured = self.run_substitution(program)?;
-                    append_charged(&mut fields, &mut charge, &captured.text)?;
+                    append(&mut fields, &self.run_substitution(program)?);
                 }
             }
         }
-        Ok((fields, charge))
+        Ok(fields)
     }
 
     fn parameter_value(&mut self, parameter: &Parameter) -> Result<Value, CommandFailure> {
@@ -5162,7 +4525,7 @@ impl<'a> Evaluator<'a> {
             Parameter::AllPositional => Value::Array(self.positional().to_vec()),
             Parameter::AllPositionalJoined => {
                 let values = self.positional().to_vec();
-                Value::String(self.ifs_join(&values)?)
+                Value::String(self.ifs_join(&values))
             }
             Parameter::PositionalCount => Value::from(self.positional().len()),
             Parameter::LastStatus => Value::from(self.last_status.get()),
@@ -5204,7 +4567,6 @@ impl<'a> Evaluator<'a> {
         mut split: Option<FieldExpansion<'_>>,
         output: ExpansionOutput,
     ) -> Result<Value, CommandFailure> {
-        let mark = self.expansion_charges.len();
         let selection = if split
             .as_ref()
             .is_some_and(|split| split.context == FieldContext::Fields)
@@ -5233,33 +4595,32 @@ impl<'a> Evaluator<'a> {
         if self.options.nounset && !bound && *modifier == Modifier::None {
             return Err(unbound(name));
         }
-        let absent = |this: &mut Self, colon: bool| -> Result<bool, LimitExceeded> {
-            Ok(if colon {
+        let absent = |this: &Self, colon: bool| {
+            if colon {
                 match &value {
                     Value::Null => true,
                     Value::Array(elements) => {
-                        elements.len() <= 1 && this.ifs_join(elements)?.is_empty()
+                        elements.len() <= 1 && this.ifs_join(elements).is_empty()
                     }
                     Value::String(text) => text.is_empty(),
                     Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
                 }
             } else {
                 !bound
-            })
+            }
         };
         let value = match modifier {
             Modifier::None => value,
             Modifier::Default { colon, word } => {
-                if absent(self, *colon)? {
+                if absent(self, *colon) {
                     drop(value);
-                    self.expansion_charges.truncate(mark);
                     self.expand_selected_word(word, split.take(), output)?
                 } else {
                     value
                 }
             }
             Modifier::Assign { colon, word } => {
-                if !absent(self, *colon)? {
+                if !absent(self, *colon) {
                     return self.finish_parameter(value, split);
                 }
                 if index.is_some() {
@@ -5267,18 +4628,16 @@ impl<'a> Evaluator<'a> {
                         "${{{name}[...]:=word}} cannot assign through an index; assign to {name} itself"
                     )));
                 }
-                let start = self.expansion_charges.len();
-                let substitute = self.expand_selected_word(word, None, output)?;
-                let text = self.assigned_text(substitute, start)?;
-                self.assign(name, text.clone().into())?;
+                let text = assigned_text(self.expand_selected_word(word, None, output)?);
+                self.assign(name, text.clone())?;
                 Value::String(text)
             }
             Modifier::Require { colon, word } => {
-                if !absent(self, *colon)? {
+                if !absent(self, *colon) {
                     return self.finish_parameter(value, split);
                 }
                 let message = match word {
-                    Some(word) => self.expand_quoted(&word.parts)?.0,
+                    Some(word) => self.expand_quoted(&word.parts)?,
                     None => "parameter is not set".to_owned(),
                 };
                 return Err(CommandFailure::Fatal(FatalError::Assertion(format!(
@@ -5286,54 +4645,52 @@ impl<'a> Evaluator<'a> {
                 ))));
             }
             Modifier::Alternate { colon, word } => {
-                if absent(self, *colon)? {
+                if absent(self, *colon) {
                     Value::Null
                 } else {
                     drop(value);
-                    self.expansion_charges.truncate(mark);
                     self.expand_selected_word(word, split.take(), output)?
                 }
             }
             Modifier::StripPrefix(pattern) => {
-                let source = self.charge_uncovered(&value, mark)?;
-                let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
-                drop(source);
+                let pattern = self.literal_pattern(pattern, output)?;
                 edit_items(value, |mut text| {
                     if text.starts_with(&pattern) {
                         text.drain(..pattern.len());
                         text.shrink_to_fit();
                     }
-                    Ok(text)
-                })?
+                    text
+                })
             }
             Modifier::StripSuffix(pattern) => {
-                let source = self.charge_uncovered(&value, mark)?;
-                let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
-                drop(source);
+                let pattern = self.literal_pattern(pattern, output)?;
                 edit_items(value, |mut text| {
                     if text.ends_with(&pattern) {
                         text.truncate(text.len() - pattern.len());
                         text.shrink_to_fit();
                     }
-                    Ok(text)
-                })?
+                    text
+                })
             }
             Modifier::Replace {
                 all,
                 pattern,
                 replacement,
             } => {
-                let source = self.charge_uncovered(&value, mark)?;
-                let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
-                let replacement = self.expand_preserved_fields(&replacement.parts, output)?;
-                let (replacement, _replacement_charge) = self.joined(replacement)?;
-                drop(source);
+                let pattern = self.literal_pattern(pattern, output)?;
+                let replacement = joined(self.expand_preserved_fields(&replacement.parts, output)?);
                 if pattern.is_empty() {
                     return Err(CommandFailure::usage(format!(
                         "${{{name}/...}} needs text to replace; an empty pattern matches everywhere"
                     )));
                 }
-                self.replace_in_items(value, *all, &pattern, &replacement)?
+                edit_items(value, |text| {
+                    if *all {
+                        text.replace(&pattern, &replacement)
+                    } else {
+                        text.replacen(&pattern, &replacement, 1)
+                    }
+                })
             }
         };
         let value = if edits_items
@@ -5341,41 +4698,11 @@ impl<'a> Evaluator<'a> {
             && selection.joins()
             && let Value::Array(items) = &value
         {
-            Value::String(self.ifs_join(items)?)
+            Value::String(self.ifs_join(items))
         } else {
             value
         };
         self.finish_parameter(value, split)
-    }
-
-    fn replace_in_items(
-        &mut self,
-        value: Value,
-        all: bool,
-        pattern: &str,
-        replacement: &str,
-    ) -> Result<Value, LimitExceeded> {
-        edit_items(value, |text| {
-            let matches = if all {
-                text.match_indices(pattern).count()
-            } else {
-                usize::from(text.contains(pattern))
-            };
-            let bytes = replaced_bytes(
-                self.budget.max_value_bytes(),
-                &text,
-                matches,
-                pattern,
-                replacement,
-            )?;
-            self.expansion_charges
-                .push(self.budget.charge_value_bytes(bytes)?);
-            Ok(if all {
-                text.replace(pattern, replacement)
-            } else {
-                text.replacen(pattern, replacement, 1)
-            })
-        })
     }
 
     fn select_parameter(
@@ -5397,7 +4724,7 @@ impl<'a> Evaluator<'a> {
             if let Index::AllJoined = all
                 && output.joins()
             {
-                return Ok((Value::String(self.ifs_join(&values)?), true));
+                return Ok((Value::String(self.ifs_join(&values)), true));
             }
             return Ok((Value::Array(values), true));
         }
@@ -5448,19 +4775,17 @@ impl<'a> Evaluator<'a> {
         &mut self,
         pattern: &Pattern,
         output: ExpansionOutput,
-    ) -> Result<(String, dekopon_process::RetainedBytes), CommandFailure> {
+    ) -> Result<String, CommandFailure> {
         match pattern {
             Pattern::Literal(word) => {
-                let expanded = self.expand_preserved_fields(&word.parts, output)?;
-                Ok(self.joined(expanded)?)
+                Ok(joined(self.expand_preserved_fields(&word.parts, output)?))
             }
             Pattern::Expanded(word) => {
-                let expanded = self.expand_preserved_fields(&word.parts, output)?;
-                let (text, charge) = self.joined(expanded)?;
+                let text = joined(self.expand_preserved_fields(&word.parts, output)?);
                 if let Some(character) = pattern_metacharacter(&text) {
                     return Err(CommandFailure::usage(expanded_pattern(character)));
                 }
-                Ok((text, charge))
+                Ok(text)
             }
         }
     }
@@ -5506,12 +4831,8 @@ impl<'a> Evaluator<'a> {
         test: &ConditionalTest,
     ) -> Result<ExitCode, CommandFailure> {
         let mut operands = Vec::with_capacity(test.words.len());
-        let mut operand_charges = Vec::with_capacity(test.words.len());
         for word in &test.words {
-            let expanded = self.expand_preserved_fields(&word.parts, ExpansionOutput::Unsplit)?;
-            let (operand, charge) = self.joined(expanded)?;
-            operands.push(operand);
-            operand_charges.push(charge);
+            operands.push(self.expand_quoted(&word.parts)?);
         }
         if test.check_right_pattern
             && let [_, _, right] = operands.as_slice()
@@ -5522,14 +4843,11 @@ impl<'a> Evaluator<'a> {
         Ok(builtins::misc::evaluate_test("[[", &operands, self.invoker)?.status)
     }
 
-    fn run_substitution(&mut self, program: &Program) -> Result<RetainedText, CommandFailure> {
+    fn run_substitution(&mut self, program: &Program) -> Result<String, CommandFailure> {
         let origin = self.status_origin;
         let nested = self.nested(|this| {
-            let frames = this.copy_frames()?;
-            let saved_frames = std::mem::replace(&mut this.frames, frames);
+            let saved_frames = this.frames.clone();
             let globals = Arc::clone(&this.globals);
-            let global_charges = std::mem::take(&mut this.global_charges);
-            let shared_charges = std::mem::take(&mut this.shared_charges);
             let functions = this.functions.clone();
             let function_names = this.function_names.clone();
             let options = this.options;
@@ -5543,8 +4861,6 @@ impl<'a> Evaluator<'a> {
             let status = this.last_status;
             this.frames = saved_frames;
             this.globals = globals;
-            this.global_charges = global_charges;
-            this.shared_charges = shared_charges;
             this.functions = functions;
             this.function_names = function_names;
             this.options = options;
@@ -5553,15 +4869,13 @@ impl<'a> Evaluator<'a> {
             Ok::<_, CommandFailure>((flow, captured))
         });
         self.status_origin = origin;
-        let (flow, mut captured) = nested?;
+        let (flow, captured) = nested?;
         flow.map_err(CommandFailure::Fatal)?;
 
-        let mut retained = capture_charges(&mut captured);
-        let mut text = reduce_charged(&self.budget, captured, &mut retained)?;
+        let mut text = captured_text(captured);
         text.truncate(text.trim_end_matches('\n').len());
         text.shrink_to_fit();
-        retain_bytes(&self.budget, text_bytes(&text), &mut retained)?;
-        Ok(RetainedText { text, retained })
+        Ok(text)
     }
 
     fn arithmetic_name(
@@ -5717,13 +5031,6 @@ fn invert(status: ExitCode) -> ExitCode {
     }
 }
 
-struct BufferStorage<'a> {
-    buffers: &'a mut Arc<BTreeMap<String, CapturedBytes>>,
-    charges: &'a mut BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
-    shared_charges: &'a mut Vec<dekopon_process::RetainedBytes>,
-    written: &'a mut WrittenFiles,
-}
-
 fn landing_failure(
     pending: Option<&FatalError>,
     landed: Result<(), FatalError>,
@@ -5734,125 +5041,6 @@ fn landing_failure(
         return None;
     }
     Some(error)
-}
-
-fn append_buffer_bytes(
-    budget: &Budget,
-    storage: BufferStorage<'_>,
-    name: &str,
-    bytes: &[u8],
-) -> Result<(), LimitExceeded> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    append_charged_buffer(budget, storage, name, bytes, Vec::new())
-}
-
-fn append_charged_buffer(
-    budget: &Budget,
-    storage: BufferStorage<'_>,
-    name: &str,
-    bytes: &[u8],
-    charges: Vec<dekopon_process::RetainedBytes>,
-) -> Result<(), LimitExceeded> {
-    if Arc::strong_count(storage.buffers) > 1 {
-        let length: u64 = storage
-            .buffers
-            .values()
-            .map(|value| value.prefix.len() as u64)
-            .sum();
-        storage
-            .shared_charges
-            .push(budget.charge_value_bytes(length)?);
-    }
-    let buffer = Arc::make_mut(storage.buffers)
-        .entry(name.to_owned())
-        .or_default();
-    if buffer.omitted.bytes == 0 {
-        let retained = storage.charges.entry(name.to_owned()).or_default();
-        if charges.is_empty() {
-            grow_charge(budget, retained, bytes.len() as u64)?;
-        } else {
-            retained.extend(charges);
-        }
-    }
-    buffer.append(bytes, Omitted::default());
-    storage.written.mark_command(name, Change::Appended);
-    Ok(())
-}
-
-fn prefix_append(
-    budget: &Budget,
-    current: &str,
-    value: RetainedText,
-) -> Result<RetainedText, LimitExceeded> {
-    let RetainedText { text, mut retained } = value;
-    retained.push(budget.charge_value_bytes(current.len() as u64)?);
-    let mut joined = String::with_capacity(current.len() + text.len());
-    joined.push_str(current);
-    joined.push_str(&text);
-    Ok(RetainedText {
-        text: joined,
-        retained,
-    })
-}
-
-fn retain_value(
-    budget: &Budget,
-    value: &Value,
-    charges: &mut Vec<dekopon_process::RetainedBytes>,
-) -> Result<(), LimitExceeded> {
-    retain_bytes(budget, value_bytes(value), charges)
-}
-
-pub(crate) fn retain_bytes(
-    budget: &Budget,
-    needed: u64,
-    charges: &mut Vec<dekopon_process::RetainedBytes>,
-) -> Result<(), LimitExceeded> {
-    let charged: u64 = charges
-        .iter()
-        .map(dekopon_process::RetainedBytes::bytes)
-        .sum();
-    if needed > charged {
-        charges.push(budget.charge_value_bytes(needed - charged)?);
-    } else {
-        refund_charge(charges, charged - needed);
-    }
-    Ok(())
-}
-
-fn grow_charge(
-    budget: &Budget,
-    charges: &mut Vec<dekopon_process::RetainedBytes>,
-    bytes: u64,
-) -> Result<(), LimitExceeded> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    match charges.last_mut() {
-        Some(charge) => charge.grow(bytes),
-        None => {
-            charges.push(budget.charge_value_bytes(bytes)?);
-            Ok(())
-        }
-    }
-}
-
-fn refund_charge(charges: &mut Vec<dekopon_process::RetainedBytes>, mut bytes: u64) {
-    for charge in charges.iter_mut().rev() {
-        let refund = bytes.min(charge.bytes());
-        charge.shrink(refund);
-        bytes -= refund;
-    }
-    charges.retain(|charge| charge.bytes() > 0);
-}
-
-fn capture_charges(captured: &mut [CommandResult]) -> Vec<dekopon_process::RetainedBytes> {
-    captured
-        .iter_mut()
-        .flat_map(|result| std::mem::take(&mut result.retained))
-        .collect()
 }
 
 fn push_diagnostic_bytes(bytes: &[u8], captures: &mut [StderrCapture], output: &mut OutputBuffer) {
@@ -5894,65 +5082,12 @@ fn lossy_complete_prefix(bytes: &[u8]) -> usize {
     }
 }
 
-struct RenderSize {
-    bytes: u64,
-    maximum: u64,
-}
-
-impl std::io::Write for RenderSize {
-    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(u64::try_from(chunk.len()).map_err(std::io::Error::other)?)
-            .filter(|bytes| *bytes <= self.maximum)
-            .ok_or_else(|| std::io::Error::other("rendered value exceeds retention limit"))?;
-        Ok(chunk.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn rendered_bytes(value: &Value, maximum: u64) -> Result<u64, LimitExceeded> {
-    match value {
-        Value::Null => Ok(0),
-        Value::String(text) => u64::try_from(text.len())
-            .ok()
-            .filter(|bytes| *bytes <= maximum)
-            .ok_or(LimitExceeded::ValueBytes { maximum }),
-        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
-            let mut counter = RenderSize { bytes: 0, maximum };
-            serde_json::to_writer(&mut counter, value)
-                .map_err(|_oversized| LimitExceeded::ValueBytes { maximum })?;
-            Ok(counter.bytes)
-        }
-    }
-}
-
-fn reduce_charged(
-    budget: &Budget,
-    mut captured: Vec<CommandResult>,
-    retained: &mut Vec<dekopon_process::RetainedBytes>,
-) -> Result<String, LimitExceeded> {
+fn captured_text(mut captured: Vec<CommandResult>) -> String {
     if let [only] = captured.as_mut_slice()
         && let Value::String(text) = &mut only.value
     {
-        return Ok(std::mem::take(text));
+        return std::mem::take(text);
     }
-    let maximum = budget.max_value_bytes();
-    let too_large = || LimitExceeded::ValueBytes { maximum };
-    let mut bytes = VALUE_NODE_BYTES;
-    let mut previous_suppressed = true;
-    for result in &captured {
-        let length = rendered_bytes(&result.value, maximum)?;
-        bytes = bytes
-            .checked_add(length)
-            .and_then(|total| total.checked_add(u64::from(!previous_suppressed)))
-            .ok_or_else(too_large)?;
-        previous_suppressed = result.suppress_newline;
-    }
-    retained.push(budget.charge_value_bytes(bytes)?);
     let mut text = String::new();
     let mut previous_suppressed = true;
     for result in &captured {
@@ -5962,26 +5097,7 @@ fn reduce_charged(
         push_display(&mut text, &result.value);
         previous_suppressed = result.suppress_newline;
     }
-    Ok(text)
-}
-
-const VALUE_NODE_BYTES: u64 = 16;
-
-fn text_bytes(text: &str) -> u64 {
-    VALUE_NODE_BYTES + text.len() as u64
-}
-
-fn value_bytes(value: &Value) -> u64 {
-    VALUE_NODE_BYTES
-        + match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-            Value::String(text) => text.len() as u64,
-            Value::Array(items) => items.iter().map(value_bytes).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(key, field)| key.len() as u64 + value_bytes(field))
-                .sum(),
-        }
+    text
 }
 
 pub(crate) enum HostActionFailure {
@@ -6073,7 +5189,6 @@ const fn cuts_calls_off(limit: LimitExceeded) -> bool {
         LimitExceeded::Steps { .. }
         | LimitExceeded::RecursionDepth { .. }
         | LimitExceeded::CapabilityCalls { .. }
-        | LimitExceeded::ValueBytes { .. }
         | LimitExceeded::ShellThreads { .. } => false,
     }
 }
@@ -6206,63 +5321,42 @@ fn parse_status(
     }
 }
 
+fn last_field(fields: &mut Vec<String>) -> &mut String {
+    if fields.is_empty() {
+        fields.push(String::new());
+    }
+    let last = fields.len() - 1;
+    &mut fields[last]
+}
+
 fn append(fields: &mut Vec<String>, text: &str) {
-    if let Some(last) = fields.last_mut() {
-        last.push_str(text);
-    } else {
-        fields.push(text.to_owned());
+    last_field(fields).push_str(text);
+}
+
+fn joined(mut fields: Vec<String>) -> String {
+    match fields.as_mut_slice() {
+        [] => String::new(),
+        [only] => std::mem::take(only),
+        several => several.join(" "),
     }
 }
 
-fn append_unsplit_value(
-    fields: &mut Vec<String>,
-    separated: &mut Boundary,
-    charge: &mut dekopon_process::RetainedBytes,
-    value: &Value,
-    maximum: u64,
-) -> Result<(), LimitExceeded> {
+fn append_unsplit_value(fields: &mut Vec<String>, separated: &mut Boundary, value: &Value) {
     match value {
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     *separated = Boundary::Start;
                 }
-                append_field_value(fields, separated, charge, item, maximum)?;
+                append_field(fields, separated, &display(item));
             }
         }
         Value::Null => {}
         Value::String(text) if text.is_empty() => {}
         Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => {
-            append_field_value(fields, separated, charge, value, maximum)?;
+            append_field(fields, separated, &display(value));
         }
     }
-    Ok(())
-}
-
-fn append_field_value(
-    fields: &mut Vec<String>,
-    separated: &mut Boundary,
-    charge: &mut dekopon_process::RetainedBytes,
-    value: &Value,
-    maximum: u64,
-) -> Result<(), LimitExceeded> {
-    let bytes = rendered_bytes(value, maximum)?;
-    match separated.accept(Kind::Text) {
-        Action::Append if !fields.is_empty() => {
-            charge.grow(bytes)?;
-            if let Some(last) = fields.last_mut() {
-                push_display(last, value);
-            }
-        }
-        Action::Append | Action::Start => {
-            charge.grow(bytes + size_of::<String>() as u64)?;
-            let mut field = String::new();
-            push_display(&mut field, value);
-            fields.push(field);
-        }
-        Action::Empty | Action::Separate => {}
-    }
-    Ok(())
 }
 
 fn append_field(fields: &mut Vec<String>, separated: &mut Boundary, text: &str) {
@@ -6273,93 +5367,43 @@ fn append_field(fields: &mut Vec<String>, separated: &mut Boundary, text: &str) 
     }
 }
 
-fn append_field_charged(
-    fields: &mut Vec<String>,
-    separated: &mut Boundary,
-    charge: &mut dekopon_process::RetainedBytes,
-    text: &str,
-) -> Result<(), LimitExceeded> {
-    match separated.accept(Kind::Text) {
-        Action::Append if !fields.is_empty() => {
-            charge.grow(text.len() as u64)?;
-            append(fields, text);
-        }
-        Action::Append | Action::Start => {
-            charge.grow(text.len() as u64 + size_of::<String>() as u64)?;
-            fields.push(text.to_owned());
-        }
-        Action::Empty | Action::Separate => {}
-    }
-    Ok(())
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
 fn quoted_text(value: &Value) -> String {
+    let mut text = String::new();
+    push_quoted(&mut text, value);
+    text
+}
+
+fn assigned_text(value: Value) -> String {
     match value {
-        Value::Array(items) => items.iter().map(display).collect::<Vec<_>>().join(" "),
-        other => display(other),
+        Value::String(text) => text,
+        value @ (Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::Array(_)
+        | Value::Object(_)) => quoted_text(&value),
     }
 }
 
-fn quoted_bytes(value: &Value, maximum: u64) -> Result<u64, LimitExceeded> {
+fn expansion_text(text: &str, output: ExpansionOutput) -> Value {
+    match output {
+        ExpansionOutput::Legacy | ExpansionOutput::Unsplit | ExpansionOutput::Fields => Value::Null,
+        ExpansionOutput::Value => Value::String(text.to_owned()),
+    }
+}
+
+fn edit_items(value: Value, mut edit: impl FnMut(String) -> String) -> Value {
     match value {
-        Value::Array(items) => {
-            let mut bytes = items.len().saturating_sub(1) as u64;
-            for item in items {
-                bytes = bytes
-                    .checked_add(rendered_bytes(item, maximum)?)
-                    .filter(|bytes| *bytes <= maximum)
-                    .ok_or(LimitExceeded::ValueBytes { maximum })?;
-            }
-            Ok(bytes)
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => {
-            rendered_bytes(value, maximum)
-        }
-    }
-}
-
-fn append_rendered(
-    fields: &mut Vec<String>,
-    charge: &mut dekopon_process::RetainedBytes,
-    bytes: u64,
-    value: &Value,
-    render: fn(&mut String, &Value),
-) -> Result<(), LimitExceeded> {
-    charge.grow(bytes)?;
-    match fields.last_mut() {
-        Some(last) => {
-            last.reserve(usize::try_from(bytes).unwrap_or_default());
-            render(last, value);
-        }
-        None => {
-            let mut field = String::new();
-            render(&mut field, value);
-            fields.push(field);
-        }
-    }
-    Ok(())
-}
-
-fn edit_items(
-    value: Value,
-    mut edit: impl FnMut(String) -> Result<String, LimitExceeded>,
-) -> Result<Value, LimitExceeded> {
-    Ok(match value {
         Value::Null => Value::Null,
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
-                .map(|item| edit(into_text(item)).map(Value::String))
-                .collect::<Result<_, _>>()?,
+                .map(|item| Value::String(edit(into_text(item))))
+                .collect(),
         ),
         scalar @ (Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
-            Value::String(edit(into_text(scalar))?)
+            Value::String(edit(into_text(scalar)))
         }
-    })
+    }
 }
 
 fn into_text(value: Value) -> String {
@@ -6398,36 +5442,6 @@ fn push_display(buffer: &mut String, value: &Value) {
             let _infallible = write!(buffer, "{value}");
         }
     }
-}
-
-fn append_charged(
-    fields: &mut Vec<String>,
-    charge: &mut dekopon_process::RetainedBytes,
-    text: &str,
-) -> Result<(), LimitExceeded> {
-    charge.grow(text.len() as u64)?;
-    append(fields, text);
-    Ok(())
-}
-
-fn replaced_bytes(
-    maximum: u64,
-    text: &str,
-    matches: usize,
-    pattern: &str,
-    replacement: &str,
-) -> Result<u64, LimitExceeded> {
-    let too_large = || LimitExceeded::ValueBytes { maximum };
-    let matches = matches as u64;
-    let kept = matches
-        .checked_mul(pattern.len() as u64)
-        .and_then(|removed| (text.len() as u64).checked_sub(removed))
-        .ok_or_else(too_large)?;
-    matches
-        .checked_mul(replacement.len() as u64)
-        .and_then(|inserted| inserted.checked_add(kept))
-        .and_then(|bytes| bytes.checked_add(VALUE_NODE_BYTES))
-        .ok_or_else(too_large)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -6574,7 +5588,5 @@ mod expansion_budget_tests;
 mod long_match_tests;
 #[cfg(test)]
 mod nesting_tests;
-#[cfg(test)]
-mod retention_tests;
 #[cfg(test)]
 mod thread_tests;

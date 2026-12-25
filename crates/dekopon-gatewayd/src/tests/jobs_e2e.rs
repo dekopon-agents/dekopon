@@ -2482,7 +2482,7 @@ async fn wait_prints_finished_jobs_on_both_sides_of_an_interrupted_job() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_interrupted_wait_keeps_its_deadline_when_a_finished_job_overflows_a_buffer() {
+async fn an_interrupted_wait_shows_a_finished_job_and_then_its_deadline() {
     let directory = temporary();
     let (broker, _) = host_stub_broker(directory.path(), Vec::new()).await;
     let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
@@ -2492,7 +2492,6 @@ async fn an_interrupted_wait_keeps_its_deadline_when_a_finished_job_overflows_a_
     let held = admitted(&jobs, "a", "held").unwrap();
     let limits = dekopon_process::Limits {
         timeout: Duration::from_millis(250),
-        max_value_bytes: 4096,
         ..Default::default()
     };
     let invoker = ProbeInvoker(JobContext::for_turn(jobs, &inbound, anchor, broker, limits));

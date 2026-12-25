@@ -20,7 +20,7 @@ use dekopon_concurrency::AsyncMutex;
 use dekopon_core::{env_file::SCRIPT_PROCESS_MARKER, error_chain, tool_output::Strategy};
 use dekopon_process::{
     AssetChange, CancelHandle, CancelSignal, ExitCode, JobAssets, LimitExceeded, Limits,
-    ProcessLink, RetainedBytes, ThreadName, TreeContext, Unused,
+    ProcessLink, ThreadName, TreeContext,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -51,7 +51,6 @@ pub(crate) mod worker;
 const COMMAND_THREAD: ThreadName = ThreadName::new("sh-command");
 const STDERR_BYTES: u64 = 4096;
 const LENT_STEPS: u64 = 1024;
-const LENT_BYTES: u64 = 256 * 1024;
 const GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -145,11 +144,10 @@ enum Message {
         span: Option<u64>,
         bytes: u64,
     },
-    Borrow {
-        kind: Borrowed,
+    BorrowSteps {
         short: u64,
     },
-    Return(Unused),
+    ReturnSteps(u64),
     Describe(String),
     Note {
         text: String,
@@ -159,12 +157,6 @@ enum Message {
         closing: Vec<Printed>,
         exit: u8,
     },
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-enum Borrowed {
-    Steps,
-    ValueBytes,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -346,35 +338,23 @@ impl Drop for CancelOnPanic<'_> {
 struct Loans<'env> {
     tree: &'env TreeContext,
     steps: u64,
-    value_bytes: RetainedBytes,
 }
 
 impl<'env> Loans<'env> {
-    fn new(tree: &'env TreeContext) -> Result<Self, LimitExceeded> {
-        Ok(Self {
-            tree,
-            steps: 0,
-            value_bytes: tree.retain(0)?,
-        })
+    fn new(tree: &'env TreeContext) -> Self {
+        Self { tree, steps: 0 }
     }
 
-    fn lend(&mut self, kind: Borrowed, short: u64) -> Option<u64> {
-        match kind {
-            Borrowed::Steps => {
-                let granted = self.tree.lend_steps(short, LENT_STEPS)?;
-                self.steps = self.steps.saturating_add(granted);
-                Some(granted)
-            }
-            Borrowed::ValueBytes => self.value_bytes.lend(short, LENT_BYTES),
-        }
+    fn lend(&mut self, short: u64) -> Option<u64> {
+        let granted = self.tree.lend_steps(short, LENT_STEPS)?;
+        self.steps = self.steps.saturating_add(granted);
+        Some(granted)
     }
 
-    fn settle(&mut self, unused: Unused) {
-        let steps = unused.steps.min(self.steps);
+    fn settle(&mut self, unused: u64) {
+        let steps = unused.min(self.steps);
         self.steps -= steps;
         self.tree.return_steps(steps);
-        self.value_bytes
-            .shrink(unused.value_bytes.min(self.value_bytes.bytes()));
     }
 }
 
@@ -453,10 +433,7 @@ impl<'env> Host<'env> {
         replay: &mut Replay,
         returned: &mut Returned,
     ) -> End {
-        let mut loans = match Loans::new(self.tree) {
-            Ok(loans) => loans,
-            Err(limit) => return End::Stopped(limit),
-        };
+        let mut loans = Loans::new(self.tree);
         let stopped = stopped(self.tree);
         let grace = tokio::time::sleep(Duration::MAX);
         tokio::pin!(stopped, grace);
@@ -520,18 +497,16 @@ impl<'env> Host<'env> {
                     continue;
                 }
                 Message::Print(printed) => {
-                    if let Err(limit) = self.print(printed, output) {
-                        return End::Stopped(limit);
-                    }
+                    self.print(printed, output);
                     continue;
                 }
-                Message::Borrow { kind, short } => {
+                Message::BorrowSteps { short } => {
                     if let Some(socket) = descriptors.next() {
-                        self.answer(socket, &loans.lend(kind, short), None).await;
+                        self.answer(socket, &loans.lend(short), None).await;
                     }
                     continue;
                 }
-                Message::Return(unused) => {
+                Message::ReturnSteps(unused) => {
                     loans.settle(unused);
                     continue;
                 }
@@ -548,13 +523,10 @@ impl<'env> Host<'env> {
                     continue;
                 }
                 Message::Ended { closing, exit } => {
-                    let printed = closing
-                        .into_iter()
-                        .try_for_each(|printed| self.print(printed, output));
-                    return match printed {
-                        Ok(()) => End::Finished(ExitCode::from(exit)),
-                        Err(limit) => End::Stopped(limit),
-                    };
+                    for printed in closing {
+                        self.print(printed, output);
+                    }
+                    return End::Finished(ExitCode::from(exit));
                 }
                 Message::Run { span, in_job, call } => {
                     let (Some(answer), Some(stdout)) = (descriptors.next(), descriptors.next())
@@ -598,20 +570,19 @@ impl<'env> Host<'env> {
         }
     }
 
-    fn print(self, printed: Printed, output: &mut OutputBuffer) -> Result<(), LimitExceeded> {
+    fn print(self, printed: Printed, output: &mut OutputBuffer) {
         match printed {
             Printed::Bytes(bytes) => crate::interp::push_lossy_bytes(output, &bytes),
             Printed::Omitted(counts) => output.omitted(counts),
             Printed::Preview(id) => {
                 if let Some(result) = self.desk.result(id) {
-                    // The script's process holds the charge for what the preview shows.
-                    output.push_preview(id, result, self.tree.retain(0)?);
+                    output.push_preview(id, result);
                 }
             }
+            Printed::ShowPreviews => output.show_previews(),
             Printed::Reserve(bytes) => output.fit_job_metadata(bytes),
             Printed::Stopped(calls) => output.keep_stopped(calls),
         }
-        Ok(())
     }
 
     async fn answer<T: Serialize>(self, socket: OwnedFd, value: &T, file: Option<BorrowedFd<'_>>) {

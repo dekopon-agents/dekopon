@@ -49,6 +49,26 @@ pub fn assert_child_test_passed(output: &std::process::Output) {
     );
 }
 
+// A line one byte over a power of two is held in twice its room, so the memory limit comes before
+// the step limit.
+macro_rules! endless_long_lines {
+    ($reader:literal) => {
+        concat!(
+            "echo said; awk 'BEGIN { line = \"a\"; while (length(line) < 65536) line = line line; while (1) print line }' | ",
+            $reader
+        )
+    };
+}
+
+pub const GREEDY_SCRIPTS: [&str; 4] = [
+    "grow() { x=aaaaaaaa; while true; do x=\"$x$x\"; done; }; echo said; grow",
+    "echo said; awk 'BEGIN { text = \"aaaaaaaa\"; while (1) text = text text }'",
+    endless_long_lines!("sort"),
+    endless_long_lines!("tail -n 1000000000"),
+];
+
+pub const GREEDY_OUTPUT: &str = "said\ndekopon-shell: the script needed more than 256 MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.";
+
 #[must_use]
 pub fn shell_threads() -> dekopon_process::ShellThreads {
     worker::supply_worker();

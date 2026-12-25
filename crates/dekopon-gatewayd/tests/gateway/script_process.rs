@@ -3,12 +3,9 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, ProbeRun, RunCall,
     RunResult, ScriptOutcome, Streams,
 };
-use dekopon_test_support::shell_threads;
+use dekopon_test_support::{GREEDY_OUTPUT, GREEDY_SCRIPTS, shell_threads};
 
 use super::*;
-
-const GROWS: &str = "grow() { x=aaaaaaaa; while true; do x=\"$x$x\"; done; }; echo said; grow";
-const OUT_OF_MEMORY: &str = "said\ndekopon-shell: the script needed more than 256 MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.";
 
 #[derive(Default)]
 struct Meeting {
@@ -38,19 +35,10 @@ impl CapabilityInvoker for Meeting {
     }
 }
 
-fn limits() -> Limits {
-    Limits {
-        max_steps: u64::MAX,
-        max_value_bytes: u64::MAX,
-        timeout: Duration::from_secs(60),
-        ..Limits::default()
-    }
-}
-
 fn shell() -> Interpreter {
     let _already_set =
         dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
-    Interpreter::new(limits(), shell_threads())
+    Interpreter::new(Limits::default(), shell_threads())
 }
 
 fn check(script: &str, invoker: &dyn CapabilityInvoker) -> ScriptOutcome {
@@ -66,7 +54,7 @@ fn a_check_past_its_memory_ends_alone_and_says_why() {
     let (grown, checked, ran) = thread::scope(|scope| {
         let checked = scope.spawn(|| check(script, &beside));
         let here = Meeting::default();
-        let tree = TreeContext::new(limits(), CallBudget::new(1), shell_threads());
+        let tree = TreeContext::new(Limits::default(), CallBudget::new(1), shell_threads());
         while !beside.running.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(5));
         }
@@ -75,15 +63,16 @@ fn a_check_past_its_memory_ends_alone_and_says_why() {
             while !here.running.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(5));
             }
-            let grown =
-                tracing::subscriber::with_default(subscriber, || check(GROWS, &Meeting::default()));
+            let grown = tracing::subscriber::with_default(subscriber, || {
+                check(GREEDY_SCRIPTS[0], &Meeting::default())
+            });
             here.over.store(true, Ordering::Release);
             (grown, ran.join().unwrap())
         });
         beside.over.store(true, Ordering::Release);
         (ran.0, checked.join().unwrap(), ran.1)
     });
-    assert_eq!(grown.output, OUT_OF_MEMORY);
+    assert_eq!(grown.output, GREEDY_OUTPUT);
     assert_eq!(grown.exit_code, ExitCode::SYNTAX);
     for outcome in [checked, ran] {
         assert_eq!(outcome.output, "before\nafter");
@@ -112,13 +101,7 @@ fn six_stages_holding_128_mib_fit_in_a_checks_memory() {
 
 #[test]
 fn a_script_that_needs_too_much_memory_ends_alone_beside_another_chats() {
-    let lines = "awk 'BEGIN { while (1) print \"a line that is here to take memory\" }'";
-    for greedy in [
-        GROWS.to_owned(),
-        "echo said; awk 'BEGIN { text = \"aaaaaaaa\"; while (1) text = text text }'".to_owned(),
-        format!("echo said; {lines} | sort"),
-        format!("echo said; {lines} | tail -n 1000000000"),
-    ] {
+    for greedy in GREEDY_SCRIPTS {
         let ended = AtomicBool::new(false);
         let (outcome, beside) = thread::scope(|scope| {
             let beside = scope.spawn(|| {
@@ -130,11 +113,11 @@ fn a_script_that_needs_too_much_memory_ends_alone_beside_another_chats() {
                 }
                 outputs
             });
-            let outcome = shell().run(&greedy, &Meeting::default());
+            let outcome = shell().run(greedy, &Meeting::default());
             ended.store(true, Ordering::Release);
             (outcome, beside.join().unwrap())
         });
-        assert_eq!(outcome.output, OUT_OF_MEMORY, "{greedy}");
+        assert_eq!(outcome.output, GREEDY_OUTPUT, "{greedy}");
         assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{greedy}");
         assert!(!beside.is_empty(), "{greedy}");
         assert!(

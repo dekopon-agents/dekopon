@@ -1,7 +1,7 @@
 use super::*;
-use dekopon_process::{LimitExceeded, Limits};
+use dekopon_process::{LimitExceeded, Limits, ShellThreads};
 
-fn run(args: &[&str], input: &[u8], limits: Limits) -> (Result<ExitCode, RunError>, Vec<u8>, u64) {
+fn run(args: &[&str], input: &[u8], limits: Limits) -> (Result<ExitCode, RunError>, Vec<u8>) {
     let mut budget = Budget::start(limits);
     let arguments = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     let mut output = Vec::new();
@@ -15,17 +15,12 @@ fn run(args: &[&str], input: &[u8], limits: Limits) -> (Result<ExitCode, RunErro
                     None,
                     crate::interp::telemetry::stage_read,
                 );
-                run_stream(
-                    options,
-                    StageReader::Ready(reader, None),
-                    &mut budget,
-                    |bytes| {
-                        output.extend_from_slice(bytes);
-                        Ok(true)
-                    },
-                )
+                run_stream(options, StageReader::Ready(reader), &mut budget, |bytes| {
+                    output.extend_from_slice(bytes);
+                    Ok(true)
+                })
             });
-    (result, output, budget.value_bytes())
+    (result, output)
 }
 
 #[test]
@@ -92,16 +87,15 @@ fn rules_fields_and_functions_run_over_a_real_reader() {
         ),
         ("BEGIN{print 1 \" \" -1}", "", "1-1\n"),
     ] {
-        let (result, output, retained) = run(&[program], input.as_bytes(), Limits::default());
+        let (result, output) = run(&[program], input.as_bytes(), Limits::default());
         assert_eq!(result, Ok(ExitCode::SUCCESS), "{program}");
         assert_eq!(output, expected.as_bytes(), "{program}");
-        assert_eq!(retained, 0, "{program}");
     }
 }
 
 #[test]
 fn string_escapes_decode_to_utf8_bytes() {
-    let (result, output, _) = run(
+    let (result, output) = run(
         &[r#"{n=gsub("\302\240"," ");printf "%d %s \x27%s\x27 \342\234\223\n",n,$0,"q"}"#],
         b"a\xc2\xa0b\n",
         Limits::default(),
@@ -133,10 +127,9 @@ fn argv_initialization_is_ordered_and_fields_do_not_resplit_on_assignment() {
         (vec!["-vFS=:", "-F,", "{print $2}"], "a,b\n", "b\n"),
         (vec!["--", "BEGIN{print 1}"], "", "1\n"),
     ] {
-        let (status, output, retained) = run(&args, input.as_bytes(), Limits::default());
+        let (status, output) = run(&args, input.as_bytes(), Limits::default());
         assert_eq!(status, Ok(ExitCode::SUCCESS));
         assert_eq!(output, expected.as_bytes());
-        assert_eq!(retained, 0);
     }
 }
 
@@ -160,7 +153,6 @@ fn begin_only_and_begin_exit_leave_inherited_input_unopened() {
             reader.read(budget.tree()).unwrap(),
             ReadOutcome::Bytes(b"hi\n".to_vec())
         );
-        assert_eq!(budget.value_bytes(), 0);
     }
 }
 
@@ -203,7 +195,7 @@ fn runtime_errors_keep_prior_output_and_report_the_current_record() {
             b"".as_slice(),
         ),
     ] {
-        let (result, output, retained) = run(&[program], input, Limits::default());
+        let (result, output) = run(&[program], input, Limits::default());
         assert_eq!(
             result,
             Err(RunError::Awk(AwkError::Runtime(RuntimeError {
@@ -212,13 +204,12 @@ fn runtime_errors_keep_prior_output_and_report_the_current_record() {
             })))
         );
         assert_eq!(output, expected);
-        assert_eq!(retained, 0);
     }
 }
 
 #[test]
-fn loops_and_retained_results_spend_the_existing_budgets() {
-    let (result, _, retained) = run(
+fn loops_spend_steps_and_records_do_not() {
+    let (result, _) = run(
         &["BEGIN{while(1);}"],
         b"",
         Limits {
@@ -230,23 +221,13 @@ fn loops_and_retained_results_spend_the_existing_budgets() {
         result,
         Err(RunError::Awk(AwkError::Limit(LimitExceeded::Steps { .. })))
     ));
-    assert_eq!(retained, 0);
-    let (result, _, retained) = run(&["BEGIN{s=\"x\";while(1)s=s s}"], b"", Limits::default());
-    assert!(matches!(
-        result,
-        Err(RunError::Awk(AwkError::Limit(
-            LimitExceeded::ValueBytes { .. }
-        )))
-    ));
-    assert_eq!(retained, 0);
-    let (result, output, retained) = run(
+    let (result, output) = run(
         &["{n++}END{print n}"],
         &b"x\n".repeat(50000),
         Limits::default(),
     );
     assert_eq!(result, Ok(ExitCode::SUCCESS));
     assert_eq!(output, b"50000\n");
-    assert_eq!(retained, 0);
 }
 
 #[test]
@@ -275,12 +256,11 @@ fn a_closed_output_stops_begin_before_end() {
         ),
         Ok(ExitCode::SUCCESS)
     );
-    assert_eq!(budget.value_bytes(), 0);
 }
 
 #[test]
 fn output_failures_preserve_fatal_limits_and_the_original_cause() {
-    let (result, output, retained) = run(
+    let (result, output) = run(
         &["BEGIN{print 1}"],
         b"",
         Limits {
@@ -295,7 +275,6 @@ fn output_failures_preserve_fatal_limits_and_the_original_cause() {
         })))
     );
     assert_eq!(output, b"1");
-    assert_eq!(retained, 0);
     let mut budget = Budget::start(Limits::default());
     let options = parse(&["BEGIN{print 1}".into()], &budget).unwrap().0;
     assert_eq!(
@@ -304,7 +283,6 @@ fn output_failures_preserve_fatal_limits_and_the_original_cause() {
         }),
         Err(RunError::Output(CommandFailure::usage("output failure")))
     );
-    assert_eq!(budget.value_bytes(), 0);
 }
 
 #[test]
@@ -332,14 +310,12 @@ fn argv_triggers_the_frozen_refusals_before_input_exists() {
             parse(&args, &budget).unwrap_err(),
             AwkError::Refused(expected)
         );
-        assert_eq!(budget.value_bytes(), 0);
     }
     let budget = Budget::start(Limits::default());
     assert!(matches!(
         parse(&["-F[?".into(), "{}".into()], &budget),
         Err(AwkError::Refused(Refusal::BadFieldRegex(_)))
     ));
-    assert_eq!(budget.value_bytes(), 0);
     for operand in ["buf", "-"] {
         let (_, selected) = parse(&["{}".into(), operand.into()], &budget).unwrap();
         assert_eq!(selected.as_deref(), Some(operand));
@@ -386,10 +362,9 @@ fn loops_ranges_and_array_snapshots_keep_their_control_flow() {
             "2 13 20\n",
         ),
     ] {
-        let (status, output, retained) = run(&[program], input.as_bytes(), Limits::default());
+        let (status, output) = run(&[program], input.as_bytes(), Limits::default());
         assert_eq!(status, Ok(ExitCode::SUCCESS), "{program}");
         assert_eq!(output, expected.as_bytes(), "{program}");
-        assert_eq!(retained, 0);
     }
 }
 
@@ -419,10 +394,9 @@ fn strnums_and_numeric_prefixes_preserve_lexical_types() {
             "a bc  élan\n",
         ),
     ] {
-        let (status, output, retained) = run(&args, b"", Limits::default());
+        let (status, output) = run(&args, b"", Limits::default());
         assert_eq!(status, Ok(ExitCode::SUCCESS));
         assert_eq!(output, expected.as_bytes());
-        assert_eq!(retained, 0);
     }
 }
 
@@ -453,17 +427,16 @@ fn substitutions_and_regexes_keep_the_frozen_divergences() {
             "2 2 3\n0 0 -1\n",
         ),
     ] {
-        let (status, output, retained) = run(&[program], b"", Limits::default());
+        let (status, output) = run(&[program], b"", Limits::default());
         assert_eq!(status, Ok(ExitCode::SUCCESS), "{program}");
         assert_eq!(output, expected.as_bytes(), "{program}");
-        assert_eq!(retained, 0);
     }
 }
 
 #[test]
 fn dynamic_regex_errors_have_runtime_variants() {
     for source in ["(?i)a", "(?:a)", "(?P<n>a)"] {
-        let (result, _, retained) = run(
+        let (result, _) = run(
             &["{$0 ~ $0}"],
             format!("{source}\n").as_bytes(),
             Limits::default(),
@@ -475,9 +448,8 @@ fn dynamic_regex_errors_have_runtime_variants() {
                 record: 1.0
             })))
         );
-        assert_eq!(retained, 0);
     }
-    let (result, _, retained) = run(&["{$0 ~ $0}"], b"[\n", Limits::default());
+    let (result, _) = run(&["{$0 ~ $0}"], b"[\n", Limits::default());
     assert!(matches!(
         result,
         Err(RunError::Awk(AwkError::Runtime(RuntimeError {
@@ -485,9 +457,8 @@ fn dynamic_regex_errors_have_runtime_variants() {
             record: 1.0
         })))
     ));
-    assert_eq!(retained, 0);
     for program in ["BEGIN{split(\"x\",a,\"\")}", "BEGIN{split(\"x\",a,//)}"] {
-        let (result, _, _) = run(&[program], b"", Limits::default());
+        let (result, _) = run(&[program], b"", Limits::default());
         assert!(matches!(
             result,
             Err(RunError::Awk(AwkError::Runtime(RuntimeError {
@@ -506,45 +477,16 @@ fn exit_status_is_modular_and_end_preserves_an_earlier_exit() {
         ("BEGIN{exit -1}END{exit 4}", 4, ""),
         ("BEGIN{exit -1}", 255, ""),
     ] {
-        let (result, output, retained) = run(&[program], b"unread\n", Limits::default());
+        let (result, output) = run(&[program], b"unread\n", Limits::default());
         assert_eq!(result, Ok(ExitCode::from_script_exit(status)));
         assert_eq!(output, expected.as_bytes());
-        assert_eq!(retained, 0);
     }
-}
-
-#[test]
-fn multiplicative_results_fail_before_building_and_refund_retention() {
-    let s = format!("s={}", "a".repeat(1024 * 1024));
-    let t = format!("t={}", "x".repeat(1024 * 1024));
-    let (result, output, retained) = run(
-        &["-v", &s, "-v", &t, "BEGIN{print 1;gsub(/x*/,t,s)}"],
-        b"",
-        Limits::default(),
-    );
-    assert!(matches!(
-        result,
-        Err(RunError::Awk(AwkError::Limit(
-            LimitExceeded::ValueBytes { .. }
-        )))
-    ));
-    assert_eq!(output, b"1\n");
-    assert_eq!(retained, 0);
-    let ofs = format!("OFS={}", "x".repeat(8 * 1024 * 1024));
-    let (result, _, retained) = run(&["-v", &ofs, "BEGIN{NF=65536}"], b"", Limits::default());
-    assert!(matches!(
-        result,
-        Err(RunError::Awk(AwkError::Limit(
-            LimitExceeded::ValueBytes { .. }
-        )))
-    ));
-    assert_eq!(retained, 0);
 }
 
 #[test]
 fn field_caps_apply_to_records_split_and_assignments() {
     let input = format!("{}\n", ",".repeat(65536));
-    let (result, _, retained) = run(&["-F,", "{print}"], input.as_bytes(), Limits::default());
+    let (result, _) = run(&["-F,", "{print}"], input.as_bytes(), Limits::default());
     assert!(matches!(
         result,
         Err(RunError::Awk(AwkError::Runtime(RuntimeError {
@@ -552,9 +494,8 @@ fn field_caps_apply_to_records_split_and_assignments() {
             record: 1.0
         })))
     ));
-    assert_eq!(retained, 0);
     let source = format!("s={}", ",".repeat(65536));
-    let (result, _, retained) = run(
+    let (result, _) = run(
         &["-v", &source, "BEGIN{split(s,a,\",\")}"],
         b"",
         Limits::default(),
@@ -566,66 +507,34 @@ fn field_caps_apply_to_records_split_and_assignments() {
             record: 0.0
         })))
     ));
-    assert_eq!(retained, 0);
-    let (result, output, retained) = run(
+    let (result, output) = run(
         &["BEGIN{NF=65536;print NF;NF=0;print NF}"],
         b"",
         Limits::default(),
     );
     assert_eq!(result, Ok(ExitCode::SUCCESS));
     assert_eq!(output, b"65536\n0\n");
-    assert_eq!(retained, 0);
 }
 
 #[test]
-fn the_dynamic_cache_holds_sixteen_charged_entries_and_evicts() {
-    let limits = Limits {
-        max_value_bytes: 4 * 1024 * 1024 + 4096,
-        ..Limits::default()
-    };
-    let mut budget = Budget::start(limits);
-    let tree = budget.tree().clone();
-    let options = parse(&["BEGIN{for(i=0;i<40;i++)print match(\"x17\",\"x\" i);for(i=0;i<40;i++)print match(\"x17\",\"x\" i)}".into()], &budget).unwrap().0;
-    let mut peak = 0;
-    assert_eq!(
-        run_stream(options, StageReader::Inherited(None), &mut budget, |_| {
-            peak = peak.max(tree.value_bytes());
-            Ok(true)
-        }),
-        Ok(ExitCode::SUCCESS)
+fn a_dynamic_regex_still_matches_after_the_cache_drops_it() {
+    let twice = "for(i=0;i<40;i++)print match(\"x17\",\"x\" i);";
+    let (result, output) = run(
+        &[&format!("BEGIN{{{twice}{twice}}}")],
+        b"",
+        Limits::default(),
     );
-    assert!(peak >= 16 * 256 * 1024);
-    assert!(peak <= limits.max_value_bytes);
-    assert_eq!(budget.value_bytes(), 0);
-}
-
-#[test]
-fn print_streams_shared_large_values_without_joining_them() {
-    let mut budget = Budget::start(Limits::default());
-    let tree = budget.tree().clone();
-    let options = parse(
-        &["BEGIN{s=\"x\";for(i=0;i<24;i++)s=s s;print s,s,s}".into()],
-        &budget,
-    )
-    .unwrap()
-    .0;
-    let (mut bytes, mut peak) = (0, 0);
-    assert_eq!(
-        run_stream(
-            options,
-            StageReader::Inherited(None),
-            &mut budget,
-            |chunk| {
-                bytes += chunk.len();
-                peak = peak.max(tree.value_bytes());
-                Ok(true)
+    assert_eq!(result, Ok(ExitCode::SUCCESS));
+    let once = (0..40)
+        .map(|index| {
+            if matches!(index, 1 | 17) {
+                "1\n"
+            } else {
+                "0\n"
             }
-        ),
-        Ok(ExitCode::SUCCESS)
-    );
-    assert_eq!(bytes, 3 * 16 * 1024 * 1024 + 3);
-    assert!(peak < 17 * 1024 * 1024);
-    assert_eq!(budget.value_bytes(), 0);
+        })
+        .collect::<String>();
+    assert_eq!(output, once.repeat(2).as_bytes());
 }
 
 #[test]
@@ -637,7 +546,7 @@ fn repeated_finds_and_straight_line_scans_observe_the_deadline() {
         "match(s,r);".repeat(400),
     ] {
         let program = format!("{setup}{body}}}");
-        let (result, _, retained) = run(
+        let (result, _) = run(
             &[&program],
             b"",
             Limits {
@@ -651,7 +560,6 @@ fn repeated_finds_and_straight_line_scans_observe_the_deadline() {
                 LimitExceeded::Deadline { .. }
             )))
         ));
-        assert_eq!(retained, 0);
     }
 }
 
@@ -668,9 +576,8 @@ fn the_deepest_evaluator_trees_run_on_a_two_mib_stack() {
                 ("a[", "]"),
             ] {
                 let program = format!("{}1{}", open.repeat(31), close.repeat(31));
-                let (result, _, retained) = run(&[&program], b"a\n", Limits::default());
+                let (result, _) = run(&[&program], b"a\n", Limits::default());
                 assert_eq!(result, Ok(ExitCode::SUCCESS), "{program}");
-                assert_eq!(retained, 0);
             }
         })
         .unwrap()
@@ -681,17 +588,14 @@ fn the_deepest_evaluator_trees_run_on_a_two_mib_stack() {
 #[test]
 fn record_boundaries_utf8_and_field_updates_survive_chunking() {
     let input = format!("{}\nlast", "é".repeat(4097));
-    let (result, output, retained) =
-        run(&["{print length($0)}"], input.as_bytes(), Limits::default());
+    let (result, output) = run(&["{print length($0)}"], input.as_bytes(), Limits::default());
     assert_eq!(result, Ok(ExitCode::SUCCESS));
     assert_eq!(output, b"4097\n4\n");
-    assert_eq!(retained, 0);
-    let (result, output, retained) = run(
+    let (result, output) = run(
         &["{FS=\",\";print NF;$0=\"a,b\";print NF;OFS=\":\";NF=3;print;NF=1;print}"],
         b"a,b\nc,d\n",
         Limits::default(),
     );
     assert_eq!(result, Ok(ExitCode::SUCCESS));
     assert_eq!(output, b"1\n2\na:b:\na\n2\n2\na:b:\na\n");
-    assert_eq!(retained, 0);
 }

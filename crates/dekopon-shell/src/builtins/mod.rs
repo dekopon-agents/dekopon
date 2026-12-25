@@ -20,7 +20,6 @@ pub(crate) struct CommandResult {
     pub value: Value,
     pub status: ExitCode,
     pub suppress_newline: bool,
-    pub retained: Vec<dekopon_process::RetainedBytes>,
     pub merged: crate::interp::CapturedBytes,
 }
 
@@ -30,7 +29,6 @@ impl CommandResult {
             value,
             status: ExitCode::SUCCESS,
             suppress_newline: false,
-            retained: Vec::new(),
             job: None,
             merged: Default::default(),
         }
@@ -41,7 +39,6 @@ impl CommandResult {
             value: Value::Null,
             status,
             suppress_newline: false,
-            retained: Vec::new(),
             job: None,
             merged: Default::default(),
         }

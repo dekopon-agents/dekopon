@@ -1,7 +1,7 @@
 use std::{cell::LazyCell, iter::Peekable, num::NonZeroUsize, ops::Range, str::CharIndices};
 
 use clap::{Arg, ArgAction};
-use dekopon_process::{RetainedBytes, pipe::CHUNK_BYTES};
+use dekopon_process::pipe::CHUNK_BYTES;
 use regex_bites::{Captures, Regex};
 
 use crate::{
@@ -216,20 +216,6 @@ pub(crate) struct SedState {
     missing_newline: bool,
 }
 
-#[derive(Default)]
-struct Held {
-    text: String,
-    charge: Option<RetainedBytes>,
-}
-
-impl Held {
-    fn push(&mut self, part: &str, budget: &Budget) -> Result<(), CommandFailure> {
-        self.charge = Some(budget.charge_entry::<()>(self.charge.take(), part.len() as u64)?);
-        self.text.push_str(part);
-        Ok(())
-    }
-}
-
 fn refused(script: &str, what: &str) -> CommandFailure {
     CommandFailure::usage(format!("sed: {script:?} {what}"))
 }
@@ -366,13 +352,13 @@ impl Script {
     ) -> Result<bool, CommandFailure> {
         let text = line.strip_suffix('\n').unwrap_or(line);
         let newline = &line[text.len()..];
-        let mut held: Option<Held> = None;
+        let mut held: Option<String> = None;
         state
             .ranges
             .resize(self.commands.len(), RangeState::Unopened);
         for (index, command) in self.commands.iter().enumerate() {
             budget.check_deadline()?;
-            let space = held.as_ref().map_or(text, |held| held.text.as_str());
+            let space = held.as_deref().unwrap_or(text);
             if !command.selects(space, at, &mut state.ranges[index], budget)? {
                 continue;
             }
@@ -406,21 +392,21 @@ impl Script {
                         && state.end_line(newline, budget, emit)?);
                 }
                 Action::Substitute(substitution) => {
-                    let mut changed = Held::default();
-                    let end = substitution.replace(space, budget, |part, budget| {
-                        changed.push(part, budget)?;
+                    let mut changed = String::new();
+                    let end = substitution.replace(space, budget, |part, _| {
+                        changed.push_str(part);
                         Ok(true)
                     })?;
                     let Some(end) = end else { continue };
-                    changed.push(&space[end..], budget)?;
+                    changed.push_str(&space[end..]);
                     let changed = held.insert(changed);
-                    if substitution.print && !state.print(&changed.text, newline, budget, emit)? {
+                    if substitution.print && !state.print(changed, newline, budget, emit)? {
                         return Ok(false);
                     }
                 }
             }
         }
-        let space = held.as_ref().map_or(text, |held| held.text.as_str());
+        let space = held.as_deref().unwrap_or(text);
         Ok(self.quiet || state.print(space, newline, budget, emit)?)
     }
 }
@@ -782,17 +768,8 @@ impl Matcher {
                 needle,
                 ignore_case: true,
             } => {
-                let folded_len = line
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .map(char::len_utf8)
-                    .sum::<usize>();
-                let _charge = budget.charge_value_bytes(folded_len as u64)?;
                 let folded = line.to_lowercase();
-                let boundaries = line.chars().count() + 1;
-                let _map_charge =
-                    budget.charge_value_bytes((boundaries * size_of::<(usize, usize)>()) as u64)?;
-                let mut map = Vec::with_capacity(boundaries);
+                let mut map = Vec::with_capacity(line.chars().count() + 1);
                 let mut folded_at = 0;
                 for (original_at, character) in line.char_indices() {
                     map.push((folded_at, original_at));
@@ -1025,12 +1002,12 @@ fn character_code(
 
 #[cfg(test)]
 mod tests {
-    use dekopon_process::{ExitCode, LimitExceeded, Limits, ThreadName, pipe::CHUNK_BYTES};
+    use dekopon_process::{ExitCode, Limits, ThreadName, pipe::CHUNK_BYTES};
     use serde_json::{Value, json};
 
     use crate::{
         builtins::{
-            Builtin, CommandFailure, CommandResult, FatalError,
+            Builtin, CommandFailure, CommandResult,
             text::stream::{run_bytes, run_test},
         },
         limits::Budget,
@@ -1505,19 +1482,6 @@ mod tests {
             assert_refused(&[&arguments[..], &[&over]].concat(), named);
         }
         assert_eq!(sed_bytes(&[&command("a").repeat(3)], b"a\n"), b"a\n");
-    }
-
-    #[test]
-    fn a_line_that_keeps_growing_stops_at_the_memory_limit() {
-        let script = "s/a/&&/g;".repeat(60);
-        let failure = run_bytes(Builtin::Sed, &[&script], b"a\n").expect_err("2^60 bytes");
-        assert!(
-            matches!(
-                failure,
-                CommandFailure::Fatal(FatalError::Limit(LimitExceeded::ValueBytes { .. }))
-            ),
-            "{failure:?}"
-        );
     }
 
     #[test]

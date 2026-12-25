@@ -350,15 +350,12 @@ fn adjacent_empty_ifs_fields_spend_the_step_budget() {
 }
 
 #[test]
-fn continued_reads_obey_the_shared_value_budget() {
+fn a_read_joins_its_continued_lines() {
     use std::io::Write as _;
 
     // The writer must fit its payload into macOS's 8,192-byte socket buffer before reading starts.
-    for (lines, expected) in [(3, ExitCode::SUCCESS), (200, ExitCode::SYNTAX)] {
-        let limits = Limits {
-            max_value_bytes: 1024,
-            ..Limits::default()
-        };
+    for lines in [3, 200] {
+        let limits = Limits::default();
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().expect("script stdin");
         let stdin = dekopon_shell::ChildStdin::adopt(reader).expect("adopt script stdin");
         writer.set_nonblocking(true).expect("bound stdin write");
@@ -377,13 +374,11 @@ fn continued_reads_obey_the_shared_value_budget() {
             &Fixture::default(),
             &tree,
         );
-        assert_eq!(outcome.exit_code, expected, "{outcome:?}");
-        let output = std::str::from_utf8(&outcome.output).unwrap();
-        if expected == ExitCode::SYNTAX {
-            assert!(output.contains("bytes of values"), "{outcome:?}");
-        } else {
-            assert_eq!(output, format!("{}\n", "12345678".repeat(lines)));
-        }
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(
+            outcome.output,
+            format!("{}\n", "12345678".repeat(lines)).as_bytes()
+        );
     }
 }
 
@@ -443,28 +438,6 @@ fn review_unset_function_prefix_reveals_the_enclosing_binding() {
         "IFS=,; g() { unset IFS; probe args \"${IFS-unset}\"; }; f() { local IFS=';'; IFS=: g; probe args \"$IFS\"; }; f; probe args \"$IFS\"",
     ] {
         compare(script);
-    }
-}
-
-#[test]
-fn deferred_word_fragments_are_charged_before_splitting() {
-    for (count, expected) in [(3, ExitCode::SUCCESS), (128, ExitCode::SYNTAX)] {
-        let script = format!(
-            "unset IFS; v='{}'; : {}${{IFS:= }}",
-            " ".repeat(64),
-            "${v}".repeat(count)
-        );
-        let outcome = run_with(
-            &script,
-            Limits {
-                max_value_bytes: 2048,
-                ..Limits::default()
-            },
-        );
-        assert_eq!(outcome.exit_code, expected, "{outcome:?}");
-        if expected == ExitCode::SYNTAX {
-            assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-        }
     }
 }
 

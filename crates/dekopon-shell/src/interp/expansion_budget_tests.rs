@@ -40,7 +40,6 @@ pub(super) fn spawn_piped(command: &mut std::process::Command) -> std::process::
 
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
-const BUDGET: u64 = 1024 * 1024;
 const PEAK_BOUND: usize = 4 * 1024 * 1024;
 const STEPS: u64 = 4 * 1024 * 1024;
 
@@ -95,15 +94,9 @@ pub(super) fn allow_growth(bytes: usize) {
         .unwrap();
 }
 
-fn run_within(
-    growth: usize,
-    after_mark: usize,
-    max_value_bytes: u64,
-    script: &str,
-) -> ScriptOutcome {
+fn run_within(growth: usize, after_mark: usize, script: &str) -> ScriptOutcome {
     crate::supply_jq_worker();
     let limits = Limits {
-        max_value_bytes,
         max_steps: STEPS,
         ..Limits::default()
     };
@@ -116,85 +109,17 @@ fn run_within(
 }
 
 fn within_the_bound(script: &str) -> ScriptOutcome {
-    run_within(PEAK_BOUND, PEAK_BOUND, BUDGET, script)
+    run_within(PEAK_BOUND, PEAK_BOUND, script)
 }
 
 fn allocated_since_mark(script: &str) -> (ScriptOutcome, usize) {
-    let outcome = run_within(usize::MAX, usize::MAX, BUDGET, script);
+    let outcome = run_within(usize::MAX, usize::MAX, script);
     let allocated = ALLOCATOR.total_allocated() - ALLOCATED.load(Ordering::Relaxed);
     (outcome, allocated)
 }
 
-#[test]
-fn a_quadratic_pattern_replacement_is_refused_before_its_result_is_built() {
-    if ran_alone(
-        module_path!(),
-        "a_quadratic_pattern_replacement_is_refused_before_its_result_is_built",
-    ) {
-        return;
-    }
-    let outcome = within_the_bound(
-        "s=x; i=0; while [ \"$i\" -lt 14 ]; do s=\"$s$s\"; i=$((i+1)); done; t=${s//x/$s}; echo reached",
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("reached"), "{outcome:?}");
-}
-
-#[test]
-fn a_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
-    if ran_alone(
-        module_path!(),
-        "a_word_of_repeated_references_is_refused_before_it_outgrows_the_budget",
-    ) {
-        return;
-    }
-    let references = "$s".repeat(64);
-    let outcome = within_the_bound(&format!(
-        "s=x; i=0; while [ \"$i\" -lt 18 ]; do s=\"$s$s\"; i=$((i+1)); done; echo built; y=\"{references}\"; echo reached"
-    ));
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("built"), "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("reached"), "{outcome:?}");
-}
-
 fn doubled(times: u32) -> String {
     format!("s=x; i=0; while [ \"$i\" -lt {times} ]; do s=\"$s$s\"; i=$((i+1)); done")
-}
-
-#[test]
-fn a_default_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
-    if ran_alone(
-        module_path!(),
-        "a_default_word_of_repeated_references_is_refused_before_it_outgrows_the_budget",
-    ) {
-        return;
-    }
-    let references = "$s".repeat(64);
-    let outcome = within_the_bound(&format!(
-        "{}; y=${{unset:-{references}}}; echo reached",
-        doubled(18)
-    ));
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("reached"), "{outcome:?}");
-}
-
-#[test]
-fn a_local_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
-    if ran_alone(
-        module_path!(),
-        "a_local_word_of_repeated_references_is_refused_before_it_outgrows_the_budget",
-    ) {
-        return;
-    }
-    let references = "$s".repeat(64);
-    let outcome = within_the_bound(&format!(
-        "{}; f() {{ local y={references}; }}; f; echo reached",
-        doubled(18)
-    ));
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("reached"), "{outcome:?}");
 }
 
 #[test]
@@ -219,7 +144,6 @@ fn quoting_an_array_renders_into_one_buffer() {
     let outcome = run_within(
         PEAK_BOUND,
         3 * 256 * 1024,
-        BUDGET,
         &format!(
             "{}; a=({}); mark; y=\"${{a[@]}}\"; echo reached",
             doubled(15),
@@ -245,68 +169,6 @@ fn stripped_values_keep_no_capacity_of_their_source() {
         let outcome = within_the_bound(&format!("{}; {assignments}; echo reached", doubled(18)));
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     }
-}
-
-#[test]
-fn nested_strip_patterns_charge_the_source_they_hold() {
-    if ran_alone(
-        module_path!(),
-        "nested_strip_patterns_charge_the_source_they_hold",
-    ) {
-        return;
-    }
-    let nested = format!("{}x{}", "${s#".repeat(20), "}".repeat(20));
-    let outcome = within_the_bound(&format!("{}; y={nested}; echo reached", doubled(18)));
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-}
-
-#[test]
-fn an_append_loop_grows_in_place_until_the_value_limit() {
-    if ran_alone(
-        module_path!(),
-        "an_append_loop_grows_in_place_until_the_value_limit",
-    ) {
-        return;
-    }
-    let outcome = within_the_bound("s=; while :; do s+=xxxxxxxxxxxxxxxx; done");
-    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
-    assert_eq!(
-        (outcome.exit_code, outcome.output.as_str()),
-        (refused.exit_code, refused.output.as_str()),
-        "{outcome:?}"
-    );
-}
-
-#[test]
-fn a_prefix_append_charges_a_parameter_before_copying_it() {
-    if ran_alone(
-        module_path!(),
-        "a_prefix_append_charges_a_parameter_before_copying_it",
-    ) {
-        return;
-    }
-    let outcome = run_within(
-        PEAK_BOUND,
-        384 * 1024,
-        BUDGET,
-        &format!(
-            "{}; u=$s; v=$s; x=; mark; x+=$s :; echo reached",
-            doubled(18)
-        ),
-    );
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("reached"), "{outcome:?}");
-}
-
-#[test]
-fn an_append_charges_its_word_once() {
-    if ran_alone(module_path!(), "an_append_charges_its_word_once") {
-        return;
-    }
-    let literal = "x".repeat(640 * 1024);
-    let outcome = within_the_bound(&format!("s=; s+={literal}; echo reached"));
-    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert_eq!(outcome.output, "reached");
 }
 
 #[test]
@@ -359,72 +221,59 @@ fn reading_an_element_or_the_count_does_not_copy_the_array() {
 }
 
 #[test]
-fn a_background_job_charges_its_copy_of_the_locals_before_holding_it() {
+fn a_write_far_past_the_end_is_refused_before_its_holes_are_allocated() {
     if ran_alone(
         module_path!(),
-        "a_background_job_charges_its_copy_of_the_locals_before_holding_it",
+        "a_write_far_past_the_end_is_refused_before_its_holes_are_allocated",
     ) {
         return;
     }
-    let local = "x".repeat(600 * 1024);
-    for value in [local.clone(), format!("({local})")] {
-        assert_bounded_value_refusal(&format!(
-            "f() {{ local big; big={value}; true & }}; f; echo reached"
-        ));
-    }
-}
-
-fn assert_bounded_value_refusal(script: &str) {
-    let outcome = within_the_bound(script);
-    assert_value_refusal(script, &outcome);
-}
-
-fn assert_value_refusal(script: &str, outcome: &ScriptOutcome) {
-    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
+    let outcome = within_the_bound("a[200000000]=x; echo reached");
+    let refused = ScriptOutcome::refused(LimitExceeded::Steps { maximum: STEPS });
     assert_eq!(
-        (outcome.exit_code, outcome.output.as_str()),
-        (refused.exit_code, refused.output.as_str()),
-        "{script}: {outcome:?}"
+        (outcome.exit_code, outcome.output),
+        (refused.exit_code, refused.output)
+    );
+}
+
+fn assert_grows_in_place(append: &str, length: &str, added: usize) {
+    let appends = |count: usize| {
+        let (outcome, allocated) = allocated_since_mark(&format!(
+            "i=0; while [ $i -lt {count} ]; do {append}; i=$((i+1)); done; echo \"{length}\""
+        ));
+        assert_eq!(outcome.output, (added * count).to_string(), "{outcome:?}");
+        allocated
+    };
+    let (once, twice) = (appends(2_000), appends(4_000));
+    assert!(
+        twice < 3 * once,
+        "{append}: 2,000 allocated {once} bytes and 4,000 allocated {twice}"
     );
 }
 
 #[test]
-fn an_array_append_loop_grows_in_place_until_the_value_limit() {
+fn an_append_loop_does_not_copy_its_text_each_turn() {
     if ran_alone(
         module_path!(),
-        "an_array_append_loop_grows_in_place_until_the_value_limit",
+        "an_append_loop_does_not_copy_its_text_each_turn",
+    ) {
+        return;
+    }
+    let text = "x".repeat(64);
+    assert_grows_in_place(&format!("s+={text}"), "${#s}", text.len());
+}
+
+#[test]
+fn an_array_append_loop_does_not_copy_the_array_each_turn() {
+    if ran_alone(
+        module_path!(),
+        "an_array_append_loop_does_not_copy_the_array_each_turn",
     ) {
         return;
     }
     let element = "x".repeat(64);
-    assert_bounded_value_refusal(&format!("while :; do a+=({element}); done"));
-    assert_bounded_value_refusal(&format!("a=(); while :; do a[0]+={element}; done"));
-    assert_bounded_value_refusal(&format!("while :; do a[${{#a[@]}}]={element}; done"));
-}
-
-#[test]
-fn an_empty_element_loop_reaches_the_value_limit_before_the_step_limit() {
-    if ran_alone(
-        module_path!(),
-        "an_empty_element_loop_reaches_the_value_limit_before_the_step_limit",
-    ) {
-        return;
-    }
-    // With serde_json's preserve_order, the empty entries alone can exceed PEAK_BOUND.
-    let script = "while :; do a+=(''); done";
-    let outcome = within_the_bound(script);
-    assert_value_refusal(script, &outcome);
-}
-
-#[test]
-fn a_write_far_past_the_end_charges_its_holes_before_allocating_them() {
-    if ran_alone(
-        module_path!(),
-        "a_write_far_past_the_end_charges_its_holes_before_allocating_them",
-    ) {
-        return;
-    }
-    assert_bounded_value_refusal("a[200000000]=x; echo reached");
+    assert_grows_in_place(&format!("a+=({element})"), "${#a[@]}", 1);
+    assert_grows_in_place(&format!("a[0]+={element}"), "${#a}", element.len());
 }
 
 #[test]
@@ -432,22 +281,27 @@ fn indexed_appends_allocate_linearly() {
     if ran_alone(module_path!(), "indexed_appends_allocate_linearly") {
         return;
     }
-    let appends = |count: usize| {
-        let (outcome, allocated) = allocated_since_mark(&format!(
-            "i=0; while [ $i -lt {count} ]; do a[${{#a[@]}}]=v; i=$((i+1)); done; echo \"${{#a[@]}}\""
-        ));
-        assert_eq!(outcome.output, count.to_string(), "{outcome:?}");
-        allocated
-    };
-    let (once, twice) = (appends(2_000), appends(4_000));
-    assert!(
-        twice < 3 * once,
-        "2,000 appends allocated {once} bytes and 4,000 allocated {twice}"
+    assert_grows_in_place("a[${#a[@]}]=v", "${#a[@]}", 1);
+}
+
+#[test]
+fn awk_prints_large_values_without_joining_them() {
+    if ran_alone(
+        module_path!(),
+        "awk_prints_large_values_without_joining_them",
+    ) {
+        return;
+    }
+    let outcome = run_within(
+        10 * 1024 * 1024,
+        usize::MAX,
+        "awk 'BEGIN{s=\"x\";for(i=0;i<22;i++)s=s s;print s,s,s}' | wc -c",
     );
+    assert_eq!(outcome.output, (3 * (4 << 20) + 3).to_string());
 }
 
 fn assert_small_objects_stay_text(script: &str, check: impl FnOnce(&str)) {
-    let outcome = run_within(16_000_000, 16_000_000, 4 * 1024 * 1024, script);
+    let outcome = run_within(16_000_000, 16_000_000, script);
     let shown = script.get(..40).unwrap_or(script);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{shown}");
     check(&outcome.output);

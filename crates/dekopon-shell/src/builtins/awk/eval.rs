@@ -5,66 +5,39 @@ use std::{
 };
 
 use super::parse::{Binary, Expr, ExprKind, Function, Phase, Stmt, StmtKind, Unary};
-use super::{AwkError, ChargedRegex, Compiled, RunError, RuntimeError, RuntimeKind};
+use super::{AwkError, Compiled, RunError, RuntimeError, RuntimeKind, compile_regex};
 use crate::{builtins::CommandFailure, limits::Budget};
-use dekopon_process::{LimitExceeded, RetainedBytes};
+use regex_bites::Regex;
 
 #[derive(Clone, Debug)]
-pub(super) struct Text(Arc<StoredText>);
-
-#[derive(Debug)]
-struct StoredText {
-    text: String,
-    _charge: RetainedBytes,
-}
+pub(super) struct Text(Arc<String>);
 
 impl Text {
     pub fn new(source: &str, budget: &Budget) -> Result<Self, AwkError> {
-        Self::build(source.len(), budget, || source.to_owned())
-    }
-    pub fn build(
-        size: usize,
-        budget: &Budget,
-        build: impl FnOnce() -> String,
-    ) -> Result<Self, AwkError> {
         budget.check_deadline()?;
-        let mut charge = budget.charge_value_bytes(size as u64)?;
-        let text = build();
-        debug_assert!(text.len() <= size);
-        charge.shrink(size.saturating_sub(text.len()) as u64);
-        Ok(Self::owned(text, charge))
+        Ok(Self::owned(source.to_owned()))
     }
-    pub fn owned(text: String, charge: RetainedBytes) -> Self {
-        Self(Arc::new(StoredText {
-            text,
-            _charge: charge,
-        }))
+    pub fn owned(text: String) -> Self {
+        Self(Arc::new(text))
     }
     pub fn as_str(&self) -> &str {
-        &self.0.text
+        &self.0
     }
 }
 
+#[derive(Default)]
 struct Builder {
     text: String,
-    charge: RetainedBytes,
 }
 
 impl Builder {
-    fn new(budget: &Budget) -> Result<Self, AwkError> {
-        Ok(Self {
-            text: String::new(),
-            charge: budget.charge_value_bytes(0)?,
-        })
-    }
     fn append(&mut self, text: &str, budget: &Budget) -> Result<(), AwkError> {
         budget.check_deadline()?;
-        self.charge.grow(text.len() as u64)?;
         self.text.push_str(text);
         Ok(())
     }
     fn finish(self) -> Text {
-        Text::owned(self.text, self.charge)
+        Text::owned(self.text)
     }
 
     fn replacement(
@@ -203,15 +176,7 @@ impl Value {
     }
 }
 
-struct Slot {
-    value: Value,
-    _charge: RetainedBytes,
-}
-
-struct Array {
-    elements: BTreeMap<String, Slot>,
-    _charge: RetainedBytes,
-}
+type Array = BTreeMap<String, Value>;
 
 pub(super) enum Pattern {
     Literal(usize),
@@ -242,9 +207,9 @@ pub(super) enum Flow {
 pub(super) struct Engine<'a> {
     compiled: &'a Compiled,
     pub budget: &'a mut Budget,
-    variables: BTreeMap<String, Slot>,
+    variables: BTreeMap<String, Value>,
     arrays: BTreeMap<String, Array>,
-    fields: Vec<Slot>,
+    fields: Vec<Value>,
     record: Value,
     pub nr: f64,
     fs: Value,
@@ -252,16 +217,14 @@ pub(super) struct Engine<'a> {
     ors: Value,
     rstart: f64,
     rlength: f64,
-    cache: VecDeque<(Text, ChargedRegex)>,
+    cache: VecDeque<(Text, Regex)>,
     ranges: Vec<bool>,
-    _range_charge: RetainedBytes,
     pub status: u8,
     pub reader_gone: bool,
 }
 
 impl<'a> Engine<'a> {
     pub fn new(compiled: &'a Compiled, budget: &'a mut Budget) -> Result<Self, AwkError> {
-        let range_charge = budget.charge_value_bytes(compiled.program.rules.len() as u64)?;
         Ok(Self {
             compiled,
             variables: BTreeMap::new(),
@@ -276,7 +239,6 @@ impl<'a> Engine<'a> {
             rlength: -1.0,
             cache: VecDeque::new(),
             ranges: vec![false; compiled.program.rules.len()],
-            _range_charge: range_charge,
             status: 0,
             reader_gone: false,
             budget,
@@ -286,14 +248,6 @@ impl<'a> Engine<'a> {
         AwkError::Runtime(RuntimeError {
             kind,
             record: self.nr,
-        })
-    }
-    fn size(&self, size: Option<usize>) -> Result<usize, AwkError> {
-        size.ok_or_else(|| {
-            LimitExceeded::ValueBytes {
-                maximum: self.budget.max_value_bytes(),
-            }
-            .into()
         })
     }
     fn field_index(&self, value: f64) -> Result<usize, AwkError> {
@@ -312,10 +266,7 @@ impl<'a> Engine<'a> {
             "ORS" => self.ors.clone(),
             "RSTART" => Value::Num(self.rstart),
             "RLENGTH" => Value::Num(self.rlength),
-            _ => self
-                .variables
-                .get(name)
-                .map_or(Value::Uninit, |slot| slot.value.clone()),
+            _ => self.variables.get(name).cloned().unwrap_or(Value::Uninit),
         }
     }
     pub fn set_variable(&mut self, name: &str, value: Value) -> Result<(), AwkError> {
@@ -340,60 +291,20 @@ impl<'a> Engine<'a> {
             "RLENGTH" => self.rlength = value.number(),
             _ => {
                 if let Some(slot) = self.variables.get_mut(name) {
-                    slot.value = value;
+                    *slot = value;
                 } else {
-                    let charge = self.budget.charge_value_bytes(name.len() as u64 + 64)?;
-                    self.variables.insert(
-                        name.to_owned(),
-                        Slot {
-                            value,
-                            _charge: charge,
-                        },
-                    );
+                    self.variables.insert(name.to_owned(), value);
                 }
             }
         }
         Ok(())
     }
-    fn array(&mut self, name: &str) -> Result<&mut Array, AwkError> {
-        if !self.arrays.contains_key(name) {
-            let charge = self.budget.charge_value_bytes(name.len() as u64 + 64)?;
-            self.arrays.insert(
-                name.to_owned(),
-                Array {
-                    elements: BTreeMap::new(),
-                    _charge: charge,
-                },
-            );
-        }
-        Ok(self.arrays.get_mut(name).expect("inserted array"))
-    }
-    fn set_element(&mut self, name: &str, key: &str, value: Value) -> Result<(), AwkError> {
-        if let Some(slot) = self.array(name)?.elements.get_mut(key) {
-            slot.value = value;
-        } else {
-            let charge = self.budget.charge_value_bytes(key.len() as u64 + 64)?;
-            self.array(name)?.elements.insert(
-                key.to_owned(),
-                Slot {
-                    value,
-                    _charge: charge,
-                },
-            );
-        }
-        Ok(())
-    }
-    fn get_element(&mut self, name: &str, key: &str) -> Result<Value, AwkError> {
-        if !self.array(name)?.elements.contains_key(key) {
-            self.set_element(name, key, Value::Uninit)?;
-        }
-        Ok(self
-            .array(name)?
-            .elements
-            .get(key)
-            .expect("inserted element")
-            .value
-            .clone())
+    fn element(&mut self, name: &str, key: &str) -> &mut Value {
+        self.arrays
+            .entry(name.to_owned())
+            .or_default()
+            .entry(key.to_owned())
+            .or_insert(Value::Uninit)
     }
     fn place<'e>(&mut self, expr: &'e Expr) -> Result<Place<'e>, AwkError> {
         match &expr.kind {
@@ -423,10 +334,10 @@ impl<'a> Engine<'a> {
     fn get(&mut self, place: &Place<'_>) -> Result<Value, AwkError> {
         match place {
             Place::Variable(name) => Ok(self.get_variable(name)),
-            Place::Element(name, key) => self.get_element(name, key.as_str()),
+            Place::Element(name, key) => Ok(self.element(name, key.as_str()).clone()),
             Place::Field(0) => Ok(self.record.clone()),
             Place::Field(index) => match self.fields.get(index - 1) {
-                Some(slot) => Ok(slot.value.clone()),
+                Some(value) => Ok(value.clone()),
                 None => Ok(Value::Str(Text::new("", self.budget)?)),
             },
         }
@@ -434,11 +345,14 @@ impl<'a> Engine<'a> {
     fn put(&mut self, place: Place<'_>, value: Value) -> Result<(), AwkError> {
         match place {
             Place::Variable(name) => self.set_variable(name, value),
-            Place::Element(name, key) => self.set_element(name, key.as_str(), value),
+            Place::Element(name, key) => {
+                *self.element(name, key.as_str()) = value;
+                Ok(())
+            }
             Place::Field(0) => self.set_record(value),
             Place::Field(index) => {
                 self.resize_fields(self.fields.len().max(index))?;
-                self.fields[index - 1].value = value;
+                self.fields[index - 1] = value;
                 self.rebuild()
             }
         }
@@ -446,36 +360,21 @@ impl<'a> Engine<'a> {
     fn resize_fields(&mut self, count: usize) -> Result<(), AwkError> {
         self.fields.truncate(count);
         while self.fields.len() < count {
-            let charge = self.budget.charge_value_bytes(32)?;
-            let value = Value::Str(Text::new("", self.budget)?);
-            self.fields.push(Slot {
-                value,
-                _charge: charge,
-            });
+            self.fields.push(Value::Str(Text::new("", self.budget)?));
         }
         Ok(())
     }
     fn rebuild(&mut self) -> Result<(), AwkError> {
         self.budget.check_deadline()?;
         let ofs = self.ofs.text(self.budget)?;
-        let mut size = self.size(
-            self.fields
-                .len()
-                .saturating_sub(1)
-                .checked_mul(ofs.as_str().len()),
-        )?;
-        for field in &self.fields {
-            size = self.size(size.checked_add(field.value.text(self.budget)?.as_str().len()))?;
-        }
-        let charge = self.budget.charge_value_bytes(size as u64)?;
-        let mut text = String::with_capacity(size);
+        let mut text = String::new();
         for (index, field) in self.fields.iter().enumerate() {
             if index != 0 {
                 text.push_str(ofs.as_str());
             }
-            text.push_str(field.value.text(self.budget)?.as_str());
+            text.push_str(field.text(self.budget)?.as_str());
         }
-        self.record = Value::Str(Text::owned(text, charge));
+        self.record = Value::Str(Text::owned(text));
         Ok(())
     }
     pub fn set_record(&mut self, value: Value) -> Result<(), AwkError> {
@@ -486,7 +385,7 @@ impl<'a> Engine<'a> {
         self.record = value;
         Ok(())
     }
-    pub fn seed_regex(&mut self, source: Text, regex: ChargedRegex) {
+    pub fn seed_regex(&mut self, source: Text, regex: Regex) {
         if self.cache.len() == 16 {
             self.cache.pop_front();
         }
@@ -505,15 +404,12 @@ impl<'a> Engine<'a> {
                 self.cache.pop_front();
             }
             self.budget.check_deadline()?;
-            let regex =
-                ChargedRegex::compile(source.as_str(), self.budget).map_err(
-                    |error| match error {
-                        AwkError::Refused(refusal) => self.error(RuntimeKind::Refused(refusal)),
-                        other @ (AwkError::Syntax { .. }
-                        | AwkError::Runtime(_)
-                        | AwkError::Limit(_)) => other,
-                    },
-                )?;
+            let regex = compile_regex(source.as_str()).map_err(|error| match error {
+                AwkError::Refused(refusal) => self.error(RuntimeKind::Refused(refusal)),
+                other @ (AwkError::Syntax { .. } | AwkError::Runtime(_) | AwkError::Limit(_)) => {
+                    other
+                }
+            })?;
             self.cache.push_back((source.clone(), regex));
         }
         Ok(self.cache.len() - 1)
@@ -525,10 +421,10 @@ impl<'a> Engine<'a> {
         at: usize,
     ) -> Result<Option<Range<usize>>, AwkError> {
         let regex = match pattern {
-            Pattern::Literal(index) => &self.compiled.regexes[*index].regex,
+            Pattern::Literal(index) => &self.compiled.regexes[*index],
             Pattern::Dynamic(source) => {
                 let index = self.cached(source)?;
-                &self.cache[index].1.regex
+                &self.cache[index].1
             }
         };
         self.budget.check_deadline()?;
@@ -571,7 +467,7 @@ impl<'a> Engine<'a> {
         self.cached(&text)?;
         Ok(Separator::Regex(Pattern::Dynamic(text)))
     }
-    fn split(&mut self, text: &str, separator: &Separator) -> Result<Vec<Slot>, AwkError> {
+    fn split(&mut self, text: &str, separator: &Separator) -> Result<Vec<Value>, AwkError> {
         self.budget.check_deadline()?;
         let mut fields = Vec::new();
         if text.is_empty() {
@@ -607,16 +503,11 @@ impl<'a> Engine<'a> {
         }
         Ok(fields)
     }
-    fn push_field(&self, fields: &mut Vec<Slot>, text: &str) -> Result<(), AwkError> {
+    fn push_field(&self, fields: &mut Vec<Value>, text: &str) -> Result<(), AwkError> {
         if fields.len() == 65536 {
             return Err(self.error(RuntimeKind::Fields));
         }
-        let charge = self.budget.charge_value_bytes(32)?;
-        let value = Value::input(Text::new(text, self.budget)?);
-        fields.push(Slot {
-            value,
-            _charge: charge,
-        });
+        fields.push(Value::input(Text::new(text, self.budget)?));
         Ok(())
     }
     fn expression(&mut self, expression: &Expr) -> Result<Value, AwkError> {
@@ -691,7 +582,7 @@ impl<'a> Engine<'a> {
                 Ok(Value::Num(f64::from(
                     self.arrays
                         .get(name)
-                        .is_some_and(|a| a.elements.contains_key(key.as_str())),
+                        .is_some_and(|a| a.contains_key(key.as_str())),
                 )))
             }
             ExprKind::Call(function, args) => self.call(*function, args),
@@ -737,13 +628,7 @@ impl<'a> Engine<'a> {
                 self.budget.check_deadline()?;
                 let a = left.text(self.budget)?;
                 let b = right.text(self.budget)?;
-                let size = self.size(a.as_str().len().checked_add(b.as_str().len()))?;
-                return Ok(Value::Str(Text::build(size, self.budget, || {
-                    let mut text = String::with_capacity(size);
-                    text.push_str(a.as_str());
-                    text.push_str(b.as_str());
-                    text
-                })?));
+                return Ok(Value::Str(Text::owned([a.as_str(), b.as_str()].concat())));
             }
             Binary::Lt => f64::from(left.compare(&right, self.budget)? == Some(Less)),
             Binary::Le => {
@@ -876,10 +761,8 @@ impl Engine<'_> {
             }
             StmtKind::ForIn { key, array, body } => {
                 let mut keys = Vec::new();
-                let mut charge = self.budget.charge_value_bytes(0)?;
                 if let Some(array) = self.arrays.get(array) {
-                    for name in array.elements.keys() {
-                        charge.grow(32)?;
+                    for name in array.keys() {
                         keys.push(Text::new(name, self.budget)?);
                     }
                 }
@@ -887,7 +770,7 @@ impl Engine<'_> {
                     if self
                         .arrays
                         .get(array)
-                        .is_some_and(|a| a.elements.contains_key(name.as_str()))
+                        .is_some_and(|a| a.contains_key(name.as_str()))
                     {
                         self.set_variable(key, Value::Str(name))?;
                         match self.statement(body, emit)? {
@@ -916,9 +799,9 @@ impl Engine<'_> {
                 if let Some(array) = self.arrays.get_mut(name) {
                     match key {
                         Some(key) => {
-                            array.elements.remove(key.as_str());
+                            array.remove(key.as_str());
                         }
-                        None => array.elements.clear(),
+                        None => array.clear(),
                     }
                 }
             }
@@ -930,9 +813,6 @@ impl Engine<'_> {
         args: &[Expr],
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<Flow, RunError> {
-        let _charge = self
-            .budget
-            .charge_value_bytes(args.len().max(1) as u64 * 32)?;
         let values = if args.is_empty() {
             vec![self.record.clone()]
         } else {
@@ -985,7 +865,6 @@ impl Engine<'_> {
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<Flow, RunError> {
         self.budget.check_deadline()?;
-        let _charge = self.budget.charge_value_bytes(args.len() as u64 * 32)?;
         let values = args
             .iter()
             .map(|arg| self.expression(arg))
@@ -1014,13 +893,12 @@ impl Engine<'_> {
     }
     fn sprintf(&mut self, args: &[Expr]) -> Result<Value, AwkError> {
         self.budget.check_deadline()?;
-        let _charge = self.budget.charge_value_bytes(args.len() as u64 * 32)?;
         let values = args
             .iter()
             .map(|arg| self.expression(arg))
             .collect::<Result<Vec<_>, _>>()?;
         let format = values[0].text(self.budget)?;
-        let mut output = Builder::new(self.budget)?;
+        let mut output = Builder::default();
         super::format::write(
             "sprintf",
             format.as_str(),
@@ -1042,7 +920,7 @@ impl Engine<'_> {
                             && self.compiled.program.arrays.contains(name)
                         {
                             return Ok(Value::Num(
-                                self.arrays.get(name).map_or(0, |a| a.elements.len()) as f64,
+                                self.arrays.get(name).map_or(0, |a| a.len()) as f64
                             ));
                         }
                         self.expression(expr)?
@@ -1083,21 +961,11 @@ impl Engine<'_> {
             Function::Tolower | Function::Toupper => {
                 let text = self.expression(&args[0])?.text(self.budget)?;
                 let text = text.as_str();
-                Ok(Value::Str(if function == Function::Tolower {
-                    let size = text
-                        .chars()
-                        .flat_map(char::to_lowercase)
-                        .map(char::len_utf8)
-                        .sum();
-                    Text::build(size, self.budget, || text.to_lowercase())?
+                Ok(Value::Str(Text::owned(if function == Function::Tolower {
+                    text.to_lowercase()
                 } else {
-                    let size = text
-                        .chars()
-                        .flat_map(char::to_uppercase)
-                        .map(char::len_utf8)
-                        .sum();
-                    Text::build(size, self.budget, || text.to_uppercase())?
-                }))
+                    text.to_uppercase()
+                })))
             }
             Function::Sprintf => self.sprintf(args),
             Function::Int
@@ -1186,12 +1054,12 @@ impl Engine<'_> {
             Some(expr) => self.split_separator(expr)?,
             None => self.separator(self.fs.text(self.budget)?)?,
         };
-        self.array(name)?.elements.clear();
+        self.arrays.entry(name.clone()).or_default().clear();
         let fields = self.split(text.as_str(), &separator)?;
         let count = fields.len();
         for (index, field) in fields.into_iter().enumerate() {
             let key = Value::Num((index + 1) as f64).text(self.budget)?;
-            self.set_element(name, key.as_str(), field.value)?;
+            *self.element(name, key.as_str()) = field;
         }
         Ok(Value::Num(count as f64))
     }
@@ -1231,7 +1099,7 @@ impl Engine<'_> {
         };
         let input = self.get(&place)?.text(self.budget)?;
         let text = input.as_str();
-        let mut output = Builder::new(self.budget)?;
+        let mut output = Builder::default();
         let (mut cursor, mut at, mut count) = (0, 0, 0_usize);
         let mut nonempty_end = None;
         while let Some(found) = self.find(&pattern, text, at)? {

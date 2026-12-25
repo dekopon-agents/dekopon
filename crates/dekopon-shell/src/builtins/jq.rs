@@ -67,17 +67,13 @@ impl Options {
     }
 }
 
-fn request_header(
-    opts: &mut Options,
-    budget: &Budget,
-) -> Result<(Vec<u8>, dekopon_process::RetainedBytes), CommandFailure> {
+fn request_header(opts: &mut Options) -> Result<Vec<u8>, CommandFailure> {
     let header =
         serde_json::to_vec(&(&opts.filter, opts.slurp && !opts.null_input, &opts.bindings))
             .map_err(|error| CommandFailure::failed(format!("jq: worker request: {error}")))?;
-    let charge = budget.charge_value_bytes(header.len() as u64)?;
     drop(std::mem::take(&mut opts.bindings));
     drop(std::mem::take(&mut opts.filter));
-    Ok((header, charge))
+    Ok(header)
 }
 
 pub(crate) fn options(arguments: &[String]) -> Result<(Options, Vec<String>), CommandFailure> {
@@ -183,7 +179,6 @@ fn collect(
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<bool, CommandFailure> {
     let mut line = Vec::new();
-    let mut charge = budget.charge_value_bytes(0)?;
     loop {
         let wait = budget
             .remaining()
@@ -193,7 +188,6 @@ fn collect(
             Ok(ReadOutput::Bytes(bytes)) => {
                 for part in bytes.split_inclusive(|byte| *byte == b'\n') {
                     let text = part.strip_suffix(b"\n").unwrap_or(part);
-                    charge.grow(text.len() as u64)?;
                     line.extend_from_slice(text);
                     if text.len() == part.len() {
                         continue;
@@ -201,7 +195,6 @@ fn collect(
                     budget.charge_step()?;
                     let mut result = std::mem::take(&mut line);
                     if raw && result.starts_with(b"\"") {
-                        let encoded = result.len();
                         result = serde_json::from_slice::<String>(&result)
                             .map_err(|error| {
                                 CommandFailure::failed(format!(
@@ -209,12 +202,10 @@ fn collect(
                                 ))
                             })?
                             .into_bytes();
-                        charge.shrink((encoded - result.len()) as u64);
                     }
                     if !emit(&result)? || !emit(b"\n")? {
                         return Ok(false);
                     }
-                    charge = budget.charge_value_bytes(0)?;
                 }
             }
             Ok(ReadOutput::Failed(error)) => {
@@ -272,7 +263,7 @@ fn evaluate(
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<(), CommandFailure> {
     let [writer_permit, errors_permit, reader_permit] = budget.tree().shell_threads().reserve()?;
-    let (header, _header_charge) = request_header(&mut opts, budget)?;
+    let header = request_header(&mut opts)?;
     let path =
         executable().ok_or_else(|| CommandFailure::failed("jq: no worker executable supplied"))?;
     let mut child = WorkerChild::spawn(path)
@@ -686,7 +677,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_header_releases_binding_copies_and_orders_last_appearances() {
+    fn the_request_header_keeps_the_last_of_repeated_bindings() {
         let (mut opts, _) = options(
             &[
                 "--arg", "s", "first", "--arg", "t", "two", "--arg", "s", "last", "$s",
@@ -696,58 +687,16 @@ mod tests {
         .expect("valid bindings");
         let expected = serde_json::to_vec(&("$s", false, [("t", "two"), ("s", "last")]))
             .expect("expected header");
-        let binding_bytes: usize = opts
-            .bindings
-            .iter()
-            .map(|(name, value)| name.len() + value.len())
-            .sum();
-        let limit = expected.len() + 1;
-        assert!(binding_bytes > 1);
-        assert!(expected.len() + binding_bytes > limit);
-        let budget = Budget::start(dekopon_process::Limits {
-            max_value_bytes: limit as u64,
-            ..dekopon_process::Limits::default()
-        });
-        let (header, charge) =
-            request_header(&mut opts, &budget).expect("one retained header fits");
-        assert_eq!(header, expected);
-        assert!(
-            opts.bindings.is_empty(),
-            "bindings must not coexist with the charged header"
-        );
-        assert_eq!(budget.value_bytes(), header.len() as u64);
-        drop(charge);
-        assert_eq!(budget.value_bytes(), 0);
+        assert_eq!(request_header(&mut opts).expect("header"), expected);
     }
 
-    #[test]
-    fn emitted_output_releases_its_charge() {
-        let (sender, receiver) = sync_channel(2);
-        sender
-            .send(ReadOutput::Bytes(b"\"retained\"\n".to_vec()))
-            .unwrap();
-        sender.send(ReadOutput::Done).unwrap();
-        let mut budget = Budget::start(dekopon_process::Limits::default());
-        let mut output = Vec::new();
-        collect(&receiver, &mut budget, false, &mut |bytes| {
-            output.extend_from_slice(bytes);
-            Ok(true)
-        })
-        .expect("collect output");
-        assert_eq!(output, b"\"retained\"\n");
-        assert_eq!(budget.value_bytes(), 0);
-    }
-
-    fn collect_chunks(chunks: &[&[u8]], max_value_bytes: u64) -> Result<Vec<u8>, CommandFailure> {
+    fn collect_chunks(chunks: &[&[u8]]) -> Result<Vec<u8>, CommandFailure> {
         let (sender, receiver) = sync_channel(chunks.len() + 1);
         for chunk in chunks {
             sender.send(ReadOutput::Bytes(chunk.to_vec())).unwrap();
         }
         sender.send(ReadOutput::Done).unwrap();
-        let mut budget = Budget::start(dekopon_process::Limits {
-            max_value_bytes,
-            ..dekopon_process::Limits::default()
-        });
+        let mut budget = Budget::start(dekopon_process::Limits::default());
         let mut output = Vec::new();
         collect(&receiver, &mut budget, false, &mut |bytes| {
             output.extend_from_slice(bytes);
@@ -757,30 +706,18 @@ mod tests {
     }
 
     #[test]
-    fn each_result_is_charged_alone_however_its_bytes_arrive() {
+    fn results_are_the_same_however_their_bytes_arrive() {
         let whole: &[&[u8]] = &[b"[1,2]\n[3,4]\n"];
         let split: &[&[u8]] = &[b"[1,", b"2]\n[3", b",4]", b"\n"];
         for chunks in [whole, split] {
-            assert_eq!(collect_chunks(chunks, 5).unwrap(), b"[1,2]\n[3,4]\n");
-            assert_eq!(
-                collect_chunks(chunks, 4),
-                Err(LimitExceeded::ValueBytes { maximum: 4 }.into())
-            );
+            assert_eq!(collect_chunks(chunks).unwrap(), b"[1,2]\n[3,4]\n");
         }
-    }
-
-    #[test]
-    fn a_result_is_charged_before_its_newline_arrives() {
-        assert_eq!(
-            collect_chunks(&[b"[1,2]"], 4),
-            Err(LimitExceeded::ValueBytes { maximum: 4 }.into())
-        );
     }
 
     #[test]
     fn a_result_cut_off_before_its_newline_is_an_error() {
         assert_eq!(
-            collect_chunks(&[b"[1,2]\n", b"[3"], 64),
+            collect_chunks(&[b"[1,2]\n", b"[3"]),
             Err(CommandFailure::failed(
                 "jq: invalid worker output: it stopped in the middle of a result"
             ))

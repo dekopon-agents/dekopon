@@ -16,8 +16,7 @@ mod tree;
 mod usage;
 pub use threads::{ShellThreads, ThreadName, ThreadPermit};
 pub use tree::{
-    AssetChange, CallBudget, JobAssets, Lender, ProcessLink, RetainedBytes, Shortfall, StopNotice,
-    TreeContext, Unused,
+    AssetChange, CallBudget, JobAssets, Lender, ProcessLink, Shortfall, StopNotice, TreeContext,
 };
 pub use usage::{UsageMeter, UsageTotal};
 
@@ -27,7 +26,6 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2_000;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_CAPABILITY_CALLS: u32 = 32;
-pub const DEFAULT_MAX_VALUE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Limits {
@@ -37,7 +35,6 @@ pub struct Limits {
     pub max_output_lines: usize,
     pub timeout: Duration,
     pub max_capability_calls: u32,
-    pub max_value_bytes: u64,
 }
 
 impl Default for Limits {
@@ -49,7 +46,6 @@ impl Default for Limits {
             max_output_lines: DEFAULT_MAX_OUTPUT_LINES,
             timeout: DEFAULT_TIMEOUT,
             max_capability_calls: DEFAULT_MAX_CAPABILITY_CALLS,
-            max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
         }
     }
 }
@@ -60,7 +56,6 @@ pub enum LimitExceeded {
     RecursionDepth { maximum: u32 },
     Deadline { timeout_ms: u128 },
     CapabilityCalls { maximum: u32 },
-    ValueBytes { maximum: u64 },
     ShellThreads { maximum: u32 },
     Cancelled,
 }

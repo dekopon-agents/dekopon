@@ -188,7 +188,6 @@ fn escape<'a>(
 pub(crate) fn printf(
     budget: &mut crate::limits::Budget,
     arguments: &mut [String],
-    expanded: &mut Vec<dekopon_process::RetainedBytes>,
 ) -> Result<CommandResult, CommandFailure> {
     let arguments = match arguments {
         [first, rest @ ..] if first == "--" => rest,
@@ -204,29 +203,22 @@ pub(crate) fn printf(
     {
         budget.charge_step()?;
         let (tail, _) = format_pass(suffix, &[])?;
-        crate::interp::retain_bytes(budget, (text.len() + tail.len()) as u64, expanded)?;
         let mut output = std::mem::take(text);
         output.push_str(&tail);
-        let mut result = CommandResult::value(Value::String(output)).without_newline();
-        result.retained = std::mem::take(expanded);
-        return Ok(result);
+        return Ok(CommandResult::value(Value::String(output)).without_newline());
     }
     let mut output = String::new();
-    let mut charges = Vec::new();
     let mut remaining = &values[..];
     loop {
         budget.charge_step()?;
         let (pass, consumed) = format_pass(format, remaining)?;
-        charges.push(budget.charge_value_bytes(pass.len() as u64)?);
         output.push_str(&pass);
         remaining = &remaining[consumed..];
         if consumed == 0 || remaining.is_empty() {
             break;
         }
     }
-    let mut result = CommandResult::value(Value::String(output)).without_newline();
-    result.retained = charges;
-    Ok(result)
+    Ok(CommandResult::value(Value::String(output)).without_newline())
 }
 
 #[allow(
@@ -635,7 +627,7 @@ mod tests {
         arguments: &[String],
         _input: Option<Value>,
     ) -> Result<super::CommandResult, CommandFailure> {
-        super::printf(context.budget, &mut arguments.to_vec(), &mut Vec::new())
+        super::printf(context.budget, &mut arguments.to_vec())
     }
 
     #[derive(Default)]
@@ -856,20 +848,6 @@ mod tests {
         assert_eq!(render(&["%s\\n", "a", "b", "c"]), json!("a\nb\nc\n"));
         assert_eq!(render(&["%s=%s\\n", "a", "b", "c"]), json!("a=b\nc=\n"));
         assert_eq!(render(&["x\\n", "a", "b"]), json!("x\n"));
-    }
-
-    #[test]
-    fn printf_charges_every_pass_against_the_value_budget() {
-        let limits = Limits {
-            max_value_bytes: 64,
-            ..Limits::default()
-        };
-        let format = format!("{}%s", "x".repeat(16));
-        let mut arguments = vec![format.as_str()];
-        arguments.extend(["", "", "", "", "", "", "", ""]);
-        let failure = run_builtin_with(Printf, &arguments, None, limits)
-            .expect_err("nine 16-byte passes exceed a 64-byte budget");
-        assert!(matches!(failure, CommandFailure::Fatal(_)));
     }
 
     #[test]

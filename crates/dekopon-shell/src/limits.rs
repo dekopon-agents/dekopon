@@ -11,7 +11,7 @@ use crate::window::{Counts, Window, ceiling};
 use dekopon_concurrency::{Mutex, MutexGuard};
 use dekopon_core::spool::{CopyStatus, Receipt};
 use dekopon_core::tool_output::{Form, Keep, Strategy, Text, Unit};
-use dekopon_process::{JobAssets, JobId, LimitExceeded, Limits, RetainedBytes, TreeContext};
+use dekopon_process::{JobAssets, JobId, LimitExceeded, Limits, TreeContext};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -131,22 +131,6 @@ impl Budget {
         self.check_deadline()
     }
 
-    pub fn charge_value_bytes(&self, bytes: u64) -> Result<RetainedBytes, LimitExceeded> {
-        self.tree.retain(bytes)
-    }
-
-    pub fn charge_entry<T>(
-        &self,
-        charge: Option<RetainedBytes>,
-        bytes: u64,
-    ) -> Result<RetainedBytes, LimitExceeded> {
-        let bytes = bytes.saturating_add(size_of::<T>() as u64);
-        match charge {
-            Some(mut charge) => charge.grow(bytes).map(|()| charge),
-            None => self.charge_value_bytes(bytes),
-        }
-    }
-
     pub fn check_deadline(&self) -> Result<(), LimitExceeded> {
         self.tree.check_active()
     }
@@ -173,16 +157,6 @@ impl Budget {
     pub fn steps(&self) -> u64 {
         self.tree.steps()
     }
-
-    #[must_use]
-    pub fn value_bytes(&self) -> u64 {
-        self.tree.value_bytes()
-    }
-
-    #[must_use]
-    pub fn max_value_bytes(&self) -> u64 {
-        self.tree.limits().max_value_bytes
-    }
 }
 
 const MAX_STOPPED_CALL_BYTES: usize = 1024;
@@ -201,6 +175,7 @@ pub struct OutputBuffer {
     pending_truncated: bool,
     whole: Option<Arc<Mutex<Capture>>>,
     copy: Spill,
+    previewed: usize,
     child: Option<ChildOutput>,
     gateway: Option<Arc<Control>>,
 }
@@ -211,6 +186,7 @@ pub(crate) enum Printed {
     Bytes(#[serde(with = "crate::script_process::bytes")] Vec<u8>),
     Omitted(Counts),
     Preview(JobId),
+    ShowPreviews,
     Reserve(usize),
     Stopped(String),
 }
@@ -255,7 +231,6 @@ struct JobPreview {
     at: usize,
     id: JobId,
     result: Arc<crate::JobResult>,
-    _charge: RetainedBytes,
 }
 
 // Held in memory until the output passes the spool size, so a short result never opens a file.
@@ -613,6 +588,7 @@ impl OutputBuffer {
             pending_truncated: false,
             whole: None,
             copy: Spill::Held,
+            previewed: 0,
             child: None,
             gateway: None,
         }
@@ -692,36 +668,34 @@ impl OutputBuffer {
         &mut self,
         id: JobId,
         result: &Arc<crate::JobResult>,
-        budget: &Budget,
-    ) -> Result<Option<usize>, LimitExceeded> {
-        let Some(whole) = &self.whole else {
-            return Ok(None);
-        };
-        if whole.lock().bound.is_some() || result.output.receipt.bytes == 0 {
-            return Ok(None);
+    ) -> Option<usize> {
+        if self.whole.as_ref()?.lock().bound.is_some() || result.output.receipt.bytes == 0 {
+            return None;
         }
-        let bytes = result.output.retained_bytes();
-        let charge = budget.charge_value_bytes(bytes as u64)?;
-        self.push_preview(id, Arc::clone(result), charge);
-        Ok(Some(bytes))
+        // Each preview keeps its job's result in the gateway until the script ends.
+        if self.previewed == crate::FINISHED_JOBS {
+            self.show_previews();
+            return None;
+        }
+        self.previewed += 1;
+        self.push_preview(id, Arc::clone(result));
+        Some(result.output.retained_bytes())
     }
 
-    pub(crate) fn push_preview(
-        &mut self,
-        id: JobId,
-        result: Arc<crate::JobResult>,
-        charge: RetainedBytes,
-    ) {
+    // A result printed whole is fitted to the room left, which counts only what is already shown.
+    pub(crate) fn show_previews(&mut self) {
+        self.relay(|| Printed::ShowPreviews);
+        if let Some(whole) = &self.whole {
+            whole.lock().expand_previews();
+        }
+    }
+
+    pub(crate) fn push_preview(&mut self, id: JobId, result: Arc<crate::JobResult>) {
         self.relay(|| Printed::Preview(id));
         if let Some(whole) = &self.whole {
             let mut capture = whole.lock();
             let at = capture.head.len();
-            capture.previews.push(JobPreview {
-                at,
-                id,
-                result,
-                _charge: charge,
-            });
+            capture.previews.push(JobPreview { at, id, result });
         }
     }
 
@@ -1133,24 +1107,6 @@ mod tests {
         );
         assert_eq!(budget.steps(), 0);
         assert_eq!(budget.capability_calls(), 1);
-    }
-
-    #[test]
-    fn retained_bytes_are_shared_and_refunded_on_drop() {
-        let first = Budget::start(Limits {
-            max_value_bytes: 10,
-            ..Limits::default()
-        });
-        let second = Budget::start_tree(Limits::default(), first.tree.clone());
-        let retained = first.charge_value_bytes(6).expect("fits");
-        assert!(matches!(
-            second.charge_value_bytes(6),
-            Err(LimitExceeded::ValueBytes { maximum: 10 })
-        ));
-        assert_eq!(second.value_bytes(), 6);
-        drop(retained);
-        assert_eq!(second.value_bytes(), 0);
-        assert!(second.charge_value_bytes(6).is_ok());
     }
 
     #[test]
@@ -1624,5 +1580,41 @@ mod tests {
             assert_eq!(buffer.render(), "é\n12/7/3/3/6/2/lines\n🙂");
             assert!(buffer.take_whole().unwrap().copy().is_none());
         }
+    }
+
+    #[test]
+    fn a_script_keeps_the_results_of_no_more_jobs_than_the_gateway_does() {
+        use dekopon_core::spool::{CopyStatus, Receipt};
+        let mut buffer = spooling();
+        let result = std::sync::Arc::new(crate::JobResult {
+            outcome: dekopon_process::JobOutcome::Succeeded,
+            exit: dekopon_process::ExitCode::SUCCESS,
+            output: crate::JobOutput::inline(
+                "said".to_owned(),
+                Receipt {
+                    bytes: 5,
+                    lines: 1,
+                    copy: CopyStatus::NotKept {
+                        reason: "inline".to_owned(),
+                    },
+                },
+                None,
+            ),
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+        });
+        let mut ids = (1..).map(dekopon_process::JobId::new);
+        for id in ids.by_ref().take(crate::FINISHED_JOBS) {
+            assert!(buffer.reserve_preview(id, &result).is_some());
+        }
+        assert_eq!(
+            std::sync::Arc::strong_count(&result),
+            1 + crate::FINISHED_JOBS
+        );
+        for id in ids.take(2) {
+            assert_eq!(buffer.reserve_preview(id, &result), None);
+            assert_eq!(std::sync::Arc::strong_count(&result), 1);
+        }
+        assert_eq!(buffer.render(), ["said"; crate::FINISHED_JOBS].join("\n"));
     }
 }

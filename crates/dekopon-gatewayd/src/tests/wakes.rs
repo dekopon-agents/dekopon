@@ -22,6 +22,7 @@ use dekopon_agent::{
 use dekopon_broker_protocol::Trigger;
 use dekopon_process::ExitCode;
 use dekopon_shell::ScriptOutcome;
+use dekopon_test_support::{GREEDY_OUTPUT, GREEDY_SCRIPTS};
 
 use super::*;
 use crate::{
@@ -417,24 +418,26 @@ fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
 #[test]
 fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
     dekopon_test_support::supply_worker();
-    const GROWS: &str = "x=aaaaaaaa; while true; do x=\"$x$x\"; done";
-    const SAID: &str = "the script needed more than 256 MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.";
-    let limits = dekopon_process::Limits {
-        max_steps: u64::MAX,
-        max_value_bytes: u64::MAX,
-        ..dekopon_process::Limits::default()
-    };
+    std::thread::scope(|scope| {
+        for greedy in GREEDY_SCRIPTS {
+            scope.spawn(|| a_greedy_check_tells_why(greedy));
+        }
+    });
+}
+
+fn a_greedy_check_tells_why(greedy: &str) {
+    let limits = dekopon_process::Limits::default();
     let threads = dekopon_test_support::shell_threads();
-    let turn = dekopon_process::TreeContext::new(
-        limits,
-        dekopon_process::CallBudget::new(1),
-        threads.clone(),
-    );
-    let shell = &dekopon_shell::Interpreter::new(limits, threads);
+    let shell = &dekopon_shell::Interpreter::new(limits, threads.clone());
     for baseline in [Baseline::Watch, Baseline::Recurring] {
-        let refused = Probe::baseline(baseline, &turn, GROWS.into(), &NoProviders, shell);
+        let turn = dekopon_process::TreeContext::new(
+            limits,
+            dekopon_process::CallBudget::new(1),
+            threads.clone(),
+        );
+        let refused = Probe::baseline(baseline, &turn, greedy.into(), &NoProviders, shell);
         assert!(
-            matches!(&refused, Err(WakeRefusal::Broken { exit: 2, output }) if output.ends_with(SAID)),
+            matches!(&refused, Err(WakeRefusal::Broken { exit: 2, output }) if output.ends_with(GREEDY_OUTPUT)),
             "{refused:?}"
         );
     }
@@ -442,7 +445,7 @@ fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
     let directory = temporary();
     let store = wake_store(directory.path());
     let now = SystemTime::now();
-    let probe = Probe::scripted_for_test(GROWS);
+    let probe = Probe::scripted_for_test(greedy);
     let every = Duration::from_secs(60);
     let watch = Schedule::Watch {
         probe: probe.clone(),
@@ -464,7 +467,7 @@ fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
         let Resolved::Fired(told) = tick.resolve(&store, verdict, due).unwrap() else {
             panic!("the failure is told")
         };
-        assert!(told.fired.into_inbound().text.contains(SAID));
+        assert!(told.fired.into_inbound().text.contains(GREEDY_OUTPUT));
         told.ticket
             .settle(crate::wake::DeliveryDisposition::Handled)
             .unwrap();

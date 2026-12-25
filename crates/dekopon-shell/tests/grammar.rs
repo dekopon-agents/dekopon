@@ -533,7 +533,19 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ("an_assignment_only_redirect_truncates_its_buffer", &[
         prints("printf old > buf; x=value > buf; cat buf", ""),
     ]),
-    ("named_buffers_append_exact_bytes_and_refund_on_replacement", &[
+    ("text_commands_print_what_they_select", &[
+        prints("grep -i X <<EOF\nxxxxxxxx\nabc\nEOF", "xxxxxxxx"),
+        prints("echo -ne '12345678\\nabcdefgh\\n' | tail -n 1", "abcdefgh"),
+        prints("echo İ | sed s/i/y/i", "İ"),
+        prints("echo -ne 'abc\\nabc\\nabc\\nmatch\\n' | grep -B2 match", "abc\nabc\nmatch"),
+        prints("echo a | cat; echo b | cat", "a\nb"),
+        prints("big=old; echo \"$(big=x other=new; echo ok)\"", "ok"),
+    ]),
+    ("a_strip_or_replace_can_take_its_pattern_from_its_own_source", &[
+        prints("a=(xx); echo \"[${a[*]#${a[*]}}][${a[*]%${a[*]}}]\"", "[][]"),
+        prints("a=(xx); echo \"[${a[*]/${a[*]}/y}][${a[*]//${a[*]}/y}]\"", "[y][y]"),
+    ]),
+    ("named_buffers_append_exact_bytes_and_start_over_on_replacement", &[
         prints("printf a > buf; printf b >> buf; cat buf", "ab"),
         prints("echo a > buf; printf b >> buf; cat buf | wc -c", "3"),
         prints("echo old > buf; printf x > buf; cat buf", "x"),
@@ -1059,97 +1071,7 @@ fn binary_base64_passes_through_cat_but_not_text_boundaries() {
 }
 
 #[test]
-fn discarded_compound_does_not_retain_assembled_output() {
-    let outcome = run_with(
-        "{ printf abcdefghijklmnopqrstuvwxyz; printf abcdefghijklmnopqrstuvwxyz; } > /dev/null",
-        Limits {
-            max_value_bytes: 64,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-}
-
-#[test]
-fn reduced_capture_and_overwritten_pipestatus_refund_their_excess() {
-    let outcome = run_with(
-        "v=$(printf a; printf b; printf c; printf d); w=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
-        Limits {
-            max_value_bytes: 128,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    let outcome = run_with(
-        "PIPESTATUS=abcdefghijklmnopqrstuvwxyzabcdefghijklmn; x=abcdefghijklmnopqrstuvwxyzabcdefghijklmn",
-        Limits {
-            max_value_bytes: 96,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-}
-
-#[test]
-fn a_global_reassigned_inside_a_substitution_frees_room_for_another_value() {
-    let large = "x".repeat(1000);
-    let outcome = run_with(
-        &format!("big={large}; echo \"$(big=x other={large}; echo ok)\""),
-        Limits {
-            max_value_bytes: 2400,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert_eq!(outcome.output, "ok");
-}
-
-#[test]
-fn capture_reduction_charges_the_combined_value_before_allocation() {
-    let outcome = run_with(
-        "v=$(printf a; printf b; printf c; printf d)",
-        Limits {
-            max_value_bytes: 80,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-}
-
-#[test]
-fn xargs_refuses_expanded_argv_before_allocating_it() {
-    let outcome = run_with(
-        "s=x; i=0; while [ \"$i\" -lt 20 ]; do s=\"$s$s\"; i=$((i+1)); done; printf '%s\\n' \"$s\" | xargs -I x echo \"$s\"",
-        Limits {
-            max_value_bytes: STAGE_STACK + 4 * 1024 * 1024,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-}
-
-#[test]
-fn a_pattern_replacement_is_refused_when_its_result_would_exceed_the_value_budget() {
-    let outcome = run_with(
-        "s=xxxxxxxxxxxxxxxx; t=${s//x/$s}; echo reached",
-        Limits {
-            max_value_bytes: 200,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("reached"), "{outcome:?}");
-}
-
-#[test]
-fn a_pattern_replacement_within_the_value_budget_matches_bash() {
-    let limits = || Limits {
-        max_value_bytes: 512,
-        ..Limits::default()
-    };
+fn a_pattern_replacement_matches_bash() {
     for (script, expected) in [
         ("s=xxxx; t=${s//x/ab}; echo \"$t\"", "abababab"),
         ("s=a-b-c; t=${s/-/+}; echo \"$t\"", "a+b-c"),
@@ -1157,7 +1079,7 @@ fn a_pattern_replacement_within_the_value_budget_matches_bash() {
         ("s=abcabc; t=${s//bc/}; echo \"$t\"", "aa"),
         ("s=a-b; echo \"${s//-/$s}$s\"", "aa-bba-b"),
     ] {
-        let outcome = run_with(script, limits());
+        let outcome = run(script);
         assert_eq!(
             outcome.exit_code,
             ExitCode::SUCCESS,
@@ -1168,126 +1090,29 @@ fn a_pattern_replacement_within_the_value_budget_matches_bash() {
 }
 
 #[test]
-fn a_word_of_repeated_references_is_refused_once_it_passes_the_value_budget() {
-    let outcome = run_with(
-        "s=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; y=\"$s$s$s$s$s$s$s$s$s$s$s$s\"; echo reached",
-        Limits {
-            max_value_bytes: 256,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("reached"), "{outcome:?}");
-}
-
-#[test]
-fn discarded_replacements_and_index_keys_release_their_charge_before_the_next_expansion() {
-    let s = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done; a=(x)";
-    let replaced = "${s//x/x}".repeat(8);
-    let keyed = "${a[\"$s\"]}".repeat(16);
-    let empty = "${a[${s//x/x}]}".repeat(16);
-    for script in [
-        format!("{s}; true \"{replaced}\"; echo done"),
-        format!("{s}; true {keyed}; echo done"),
-        format!("{s}; y=\"{empty}\"; echo done"),
-    ] {
-        let outcome = run_with(
-            &script,
-            Limits {
-                max_value_bytes: 1024 * 1024,
-                ..Limits::default()
-            },
-        );
-        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert_eq!(outcome.output, "done");
-    }
-}
-
-#[test]
-fn discarded_default_words_case_patterns_and_alternates_release_their_charge() {
-    let doubled = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done";
-    let replaced = "${s//x/x}".repeat(5);
-    let nested = format!("{}x{}", "${a[*]:+".repeat(4), "}".repeat(4));
-    let wide = "x".repeat(18_200);
-    for script in [
-        format!("{doubled}; true ${{unset:-{replaced}}}; echo done"),
-        format!("{doubled}; a=(\"$s\"); true {nested}; echo done"),
-        format!("s={wide}; case z in ${{s//x/x}}) echo hit;; *) echo done;; esac"),
-    ] {
-        let outcome = run_with(
-            &script,
-            Limits {
-                max_value_bytes: 1024 * 1024,
-                ..Limits::default()
-            },
-        );
-        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert_eq!(outcome.output, "done");
-    }
-}
-
-#[test]
-fn a_quoted_case_pattern_releases_each_discarded_replacement() {
+fn a_quoted_case_pattern_matches_what_its_replacements_leave() {
     let pattern = "${s//x/}".repeat(9);
-    let outcome = run_with(
-        &format!("s=xxxxxxxxxxxxxxxx; case \"\" in \"{pattern}\") echo done;; esac"),
-        Limits {
-            max_value_bytes: 1024,
-            ..Limits::default()
-        },
-    );
+    let outcome = run(&format!(
+        "s=xxxxxxxxxxxxxxxx; case \"\" in \"{pattern}\") echo done;; esac"
+    ));
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "done");
 }
 
 #[test]
-fn strip_and_replace_reuse_the_charge_of_a_joined_source() {
-    let doubled = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done";
-    for expansion in [
-        "${a[*]#${a[*]}}",
-        "${a[*]%${a[*]}}",
-        "${a[*]/${a[*]}/x}",
-        "${a[*]//${a[*]}/x}",
-    ] {
-        let outcome = run_with(
-            &format!("{doubled}; a=(\"$s\"); y={expansion}; echo done"),
-            Limits {
-                max_value_bytes: 1024 * 1024,
-                ..Limits::default()
-            },
-        );
-        assert_eq!(
-            outcome.exit_code,
-            ExitCode::SUCCESS,
-            "{expansion}: {outcome:?}"
-        );
-        assert_eq!(outcome.output, "done", "{expansion}");
-    }
-}
-
-#[test]
-fn unset_references_in_a_local_word_charge_nothing() {
+fn unset_references_in_a_local_word_are_empty() {
     let references = "$u".repeat(48);
-    let outcome = run_with(
-        &format!("f() {{ local y={references}; echo \"[$y]\"; }}; f"),
-        Limits {
-            max_value_bytes: 1024,
-            ..Limits::default()
-        },
-    );
+    let outcome = run(&format!(
+        "f() {{ local y={references}; echo \"[$y]\"; }}; f"
+    ));
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "[]");
 }
 
 #[test]
-fn a_discarded_function_does_not_retain_its_output() {
-    let outcome = run_with(
+fn a_discarded_function_prints_nothing() {
+    let outcome = run(
         "f() { i=0; while [ $i -lt 200 ]; do printf abcdefgh; i=$((i+1)); done; }; f > /dev/null; echo done",
-        Limits {
-            max_value_bytes: 256,
-            ..Limits::default()
-        },
     );
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "done");
@@ -1314,24 +1139,10 @@ fn a_discarded_function_does_not_retain_its_output() {
 }
 
 #[test]
-fn a_redirected_function_charges_each_fragment_before_assembling_its_output() {
-    let outcome = run_with(
-        "f() { printf 'abcdefghijklmnopqrst'; printf 'abcdefghijklmnopqrst'; }; f > buf; echo reached",
-        Limits {
-            max_value_bytes: 30,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-}
-
-#[test]
-fn an_endless_slurp_holds_none_of_its_input_and_ends_on_the_step_budget() {
+fn an_endless_slurp_ends_on_the_step_budget() {
     let outcome = run_with(
         "while true; do printf '12345678901234567890123456789012\\n'; done | jq -s .",
         Limits {
-            max_value_bytes: STAGE_STACK + 4096,
             max_steps: 10_000,
             ..Limits::default()
         },
@@ -1366,19 +1177,6 @@ fn a_huge_pattern_or_position_list_is_refused_with_the_limit() {
 }
 
 #[test]
-fn an_unterminated_flood_into_sort_is_refused_at_the_retained_budget() {
-    let outcome = run_with(
-        "big=$(printf '%s' 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); while true; do printf \"$big\"; done | sort",
-        Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 1024,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-}
-
-#[test]
 fn cut_uniq_wc_and_sort_preserve_fragmented_and_unterminated_lines() {
     assert_eq!(
         output("printf 'a:2\\na:2\\nb:3' | cut -d : -f 2 | uniq -c"),
@@ -1400,24 +1198,11 @@ fn base64_round_trips_a_megabyte_with_the_default_budget() {
 }
 
 #[test]
-fn sort_refuses_growing_retention_but_wc_counts_a_long_stream() {
-    let limits = Limits {
-        max_value_bytes: 2 * 1024 * 1024 + 1024,
-        ..Limits::default()
-    };
-    let sorted = run_with(
-        "big=$(printf '%s' 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); for x in 1 2 3 4 5; do printf '%s\\n' \"$big\"; done | sort",
-        limits,
-    );
-    assert_eq!(sorted.exit_code, ExitCode::SUCCESS, "{sorted:?}");
-    let long = format!("echo -n '{}' | sort", "x".repeat(2 * 1024 * 1024 + 2048));
-    let refused = run_with(&long, limits);
-    assert_ne!(refused.exit_code, ExitCode::SUCCESS, "{refused:?}");
-    assert!(refused.output.contains("bytes of values"), "{refused:?}");
-    let counted = run_with(
-        &format!("echo -n '{}' | wc -c", "x".repeat(2 * 1024 * 1024 + 2048)),
-        limits,
-    );
+fn wc_counts_a_long_stream() {
+    let counted = run(&format!(
+        "echo -n '{}' | wc -c",
+        "x".repeat(2 * 1024 * 1024 + 2048)
+    ));
     assert_eq!(counted.exit_code, ExitCode::SUCCESS, "{counted:?}");
     assert_eq!(counted.output, (2 * 1024 * 1024 + 2048).to_string());
 }
@@ -1476,26 +1261,17 @@ fn grep_quiet_context_and_head_bytes_change_pipeline_effects() {
 }
 
 #[test]
-fn case_insensitive_grep_charges_its_folded_line() {
-    let script = "grep -i X <<EOF\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nEOF";
-    let refused = run_with(
-        script,
-        Limits {
-            max_value_bytes: 50,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(refused.exit_code, ExitCode::SUCCESS, "{refused:?}");
-    assert!(refused.output.contains("bytes of values"), "{refused:?}");
-    let accepted = run_with(
-        script,
-        Limits {
-            max_value_bytes: 128,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(accepted.exit_code, ExitCode::SUCCESS, "{accepted:?}");
-    assert_eq!(accepted.output, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+fn a_mebibyte_through_two_pipes_is_counted_whole() {
+    let script = format!("printf '{}' | cat | wc -c", "x".repeat(1024 * 1024));
+    assert_eq!(output(&script), "1048576");
+}
+
+#[test]
+fn a_loop_of_reads_from_floods_keeps_each_first_line() {
+    let flood = "x".repeat(128 * 1024);
+    let script =
+        format!("for i in 1 2 3 4 5 6 7 8 9 10; do printf 'a\\n{flood}' | read x; done; echo $x");
+    assert_eq!(output(&script), "a");
 }
 
 #[test]
@@ -1576,55 +1352,10 @@ fn a_multibyte_character_split_across_pipe_chunks_stays_valid_text() {
 }
 
 #[test]
-fn a_discarded_line_stream_does_not_use_the_retained_byte_budget() {
-    let outcome = run_with(
-        "while true; do echo x; done | head -100 > /dev/null; echo done",
-        Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 128,
-            ..Limits::default()
-        },
-    );
+fn a_discarded_line_stream_ends_its_writer() {
+    let outcome = run("while true; do echo x; done | head -100 > /dev/null; echo done");
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "done");
-}
-
-#[test]
-fn a_tail_replaces_an_affordable_line_before_charging_the_next() {
-    let outcome = run_with(
-        "echo -ne '12345678\\nabcdefgh\\n' | tail -n 1",
-        Limits {
-            max_value_bytes: STAGE_STACK + 16 + TAIL_ENTRY,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert_eq!(outcome.output, "abcdefgh");
-}
-
-#[test]
-fn line_selection_capture_is_charged_before_retaining_output() {
-    let outcome = run_with(
-        "v=$(printf '12345678901234567890' | head -n 1); echo reached",
-        Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 25,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-}
-
-#[test]
-fn tail_refuses_to_retain_lines_past_the_shared_value_budget() {
-    let outcome = run_with(
-        "echo -ne 'abcdefghij\\nabcdefghij\\n' | tail -n 2",
-        Limits {
-            max_value_bytes: STAGE_STACK + 16 + TAIL_ENTRY,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS);
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
 }
 
 #[test]
@@ -1747,50 +1478,11 @@ fn text_operands_read_exact_named_buffers_without_host_paths() {
 }
 
 #[test]
-fn a_named_operand_clone_obeys_the_retained_value_budget() {
-    let outcome = run_with(
-        "printf 123456789012 > buf; wc -c buf; echo should-not-run",
-        Limits {
-            max_value_bytes: 20,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-    assert!(!outcome.output.contains("should-not-run"), "{outcome:?}");
-}
-
-#[test]
-fn named_buffer_growth_is_refused_before_retaining_past_the_limit() {
-    let outcome = run_with(
-        "printf 12345678 > buf; printf 12345678 >> buf; printf 12345678 >> buf",
-        Limits {
-            max_value_bytes: 20,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-}
-
-#[test]
-fn copying_a_named_buffer_charges_only_the_destination_without_a_snapshot() {
-    let outcome = run_with(
-        "printf 12345678 > src; cat src > dst; cat dst",
-        Limits {
-            max_value_bytes: 64,
-            ..Limits::default()
-        },
-    );
+fn a_named_buffer_copies_to_another_and_onto_itself() {
+    let outcome = run("printf 12345678 > src; cat src > dst; cat dst");
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "12345678");
-    let self_append = run_with(
-        "printf 12345678 > src; cat src >> src; cat src",
-        Limits {
-            max_value_bytes: 64,
-            ..Limits::default()
-        },
-    );
+    let self_append = run("printf 12345678 > src; cat src >> src; cat src");
     assert_eq!(self_append.exit_code, ExitCode::SUCCESS, "{self_append:?}");
     assert_eq!(self_append.output, "1234567812345678");
 }
@@ -1935,20 +1627,6 @@ fn xargs_names_an_unclosed_quote_and_stops() {
             )
         );
     }
-}
-
-#[test]
-fn xargs_charges_a_word_that_continues_over_lines() {
-    let part = "a".repeat(1024);
-    let outcome = run_with(
-        &format!("while true; do printf '{part}\\\\\\n'; done | xargs echo"),
-        Limits {
-            max_value_bytes: STAGE_STACK + 1024 * 1024,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
 }
 
 #[test]
@@ -2308,7 +1986,6 @@ fn case_matching_checks_the_deadline_inside_stars_and_brackets() {
             &script,
             Limits {
                 timeout: Duration::from_millis(100),
-                max_value_bytes: 64 * 1024 * 1024,
                 ..Limits::default()
             },
         );
@@ -2516,24 +2193,6 @@ fn a_header_inside_a_compound_command_reads_its_body_after_the_line() {
     ] {
         assert_eq!(output(script), "body", "{script}");
     }
-}
-
-#[test]
-fn a_here_document_body_charges_the_value_byte_ceiling() {
-    let body = "x".repeat(4096);
-    let outcome = run_with(
-        &format!("cat <<EOF\n{body}\nEOF"),
-        Limits {
-            max_value_bytes: 512,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(
-        outcome.output.contains("bytes of values"),
-        "{}",
-        outcome.output
-    );
 }
 
 #[test]
@@ -3223,38 +2882,6 @@ fn thirty_two_nested_if_and_while_bodies_still_run() {
 }
 
 #[test]
-fn the_value_byte_ceiling_stops_runaway_string_growth() {
-    let outcome = run_with(
-        "x=aaaaaaaaaaaaaaaa\ni=0\nwhile [ $i -lt 30 ]; do x=\"$x$x\"; i=$(( i + 1 )); done\necho done",
-        Limits {
-            max_value_bytes: 64 * 1024,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(
-        outcome.output.contains("bytes of values"),
-        "{}",
-        outcome.output
-    );
-    assert!(!outcome.output.contains("done"), "{}", outcome.output);
-
-    let outcome = run_with(
-        "x=aaaaaaaaaaaaaaaa\ni=0\nwhile [ $i -lt 30 ]; do x=\"$x$x\"; echo $x > buf; i=$(( i + 1 )); done",
-        Limits {
-            max_value_bytes: 64 * 1024,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-
-    assert_eq!(
-        run("x=hello; y=\"$x $x\"; echo $y").exit_code,
-        ExitCode::SUCCESS
-    );
-}
-
-#[test]
 fn the_deadline_bounds_slow_capability_calls_not_only_long_scripts() {
     struct Slow;
 
@@ -3490,19 +3117,6 @@ fn rendered_output_obeys_the_output_ceiling() {
         "{}",
         outcome.output
     );
-    let outcome = run_with(
-        "probe --help",
-        Limits {
-            max_value_bytes: 16,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{}", outcome.output);
-    assert!(
-        outcome.output.contains("bytes of values"),
-        "{}",
-        outcome.output
-    );
 }
 
 #[test]
@@ -3669,62 +3283,10 @@ fn a_flooding_producer_ends_when_the_last_stage_stops_reading() {
 }
 
 #[test]
-fn a_stage_whose_stack_the_budget_cannot_cover_fails_with_status_1() {
-    let limits = Limits {
-        max_value_bytes: 1024 * 1024,
-        ..Limits::default()
-    };
-    let outcome = run_with("echo hi | cat\necho ${PIPESTATUS[@]}", limits);
-    assert!(
-        outcome.output.contains("cannot reserve"),
-        "{}",
-        outcome.output
-    );
-    assert!(outcome.output.ends_with("1 0"), "{}", outcome.output);
-}
-
-#[test]
 fn cat_passes_an_unending_stream_through_until_its_reader_closes() {
     let outcome = run("while true; do echo y; done | cat | read line\necho $line ${PIPESTATUS[@]}");
     assert_eq!(outcome.output, "y 0 0 0");
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
-}
-
-const STAGE_STACK: u64 = 2 * 1024 * 1024;
-const TAIL_ENTRY: u64 = size_of::<(Vec<u8>, dekopon_process::RetainedBytes)>() as u64;
-
-#[test]
-fn a_stage_writing_pipestatus_is_charged_for_its_copy_of_the_globals() {
-    let big = "x".repeat(400 * 1024);
-    let limits = Limits {
-        max_value_bytes: STAGE_STACK + 600 * 1024,
-        ..Limits::default()
-    };
-    let script = format!("big={big}\n{{ true; echo reached; }} | cat");
-    let outcome = run_with(&script, limits);
-    assert!(!outcome.output.contains("reached"), "{}", outcome.output);
-    assert!(
-        outcome.output.contains("bytes of values"),
-        "{}",
-        outcome.output
-    );
-}
-
-#[test]
-fn a_stage_truncating_a_buffer_is_charged_for_its_copy_of_the_buffers() {
-    let big = "x".repeat(400 * 1024);
-    let limits = Limits {
-        max_value_bytes: STAGE_STACK + 600 * 1024,
-        ..Limits::default()
-    };
-    let script = format!("echo {big} > held\n{{ echo inner > other; echo reached; }} | cat");
-    let outcome = run_with(&script, limits);
-    assert!(!outcome.output.contains("reached"), "{}", outcome.output);
-    assert!(
-        outcome.output.contains("bytes of values"),
-        "{}",
-        outcome.output
-    );
 }
 
 #[test]
@@ -3742,34 +3304,13 @@ fn a_provider_list_crosses_the_pipe_as_one_json_document() {
 }
 
 #[test]
-fn a_transient_assignment_the_budget_cannot_copy_fails_the_stage_and_joins() {
-    let big = "x".repeat(400 * 1024);
-    let limits = Limits {
-        max_value_bytes: STAGE_STACK + 600 * 1024,
-        ..Limits::default()
-    };
-    let script = format!("big={big}\n{{ big=small true; echo reached; }} | cat\necho after");
-    let outcome = run_with(&script, limits);
-    assert!(!outcome.output.contains("reached"), "{}", outcome.output);
-    assert!(
-        outcome.output.contains("bytes of values"),
-        "{}",
-        outcome.output
-    );
-}
-
-#[test]
 fn a_final_cat_streams_its_input_to_the_output_as_it_arrives() {
     let line = "x".repeat(1023);
-    let limits = Limits {
-        max_value_bytes: STAGE_STACK + 256 * 1024,
-        ..Limits::default()
-    };
     let script = format!("i=0; while [ $i -lt 1024 ]; do echo {line}; i=$((i+1)); done | cat");
-    assert_eq!(run_with(&script, limits).exit_code, ExitCode::SUCCESS);
+    assert_eq!(run(&script).exit_code, ExitCode::SUCCESS);
     let limits = Limits {
         timeout: Duration::from_secs(2),
-        ..limits
+        ..Limits::default()
     };
     let slow = run_with("{ echo first; sleep 60; } | cat", limits);
     assert!(slow.output.starts_with("first\n"), "{}", slow.output);
@@ -4096,17 +3637,6 @@ fn sibling_non_final_loops_share_the_tree_step_budget() {
 }
 
 #[test]
-fn joined_stages_refund_their_stack_reservations() {
-    let limits = Limits {
-        max_value_bytes: STAGE_STACK + 4096,
-        ..Limits::default()
-    };
-    let outcome = run_with("echo a | cat; echo b | cat", limits);
-    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
-    assert_eq!(outcome.output, "a\nb");
-}
-
-#[test]
 fn a_substitution_after_the_consumer_closed_does_not_end_the_script() {
     let flood = "x".repeat(256 * 1024);
     let script = format!(
@@ -4114,22 +3644,6 @@ fn a_substitution_after_the_consumer_closed_does_not_end_the_script() {
     );
     let outcome = run(&script);
     assert_eq!(outcome.output, "first 0 0\nafter");
-    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
-}
-
-#[test]
-fn the_last_stage_copying_shared_globals_is_refunded_at_join() {
-    let big = "x".repeat(200 * 1024);
-    let flood = "x".repeat(128 * 1024);
-    let limits = Limits {
-        max_value_bytes: STAGE_STACK + 1024 * 1024,
-        ..Limits::default()
-    };
-    let script = format!(
-        "big={big}\nfor i in 1 2 3 4 5 6 7 8 9 10; do printf 'a\\n{flood}' | read x; done\necho $x"
-    );
-    let outcome = run_with(&script, limits);
-    assert_eq!(outcome.output, "a");
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
 }
 
@@ -4440,18 +3954,15 @@ fn a_producer_limit_sends_finished_jobs_through_the_pipe_once() {
 }
 
 #[test]
-fn a_job_output_limit_preserves_the_original_error_and_later_results() {
+fn a_fatal_error_still_shows_what_finished_jobs_printed() {
     let jobs = format!(
         "{{ {{ for i in 1 2 3 4 5 6; do echo {}; done; }} & }} >log; echo visible &",
         "x".repeat(800)
     );
     let limits = Limits {
         max_capability_calls: 0,
-        max_value_bytes: 4096,
         ..Limits::default()
     };
-    let waited = run_with(&format!("{jobs} wait"), limits);
-    assert!(waited.output.contains("4096 bytes of values"), "{waited:?}");
     let outcome = run_with(&format!("{jobs} probe upper --text stop"), limits);
     assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
     assert!(
@@ -4463,23 +3974,13 @@ fn a_job_output_limit_preserves_the_original_error_and_later_results() {
 }
 
 #[test]
-fn foreground_work_uses_the_scripts_remaining_steps_and_memory() {
+fn foreground_work_uses_the_scripts_remaining_steps() {
     let limits = Limits {
         max_steps: 2,
         ..Limits::default()
     };
     let steps = run_with("true; echo never &", limits);
     assert!(steps.output.contains("step budget exhausted"), "{steps:?}");
-    let limits = Limits {
-        max_value_bytes: 4096,
-        ..Limits::default()
-    };
-    let memory = run_with(&format!("x={}; true &", "a".repeat(2500)), limits);
-    assert!(
-        memory.output.contains("runs in the foreground"),
-        "{memory:?}"
-    );
-    assert!(memory.output.contains("4096 bytes of values"), "{memory:?}");
 }
 
 #[test]
@@ -4804,6 +4305,34 @@ fn wait_preserves_line_endings_and_the_scripts_remaining_room() {
 }
 
 #[test]
+fn waiting_for_more_jobs_than_a_script_previews_loses_none_of_their_results() {
+    let shell =
+        Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default());
+    let batch = "i=0; while [ $i -lt 256 ]; do i=$((i+1)); echo said $i & wait; done";
+    let said = (1..=256)
+        .map(|job| format!("[{job}]\nsaid {job}\n"))
+        .collect::<String>();
+    // With the 257 lines of job numbers, this is all the output a script may show.
+    let fills = format!("echo -n {} & wait", "x".repeat(38_566));
+    let cut = "[257]\nWarning: truncated output";
+    for (then, shown, last) in [
+        ("echo last & wait", "[257]\nlast", "last"),
+        (&fills, cut, "[see jobs --result 257]"),
+        (
+            &format!("{fills}; echo last & wait"),
+            cut,
+            "[see jobs --result 258]",
+        ),
+    ] {
+        let output = shell
+            .run(&format!("{batch}; {then}"), &WithJobs::default())
+            .output;
+        assert!(output.contains(&format!("{said}{shown}")), "{output}");
+        assert!(output.ends_with(last), "{output}");
+    }
+}
+
+#[test]
 fn job_help_explains_collection_and_cost() {
     let wait = run("wait --help").output;
     assert!(wait.contains("print what each wrote"));
@@ -5018,60 +4547,6 @@ fn a_job_seed_carries_the_functions_and_globals_set_before_it() {
 }
 
 #[test]
-fn a_job_seed_that_does_not_fit_its_tree_fails_before_running() {
-    struct Tight(Fixture);
-    impl JobControl for Tight {
-        fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
-            let limits = Limits {
-                max_value_bytes: 1024,
-                ..Limits::default()
-            };
-            let tree = TreeContext::new(limits, CallBudget::new(1), shell_threads());
-            let outcome = Interpreter::new(limits, shell_threads())
-                .start_seed(seed, &tree)?
-                .run(&self.0, &tree);
-            assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-            assert!(
-                outcome.output.render().contains("1024 bytes"),
-                "{outcome:?}"
-            );
-            Ok(JobId::new(1))
-        }
-        fn list(&self) -> Vec<JobSummary> {
-            Vec::new()
-        }
-        fn wait(&self, ids: &[JobId], _: &dyn Fn() -> bool) -> Vec<Result<JobWait, JobRefusal>> {
-            ids.iter().map(|_| Ok(JobWait::Interrupted)).collect()
-        }
-        fn kill(&self, _: JobId) -> Result<(), JobRefusal> {
-            Ok(())
-        }
-    }
-    struct Invoker(Tight);
-    impl CapabilityInvoker for Invoker {
-        fn granted(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn job_control(&self) -> Option<&dyn JobControl> {
-            Some(&self.0)
-        }
-        fn invoke(
-            &self,
-            _: dekopon_shell::CommandProposal,
-            _streams: dekopon_shell::Streams,
-            _tree: &dekopon_process::TreeContext,
-        ) -> CapabilityCallResult {
-            CapabilityCallResult::NotFound
-        }
-    }
-    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
-        &format!("big={}; echo never &", "x".repeat(2048)),
-        &Invoker(Tight(Fixture::default())),
-    );
-    assert_eq!(outcome.output, "[1]");
-}
-
-#[test]
 fn substitution_and_parameter_words_match_bash() {
     let cases = [
         (r#"echo "$(case ready in ready) echo yes;; esac)""#, "yes"),
@@ -5156,20 +4631,6 @@ fn field_splitting_obeys_the_step_budget() {
         outcome.output.contains("step budget exhausted"),
         "{outcome:?}"
     );
-}
-
-#[test]
-fn split_fields_are_charged_to_the_value_budget() {
-    let script = format!("v='{}'; : $v", "a ".repeat(50));
-    let outcome = run_with(
-        &script,
-        Limits {
-            max_value_bytes: 256,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
 }
 
 #[test]
@@ -5345,29 +4806,17 @@ fn array_refusals_name_the_form_and_stop_the_script() {
 }
 
 #[test]
-fn an_unset_array_refunds_its_bytes() {
+fn an_unset_array_starts_over() {
     let element = "x".repeat(32);
     let twice = |between: &str| {
-        run_with(
-            &format!(
-                "build() {{ i=0; while [ $i -lt 600 ]; do a+=({element}); i=$((i+1)); done; }}; build; {between}; build; echo \"${{#a[@]}}\""
-            ),
-            Limits {
-                max_value_bytes: 48 * 1024,
-                ..Limits::default()
-            },
-        )
+        run(&format!(
+            "build() {{ i=0; while [ $i -lt 600 ]; do a+=({element}); i=$((i+1)); done; }}; build; {between}; build; echo \"${{#a[@]}}\""
+        ))
     };
     let outcome = twice("unset a");
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "600");
-    let kept = twice(":");
-    let refused =
-        ScriptOutcome::refused(dekopon_process::LimitExceeded::ValueBytes { maximum: 48 * 1024 });
-    assert_eq!(
-        (kept.exit_code, kept.output),
-        (refused.exit_code, refused.output)
-    );
+    assert_eq!(twice(":").output, "1200");
 }
 
 #[test]

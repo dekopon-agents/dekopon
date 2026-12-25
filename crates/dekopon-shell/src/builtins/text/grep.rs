@@ -168,7 +168,7 @@ impl GrepConfig {
     ) -> Result<bool, CommandFailure> {
         for pattern in &self.patterns {
             budget.check_deadline()?;
-            if pattern.matches_charged(line, budget)? {
+            if pattern.matches(line) {
                 return Ok(!self.invert);
             }
         }

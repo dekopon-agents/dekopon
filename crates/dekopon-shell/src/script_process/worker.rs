@@ -95,7 +95,7 @@ impl Control {
             argv: argv.to_vec(),
         };
         // What it runs in the gateway draws on the same turn.
-        self.tell(&Message::Return(tree.take_unused()));
+        self.tell(&Message::ReturnSteps(tree.take_unused_steps()));
         match self.ask::<Acted>(&act, &[]) {
             Ok(Ok((Acted::Said(text), _))) => Ok(CommandResult::value(text.into())),
             Ok(Ok((Acted::Asked, _))) => Err(CommandFailure::Fatal(FatalError::Asked)),
@@ -224,15 +224,12 @@ impl Control {
         }
     }
 
-    async fn borrow(&self, kind: Borrowed, shortfall: Shortfall<'_>) -> bool {
+    async fn borrow_steps(&self, shortfall: Shortfall<'_>) -> bool {
         let _turn = self.borrowing.lock().await;
         let Some(short) = shortfall.now() else {
             return true;
         };
-        let borrow = Message::Borrow {
-            kind,
-            short: short.get(),
-        };
+        let borrow = Message::BorrowSteps { short: short.get() };
         match self.asked::<Option<u64>>(&borrow, &[]).await {
             Ok(Ok((Some(granted), _))) => {
                 shortfall.give(granted);
@@ -319,7 +316,8 @@ impl CapabilityInvoker for Gateway {
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         let word = call.word.clone();
         // A script that this command's provider starts draws on the same turn.
-        self.control.tell(&Message::Return(tree.take_unused()));
+        self.control
+            .tell(&Message::ReturnSteps(tree.take_unused_steps()));
         let message = Message::Run {
             span: current_span(),
             in_job: tree.job_assets.is_some(),
@@ -519,9 +517,9 @@ async fn refuse(control: Arc<Control>, cause: FatalError) {
     );
 }
 
-fn lender(control: &Arc<Control>, kind: Borrowed) -> Lender {
+fn step_lender(control: &Arc<Control>) -> Lender {
     let control = Arc::clone(control);
-    Box::new(move |shortfall| control.runtime.block_on(control.borrow(kind, shortfall)))
+    Box::new(move |shortfall| control.runtime.block_on(control.borrow_steps(shortfall)))
 }
 
 struct Script {
@@ -606,10 +604,7 @@ impl Script {
             threads,
         )
         .ending_after(start.remaining, control.stop.clone())
-        .borrowing(
-            lender(&control, Borrowed::Steps),
-            lender(&control, Borrowed::ValueBytes),
-        );
+        .borrowing(step_lender(&control));
         tree.tool_output = start.tool_output.map(Arc::new);
         let budget = Budget::start_tree(start.limits, tree.clone())
             .read_by(start.audience)
@@ -625,7 +620,7 @@ impl Script {
             }
         };
         let gateway = Gateway {
-            jobs: jobs::RemoteJobs::new(Arc::clone(&control), tree.clone()),
+            jobs: jobs::RemoteJobs::new(Arc::clone(&control)),
             control: Arc::clone(&control),
             surface,
         };
@@ -659,7 +654,7 @@ impl Script {
                 exit_code
             }
         });
-        control.tell(&Message::Return(tree.take_unused()));
+        control.tell(&Message::ReturnSteps(tree.take_unused_steps()));
         control.end(exit);
     }
 }
