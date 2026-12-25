@@ -12,6 +12,9 @@ use std::{path::Path, process::Command};
 
 use tempfile::TempDir;
 
+const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
+const OTHER_SUBJECT: &str = "drn:slack:user:t0123abc:u8xyz";
+
 const CATALOG: &str = r"apiVersion: dekopon.dev/v1alpha1
 kind: Agent
 metadata:
@@ -64,46 +67,55 @@ fn help_lists_every_flag_a_deployment_might_need() {
         "--telemetry",
         "--socket",
         "--server-uid",
-        "--structured",
     ] {
         assert!(help.contains(flag), "{flag} is undocumented: {help}");
+    }
+    for removed in ["--structured", "--smoke-conversation"] {
+        assert!(!help.contains(removed), "{removed} is gone: {help}");
     }
 }
 
 #[test]
-fn structured_requires_both_streams_non_tty_and_reaches_catalog() {
-    let output = binary()
-        .args([
-            "--structured",
-            "--subject",
-            "drn:slack:user:t0123abc:u9xyz",
-            "--agent",
-            "reviewer",
-            "--config",
-            "/nonexistent/catalog.yaml",
-        ])
-        .output()
-        .expect("binary starts");
-    assert!(!output.status.success());
+fn run_help_shows_each_form_and_says_what_lasts_and_what_is_real() {
+    let output = binary().args(["run", "--help"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let help = stdout(&output);
+    for text in [
+        " 'fs ls'\n",
+        " - < script.sh\n",
+        " --tool-text\n",
+        "Effects are real",
+        "is there for the next run",
+    ] {
+        assert!(help.contains(text), "{text}: {help}");
+    }
+    let limit = dekopon_process::Limits::default().timeout.as_secs();
     assert!(
-        stderr(&output).contains("catalog") || stderr(&output).contains("No such file"),
-        "{}",
-        stderr(&output)
+        help.contains(&format!("124 when it is stopped after {limit} seconds")),
+        "{help}"
     );
-    assert!(!stderr(&output).contains("TTY"));
 }
 
 #[test]
-fn default_non_tty_refusal_and_structured_idle_conflict() {
+fn the_view_without_a_terminal_names_the_command_that_needs_none() {
     let (_dir, config) = catalog();
     let output = binary()
-        .args(["--subject", "drn:slack:user:t0123abc:u9xyz", "--config"])
+        .args(["--subject", SUBJECT, "--config"])
         .arg(config)
         .output()
         .unwrap();
+    assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("TTY"));
-    let output = binary().args(["--structured", "--idle"]).output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("`dekopon-console run`"));
+}
+
+#[test]
+fn run_takes_a_script_or_the_tool_text_and_never_both_or_neither() {
+    for arguments in [&["run"][..], &["run", "--tool-text", "echo hi"]] {
+        let output = binary().args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+    }
 }
 
 #[test]
@@ -415,26 +427,73 @@ impl Drop for PtyBroker {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn pty_broker_fixture() -> Option<PtyBroker> {
+fn pty_broker_fixture() -> PtyBroker {
     use std::os::unix::fs::PermissionsExt as _;
-    let wasm = std::env::var_os("DEKOPON_TEST_PROBE_WASM")?;
     let broker = dekopon_test_support::brokerd_path();
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let component = dir.path().join("probe.wasm");
-    let policy = dir.path().join("policy.cedar");
-    let config = dir.path().join("broker.yaml");
-    let socket = dir.path().join("broker.sock");
-    for (path, bytes) in [
-        (&component, std::fs::read(wasm).unwrap()),
-        (&policy, br#"@id("console-agent") permit(principal == Dekopon::Principal::"maintainer", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"reviewer") when { context.via == "dekopon-console" };
-@id("console-read") permit(principal == Dekopon::Principal::"maintainer", action == Dekopon::Action::"cli-probe.upper", resource == Dekopon::Provider::"cli-probe") when { context.via == "dekopon-console" && context.agent == "reviewer" };"#.to_vec()),
-    ] {
+    let root = dir.path().canonicalize().unwrap();
+    let policy = root.join("policy.cedar");
+    let config = root.join("broker.yaml");
+    let socket = root.join("broker.sock");
+    let private = |path: &Path, bytes: &[u8]| {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    std::fs::write(&config, format!("apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: {}\npoliciesPath: {}\nproviders: [{}]\nidentities:\n  - uid: {}\n    principal: dekopon-console\n    attestor:\n      namespaces: [drn:slack:*:t0123abc:*]\nprincipals:\n  maintainer:\n    subjects: [drn:slack:user:t0123abc:u9xyz]\ncapabilities:\n  cli-probe:\n    capabilities:\n      cli-probe.upper:\n        constraints: {{timeoutMs: 30000}}\n", socket.display(), policy.display(), component.display(), rustix::process::geteuid().as_raw())).unwrap();
-    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let providers = ["cli-probe-provider.wasm", "storage-probe-provider.wasm"].map(|name| {
+        let component = root.join(name);
+        private(
+            &component,
+            &std::fs::read(dekopon_test_support::provider_fixture(name)).unwrap(),
+        );
+        component
+    });
+    private(
+        &policy,
+        br#"@id("console-agent") permit(principal, action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"reviewer") when { context.via == "dekopon-console" };
+@id("console-effects") permit(principal, action in [Dekopon::Action::"cli-probe.upper", Dekopon::Action::"storage-probe.run"], resource) when { context.via == "dekopon-console" && context.agent == "reviewer" };"#,
+    );
+    private(
+        &config,
+        serde_json::json!({
+            "apiVersion": "dekopon.dev/brokerd/v1alpha1",
+            "socketPath": socket,
+            "policiesPath": policy,
+            "providers": providers,
+            "identities": [{
+                "uid": rustix::process::geteuid().as_raw(),
+                "principal": "dekopon-console",
+                "attestor": {"namespaces": ["drn:slack:*:t0123abc:*"]},
+            }],
+            "principals": {
+                "maintainer": {"subjects": [SUBJECT]},
+                "second": {"subjects": [OTHER_SUBJECT]},
+            },
+            "storage": {
+                "rootPath": root.join("storage"),
+                "maxRootBytes": 67_108_864,
+                "maxNamespaceBytes": 16_777_216,
+                "maxFileBytes": 1_048_576,
+                "maxOpenHandles": 64,
+            },
+            "capabilities": {
+                "cli-probe": {
+                    "constraints": {"timeoutMs": 30000},
+                    "capabilities": {"cli-probe.upper": {}},
+                },
+                "storage-probe": {
+                    "constraints": {"timeoutMs": 30000, "storage": {
+                        "interface": "durable-files",
+                        "access": "read-write",
+                        "scope": "shared-conversation",
+                    }},
+                    "capabilities": {"storage-probe.run": {}},
+                },
+            },
+        })
+        .to_string()
+        .as_bytes(),
+    );
     let log = std::fs::File::create(dir.path().join("broker.log")).unwrap();
     let mut child = Command::new(broker)
         .arg("--config")
@@ -445,11 +504,11 @@ fn pty_broker_fixture() -> Option<PtyBroker> {
         .unwrap();
     for _ in 0..300 {
         if socket.exists() {
-            return Some(PtyBroker {
+            return PtyBroker {
                 child,
                 _dir: dir,
                 socket,
-            });
+            };
         }
         if let Some(status) = child.try_wait().unwrap() {
             panic!(
@@ -568,10 +627,7 @@ fn pty_console(socket: &Path, catalog: &Path, direct: bool) -> String {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn exact_agent_runs_a_typed_command_while_omitted_agent_stays_in_picker() {
-    let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("probe component fixture env absent; PTY integration not exercised");
-        return;
-    };
+    let fixture = pty_broker_fixture();
     let (_dir, catalog) = catalog();
     let direct = pty_console(&fixture.socket, &catalog, true);
     assert!(
@@ -588,14 +644,14 @@ fn exact_agent_runs_a_typed_command_while_omitted_agent_stays_in_picker() {
 }
 
 #[test]
-fn structured_refuses_implicit_default_profile_before_broker_connection() {
+fn run_refuses_an_implicit_default_profile_before_broker_connection() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = dir.path().join("agents.yaml");
     let profiles = dir.path().join("profiles.yaml");
     std::fs::write(&catalog, format!("{CATALOG}---\napiVersion: dekopon.dev/v1alpha1\nkind: Agent\nmetadata:\n  name: second\nspec:\n  description: Second agent\n  enabled: true\n")).unwrap();
     std::fs::write(&profiles, "defaultProfile: second-profile\nprofiles:\n  - name: second-profile\n    agent: second\n    subject: drn:slack:user:t0123abc:u9xyz\n").unwrap();
     let output = binary()
-        .args(["--structured", "--config"])
+        .args(["run", "echo hi", "--config"])
         .arg(catalog)
         .arg("--profiles")
         .arg(profiles)
@@ -614,27 +670,35 @@ fn structured_refuses_implicit_default_profile_before_broker_connection() {
     );
 }
 
+// A container sets these once, so the flags of `run` read them too.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run(fixture: &PtyBroker, subject: &str) -> Command {
+    let mut command = binary();
+    command
+        .env(
+            "DEKOPON_CONFIG",
+            fixture.socket.with_file_name("agents.yaml"),
+        )
+        .env("DEKOPON_BROKER_SOCKET", &fixture.socket)
+        .env(
+            "DEKOPON_BROKER_UID",
+            rustix::process::geteuid().as_raw().to_string(),
+        )
+        .env("DEKOPON_CONSOLE_SUBJECT", subject)
+        .args(["run", "--agent", "reviewer"]);
+    std::fs::write(fixture.socket.with_file_name("agents.yaml"), CATALOG).unwrap();
+    command
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn structured_fixture_accepts_exactly_64_completed_commands() {
+fn a_whole_script_prints_what_the_agent_reads_and_exits_with_its_last_code() {
     use std::{io::Write as _, process::Stdio};
-    let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("probe component fixture env absent; structured boundary not exercised");
-        return;
-    };
-    let (_dir, config) = catalog();
-    let mut child = binary()
-        .args([
-            "--structured",
-            "--agent",
-            "reviewer",
-            "--subject",
-            "drn:slack:user:t0123abc:u9xyz",
-            "--config",
-        ])
-        .arg(config)
-        .arg("--socket")
-        .arg(&fixture.socket)
+    let fixture = pty_broker_fixture();
+    let script = "cat <<EOF\nfirst\n:asset second\nEOF\nfor word in one two; do\n  probe upper --text \"$word\"\ndone\nnosuch\n";
+    let argument = run(&fixture, SUBJECT).arg(script).output().unwrap();
+    let mut child = run(&fixture, SUBJECT)
+        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -644,172 +708,153 @@ fn structured_fixture_accepts_exactly_64_completed_commands() {
         .stdin
         .take()
         .unwrap()
-        .write_all(":smoke unknown\n".repeat(64).as_bytes())
+        .write_all(script.as_bytes())
         .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let piped = child.wait_with_output().unwrap();
+    for output in [argument, piped] {
+        assert_eq!(output.status.code(), Some(127), "{}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            "first\n:asset second\n{\"text\":\"ONE\"}\n{\"text\":\"TWO\"}\ndekopon-shell: nosuch: command not found\n"
+        );
+        assert_eq!(stderr(&output), "");
+    }
+    let quiet = run(&fixture, SUBJECT).arg(":asset").output().unwrap();
+    assert_eq!(quiet.status.code(), Some(127), "{}", stdout(&quiet));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_file_one_run_leaves_is_there_for_the_same_persons_next_run_only() {
+    let fixture = pty_broker_fixture();
+    // The probe leaves a file and refuses to replace one already there.
+    let storage = |subject| run(&fixture, subject).arg("storageprobe").output().unwrap();
+    let first = storage(SUBJECT);
+    assert_eq!(first.status.code(), Some(0), "{}", stdout(&first));
+    let next = storage(SUBJECT);
+    assert_ne!(next.status.code(), Some(0));
+    assert_eq!(stdout(&next), "storage probe failed\n");
+    let other = storage(OTHER_SUBJECT);
+    assert_eq!(other.status.code(), Some(0), "{}", stdout(&other));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn long_output_is_shortened_as_a_turn_shortens_it() {
+    let fixture = pty_broker_fixture();
+    let output = run(&fixture, SUBJECT)
+        .arg("jq -n 'range(20000)'")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let text = stdout(&output);
-    let nonce = text.lines().next().unwrap().strip_prefix("READY ").unwrap();
-    assert_eq!(
-        text.lines()
-            .filter(|line| *line == format!("RESULT {nonce} error"))
-            .count(),
-        64
-    );
-    assert_eq!(
-        text.lines()
-            .filter(|line| *line == format!("END {nonce}"))
-            .count(),
-        64
-    );
     assert!(
-        output.status.success(),
-        "completed frames must close successfully: {}",
-        stderr(&output)
+        text.starts_with("Warning: truncated output (original token count: "),
+        "{}",
+        &text[..200]
+    );
+    assert!(text.contains(" tokens truncated…"));
+    assert!(
+        text.ends_with("not kept: this agent can't read the workspace; for a read, the missing part comes back by running it again through grep, head or tail]\n"),
+        "{}",
+        &text[text.len() - 300..]
     );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn structured_fixture_refuses_65th_command_with_a_frame() {
-    use std::{io::Write as _, process::Stdio};
-    let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("probe component fixture env absent; 65-command boundary not exercised");
-        return;
-    };
-    let (_dir, config) = catalog();
-    let mut child = binary()
-        .args([
-            "--structured",
-            "--agent",
-            "reviewer",
-            "--subject",
-            "drn:slack:user:t0123abc:u9xyz",
-            "--config",
-        ])
-        .arg(config)
-        .arg("--socket")
-        .arg(&fixture.socket)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(":smoke unknown\n".repeat(65).as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+fn the_tool_text_names_the_agents_words_and_runs_nothing() {
+    let fixture = pty_broker_fixture();
+    let output = run(&fixture, SUBJECT).arg("--tool-text").output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let text = stdout(&output);
-    let nonce = text.lines().next().unwrap().strip_prefix("READY ").unwrap();
-    assert_eq!(
-        text.lines()
-            .filter(|line| *line == format!("RESULT {nonce} error"))
-            .count(),
-        65
-    );
-    assert_eq!(
-        text.lines()
-            .filter(|line| *line == format!("END {nonce}"))
-            .count(),
-        65
-    );
     assert!(
-        text.contains("command limit exceeded; command not run"),
+        text.contains("Command words: probe, storageprobe."),
         "{text}"
     );
-    assert!(!output.status.success(), "65th submitted command must fail");
+    for word in ["probe", "storageprobe"] {
+        assert!(text.contains(&format!("--help for `{word}`:\n")), "{text}");
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn structured_fixture_orders_local_commands_and_ends_at_eof() {
-    use std::{io::Write as _, process::Stdio};
-    let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("probe component fixture env absent; structured integration not exercised");
-        return;
-    };
-    let (_dir, config) = catalog();
-    let mut child = binary()
-        .args([
-            "--structured",
-            "--agent",
-            "reviewer",
-            "--subject",
-            "drn:slack:user:t0123abc:u9xyz",
-            "--config",
-        ])
-        .arg(config)
-        .args(["--socket"])
-        .arg(&fixture.socket)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b":smoke unknown\n:asset unknown\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    let text = stdout(&output);
-    let lines: Vec<_> = text.lines().collect();
-    let nonce = lines[0].strip_prefix("READY ").unwrap();
-    assert_eq!(nonce.len(), 48);
-    assert_eq!(
-        lines
-            .iter()
-            .filter(|s| **s == format!("RESULT {nonce} error"))
-            .count(),
-        2
-    );
-    assert_eq!(
-        lines
-            .iter()
-            .filter(|s| **s == format!("END {nonce}"))
-            .count(),
-        2
-    );
-    assert!(!text.contains(":smoke unknown"));
-    assert!(!text.contains(":asset unknown"));
+fn a_console_failure_is_one_line_on_stderr_and_nothing_on_stdout() {
+    let fixture = pty_broker_fixture();
+    let stranger = "drn:slack:user:t0123abc:u7xyz";
+    let mut absent = run(&fixture, SUBJECT);
+    absent.args(["--socket", "/nonexistent/broker.sock"]);
+    let mut unknown = binary();
+    unknown
+        .env(
+            "DEKOPON_CONFIG",
+            fixture.socket.with_file_name("agents.yaml"),
+        )
+        .args(["run", "--agent", "nobody", "--subject", SUBJECT]);
+    for (mut command, reason) in [
+        (absent, "no broker found at /nonexistent/broker.sock"),
+        (
+            unknown,
+            "unknown agent nobody in the catalog, which has: reviewer",
+        ),
+        (
+            run(&fixture, stranger),
+            "the broker refused agent reviewer for drn:slack:user:t0123abc:u7xyz; its log says why under event=broker_capabilities_refused",
+        ),
+    ] {
+        let output = command.arg("echo hi").output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stdout(&output), "");
+        let message = stderr(&output);
+        assert!(message.contains(reason), "{message}");
+        assert_eq!(message.lines().count(), 1, "{message}");
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn the_call_bound_limits_one_piped_command() {
-    use std::{io::Write as _, process::Stdio};
-    let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("probe component fixture env absent; call bound not exercised");
-        return;
-    };
-    let (_dir, config) = catalog();
-    let mut child = binary()
-        .args(["--structured", "--agent", "reviewer"])
-        .args(["--subject", "drn:slack:user:t0123abc:u9xyz"])
-        .args(["--max-capability-calls", "1", "--config"])
-        .arg(config)
-        .arg("--socket")
-        .arg(&fixture.socket)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+fn a_collector_that_never_answers_leaves_the_scripts_own_code() {
+    let fixture = pty_broker_fixture();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let telemetry = fixture.socket.with_file_name("telemetry.yaml");
+    std::fs::write(
+        &telemetry,
+        format!(
+            "endpoint: http://{}\nexportTimeoutMs: 200\n",
+            silent.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let output = run(&fixture, SUBJECT)
+        .arg("--telemetry")
+        .arg(telemetry)
+        .arg("nosuch")
+        .output()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"probe upper --text one; probe upper --text two\nprobe upper --text three\n")
+    let message = stderr(&output);
+    assert!(
+        message.contains("warning: telemetry flush/shutdown failed"),
+        "{message}"
+    );
+    assert_eq!(output.status.code(), Some(127), "{message}");
+    assert_eq!(
+        stdout(&output),
+        "dekopon-shell: nosuch: command not found\n"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_call_bound_limits_one_script() {
+    let fixture = pty_broker_fixture();
+    let output = run(&fixture, SUBJECT)
+        .args(["--max-capability-calls", "1"])
+        .arg("probe upper --text one; probe upper --text two")
+        .output()
         .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
+    assert_ne!(output.status.code(), Some(0));
     let text = stdout(&output);
     assert!(text.contains("ONE") && !text.contains("TWO"), "{text}");
-    assert!(text.contains("THREE"), "{text}");
 }
 
 #[test]

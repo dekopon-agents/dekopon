@@ -59,9 +59,14 @@ async fn run_refuses_with_exactly_the_problem_check_reports() {
     let directory = check_fixture(root.path(), "nobody", &[]);
 
     let report = crate::check(&directory, None, None).await;
-    let error = crate::run(&directory, std::future::pending(), 32)
-        .await
-        .expect_err("a route naming an absent agent cannot serve");
+    let error = crate::run(
+        &directory,
+        futures_util::stream::pending(),
+        Duration::ZERO,
+        32,
+    )
+    .await
+    .expect_err("a route naming an absent agent cannot serve");
 
     let [problem] = report.problems.as_slice() else {
         panic!("one problem: {:?}", report.problems);
@@ -93,9 +98,14 @@ async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
     )
     .expect("write fragment");
     let report = crate::check(&directory, None, None).await;
-    let boot = crate::run(&directory, std::future::pending(), 32)
-        .await
-        .expect_err("invalid surface refuses boot");
+    let boot = crate::run(
+        &directory,
+        futures_util::stream::pending(),
+        Duration::ZERO,
+        32,
+    )
+    .await
+    .expect_err("invalid surface refuses boot");
     let [problem] = report.problems.as_slice() else {
         panic!("one check problem: {:?}", report.problems);
     };
@@ -134,9 +144,14 @@ async fn unknown_indicator_value_produces_only_a_file_parse_diagnostic() {
         problem,
         crate::GatewaydError::Config(ConfigError::Invalid { .. })
     )));
-    let boot = crate::run(&directory, std::future::pending(), 32)
-        .await
-        .expect_err("parse failure refuses boot");
+    let boot = crate::run(
+        &directory,
+        futures_util::stream::pending(),
+        Duration::ZERO,
+        32,
+    )
+    .await
+    .expect_err("parse failure refuses boot");
     assert!(matches!(
         boot,
         crate::GatewaydError::Config(ConfigError::Decode { .. })
@@ -161,9 +176,14 @@ async fn deployed_liveness_fragment_refuses_in_check_and_boot() {
         problem,
         crate::GatewaydError::Config(ConfigError::Decode { .. })
     )));
-    let boot = crate::run(&directory, std::future::pending(), 32)
-        .await
-        .expect_err("legacy key refuses boot");
+    let boot = crate::run(
+        &directory,
+        futures_util::stream::pending(),
+        Duration::ZERO,
+        32,
+    )
+    .await
+    .expect_err("legacy key refuses boot");
     assert!(matches!(
         boot,
         crate::GatewaydError::Config(ConfigError::Decode { .. })

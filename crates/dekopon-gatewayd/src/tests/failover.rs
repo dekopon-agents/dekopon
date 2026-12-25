@@ -351,6 +351,66 @@ async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_r
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failed_turn_returns_the_chat_to_the_first_model_and_a_stopped_one_does_not() {
+    for sticky in [json!("conversation"), json!({"idleTimeoutMs": 120_000})] {
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
+        let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (observed, stopping) = (Arc::clone(&requests), Arc::clone(&runner));
+        let base = serve_http(move |_, _, body| {
+            let mut models = observed.lock();
+            models.push(serde_json::from_str::<Value>(body).unwrap()["model"].clone());
+            match models.len() {
+                4 | 9 => done(),
+                5 => {
+                    assert_eq!(
+                        stopping
+                            .gate
+                            .cancel(&cancel(SUBJECT, CancelVia::NativeStop))
+                            .running,
+                        CancelOutcome::Cancelled
+                    );
+                    response(429, json!({}))
+                }
+                _ => response(429, json!({})),
+            }
+        });
+        let mut config = settings(&base);
+        config["routes"][0]["failoverSticky"] = sticky.clone();
+        let route = chain(config);
+        let driver = Arc::new(RecordingDriver::default());
+        for _ in 0..4 {
+            turn(
+                &runner,
+                &route,
+                message("question"),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        assert_eq!(
+            *requests.lock(),
+            [
+                "first", "first", "first", "second", "second", "second", "second", "second",
+                "first"
+            ],
+            "{sticky}"
+        );
+        assert_eq!(
+            driver.replies(),
+            [
+                "done",
+                session::STOPPED_REPLY,
+                session::MODEL_RATE_LIMITED_REPLY,
+                "done"
+            ],
+            "{sticky}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn failover_retries_only_unframed_truncation_before_output() {
     for partial in [
         b"data: {\"choices\":[".as_slice(),

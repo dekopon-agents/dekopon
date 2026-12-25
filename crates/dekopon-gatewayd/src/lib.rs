@@ -55,6 +55,7 @@ use dekopon_broker_protocol::BrokerClient;
 use dekopon_concurrency::{Backpressure, Sender, offload};
 use dekopon_config::LocalCatalog;
 use dekopon_process::ShellThreads;
+use futures_util::Stream;
 use thiserror::Error;
 use tokio::task::JoinSet;
 
@@ -138,17 +139,15 @@ async fn boot_candidate_with_service(
         .ok_or_else(|| GatewaydError::from_problems(report.problems))
 }
 
-pub async fn run<F>(
+pub async fn run(
     config_path: impl AsRef<Path>,
-    shutdown: F,
+    signals: impl Stream<Item = ()> + Send,
+    shutdown_wait: Duration,
     shell_threads: u32,
-) -> Result<(), GatewaydError>
-where
-    F: Future<Output = ()> + Send,
-{
+) -> Result<(), GatewaydError> {
     run_with_service(
         config_path.as_ref(),
-        shutdown,
+        (signals, shutdown_wait),
         &config::InProcess::default(),
         shell_threads,
     )
@@ -166,7 +165,7 @@ where
 {
     run_with_service(
         config_path.as_ref(),
-        shutdown,
+        (futures_util::stream::once(shutdown), Duration::ZERO),
         &config::InProcess {
             fauxlack: Some(fauxlack),
             #[cfg(test)]
@@ -181,15 +180,12 @@ where
     clippy::too_many_lines,
     reason = "gateway boot owns resident transports and reload owners until shutdown"
 )]
-async fn run_with_service<F>(
+async fn run_with_service(
     config_path: &Path,
-    shutdown: F,
+    (signals, shutdown_wait): (impl Stream<Item = ()> + Send, Duration),
     service: &config::InProcess,
     shell_threads: u32,
-) -> Result<(), GatewaydError>
-where
-    F: Future<Output = ()> + Send,
-{
+) -> Result<(), GatewaydError> {
     let (
         candidate,
         Prepared {
@@ -397,6 +393,8 @@ where
     );
 
     let mut terminal = Ok(());
+    let (shutdown, quiet) =
+        gateway::quiet::when_to_stop(signals, shutdown_wait, Arc::clone(&runner));
     let stopped = async {
         terminal = supervise_transports(&mut readers, shutdown).await;
         readers.abort_all();
@@ -422,6 +420,7 @@ where
     )
     .with_durable(durable, store_fatal, Some(replay))
     .with_live_calls(Arc::clone(&live_calls))
+    .with_quiet_watch(quiet)
     .with_reload_owners(
         config_path.to_path_buf(),
         candidate,

@@ -11,44 +11,117 @@
 
 use std::{
     collections::HashSet,
-    io::{self, IsTerminal as _},
+    io::{self, IsTerminal as _, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
-use dekopon_config::load_discovered;
+use dekopon_config::{LocalCatalog, load_discovered};
 use dekopon_core::{AgentId, Subject};
 use dekopon_process::ShellThreads;
-use dekopon_tui::{App, ConsoleOptions, OperatorProfile, session::connect};
+use dekopon_tui::{App, ConsoleOptions, OperatorProfile, script, session::connect};
 use serde::Deserialize;
 use thiserror::Error;
 mod access;
 mod telemetry;
 
-/// Connection and identity settings for the console.
+/// Work as an agent against a running Dekopon broker, with no model.
 ///
-/// Every one of these has a resolved default except the subject, so `dekopon-console` with no flags
-/// is the ordinary invocation; each flag exists for the deployment that is not the local
-/// single-UID one.
+/// `run` sends one script and prints what the agent would read. With no command, a full-screen view
+/// opens on a terminal.
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "dekopon-console",
     version,
-    about = "Interactive terminal console for a running Dekopon broker",
-    long_about = None,
     args_conflicts_with_subcommands = true
-)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent CLI switches preserve the existing command-line contract"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
+    /// Idle container PID1: wait for termination; no catalog, broker or telemetry setup.
+    ///
+    /// Settings that read the environment are not refused beside it: a container sets them once for
+    /// `kubectl exec` sessions, and PID1 inherits the same environment. It has no Tokio workers
+    /// unless --worker-threads or DEKOPON_WORKER_THREADS is supplied.
+    #[arg(long, conflicts_with_all = ["config", "socket", "agent", "profile", "profiles", "max_capability_calls"])]
+    idle: bool,
+
+    #[command(flatten)]
+    session: SessionArgs,
+}
+
+impl Cli {
+    fn session(&self) -> &SessionArgs {
+        match &self.command {
+            Some(Command::Run(run)) => &run.session,
+            Some(Command::Access(_)) | None => &self.session,
+        }
+    }
+}
+
+#[derive(Clone, Debug, clap::Args)]
+struct SessionArgs {
+    /// Catalog agent to work as. `run` needs it or --profile; the full-screen view otherwise opens
+    /// its picker.
+    #[arg(long, value_name = "AGENT")]
+    agent: Option<AgentId>,
+
+    /// Subject DRN sessions propose on behalf of, such as `drn:slack:user:T0123ABC:U9XYZ`.
+    ///
+    /// The broker still has to hold an attestor grant covering its namespace and a mapping
+    /// resolving it to a principal; declaring one here grants nothing at all. There is no default.
+    #[arg(long, value_name = "SUBJECT", env = "DEKOPON_CONSOLE_SUBJECT")]
+    subject: Option<Subject>,
+
+    /// Path to a YAML or JSON agent catalog.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Broker socket path.
+    ///
+    /// Resolves as `dekopon-run` documents: this flag, then `$DEKOPON_BROKER_SOCKET`, then
+    /// `$XDG_RUNTIME_DIR/dekopon/broker.sock`, then `$HOME/.local/run/dekopon/broker.sock`.
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Trusted UID owning the broker process; defaults to the caller's own.
+    #[arg(long, value_name = "UID", env = "DEKOPON_BROKER_UID")]
+    server_uid: Option<u32>,
+
+    /// Operator-authored, read-only profile document.
+    #[arg(long, value_name = "PATH")]
+    profiles: Option<PathBuf>,
+
+    /// Name of one authored profile, bound to its agent.
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "profiles",
+        conflicts_with = "subject"
+    )]
+    profile: Option<String>,
+
+    /// Capability invocations one script may drive in total.
+    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..=256))]
+    max_capability_calls: Option<u32>,
+
+    /// Optional OTLP YAML configuration.
+    ///
+    /// Without it, OTEL_EXPORTER_OTLP_ENDPOINT (when set) exports as dekopon-console over HTTP.
+    #[arg(long, value_name = "PATH")]
+    telemetry: Option<PathBuf>,
+
+    /// Disable ANSI colors in diagnostics.
+    #[arg(long)]
+    no_color: bool,
+
+    /// Increase diagnostics (`-v` for info, `-vv` for debug details).
+    #[arg(short = 'v', action = clap::ArgAction::Count)]
+    verbose: u8,
+
     /// Tokio worker threads (1 to 4096); otherwise TOKIO_WORKER_THREADS or the available CPU count.
-    /// Idle mode has no workers unless this option or DEKOPON_WORKER_THREADS is supplied.
     #[arg(long, env = "DEKOPON_WORKER_THREADS", value_name = "COUNT")]
     worker_threads: Option<std::num::NonZeroUsize>,
     /// Maximum additional Tokio blocking threads (1 to 4096; default: 512).
@@ -66,91 +139,57 @@ struct Cli {
         default_value = "16"
     )]
     shell_threads: std::num::NonZeroU32,
-    /// Path to a YAML or JSON agent catalog.
-    #[arg(long, value_name = "PATH")]
-    config: Option<PathBuf>,
-
-    /// Broker socket path.
-    ///
-    /// Resolves as `dekopon-run` documents: this flag, then `$DEKOPON_BROKER_SOCKET`, then
-    /// `$XDG_RUNTIME_DIR/dekopon/broker.sock`, then `$HOME/.local/run/dekopon/broker.sock`.
-    #[arg(long, value_name = "PATH")]
-    socket: Option<PathBuf>,
-
-    /// Trusted UID owning the broker process; defaults to the caller's own.
-    #[arg(long, value_name = "UID", env = "DEKOPON_BROKER_UID")]
-    server_uid: Option<u32>,
-
-    /// Subject DRN sessions propose on behalf of, such as `drn:slack:user:T0123ABC:U9XYZ`.
-    ///
-    /// The broker still has to hold an attestor grant covering its namespace and a mapping
-    /// resolving it to a principal; declaring one here grants nothing at all.
-    ///
-    /// Optional only so it can come from the environment. There is no default: an identity the
-    /// console guessed would be an identity nobody chose, and the broker would refuse it anyway one
-    /// step later having told you nothing useful.
-    #[arg(long, value_name = "SUBJECT", env = "DEKOPON_CONSOLE_SUBJECT")]
-    subject: Option<Subject>,
-
-    /// Exact catalog agent to enter directly; otherwise use the picker.
-    #[arg(long, value_name = "AGENT")]
-    agent: Option<AgentId>,
-
-    /// Use broker-derived synthetic scope; never replay a real conversation.
-    #[arg(long)]
-    smoke_conversation: bool,
-
-    /// Operator-authored, read-only profile document.
-    #[arg(long, value_name = "PATH")]
-    profiles: Option<PathBuf>,
-
-    /// Name of one authored profile, bound to its agent.
-    #[arg(
-        long,
-        value_name = "NAME",
-        requires = "profiles",
-        conflicts_with = "subject"
-    )]
-    profile: Option<String>,
-
-    /// Optional OTLP YAML configuration; ignored by --idle.
-    ///
-    /// Without it, OTEL_EXPORTER_OTLP_ENDPOINT (when set) exports as dekopon-console over HTTP.
-    #[arg(long, value_name = "PATH")]
-    telemetry: Option<PathBuf>,
-
-    /// Idle container PID1: wait for termination; no catalog or broker setup.
-    ///
-    /// Settings that read the environment are not in this list: a container sets them once for
-    /// `kubectl exec` sessions, and PID1 inherits the same environment.
-    #[arg(long, conflicts_with_all = ["config", "socket", "agent", "profile", "profiles", "max_capability_calls", "smoke_conversation"])]
-    idle: bool,
-
-    /// Capability invocations one command may drive in total.
-    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..=256))]
-    max_capability_calls: Option<u32>,
-
-    /// Bounded non-TTY command/result transport (requires both stdin and stdout non-TTY).
-    #[arg(long, conflicts_with = "idle")]
-    structured: bool,
-
-    /// Disable ANSI colors in diagnostics.
-    #[arg(long)]
-    no_color: bool,
-
-    /// Increase diagnostics (`-v` for info, `-vv` for debug details).
-    #[arg(short = 'v', action = clap::ArgAction::Count)]
-    verbose: u8,
 }
 
 #[derive(Clone, Debug, Subcommand)]
 enum Command {
+    /// Run one whole script as an agent: print what it would read, exit with the script's code.
+    #[command(long_about = RUN_HELP)]
+    Run(RunArgs),
     /// Check a gateway and broker configuration offline: list what each person may do on each
     /// route, then every web call they may make that no login open to them is listed for.
     ///
     /// Exits 1 for such a call. A call that none of the agent's logins is listed for is a warning.
     /// Reminders and jobs are not covered.
     Access(access::Args),
+}
+
+const RUN_HELP: &str = "\
+Run one whole script as an agent: print what it would read, exit with the script's code.
+
+  dekopon-console run --agent reviewer --subject drn:slack:user:T0123ABC:U9XYZ 'fs ls'
+  dekopon-console run --agent reviewer --subject drn:slack:user:T0123ABC:U9XYZ - < script.sh
+  dekopon-console run --agent reviewer --subject drn:slack:user:T0123ABC:U9XYZ --tool-text
+
+The script goes to the same shell as the agent's `bash` tool, with the same grants and the same
+shortening of long output. Its stdout and stderr arrive together on stdout, as the agent reads them.
+No model is called. Effects are real: a command that posts or writes does so.
+
+Every run by the same subject as the same agent stands in one conversation of the console's own, so
+a file kept with `fs put` is there for the next run, until the broker restarts or reclaims storage
+that has sat idle.
+
+Exit codes: the script's own, 124 when it is stopped after 30 seconds. With `error:` on stderr and
+nothing on stdout, 1 is the console's: no broker, unknown agent, refused session. 2 with a usage
+message is a wrong flag.";
+
+#[derive(Clone, Debug, clap::Args)]
+struct RunArgs {
+    /// The script, as one argument; `-` reads it from stdin.
+    #[arg(
+        value_name = "SCRIPT",
+        required_unless_present = "tool_text",
+        conflicts_with = "tool_text"
+    )]
+    script: Option<String>,
+
+    /// Print the text of the agent's `bash` tool, with its command words and their help, and run
+    /// nothing. A chat adds only its words for status lines.
+    #[arg(long)]
+    tool_text: bool,
+
+    #[command(flatten)]
+    session: SessionArgs,
 }
 
 #[derive(Debug, Error)]
@@ -175,16 +214,20 @@ enum ConsoleError {
         "no console identity: pass --subject <SUBJECT>, set DEKOPON_CONSOLE_SUBJECT, or select an authored --profile / defaultProfile; the broker must map the subject and authorize this console UID"
     )]
     NoSubject,
+    #[error("no agent: pass --agent <AGENT>, or --profile <NAME> with --profiles <PATH>")]
+    NoAgent,
     #[error("profile configuration: {0}")]
     Profile(String),
-    #[error("unknown agent {0} in the catalog")]
-    UnknownAgent(AgentId),
-    #[error("the interactive console needs a TTY on stdin and stdout (use kubectl exec -it)")]
+    #[error("unknown agent {agent} in the catalog, which has: {known}")]
+    UnknownAgent { agent: AgentId, known: String },
+    #[error(
+        "the interactive console needs a TTY on stdin and stdout (use kubectl exec -it); `dekopon-console run` needs none"
+    )]
     NoTerminal,
-    #[error("--structured requires both stdin and stdout to be non-TTY")]
-    StructuredTerminal,
-    #[error("--structured requires --agent or a selected --profile")]
-    StructuredAgent,
+    #[error("could not read the script from stdin")]
+    Script(#[source] io::Error),
+    #[error("could not write to stdout; any script has already run")]
+    Output(#[source] io::Error),
 }
 
 dekopon_shell::script_allocator!();
@@ -196,12 +239,17 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let builder = runtime_builder(&cli).unwrap_or_else(|error| error.exit());
     let result = match &cli.command {
-        Some(Command::Access(args)) => check_access(args, builder),
-        None if cli.idle => idle(builder),
-        None => run_console(&cli, builder),
+        Some(Command::Run(args)) => {
+            run_console(&args.session, builder, |runtime| run_script(args, runtime))
+        }
+        Some(Command::Access(args)) => check_access(args, builder).map(|()| ExitCode::SUCCESS),
+        None if cli.idle => idle(builder).map(|()| ExitCode::SUCCESS),
+        None => run_console(&cli.session, builder, |runtime| {
+            full_screen(&cli.session, runtime).map(|()| ExitCode::SUCCESS)
+        }),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("error: {}", dekopon_tui::report::chain(&error));
             ExitCode::FAILURE
@@ -209,30 +257,37 @@ fn main() -> ExitCode {
     }
 }
 
-fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleError> {
-    let document = match &cli.profiles {
+struct Selection {
+    catalog: LocalCatalog,
+    profiles: Vec<OperatorProfile>,
+    profile: Option<OperatorProfile>,
+    subject: Subject,
+}
+
+fn select(session: &SessionArgs) -> Result<Selection, ConsoleError> {
+    let document = match &session.profiles {
         Some(path) => read_profiles(path)?,
         None => ProfilesDocument::default(),
     };
-    let chosen = cli.profile.as_ref().or_else(|| {
-        if cli.agent.is_none() {
+    let chosen = session.profile.as_ref().or_else(|| {
+        if session.agent.is_none() {
             document.default_profile.as_ref()
         } else {
             None
         }
     });
-    if cli.profile.is_some()
+    if session.profile.is_some()
         && !document
             .profiles
             .iter()
-            .any(|p| Some(&p.name) == cli.profile.as_ref())
+            .any(|p| Some(&p.name) == session.profile.as_ref())
     {
         return Err(ConsoleError::Profile(format!(
             "unknown profile {}",
-            cli.profile.as_deref().unwrap_or_default()
+            session.profile.as_deref().unwrap_or_default()
         )));
     }
-    let matching: Vec<_> = cli
+    let matching: Vec<_> = session
         .agent
         .as_ref()
         .map(|agent| {
@@ -243,7 +298,7 @@ fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleEr
                 .collect()
         })
         .unwrap_or_default();
-    if cli.agent.is_some() && cli.profile.is_none() && matching.len() > 1 {
+    if session.agent.is_some() && session.profile.is_none() && matching.len() > 1 {
         return Err(ConsoleError::Profile(
             "multiple profiles for --agent; select --profile".into(),
         ));
@@ -251,18 +306,18 @@ fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleEr
     let initial = chosen
         .and_then(|name| document.profiles.iter().find(|p| &p.name == name))
         .or_else(|| {
-            if cli.profile.is_none() {
+            if session.profile.is_none() {
                 matching.first().copied()
             } else {
                 None
             }
         });
-    if cli.subject.is_some() && !document.profiles.is_empty() {
+    if session.subject.is_some() && !document.profiles.is_empty() {
         return Err(ConsoleError::Profile(
             "--subject cannot be combined with authored --profiles; remove --subject or --profiles before opening the picker".into(),
         ));
     }
-    if let (Some(agent), Some(profile)) = (&cli.agent, initial)
+    if let (Some(agent), Some(profile)) = (&session.agent, initial)
         && agent != &profile.agent
     {
         return Err(ConsoleError::Profile(format!(
@@ -270,56 +325,117 @@ fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleEr
             profile.name, profile.agent
         )));
     }
-    if cli.subject.is_none() && initial.is_none() && cli.agent.is_none() {
+    if session.subject.is_none() && initial.is_none() && session.agent.is_none() {
         return Err(ConsoleError::NoSubject);
     }
-    let catalog = load_discovered(cli.config.clone())
+    let catalog = load_discovered(session.config.clone())
         .map_err(|error| ConsoleError::Config(Box::new(error)))?;
-    if let Some(agent) = &cli.agent
+    if let Some(agent) = &session.agent
         && catalog.agent(agent).is_none()
     {
-        return Err(ConsoleError::UnknownAgent(agent.clone()));
+        return Err(unknown_agent(agent, &catalog));
     }
     for profile in &document.profiles {
         if catalog.agent(&profile.agent).is_none() {
-            return Err(ConsoleError::UnknownAgent(profile.agent.clone()));
+            return Err(unknown_agent(&profile.agent, &catalog));
         }
     }
     let subject = initial
         .map(|p| p.subject.clone())
-        .or_else(|| cli.subject.clone())
+        .or_else(|| session.subject.clone())
         .ok_or(ConsoleError::NoSubject)?;
-    validate_terminal(cli, io::stdin().is_terminal(), io::stdout().is_terminal())?;
-    if cli.structured && cli.agent.is_none() && cli.profile.is_none() {
-        return Err(ConsoleError::StructuredAgent);
-    }
-    let agents = catalog.agents().cloned().collect();
+    let profile = initial.cloned();
+    Ok(Selection {
+        catalog,
+        profiles: document.profiles,
+        profile,
+        subject,
+    })
+}
 
+fn unknown_agent(agent: &AgentId, catalog: &LocalCatalog) -> ConsoleError {
+    ConsoleError::UnknownAgent {
+        agent: agent.clone(),
+        known: catalog
+            .agents()
+            .map(|agent| agent.metadata.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn console_options(
+    session: &SessionArgs,
+    selection: &Selection,
+    runtime: &tokio::runtime::Runtime,
+) -> ConsoleOptions {
     let mut options = ConsoleOptions::new(
-        subject.clone(),
-        ShellThreads::new(cli.shell_threads.get(), runtime.handle().clone()),
+        selection.subject.clone(),
+        ShellThreads::new(session.shell_threads.get(), runtime.handle().clone()),
     );
-    options.scope = cli
-        .smoke_conversation
-        .then(dekopon_tui::session::smoke_claim);
-    options.smoke_conversation = cli.smoke_conversation;
-    options.profiles = document.profiles.clone();
-    options.fixed_profile = cli.profile.clone();
-    options.initial_agent = cli.agent.clone().or_else(|| {
-        cli.profile
+    options.profiles.clone_from(&selection.profiles);
+    options.fixed_profile.clone_from(&session.profile);
+    options.initial_agent = session.agent.clone().or_else(|| {
+        session
+            .profile
             .as_ref()
-            .and_then(|_| initial.map(|p| p.agent.clone()))
+            .and(selection.profile.as_ref())
+            .map(|profile| profile.agent.clone())
     });
-    options.catalog = cli.config.clone();
-    options.socket = cli.socket.clone();
-    options.server_uid = cli.server_uid;
-    options.calls_override = cli.max_capability_calls;
-    if let Some(calls) = cli
-        .max_capability_calls
-        .or_else(|| initial.and_then(|p| p.max_capability_calls))
-    {
+    options.catalog.clone_from(&session.config);
+    options.socket.clone_from(&session.socket);
+    options.server_uid = session.server_uid;
+    options.calls_override = session.max_capability_calls;
+    if let Some(calls) = session.max_capability_calls.or_else(|| {
+        selection
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.max_capability_calls)
+    }) {
         options.shell_limits.max_capability_calls = calls;
     }
+    options
+}
+
+fn run_script(args: &RunArgs, runtime: &tokio::runtime::Runtime) -> Result<ExitCode, ConsoleError> {
+    let selection = select(&args.session)?;
+    let options = console_options(&args.session, &selection, runtime);
+    let agent = options.initial_agent.clone().ok_or(ConsoleError::NoAgent)?;
+    let script = match args.script.as_deref() {
+        Some("-") => Some(io::read_to_string(io::stdin()).map_err(ConsoleError::Script)?),
+        Some(script) => Some(script.to_owned()),
+        None => None,
+    };
+    let (client, _socket) = runtime.block_on(connect(&options))?;
+    let Some(script) = script else {
+        let text = runtime.block_on(script::tool_text(client, &options, agent))?;
+        print_text(&text)?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    let printed = runtime.block_on(script::run(client, &options, agent, script))?;
+    print_text(&printed.output)?;
+    Ok(ExitCode::from(printed.exit_code.get()))
+}
+
+// The shell drops the last line's newline.
+fn print_text(text: &str) -> Result<(), ConsoleError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{text}")
+        .and_then(|()| stdout.flush())
+        .map_err(ConsoleError::Output)
+}
+
+fn full_screen(
+    session: &SessionArgs,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<(), ConsoleError> {
+    let selection = select(session)?;
+    validate_terminal(io::stdin().is_terminal(), io::stdout().is_terminal())?;
+    let options = console_options(session, &selection, runtime);
+    let agents = selection.catalog.agents().cloned().collect();
 
     // The runtime comes up before the screen does, because connecting proves a broker is actually
     // answering and that refusal has to reach a plain terminal rather than a frame the operator
@@ -333,7 +449,7 @@ fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleEr
 
     let mut app = App::new(
         agents,
-        subject.to_string(),
+        selection.subject.to_string(),
         socket.path().display().to_string(),
     );
     if let Some(agent) = &options.initial_agent {
@@ -343,36 +459,24 @@ fn execute(cli: &Cli, runtime: &tokio::runtime::Runtime) -> Result<(), ConsoleEr
             .position(|candidate| candidate.metadata.name == agent.as_str())
             .expect("validated catalog agent");
     }
-    app.profile = initial.map(|p| p.name.clone());
-    app.scope_label = options
-        .scope
-        .as_ref()
-        .map(|s| serde_json::to_string(s).expect("typed scope serializes"))
-        .unwrap_or_else(|| "subject-only".into());
-    if cli.structured {
-        runtime.block_on(dekopon_tui::structured::run(app, client, options))?;
-    } else {
-        runtime.block_on(dekopon_tui::run(app, client, options))?;
-    }
+    app.profile = selection.profile.map(|profile| profile.name);
+    runtime.block_on(dekopon_tui::run(app, client, options))?;
     Ok(())
 }
 
-fn validate_terminal(cli: &Cli, stdin_tty: bool, stdout_tty: bool) -> Result<(), ConsoleError> {
-    if cli.structured {
-        if stdin_tty || stdout_tty {
-            return Err(ConsoleError::StructuredTerminal);
-        }
-    } else if !stdin_tty || !stdout_tty {
-        return Err(ConsoleError::NoTerminal);
+fn validate_terminal(stdin_tty: bool, stdout_tty: bool) -> Result<(), ConsoleError> {
+    if stdin_tty && stdout_tty {
+        Ok(())
+    } else {
+        Err(ConsoleError::NoTerminal)
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod mode_tests {
     use super::*;
     #[test]
-    fn blocking_worker_cannot_hold_structured_process_open() {
+    fn a_stuck_blocking_worker_cannot_hold_the_process_open() {
         use std::time::{Duration, Instant};
         const CHILD: &str = "DEKOPON_SHUTDOWN_TIMEOUT_CHILD";
         if std::env::var_os(CHILD).is_some() {
@@ -388,15 +492,14 @@ mod mode_tests {
                 });
                 ready.await.unwrap();
             });
-            // The same shutdown path run_console invokes after flushing END and telemetry.
-            shutdown_console_runtime(runtime, true, Duration::from_millis(20));
+            shutdown_console_runtime(runtime, Duration::from_millis(20));
             return;
         }
         let start = Instant::now();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "mode_tests::blocking_worker_cannot_hold_structured_process_open",
+                "mode_tests::a_stuck_blocking_worker_cannot_hold_the_process_open",
             ])
             .env(CHILD, "1")
             .output()
@@ -415,17 +518,8 @@ mod mode_tests {
 
     #[test]
     fn all_tty_combinations_are_explicit() {
-        let default = Cli::parse_from(["console"]);
-        let structured = Cli::parse_from(["console", "--structured"]);
         for (stdin, stdout) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert_eq!(
-                validate_terminal(&default, stdin, stdout).is_ok(),
-                stdin && stdout
-            );
-            assert_eq!(
-                validate_terminal(&structured, stdin, stdout).is_ok(),
-                !stdin && !stdout
-            );
+            assert_eq!(validate_terminal(stdin, stdout).is_ok(), stdin && stdout);
         }
     }
 }
@@ -483,7 +577,8 @@ const MAX_RUNTIME_THREADS: usize = 4096;
     reason = "owner: idle and check_access drop it when they finish; run_console uses shutdown_console_runtime; bound: one runtime, configured workers and blocking cap or Tokio defaults"
 )]
 fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
-    let workers = match cli.worker_threads {
+    let session = cli.session();
+    let workers = match session.worker_threads {
         None if cli.idle => 0,
         Some(workers) => workers.get(),
         None => match std::env::var("TOKIO_WORKER_THREADS") {
@@ -504,7 +599,7 @@ fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
             }
         },
     };
-    let blocking = cli
+    let blocking = session
         .blocking_threads
         .map_or(512, std::num::NonZeroUsize::get);
     if workers > MAX_RUNTIME_THREADS || blocking > MAX_RUNTIME_THREADS {
@@ -520,7 +615,7 @@ fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
         ));
     }
 
-    let mut builder = if cli.idle && cli.worker_threads.is_none() {
+    let mut builder = if cli.idle && session.worker_threads.is_none() {
         tokio::runtime::Builder::new_current_thread()
     } else {
         tokio::runtime::Builder::new_multi_thread()
@@ -534,7 +629,7 @@ fn runtime_builder(cli: &Cli) -> Result<tokio::runtime::Builder, clap::Error> {
         builder.worker_threads(workers);
     }
     builder.max_blocking_threads(blocking);
-    if let Some(keep_alive) = cli.blocking_keep_alive {
+    if let Some(keep_alive) = session.blocking_keep_alive {
         builder.thread_keep_alive(keep_alive.into());
     }
     Ok(builder)
@@ -559,42 +654,36 @@ fn idle(mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
     })
 }
 
-fn run_console(cli: &Cli, mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
+fn run_console(
+    session: &SessionArgs,
+    mut builder: tokio::runtime::Builder,
+    work: impl FnOnce(&tokio::runtime::Runtime) -> Result<ExitCode, ConsoleError>,
+) -> Result<ExitCode, ConsoleError> {
     dekopon_shell::set_worker_executable(
         std::env::current_exe().map_err(ConsoleError::Executable)?,
     )
     .map_err(|_supplied| ConsoleError::ExecutableSupplied)?;
     let runtime = builder.build().map_err(ConsoleError::Runtime)?;
-    let _entered = runtime.enter();
+    let entered = runtime.enter();
     let telemetry = telemetry::initialize(
-        cli.telemetry.as_deref(),
+        session.telemetry.as_deref(),
         std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"),
-        cli.verbose,
-        cli.no_color,
+        session.verbose,
+        session.no_color,
     )?;
-    let result = execute(cli, &runtime);
-    let shutdown = telemetry
-        .shutdown()
-        .map_err(|_sensitive_error| telemetry::TelemetryError::Shutdown);
-    drop(_entered);
-    // A timed-out structured shell may leave unabortable blocking work behind. The
-    // RESULT/END has already been flushed; do not let runtime Drop wait for that worker forever.
-    shutdown_console_runtime(runtime, cli.structured, std::time::Duration::from_secs(5));
-    result?;
-    shutdown?;
-    Ok(())
+    let result = work(&runtime);
+    if telemetry.shutdown().is_err() {
+        eprintln!("warning: {}", telemetry::TelemetryError::Shutdown);
+    }
+    drop(entered);
+    // A script stopped at its limit may leave unabortable blocking work behind, and its output is
+    // already printed; do not let runtime Drop wait for that worker forever.
+    shutdown_console_runtime(runtime, std::time::Duration::from_secs(5));
+    result
 }
 
-fn shutdown_console_runtime(
-    runtime: tokio::runtime::Runtime,
-    structured: bool,
-    grace: std::time::Duration,
-) {
-    if structured {
-        runtime.shutdown_timeout(grace);
-    } else {
-        drop(runtime);
-    }
+fn shutdown_console_runtime(runtime: tokio::runtime::Runtime, grace: std::time::Duration) {
+    runtime.shutdown_timeout(grace);
 }
 
 #[cfg(all(test, unix))]
@@ -643,18 +732,18 @@ mod runtime_sizing_tests {
         } else {
             let cli = Cli::try_parse_from(["daemon"]).unwrap();
             if mode == "defaults" {
-                assert_eq!(cli.worker_threads, None);
-                assert_eq!(cli.blocking_threads, None);
-                assert_eq!(cli.blocking_keep_alive, None);
-                assert_eq!(Some(cli.shell_threads.get() as usize), Some(16));
+                assert_eq!(cli.session.worker_threads, None);
+                assert_eq!(cli.session.blocking_threads, None);
+                assert_eq!(cli.session.blocking_keep_alive, None);
+                assert_eq!(Some(cli.session.shell_threads.get() as usize), Some(16));
             } else {
-                assert_eq!(cli.worker_threads.unwrap().get(), 2);
-                assert_eq!(cli.blocking_threads.unwrap().get(), 3);
+                assert_eq!(cli.session.worker_threads.unwrap().get(), 2);
+                assert_eq!(cli.session.blocking_threads.unwrap().get(), 3);
                 assert_eq!(
-                    Duration::from(cli.blocking_keep_alive.unwrap()),
+                    Duration::from(cli.session.blocking_keep_alive.unwrap()),
                     Duration::from_millis(250)
                 );
-                assert_eq!(Some(cli.shell_threads.get() as usize), Some(4));
+                assert_eq!(Some(cli.session.shell_threads.get() as usize), Some(4));
             }
             for argument in [
                 "--worker-threads=0",
@@ -674,13 +763,13 @@ mod runtime_sizing_tests {
             "--shell-threads=5",
         ])
         .unwrap();
-        assert_eq!(cli.worker_threads.unwrap().get(), 3);
-        assert_eq!(cli.blocking_threads.unwrap().get(), 4);
+        assert_eq!(cli.session.worker_threads.unwrap().get(), 3);
+        assert_eq!(cli.session.blocking_threads.unwrap().get(), 4);
         assert_eq!(
-            Duration::from(cli.blocking_keep_alive.unwrap()),
+            Duration::from(cli.session.blocking_keep_alive.unwrap()),
             Duration::from_millis(500)
         );
-        assert_eq!(Some(cli.shell_threads.get() as usize), Some(5));
+        assert_eq!(Some(cli.session.shell_threads.get() as usize), Some(5));
     }
 
     #[test]

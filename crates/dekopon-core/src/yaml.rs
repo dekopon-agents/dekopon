@@ -1,4 +1,4 @@
-use std::{cell::Cell, fmt};
+use std::{cell::Cell, fmt, marker::PhantomData};
 
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
@@ -18,12 +18,23 @@ pub enum YamlError {
 }
 
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, YamlError> {
-    from_slice_within(bytes, BUDGET_BYTES)
+    from_slice_seed(bytes, PhantomData)
 }
 
-fn from_slice_within<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, YamlError> {
+pub fn from_slice_seed<T>(
+    bytes: &[u8],
+    seed: impl for<'de> DeserializeSeed<'de, Value = T>,
+) -> Result<T, YamlError> {
+    from_slice_within(bytes, seed, BUDGET_BYTES)
+}
+
+fn from_slice_within<T>(
+    bytes: &[u8],
+    seed: impl for<'de> DeserializeSeed<'de, Value = T>,
+    limit: usize,
+) -> Result<T, YamlError> {
     let budget = Budget(Cell::new(Some(limit)));
-    T::deserialize(Bounded {
+    seed.deserialize(Bounded {
         inner: serde_yaml::Deserializer::from_slice(bytes),
         budget: &budget,
     })
@@ -329,7 +340,7 @@ mod tests {
             "*a,".repeat(599)
         );
         assert!(matches!(
-            from_slice_within::<Value>(document.as_bytes(), 1024 * 1024),
+            from_slice_within(document.as_bytes(), PhantomData::<Value>, 1024 * 1024),
             Err(YamlError::Expansion { budget: 1_048_576 })
         ));
     }

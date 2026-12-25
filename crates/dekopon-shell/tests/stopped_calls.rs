@@ -82,7 +82,7 @@ impl CapabilityInvoker for StopDuringCall {
             }
             "unsent" => {
                 self.stop.cancel();
-                return RunResult::Returned(denied("session-cancelled"));
+                return RunResult::NotRun(denied("session-cancelled"));
             }
             "exited" => CapabilityCallResult::Exited {
                 status: NonZeroU8::MIN,

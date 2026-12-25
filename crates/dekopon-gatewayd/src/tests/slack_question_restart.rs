@@ -14,7 +14,7 @@ const PRESSED: &str = "1700000000.000200";
 const LAPSED: &str = "This question has lapsed.";
 
 #[derive(Clone, Copy, Debug)]
-enum Chat {
+pub(super) enum Chat {
     Direct,
     Channel,
     Group,
@@ -22,7 +22,7 @@ enum Chat {
     FollowedThread,
 }
 
-fn inbound(chat: Chat, text: &str) -> InboundMessage {
+pub(super) fn inbound(chat: Chat, text: &str) -> InboundMessage {
     let mut inbound = room_message("u1", ROOT, ROOT, text);
     inbound.transport = "scientist-slack".into();
     inbound.assets.clear();
@@ -72,7 +72,7 @@ async fn routes_to(agent: &str, route: Value) -> RoutingTable {
     RoutingTable::bind(&resolved(directory.path(), &doc).await, &catalog).unwrap()
 }
 
-async fn any_chat(agent: &str) -> RoutingTable {
+pub(super) async fn any_chat(agent: &str) -> RoutingTable {
     routes_to(
         agent,
         json!({"conversation": {"kind": "any"}, "memory": {"mode": "persistent"}}),
@@ -80,7 +80,7 @@ async fn any_chat(agent: &str) -> RoutingTable {
     .await
 }
 
-fn question_posts(http: &HttpMock) -> Vec<Value> {
+pub(super) fn question_posts(http: &HttpMock) -> Vec<Value> {
     http.calls()
         .iter()
         .filter(|(path, body)| path == "/api/chat.postMessage" && body.contains("dekopon-answer-0"))

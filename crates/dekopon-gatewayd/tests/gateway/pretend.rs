@@ -811,7 +811,10 @@ async fn the_example_in_the_help_runs_as_printed_on_the_sample_settings() {
     let (stop_gateway, gateway_stopped) = oneshot::channel::<()>();
     let mut gateway = tokio::spawn(dekopon_gatewayd::run(
         settings,
-        async move { gateway_stopped.await.expect("the test stops the gateway") },
+        futures_util::stream::once(async move {
+            gateway_stopped.await.expect("the test stops the gateway")
+        }),
+        Duration::ZERO,
         32,
     ));
     wait_for_socket(&setup.join(SOCKET), &mut gateway).await;

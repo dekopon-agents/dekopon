@@ -110,7 +110,7 @@ async fn every_missing_transport_credential_is_named_before_anything_connects() 
     document["routes"][0]["transport"] = json!("support-slack");
     let path = write_config(directory.path(), &document);
 
-    let error = crate::run(&path, std::future::pending(), 32)
+    let error = crate::run(&path, futures_util::stream::pending(), Duration::ZERO, 32)
         .await
         .expect_err("two unset chat credentials are a startup refusal");
     let crate::GatewaydError::Startup { problems } = &error else {
@@ -176,7 +176,7 @@ async fn a_permanent_failure_of_the_only_transport_stops_the_gateway_and_preserv
     .await;
     let error = tokio::time::timeout(
         Duration::from_secs(5),
-        crate::run(&path, std::future::pending(), 32),
+        crate::run(&path, futures_util::stream::pending(), Duration::ZERO, 32),
     )
     .await
     .expect("startup is bounded")
@@ -251,8 +251,16 @@ async fn a_transport_refused_at_boot_leaves_the_gateway_running_for_the_other() 
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), crate::run(&path, settled, 32))
-        .await
-        .expect("the healthy transport listens and the refused one is reported")
-        .expect("the gateway ends only when it is asked to");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::run(
+            &path,
+            futures_util::stream::once(settled),
+            Duration::ZERO,
+            32,
+        ),
+    )
+    .await
+    .expect("the healthy transport listens and the refused one is reported")
+    .expect("the gateway ends only when it is asked to");
 }

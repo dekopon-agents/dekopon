@@ -2,18 +2,15 @@ name: Semver floor
 
 # Reports the smallest version bump since the newest v* tag; never a required check.
 on:
-  pull_request:
   push:
     branches: [main]
 
 permissions:
   contents: read
 
-# A newer push to a pull request supersedes its last run; every push to main
-# keeps its own report.
+# Every push to main keeps its own report.
 concurrency:
-  group: semver-floor-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: semver-floor-${{ github.sha }}
 
 env:
   CARGO_TERM_COLOR: never

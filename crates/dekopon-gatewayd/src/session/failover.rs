@@ -76,6 +76,10 @@ impl Failover {
         );
     }
 
+    pub(super) fn forget(&self, key: &str) {
+        self.conversations.lock().remove(key);
+    }
+
     pub(super) fn notice(&self, step: usize) -> Option<String> {
         let from = self.steps.get(step.checked_sub(1)?)?;
         let to = self.steps.get(step)?;

@@ -1521,7 +1521,7 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
         .expect("canonical directory");
     let root = directory.join("root");
     let bounds = StorageBounds {
-        lock_timeout: std::time::Duration::from_millis(500),
+        lock_timeout: std::time::Duration::from_secs(120),
         ..StorageBounds::default()
     };
     let storage = StorageHost::open_with_bounds(&root, StorageLimits::default(), bounds)
@@ -1554,21 +1554,18 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
             "c0123abc:1712345678.000200",
         ))
     });
-    // Racing `distinct` against `competing` proves the invariant without an absolute wall-clock
-    // cutoff that shrinks under CI scheduling noise; `competing` cannot hang past its own
-    // `lock_timeout` deadline, so the race settles even if the invariant is broken. The 5 s
-    // outer bound only guards against an unrelated deadlock.
-    let distinct = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Below `lock_timeout`, so a distinct grant stuck behind the blocked base fails here.
+    let distinct = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         tokio::select! {
             biased;
             result = distinct => result.expect("blocking task").expect("distinct grant"),
             joined = &mut competing => {
-                panic!("a distinct namespace was serialized behind the blocked base: {joined:?}")
+                panic!("the competing grant ended while its namespace was held: {joined:?}")
             }
         }
     })
     .await
-    .expect("distinct grant deadlocked entirely");
+    .expect("a distinct namespace was serialized behind the blocked base");
     drop(distinct);
 
     competing.abort();

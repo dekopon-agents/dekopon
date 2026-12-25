@@ -835,6 +835,7 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
                 }
             }
             RunResult::Returned(result) => RunResult::Returned(result),
+            RunResult::NotRun(result) => RunResult::NotRun(result),
             RunResult::Uncertain(result) => RunResult::Uncertain(result),
         }
     }
