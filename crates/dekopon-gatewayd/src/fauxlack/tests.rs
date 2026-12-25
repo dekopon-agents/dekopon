@@ -1,8 +1,11 @@
-use super::world::{Draft, Progress, Publication};
+use super::world::{
+    Arrival, Delivery, Draft, KEPT_BYTES, KEPT_MESSAGES, Progress, Publication, Step, Watch,
+};
 use super::*;
 use crate::{
+    message_status::Tracking,
     progress::ProgressText,
-    transport::{ChatTransport, LivenessTarget, OutboundReply},
+    transport::{ChatTransport, LivenessTarget, OutboundReply, local::Place},
 };
 use std::time::Duration;
 
@@ -107,6 +110,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             text: "working",
             context: None,
             files: Vec::new(),
+            answers: None,
             publication: Publication::Progress,
         })
         .await
@@ -121,6 +125,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             text: "first completed",
             context: None,
             files: Vec::new(),
+            answers: None,
             publication: Publication::Final,
         })
         .await
@@ -163,6 +168,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             text: "never completed",
             context: None,
             files: Vec::new(),
+            answers: None,
             publication: Publication::Progress,
         })
         .await
@@ -205,10 +211,13 @@ async fn delivery_backpressures_at_64_and_preserves_post_order() {
     }
     let mut blocked = std::pin::pin!(alice.post("cteam", "64"));
     assert!(futures_util::poll!(&mut blocked).is_pending());
-    assert_eq!(receiver.recv().await.unwrap().text, "0");
+    let mut next = async || match receiver.recv().await.unwrap() {
+        Delivery::Posted { message, .. } | Delivery::Stopped(message) => message.text,
+    };
+    assert_eq!(next().await, "0");
     blocked.await.unwrap();
     for number in 1..65 {
-        assert_eq!(receiver.recv().await.unwrap().text, number.to_string());
+        assert_eq!(next().await, number.to_string());
     }
 }
 
@@ -230,6 +239,7 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
         server: "acme".into(),
         container: "cteam".into(),
         thread: Some(root.id().into()),
+        asked: root.id().into(),
     };
     let message = progress
         .post(&target, &ProgressText::for_test("working"), false)
@@ -254,6 +264,7 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
                 server: "acme".into(),
                 container: "cteam".into(),
                 thread: Some(root.id().into()),
+                asked: root.id().into(),
             },
             OutboundReply::with_images(
                 "done",
@@ -287,6 +298,201 @@ async fn fauxlack_carries_ten_attachments_held_in_memory() {
     );
     assert_eq!(
         transport.driver().attachments_per_reply(),
-        dekopon_agent::attachment::AttachmentLimit::new(10, crate::transport::HELD_REPLY)
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::AllAtOnce { bytes: KEPT_BYTES }
+        )
     );
+}
+
+#[tokio::test]
+async fn the_oldest_messages_and_their_files_make_room_for_new_ones() {
+    let chat = Fauxlack::from_manifest(TEAM).unwrap();
+    let server = chat.server("acme");
+    let alice = server.user("ualice");
+    let send = async |bytes: usize| {
+        let files = server.new_files(vec![("big".into(), "text/plain".into(), vec![0; bytes])]);
+        let id = files[0].id.clone();
+        let posted = server
+            .publish(Draft {
+                author: "ualice",
+                container: "dalice",
+                thread: None,
+                text: "",
+                context: None,
+                files,
+                answers: None,
+                publication: Publication::Posted,
+            })
+            .await
+            .unwrap();
+        (posted.id().to_owned(), id)
+    };
+    let (_, first) = send(KEPT_BYTES / 2).await;
+    let (second, kept) = send(KEPT_BYTES / 2).await;
+    assert!(server.read_file(&first).is_some());
+    let (third, _) = send(1).await;
+    assert!(server.read_file(&first).is_none());
+    assert!(server.read_file(&kept).is_some());
+    let ids = |server: &Server| -> Vec<String> {
+        let messages = server.transcript().messages;
+        messages.into_iter().map(|message| message.id).collect()
+    };
+    assert_eq!(ids(&server), [second, third]);
+    let mut last = String::new();
+    for _ in 0..KEPT_MESSAGES {
+        last = alice.post("crandom", "hi").await.unwrap().id().to_owned();
+    }
+    let ids = ids(&server);
+    assert_eq!(ids.len(), KEPT_MESSAGES);
+    assert_eq!(ids.last(), Some(&last));
+    assert!(server.read_file(&kept).is_none());
+}
+
+fn draft<'a>(files: Vec<std::sync::Arc<File>>, publication: Publication) -> Draft<'a> {
+    Draft {
+        author: "ualice",
+        container: "dalice",
+        thread: None,
+        text: "",
+        context: None,
+        files,
+        answers: None,
+        publication,
+    }
+}
+
+#[tokio::test]
+async fn a_running_turn_keeps_its_steps_its_answer_and_the_files_that_joined_it() {
+    let chat = Fauxlack::from_manifest(TEAM).unwrap();
+    let server = chat.server("acme");
+    let (_, _receiver) = server.attach("udekopon").unwrap();
+    let alice = server.user("ualice");
+    let half = || {
+        server.new_files(vec![(
+            "big".into(),
+            "text/plain".into(),
+            vec![0; KEPT_BYTES / 2],
+        )])
+    };
+    let post = async |steps, tracking: &Tracking, asked| {
+        let files = half();
+        let file = files[0].id.clone();
+        let arrival = Arrival {
+            received: tracing::Span::none(),
+            tracking: tracking.clone(),
+        };
+        let watch = Watch {
+            arrivals: [("udekopon".to_owned(), arrival)].into(),
+            steps,
+            asked,
+        };
+        let posted = server
+            .publish_watched(draft(files, Publication::Posted), watch)
+            .await
+            .unwrap();
+        (posted.id().to_owned(), file)
+    };
+    let (sender, mut steps) = dekopon_concurrency::Queue::refusing("test.steps", 1);
+    let (first, second) = (Place::default(), Place::default());
+    let running = Tracking::owing(Some(first.owe()));
+    let joining = Tracking::owing(Some(second.owe()));
+    let (asked, kept) = post(Some(sender), &running, first).await;
+    let (_, joined) = post(None, &joining, second).await;
+    running.absorb(joining);
+    assert!(matches!(
+        server.publish(draft(half(), Publication::Posted)).await,
+        Err(PostError::Full)
+    ));
+    let progress = server
+        .publish(Draft {
+            author: "udekopon",
+            answers: Some(&asked),
+            ..draft(Vec::new(), Publication::Progress)
+        })
+        .await
+        .unwrap();
+    for _ in 0..=KEPT_MESSAGES {
+        alice.post("crandom", "hi").await.unwrap();
+    }
+    assert!(server.read_file(&kept).is_some());
+    assert!(server.read_file(&joined).is_some());
+    server.step(
+        &asked,
+        "udekopon",
+        &crate::transport::CallLine::Started {
+            id: 1,
+            command: "ls",
+        },
+    );
+    assert!(matches!(steps.try_recv(), Ok(Step { agent, .. }) if agent == "udekopon"));
+    let finalize = Progress::Finalize {
+        files: Vec::new(),
+        context: None,
+    };
+    assert!(server.progress(progress.id(), "done", finalize));
+    assert_eq!(server.answers(&asked, 0)[0].1.text, "done");
+
+    running.finished(crate::session::MessageOutcome::Answered);
+    server
+        .publish(draft(half(), Publication::Posted))
+        .await
+        .unwrap();
+    assert!(server.read_file(&kept).is_none());
+    assert!(server.read_file(&joined).is_none());
+}
+
+#[tokio::test]
+async fn an_answer_finished_after_its_turn_was_let_go_is_not_evicted_by_its_own_arrival() {
+    let chat = Fauxlack::from_manifest(TEAM).unwrap();
+    let server = chat.server("acme");
+    let progress = server
+        .publish(Draft {
+            author: "udekopon",
+            ..draft(Vec::new(), Publication::Progress)
+        })
+        .await
+        .unwrap();
+    for _ in 0..KEPT_MESSAGES {
+        server.user("ualice").post("crandom", "hi").await.unwrap();
+    }
+    let finalize = Progress::Finalize {
+        files: Vec::new(),
+        context: None,
+    };
+    assert!(server.progress(progress.id(), "done", finalize));
+    let messages = server.transcript().messages;
+    assert!(messages.iter().any(|message| message.text == "done"));
+}
+
+#[test]
+fn a_person_is_found_whatever_the_case_of_their_id_and_ids_differ_by_more_than_case() {
+    let manifest = |second: &str| {
+        format!(
+            "servers:\n  - id: acme\n    users:\n      - {{ id: uAlice, name: One }}\n      - {{ id: {second}, name: Two }}\n    channels:\n      - {{ id: cteam, name: team, members: [uAlice] }}\n"
+        )
+    };
+    let chat = Fauxlack::from_manifest(&manifest("ubob")).unwrap();
+    for asked in ["uAlice", "ualice"] {
+        let post = wire::Post {
+            from: Some(asked.to_owned()),
+            place: wire::Place {
+                server: None,
+                id: Some("team".to_owned()),
+                thread: None,
+            },
+            text: "hi".to_owned(),
+            files: Vec::new(),
+            contents: false,
+        };
+        assert!(request::post(&chat, post).is_ok(), "{asked}");
+    }
+    let Err(ManifestError::Invalid { problems }) = Fauxlack::from_manifest(&manifest("ualice"))
+    else {
+        panic!("one person under two ids");
+    };
+    assert!(matches!(
+        problems[..],
+        [ManifestProblem::DuplicateId { .. }]
+    ));
 }

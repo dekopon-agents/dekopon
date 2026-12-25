@@ -387,6 +387,8 @@ pub struct GatewaydConfig {
     #[serde(default)]
     pub broker: BrokerConfig,
     pub transports: Vec<TransportConfig>,
+    #[serde(default)]
+    pub fauxlack: Option<crate::fauxlack::FauxlackConfig>,
     pub models: Vec<ModelConfig>,
     #[serde(default, rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
@@ -1572,7 +1574,6 @@ impl ResolvedBroker {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InProcess {
-    #[cfg(feature = "fauxlack")]
     pub(crate) fauxlack: Option<crate::fauxlack::Fauxlack>,
     #[cfg(test)]
     pub(crate) disk: crate::tests::ScriptedDisk,
@@ -1593,7 +1594,6 @@ impl InProcess {
                         bot: bot.clone(),
                     });
                 }
-                #[cfg(feature = "fauxlack")]
                 if let Some(service) = &self.fauxlack {
                     service.validate(name, server, bot, problems);
                     continue;
@@ -1607,6 +1607,7 @@ impl InProcess {
 #[derive(Debug)]
 pub struct ResolvedConfig {
     pub(crate) service: InProcess,
+    pub(crate) fauxlack_socket: Option<PathBuf>,
     pub source: PathBuf,
     pub catalog_path: PathBuf,
     pub system_instructions: Option<String>,
@@ -1974,6 +1975,7 @@ impl GatewaySources {
             ("catalogPath", "catalog"),
             ("broker", "broker"),
             ("transports", "transports"),
+            ("fauxlack", "fauxlack"),
             ("sessions", "sessions"),
             ("shutdownGraceMs", "shutdownGraceMs"),
             ("telemetry", "telemetry"),
@@ -2034,7 +2036,7 @@ impl GatewaySources {
                     changes.swap.push(category);
                 }
                 "broker" | "shutdownGraceMs" | "telemetry" | "metering" | "proxy"
-                | "controlApi" => {
+                | "controlApi" | "fauxlack" => {
                     changes.restart_required.push(category);
                 }
                 "apiVersion" => return Err(ConfigError::UnclassifiedSource),
@@ -2499,7 +2501,19 @@ fn resolve_with_service(
         problems.push(ConfigProblem::NoRoutes);
     }
 
+    let mut service = service.clone();
+    let resident = service.fauxlack.take();
+    let mut fauxlack_socket = None;
+    let declared = config.fauxlack.take().map(|settings| {
+        fauxlack_socket = Some(resolve_path(settings.socket_path));
+        let (world, faults) = crate::fauxlack::Fauxlack::build(settings.servers);
+        problems.extend(faults.into_iter().map(ConfigProblem::from));
+        world
+    });
+    service.fauxlack = declared.clone().or_else(|| resident.clone());
     service.validate(&config.transports, &mut problems);
+    // A reload keeps the world that is running, with everything posted in it.
+    service.fauxlack = resident.or(declared);
     let mut transports_incomplete = config.transports.is_empty();
     let mut transport_names = BTreeSet::new();
     let mut transport_kinds: BTreeMap<String, ChatTransportKind> = BTreeMap::new();
@@ -3243,7 +3257,8 @@ fn resolve_with_service(
     match (frame, socket_path, telemetry) {
         (Some(frame), Some(socket_path), Some(telemetry)) if problems.is_empty() => {
             Ok(ResolvedConfig {
-                service: service.clone(),
+                service,
+                fauxlack_socket,
                 ca_sources,
                 extra_ca_bundles: config.extra_ca_bundles,
                 model_files: config
@@ -3680,8 +3695,12 @@ fn resolve_directory(path: &Path) -> io::Result<PathBuf> {
 
 #[derive(Debug, Error)]
 pub enum ConfigProblem {
-    #[error("transport {name}: kind fauxlack needs an in-process fauxlack service")]
+    #[error(
+        "transport {name}: kind fauxlack needs the top-level key fauxlack, which declares its servers"
+    )]
     FauxlackService { name: String },
+    #[error("fauxlack: {0}")]
+    FauxlackWorld(#[from] crate::fauxlack::ManifestProblem),
     #[error("transport {name}: unknown fauxlack server {server}")]
     FauxlackServer { name: String, server: String },
     #[error("transport {name}: unknown fauxlack bot {bot}")]

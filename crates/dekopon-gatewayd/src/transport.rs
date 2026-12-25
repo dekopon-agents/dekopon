@@ -28,7 +28,6 @@ use thiserror::Error;
 pub(crate) mod check;
 pub(crate) mod deadline;
 pub(crate) mod discord;
-#[cfg(feature = "fauxlack")]
 pub(crate) mod fauxlack;
 pub(crate) mod github;
 mod hydration;
@@ -688,6 +687,7 @@ pub(crate) enum LivenessTarget {
         server: String,
         container: String,
         thread: Option<String>,
+        asked: String,
     },
     Slack {
         channel_id: String,
@@ -796,6 +796,7 @@ pub(crate) enum ReplyTarget {
         server: String,
         container: String,
         thread: Option<String>,
+        asked: String,
     },
     Slack {
         channel: String,

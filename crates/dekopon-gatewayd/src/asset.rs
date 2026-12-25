@@ -146,7 +146,7 @@ impl AssetSourceRef {
         storage::Refill::of(self)
     }
 
-    fn arriving(&mut self) -> Option<DiskBlob> {
+    pub(crate) fn arriving(&mut self) -> Option<DiskBlob> {
         match self {
             Self::Local { arriving } => arriving.take(),
             Self::Fauxlack { .. }

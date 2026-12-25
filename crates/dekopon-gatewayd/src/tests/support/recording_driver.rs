@@ -309,7 +309,8 @@ pub(crate) fn rendered_target(target: &LivenessTarget) -> String {
             server,
             container,
             thread,
-        } => format!("fauxlack:{server}:{container}:{thread:?}"),
+            asked,
+        } => format!("fauxlack:{server}:{container}:{thread:?}:{asked}"),
         LivenessTarget::Slack {
             channel_id,
             thread_ts,

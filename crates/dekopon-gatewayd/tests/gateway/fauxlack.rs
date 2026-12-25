@@ -53,7 +53,7 @@ pub(super) fn configure_gateway(config: &mut Value, servers: &[String]) {
     config["transports"] = Value::Array(servers.iter().map(|server| json!({"name": format!("{server}-chat"), "kind": "fauxlack", "server": server, "bot": "udekopon", "indicators": {"mode": "native", "progress": "message"}})).collect());
     config["routes"] = Value::Array(servers.iter().flat_map(|server| [
         json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["channel"], "container": server, "ids": ["cteam", "crandom"]}, "memory": {"mode": "oneShot"}}),
-        json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["directMessage"]}, "memory": {"mode": "oneShot"}}),
+        json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["directMessage", "groupDirectMessage"]}, "memory": {"mode": "oneShot"}}),
     ]).collect());
 }
 
@@ -573,6 +573,7 @@ fn config_problems(
             | dekopon_gatewayd::GatewaydError::Store(_)
             | dekopon_gatewayd::GatewaydError::Proxy(_)
             | dekopon_gatewayd::GatewaydError::ControlApi(_)
+            | dekopon_gatewayd::GatewaydError::Fauxlack(_)
             | dekopon_gatewayd::GatewaydError::WakeQueryTask(_)
             | dekopon_gatewayd::GatewaydError::ReloadTask(_)
             | dekopon_gatewayd::GatewaydError::Probe(_) => Vec::new(),

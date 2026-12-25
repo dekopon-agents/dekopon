@@ -474,13 +474,13 @@ enum Opened {
     Stop(CancelRequest),
 }
 
-enum Line {
+pub(crate) enum Line {
     Text(Vec<u8>),
     TooLong,
     End,
 }
 
-async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<Line> {
+pub(crate) async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<Line> {
     let mut line = Vec::new();
     let read = reader
         .take(MAX_LINE_BYTES as u64)
