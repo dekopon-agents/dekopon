@@ -85,6 +85,8 @@ pub(crate) use failover::Failover;
 mod learned;
 mod mail;
 pub(crate) use mail::MailRoom;
+mod overheard;
+pub(crate) use overheard::Due;
 mod participants;
 mod places;
 pub(crate) use places::Waiting;
@@ -509,6 +511,7 @@ enum Holder {
 struct Mailbox {
     active: Vec<Running>,
     line: VecDeque<FollowUp>,
+    freed: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -539,23 +542,37 @@ impl Mailbox {
             .all(|running| running.place.is_none())
     }
 
+    // Untagged lines have a limit of their own, so they never take a request's place.
+    fn requests(&self) -> impl Iterator<Item = &FollowUp> {
+        let mut with_untagged = false;
+        self.line.iter().filter(move |queued| {
+            if queued.scope != JoinScope::WithPost {
+                with_untagged = queued.untagged();
+            }
+            !with_untagged
+        })
+    }
+
     fn waiting(&self, message: &InboundMessage) -> usize {
-        self.line
-            .iter()
+        self.requests()
             .filter(|queued| same_conversation(&queued.message.conversation, &message.conversation))
             .count()
     }
 
     fn full(&self, depth: usize) -> bool {
-        depth >= MAILBOX_CAPACITY || self.line.len() >= MAILBOX_CAPACITY * self.active.len().max(1)
+        depth >= MAILBOX_CAPACITY
+            || self.requests().count() >= MAILBOX_CAPACITY * self.active.len().max(1)
     }
 
     fn enqueue(&mut self, mut entry: FollowUp) -> Admit {
         let separate = independent(&entry.route, &entry.message);
+        if entry.untagged() {
+            self.make_room_for_untagged();
+        }
         let depth = if separate {
             self.waiting(&entry.message)
         } else {
-            self.line.len()
+            self.requests().count()
         };
         if let Some(tail) = self
             .line
@@ -571,7 +588,7 @@ impl Mailbox {
             record_admission(&tail.message, "queued", depth, None);
             return Admit::Queued;
         }
-        if self.full(depth) {
+        if !entry.untagged() && self.full(depth) {
             record_admission(
                 &entry.message,
                 MessageOutcome::Busy.label(),
@@ -593,7 +610,10 @@ impl Mailbox {
                 .find(|turn| turn.matches(&entry.message))
             && running.cancellation.running()
         {
-            let choice = running.selections(self.line.iter().chain([&entry])).last();
+            let now = entry.admitted_at;
+            let choice = running
+                .selections(self.line.iter().chain([&entry]), now)
+                .last();
             if choice == Some(Selection::Take) {
                 if let Lands::Interrupt(who) = &entry.plan.lands
                     && who == &running.lead
@@ -660,6 +680,7 @@ impl Mailbox {
                 scope,
                 plan,
                 admitted_at: message.received_at,
+                due: message.received_at,
                 route,
                 message: *message,
                 receipts: Dispositions::new(Vec::new()),
@@ -686,7 +707,9 @@ impl Mailbox {
             }
             !withdrawn
         });
-        let selected: Vec<_> = turn.selections(&self.line).collect();
+        let selected: Vec<_> = turn
+            .selections(&self.line, tokio::time::Instant::now())
+            .collect();
         if mode.seals()
             && !self.line.iter().zip(&selected).any(|(part, selection)| {
                 *selection == Selection::Take
@@ -701,10 +724,26 @@ impl Mailbox {
             });
         }
         turn.cancellation.rearm_model();
+        let hears = turn.hears_all(self.line.iter().zip(&selected));
+        turn.rest = overheard::Rest::Taken;
         let mut taken = Vec::new();
+        let mut rides_with_heard = false;
         for (mut entry, choice) in std::mem::take(&mut self.line).into_iter().zip(selected) {
+            if entry.scope != JoinScope::WithPost {
+                rides_with_heard = false;
+            }
             if choice != Selection::Take {
-                self.line.push_back(entry);
+                if rides_with_heard && let Some(Queued::Untagged(line)) = taken.last_mut() {
+                    line.entry.message.absorb(entry.message);
+                } else if hears
+                    && turn.overhears(&entry)
+                    && let Some(by) = turn.introduction(&entry)
+                {
+                    rides_with_heard = true;
+                    taken.push(Queued::Untagged(Box::new(overheard::Line { entry, by })));
+                } else {
+                    self.line.push_back(entry);
+                }
                 continue;
             }
             let deliveries = std::mem::take(&mut entry.receipts.deliveries);
@@ -757,9 +796,13 @@ struct Running {
     cancellation: SessionCancellation,
     aborts: u8,
     asked_at: tokio::time::Instant,
+    admitted_at: tokio::time::Instant,
     mapping: participants::Mapping,
     joined: BTreeSet<Subject>,
     refused: BTreeSet<Subject>,
+    follow: String,
+    rest: overheard::Rest,
+    introductions: Option<BTreeMap<Subject, overheard::Introduction>>,
     turn: VecDeque<TurnId>,
     reader: Option<mail::Reader>,
 }
@@ -774,6 +817,7 @@ pub(crate) enum Queued {
     Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Enrichment(InboundMessage, Subject),
     Speech(InboundMessage),
+    Untagged(Box<overheard::Line>),
     Mail,
 }
 
@@ -785,6 +829,7 @@ impl Queued {
             | Self::Notice(message, _)
             | Self::Enrichment(message, _)
             | Self::Speech(message) => message,
+            Self::Untagged(line) => &line.entry.message,
             Self::Mail => panic!("a mail notice is written when it is shown"),
         }
     }
@@ -844,8 +889,10 @@ impl Running {
     fn selections<'a>(
         &'a self,
         line: impl IntoIterator<Item = &'a FollowUp>,
+        now: tokio::time::Instant,
     ) -> impl Iterator<Item = Selection> {
         let mut held = false;
+        let mut held_untagged = false;
         let mut with_post = false;
         line.into_iter().map(move |part| {
             if part.scope == JoinScope::WithPost {
@@ -866,11 +913,18 @@ impl Running {
                 && self.route.route_index == part.route.route_index
                 && self.participation == TurnParticipation::of(&part.message);
             let post = part.plan.post();
+            let untagged = part.untagged();
+            // A request passes the untagged lines before it, because the turn it joins takes them.
+            let behind = post && (held || (untagged && held_untagged));
+            let early = untagged && (!self.hears_untagged() || part.waits_for_quiet(now));
             let choice = match &part.plan.lands {
                 Lands::Rides if native => Selection::Take,
                 Lands::RidesWith(who) if native && self.has(who) => Selection::Take,
                 Lands::Interrupt(who) | Lands::NextStep(who)
-                    if compatible && self.company.accepts(&part.plan.voice) && !(post && held) =>
+                    if compatible
+                        && self.company.accepts(&part.plan.voice)
+                        && !behind
+                        && !early =>
                 {
                     if self.lead == *who
                         || (part.scope == JoinScope::CurrentTurn
@@ -896,7 +950,9 @@ impl Running {
                 | Lands::RidesWith(_) => Selection::Wait,
             };
             with_post = post && choice == Selection::Take;
-            held |= post && choice != Selection::Take;
+            let waits = post && choice != Selection::Take;
+            held |= waits && !untagged;
+            held_untagged |= waits && untagged;
             choice
         })
     }
@@ -905,7 +961,7 @@ impl Running {
         route: &BoundRoute,
         message: &InboundMessage,
         plan: &Plan,
-        place: Permit,
+        (admitted_at, place): (tokio::time::Instant, Permit),
     ) -> Option<Self> {
         let lead = plan.starts()?.clone();
         let company = match plan.lands {
@@ -926,10 +982,14 @@ impl Running {
             cancellation: SessionCancellation::new(),
             aborts: 0,
             asked_at: message.asked_at(),
+            admitted_at,
             mapping: participants::Mapping::for_turn(message),
             participation: TurnParticipation::of(message),
             joined: BTreeSet::new(),
             refused: BTreeSet::new(),
+            follow: route.follow_key(&message.conversation),
+            rest: overheard::Rest::Waiting,
+            introductions: slack_history::enabled(route, message).then(BTreeMap::new),
             turn: turn_ids(message),
             reader: None,
         })
@@ -962,6 +1022,7 @@ enum JoinScope {
 
 pub(crate) struct FollowUp {
     admitted_at: tokio::time::Instant,
+    due: tokio::time::Instant,
     plan: Plan,
     scope: JoinScope,
     pub route: BoundRoute,
@@ -1189,6 +1250,7 @@ impl SessionGate {
         line.serve(holders, &self.permits);
     }
 
+    #[cfg(test)]
     pub(crate) fn has_session(&self, message: &InboundMessage) -> bool {
         match self.in_flight.lock().holders.get(&admission_key(message)) {
             Some(Holder::Session(_)) => true,
@@ -1196,11 +1258,22 @@ impl SessionGate {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(
+        &self,
+        route: &BoundRoute,
+        message: InboundMessage,
+        receipts: Dispositions,
+    ) -> Admit {
+        self.admit_due(route, message, receipts, Due::AtOnce)
+    }
+
+    pub(crate) fn admit_due(
         &self,
         route: &BoundRoute,
         mut message: InboundMessage,
         receipts: Dispositions,
+        due: Due,
     ) -> Admit {
         let admitted_at = tokio::time::Instant::now();
         let key = admission_key(&message);
@@ -1220,12 +1293,21 @@ impl SessionGate {
         let joins = line.holds(&key, &message);
         // The store offers a delivery with a ticket again, so it never also waits in line.
         let offered_again = !receipts.deliveries.is_empty();
-        let place =
-            if blocked || line.excludes(&key, route, &message) || mailbox.waiting(&message) != 0 {
-                None
-            } else {
-                self.permits.try_acquire().ok()
-            };
+        let untagged = Attendance::of(&message) == Attendance::Followed;
+        let due = match due {
+            Due::AtOnce => admitted_at,
+            Due::WhenQuiet => mailbox.quiet_until(&message.conversation, admitted_at),
+        };
+        let place = if due > admitted_at
+            || blocked
+            || line.excludes(&key, route, &message)
+            || mailbox.waiting(&message) != 0
+            || (untagged && mailbox.untagged_in(&message.conversation).next().is_some())
+        {
+            None
+        } else {
+            self.permits.try_acquire().ok()
+        };
         let Some(place) = place else {
             let behind = blocked && !(takes_place && mailbox.saving(route, &message));
             let entry = FollowUp {
@@ -1235,7 +1317,12 @@ impl SessionGate {
                 message,
                 receipts,
                 admitted_at,
+                due,
             };
+            if untagged {
+                line.changed.notify_one();
+                return mailbox.enqueue(entry);
+            }
             let beside_a_turn = !takes_place && !mailbox.active.is_empty();
             let queues = if joins && refusable {
                 behind
@@ -1266,10 +1353,10 @@ impl SessionGate {
             );
             return Admit::Saturated(entry.message, entry.receipts);
         };
-        let Some(running) = Running::new(route, &message, &plan, place) else {
+        let Some(running) = Running::new(route, &message, &plan, (admitted_at, place)) else {
             message.unheld();
             receipts.finish(MessageOutcome::Refused);
-            if mailbox.active.is_empty() {
+            if mailbox.spent() {
                 holders.remove(&key);
             }
             return Admit::Queued;
@@ -1342,6 +1429,11 @@ impl SessionGate {
     }
 
     #[cfg(test)]
+    pub(crate) fn untagged_for_test(&self) -> usize {
+        self.in_flight.lock().untagged().count()
+    }
+
+    #[cfg(test)]
     pub(crate) fn waits_in_line(&self, message: &InboundMessage) -> bool {
         self.in_flight
             .lock()
@@ -1357,20 +1449,14 @@ impl SessionGate {
             }
             Some(Holder::Probe) | None => None,
         };
-        cancellation.map_or_else(Vec::new, |token| self.take_turn_steers(key, &token))
-    }
-
-    fn take_turn_steers(
-        &self,
-        key: &AdmissionKey,
-        cancellation: &SessionCancellation,
-    ) -> Vec<Queued> {
-        match self.take(key, cancellation, participants::DrainMode::Take) {
-            Taken::Steers(parts) => parts,
-            Taken::Sealed(_) => Vec::new(),
+        let taken = cancellation.map(|token| self.take(key, &token, participants::DrainMode::Take));
+        match taken {
+            Some(Taken::Steers(parts)) => parts,
+            Some(Taken::Sealed(_)) | None => Vec::new(),
         }
     }
 
+    #[cfg(test)]
     fn take(
         &self,
         key: &AdmissionKey,
@@ -1383,6 +1469,7 @@ impl SessionGate {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn seal_or_take(
         &self,
         key: &AdmissionKey,
@@ -1427,7 +1514,7 @@ impl SessionGate {
                 }
             }
             let mut ended = false;
-            for queued in std::mem::take(&mut mailbox.line) {
+            for mut queued in std::mem::take(&mut mailbox.line) {
                 if queued.scope == JoinScope::WithPost {
                     if ended {
                         queued.message.unheld();
@@ -1448,7 +1535,11 @@ impl SessionGate {
                     // Nobody asked for an answer to a followed line, so it is dropped on purpose.
                     Attendance::Followed => {
                         ended = true;
-                        crate::collection::disposition(&queued.message.receive_span, "stopped");
+                        queued.message.tracking.finished(TurnEnd {
+                            stopped_by: Some(CancelSource::Operator),
+                            ..MessageOutcome::Cancelled.into()
+                        });
+                        queued.receipts.stopped();
                     }
                     Attendance::Unattended => {
                         ended = false;
@@ -1460,9 +1551,16 @@ impl SessionGate {
         stopped
     }
 
+    pub(crate) fn lapse_invitation(&self, key: &str, invitation: u64) {
+        let mut floor = self.in_flight.lock();
+        floor.end_follow(key, invitation);
+        floor.sweep();
+    }
+
     pub(crate) fn cancel_invitation(&self, key: &str, invitation: u64, stop: &CancelRequest) {
-        let mut entries = self.in_flight.lock();
-        for holder in entries.holders.values_mut() {
+        let mut floor = self.in_flight.lock();
+        floor.end_follow(key, invitation);
+        for holder in floor.holders.values_mut() {
             let Holder::Session(mailbox) = holder else {
                 continue;
             };
@@ -1482,6 +1580,7 @@ impl SessionGate {
                 }
             }
         }
+        floor.sweep();
     }
 
     pub(crate) fn cancel_owner_work(
@@ -1511,40 +1610,86 @@ impl SessionGate {
         for key in &stopped {
             Self::leave_stopped(&mut floor, key);
         }
+        floor.sweep();
         outcome
     }
 }
 
+enum Stop<'a> {
+    Person {
+        request: &'a CancelRequest,
+        scope: crate::transport::OwnerStop,
+    },
+    Follow {
+        key: &'a str,
+        invitation: u64,
+    },
+}
+
+impl Stop<'_> {
+    fn takes(&self, entry: &FollowUp) -> bool {
+        match *self {
+            Self::Person { request, scope } => {
+                use crate::transport::OwnerStop;
+                let reaches = match scope {
+                    // A typed stop ends the follow, and the lines that waited because of it go then.
+                    OwnerStop::Through(_) | OwnerStop::ExplicitThrough(_) if entry.untagged() => {
+                        false
+                    }
+                    OwnerStop::All | OwnerStop::Through(_) | OwnerStop::ExplicitThrough(_) => {
+                        scope.includes(entry.message.asked_at().into_std(), entry.plan.following())
+                    }
+                };
+                reaches
+                    && entry
+                        .asker()
+                        .is_some_and(|by| request.is_from(by, &entry.message.conversation))
+            }
+            Self::Follow { key, invitation } => {
+                entry.untagged()
+                    && entry
+                        .plan
+                        .starts()
+                        .is_some_and(|who| who.cause.invitation() == Some((key, invitation)))
+            }
+        }
+    }
+}
+
 impl Mailbox {
+    fn withdraw(&mut self, mut takes: impl FnMut(usize, &FollowUp) -> bool) -> Vec<FollowUp> {
+        let mut withdrawn = Vec::new();
+        let mut goes = false;
+        for (index, entry) in std::mem::take(&mut self.line).into_iter().enumerate() {
+            // What rides with a post goes or stays with it.
+            if entry.scope != JoinScope::WithPost {
+                goes = takes(index, &entry);
+            }
+            if goes {
+                withdrawn.push(entry);
+            } else {
+                self.line.push_back(entry);
+            }
+        }
+        withdrawn
+    }
+
     fn stop_native(
         &mut self,
         request: &CancelRequest,
         scope: crate::transport::OwnerStop,
         outcome: &mut StopOutcome,
     ) {
-        let mut keep = true;
-        for mut followup in std::mem::take(&mut self.line) {
-            if followup.scope != JoinScope::WithPost {
-                keep = followup.asker().is_none_or(|by| {
-                    !scope.includes(
-                        followup.message.asked_at().into_std(),
-                        followup.plan.following(),
-                    ) || !request.is_from(by, &followup.message.conversation)
-                });
+        for mut followup in self.withdraw(|_, entry| Stop::Person { request, scope }.takes(entry)) {
+            followup.message.tracking.finished(TurnEnd {
+                stopped_by: Some(CancelSource::User { via: request.via }),
+                ..MessageOutcome::Cancelled.into()
+            });
+            if followup.plan.starts().is_none() {
+                crate::collection::disposition(&followup.message.receive_span, "stopped");
             }
-            if !keep {
-                followup.message.tracking.finished(TurnEnd {
-                    stopped_by: Some(CancelSource::User { via: request.via }),
-                    ..MessageOutcome::Cancelled.into()
-                });
-                if followup.plan.starts().is_none() {
-                    crate::collection::disposition(&followup.message.receive_span, "stopped");
-                }
-                followup.receipts.stopped();
-                outcome.dropped.push(followup);
-            } else {
-                self.line.push_back(followup);
-            }
+            followup.receipts.stopped();
+            outcome.dropped.push(followup);
         }
         for running in &mut self.active {
             let own_root = scope.includes(
@@ -1588,7 +1733,7 @@ fn seal_locked(
             .find(|running| running.owns(cancellation))
             .map_or(0, |running| {
                 running
-                    .selections(&mailbox.line)
+                    .selections(&mailbox.line, tokio::time::Instant::now())
                     .filter(|choice| *choice == Selection::Take)
                     .count()
             }),
@@ -1611,7 +1756,8 @@ impl SessionGate {
     }
 }
 
-struct TurnStart {
+struct TurnStart<'a> {
+    receipts: &'a mut Dispositions,
     timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     calls: Option<TurnCalls>,
@@ -1649,31 +1795,6 @@ impl SessionAdmission {
         self.lease.cancellation.clone()
     }
 
-    fn give_back(&self, route: &BoundRoute, mut message: InboundMessage) {
-        message
-            .receive_span
-            .in_scope(|| crate::collection::record_received(&message));
-        let receipts = Dispositions::new(vec![message.receive_span.clone()]);
-        let plan = Plan::request(route, &mut message);
-        if let Some(Holder::Session(mailbox)) = self
-            .lease
-            .gate
-            .in_flight
-            .lock()
-            .holders
-            .get_mut(&self.lease.key)
-        {
-            mailbox.line.push_front(FollowUp {
-                admitted_at: tokio::time::Instant::now(),
-                plan,
-                scope: JoinScope::Owner,
-                route: route.clone(),
-                message,
-                receipts,
-            });
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn next_or_release(self) -> Option<(Self, FollowUp)> {
         self.next_or_release_resolving(|_, queued| Some(queued.clone()))
@@ -1709,7 +1830,14 @@ impl SessionAdmission {
         let Some(ended) = mailbox.remove(&self.lease.cancellation) else {
             return Vec::new();
         };
-        gate.start_ready(&mut floor, key, (None, ended.place), resolve, withheld)
+        let now = tokio::time::Instant::now();
+        gate.start_ready(
+            &mut floor,
+            (key, now),
+            (None, ended.place),
+            resolve,
+            withheld,
+        )
     }
 }
 
@@ -1717,7 +1845,7 @@ impl SessionGate {
     fn start_ready<T>(
         &self,
         floor: &mut Floor,
-        key: &AdmissionKey,
+        (key, now): (&AdmissionKey, tokio::time::Instant),
         (seated, mut held): (Option<&places::Thread>, Option<Permit>),
         resolve: &impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
         withheld: impl Fn(&InboundMessage) -> bool,
@@ -1737,7 +1865,7 @@ impl SessionGate {
                 }
                 None => line.holds(key, &queued.message),
             };
-            if elsewhere || queued.plan.starts().is_none() {
+            if elsewhere || queued.untagged() || queued.plan.starts().is_none() {
                 index += 1;
                 continue;
             }
@@ -1767,8 +1895,7 @@ impl SessionGate {
                 Ok(resolved) => resolved,
                 Err(outcome) => {
                     if let Some(lost) = mailbox.line.remove(index) {
-                        lost.message.tracking.finished(outcome);
-                        lost.receipts.finish(outcome);
+                        lost.finish(outcome);
                         while mailbox
                             .line
                             .get(index)
@@ -1814,38 +1941,80 @@ impl SessionGate {
                 ready.push(Next::TurnedAway(why, entries, span));
                 continue;
             };
-            let Some(mut next) = mailbox.line.remove(index) else {
-                break;
-            };
-            next.plan = Plan::request(&route, &mut next.message);
-            let Some(running) = Running::new(&route, &next.message, &next.plan, place) else {
-                next.message.unheld();
-                continue;
-            };
-            for rider in mailbox
-                .line
-                .iter_mut()
-                .skip(index)
-                .take_while(|part| part.scope == JoinScope::WithPost)
-            {
-                rider.scope = JoinScope::CurrentTurn;
-                rider.plan.lands = Lands::RidesWith(running.lead.clone());
-            }
-            next.plan.open(&mut next.message);
-            next.route = route;
-            let admission = self.start(mailbox, key.clone(), next.admitted_at, running);
-            ready.push(Next::Turn(Box::new(ResolvedFollowUp {
-                admission,
-                followup: next,
-                evidence,
-            })));
+            ready.extend(self.seat(mailbox, (key, index), (route, evidence), place));
         }
-        if mailbox.active.is_empty() && !line.waits_on(key) {
-            holders.remove(key);
-        }
+        // A request that waits elsewhere gets a free place before an untagged line does.
         drop(held);
         line.serve(holders, &self.permits);
+        let Some(Holder::Session(mailbox)) = holders.get_mut(key) else {
+            return ready;
+        };
+        while let Some(index) = mailbox.next_untagged_lead(now, |queued| {
+            line.excludes(key, &queued.route, &queued.message)
+        }) && let Some(queued) = mailbox.line.get_mut(index)
+        {
+            let Some((route, evidence)) = resolve(&mut queued.message, &queued.route) else {
+                for lost in mailbox.withdraw(|at, _| at == index) {
+                    lost.finish(MessageOutcome::RouteLost);
+                }
+                continue;
+            };
+            let conversation = queued.message.conversation.clone();
+            for line in mailbox.line.iter_mut().filter(|line| {
+                line.untagged() && same_conversation(&line.message.conversation, &conversation)
+            }) {
+                line.route.clone_from(&route);
+            }
+            if mailbox
+                .line
+                .get(index)
+                .is_none_or(|queued| mailbox.blocks(&route, &queued.message))
+            {
+                continue;
+            }
+            let Ok(place) = self.permits.try_acquire() else {
+                break;
+            };
+            ready.extend(self.seat(mailbox, (key, index), (route, evidence), place));
+        }
+        if mailbox.spent() && !line.waits_on(key) {
+            holders.remove(key);
+        }
         ready
+    }
+
+    fn seat<T>(
+        &self,
+        mailbox: &mut Mailbox,
+        (key, index): (&AdmissionKey, usize),
+        (route, evidence): (BoundRoute, T),
+        place: Permit,
+    ) -> Option<Next<T>> {
+        let mut next = mailbox.line.remove(index)?;
+        next.plan = Plan::request(&route, &mut next.message);
+        let Some(running) =
+            Running::new(&route, &next.message, &next.plan, (next.admitted_at, place))
+        else {
+            next.message.unheld();
+            return None;
+        };
+        for rider in mailbox
+            .line
+            .iter_mut()
+            .skip(index)
+            .take_while(|part| part.scope == JoinScope::WithPost)
+        {
+            rider.scope = JoinScope::CurrentTurn;
+            rider.plan.lands = Lands::RidesWith(running.lead.clone());
+        }
+        next.plan.open(&mut next.message);
+        next.route = route;
+        let admission = self.start(mailbox, key.clone(), next.admitted_at, running);
+        Some(Next::Turn(Box::new(ResolvedFollowUp {
+            admission,
+            followup: next,
+            evidence,
+        })))
     }
 }
 
@@ -1856,6 +2025,7 @@ impl Mailbox {
             .iter()
             .position(|running| running.owns(cancellation))?;
         let running = self.active.swap_remove(index);
+        self.freed = Some(tokio::time::Instant::now());
         self.line.retain_mut(|entry| {
             if running.matches(&entry.message) && entry.scope != JoinScope::WithPost {
                 if let Lands::RidesWith(_) = entry.plan.lands {
@@ -1877,7 +2047,7 @@ impl Drop for Lease {
         if let Some(Holder::Session(mailbox)) = holders.get_mut(&self.key)
             && let Some(ended) = mailbox.remove(&self.cancellation)
         {
-            if mailbox.active.is_empty() && !line.waits_on(&self.key) {
+            if mailbox.spent() && !line.waits_on(&self.key) {
                 holders.remove(&self.key);
             }
             drop(ended);
@@ -2410,17 +2580,20 @@ pub(crate) fn run_session_resolving(
     run_session_serving(
         runner,
         route,
-        message,
-        driver,
         (
-            Serving {
-                digest,
-                calls: None,
-                routes: Arc::default(),
+            message,
+            Entering {
+                asker: ticket.map(Asker::Github),
+                delivery,
+                due: Due::AtOnce,
             },
-            ticket.map(Asker::Github),
-            delivery,
         ),
+        driver,
+        Serving {
+            digest,
+            calls: None,
+            routes: Arc::default(),
+        },
         move |message, queued| {
             resolve(message, queued).map(|(route, digest)| {
                 (
@@ -2439,63 +2612,103 @@ pub(crate) fn run_session_resolving(
 pub(crate) fn run_session_serving(
     runner: Arc<SessionRunner>,
     route: BoundRoute,
-    message: InboundMessage,
+    (
+        message,
+        Entering {
+            asker,
+            delivery,
+            due,
+        },
+    ): (InboundMessage, Entering),
     driver: Arc<dyn ChatDriver>,
-    (serving, asker, delivery): (Serving, Option<Asker>, Option<crate::wake::DeliveryTicket>),
+    serving: Serving,
     resolve: impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
     let receipts = Dispositions::new(vec![message.receive_span.clone()]).with_delivery(delivery);
     // Admission runs before the task is spawned, so a later event for this message finds it in
     // the gate instead of racing the task's first poll.
     let span = message_span(&route, &message, &receipts);
-    let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, asker));
-    async move {
-        let mut turns = futures_util::stream::FuturesUnordered::new();
-        let mut ready = vec![(Work::Admitted(Box::new((route, admitting, serving))), span)];
-        loop {
-            for (work, span) in ready.drain(..) {
-                turns.push(work_on(&runner, &driver, work).instrument(span));
+    let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, (asker, due)));
+    let ready = vec![(Work::Admitted(Box::new((route, admitting, serving))), span)];
+    run_turns(runner, driver, ready, resolve)
+}
+
+pub(crate) fn run_untagged(
+    runner: Arc<SessionRunner>,
+    (key, now): (AdmissionKey, tokio::time::Instant),
+    driver: Arc<dyn ChatDriver>,
+    resolve: impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
+) -> impl std::future::Future<Output = ()> + Send {
+    let started = runner
+        .gate
+        .start_untagged(&key, now, &resolve, |message| withholds(&runner, message));
+    let mut ready = Vec::new();
+    for next in started {
+        next.work(None, &mut None, &mut ready);
+    }
+    run_turns(runner, driver, ready, resolve)
+}
+
+async fn run_turns(
+    runner: Arc<SessionRunner>,
+    driver: Arc<dyn ChatDriver>,
+    mut ready: Vec<(Work, tracing::Span)>,
+    resolve: impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
+) {
+    let mut turns = futures_util::stream::FuturesUnordered::new();
+    loop {
+        for (work, span) in ready.drain(..) {
+            turns.push(work_on(&runner, &driver, work).instrument(span));
+        }
+        let Some(done) = turns.next().await else {
+            break;
+        };
+        let (next, held_by, mut sign) = match done {
+            Done::Over => continue,
+            Done::Waiting(waiting, span) => {
+                ready.extend(Work::wait(waiting).map(|work| (work, span.clone())));
+                continue;
             }
-            let Some(done) = turns.next().await else {
-                break;
-            };
-            let (next, held_by, mut sign) = match done {
-                Done::Over => continue,
-                Done::Waiting(waiting, span) => {
-                    ready.extend(Work::wait(waiting).map(|work| (work, span.clone())));
-                    continue;
+            Done::Ended(admission, held_by) => {
+                let next =
+                    admission.next_or_release_with(&resolve, |message| withholds(&runner, message));
+                (next, held_by, None)
+            }
+            Done::Seated(waiting, sign, held_by) => {
+                let next = waiting.begin(&resolve, |message| withholds(&runner, message));
+                (next, held_by, sign)
+            }
+        };
+        for next in next {
+            next.work(held_by, &mut sign, &mut ready);
+        }
+    }
+    runner.models.retire();
+}
+
+impl Next<Serving> {
+    fn work(
+        self,
+        held_by: SpanParts,
+        sign: &mut Option<WaitingSign>,
+        ready: &mut Vec<(Work, tracing::Span)>,
+    ) {
+        match self {
+            Self::Turn(resolved) => {
+                let followup = &resolved.followup;
+                let span = message_span(&followup.route, &followup.message, &followup.receipts);
+                if let Some(parts) = held_by {
+                    dekopon_telemetry::link_remote(&span, parts);
                 }
-                Done::Ended(admission, held_by) => {
-                    let next = admission
-                        .next_or_release_with(&resolve, |message| withholds(&runner, message));
-                    (next, held_by, None)
-                }
-                Done::Seated(waiting, sign, held_by) => {
-                    let next = waiting.begin(&resolve, |message| withholds(&runner, message));
-                    (next, held_by, sign)
-                }
-            };
-            for next in next {
-                match next {
-                    Next::Turn(resolved) => {
-                        let followup = &resolved.followup;
-                        let span =
-                            message_span(&followup.route, &followup.message, &followup.receipts);
-                        if let Some(parts) = held_by {
-                            dekopon_telemetry::link_remote(&span, parts);
-                        }
-                        ready.push((Work::Turn(resolved, sign.take()), span));
-                    }
-                    Next::Wait(waiting, span) => {
-                        ready.extend(Work::wait(waiting).map(|work| (work, span.clone())));
-                    }
-                    Next::TurnedAway(why, entries, span) => {
-                        ready.push((Work::TurnedAway(why, entries), span));
-                    }
-                }
+                ready.push((Work::Turn(resolved, sign.take()), span));
+            }
+            Self::Wait(waiting, span) => {
+                ready.extend(Work::wait(waiting).map(|work| (work, span.clone())));
+            }
+            Self::TurnedAway(why, entries, span) => {
+                ready.push((Work::TurnedAway(why, entries), span));
             }
         }
-        runner.models.retire();
     }
 }
 
@@ -2632,6 +2845,13 @@ async fn turn_away(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Entering {
+    pub(crate) asker: Option<Asker>,
+    pub(crate) delivery: Option<crate::wake::DeliveryTicket>,
+    pub(crate) due: Due,
+}
+
 pub(crate) enum Asker {
     Github(crate::transport::github::AdmissionTicket),
     Subagent(
@@ -2702,7 +2922,7 @@ fn admit(
     route: &BoundRoute,
     message: InboundMessage,
     receipts: Dispositions,
-    asker: Option<Asker>,
+    (asker, due): (Option<Asker>, Due),
 ) -> Admitting {
     crate::collection::record_received(&message);
     // A job's message carries the sign of the one that started it, which was acknowledged then.
@@ -2716,7 +2936,7 @@ fn admit(
     let admitted = if withholds(runner, &message) {
         Admit::Queued
     } else {
-        runner.gate.admit(route, message, receipts)
+        runner.gate.admit_due(route, message, receipts, due)
     };
     if let Some(asker) = asker {
         asker.answer(&admitted);
@@ -2864,6 +3084,7 @@ async fn run_admitted(
         &mut message,
         driver,
         TurnStart {
+            receipts: &mut receipts,
             cancellation,
             timing,
             calls: serving.calls.clone(),
@@ -2894,14 +3115,6 @@ async fn run_admitted(
         }
     }
     let span = tracing::Span::current();
-    let given_back = match message.waiting.take() {
-        Some(waiting) if outcome == MessageOutcome::Unauthorized => Some(waiting),
-        Some(waiting) => {
-            message.tracking.absorb(waiting.tracking);
-            None
-        }
-        None => None,
-    };
     message.tracking.finished(TurnEnd {
         outcome,
         failure,
@@ -2924,9 +3137,6 @@ async fn run_admitted(
     }
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
-    if let Some(waiting) = given_back {
-        admission.give_back(route, *waiting);
-    }
     admission
 }
 
@@ -3008,6 +3218,7 @@ enum TakenSteer {
         room_text: Option<(String, String)>,
         arrived: Vec<u64>,
     },
+    Untagged(overheard::RoomText),
     Notice,
 }
 
@@ -3032,8 +3243,21 @@ struct SessionSteers {
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
     previews: Mutex<slack_history::Previews>,
+    room_posts: Mutex<Vec<String>>,
     questions: Arc<TurnQuestions>,
     jobs: Arc<crate::jobs::Jobs>,
+    listening: overheard::Listening,
+    runtime: tokio::runtime::Handle,
+}
+
+impl SessionSteers {
+    fn others(&self) -> Vec<String> {
+        self.room_posts.lock().clone()
+    }
+
+    fn drain(&self, mode: participants::DrainMode) -> Taken {
+        self.runtime.block_on(self.listening.drain(mode))
+    }
 }
 
 impl ArrivalSource for SessionSteers {
@@ -3043,7 +3267,10 @@ impl ArrivalSource for SessionSteers {
                 participants::Batch::Steers(steers) => steers.stage(self),
                 participants::Batch::Sealed(_) => Vec::new(),
             },
-            None => self.stage(self.gate.take_turn_steers(&self.key, &self.cancellation)),
+            None => match self.drain(participants::DrainMode::Take) {
+                Taken::Steers(steers) => self.stage(steers),
+                Taken::Sealed(_) => Vec::new(),
+            },
         };
         // A cancellation can follow seal_or_take before the next model request calls take.
         self.previews.lock().sent();
@@ -3057,7 +3284,7 @@ impl ArrivalSource for SessionSteers {
                 participants::Batch::Sealed(seal) => Handoff::Sealed(seal),
             };
         }
-        match self.gate.seal_or_take(&self.key, &self.cancellation) {
+        match self.drain(participants::DrainMode::SealOrTake) {
             Taken::Steers(steers) => Handoff::Steers(self.stage(steers)),
             Taken::Sealed(seal) => Handoff::Sealed(seal),
         }
@@ -3084,6 +3311,7 @@ impl SessionSteers {
             },
             Queued::Enrichment(late, by) => participants::Authorized::Preview(late, by),
             Queued::Speech(message) => participants::Authorized::Speech(message),
+            Queued::Untagged(line) => participants::Authorized::Untagged(line),
             Queued::Notice(notice, deliveries) => {
                 participants::Authorized::Notice(notice, deliveries)
             }
@@ -3099,20 +3327,32 @@ impl SessionSteers {
         for entry in steers {
             match entry {
                 participants::Authorized::Request {
-                    mut message,
+                    message,
                     participant,
                     join,
                     handle,
                 } => {
-                    for text in std::mem::take(&mut message.earlier) {
-                        self.raw_texts.lock().push(TakenSteer::Notice);
-                        shown.push(Shown::new(text));
-                    }
                     if let Some(fact) = join {
                         self.raw_texts.lock().push(TakenSteer::Notice);
                         shown.push(Shown::new(fact));
                     }
                     shown.push(self.stage_request(message, participant.as_ref(), handle));
+                }
+                participants::Authorized::Untagged(line) => {
+                    if let Some((heard, receipts)) = self.listening.hear(*line, &self.tracking) {
+                        receipts.finish(MessageOutcome::Steered);
+                        self.raw_texts.lock().push(match heard.room {
+                            Some(room) => {
+                                if room.with_preview {
+                                    self.previews.lock().stage(&room.id);
+                                }
+                                self.room_posts.lock().push(room.id.clone());
+                                TakenSteer::Untagged(room)
+                            }
+                            None => TakenSteer::Notice,
+                        });
+                        shown.push(Shown::new(heard.text));
+                    }
                 }
                 participants::Authorized::Preview(late, by) => {
                     shown.push(arrivals::stage_preview(self, late, by))
@@ -3176,10 +3416,8 @@ impl SessionSteers {
             | MessageId::Github(_)
             | MessageId::Wake { .. } => String::new(),
         };
+        let optional = answer_is_optional(&steer);
         self.tracking.absorb(steer.tracking);
-        if let Some(waiting) = steer.waiting {
-            self.tracking.absorb(waiting.tracking);
-        }
         let seconds = steer
             .received_at
             .saturating_duration_since(self.received_at)
@@ -3213,6 +3451,7 @@ impl SessionSteers {
                 if room.preview_visible(&prompt) {
                     self.previews.lock().stage(id);
                 }
+                self.room_posts.lock().push(id.to_owned());
                 (
                     id.to_owned(),
                     attributed_prompt(participant, room.authored()),
@@ -3224,7 +3463,11 @@ impl SessionSteers {
             text: steer.text,
             arrived: registered.arrived,
         });
-        Shown::expecting_reply(prompt)
+        if optional {
+            Shown::expecting_reply(prompt)
+        } else {
+            Shown::requiring_answer(prompt)
+        }
     }
 
     fn user_text(&self, prompt: &str) -> String {
@@ -3235,7 +3478,7 @@ impl SessionSteers {
                     text.push_str("\n\n");
                     text.push_str(raw);
                 }
-                TakenSteer::Notice => {}
+                TakenSteer::Untagged(_) | TakenSteer::Notice => {}
             }
         }
         text
@@ -3247,11 +3490,19 @@ impl SessionSteers {
             .iter()
             .filter_map(|steer| match steer {
                 TakenSteer::Person { by, text, .. } => (by == person).then_some(text.as_str()),
-                TakenSteer::Notice => None,
+                TakenSteer::Untagged(_) | TakenSteer::Notice => None,
             })
             .collect::<Vec<_>>()
             .join("\n\n")
     }
+}
+
+fn answer_is_optional(message: &InboundMessage) -> bool {
+    Attendance::of(message) == Attendance::Followed
+        || message
+            .thread_continuation
+            .as_ref()
+            .is_some_and(|continuation| continuation.inherited)
 }
 
 fn task_time_reference(
@@ -3292,7 +3543,7 @@ async fn session(
     route: &BoundRoute,
     message: &mut InboundMessage,
     driver: &Arc<dyn ChatDriver>,
-    start: TurnStart,
+    start: TurnStart<'_>,
 ) -> Ended {
     if let MessageId::Github(batch) = &message.message_id {
         message.text = match batch.note() {
@@ -3360,6 +3611,7 @@ async fn session_turn(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     TurnStart {
+        receipts,
         timing,
         cancellation,
         calls: turn_calls,
@@ -3367,7 +3619,7 @@ async fn session_turn(
         questions,
         sign,
         arriving,
-    }: TurnStart,
+    }: TurnStart<'_>,
     publication: &mut Option<asset::Publication>,
 ) -> Ended {
     let now = runner.metering.now();
@@ -3784,9 +4036,6 @@ async fn session_turn(
             ..MessageOutcome::Failed.into()
         };
     }
-    if let Some(waiting) = &message.waiting {
-        message.tracking.absorb(waiting.tracking.clone());
-    }
     let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
@@ -3803,8 +4052,10 @@ async fn session_turn(
     });
     // A chat thread becomes a continuation surface only after this exact sender's fresh broker
     // grant succeeds; merely mentioning the bot or putting coordinates in model text cannot claim
-    // one.
-    claim_thread_ownership(runner, route, message).await;
+    // one. An untagged line starts a turn only because the chat is followed, so it claims nothing.
+    if !is_follow {
+        claim_thread_ownership(runner, route, message).await;
+    }
     let participant = leg.participant().cloned();
     let principal = participant.as_ref().map(|speaker| &speaker.principal);
     let (personalization, thread_model) =
@@ -4269,7 +4520,41 @@ async fn session_turn(
     .stopped_by(cancellation.signal());
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
+    let listening = overheard::Listening {
+        broker: runner.broker.clone(),
+        route: route.clone(),
+        follow: follow.map(Arc::clone),
+        gate: runner.gate.clone(),
+        key: admission_key(message),
+        cancellation: cancellation.clone(),
+    };
+    if let Some(participant) = &participant {
+        listening.introduce(
+            message.subject.name(),
+            overheard::Introduction::Registered(participant.clone()),
+        );
+    }
+    let mut opening_previews = slack_history::Previews::for_post(message, &text);
+    let (mut earlier, before): (Vec<_>, Vec<_>) = listening
+        .before_the_lead(message, receipts)
+        .await
+        .into_iter()
+        .map(|heard| (heard.text, heard.room))
+        .unzip();
+    let room_posts = before
+        .iter()
+        .flatten()
+        .map(|room| room.id.clone())
+        .collect();
+    for room in before.iter().flatten() {
+        if room.with_preview {
+            opening_previews.stage(&room.id);
+        }
+    }
+    earlier.extend(asker_join);
     let steers = Arc::new(SessionSteers {
+        listening,
+        runtime: tokio::runtime::Handle::current(),
         questions,
         jobs: Arc::clone(&runner.jobs),
         spools: Arc::clone(&deferred.spools),
@@ -4291,10 +4576,8 @@ async fn session_turn(
         received_at: message.received_at,
         raw_texts: Mutex::new("session.raw_texts", Vec::new()),
         opening: message.message_id.native_id().map(str::to_owned),
-        previews: Mutex::new(
-            "session.previews",
-            slack_history::Previews::for_post(message, &text),
-        ),
+        previews: Mutex::new("session.previews", opening_previews),
+        room_posts: Mutex::new("session.room_posts", room_posts),
     });
     let session_steers = Arc::clone(&steers);
     let shell = ShellLimits {
@@ -4321,11 +4604,7 @@ async fn session_turn(
         .await
         .unwrap_or(route.progress_detail);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
-    let reply_optional = is_follow
-        || message
-            .thread_continuation
-            .as_ref()
-            .is_some_and(|continuation| continuation.inherited);
+    let reply_optional = answer_is_optional(message);
     let mentions_only_others = message.mentions_only_others;
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
     let unaddressed = is_follow
@@ -4773,8 +5052,6 @@ async fn session_turn(
         .summaries
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
-    let mut earlier = message.earlier.clone();
-    earlier.extend(asker_join);
     let preceding = earlier.len();
     let room_record = room_message.map(|(source, authored)| {
         let text = if as_sent {
@@ -4783,7 +5060,7 @@ async fn session_turn(
             let shown = shown_notice.as_deref().unwrap_or(authored);
             attributed_prompt(participant.as_ref(), shown)
         };
-        (source, text)
+        (source, text, before)
     });
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
@@ -5196,10 +5473,6 @@ async fn session_turn(
     participant_worker.finish().await;
     left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
-    if message.slack_private_follow && !deferred.follows.is_empty() {
-        // A private thread's invitation takes over from sender-owned continuation.
-        release_thread_ownership(runner, message).await;
-    }
     let never_reached_a_model = match &result {
         Ok(turn) => turn.request.is_some(),
         Err(failure) => failure.never_ran(),
@@ -5234,6 +5507,7 @@ async fn session_turn(
                         StoppedTurn {
                             by,
                             participant: participant.as_ref(),
+                            others: steers.others(),
                             seal_key: &seal_key,
                             deferred,
                             delivery: unposted_reminder(&progress),
@@ -5272,6 +5546,7 @@ async fn session_turn(
                     key: &key,
                     message,
                     participant: participant.as_ref(),
+                    others: &steers.others(),
                 },
                 &mut deferred,
                 &slack_history::Previews::default(),
@@ -5372,12 +5647,18 @@ async fn session_turn(
                 && runner.journal.is_some()
             {
                 let mut captured = captured;
-                let source = room_record.map(|(source, text)| {
+                let source = room_record.map(|(source, text, before)| {
                     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+                    let line = |room: overheard::RoomText| (room.id, room.text);
+                    let opening = before
+                        .into_iter()
+                        .flatten()
+                        .map(line)
+                        .chain([(source.message_id.clone(), text)])
+                        .collect();
                     previews.retain_authored(
                         &mut captured,
-                        &source.message_id,
-                        text,
+                        opening,
                         cap,
                         &mut steers.raw_texts.lock(),
                     );
@@ -5389,7 +5670,10 @@ async fn session_turn(
                             ToolReasoning::Drop
                         },
                     );
-                    source
+                    RoomMessage {
+                        others: steers.others(),
+                        ..source
+                    }
                 });
                 deferred.record = Some(PostReply {
                     key: journal_key.clone(),
@@ -5419,7 +5703,7 @@ async fn session_turn(
                         .chain([registered.arrived])
                         .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
                             TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
-                            TakenSteer::Notice => Vec::new(),
+                            TakenSteer::Untagged(_) | TakenSteer::Notice => Vec::new(),
                         }))
                         .collect(),
                     attachments: route
@@ -5446,6 +5730,7 @@ async fn session_turn(
             StoppedTurn {
                 by,
                 participant: participant.as_ref(),
+                others: steers.others(),
                 seal_key: &seal_key,
                 deferred,
                 delivery: unposted_reminder(&progress),
@@ -5821,6 +6106,7 @@ async fn session_turn(
             key: &key,
             message,
             participant: participant.as_ref(),
+            others: &steers.others(),
         },
         &mut deferred,
         &previews,
@@ -6211,6 +6497,7 @@ async fn deliver_stop(
 struct StoppedTurn<'a> {
     by: CancelSource,
     participant: Option<&'a SessionParticipant>,
+    others: Vec<String>,
     seal_key: &'a ConversationKey,
     deferred: Deferred,
     delivery: DeliveryDisposition,
@@ -6233,6 +6520,7 @@ async fn stopped(
     let StoppedTurn {
         by,
         participant,
+        others,
         seal_key,
         mut deferred,
         delivery,
@@ -6244,6 +6532,7 @@ async fn stopped(
             key,
             message,
             participant,
+            others: &others,
         },
         &mut deferred,
         &slack_history::Previews::default(),
@@ -6413,36 +6702,26 @@ async fn claim_thread_ownership(
 
 // A leave ends continuation for every sender in the thread, so only a fresh mention wakes the agent.
 async fn release_thread_ownership(runner: &SessionRunner, message: &InboundMessage) {
-    let Some(continuation) = &message.thread_continuation else {
+    let Some(claim) = message.thread_claim() else {
         return;
     };
     if let Some(ownership) = runner.thread_ownership.get(&message.transport) {
-        ownership.release_thread(&continuation.claim);
+        ownership.release_thread(&claim);
     }
     if let Some(key) = store_key(message) {
-        persist_ownership(
-            runner,
-            key,
-            crate::store::Change::Release(continuation.claim.clone()),
-        )
-        .await;
+        persist_ownership(runner, key, crate::store::Change::Release(claim)).await;
     }
 }
 
 async fn revoke_thread_ownership(runner: &SessionRunner, message: &InboundMessage) {
-    let Some(continuation) = &message.thread_continuation else {
+    let Some(claim) = message.thread_claim() else {
         return;
     };
     if let Some(ownership) = runner.thread_ownership.get(&message.transport) {
-        ownership.revoke(&continuation.claim);
+        ownership.revoke(&claim);
     }
     if let Some(key) = store_key(message) {
-        persist_ownership(
-            runner,
-            key,
-            crate::store::Change::Revoke(continuation.claim.clone()),
-        )
-        .await;
+        persist_ownership(runner, key, crate::store::Change::Revoke(claim)).await;
     }
 }
 
@@ -6523,8 +6802,15 @@ pub(crate) async fn connect(
     route: &BoundRoute,
     message: &InboundMessage,
 ) -> Result<BrokerLeg, SessionError> {
-    let client = runner.broker.leg_client()?;
-    BrokerLeg::connect(client, Some(chat_claim(route, message)?))
+    connect_through(&runner.broker, route, message).await
+}
+
+async fn connect_through(
+    broker: &ResolvedBroker,
+    route: &BoundRoute,
+    message: &InboundMessage,
+) -> Result<BrokerLeg, SessionError> {
+    BrokerLeg::connect(broker.leg_client()?, Some(chat_claim(route, message)?))
         .await
         .map_err(SessionError::from)
 }

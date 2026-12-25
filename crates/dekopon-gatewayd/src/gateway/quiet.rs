@@ -64,7 +64,7 @@ pub(crate) fn when_to_stop(
 }
 
 impl QuietWatch {
-    // Only the serve loop sees the sessions and held lines, so it asks only while it has none.
+    // Only the serve loop sees the sessions, so it asks only while it has none.
     pub(super) async fn reached(&mut self, runner: &SessionRunner) {
         let asked = self.asked.wait_for(Option::is_some).await;
         let Some(asked) = asked.ok().and_then(|asked| *asked) else {

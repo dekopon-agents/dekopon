@@ -28,7 +28,6 @@ pub(crate) struct Dispatcher<'a> {
     pub(crate) identities: BTreeMap<String, TransportIdentity>,
     pub(crate) drivers: BTreeMap<String, Arc<dyn ChatDriver>>,
     pub(crate) sessions: tokio::task::JoinSet<()>,
-    pub(crate) pending: crate::follow::Debounce,
 }
 
 impl<'a> Dispatcher<'a> {
@@ -39,7 +38,6 @@ impl<'a> Dispatcher<'a> {
             identities: BTreeMap::new(),
             drivers: BTreeMap::new(),
             sessions: tokio::task::JoinSet::new(),
-            pending: crate::follow::Debounce::default(),
         }
     }
 
@@ -73,7 +71,22 @@ impl<'a> Dispatcher<'a> {
 
     pub(crate) fn dispatch(&mut self, stop_words: &[String], message: InboundMessage) {
         self.gateway(stop_words)
-            .dispatch(&mut self.sessions, &mut self.pending, message);
+            .dispatch(&mut self.sessions, message);
+    }
+
+    pub(crate) fn untagged(&self) -> usize {
+        self.runner.gate.untagged_for_test()
+    }
+
+    pub(crate) fn start_untagged_after(&mut self, quiet: Duration) {
+        self.gateway(NO_STOP_WORDS)
+            .start_untagged(&mut self.sessions, tokio::time::Instant::now() + quiet);
+    }
+
+    pub(crate) async fn finish_sessions(&mut self) {
+        while let Some(result) = self.sessions.join_next().await {
+            result.expect("session completes");
+        }
     }
 }
 

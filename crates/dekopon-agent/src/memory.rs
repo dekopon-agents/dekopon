@@ -178,6 +178,16 @@ impl RecordBuilder {
         }
     }
 
+    pub(crate) fn replace_instruction(&mut self, instruction: Option<&str>) {
+        let Some(Item::Instruction(kept)) = self.original.first_mut() else {
+            return;
+        };
+        match instruction {
+            Some(text) => *kept = Kept::new(text, self.cap),
+            None => drop(self.original.remove(0)),
+        }
+    }
+
     // Record numbers move when a forget rewrites the journal, so every read in the turn is
     // withheld rather than matched to the removed records; surviving records keep their own text.
     pub(crate) fn withhold_reads(&mut self) {

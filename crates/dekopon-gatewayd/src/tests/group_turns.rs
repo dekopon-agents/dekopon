@@ -221,6 +221,8 @@ fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
     let crate::session::Admit::Admitted(admission, _, _) = first else {
         panic!("first turn admitted")
     };
+    let key = ("dev".into(), "dev".into());
+    assert!(gate.take_steers(&key).is_empty());
     let mut follow = message("ambient");
     follow.message_id = MessageId::Follow("next".into(), 0);
     assert!(matches!(
@@ -228,112 +230,107 @@ fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
         crate::session::Admit::Queued
     ));
     assert!(
-        gate.take_steers(&("dev".into(), "dev".into())).is_empty(),
+        gate.take_steers(&key).is_empty(),
         "follow never joins the active turn's steer queue"
     );
     drop(admission);
 }
 
-#[test]
-fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_time_bounds() {
-    let mut pending = crate::follow::Debounce::default();
-    let first = tokio::time::Instant::now();
-    let mut earlier = message("first");
-    earlier.subject =
-        dekopon_core::AttestedSubject::one(Subject::discord_user("123456789012345678").unwrap())
-            .expect("one-form subject");
-    let later = message("newest");
-    assert!(pending.offer("key".into(), 0, earlier, first));
-    assert!(pending.offer(
-        "key".into(),
-        0,
-        later.clone(),
-        first + Duration::from_secs(20)
+fn followed_line(index: usize, text: &str) -> InboundMessage {
+    let mut line = message(text);
+    line.message_id = MessageId::Follow(index.to_string(), 0);
+    line
+}
+
+fn wait_quietly(gate: &SessionGate, line: InboundMessage) {
+    assert!(matches!(
+        gate.admit_due(
+            &route(model_config()),
+            line,
+            crate::collection::Dispositions::new(Vec::new()),
+            crate::session::Due::WhenQuiet,
+        ),
+        crate::session::Admit::Queued
     ));
-    assert!(pending.due(first + Duration::from_secs(49)).is_empty());
-    let [fired] = pending
-        .due(first + Duration::from_secs(50))
-        .try_into()
-        .unwrap();
-    assert_eq!(fired.subject, later.subject);
-    assert_eq!(fired.earlier, ["[message from 123456789012345678]\nfirst"]);
-    assert_eq!(fired.text, "newest");
-    assert!(pending.offer("key".into(), 0, later.clone(), first));
-    for second in [29, 58, 87, 116] {
-        assert!(pending.offer(
-            "key".into(),
-            0,
-            later.clone(),
-            first + Duration::from_secs(second)
-        ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_untagged_line_is_due_after_thirty_quiet_seconds_and_two_minutes_at_the_latest() {
+    let gate = SessionGate::new(1);
+    let first = tokio::time::Instant::now();
+    let since = |instant: tokio::time::Instant| instant.duration_since(first).as_secs();
+    wait_quietly(&gate, followed_line(0, "first"));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    wait_quietly(&gate, followed_line(1, "second"));
+    gate.untagged_due().await;
+    assert_eq!(since(tokio::time::Instant::now()), 50);
+    assert_eq!(gate.ready_untagged(tokio::time::Instant::now()).len(), 1);
+
+    let gate = SessionGate::new(1);
+    let first = tokio::time::Instant::now();
+    let since = |instant: tokio::time::Instant| instant.duration_since(first).as_secs();
+    for index in 0..5 {
+        wait_quietly(&gate, followed_line(index, "chatter"));
+        tokio::time::advance(Duration::from_secs(29)).await;
     }
-    assert_eq!(pending.due(first + Duration::from_secs(119)).len(), 0);
-    assert_eq!(pending.due(first + Duration::from_secs(120)).len(), 1);
-    assert!(pending.offer("key".into(), 0, later.clone(), first));
-    let ticket = crate::follow::FollowTicket::Active {
-        until_ms: 0,
-        invitation: 0,
-    };
-    pending.hand_over("key", ticket, &mut later.clone());
-    assert!(pending.deadline().is_none());
-    for index in 0..1024 {
-        assert!(pending.offer(index.to_string(), 0, later.clone(), first));
-    }
-    assert!(!pending.offer("overflow".into(), 0, later, first));
+    assert!(
+        gate.ready_untagged(first + Duration::from_secs(119))
+            .is_empty()
+    );
+    assert_eq!(
+        gate.ready_untagged(first + Duration::from_secs(120)).len(),
+        1
+    );
+    assert_eq!(since(tokio::time::Instant::now()), 145);
 }
 
 #[test]
-fn a_follow_batch_bounds_each_speaker_separately_and_refuses_the_first_excess_post() {
-    let mut batch = crate::follow::Debounce::default();
-    let now = tokio::time::Instant::now();
-    let texts = [
-        "a".repeat(9000),
-        "b".repeat(9000),
-        "third".into(),
-        "🟣".repeat(5000),
+fn the_oldest_of_too_many_untagged_lines_goes_and_a_request_still_fits() {
+    let (capture, _guard) = capture_spans();
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let admit = |inbound| {
+        gate.admit(
+            &route,
+            inbound,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(running, ..) = admit(message("a long turn")) else {
+        panic!("the first turn starts");
+    };
+    for index in 0..=crate::session::MAILBOX_CAPACITY {
+        wait_quietly(&gate, followed_line(index, &format!("line {index}")));
+    }
+    assert_eq!(gate.untagged_for_test(), crate::session::MAILBOX_CAPACITY);
+    let dropped = [
+        ("event", "gateway_untagged_line_dropped"),
+        ("reason", "too-many"),
     ];
-    for text in &texts {
-        let mut post = message(text);
-        if text.len() > crate::transport::MAX_INBOUND_TEXT_BYTES {
-            post.assets.push(pending("chart.png", "image/png", 3));
-        }
-        assert!(batch.offer("key".into(), 1, post, now));
-    }
-    for index in texts.len()..crate::session::MAILBOX_CAPACITY {
-        assert!(batch.offer("key".into(), 1, message(&index.to_string()), now));
-    }
-    assert!(!batch.offer("key".into(), 1, message("overflow"), now));
-    let [fired] = batch.due(now + Duration::from_secs(30)).try_into().unwrap();
-    assert_eq!(fired.text, "99");
-    assert_eq!(fired.earlier.len(), 99);
-    for (line, text) in fired.earlier.iter().zip(&texts[..3]) {
-        assert!(line.ends_with(text));
-    }
-    assert!(fired.earlier[3].len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
-    assert!(fired.earlier[3].contains("\n[posted a file: chart.png"));
-    assert!(fired.earlier[3].ends_with("[message truncated by the gateway]"));
+    assert_eq!(capture.events_where("dekopon_gatewayd", &dropped).len(), 1);
+    assert!(matches!(
+        admit(message("a request")),
+        crate::session::Admit::Steered
+    ));
+    let taken: Vec<_> = gate
+        .take_steers(&("dev".into(), "dev".into()))
+        .iter()
+        .map(|part| part.message().text.clone())
+        .collect();
+    let expected: Vec<_> = (1..=crate::session::MAILBOX_CAPACITY)
+        .map(|index| format!("line {index}"))
+        .chain(["a request".to_owned()])
+        .collect();
+    assert_eq!(taken, expected);
+    drop(running);
 }
 
 #[test]
-fn a_mention_after_a_full_batch_drops_only_the_oldest_line() {
-    let mut batch = crate::follow::Debounce::default();
-    let now = tokio::time::Instant::now();
-    for index in 0..crate::session::MAILBOX_CAPACITY {
-        assert!(batch.offer("key".into(), 1, message(&format!("line {index}")), now));
-    }
-    let mut mention = message("mention");
-    let ticket = crate::follow::FollowTicket::Active {
-        until_ms: 0,
-        invitation: 1,
-    };
-    batch.hand_over("key", ticket, &mut mention);
-    assert_eq!(mention.text, "mention");
-    assert_eq!(mention.earlier.len(), crate::session::MAILBOX_CAPACITY - 1);
-    for (index, line) in mention.earlier.iter().enumerate() {
-        assert!(line.ends_with(&format!("\nline {}", index + 1)));
-    }
-    let waiting = mention.waiting.unwrap();
-    assert_eq!(waiting.text, "line 99");
-    assert_eq!(waiting.earlier.len(), crate::session::MAILBOX_CAPACITY - 1);
-    assert!(waiting.earlier[0].ends_with("\nline 0"));
+fn a_line_is_read_with_its_files_first_and_cut_on_its_own() {
+    let mut long = message(&"🟣".repeat(5000));
+    long.assets.push(pending("chart.png", "image/png", 3));
+    let line = dekopon_agent::arrival::companion(crate::follow::Overheard(&long)).unwrap();
+    assert!(line.len() <= crate::transport::MAX_INBOUND_TEXT_BYTES);
+    assert!(line.contains("\n[posted a file: chart.png"));
+    assert!(line.ends_with("[message truncated by the gateway]"));
 }

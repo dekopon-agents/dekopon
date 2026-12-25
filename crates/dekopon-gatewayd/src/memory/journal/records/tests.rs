@@ -665,6 +665,7 @@ fn fields_a_newer_release_added_anywhere_in_a_journal_are_ignored() {
         .unwrap(),
         message_id: "1".to_owned(),
         native_root: "1".to_owned(),
+        others: Vec::new(),
     });
     record.assets.push(AssetRow {
         source: Some(
@@ -1137,6 +1138,7 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
             author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
             message_id: ts.to_owned(),
             native_root: ts.to_owned(),
+            others: Vec::new(),
         });
         row.summaries = vec![
             Slot::Generated("kept".to_owned()),
@@ -1225,6 +1227,7 @@ fn room_row(record: u64, ts: &str, at_ms: u64) -> TurnRecord {
         author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
         message_id: ts.to_owned(),
         native_root: ts.to_owned(),
+        others: Vec::new(),
     });
     row
 }
@@ -1611,6 +1614,7 @@ fn an_adoption_leaves_behind_what_the_sources_seal_cut() {
             author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
             message_id: ts.to_owned(),
             native_root: ts.to_owned(),
+            others: Vec::new(),
         });
         journal.append_record(from, &row, Vec::new()).unwrap();
     }

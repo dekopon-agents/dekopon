@@ -25,21 +25,13 @@ async fn turn(
         Arc::clone(&driver),
     )]));
     dispatcher.dispatch(NO_STOP_WORDS, message);
-    let waited = dispatcher
-        .pending
-        .due(tokio::time::Instant::now() + Duration::from_secs(31));
-    let started = if waited.is_empty() {
+    let started = if dispatcher.untagged() == 0 {
         Started::AtOnce
     } else {
         Started::AfterTheQuiet
     };
-    for message in waited {
-        let route = routes.route(&message).unwrap().clone();
-        run_session(Arc::clone(&runner), route, message, Arc::clone(&driver)).await;
-    }
-    while let Some(result) = dispatcher.sessions.join_next().await {
-        result.expect("session completes");
-    }
+    dispatcher.start_untagged_after(Duration::from_secs(31));
+    dispatcher.finish_sessions().await;
     assert_eq!(models.requests(), 1);
     let notices = models
         .prompt(0)
