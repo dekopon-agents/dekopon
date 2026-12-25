@@ -133,6 +133,7 @@ mod local_transport;
 mod lost_task;
 mod mail;
 mod mail_count;
+mod mail_expiry;
 mod mail_who;
 mod main_box_stop;
 #[path = "tests/memory.rs"]
