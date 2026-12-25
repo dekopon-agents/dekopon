@@ -99,8 +99,9 @@ enum SecretCommand {
     ///
     ///   dekopon-brokerd --config broker.yaml secret set drn:secret:example/api-key
     ///
-    /// A key the broker could not use is refused and the old one stays. Pipe a key longer than
-    /// 1000 bytes, because a terminal cuts a long line.
+    /// Type or paste the key and press Enter, or Ctrl-C to stop. A JSON or YAML document of many
+    /// lines can be pasted or piped whole. A key the broker could not use is refused and the old
+    /// one stays.
     #[command(verbatim_doc_comment)]
     Set {
         /// Name of an entry in the secret map whose source is a secureFile.
@@ -432,10 +433,6 @@ fn validate_cli(cli: &Cli) -> Result<(), clap::Error> {
             ErrorKind::MissingRequiredArgument,
             "--config <PATH> is required for storage maintenance",
         )),
-        (Some(Command::Secret { .. }), None) => Err(Cli::command().error(
-            ErrorKind::MissingRequiredArgument,
-            "--config <PATH> is required before secret, to find the secret map",
-        )),
         (Some(Command::Storage { .. } | Command::Secret { .. }), Some(_)) => Ok(()),
         (Some(_), Some(_)) => Err(Cli::command().error(
             ErrorKind::ArgumentConflict,
@@ -507,9 +504,13 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
         Some(Command::Secret {
             command: SecretCommand::Set { drn },
         }) => {
-            let config = cli
-                .config
-                .expect("validate_cli requires configuration to set a secret");
+            let Some(config) = cli.config else {
+                let missing = Cli::command().error(
+                    ErrorKind::MissingRequiredArgument,
+                    "--config <PATH> is required before secret, to find the secret map",
+                );
+                return dekopon_core::render_cli_error(missing, Cli::command());
+            };
             match set_secret(&config, &drn).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -579,15 +580,15 @@ async fn set_secret(
     drn: &dekopon_core::SecretDrn,
 ) -> Result<(), AppError> {
     let slot = dekopon_brokerd::SecretSlot::open(config, drn).await?;
-    let hosts = dekopon_concurrency::offload(move || {
-        let hosts = slot.destinations().join(", ");
-        let key = secret_prompt::read_key(slot.drn(), &hosts).map_err(AppError::KeyRead)?;
-        slot.store(&key)?;
-        Ok::<_, AppError>(hosts)
+    let login = format!("{}, sent to {}", slot.logins(), slot.recipients());
+    let prompt = format!("{} for {login} (hidden): ", slot.wanted());
+    dekopon_concurrency::offload(move || {
+        let key = secret_prompt::read_key(&prompt).map_err(AppError::KeyRead)?;
+        Ok::<_, AppError>(slot.store(&key)?)
     })
     .await
     .map_err(AppError::SecretWorker)??;
-    println!("saved {drn}, sent to {hosts}");
+    println!("saved {login}");
     Ok(())
 }
 
@@ -1124,15 +1125,6 @@ mod tests {
         let cli = Cli::try_parse_from(["dekopon-brokerd", "--config=x", "probe", "--socket", "x"])
             .unwrap();
         assert!(validate_cli(&cli).is_err());
-    }
-
-    #[test]
-    fn setting_a_secret_requires_the_configuration() {
-        let set = ["secret", "set", "drn:secret:example/api-key"];
-        let cli = Cli::try_parse_from(["dekopon-brokerd"].into_iter().chain(set)).unwrap();
-        assert!(validate_cli(&cli).is_err());
-        let configured = ["dekopon-brokerd", "--config=x"].into_iter().chain(set);
-        assert!(validate_cli(&Cli::try_parse_from(configured).unwrap()).is_ok());
     }
 
     #[test]
