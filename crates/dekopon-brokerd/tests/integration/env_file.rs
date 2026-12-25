@@ -32,12 +32,12 @@ impl Drop for Process {
     }
 }
 
-fn write_owner_only(path: &Path, contents: &[u8]) {
+pub(super) fn write_owner_only(path: &Path, contents: &[u8]) {
     fs::write(path, contents).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn private_directory() -> tempfile::TempDir {
+pub(super) fn private_directory() -> tempfile::TempDir {
     let parent = std::env::temp_dir().canonicalize().unwrap();
     let directory = tempfile::Builder::new().tempdir_in(parent).unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -62,7 +62,7 @@ fn fifo(directory: &Path) -> PathBuf {
     path
 }
 
-fn config_document(private: &Path) -> Value {
+pub(super) fn config_document(private: &Path) -> Value {
     let provider = private.join("cli-probe-provider.wasm");
     fs::copy(provider_fixture("cli-probe-provider.wasm"), &provider).unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o600)).unwrap();
@@ -95,18 +95,24 @@ permit(principal == Dekopon::Principal::"cpetersen",
     })
 }
 
-fn write_config(private: &Path, document: &Value) -> PathBuf {
+pub(super) fn write_config(private: &Path, document: &Value) -> PathBuf {
     let config = private.join("broker.json");
     write_owner_only(&config, &serde_json::to_vec(document).unwrap());
     config
 }
 
-fn broker() -> Command {
+pub(super) fn broker() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"));
     for variable in TUNING {
         command.env_remove(variable);
     }
+    for (variable, _) in std::env::vars_os() {
+        if variable.as_encoded_bytes().starts_with(b"OTEL_") {
+            command.env_remove(variable);
+        }
+    }
     command
+        .env_remove("RUST_LOG")
         .env_remove("TOKIO_WORKER_THREADS")
         .env_remove("RAYON_NUM_THREADS")
         .stdin(Stdio::null())
@@ -115,9 +121,13 @@ fn broker() -> Command {
     command
 }
 
-fn finished(command: &mut Command) -> Output {
+pub(super) fn finished(command: &mut Command) -> Output {
+    finished_within(command, Duration::from_secs(20))
+}
+
+pub(super) fn finished_within(command: &mut Command, limit: Duration) -> Output {
     let mut child = command.spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + limit;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= until {
             child.kill().unwrap();
@@ -129,7 +139,7 @@ fn finished(command: &mut Command) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn output_text(output: &Output) -> String {
+pub(super) fn output_text(output: &Output) -> String {
     format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

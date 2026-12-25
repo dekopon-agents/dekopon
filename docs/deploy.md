@@ -12,30 +12,35 @@ Kubernetes is preferred. The Mac path serves people moving from OpenClaw or Herm
 
 ## Route and model limits
 
-A route defaults to 100 model steps and 256 capability calls per turn. The script timeout is
-330,000 ms and the turn deadline is 1,800,000 ms. OpenRouter and OpenAI-compatible models default
-`generation.maxOutputTokens` to 32,768.
 For each limit, raise for wiggle room, lower to tighten the leash.
 
-For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`. The default
-`maxTokens` uses the field Ollama accepts.
-
-Nested jobs inherit their root deadline and share its budgets.
+For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`.
 
 ## Configure chat actions
 
 Use the [follow](../examples/slack/follow.md), [gateway actions](../examples/providers/gateway-actions/)
-and [Slack trigger](../examples/slack/message-trigger.md) examples when replacing route switches.
-Cedar owns actions. Automatic transport indicators only change presentation. Slack conversation IDs
-select the parent channel, and a route's conversation carries its threads.
+and [Slack trigger](../examples/slack/message-trigger.md) examples. A route's Slack channel ID
+carries its threads.
 
 ## Files
 
 Each daemon [refuses](../crates/dekopon-core/src/trusted_file.rs) a symlink, a second hard link,
-or a file another UID owns. The daemons accept read-only projections for configuration sources.
-The gateway also accepts root-owned files on a read-only mount. Directories above the socket,
-providers and storage must clear group and world write bits unless sticky; those above `--env-file`
-and `--log-file` must belong to root or the daemon.
+or a file another UID owns. Directories above the socket, providers and storage must clear group and
+world write bits unless sticky; those above `--env-file` and `--log-file` must belong to root or the
+daemon.
+
+## When dekopon refuses its settings
+
+A refused start exits 1; a refused reload keeps the running settings. Both log the reason, and a
+refused start also prints it. Telemetry, when configured, gets it too, unless a start couldn't read
+the settings. Dekopon raises no alarms: that's for whoever runs it. Two cover this:
+
+- **The process isn't up.** Ask what started it, such as systemd or Kubernetes' available replicas.
+  A broker that never came up can't always say so.
+- **The log says `broker.reload.refused` or `gateway.reload.refused`**, until
+  `broker.reload.recovered` or `gateway.reload.recovered`; the gateway's never reaches telemetry.
+
+Run both `check`s before a deploy to catch most refusals.
 
 ## Kubernetes
 
@@ -66,7 +71,7 @@ add one in the `unless` line; the token and secret map must allow it too.
   over a fresh copy of the deployed lock and store; the check advances it. `accessChanges` lists
   what the sync will refuse. Read them, then set `broker.providerSync.acceptAccessChange` to the
   hash, approving only that lock transition. `compared: false` means unknown.
-- **Seed ChatGPT once from a workstation.** The gateway uses `dekopon-model-auth`.
+- **Seed ChatGPT once from a workstation.**
 
   ```console
   dekopon-gatewayd auth chatgpt login
@@ -90,12 +95,12 @@ brew pin dekopon
 ```
 
 The pin keeps `brew upgrade` away from running services. Anything running as your login can replace
-Homebrew's binaries; the release archives can be installed root-owned instead. Dekopon creates no
-accounts or services. Start each daemon with `--log-file`, since launchd never rotates stdout, and
-keep the Mac awake. The broker applies an edited secret map, policy file, or `broker.yaml` peers,
-people, agents, capabilities or `strict` within seconds. Any other edit needs a restart, and blocks
-these until then: providers, their settings, lock and compilation, CA bundles, the socket path, and
-HTTP, limit, asset, storage, chat memory and telemetry settings.
+Homebrew's binaries; the release archives can be installed root-owned instead. Start each daemon
+with `--log-file`, since launchd never rotates stdout, and keep the Mac awake. The broker applies an
+edited secret map, policy file, or `broker.yaml` peers, people, agents, capabilities or `strict`
+within seconds. Any other edit needs a restart, and blocks these until then: providers, their
+settings, lock and compilation, CA bundles, the socket path, and HTTP, limit, asset, storage, chat
+memory and telemetry settings.
 
 ### One account
 
@@ -170,4 +175,3 @@ ran. Nothing migrates backwards:
 - The gateway deletes a journal file it can't read, with that conversation's history.
 - `helm rollback` skips the pre-upgrade hooks; `helm upgrade` to the previous chart version runs
   them.
-- Rolling back undoes no external effect.
