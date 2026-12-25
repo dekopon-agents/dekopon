@@ -103,7 +103,7 @@ accepted: an escape already owns the jail.
 The escape doesn't get the model key: the gateway injects it per request and forwards from the guest
 only the body and three named headers. It gets no broker authority and reaches no provider. The
 guest's body otherwise passes through as sent, so a VM can use your key for anything the upstream
-API offers on a granted model. The budget bounds the spend.
+API offers on a granted model.
 
 ## Threat-model limits
 
@@ -123,7 +123,7 @@ API offers on a granted model. The budget bounds the spend.
 - Agent inspection exposes deployment-wide `config` paths. Rendering can change Git blob IDs.
 - Audit lives in the trace and dies with the exporter ([trace as audit](design.md#trace-as-audit)).
 - Whoever reads the telemetry store reads every conversation.
-- If something hostile already runs as root or as the broker's user, you've lost.
+- Whoever holds a `secret link` can set that one key, once; a proxy ending its TLS sees the key.
 - Gateway history in memory can reach swap and core dumps; the daemon controls neither.
 - A grant change never resets provider storage: a call the broker still authorizes finds what was
   stored before it.
