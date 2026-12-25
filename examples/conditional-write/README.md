@@ -1,12 +1,11 @@
 # The conditional writer
 
 This Slack DM example writes only if the record is unchanged. Cedar ties the two
-capabilities to the sender and agent. The broker injects the API token outside
-the model and provider.
+capabilities to the sender and agent.
 
 1. Create an app from the [Slack manifest](../slack/manifest.yaml).
-2. Copy `secret-map.yaml.example` and add a token file. Set the map and token to `0600`.
-3. Replace the UID, socket, Slack IDs and API host in both configs. Use a `0700` socket directory and `0600` config and policy files.
+2. Copy `secret-map.yaml.example` and install the token as its header shows.
+3. Replace the UID, socket, Slack IDs and API host in both configs. Use a `0700` socket directory and `0600` files.
 4. Start the model endpoint, then run:
 
    ```console
@@ -15,7 +14,7 @@ the model and provider.
      dekopon-gatewayd --config gatewayd.yaml
    ```
 
-5. DM a record URL and the requested state. Check broker logs for the decision, not for the token.
+5. DM a record URL and the requested state.
 
 Use the chart for separate UIDs. For conversation follow on supported surfaces,
 [register and grant stay and leave](../slack/follow.md) explicitly.

@@ -6,13 +6,10 @@
 )]
 use parking_lot::Mutex;
 use std::{
-    io::{BufRead as _, Write as _},
-    process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
 
-use dekopon_core::env_file::JQ_WORKER_MARKER;
 use dekopon_process::Limits;
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter};
 use serde_json::{Value, json};
@@ -21,7 +18,7 @@ const JQ_TEST: dekopon_process::ThreadName = dekopon_process::ThreadName::new("j
 
 fn shell_threads() -> dekopon_process::ShellThreads {
     let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-script-process").into());
     dekopon_test_support::shell_threads()
 }
 
@@ -177,7 +174,7 @@ fn invalid_json_input_has_status_two_even_after_a_valid_result() {
 }
 
 #[test]
-fn a_downstream_early_close_kills_a_busy_jq_worker_and_joins_its_stage() {
+fn a_downstream_early_close_ends_a_busy_jq_and_joins_its_stage() {
     let outcome = Interpreter::new(
         Limits {
             timeout: Duration::from_secs(3),
@@ -328,52 +325,6 @@ fn the_interpreter_forwards_a_jq_result_while_the_producer_is_still_open() {
 }
 
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "owner: this test joins its reader before returning; bound: two output lines from two documents"
-)]
-fn worker_emits_the_first_document_before_stdin_ends() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker"))
-        .env_clear()
-        .env(JQ_WORKER_MARKER, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start worker");
-    let mut stdin = child.stdin.take().expect("worker stdin");
-    let stdout = child.stdout.take().expect("worker stdout");
-    let (sender, receiver) = mpsc::sync_channel(2);
-    let reader = std::thread::spawn(move || {
-        let mut lines = std::io::BufReader::new(stdout).lines();
-        sender
-            .send(lines.next().expect("first line").expect("read first line"))
-            .expect("send first line");
-        sender
-            .send(
-                lines
-                    .next()
-                    .expect("second line")
-                    .expect("read second line"),
-            )
-            .expect("send second line");
-    });
-    stdin
-        .write_all(b"[\". + 1\",false,[]]\n1\n")
-        .expect("send first document");
-    stdin.flush().expect("flush first document");
-    let first = receiver.recv_timeout(Duration::from_secs(5));
-    stdin.write_all(b"2\n").expect("send second document");
-    drop(stdin);
-    let second = receiver.recv_timeout(Duration::from_secs(5));
-    let _kill = child.kill();
-    let _wait = child.wait();
-    reader.join().expect("join output reader");
-    assert_eq!(first.expect("first output before end of input"), "2");
-    assert_eq!(second.expect("second output after second input"), "3");
-}
-
-#[test]
 fn arg_bindings_are_exact_strings_with_last_wins_order() {
     for (value, expected) in [("''", "\"\""), ("'a b'", "\"a b\""), ("'-x'", "\"-x\"")] {
         let outcome = Interpreter::new(Limits::default(), shell_threads())
@@ -395,28 +346,6 @@ fn arg_bindings_are_exact_strings_with_last_wins_order() {
 }
 
 #[test]
-fn old_and_malformed_worker_headers_are_refused() {
-    for header in ["[\".\",false]", "not json"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker"))
-            .env_clear()
-            .env(JQ_WORKER_MARKER, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start worker");
-        writeln!(child.stdin.take().expect("worker stdin"), "{header}").expect("send header");
-        let result = child.wait_with_output().expect("wait for refusal");
-        assert!(!result.status.success(), "{header}");
-        assert!(result.stdout.is_empty(), "{header}");
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("invalid worker request"),
-            "{header}"
-        );
-    }
-}
-
-#[test]
 fn non_json_values_and_deep_outputs_are_refused() {
     for source in [
         "nan",
@@ -431,12 +360,14 @@ fn non_json_values_and_deep_outputs_are_refused() {
 }
 
 #[test]
-fn host_filters_and_halt_do_not_escape_the_worker() {
+fn host_filters_are_missing_and_halt_ends_only_its_jq() {
     for source in ["env", "now", "halt", "halt(3)", ".[", "no_such_function"] {
         let outcome = filter(source, json!({}));
         assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
     }
-    assert_eq!(filter("length", json!([1, 2])).exit_code.get(), 0);
+    let after = Interpreter::new(Limits::default(), shell_threads())
+        .run("jq -n 'halt(3)' > /dev/null; echo after", &Invoker);
+    assert!(after.output.ends_with("after"), "{after:?}");
 }
 
 #[test]
@@ -456,7 +387,7 @@ fn output_steps_are_charged() {
 }
 
 #[test]
-fn numbers_and_raw_strings_print_without_the_workers_framing() {
+fn numbers_and_raw_strings_print_nothing_extra() {
     let limits = Limits::default();
     let number = Interpreter::new(limits, shell_threads()).run("jq -n 1234", &Invoker);
     assert_eq!(number.exit_code.get(), 0, "{number:?}");
@@ -542,12 +473,19 @@ fn a_cancelled_turn_kills_its_jq_stage() {
     assert!(start.elapsed() < Duration::from_secs(2));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn an_unbounded_allocation_fails_the_stage_and_the_process_lives() {
-    let outcome = filter("[range(0;1000000000)]", json!({}));
-    assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
-    assert!(outcome.output.contains("jq: worker exited"), "{outcome:?}");
+fn an_unbounded_allocation_ends_its_script_and_the_next_one_runs() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        "echo said; jq -n '[range(0;1000000000)]' || echo failed",
+        &Invoker,
+    );
+    assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
+    assert!(
+        outcome
+            .output
+            .starts_with("said\ndekopon-shell: the script needed more than 256 MiB of memory"),
+        "{outcome:?}"
+    );
     assert_eq!(filter(".", json!(1)).exit_code.get(), 0);
 }
 
@@ -570,29 +508,29 @@ fn a_30_mib_input_passes() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_script_and_its_jq_worker_start_with_only_their_markers() {
+fn a_script_starts_with_only_its_marker() {
     const SYNTHETIC: &str = "DEKOPON_TEST_SYNTHETIC_PARENT_SECRET";
 
-    struct WorkerEnvironment {
-        observed: Mutex<Option<[Vec<u8>; 2]>>,
+    struct ScriptEnvironment {
+        observed: Mutex<Option<Vec<u8>>>,
     }
 
-    fn child_of(parent: &str) -> Option<(String, Vec<u8>)> {
-        let worker = std::path::Path::new(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker"))
+    fn environ_of_the_script() -> Option<Vec<u8>> {
+        let parent = std::process::id().to_string();
+        let program = std::path::Path::new(env!("CARGO_BIN_EXE_dekopon-script-process"))
             .canonicalize()
             .unwrap();
         std::fs::read_dir("/proc").unwrap().find_map(|entry| {
             let process = entry.ok()?.path();
             let stat = std::fs::read_to_string(process.join("stat")).ok()?;
             let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
-            (ppid == parent && std::fs::read_link(process.join("exe")).ok()? == worker)
+            (ppid == parent && std::fs::read_link(process.join("exe")).ok()? == program)
                 .then_some(())?;
-            let environ = std::fs::read(process.join("environ")).ok()?;
-            Some((process.file_name()?.to_str()?.to_owned(), environ))
+            std::fs::read(process.join("environ")).ok()
         })
     }
 
-    impl CapabilityInvoker for WorkerEnvironment {
+    impl CapabilityInvoker for ScriptEnvironment {
         fn granted(&self) -> Vec<String> {
             Vec::new()
         }
@@ -607,25 +545,21 @@ fn a_script_and_its_jq_worker_start_with_only_their_markers() {
         fn command_words(&self) -> Vec<String> {
             vec!["look".to_owned()]
         }
-        // The script waits for this answer, so its `jq` is still running.
+        // The script waits for this answer, so its process is still running.
         fn run(
             &self,
             _: dekopon_shell::RunCall,
             streams: dekopon_shell::Streams,
             _: &dekopon_process::TreeContext,
         ) -> dekopon_shell::RunResult {
-            *self.observed.lock() = child_of(&std::process::id().to_string())
-                .and_then(|(script, environ)| Some([environ, child_of(&script)?.1]));
+            *self.observed.lock() = environ_of_the_script();
             dekopon_shell::render_command(streams, "", String::new(), 0)
         }
     }
 
     if std::env::var_os(SYNTHETIC).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "a_script_and_its_jq_worker_start_with_only_their_markers",
-            ])
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_script_starts_with_only_its_marker"])
             .env(SYNTHETIC, "synthetic-parent-value")
             .env_remove("TMPDIR")
             .output()
@@ -639,34 +573,15 @@ fn a_script_and_its_jq_worker_start_with_only_their_markers() {
             .split(|byte| *byte == 0)
             .any(|entry| entry == b"DEKOPON_TEST_SYNTHETIC_PARENT_SECRET=synthetic-parent-value")
     );
-    let invoker = WorkerEnvironment {
+    let invoker = ScriptEnvironment {
         observed: Mutex::new(None),
     };
-    let outcome = Interpreter::new(
-        Limits {
-            timeout: Duration::from_secs(3),
-            ..Limits::default()
-        },
-        shell_threads(),
-    )
-    .run(
-        "jq -n 'range(1000000000)' | { read first; look; }",
-        &invoker,
-    );
+    let outcome =
+        Interpreter::new(Limits::default(), shell_threads()).run("jq -n 1 | look", &invoker);
     assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
-    let environs = invoker
-        .observed
-        .lock()
-        .take()
-        .expect("a running script and its jq worker were found");
-    assert_eq!(
-        environs,
-        [
-            dekopon_core::env_file::SCRIPT_PROCESS_MARKER,
-            JQ_WORKER_MARKER
-        ]
-        .map(|marker| format!("{marker}=1\0").into_bytes())
-    );
+    let environ = invoker.observed.lock().take();
+    let expected = format!("{}=1\0", dekopon_core::env_file::SCRIPT_PROCESS_MARKER);
+    assert_eq!(environ, Some(expected.into_bytes()));
 }
 
 #[test]

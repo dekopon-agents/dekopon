@@ -8,7 +8,11 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-use std::{collections::BTreeMap, fmt, io, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    time::Duration,
+};
 
 #[cfg(unix)]
 use std::{
@@ -42,7 +46,7 @@ use dekopon_core::{
     SecretUseProposal, TraceId, TraceIdError, TransportId, github::GithubLogin,
 };
 use dekopon_provider_sdk::ProviderCapability;
-pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse};
+pub use dekopon_provider_sdk::{Code, CommandRunOutcome, ComponentFailure, Reuse};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
@@ -1319,6 +1323,7 @@ pub struct Generation {
     pub digest: String,
     pub outcome: GenerationOutcome,
     pub files: Vec<gateway_control::ConfigFile>,
+    pub people: BTreeSet<PrincipalId>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]

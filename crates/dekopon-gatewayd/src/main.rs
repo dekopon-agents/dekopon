@@ -48,9 +48,6 @@ const BLOCKING_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 fn main() -> ExitCode {
     dekopon_core::install_panic_hook();
-    if let Some(code) = dekopon_shell::run_jq_worker_if_requested() {
-        return code;
-    }
     if let Some(code) = dekopon_shell::run_script_process_if_requested(limit_allocator) {
         return code;
     }

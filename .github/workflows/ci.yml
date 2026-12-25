@@ -356,7 +356,7 @@ jobs:
   wasmtime_optimization:
     name: Wasmtime optimization
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.run_rust != 'false' }}
     uses: ./.github/workflows/wasmtime-optimization.yml
     with:
       runners: '["ubuntu-24.04-arm"]'

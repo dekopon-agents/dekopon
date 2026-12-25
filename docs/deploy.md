@@ -12,33 +12,35 @@ Kubernetes is preferred. The Mac path serves people moving from OpenClaw or Herm
 
 ## Route and model limits
 
-A route defaults to 100 model steps and 256 capability calls per turn. The script timeout is
-330,000 ms and the turn deadline is 1,800,000 ms. OpenRouter and OpenAI-compatible models default
-`generation.maxOutputTokens` to 32,768.
 For each limit, raise for wiggle room, lower to tighten the leash.
 
-For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`. The default
-`maxTokens` uses the field Ollama accepts.
-
-`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime.
-Nested jobs inherit their root deadline and share its budgets.
+For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`.
 
 ## Configure chat actions
 
 Use the [follow](../examples/slack/follow.md), [gateway actions](../examples/providers/gateway-actions/)
-and [Slack trigger](../examples/slack/message-trigger.md) examples when replacing route switches.
-Cedar owns actions. Automatic transport indicators only change presentation. Slack conversation IDs
-select the parent channel, and a route's conversation carries its threads.
+and [Slack trigger](../examples/slack/message-trigger.md) examples. A route's Slack channel ID
+carries its threads.
 
 ## Files
 
 Each daemon [refuses](../crates/dekopon-core/src/trusted_file.rs) a symlink, a second hard link,
-or a file another UID owns. The daemons accept read-only projections for configuration sources.
-The gateway also accepts root-owned files on a read-only mount. Configuration and policy must
-clear group and world write bits. Local secret maps, credential files and `--env-file` must be
-`0600`. Directories above the socket, providers and storage must clear group and world write bits
-unless sticky. Directories above `--env-file`
-and `--log-file` must belong to root or the daemon. macOS refuses a socket path of 104 bytes or more.
+or a file another UID owns. Directories above the socket, providers and storage must clear group and
+world write bits unless sticky; those above `--env-file` and `--log-file` must belong to root or the
+daemon.
+
+## When dekopon refuses its settings
+
+A refused start exits 1; a refused reload keeps the running settings. Both log the reason, and a
+refused start also prints it. Telemetry, when configured, gets it too, unless a start couldn't read
+the settings. Dekopon raises no alarms: that's for whoever runs it. Two cover this:
+
+- **The process isn't up.** Ask what started it, such as systemd or Kubernetes' available replicas.
+  A broker that never came up can't always say so.
+- **The log says `broker.reload.refused` or `gateway.reload.refused`**, until
+  `broker.reload.recovered` or `gateway.reload.recovered`; the gateway's never reaches telemetry.
+
+Run both `check`s before a deploy to catch most refusals.
 
 ## Kubernetes
 
@@ -59,9 +61,8 @@ add one in the `unless` line; the token and secret map must allow it too.
   grant. Inline configuration writes it into the broker's `identities` itself and sets the gateway's
   `broker.socketPath: /run/dekopon/broker.sock` and `broker.serverUid: 65532`; otherwise the broker
   refuses the gateway.
-- **Broker file updates.** The broker reloads its own projected configuration (including
-  `broker.d`), policy and secret maps. Restart the pod for restart-required changes and credentials
-  copied by init. `prepare-files` needs
+- **Broker file updates.** The broker reloads projected files, `broker.d` included. Restart the pod
+  for [other edits](#mac) and credentials copied by init. `prepare-files` needs
   `CHOWN` and `FOWNER` to create owner-only credential files. Admit it with Pod Security `baseline`.
 - **The image's providers belong to `65532`**, and the broker loads only components it owns.
 - **A hook Job syncs the provider set.** With `broker.providerSet` and `broker.providerSync`, a
@@ -70,7 +71,7 @@ add one in the `unless` line; the token and secret map must allow it too.
   over a fresh copy of the deployed lock and store; the check advances it. `accessChanges` lists
   what the sync will refuse. Read them, then set `broker.providerSync.acceptAccessChange` to the
   hash, approving only that lock transition. `compared: false` means unknown.
-- **Seed ChatGPT once from a workstation.** The gateway uses `dekopon-model-auth`.
+- **Seed ChatGPT once from a workstation.**
 
   ```console
   dekopon-gatewayd auth chatgpt login
@@ -83,8 +84,8 @@ add one in the `unless` line; the token and secret map must allow it too.
 
 ## Mac
 
-Copy the [thread reader](authorization.md#limit-reads-to-the-current-thread) to limit requests,
-grant reads without writes and give one agent a different credential.
+[Give one agent a login](authorization.md#give-one-agent-a-login), and copy the
+[thread reader](authorization.md#limit-reads-to-the-current-thread) to limit what it reads.
 
 On Apple silicon:
 
@@ -94,20 +95,19 @@ brew pin dekopon
 ```
 
 The pin keeps `brew upgrade` away from running services. Anything running as your login can replace
-Homebrew's binaries; the release archives can be installed root-owned instead. Dekopon creates no
-accounts or services. Start each daemon with `--log-file`, since launchd never rotates stdout, and
-keep the Mac awake. The broker reloads an edited secret map, policy file or `broker.yaml` key listed
-in `SWAP` ([`config.rs`](../crates/dekopon-brokerd/src/config.rs)) within seconds, and refuses any
-other change until a restart.
+Homebrew's binaries; the release archives can be installed root-owned instead. Start each daemon
+with `--log-file`, since launchd never rotates stdout, and keep the Mac awake. The broker applies an
+edited secret map, policy file, or `broker.yaml` peers, people, agents, capabilities or `strict`
+within seconds. Any other edit needs a restart, and blocks these until then: providers, their
+settings, lock and compilation, CA bundles, the socket path, and HTTP, limit, asset, storage, chat
+memory and telemetry settings.
 
 ### One account
 
-Both daemons run as your login, so you edit configuration in place and an agent running as you
-can read it. The gateway and anything else running as you can read the credentials
-and rewrite policy.
+The gateway and anything else running as you can read the credentials and rewrite policy.
 
 1. Keep the secret map, credentials, the socket, the journal and logs in a `0700` directory the
-   checkout ignores; git writes tracked files `0644`.
+   checkout ignores.
 2. Map only your UID in the broker's `identities`, as `dekopon-gatewayd` with its `attestor` grant;
    the gateway's `broker.serverUid` defaults to its own UID.
 3. Run both once in the foreground, since under `KeepAlive` a refused start only loops, then
@@ -122,8 +122,7 @@ LaunchAgents run only while you are logged in; FileVault blocks automatic login.
 
 ### Two accounts
 
-Every edit goes through `sudo`, since a file must belong to the daemon that reads it. As an
-administrator:
+As an administrator:
 
 1. Create a group, such as `dekopon-ipc`, and two hidden non-login accounts in it, `_dekopon_broker`
    and `_dekopon_gateway`.
@@ -132,8 +131,7 @@ administrator:
    login, failing the [ancestor check](#files).
 3. Create each credential file empty, `0600`, owned by its daemon, then edit it with
    `sudo -u <account> -e`: chat and model tokens in the gateway's `--env-file`, provider
-   secrets in the files the broker's secret map names. The broker reads no credential from its
-   environment.
+   secrets [in the broker's](authorization.md#give-one-agent-a-login).
 4. Map both UIDs in the broker's `identities`, the gateway's and its own for `probe`, and set the
    gateway's `broker.serverUid`.
 5. Run each daemon's `check` as its account, then both once in the foreground.
@@ -160,8 +158,7 @@ administrator:
 Upgrade both daemons together from one release; their protocol has no cross-release negotiation.
 
 1. Run the new release's `dekopon-brokerd check` and `dekopon-gatewayd check` on the configuration
-   each will serve. For a broker tree with its credential files mounted or copied into place,
-   pass `--materialized` to the broker check. Start both daemons after the checks pass.
+   each will serve. With its credential files in place, pass `--materialized` to the broker check.
 2. Stop the gateway, then the broker.
 3. Replace both binaries; with a managed provider set, run the new broker's `provider precompile`.
 4. Start the broker, wait for its `probe`, then start the gateway.
@@ -178,4 +175,3 @@ ran. Nothing migrates backwards:
 - The gateway deletes a journal file it can't read, with that conversation's history.
 - `helm rollback` skips the pre-upgrade hooks; `helm upgrade` to the previous chart version runs
   them.
-- Rolling back undoes no external effect.

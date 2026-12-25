@@ -140,6 +140,7 @@ impl ChatTransport for FauxlackTransport {
                     asset_overflow: false,
                     input_refusal: None,
                     addressed,
+                    mentions_only_others: false,
                     thread_continuation: None,
                     reply: ReplyTarget::Fauxlack {
                         server: self.driver.server.id().into(),

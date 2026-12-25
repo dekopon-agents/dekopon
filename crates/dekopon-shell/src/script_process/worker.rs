@@ -244,8 +244,7 @@ impl Control {
     }
 }
 
-// This process leads its group, so a `jq` it started goes too. Its stderr went with the gateway, so
-// only the exit status can carry a failure.
+// Its stderr went with the gateway, so only the exit status can carry a failure.
 fn end_group() -> ! {
     match rustix::process::kill_current_process_group(rustix::process::Signal::KILL) {
         Ok(()) => std::process::exit(1),
@@ -345,11 +344,12 @@ impl CapabilityInvoker for Gateway {
                         result,
                     },
                     Ran::Returned => RunResult::Returned(result),
+                    Ran::NotRun => RunResult::NotRun(result),
                     Ran::Uncertain => RunResult::Uncertain(result),
                 }
             }
             // Bash's status for an argument list that is too long; 1 would read as "not yet" in a check.
-            Ok(Err(TooLarge { maximum })) => RunResult::Returned(CapabilityCallResult::Exited {
+            Ok(Err(TooLarge { maximum })) => RunResult::NotRun(CapabilityCallResult::Exited {
                 status: std::num::NonZeroU8::MIN.saturating_add(125),
                 stderr: format!(
                     "{word}: its arguments are over the {maximum}-byte limit for one command, so it did not run. Send long text through a pipe instead."
@@ -357,7 +357,7 @@ impl CapabilityInvoker for Gateway {
             }),
             Err(error) => {
                 Streams::open_failed(&error);
-                RunResult::Returned(CapabilityCallResult::Denied {
+                RunResult::NotRun(CapabilityCallResult::Denied {
                     reason: "its answer stream could not be opened".to_owned(),
                 })
             }
@@ -396,13 +396,30 @@ fn limit_memory(_: impl FnOnce(u64) -> Result<(), String>) -> Result<(), String>
     };
     setrlimit(Resource::Core, none)
         .map_err(|error| format!("could not turn core dumps off: {error}"))?;
+    std::fs::write("/proc/self/oom_score_adj", "1000")
+        .map_err(|error| format!("could not adjust its OOM score: {error}"))?;
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|error| format!("could not read its memory: {error}"))?;
+    let ceiling = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmData:").map(str::trim))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024))
+        .and_then(|held| held.checked_add(MEMORY_HEADROOM))
+        .ok_or_else(|| "could not parse its VmData".to_owned())?;
+    let ceiling = Rlimit {
+        current: Some(ceiling),
+        maximum: Some(ceiling),
+    };
     // Each thread reserves addresses it never uses, so a limit on addresses would refuse them.
-    jq_worker::limit_memory(Resource::Data, "VmData:")
+    setrlimit(Resource::Data, ceiling)
+        .map_err(|error| format!("could not limit its memory: {error}"))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn limit_memory(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), String> {
-    limit_allocator(jq_worker::MEMORY_HEADROOM)
+    limit_allocator(MEMORY_HEADROOM)
 }
 
 fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), String> {
@@ -428,8 +445,6 @@ fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), 
         .block_on(incoming.read_frame::<Start>(to_process()))
         .map_err(|error| format!("could not read the script: {}", error_chain(&error)))?;
     limit_memory(limit_allocator)?;
-    jq_worker::set_worker_executable(start.executable.clone())
-        .map_err(|_already| "a worker executable was already supplied".to_owned())?;
     let control = Control::new(UnixStream::from(socket), runtime.handle().clone())
         .map_err(|error| format!("could not open the gateway's socket: {error}"))?;
 

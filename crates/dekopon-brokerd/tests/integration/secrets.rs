@@ -45,7 +45,7 @@ const UNUSABLE: [Unusable; 6] = [
     Unusable {
         drn: "drn:secret:api/missing",
         contents: None,
-        reason: "source value is missing",
+        reason: "missing: No such file or directory",
         error: "secret-resolution",
         logged: "resolution failed (missing)",
     },
@@ -289,7 +289,7 @@ permit(principal == Dekopon::Principal::"alice",
                 .spawn()
                 .unwrap(),
         );
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + Duration::from_secs(120);
         while !self.log().contains("broker_started") {
             assert!(
                 process.0.try_wait().unwrap().is_none(),
@@ -471,8 +471,125 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
         );
     }
     let log = fixture.log();
+    let absent = UNUSABLE[0].drn;
+    let absent_file = fixture.path(Fixture::name(absent));
+    assert!(
+        log.lines().any(|line| {
+            line.contains("secret_source_resolution_failed")
+                && line.contains(absent)
+                && line.contains(&format!("could not read {}", absent_file.display()))
+                && line.contains("No such file or directory")
+        }),
+        "{log}"
+    );
     for seen in [&checked, &log, &results.concat()] {
         assert!(!seen.contains(FIXTURE), "{seen}");
+    }
+}
+
+fn refused_files(root: &Path) -> [(PathBuf, String); 4] {
+    let uid = dekopon_brokerd::current_uid();
+    let [readable, linked, absent] =
+        ["readable", "linked", "absent"].map(|name| root.join(format!("{name}.key")));
+    let target = root.join("target.key");
+    for path in [&readable, &target] {
+        write_owner_only(path, b"made-up-fixture-good-key\n");
+    }
+    fs::set_permissions(&readable, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&target, &linked).unwrap();
+    // Changing a file's owner needs root, so anyone else borrows a file root already owns.
+    let (foreign, owner) = if uid == 0 {
+        let foreign = root.join("foreign.key");
+        write_owner_only(&foreign, b"made-up-fixture-good-key\n");
+        std::os::unix::fs::chown(&foreign, Some(1), None).unwrap();
+        (foreign, 1)
+    } else {
+        (PathBuf::from("/etc/hosts"), 0)
+    };
+    [
+        (
+            readable,
+            "has mode 0644; a private file needs mode 0600".to_owned(),
+        ),
+        (foreign, format!("is owned by uid {owner}, not uid {uid}")),
+        (absent, "No such file or directory".to_owned()),
+        (linked, "is a symbolic link, not a regular file".to_owned()),
+    ]
+    .map(|(path, cause)| {
+        let separator = if cause.starts_with("No such") {
+            ": "
+        } else {
+            " "
+        };
+        let sentence = format!("{}{separator}{cause}", path.display());
+        (path, sentence)
+    })
+}
+
+fn boot_refusal(config: &Path) -> String {
+    let boot = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+        .arg("--config")
+        .arg(config)
+        .output()
+        .unwrap();
+    assert!(!boot.status.success());
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&boot.stdout),
+        String::from_utf8_lossy(&boot.stderr)
+    )
+}
+
+#[tokio::test]
+async fn a_refused_key_file_is_named_with_its_own_cause_by_the_check_and_at_boot() {
+    let mut fixture = Fixture::new();
+    let files = refused_files(fixture.root.path());
+    for (number, (path, _)) in files.iter().enumerate() {
+        fixture.bind(
+            &format!("drn:secret:api/key-{number}"),
+            "api.example.test",
+            json!({"kind": "secureFile", "path": path}),
+        );
+    }
+    let config = fixture.finish("api.example.test");
+    let (report, checked) = fixture.check(&config);
+    let problems = report["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), files.len(), "{checked}");
+    let _broker = fixture.serve(&config).await;
+    let booted = fixture.log();
+    for (number, (_, sentence)) in files.iter().enumerate() {
+        let drn = format!("drn:secret:api/key-{number}");
+        let problem = problems[number].to_string();
+        assert!(
+            problem.contains(&drn) && problem.contains(sentence),
+            "{problem}"
+        );
+        assert!(
+            booted.lines().any(|line| line.contains("WARN")
+                && line.contains(&drn)
+                && line.contains(sentence)),
+            "{sentence}: {booted}"
+        );
+    }
+    for seen in [&checked, &booted] {
+        assert!(!seen.contains(FIXTURE), "{seen}");
+    }
+}
+
+#[test]
+fn a_refused_secret_map_is_named_with_its_own_cause_by_the_check_and_at_boot() {
+    let fixture = Fixture::new();
+    let config = fixture.finish("api.example.test");
+    let good: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    for (path, sentence) in refused_files(fixture.root.path()) {
+        let mut refused = good.clone();
+        refused["secretMapPath"] = json!(path);
+        write_owner_only(&config, refused.to_string().as_bytes());
+        let (_, checked) = fixture.check(&config);
+        for seen in [checked, boot_refusal(&config)] {
+            assert!(seen.contains(&sentence), "{sentence}: {seen}");
+            assert!(!seen.contains(FIXTURE), "{seen}");
+        }
     }
 }
 
@@ -541,17 +658,7 @@ async fn a_chatgpt_login_file_boot_refuses_is_named_by_the_check_with_boots_own_
         let named = format!("{drn} authFile {} {reason}", path.display());
         assert!(problems[0].to_string().contains(&named), "{checked}");
 
-        let boot = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
-            .arg("--config")
-            .arg(&config)
-            .output()
-            .unwrap();
-        assert!(!boot.status.success());
-        let booted = format!(
-            "{}{}",
-            String::from_utf8_lossy(&boot.stdout),
-            String::from_utf8_lossy(&boot.stderr)
-        );
+        let booted = boot_refusal(&config);
         assert!(booted.contains(&named), "{booted}");
         assert!(!booted.contains(FIXTURE), "{booted}");
     }

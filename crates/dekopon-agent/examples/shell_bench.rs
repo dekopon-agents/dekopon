@@ -18,7 +18,7 @@ use thiserror::Error;
 enum BenchError {
     #[error("usage: shell_bench SOCKET")]
     Usage,
-    #[error("jq worker already registered at {0}")]
+    #[error("a program to run scripts in is already registered at {0}")]
     Worker(PathBuf),
     #[error("benchmark I/O failed")]
     Io(#[from] io::Error),
@@ -104,9 +104,6 @@ fn run() -> Result<(), BenchError> {
 dekopon_shell::script_allocator!();
 
 fn main() -> ExitCode {
-    if let Some(code) = dekopon_shell::run_jq_worker_if_requested() {
-        return code;
-    }
     if let Some(code) = dekopon_shell::run_script_process_if_requested(limit_allocator) {
         return code;
     }

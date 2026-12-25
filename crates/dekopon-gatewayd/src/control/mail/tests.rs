@@ -2,11 +2,16 @@ use axum::{
     Router,
     http::{Method, header::AUTHORIZATION},
 };
-use dekopon_broker_protocol::gateway_control::{
-    ConfirmedKey, MAIL_PATH, MAIL_WHO_OPERATION, MAIL_WHO_PATH, MESSAGE_OPERATION,
+use dekopon_broker_protocol::{
+    BrokerResponse, FrameLimits, Generation, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
+    gateway_control::{
+        ConfirmedKey, MAIL_PATH, MAIL_WHO_OPERATION, MAIL_WHO_PATH, MESSAGE_OPERATION,
+    },
 };
+use dekopon_test_support::BrokerFixture;
 use serde_json::Value;
 use sha2::Digest as _;
+use std::{collections::BTreeMap, fs};
 
 use crate::{
     calls::LiveCalls,
@@ -15,10 +20,14 @@ use crate::{
         openapi, router,
         tests::{AUDIENCE, routes, scope, signing_fixture, stores},
     },
-    gateway::CurrentGeneration,
-    routes::RoutingTable,
-    session::MailRoom,
+    gateway::{CurrentGeneration, Gateway},
+    session::{MailRoom, run_session},
     store::{DurableSettings, DurableStore, MailStore, SyncMode},
+    tests::{
+        ModelScript, RecordingDriver, answer, broker_generation, capability, catalog_root,
+        document, message, model_config, reconcile_to_observe, route, runner, temporary,
+        write_config,
+    },
 };
 
 use super::*;
@@ -29,32 +38,27 @@ const NO_SUCH_MAIL: &str =
 struct Post {
     router: Router,
     signer: ConfirmedKey,
-    room: MailRoom,
     generation: CurrentGeneration,
     _keys: tempfile::TempDir,
 }
 
 impl Post {
     async fn over(store: MailStore) -> Self {
-        Self::serving(store, crate::children::tests::idle()).await
+        let calls = crate::children::tests::idle();
+        Self::serving(named().await, MailRoom::over(store), calls).await
     }
 
-    async fn serving(store: MailStore, calls: (Arc<LiveCalls>, Arc<Children>)) -> Self {
+    async fn serving(
+        generation: CurrentGeneration,
+        room: MailRoom,
+        calls: (Arc<LiveCalls>, Arc<Children>),
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let (signer, verifier) = signing_fixture(directory.path(), AUDIENCE).await;
-        let room = MailRoom::over(store);
-        let generation = routes().await;
-        let router = router(
-            generation.clone(),
-            verifier,
-            stores(None),
-            room.clone(),
-            calls,
-        );
+        let router = router(generation.clone(), verifier, stores(None), room, calls);
         Self {
             router,
             signer,
-            room,
             generation,
             _keys: directory,
         }
@@ -128,14 +132,13 @@ impl Post {
         self.call(who, operation, (Method::POST, &path), &body)
             .await
     }
+}
 
-    fn open(&self, (agent, principal): (&str, &str)) {
-        let address = MailAddress {
-            agent: agent.parse().unwrap(),
-            principal: principal.parse().unwrap(),
-        };
-        assert!(self.room.store.opened(&address).unwrap().is_none());
-    }
+async fn named() -> CurrentGeneration {
+    let generation = routes().await;
+    let people = ["alice", "bob"].map(|person| person.parse().unwrap());
+    generation.replace_people_for_test(people.into());
+    generation
 }
 
 const WRITER: (&str, &str) = ("writer", "alice");
@@ -148,7 +151,6 @@ fn stored_for(name: &str) -> (u16, String) {
 
 async fn conforms(post: &Post) {
     for reader in [WRITER, REVIEWER, BOBS] {
-        post.open(reader);
         assert!(post.list(reader).await.is_empty());
     }
     let bodies = [
@@ -193,10 +195,7 @@ async fn conforms(post: &Post) {
 
     assert_eq!(
         post.send(WRITER, "nobody", "hello").await,
-        (
-            404,
-            "nobody reads mail at nobody, so nothing was stored; check the name, or have that agent run once where it may read mail".to_owned()
-        )
+        no_agent_at("nobody")
     );
     assert_eq!(
         post.send(WRITER, "reviewer@bob", "Across.").await,
@@ -248,8 +247,6 @@ async fn mail_routes_keep_one_contract_on_disk_and_in_memory() {
 #[tokio::test]
 async fn a_send_names_its_recipient_only_in_the_path_its_operation_covers() {
     let post = Post::over(MailStore::at_boot(None).unwrap()).await;
-    post.open(REVIEWER);
-    post.open(BOBS);
     let body = r#"{"text":"hello"}"#;
     let send = |operation, path: String, body| {
         let post = &post;
@@ -328,40 +325,153 @@ async fn a_send_names_its_recipient_only_in_the_path_its_operation_covers() {
     }
 }
 
+fn no_agent_at(name: &str) -> (u16, String) {
+    (
+        404,
+        format!("there is no agent at {name}, so nothing was stored; check the name"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_sent_before_an_agents_first_turn_is_announced_in_it() {
+    let directory = temporary();
+    let fixture = BrokerFixture::answering(
+        directory.path(),
+        [ResponseEnvelope::chat_capabilities(
+            vec![capability("mail.read")],
+            Vec::new(),
+            BTreeMap::new(),
+            Some("alice".parse().unwrap()),
+        )],
+    );
+    let broker = crate::config::ResolvedBroker {
+        socket_path: fixture.socket().to_owned(),
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+    };
+    let models = ModelScript::new([answer("ok")]);
+    let runner = runner(broker, Arc::clone(&models), 1);
+    let calls = crate::children::tests::idle();
+    let post = Post::serving(named().await, MailRoom::of(&runner), calls).await;
+    assert_eq!(
+        post.send(WRITER, "reviewer", "hello").await,
+        stored_for("reviewer")
+    );
+
+    run_session(
+        runner,
+        route(model_config()),
+        message("good morning"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    let prompt = models.prompt(0);
+    let (_, asked) = prompt.last().unwrap();
+    assert!(
+        asked.ends_with(
+            "[gateway: 1 unread mail: 1 from writer (5 bytes); read one with `mail read 1`]"
+        ),
+        "{asked}"
+    );
+}
+
 #[tokio::test]
-async fn an_agent_taken_out_of_the_configuration_gets_no_mail_until_it_is_back() {
+async fn an_agent_only_another_agent_can_start_has_no_address() {
     let post = Post::over(MailStore::at_boot(None).unwrap()).await;
-    let configured = Arc::clone(&post.generation.load().routes);
-    let sends = [("reviewer", REVIEWER), ("reviewer@bob", BOBS)];
-    for (to, reader) in sends {
-        post.open(reader);
-        assert_eq!(post.send(WRITER, to, "before").await, stored_for(to));
+    let routes = crate::children::tests::routes().await;
+    assert!(
+        routes
+            .description("unrouted".parse().as_ref().unwrap())
+            .is_some()
+    );
+    post.generation.replace_routes_for_test(routes);
+    assert_eq!(
+        post.send(WRITER, "helper", "hello").await,
+        stored_for("helper")
+    );
+    assert_eq!(
+        post.send(WRITER, "unrouted", "hello").await,
+        no_agent_at("unrouted")
+    );
+    assert!(post.list(("unrouted", "alice")).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_reload_gives_and_takes_addresses_at_once_and_mail_outlives_its_agents_absence() {
+    let root = catalog_root();
+    let mut alone = document(root.path());
+    alone["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(root.path(), &alone);
+    let mut both = alone.clone();
+    let mut added = alone["routes"][0].clone();
+    added["agent"] = json!("newcomer");
+    added["conversation"] = json!({"kind": ["directMessage"], "ids": ["new"]});
+    both["routes"].as_array_mut().unwrap().push(added);
+    let catalog = fs::read_to_string(root.path().join("dekopon.yaml")).unwrap();
+    let newcomer = catalog.replace("name: reviewer", "name: newcomer");
+    let settle = |document: &Value, catalog: String| {
+        fs::write(root.path().join("dekopon.yaml"), catalog).unwrap();
+        write_config(root.path(), document);
+    };
+    let with_newcomer = || settle(&both, format!("{catalog}\n---\n{newcomer}"));
+
+    let (candidate, prepared) = crate::boot_candidate(&path).await.unwrap();
+    let mut broker = BrokerFixture::answering(
+        root.path(),
+        [
+            ("c", &["alice"][..]),
+            ("c", &["alice"]),
+            ("d", &["alice", "bob"]),
+            ("d", &["alice", "bob"]),
+            ("d", &["alice", "bob"]),
+        ]
+        .map(|(digest, people)| ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha3,
+            response: BrokerResponse::Generation(Generation {
+                digest: digest.repeat(64),
+                people: people.iter().map(|name| name.parse().unwrap()).collect(),
+                ..broker_generation(GenerationOutcome::Active)
+            }),
+        }),
+    );
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 1);
+    let room = MailRoom::of(&runner);
+    let generation = prepared.generation;
+    let calls = crate::children::tests::idle();
+    let post = Post::serving(generation.clone(), room, calls).await;
+    let mut gateway = Gateway::serving(runner, generation, Arc::default(), Arc::default())
+        .with_reload(path, candidate, "b".repeat(64))
+        .unwrap();
+    let send = async |to, text| post.send(WRITER, to, text).await;
+
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_eq!(send("reviewer", "hello").await, stored_for("reviewer"));
+    assert_eq!(send("newcomer", "early").await, no_agent_at("newcomer"));
+
+    with_newcomer();
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_eq!(send("newcomer", "before").await, stored_for("newcomer"));
+    let bobs = "newcomer@bob";
+    assert_eq!(send(bobs, "early").await, no_agent_at(bobs));
+
+    // Only the broker's settings change here.
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_eq!(send(bobs, "before").await, stored_for(bobs));
+
+    settle(&alone, catalog.clone());
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    for to in ["newcomer", bobs] {
+        assert_eq!(send(to, "while it is gone").await, no_agent_at(to));
     }
 
-    post.generation
-        .replace_routes_for_test(Arc::new(RoutingTable::default()));
-    for (to, _) in sends {
-        assert_eq!(
-            post.send(WRITER, to, "while it is gone").await,
-            (
-                404,
-                format!(
-                    "nobody reads mail at {to}, so nothing was stored; check the name, or have that agent run once where it may read mail"
-                )
-            )
-        );
-    }
-
-    post.generation.replace_routes_for_test(configured);
-    for (to, reader) in sends {
-        assert_eq!(post.send(WRITER, to, "after").await, stored_for(to));
-        let subjects = post
-            .list(reader)
-            .await
-            .iter()
-            .map(|mail| mail["subject"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(subjects, ["before", "after"]);
+    with_newcomer();
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    for (to, person) in [("newcomer", "alice"), (bobs, "bob")] {
+        assert_eq!(send(to, "after").await, stored_for(to));
+        let mail = post.list(("newcomer", person)).await;
+        let subjects = mail.iter().map(|mail| mail["subject"].as_str().unwrap());
+        assert_eq!(subjects.collect::<Vec<_>>(), ["before", "after"]);
     }
 }
 
@@ -413,7 +523,8 @@ async fn who_answers_only_a_live_call_and_never_guesses() {
     let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
     let (_, without_a_broker) = crate::children::tests::idle();
     let post = Post::serving(
-        MailStore::at_boot(None).unwrap(),
+        named().await,
+        MailRoom::idle(),
         (Arc::clone(&fixture.live), without_a_broker),
     )
     .await;
@@ -450,12 +561,6 @@ async fn who_answers_only_a_live_call_and_never_guesses() {
     };
     let good = sends("hello").to_string();
 
-    post.open(WRITER);
-    assert_eq!(
-        ask(live.clone(), good.clone()).await,
-        (200, "[]".to_owned())
-    );
-    post.open(REVIEWER);
     let unchecked = "who you can write to could not be checked; try again later";
     assert_eq!(
         ask(live.clone(), good.clone()).await,

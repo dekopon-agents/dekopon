@@ -609,7 +609,7 @@ impl CapturedBytes {
             capture.push_bytes(&self.prefix);
             capture.omitted.append(self.omitted);
         } else {
-            push_lossy_bytes(output, &self.prefix);
+            output.capture(&self.prefix);
             output.omitted(self.omitted);
         }
     }
@@ -913,7 +913,7 @@ fn evaluate_job(
         Execution::Foreground(depth, local) => (
             depth.fork(),
             Arc::clone(local),
-            OutputBuffer::for_job(&limits, progress),
+            OutputBuffer::for_job(progress),
         ),
     };
     let Variables {
@@ -1166,7 +1166,7 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
         }
         FatalError::OutOfMemory => format!(
             "dekopon-shell: the script needed more than {} MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.",
-            crate::jq_worker::MEMORY_HEADROOM >> 20
+            crate::script_process::MEMORY_HEADROOM >> 20
         ),
         FatalError::Process(error) => format!("dekopon-shell: {error}"),
         FatalError::Unsupported(reason) | FatalError::Assertion(reason) => {
@@ -1907,7 +1907,6 @@ impl<'a> Evaluator<'a> {
             });
             record_compound_outcome(compound_span.as_ref(), &executed);
             drop(_entered_compound);
-            last_trace.pause();
             let diagnostics = (!producers.is_empty())
                 .then(|| self.stderr_capture.pop())
                 .flatten()
@@ -1983,7 +1982,6 @@ impl<'a> Evaluator<'a> {
         if pipeline.negated {
             status = invert(status);
         }
-        last_trace.resume();
         self.emit(last)?;
         drop(last_trace);
         Ok((status, None))
@@ -2557,7 +2555,9 @@ impl<'a> Evaluator<'a> {
                 return self.failed(failure);
             }
         };
-        self.open_buffers(&[&stdout, &stderr]);
+        if let Err(failure) = self.open_buffers(&[&stdout, &stderr]) {
+            return self.failed(failure);
+        }
         let capturing = stderr != Sink::Diagnostics;
         if capturing {
             self.stderr_capture.push(self.capture_stderr(&stderr));
@@ -2723,7 +2723,10 @@ impl<'a> Evaluator<'a> {
             }
         };
 
-        self.open_buffers(&[&stdout, &stderr]);
+        if let Err(failure) = self.open_buffers(&[&stdout, &stderr]) {
+            self.restore_all(restore);
+            return self.failed(failure);
+        }
         if argv.is_empty() {
             return Ok(Executed::Result(CommandResult::status(substitution_status)));
         }
@@ -2784,18 +2787,25 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn open_buffers(&mut self, sinks: &[&Sink]) {
+    fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), CommandFailure> {
+        let mut opened: Vec<(&String, Change, CapturedBytes)> = Vec::with_capacity(sinks.len());
         for sink in sinks {
             if let Sink::Buffer { name, append } = sink {
-                let change = match (*append, self.buffers.contains_key(name)) {
+                let open = self.buffers.contains_key(name)
+                    || opened.iter().any(|(earlier, ..)| *earlier == name);
+                let (change, bytes) = match (*append, open) {
                     (true, true) => continue,
-                    (true, false) => Change::Created,
-                    (false, _) => Change::Replaced,
+                    (true, false) => (Change::Created, self.file_to_append(name)?),
+                    (false, _) => (Change::Replaced, CapturedBytes::default()),
                 };
-                Arc::make_mut(&mut self.buffers).insert(name.clone(), CapturedBytes::default());
-                self.jobs.written.mark_command(name, change);
+                opened.push((name, change, bytes));
             }
         }
+        for (name, change, bytes) in opened {
+            Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
+            self.jobs.written.mark_command(name, change);
+        }
+        Ok(())
     }
 
     fn resolve_redirects(
@@ -3370,7 +3380,7 @@ impl<'a> Evaluator<'a> {
                 result
             }
             crate::RunResult::Uncertain(result) => result,
-            crate::RunResult::Returned(result) => {
+            crate::RunResult::Returned(result) | crate::RunResult::NotRun(result) => {
                 self.budget.refund_capability_call();
                 result
             }
@@ -5047,25 +5057,7 @@ fn push_diagnostic_bytes(bytes: &[u8], captures: &mut [StderrCapture], output: &
     if let Some(capture) = captures.last_mut() {
         capture.push_bytes(bytes);
     } else {
-        push_lossy_bytes(output, bytes);
-    }
-}
-
-pub(crate) fn push_lossy_bytes(output: &mut OutputBuffer, bytes: &[u8]) {
-    if output.capture(bytes) {
-        return;
-    }
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let end = bytes.len().min(offset + 4096);
-        let complete = lossy_complete_prefix(&bytes[offset..end]);
-        let length = if complete == 0 {
-            bytes.len().min(offset + 4) - offset
-        } else {
-            complete
-        };
-        output.show_fragment(&String::from_utf8_lossy(&bytes[offset..offset + length]));
-        offset += length;
+        output.capture(bytes);
     }
 }
 
@@ -5198,6 +5190,9 @@ pub(crate) fn stopped_call(word: &str, result: &crate::RunResult) -> String {
     match result {
         RunResult::Returned(
             CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason },
+        )
+        | RunResult::NotRun(
+            CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason },
         ) => {
             format!("{word}: did not run: {reason}")
         }
@@ -5209,7 +5204,9 @@ pub(crate) fn stopped_call(word: &str, result: &crate::RunResult) -> String {
         RunResult::Invoked {
             capability, result, ..
         } => ended_call(capability, result),
-        RunResult::Returned(result) | RunResult::Uncertain(result) => ended_call(word, result),
+        RunResult::Returned(result) | RunResult::NotRun(result) | RunResult::Uncertain(result) => {
+            ended_call(word, result)
+        }
     }
 }
 

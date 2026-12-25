@@ -1,19 +1,10 @@
 # Development
 
-[`ci.yml`](../.github/workflows/ci.yml) is the gate list; run its steps for what you touched. This
-page holds what CI and the code don't tell you.
+[`ci.yml`](../.github/workflows/ci.yml) is the gate list; run its steps for what you touched.
 
 ## Validation
 
-Start with `git diff --check` and pass `--locked` to Cargo. As root, two permission tests cannot set
-up their failure (`a_secret_file_that_cannot_be_opened_still_names_its_errno` and
-`a_rotated_credential_completes_the_turn_when_the_write_fails`); report them as unverified.
-
-### Documentation gates
-
-The toolchain-free `documentation checks` job, required through `quality (stable)`, fails when
-tracked Markdown outside `CHANGELOG.md`, `AGENTS.md` and the paths `ci.yml` excludes exceeds its
-word budget, or `docs/` holds more than seven Markdown files. A Markdown-only change needs no Rust build.
+As root, `a_rotated_credential_completes_the_turn_when_the_write_fails` cannot set up its failure.
 
 ## Provider contract or host
 
@@ -43,8 +34,7 @@ cargo --config .cargo/wasmtime-optimization.toml build --release --locked \
 ```
 
 To save runner time, the optional [Wasmtime check](../.github/workflows/wasmtime-optimization.yml)
-stops after the ARM64 broker tests on Rust pull requests. Merge groups also build the release CLIs
-on ARM64. Main and manual runs test and build on both ARM64 and x86-64.
+stops after the ARM64 broker tests on Rust pull requests.
 
 ## Releases
 
@@ -82,8 +72,7 @@ token from an organization App. Set it up once:
 3. Install the App on `homebrew-tap` and `dekopon-agents.github.io`.
 4. Add repository secrets `TAP_APP_ID` and `TAP_APP_PRIVATE_KEY`, the whole `.pem`.
 
-Until then both jobs warn and skip; the release publishes and the website pins it daily. Each
-token expires within the hour, reaches one repository, and is the organization's.
+Each token expires within the hour, reaches one repository, and is the organization's.
 
 ## Before opening a pull request
 

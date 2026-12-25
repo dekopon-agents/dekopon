@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 fn shell_threads() -> dekopon_process::ShellThreads {
     let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-script-process").into());
     dekopon_test_support::shell_threads()
 }
 

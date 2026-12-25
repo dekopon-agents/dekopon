@@ -416,6 +416,46 @@ fn watch_baselines_and_ticks_use_the_probe_limit_instead_of_the_route_window() {
 }
 
 #[test]
+fn a_check_reads_all_the_error_output_it_captures_or_fails() {
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let check = |script: String| {
+        Probe::baseline(Baseline::Watch, &probe_tree(), script, &NoProviders, &shell)
+    };
+    let log = "awk 'BEGIN { for(i=0;i<3000;i++) print \"ok\"; print \"FAILED\" }'";
+    for found in [
+        format!("{{ {log} >&2; }} 2>&1 | grep -c FAILED"),
+        format!("{log} 2>diag >&2; grep -c FAILED diag"),
+    ] {
+        let first = check(found.clone());
+        assert!(
+            matches!(&first, Err(WakeRefusal::AlreadyReady { output }) if output == "1"),
+            "{found}: {first:?}"
+        );
+        let probe = check(format!("{found}; test -n \"$PREV\"")).unwrap();
+        assert_eq!(
+            probe.tick(&NoProviders, &shell),
+            Verdict::Fire { output: "1".into() },
+            "{found}"
+        );
+    }
+    let too_long = format!("{log} >&2 | cat");
+    let first = check(too_long.clone());
+    assert!(
+        matches!(first, Err(WakeRefusal::Broken { exit: 0, .. })),
+        "{first:?}"
+    );
+    let probe = check(format!("echo first; test -n \"$PREV\" && {too_long}")).unwrap();
+    let tick = probe.tick(&NoProviders, &shell);
+    assert!(
+        matches!(&tick, Verdict::Failed { exit, .. } if *exit == ExitCode::SUCCESS),
+        "{tick:?}"
+    );
+}
+
+#[test]
 fn a_check_out_of_memory_tells_why_ends_a_watch_and_keeps_a_repeat() {
     dekopon_test_support::supply_worker();
     std::thread::scope(|scope| {

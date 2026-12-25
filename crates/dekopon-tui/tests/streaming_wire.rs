@@ -197,6 +197,7 @@ async fn returned_asset_crosses_shell_legs_only_within_one_agent_entry() {
         match outcome {
             dekopon_shell::RunResult::Invoked { result, .. }
             | dekopon_shell::RunResult::Returned(result)
+            | dekopon_shell::RunResult::NotRun(result)
             | dekopon_shell::RunResult::Uncertain(result) => result,
         }
     };

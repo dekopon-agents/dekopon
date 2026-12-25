@@ -54,9 +54,8 @@ fn broker(
         };
         let result = match mail.pop_front().expect("one count for each turn") {
             Mail::Prints(text) => {
-                fs::File::from(descriptors.pop().unwrap())
-                    .write_all(text.as_bytes())
-                    .unwrap();
+                let mut stdout = fs::File::from(descriptors.pop().unwrap());
+                std::thread::spawn(move || stdout.write_all(text.as_bytes()).unwrap());
                 record_success()
             }
             Mail::Fails(error) => record_result(InvocationOutcome::Failed, Some(error)),
@@ -201,6 +200,40 @@ async fn a_count_that_fails_or_is_not_a_number_shows_nothing_and_logs_why_withou
     }
 }
 
+#[tokio::test]
+async fn a_count_that_came_back_too_long_is_not_used() {
+    let limit = crate::transport::MAX_INBOUND_TEXT_BYTES;
+    for (blanks, used) in [(limit / 2, true), (limit, false)] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let count = format!("{}2\n", " ".repeat(blanks));
+        let (_fixture, broker) = broker(
+            directory.path(),
+            &["mail.list"],
+            [Mail::Prints(count.leak())],
+        );
+        let models = ModelScript::new([answer("ready")]);
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            runner_with(broker, Arc::new(Arc::clone(&models)), 1),
+            counting(route(model_config())),
+            message("hello"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(driver.replies(), ["ready"]);
+        assert_eq!(mentions_mail(&models.prompt(0)), used);
+        let records = capture.records();
+        let failure = records
+            .iter()
+            .find(|record| record.field("event") == Some(FAILED));
+        assert_eq!(
+            failure.map(|record| (record.field("exit_code"), record.field("truncated"))),
+            (!used).then_some((Some("0"), Some("true")))
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_model_is_asked_while_a_slow_count_has_still_not_answered() {
     let directory = temporary();
@@ -229,14 +262,6 @@ async fn the_model_is_asked_while_a_slow_count_has_still_not_answered() {
 
 #[tokio::test]
 async fn only_a_turn_that_may_list_mail_counts_it_and_only_when_the_command_gives_the_notice() {
-    let reader = MailAddress {
-        agent: "reviewer".parse().unwrap(),
-        principal: "alice".parse().unwrap(),
-    };
-    let asker = MailAddress {
-        agent: "planner".parse().unwrap(),
-        principal: "alice".parse().unwrap(),
-    };
     for (notices, grants) in [
         (MailNotices::Command, &["mail.read"][..]),
         (MailNotices::Gateway, &["mail.read", "mail.list"][..]),
@@ -257,10 +282,6 @@ async fn only_a_turn_that_may_list_mail_counts_it_and_only_when_the_command_give
         .await;
         assert!(runs(&mut fixture).is_empty());
         assert!(!mentions_mail(&models.prompt(0)));
-        assert_eq!(
-            runner.mail.others(&asker).unwrap(),
-            std::slice::from_ref(&reader)
-        );
     }
 }
 
@@ -284,7 +305,6 @@ async fn with_the_command_giving_the_notice_the_gateways_own_mail_is_never_annou
         let sent = room.send(&address("planner"), &address("reviewer"), &text);
         assert!(matches!(sent, Ok(crate::store::Delivery::Stored(_))));
     };
-    assert!(room.store.opened(&address("reviewer")).unwrap().is_none());
     send();
     let running = tokio::spawn(run_session(
         Arc::clone(&runner),

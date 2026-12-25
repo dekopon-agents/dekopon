@@ -1163,7 +1163,6 @@ async fn boot_with(
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unbounded_jq_allocation_does_not_stop_the_next_gateway_message() {
     let _audit = Audit::unread().await;
@@ -1183,7 +1182,10 @@ async fn an_unbounded_jq_allocation_does_not_stop_the_next_gateway_message() {
         .into_iter()
         .find_map(|(role, content)| (role == "tool").then_some(content))
         .expect("tool response");
-    assert!(tool.contains("jq: worker exited"), "{tool}");
+    assert!(
+        tool.contains("the script needed more than 256 MiB of memory"),
+        "{tool}"
+    );
     let socket = fixture.socket();
     let second = tokio::task::spawn_blocking(move || ask(&socket, MAPPED_SUBJECT, "still there?"))
         .await

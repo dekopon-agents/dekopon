@@ -59,9 +59,7 @@
 //!
 //! // A script runs in a process of its own, which is this program started again.
 //! fn main() -> ExitCode {
-//!     let served = dekopon_shell::run_jq_worker_if_requested()
-//!         .or_else(|| dekopon_shell::run_script_process_if_requested(limit_allocator));
-//!     if let Some(code) = served {
+//!     if let Some(code) = dekopon_shell::run_script_process_if_requested(limit_allocator) {
 //!         return code;
 //!     }
 //!     dekopon_shell::set_worker_executable(std::env::current_exe().unwrap()).unwrap();
@@ -103,14 +101,14 @@ pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,
     JobSeed, JobWait,
 };
-mod jq_worker;
 mod lexer;
-pub use jq_worker::{run_jq_worker_if_requested, set_worker_executable};
 pub mod limits;
 mod script_process;
 mod window;
 pub use limits::{JobProgress, Kept, WholeOutput};
-pub use script_process::{StartedSeed, worker::run_script_process_if_requested};
+pub use script_process::{
+    StartedSeed, set_worker_executable, worker::run_script_process_if_requested,
+};
 pub use window::{NoRoom, TemplateError, context_slice, template_width};
 mod parser;
 mod proposal;
@@ -242,6 +240,7 @@ pub enum RunResult {
         result: CapabilityCallResult,
     },
     Returned(CapabilityCallResult),
+    NotRun(CapabilityCallResult),
     Uncertain(CapabilityCallResult),
 }
 
@@ -649,6 +648,7 @@ impl Interpreter {
         run: ProbeRun<'_>,
         invoker: &dyn CapabilityInvoker,
     ) -> ScriptOutcome {
+        // A check is refused for its bytes only, so a cut by lines in its error output would go unsaid.
         let limits = Limits {
             max_output_lines: self.limits.max_output_bytes,
             ..self.limits
@@ -761,19 +761,6 @@ pub(crate) mod in_place {
 #[cfg(test)]
 #[global_allocator]
 static ALLOCATOR: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
-
-#[cfg(test)]
-#[test]
-fn serves_as_the_worker() {
-    if let Some(code) = run_jq_worker_if_requested() {
-        std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn supply_jq_worker() {
-    let _already_set = set_worker_executable(dekopon_test_support::worker_program());
-}
 
 #[cfg(test)]
 pub(crate) fn test_threads() -> ShellThreads {

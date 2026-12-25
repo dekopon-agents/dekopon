@@ -56,12 +56,12 @@ impl TurnMail {
     ) -> Option<String> {
         // Listening starts before the listing, so mail landing between them is shown twice, not missed.
         gate.hears_mail(cancellation, message, &self.address);
-        notice(self.open_mailbox().await?)
+        notice(self.unread().await?)
     }
 
-    pub(super) async fn open_mailbox(&self) -> Option<UnreadMail> {
+    async fn unread(&self) -> Option<UnreadMail> {
         let mail = self.clone();
-        match offload(move || mail.store.opened(&mail.address)).await {
+        match offload(move || mail.store.unread(&mail.address)).await {
             // The store reports its own failure, and a turn is worth more than its notice.
             Ok(unread) => unread.ok().flatten(),
             Err(error) => {
@@ -161,7 +161,7 @@ impl MailRoom {
         let delivery = self.store.put(from, to, text)?;
         match delivery {
             Delivery::Stored(_) => self.gate.mail_landed(to),
-            Delivery::NoReader | Delivery::Full => {}
+            Delivery::Full => {}
         }
         Ok(delivery)
     }

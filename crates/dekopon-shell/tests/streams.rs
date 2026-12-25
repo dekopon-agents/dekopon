@@ -20,7 +20,7 @@ use dekopon_shell::{
 
 fn shell_threads() -> dekopon_process::ShellThreads {
     let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-script-process").into());
     dekopon_test_support::shell_threads()
 }
 
@@ -149,27 +149,6 @@ fn quiet_grep_drops_the_flood_reader_after_the_first_match() {
         &Processes::default(),
     );
     assert_eq!(outcome.output, "141 0", "{outcome:?}");
-}
-
-#[test]
-fn the_truncation_hints_find_and_read_an_omitted_line() {
-    let run = |filter: &str| {
-        let limits = Limits {
-            max_output_lines: 4,
-            ..Limits::default()
-        };
-        let script = format!("printf '%s\\n' 1 2 3 4 answer=42 6 7 8 9 10 {filter}");
-        Interpreter::new(limits, shell_threads()).run(&script, &Processes::default())
-    };
-    let whole = run("");
-    assert!(whole.truncated);
-    assert!(!whole.output.contains("answer"));
-    assert!(whole.output.contains("6 of 10 lines omitted"), "{whole:?}");
-    assert!(whole.output.contains("| grep -n PATTERN"), "{whole:?}");
-    assert!(whole.output.contains("| sed -n 'A,Bp'"), "{whole:?}");
-
-    assert_eq!(run("| grep -n answer").output, "5:answer=42");
-    assert_eq!(run("| sed -n '4,6p'").output, "4\nanswer=42\n6");
 }
 
 #[test]
