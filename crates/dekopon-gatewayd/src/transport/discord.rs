@@ -20,12 +20,12 @@ use crate::{
     progress::{ProgressDetail, ProgressText},
     transport::{
         AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
-        ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
-        MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry, ReplyTarget,
-        SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
-        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
-        credential_client, floor_boundary, jitter_below, receive_span, record_conversation,
-        reserve_for_chunk, retry_after_from_body, split_message,
+        ChatTransport, InboundMessage, InboundReaction, InputRefusal, LinkPreviews, LivenessTarget,
+        MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry,
+        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
+        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
+        bound_inbound, credential_client, floor_boundary, jitter_below, receive_span,
+        record_conversation, reserve_for_chunk, retry_after_from_body, split_message,
     },
 };
 
@@ -37,6 +37,7 @@ const GUILD_ROLE_CAPACITY: usize = 128;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const CHANNEL_LOOKUP_BUDGET: Duration = Duration::from_secs(6);
 const MAX_WAITING_MESSAGES: usize = 32;
+const REPLY_MESSAGE_TYPE: u64 = 19;
 const MAX_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 2_000;
@@ -136,12 +137,123 @@ struct DiscordMessage {
     channel_id: String,
     message_id: String,
     text: String,
+    control_text: Option<String>,
     assets: Vec<PendingAsset>,
     asset_overflow: bool,
+    input_refusal: Option<InputRefusal>,
     addressed: bool,
     mentions_only_others: bool,
     received: Span,
     arrival: Option<Arrival>,
+}
+
+#[derive(Default)]
+struct Content<'a> {
+    own: &'a str,
+    quote: Option<String>,
+    assets: Vec<PendingAsset>,
+    asset_overflow: bool,
+}
+
+enum Quoted<'a> {
+    Reply(&'a Value),
+    ReplyToDeleted,
+    ReplyToUnavailable,
+    Forward(&'a Value),
+}
+
+impl<'a> Quoted<'a> {
+    fn of(message: &'a Value, bot: Option<&str>) -> Option<Self> {
+        if let Some(snapshot) = forwarded(message) {
+            return Some(Self::Forward(snapshot));
+        }
+        if message["type"].as_u64() != Some(REPLY_MESSAGE_TYPE) {
+            return None;
+        }
+        match message.get("referenced_message") {
+            None => Some(Self::ReplyToUnavailable),
+            Some(Value::Null) => Some(Self::ReplyToDeleted),
+            // The chat already holds the agent's own answers.
+            Some(original) if bot.is_some() && original["author"]["id"].as_str() == bot => None,
+            Some(original) => Some(Self::Reply(original)),
+        }
+    }
+
+    fn body(&self) -> Option<&'a Value> {
+        match self {
+            Self::Reply(original) => Some(forwarded(original).unwrap_or(original)),
+            Self::Forward(snapshot) => Some(snapshot),
+            Self::ReplyToDeleted | Self::ReplyToUnavailable => None,
+        }
+    }
+
+    fn block(&self) -> String {
+        let label = |value: &Value| match value.as_str() {
+            None | Some("") => "unavailable".to_owned(),
+            Some(_) => value.to_string(),
+        };
+        let (opening, closing) = match self {
+            Self::Reply(original) => (
+                format!(
+                    "[quoted Discord message, which this one replies to — author: {}; author id: {}]",
+                    label(&original["author"]["username"]),
+                    label(&original["author"]["id"])
+                ),
+                "[/quoted Discord message]",
+            ),
+            Self::ReplyToDeleted => (
+                "[quoted Discord message, which this one replies to — it is gone]".to_owned(),
+                "[/quoted Discord message]",
+            ),
+            Self::ReplyToUnavailable => (
+                "[quoted Discord message, which this one replies to — it is unavailable]"
+                    .to_owned(),
+                "[/quoted Discord message]",
+            ),
+            Self::Forward(_) => (
+                "[quoted Discord forward — author: unavailable]".to_owned(),
+                "[/quoted Discord forward]",
+            ),
+        };
+        let body = match self {
+            Self::Reply(original) => forwarded(original)
+                .map(|snapshot| Self::Forward(snapshot).block())
+                .or_else(|| quoted_text(original)),
+            Self::Forward(snapshot) => quoted_text(snapshot),
+            Self::ReplyToDeleted | Self::ReplyToUnavailable => None,
+        };
+        match body {
+            Some(body) => format!("{opening}\n{body}\n{closing}"),
+            None => format!("{opening}\n{closing}"),
+        }
+    }
+}
+
+fn forwarded(message: &Value) -> Option<&Value> {
+    Some(&message["message_snapshots"][0]["message"]).filter(|snapshot| snapshot.is_object())
+}
+
+fn quoted_text(message: &Value) -> Option<String> {
+    if is_blank(message) {
+        return Some("[quoted content unavailable]".to_owned());
+    }
+    message["content"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn is_blank(message: &Value) -> bool {
+    message["content"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+        && attachment_count(message) == 0
+}
+
+fn attachment_count(message: &Value) -> usize {
+    message["attachments"].as_array().map_or(0, Vec::len)
 }
 
 fn arrival(message_id: &str, received: Instant) -> Option<Arrival> {
@@ -608,7 +720,7 @@ impl DiscordTransport {
     ) -> Result<Option<InboundMessage>, TransportError> {
         let received_at = Instant::now();
         let message_type = message["type"].as_u64().unwrap_or_default();
-        if !matches!(message_type, 0 | 19) {
+        if !matches!(message_type, 0 | REPLY_MESSAGE_TYPE) {
             self.dropped(received, DropReason::MessageType, None);
             return Ok(None);
         }
@@ -634,38 +746,44 @@ impl DiscordTransport {
             self.dropped(received, DropReason::SelfAuthored, origin);
             return Ok(None);
         }
-        let content = message["content"].as_str().unwrap_or_default();
-        let assets = pending_assets(
-            &message["attachments"],
-            &self.driver,
-            channel_id,
-            message_id,
-        );
+        let direct = message["guild_id"].is_null();
         let mention_roles = message["mention_roles"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if content.trim().is_empty() && assets.is_empty() {
-            self.dropped(
-                received,
-                DropReason::ContentWithheld {
-                    mention_roles: !mention_roles.is_empty(),
-                },
-                origin,
-            );
-            return Ok(None);
-        }
+        let (content, input_refusal) = match self.read(message, channel_id, message_id) {
+            Ok(content) => (content, None),
+            Err(refusal) if direct => (Content::default(), Some(refusal)),
+            Err(_) => {
+                self.dropped(
+                    received,
+                    DropReason::ContentWithheld {
+                        mention_roles: !mention_roles.is_empty(),
+                    },
+                    origin,
+                );
+                return Ok(None);
+            }
+        };
 
         let guild = message["guild_id"].as_str().filter(|id| is_snowflake(id));
-        let direct = message["guild_id"].is_null();
         let role_mention = self.role_mention(guild, mention_roles).await;
         // A managed-role mention is rewritten to the bot's user mention so stop words and the
         // prompt treat both "@Dekopon" pills alike.
-        let text = match (&role_mention, self.identity.user_id.as_deref()) {
-            (Some(role), Some(bot)) => {
-                bound_inbound(&content.replace(&format!("<@&{role}>"), &format!("<@{bot}>")))
-            }
-            (None, _) | (Some(_), None) => bound_inbound(content),
+        let own = match (&role_mention, self.identity.user_id.as_deref()) {
+            (Some(role), Some(bot)) => content
+                .own
+                .replace(&format!("<@&{role}>"), &format!("<@{bot}>")),
+            (None, _) | (Some(_), None) => content.own.to_owned(),
+        };
+        // The quote stays out of the control text, so "stop" as a reply is still only a stop word.
+        let (text, control_text) = match content.quote {
+            None => (bound_inbound(&own), None),
+            Some(quote) if own.trim().is_empty() => (bound_inbound(&quote), Some(String::new())),
+            Some(quote) => (
+                bound_inbound(&format!("{own}\n{quote}")),
+                Some(bound_inbound(&own)),
+            ),
         };
         let mentions = message["mentions"]
             .as_array()
@@ -681,10 +799,10 @@ impl DiscordTransport {
             channel_id: channel_id.to_owned(),
             message_id: message_id.to_owned(),
             text,
-            assets,
-            asset_overflow: message["attachments"]
-                .as_array()
-                .is_some_and(|files| files.len() > MAX_ATTACHMENTS),
+            control_text,
+            assets: content.assets,
+            asset_overflow: content.asset_overflow,
+            input_refusal,
             addressed,
             mentions_only_others: !addressed && !mentions.is_empty(),
             received: received.clone(),
@@ -710,6 +828,50 @@ impl DiscordTransport {
             }
         };
         self.place(incoming, conversation).map(Some)
+    }
+
+    fn read<'a>(
+        &self,
+        message: &'a Value,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<Content<'a>, InputRefusal> {
+        let quoted = Quoted::of(message, self.identity.user_id.as_deref());
+        // A reply needs something of its sender's own to act on; a forward is what it quotes.
+        let unreadable = is_blank(message)
+            && match &quoted {
+                Some(Quoted::Forward(snapshot)) => is_blank(snapshot),
+                Some(Quoted::Reply(_) | Quoted::ReplyToDeleted | Quoted::ReplyToUnavailable)
+                | None => true,
+            };
+        if unreadable {
+            return Err(InputRefusal::Unsupported);
+        }
+        let mut assets = pending_assets(
+            &message["attachments"],
+            &self.driver,
+            channel_id,
+            message_id,
+        );
+        let body = quoted.as_ref().and_then(Quoted::body);
+        if let Some(body) = body {
+            // A snapshot has no ids of its own, so its files carry the received message's.
+            let quoted_assets = pending_assets(
+                &body["attachments"],
+                &self.driver,
+                body["channel_id"].as_str().unwrap_or(channel_id),
+                body["id"].as_str().unwrap_or(message_id),
+            );
+            let room = MAX_ATTACHMENTS.saturating_sub(assets.len());
+            assets.extend(quoted_assets.into_iter().take(room));
+        }
+        Ok(Content {
+            own: message["content"].as_str().unwrap_or_default(),
+            quote: quoted.as_ref().map(Quoted::block),
+            assets,
+            asset_overflow: attachment_count(message) + body.map_or(0, attachment_count)
+                > MAX_ATTACHMENTS,
+        })
     }
 
     fn defer(&mut self, guild: &str, message: DiscordMessage) {
@@ -792,8 +954,10 @@ impl DiscordTransport {
             channel_id,
             message_id,
             text,
+            control_text,
             assets,
             asset_overflow,
+            input_refusal,
             addressed,
             mentions_only_others,
             received,
@@ -806,7 +970,7 @@ impl DiscordTransport {
         let conversation_id = conversation.key();
         let direct = conversation.kind == ConversationKind::DirectMessage;
         Ok(InboundMessage {
-            control_text: None,
+            control_text,
             slack_private_follow: false,
             slack_room_text: None,
             trigger_instructions: None,
@@ -838,7 +1002,7 @@ impl DiscordTransport {
             waiting: None,
             tracking: Default::default(),
             asset_overflow,
-            input_refusal: None,
+            input_refusal,
         })
     }
 
@@ -3743,7 +3907,15 @@ mod unit_tests {
                 "DEBUG",
             ),
             (
-                message(json!({ "content": "  " })),
+                message(json!({ "guild_id": "300", "content": "  " })),
+                "content-withheld",
+                "INFO",
+            ),
+            (
+                message(json!({
+                    "guild_id": "300", "content": "",
+                    "sticker_items": [{ "id": "500", "name": "wave", "format_type": 1 }]
+                })),
                 "content-withheld",
                 "INFO",
             ),
@@ -3773,7 +3945,10 @@ mod unit_tests {
         let span = receive_span(ChatTransportKind::Discord);
         let routed = transport
             .routable(
-                &message(json!({ "content": "", "mention_roles": ["300"] })),
+                &message(json!({
+                    "guild_id": "300", "content": "", "mention_roles": ["301"],
+                    "type": 19, "referenced_message": { "content": "readable" }
+                })),
                 &span,
             )
             .instrument(span.clone())
@@ -3935,6 +4110,147 @@ mod unit_tests {
             message[key] = value.clone();
         }
         message
+    }
+
+    fn files(name: &str, ids: std::ops::Range<u64>) -> Value {
+        ids.map(|id| {
+            json!({
+                "id": id.to_string(), "filename": name, "content_type": "image/png",
+                "size": 4, "url": format!("{UNREACHABLE}/{id}")
+            })
+        })
+        .collect()
+    }
+
+    async fn direct(overrides: Value) -> super::InboundMessage {
+        let mut transport = transport("elote");
+        transport.identity.user_id = Some("999".to_owned());
+        transport
+            .routable(&message(overrides), &tracing::Span::none())
+            .await
+            .expect("a direct message is no transport failure")
+            .expect("a direct message is never dropped")
+    }
+
+    #[tokio::test]
+    async fn a_reply_quotes_what_discord_sends_of_the_message_it_answers() {
+        const REPLIED: &str = "[quoted Discord message, which this one replies to — ";
+        let author = json!({ "id": "43", "username": "alice\"]\n" });
+        for (original, quote) in [
+            (
+                json!({ "author": author, "content": "stop <@999>" }),
+                format!(
+                    "\n{REPLIED}author: \"alice\\\"]\\n\"; author id: \"43\"]\nstop <@999>\n[/quoted Discord message]"
+                ),
+            ),
+            (
+                json!({ "author": { "id": "43" }, "content": "", "attachments": [] }),
+                format!(
+                    "\n{REPLIED}author: unavailable; author id: \"43\"]\n[quoted content unavailable]\n[/quoted Discord message]"
+                ),
+            ),
+            (
+                json!({
+                    "author": { "id": "43", "username": "bob" }, "content": "",
+                    "message_reference": { "type": 1, "channel_id": "101", "message_id": "198" },
+                    "message_snapshots": [{ "message": { "content": "news", "attachments": [] } }]
+                }),
+                format!(
+                    "\n{REPLIED}author: \"bob\"; author id: \"43\"]\n[quoted Discord forward — author: unavailable]\nnews\n[/quoted Discord forward]\n[/quoted Discord message]"
+                ),
+            ),
+            (
+                Value::Null,
+                format!("\n{REPLIED}it is gone]\n[/quoted Discord message]"),
+            ),
+            (
+                json!({ "author": { "id": "999", "bot": true }, "content": "my answer" }),
+                String::new(),
+            ),
+        ] {
+            let reply = direct(json!({ "type": 19, "referenced_message": original })).await;
+            assert_eq!(reply.text, format!("hello{quote}"));
+            assert_eq!(reply.control_text(), "hello");
+        }
+        let unknown = direct(json!({ "type": 19 })).await;
+        assert_eq!(
+            unknown.text,
+            format!("hello\n{REPLIED}it is unavailable]\n[/quoted Discord message]")
+        );
+    }
+
+    #[tokio::test]
+    async fn quoted_files_keep_their_source_and_count_toward_the_limit_of_one_message() {
+        let reply = |own: u64, quoted: u64| {
+            direct(json!({
+                "type": 19, "attachments": files("own.png", 500..500 + own),
+                "referenced_message": {
+                    "id": "199", "channel_id": "100", "author": { "id": "43" },
+                    "content": "", "attachments": files("theirs.png", 600..600 + quoted)
+                }
+            }))
+        };
+        let source = |inbound: &super::InboundMessage, index: usize| {
+            let Some(super::AssetSourceRef::Discord {
+                channel_id,
+                message_id,
+                url,
+                ..
+            }) = inbound.assets[index].source.clone()
+            else {
+                panic!("a Discord source");
+            };
+            (channel_id, message_id, url)
+        };
+        let full = reply(4, 6).await;
+        assert_eq!(full.assets.len(), 10);
+        assert_eq!(full.refusal(), None);
+        assert_eq!(source(&full, 3).1, "200");
+        assert_eq!(
+            source(&full, 4),
+            (
+                "100".to_owned(),
+                "199".to_owned(),
+                format!("{UNREACHABLE}/600")
+            )
+        );
+        assert!(!full.text.contains("unavailable]"), "{}", full.text);
+
+        let over = reply(5, 6).await;
+        assert_eq!(over.assets.len(), 10);
+        assert_eq!(over.refusal(), Some(super::InputRefusal::TooMuch));
+
+        let forward = direct(json!({
+            "content": "",
+            "message_reference": { "type": 1, "channel_id": "101", "message_id": "198" },
+            "message_snapshots": [{ "message": {
+                "content": "", "attachments": files("theirs.png", 600..601)
+            } }]
+        }))
+        .await;
+        assert_eq!(
+            source(&forward, 0),
+            (
+                "100".to_owned(),
+                "200".to_owned(),
+                format!("{UNREACHABLE}/600")
+            )
+        );
+        assert_eq!(forward.refusal(), None);
+    }
+
+    #[tokio::test]
+    async fn a_long_quote_is_cut_before_the_senders_own_words() {
+        let reply = direct(json!({
+            "type": 19,
+            "referenced_message": {
+                "author": { "id": "43" },
+                "content": "x".repeat(crate::transport::MAX_INBOUND_TEXT_BYTES)
+            }
+        }))
+        .await;
+        assert!(reply.text.starts_with("hello\n[quoted"));
+        assert!(reply.text.ends_with("[message truncated by the gateway]"));
     }
 
     fn assert_reason(capture: &CaptureLayer, reason: &str) {
