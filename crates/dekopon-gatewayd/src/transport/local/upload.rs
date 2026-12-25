@@ -11,7 +11,7 @@ use crate::{
 const MAX_NAME_BYTES: usize = 128;
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum UploadError {
+pub(crate) enum UploadError {
     #[error("{name} is {bytes} bytes; a file of this type may be at most {limit}.")]
     TooLarge {
         name: String,
@@ -36,7 +36,7 @@ pub(super) enum UploadError {
     Spool { name: String, source: BlobError },
 }
 
-pub(super) struct Upload {
+pub(crate) struct Upload {
     waiting: std::vec::IntoIter<FileHeader>,
     current: Option<Spool>,
     done: Vec<PendingAsset>,
@@ -53,7 +53,7 @@ struct Spool {
 }
 
 impl Upload {
-    pub(super) fn new(files: Vec<FileHeader>) -> Result<Self, Vec<UploadError>> {
+    pub(crate) fn new(files: Vec<FileHeader>) -> Result<Self, Vec<UploadError>> {
         let files: Vec<_> = files
             .into_iter()
             .map(|file| FileHeader {
@@ -81,14 +81,14 @@ impl Upload {
         })
     }
 
-    pub(super) async fn write(&mut self, encoded: &str) -> Result<(), UploadError> {
+    pub(crate) async fn write(&mut self, encoded: &str) -> Result<(), UploadError> {
         match &mut self.current {
             Some(spool) => spool.write(encoded).await,
             None => Ok(()),
         }
     }
 
-    pub(super) async fn complete(&mut self) -> Result<Option<Vec<PendingAsset>>, UploadError> {
+    pub(crate) async fn complete(&mut self) -> Result<Option<Vec<PendingAsset>>, UploadError> {
         loop {
             match self.current.take() {
                 Some(spool) if spool.written < spool.bytes => {
@@ -110,12 +110,12 @@ impl Upload {
         })
     }
 
-    pub(super) fn unfinished(self) -> UploadError {
+    pub(crate) fn unfinished(self) -> UploadError {
         let (name, missing) = self.missing();
         UploadError::Unfinished { name, missing }
     }
 
-    pub(super) fn interrupted(self, source: serde_json::Error) -> UploadError {
+    pub(crate) fn interrupted(self, source: serde_json::Error) -> UploadError {
         let (name, missing) = self.missing();
         UploadError::Interrupted {
             name,

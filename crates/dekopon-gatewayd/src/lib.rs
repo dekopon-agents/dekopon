@@ -17,7 +17,6 @@ mod collection;
 mod config;
 mod control;
 mod conversation;
-#[cfg(feature = "fauxlack")]
 pub mod fauxlack;
 mod follow;
 mod gateway;
@@ -156,7 +155,6 @@ where
     .await
 }
 
-#[cfg(feature = "fauxlack")]
 pub async fn run_fauxlack<F>(
     config_path: impl AsRef<Path>,
     shutdown: F,
@@ -414,6 +412,7 @@ where
     let runner_threads = runner.shell_threads.clone();
     let live_calls = Arc::new(calls::LiveCalls::default());
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
+    fauxlack::socket::listen(config, &mut owned_tasks).map_err(GatewaydError::Fauxlack)?;
     let _command_sockets = chat::gateways::open_command_sockets(config);
     let gateway = gateway::Gateway::serving(
         runner,
@@ -1692,24 +1691,17 @@ fn build_transport(
         TransportConfig::Fauxlack {
             name, server, bot, ..
         } => {
-            #[cfg(feature = "fauxlack")]
-            {
-                let service = config
-                    .service
-                    .fauxlack
-                    .as_ref()
-                    .ok_or(TransportError::Response)?;
-                Box::new(transport::fauxlack::FauxlackTransport::new(
-                    name.clone(),
-                    service.server(server),
-                    bot.clone(),
-                ))
-            }
-            #[cfg(not(feature = "fauxlack"))]
-            {
-                let _ = (name, server, bot);
-                return Err(TransportError::Response);
-            }
+            let server = config
+                .service
+                .fauxlack
+                .as_ref()
+                .and_then(|world| world.find(server))
+                .ok_or(TransportError::Response)?;
+            Box::new(transport::fauxlack::FauxlackTransport::new(
+                name.clone(),
+                server,
+                bot.clone(),
+            ))
         }
         TransportConfig::GithubWebhook {
             name,
@@ -1878,6 +1870,8 @@ pub enum GatewaydError {
     Proxy(#[source] proxy::ProxyStartError),
     #[error("could not start the gateway control API")]
     ControlApi(#[source] dekopon_model_proxy::tls::ListenError),
+    #[error("could not open the pretend chat's socket")]
+    Fauxlack(#[source] TransportError),
     #[error(transparent)]
     Probe(Box<ProbeProblem>),
     #[error("{}", render_problems(.problems))]

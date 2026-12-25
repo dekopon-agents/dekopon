@@ -16,6 +16,7 @@ SCOPE = ("Same-UID, read-only development only: both daemons run as you, so anyt
 MODEL_KEY_ENV = "OPENROUTER_API_KEY"
 PRINCIPAL = "you"
 SUBJECT = "drn:tel:number::15550000001"
+PRETEND = {name: f"drn:fauxlack:user:acme:u{name}" for name in ("alice", "bob")}
 AGENT = "starter"
 HELLO = "shout hello"
 REFUSED = "run `probe reverse --text hello` and quote what it prints"
@@ -35,6 +36,8 @@ def q(value):
 
 
 def broker_yaml(directory, uid):
+    people = "".join(f"  {name}:\n    subjects: [{q(subject)}]\n"
+                     for name, subject in {PRINCIPAL: SUBJECT, **PRETEND}.items())
     return f"""\
 apiVersion: dekopon.dev/brokerd/v1alpha1
 socketPath: {q(directory / "broker.sock")}
@@ -46,11 +49,9 @@ identities:
   - uid: {uid}
     principal: dekopon-gatewayd
     actor: {{type: service, principal: dekopon-gatewayd}}
-    attestor: {{namespaces: ["drn:tel:number:*:*"]}}
+    attestor: {{namespaces: ["drn:tel:number:*:*", "drn:fauxlack:user:acme:*"]}}
 principals:
-  {PRINCIPAL}:
-    subjects: [{q(SUBJECT)}]
-capabilities:
+{people}capabilities:
   cli-probe:
     constraints: {{timeoutMs: 10000}}
     capabilities:
@@ -58,20 +59,20 @@ capabilities:
 """
 
 
-POLICIES = f"""\
-@id("{PRINCIPAL}-may-prompt-{AGENT}")
-permit(principal == Dekopon::Principal::"{PRINCIPAL}",
+POLICIES = "\n".join(f"""\
+@id("{name}-may-prompt-{AGENT}")
+permit(principal == Dekopon::Principal::"{name}",
        action == Dekopon::Action::"agent.prompt",
        resource == Dekopon::Agent::"{AGENT}")
 when {{ context has via && context.via == "dekopon-gatewayd" }};
 
-@id("{AGENT}-cli-probe-upper")
-permit(principal == Dekopon::Principal::"{PRINCIPAL}",
+@id("{name}-{AGENT}-cli-probe-upper")
+permit(principal == Dekopon::Principal::"{name}",
        action == Dekopon::Action::"cli-probe.upper",
        resource == Dekopon::Provider::"cli-probe")
 when {{ context has via && context.via == "dekopon-gatewayd"
      && context has agent && context.agent == "{AGENT}" }};
-"""
+""" for name in (PRINCIPAL, *PRETEND))
 
 def gatewayd_yaml(directory, uid, models=OPENROUTER, allowed_subjects=(SUBJECT,)):
     return f"""\
@@ -85,10 +86,37 @@ transports:
     kind: local
     allowedSubjects: {json.dumps(allowed_subjects)}
     socketPath: {q(directory / "local.sock")}
+  - {{name: pretend, kind: fauxlack, server: acme, bot: udekopon}}
+# A pretend chat that `dekopon-gatewayd fauxlack` posts to. The broker's policy names alice and bob,
+# and nothing names carol, so the agent refuses that person.
+fauxlack:
+  socketPath: {q(directory / "fauxlack.sock")}
+  servers:
+    - id: acme
+      users:
+        - {{id: ualice, name: alice}}
+        - {{id: ubob, name: bob}}
+        - {{id: ucarol, name: carol}}
+        - {{id: udekopon, name: dekopon, bot: true}}
+      channels:
+        - {{id: cteam, name: team, members: [ualice, ubob, ucarol, udekopon]}}
+      directMessages:
+        - {{id: gteam, members: [ualice, ubob, ucarol, udekopon]}}
+        - {{id: dalice, members: [ualice, udekopon]}}
+        - {{id: dbob, members: [ubob, udekopon]}}
+        - {{id: dcarol, members: [ucarol, udekopon]}}
 models:
 {models}routes:
   - transport: local
     conversation: {{kind: [directMessage]}}
+    agent: {AGENT}
+    memory: {{mode: persistent}}
+  - transport: pretend
+    conversation: {{kind: [directMessage, groupDirectMessage]}}
+    agent: {AGENT}
+    memory: {{mode: persistent}}
+  - transport: pretend
+    conversation: {{kind: [channel], container: acme, ids: [cteam]}}
     agent: {AGENT}
     memory: {{mode: persistent}}
 sessions:

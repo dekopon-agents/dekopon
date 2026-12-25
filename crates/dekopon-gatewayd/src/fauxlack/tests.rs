@@ -1,4 +1,4 @@
-use super::world::{Draft, Progress, Publication};
+use super::world::{Delivery, Draft, KEPT_BYTES, KEPT_MESSAGES, Progress, Publication};
 use super::*;
 use crate::{
     progress::ProgressText,
@@ -107,6 +107,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             text: "working",
             context: None,
             files: Vec::new(),
+            answers: None,
             publication: Publication::Progress,
         })
         .await
@@ -121,6 +122,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             text: "first completed",
             context: None,
             files: Vec::new(),
+            answers: None,
             publication: Publication::Final,
         })
         .await
@@ -163,6 +165,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             text: "never completed",
             context: None,
             files: Vec::new(),
+            answers: None,
             publication: Publication::Progress,
         })
         .await
@@ -205,10 +208,13 @@ async fn delivery_backpressures_at_64_and_preserves_post_order() {
     }
     let mut blocked = std::pin::pin!(alice.post("cteam", "64"));
     assert!(futures_util::poll!(&mut blocked).is_pending());
-    assert_eq!(receiver.recv().await.unwrap().text, "0");
+    let mut next = async || match receiver.recv().await.unwrap() {
+        Delivery::Posted { message, .. } | Delivery::Stopped(message) => message.text,
+    };
+    assert_eq!(next().await, "0");
     blocked.await.unwrap();
     for number in 1..65 {
-        assert_eq!(receiver.recv().await.unwrap().text, number.to_string());
+        assert_eq!(next().await, number.to_string());
     }
 }
 
@@ -230,6 +236,7 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
         server: "acme".into(),
         container: "cteam".into(),
         thread: Some(root.id().into()),
+        asked: root.id().into(),
     };
     let message = progress
         .post(&target, &ProgressText::for_test("working"), false)
@@ -254,6 +261,7 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
                 server: "acme".into(),
                 container: "cteam".into(),
                 thread: Some(root.id().into()),
+                asked: root.id().into(),
             },
             OutboundReply::with_images(
                 "done",
@@ -289,4 +297,48 @@ async fn fauxlack_carries_ten_attachments_held_in_memory() {
         transport.driver().attachments_per_reply(),
         dekopon_agent::attachment::AttachmentLimit::new(10, crate::transport::HELD_REPLY)
     );
+}
+
+#[tokio::test]
+async fn the_oldest_messages_and_their_files_make_room_for_new_ones() {
+    let chat = Fauxlack::from_manifest(TEAM).unwrap();
+    let server = chat.server("acme");
+    let alice = server.user("ualice");
+    let send = async |bytes: usize| {
+        let files = server.new_files(vec![("big".into(), "text/plain".into(), vec![0; bytes])]);
+        let id = files[0].id.clone();
+        let posted = server
+            .publish(Draft {
+                author: "ualice",
+                container: "dalice",
+                thread: None,
+                text: "",
+                context: None,
+                files,
+                answers: None,
+                publication: Publication::Posted,
+            })
+            .await
+            .unwrap();
+        (posted.id().to_owned(), id)
+    };
+    let (_, first) = send(KEPT_BYTES / 2).await;
+    let (second, kept) = send(KEPT_BYTES / 2).await;
+    assert!(server.read_file(&first).is_some());
+    let (third, _) = send(1).await;
+    assert!(server.read_file(&first).is_none());
+    assert!(server.read_file(&kept).is_some());
+    let ids = |server: &Server| -> Vec<String> {
+        let messages = server.transcript().messages;
+        messages.into_iter().map(|message| message.id).collect()
+    };
+    assert_eq!(ids(&server), [second, third]);
+    let mut last = String::new();
+    for _ in 0..KEPT_MESSAGES {
+        last = alice.post("crandom", "hi").await.unwrap().id().to_owned();
+    }
+    let ids = ids(&server);
+    assert_eq!(ids.len(), KEPT_MESSAGES);
+    assert_eq!(ids.last(), Some(&last));
+    assert!(server.read_file(&kept).is_none());
 }

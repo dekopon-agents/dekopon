@@ -1810,6 +1810,7 @@ fn reload_reason(problem: &GatewaydError) -> &'static str {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
+        | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Problems { .. } => "preparation",
@@ -1876,6 +1877,7 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
+        | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Problems { .. } => error_chain(problem),
@@ -1918,6 +1920,7 @@ fn reload_entries(problem: &GatewaydError) -> Vec<(&'static str, String)> {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
+        | GatewaydError::Fauxlack(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Probe(_)

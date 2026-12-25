@@ -75,21 +75,15 @@ fn main() -> ExitCode {
     };
     match &cli.command {
         Some(cli::Command::Chat(chat)) => {
-            if cli.config.is_some() {
-                eprintln!(
-                    "dekopon-gatewayd: chat talks to a running gateway and takes no --config; name its socket with --socket"
-                );
-                return ExitCode::from(2);
-            }
-            // A read of stdin cannot be cancelled, so waiting for it would outlive the answer.
-            return match bounded_runtime(builder, Duration::ZERO, dekopon_gatewayd::chat::run(chat))
-            {
-                Ok(code) => ExitCode::from(code),
-                Err(error) => {
-                    eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
-                    ExitCode::FAILURE
-                }
-            };
+            return talk(&cli, "chat", builder, dekopon_gatewayd::chat::run(chat));
+        }
+        Some(cli::Command::Fauxlack { command }) => {
+            return talk(
+                &cli,
+                "fauxlack",
+                builder,
+                dekopon_gatewayd::chat::fauxlack::run(command),
+            );
         }
         Some(cli::Command::ToolOutput) => {
             return match serde_yaml::to_writer(
@@ -167,6 +161,29 @@ fn main() -> ExitCode {
         serve(config, cli.shell_threads.get(), log).await
     }) {
         Ok(code) => code,
+        Err(error) => {
+            eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(unix)]
+fn talk(
+    cli: &Cli,
+    command: &str,
+    builder: tokio::runtime::Builder,
+    talk: impl Future<Output = u8>,
+) -> ExitCode {
+    if cli.config.is_some() {
+        eprintln!(
+            "dekopon-gatewayd: {command} talks to a running gateway and takes no --config; name its socket with --socket"
+        );
+        return ExitCode::from(2);
+    }
+    // A read of stdin cannot be cancelled, so waiting for it would outlive the answer.
+    match bounded_runtime(builder, Duration::ZERO, talk) {
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("dekopon-gatewayd: could not start the async runtime: {error}");
             ExitCode::FAILURE
@@ -372,6 +389,7 @@ fn diff_problem(problem: &dekopon_gatewayd::GatewaydError) -> String {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
+        | GatewaydError::Fauxlack(_)
         | GatewaydError::Probe(_)
         | GatewaydError::Problems { .. }
         | GatewaydError::WakeQueryTask(_)

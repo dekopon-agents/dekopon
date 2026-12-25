@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
@@ -63,9 +67,15 @@ pub enum ManifestProblem {
 struct Manifest {
     servers: Vec<Server>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Server {
+pub struct FauxlackConfig {
+    pub socket_path: PathBuf,
+    pub(crate) servers: Vec<Server>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Server {
     id: String,
     #[serde(default)]
     users: Vec<User>,
@@ -76,7 +86,7 @@ struct Server {
     #[serde(default)]
     files: Vec<Attachment>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct User {
     id: String,
@@ -84,20 +94,20 @@ struct User {
     #[serde(default)]
     bot: bool,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Channel {
     id: String,
     name: String,
     members: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectMessage {
     id: String,
     members: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Attachment {
     name: String,
@@ -108,7 +118,7 @@ struct Attachment {
     #[serde(default)]
     image: Option<Image>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Image {
     mime: String,
@@ -171,9 +181,16 @@ fn container(
 impl Fauxlack {
     pub fn from_manifest(text: &str) -> Result<Self, ManifestError> {
         let manifest: Manifest = serde_yaml::from_str(text).map_err(ManifestError::Decode)?;
+        match Self::build(manifest.servers) {
+            (world, problems) if problems.is_empty() => Ok(world),
+            (_, problems) => Err(ManifestError::Invalid { problems }),
+        }
+    }
+
+    pub(crate) fn build(declared: Vec<Server>) -> (Self, Vec<ManifestProblem>) {
         let mut problems = Vec::new();
         let mut servers = BTreeMap::new();
-        for server in manifest.servers {
+        for server in declared {
             subject(&server.id, "u0", SubjectKind::FauxlackUser, &mut problems);
             if servers.contains_key(&server.id) {
                 problems.push(ManifestProblem::DuplicateServer {
@@ -279,11 +296,7 @@ impl Fauxlack {
                 },
             );
         }
-        if problems.is_empty() {
-            Ok(Self::new(servers))
-        } else {
-            Err(ManifestError::Invalid { problems })
-        }
+        (Self::new(servers), problems)
     }
 }
 
@@ -291,7 +304,7 @@ fn files(
     server: &str,
     attachments: Vec<Attachment>,
     problems: &mut Vec<ManifestProblem>,
-) -> BTreeMap<String, File> {
+) -> BTreeMap<String, Arc<File>> {
     let mut files = BTreeMap::new();
     let mut file_names = BTreeSet::new();
     for attachment in attachments {
@@ -329,12 +342,12 @@ fn files(
         };
         files.insert(
             attachment.name.clone(),
-            File {
+            Arc::new(File {
                 id,
                 name: attachment.name,
                 mime,
                 bytes,
-            },
+            }),
         );
     }
 

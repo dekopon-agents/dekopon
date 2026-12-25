@@ -275,6 +275,52 @@ async fn malformed_fragment_reports_only_its_file_without_inventing_model_or_rou
 }
 
 #[tokio::test]
+async fn check_takes_a_declared_fauxlack_world_and_reports_every_fault_in_one() {
+    let directory = temporary();
+    fs::write(
+        directory.path().join("dekopon.yaml"),
+        catalog_text(true, Some("reasoning")),
+    )
+    .unwrap();
+    let mut config = document(directory.path());
+    let socket = directory.path().join("fauxlack.sock");
+    config["fauxlack"] = json!({"socketPath": socket, "servers": [{
+        "id": "acme",
+        "users": [{"id": "ualice", "name": "alice"}, {"id": "udekopon", "name": "dekopon", "bot": true}],
+        "directMessages": [{"id": "dalice", "members": ["ualice", "udekopon"]}]
+    }]});
+    config["transports"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "pretend", "kind": "fauxlack", "server": "acme", "bot": "udekopon"}));
+    let agent = config["routes"][0]["agent"].clone();
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "transport": "pretend", "conversation": {"kind": ["directMessage"]},
+        "agent": agent
+    }));
+    let path = write_config(directory.path(), &config);
+    let report = crate::check(&path, None, None).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+
+    config["fauxlack"]["servers"][0]["directMessages"][0]["members"] = json!(["ualice", "unobody"]);
+    config["transports"][1]["bot"] = json!("ualice");
+    let path = write_config(directory.path(), &config);
+    let error = crate::check(&path, None, None).await.problems.remove(0);
+    let crate::GatewaydError::Config(ConfigError::Invalid { problems, .. }) = error else {
+        panic!("aggregate config refusal: {error:?}");
+    };
+    assert!(problems.iter().any(|p| matches!(
+        p,
+        ConfigProblem::FauxlackWorld(crate::fauxlack::ManifestProblem::UnknownMember { .. })
+    )));
+    assert!(
+        problems
+            .iter()
+            .any(|p| matches!(p, ConfigProblem::FauxlackNotBot { .. }))
+    );
+}
+
+#[tokio::test]
 async fn fauxlack_config_parses_but_check_refuses_it_without_a_service_in_every_build() {
     let directory = temporary();
     let mut config = document(directory.path());
@@ -306,7 +352,7 @@ async fn fauxlack_config_parses_but_check_refuses_it_without_a_service_in_every_
             .any(|p| matches!(p, ConfigProblem::DuplicateTransport { .. }))
     );
     let reply: ReplyTarget = serde_json::from_value(
-        json!({"kind": "fauxlack", "server": "acme", "container": "cteam", "thread": "m1"}),
+        json!({"kind": "fauxlack", "server": "acme", "container": "cteam", "thread": "m1", "asked": "m1"}),
     )
     .unwrap();
     assert_eq!(serde_json::to_value(reply).unwrap()["kind"], "fauxlack");

@@ -274,18 +274,8 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
         ("schedule", "dalice"),
         ("watch", "dalice"),
     ] {
+        audit.capture.clear();
         let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
-        let before = audit
-            .capture
-            .events_where(
-                "dekopon_broker",
-                &[
-                    ("capability.id", "cli-probe.upper"),
-                    ("turn.started_by", "wake"),
-                    ("principal", "alice"),
-                ],
-            )
-            .len();
         let mut responses = vec![bash_tool_call("create", &request(action, script))];
         if container == "dalice" {
             responses.push(bash_tool_call("personal-list", "wake list"));
@@ -355,7 +345,7 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
                     ("principal", "alice"),
                 ],
             );
-            assert_eq!(decisions.len(), before + 1);
+            assert_eq!(decisions.len(), 1);
             assert_eq!(
                 decisions.last().unwrap().field("principal.kind"),
                 Some("person")

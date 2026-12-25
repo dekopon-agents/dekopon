@@ -11,6 +11,7 @@ servers:
       - { id: crandom, name: random, members: [ualice, ubob] }
     directMessages:
       - { id: dalice, members: [ualice, udekopon] }
+      - { id: gteam, members: [ualice, ubob, ucarol, udekopon] }
     files:
       - { name: notes.txt, snippet: deploy at 5 }
       - { name: chart.png, image: { mime: image/png, base64: iVBORw0KGgppaXR0eSBwaXhlbHM= } }

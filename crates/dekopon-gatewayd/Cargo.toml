@@ -13,9 +13,6 @@ keywords = ["agents", "daemon", "slack", "llm", "orchestration"]
 categories = ["command-line-utilities", "network-programming"]
 include = ["src/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
 
-[features]
-fauxlack = []
-
 [dependencies]
 regex = "1"
 parking_lot.workspace = true
@@ -68,8 +65,6 @@ tracing-subscriber.workspace = true
 vt100 = "0.18.1"
 
 [dev-dependencies]
-# The same features whichever packages a test command names, so this crate's tests build once.
-dekopon-gatewayd = { path = ".", features = ["fauxlack"] }
 dekopon-model-auth = { workspace = true, features = ["test-support"] }
 wasmtime = { workspace = true, features = ["wat"] }
 wasm-encoder = "=0.262.0"

@@ -33,12 +33,12 @@ fn unnamed(socket: &Path, conversation: &str) -> Command {
     command
 }
 
-async fn finish(mut command: Command) -> Output {
+pub(super) async fn finish(mut command: Command) -> Output {
     let child = command.spawn().expect("the command starts");
     wait(child).await
 }
 
-async fn wait(child: std::process::Child) -> Output {
+pub(super) async fn wait(child: std::process::Child) -> Output {
     tokio::time::timeout(
         Duration::from_secs(60),
         tokio::task::spawn_blocking(move || child.wait_with_output()),
@@ -49,11 +49,11 @@ async fn wait(child: std::process::Child) -> Output {
     .expect("the command is reaped")
 }
 
-fn out(output: &Output) -> &str {
+pub(super) fn out(output: &Output) -> &str {
     std::str::from_utf8(&output.stdout).expect("UTF-8 stdout")
 }
 
-fn err(output: &Output) -> &str {
+pub(super) fn err(output: &Output) -> &str {
     std::str::from_utf8(&output.stderr).expect("UTF-8 stderr")
 }
 
@@ -846,7 +846,7 @@ async fn a_chat_that_names_nobody_comes_from_the_only_person_listed() {
     fixture.shutdown().await;
 }
 
-fn interrupt(child: &std::process::Child) {
+pub(super) fn interrupt(child: &std::process::Child) {
     let pid = rustix::process::Pid::from_child(child);
     rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("the chat is running");
 }
@@ -1002,7 +1002,6 @@ async fn after_ctrl_c_a_chat_prints_a_finished_answer_or_leaves() {
     }
 }
 
-#[cfg(feature = "fauxlack")]
 #[tokio::test(flavor = "multi_thread")]
 async fn listen_waits_for_a_reminder_and_a_watch() {
     let _audit = Audit::exclusive().await;

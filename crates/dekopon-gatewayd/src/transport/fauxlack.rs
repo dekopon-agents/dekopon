@@ -2,18 +2,20 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
+use dekopon_core::TraceId;
 use futures_util::future::BoxFuture;
 
 use super::{
-    AssetFetcher, ChatDriver, ChatTransport, InboundMessage, LivenessTarget, MessageId, MessageRef,
-    OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget, TransportError, TransportEvent,
-    TransportIdentity, bound_inbound, receive_span, record_conversation,
+    AssetFetcher, CallLine, CancelRequest, ChatDriver, ChatTransport, InboundMessage,
+    LivenessTarget, MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage,
+    ReplyTarget, StopPlace, TransportError, TransportEvent, TransportIdentity, bound_inbound,
+    receive_span, record_conversation,
 };
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     fauxlack::{
         File, Message, Server,
-        world::{Draft, Progress, Publication},
+        world::{Arrival, Delivery, Draft, Progress, Publication},
     },
     progress::ProgressText,
 };
@@ -21,11 +23,16 @@ use crate::{
 pub(crate) struct FauxlackTransport {
     name: String,
     driver: Arc<Driver>,
-    receiver: Option<dekopon_concurrency::Receiver<Message>>,
+    receiver: Option<dekopon_concurrency::Receiver<Delivery>>,
 }
 struct Driver {
     server: Server,
     bot: String,
+}
+struct Place<'a> {
+    container: &'a str,
+    thread: Option<&'a str>,
+    asked: &'a str,
 }
 impl FauxlackTransport {
     pub(crate) fn new(name: String, server: Server, bot: String) -> Self {
@@ -34,6 +41,44 @@ impl FauxlackTransport {
             driver: Arc::new(Driver { server, bot }),
             receiver: None,
         }
+    }
+}
+impl FauxlackTransport {
+    fn conversation(&self, message: &Message) -> Result<Conversation, TransportError> {
+        let container = self
+            .driver
+            .server
+            .container(&message.container)
+            .ok_or(TransportError::Response)?;
+        let kind = match container.kind {
+            ConversationKind::Channel | ConversationKind::Thread
+                if message.thread.as_deref() != Some(message.id.as_str()) =>
+            {
+                ConversationKind::Thread
+            }
+            ConversationKind::Channel | ConversationKind::Thread => ConversationKind::Channel,
+            ConversationKind::DirectMessage => ConversationKind::DirectMessage,
+            ConversationKind::GroupDirectMessage => ConversationKind::GroupDirectMessage,
+        };
+        Ok(Conversation {
+            kind,
+            container: Some(self.driver.server.id().into()),
+            id: message.container.clone(),
+            thread: message.thread.clone(),
+        })
+    }
+    fn stop(&self, message: &Message) -> Result<CancelRequest, TransportError> {
+        let person = self
+            .driver
+            .server
+            .person(&message.author)
+            .ok_or(TransportError::Response)?;
+        Ok(CancelRequest {
+            transport: self.name.clone(),
+            place: StopPlace::Conversation(self.conversation(message)?),
+            subject: person.subject.canonical(),
+            via: dekopon_agent::CancelVia::StopReply,
+        })
     }
 }
 impl Drop for FauxlackTransport {
@@ -64,14 +109,23 @@ impl ChatTransport for FauxlackTransport {
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
         Box::pin(async move {
             loop {
-                let event = self
+                let delivery = self
                     .receiver
                     .as_mut()
                     .ok_or(TransportError::Closed)?
                     .recv()
                     .await
                     .ok_or(TransportError::Closed)?;
-                let received = receive_span(ChatTransportKind::Fauxlack);
+                let (event, arrival) = match delivery {
+                    Delivery::Posted { message, arrival } => (message, arrival),
+                    Delivery::Stopped(message) => {
+                        return self.stop(&message).map(TransportEvent::CancelRequested);
+                    }
+                };
+                let Arrival { received, tracking } = arrival.unwrap_or_else(|| Arrival {
+                    received: receive_span(ChatTransportKind::Fauxlack),
+                    tracking: Default::default(),
+                });
                 received.record("message.id", event.id.as_str());
                 let user = self
                     .driver
@@ -82,36 +136,9 @@ impl ChatTransport for FauxlackTransport {
                     received.record("drop.reason", "bot-authored");
                     continue;
                 }
-                let container = self
-                    .driver
-                    .server
-                    .container(&event.container)
-                    .ok_or(TransportError::Response)?;
-                let kind = match container.kind {
-                    ConversationKind::Channel | ConversationKind::Thread
-                        if event.thread.as_deref() != Some(event.id.as_str()) =>
-                    {
-                        ConversationKind::Thread
-                    }
-                    ConversationKind::Channel | ConversationKind::Thread => {
-                        ConversationKind::Channel
-                    }
-                    ConversationKind::DirectMessage => ConversationKind::DirectMessage,
-                    ConversationKind::GroupDirectMessage => ConversationKind::GroupDirectMessage,
-                };
-                let conversation = Conversation {
-                    kind,
-                    container: Some(self.driver.server.id().into()),
-                    id: event.container.clone(),
-                    thread: event.thread.clone(),
-                };
+                let conversation = self.conversation(&event)?;
                 record_conversation(&received, &conversation);
-                let addressed = match kind {
-                    ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => None,
-                    ConversationKind::Channel | ConversationKind::Thread => {
-                        Some(event.mentions.contains(&self.driver.bot))
-                    }
-                };
+                let asked = event.id.clone();
                 return Ok(TransportEvent::Message(Box::new(InboundMessage {
                     control_text: None,
                     slack_private_follow: false,
@@ -128,35 +155,37 @@ impl ChatTransport for FauxlackTransport {
                         .files
                         .into_iter()
                         .map(|file| PendingAsset {
-                            name: file.name,
-                            mime: file.mime,
+                            name: file.name.clone(),
+                            mime: file.mime.clone(),
                             size: Some(file.bytes.len() as u64),
                             source: Some(AssetSourceRef::Fauxlack {
                                 server: self.driver.server.id().into(),
-                                file: file.id,
+                                file: file.id.clone(),
                             }),
                         })
                         .collect(),
                     asset_overflow: false,
                     input_refusal: None,
-                    addressed,
+                    addressed: None,
                     thread_continuation: None,
                     reply: ReplyTarget::Fauxlack {
                         server: self.driver.server.id().into(),
                         container: event.container.clone(),
                         thread: event.thread.clone(),
+                        asked: asked.clone(),
                     },
                     liveness: Some(LivenessTarget::Fauxlack {
                         server: self.driver.server.id().into(),
                         container: event.container,
                         thread: event.thread,
+                        asked,
                     }),
                     receive_span: received,
                     received_at: tokio::time::Instant::now(),
                     arrival: None,
                     earlier: Vec::new(),
                     waiting: None,
-                    tracking: Default::default(),
+                    tracking,
                 })));
             }
         })
@@ -169,16 +198,18 @@ impl ChatTransport for FauxlackTransport {
     }
 }
 impl Driver {
-    fn target<'a>(
-        &self,
-        target: &'a LivenessTarget,
-    ) -> Result<(&'a str, Option<&'a str>), TransportError> {
+    fn target<'a>(&self, target: &'a LivenessTarget) -> Result<Place<'a>, TransportError> {
         match target {
             LivenessTarget::Fauxlack {
                 server,
                 container,
                 thread,
-            } if server == self.server.id() => Ok((container, thread.as_deref())),
+                asked,
+            } if server == self.server.id() => Ok(Place {
+                container,
+                thread: thread.as_deref(),
+                asked,
+            }),
             LivenessTarget::Fauxlack { .. }
             | LivenessTarget::Slack { .. }
             | LivenessTarget::Discord { .. }
@@ -187,11 +218,14 @@ impl Driver {
             | LivenessTarget::Local { .. } => Err(TransportError::Response),
         }
     }
-    async fn images(&self, reply: OutboundReply) -> Result<(String, Vec<File>), TransportError> {
+    async fn images(
+        &self,
+        reply: OutboundReply,
+    ) -> Result<(String, Vec<Arc<File>>), TransportError> {
         let images = super::hydration::hydrate_images(reply.images).await?;
         Ok((
             reply.text,
-            self.server.store_files(
+            self.server.new_files(
                 images
                     .into_iter()
                     .map(|image| (image.filename, image.media_type, image.bytes))
@@ -215,6 +249,7 @@ impl ChatDriver for Driver {
             server,
             container,
             thread,
+            asked,
         } = target
         else {
             return Err(TransportError::Response);
@@ -232,11 +267,17 @@ impl ChatDriver for Driver {
                 text: &text,
                 context: context.as_deref(),
                 files,
+                answers: Some(asked),
                 publication: Publication::Final,
             })
             .await
             .map_err(|error| TransportError::Request(Box::new(error)))?;
         Ok(())
+    }
+    fn call_line(&self, target: &ReplyTarget, call: &CallLine<'_>, _trace: TraceId) {
+        if let ReplyTarget::Fauxlack { asked, .. } = target {
+            self.server.step(asked, &self.bot, call);
+        }
     }
     fn progress(&self) -> Option<&dyn ProgressMessage> {
         Some(self)
@@ -256,7 +297,11 @@ impl ProgressMessage for Driver {
         text: &ProgressText,
         _cancel: bool,
     ) -> Result<MessageRef, TransportError> {
-        let (container, thread) = self.target(target)?;
+        let Place {
+            container,
+            thread,
+            asked,
+        } = self.target(target)?;
         let posted = self
             .server
             .publish(Draft {
@@ -266,6 +311,7 @@ impl ProgressMessage for Driver {
                 text: text.as_str(),
                 context: None,
                 files: Vec::new(),
+                answers: Some(asked),
                 publication: Publication::Progress,
             })
             .await
@@ -350,7 +396,7 @@ impl AssetFetcher for Driver {
                     limit: max_bytes,
                 });
             }
-            Ok(file.bytes)
+            Ok(file.bytes.clone())
         })
     }
 }

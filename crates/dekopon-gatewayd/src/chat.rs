@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     time::Duration,
@@ -26,6 +27,7 @@ use crate::{
     },
 };
 
+pub mod fauxlack;
 pub(crate) mod gateways;
 
 const STOP_WAIT: Duration = Duration::from_secs(5);
@@ -36,6 +38,10 @@ enum ChatError {
         "found no running gateway with a `local` transport for this user; start one, or name its socket with --socket PATH"
     )]
     NoGateway,
+    #[error(
+        "found no running gateway with a pretend chat for this user; its settings declare one under the key fauxlack. Start one, or name its socket with --socket PATH"
+    )]
+    NoFauxlack,
     #[error("several gateways are running; choose one with {}", choices(.0))]
     SeveralGateways(Vec<PathBuf>),
     #[error("could not look for a running gateway")]
@@ -86,6 +92,7 @@ impl ChatError {
     const fn code(&self) -> u8 {
         match self {
             Self::NoGateway
+            | Self::NoFauxlack
             | Self::SeveralGateways(_)
             | Self::Search(_)
             | Self::Connect { .. }
@@ -138,16 +145,17 @@ async fn connect(socket: Option<&Path>) -> Result<UnixStream, ChatError> {
                 source,
             });
     }
-    let mut found = gateways::chats(Path::new(gateways::GATEWAYS))
+    let found = gateways::chats(Path::new(gateways::GATEWAYS))
         .await
         .map_err(ChatError::Search)?;
+    only(found)?.ok_or(ChatError::NoGateway)
+}
+
+fn only(mut found: BTreeMap<PathBuf, UnixStream>) -> Result<Option<UnixStream>, ChatError> {
     if found.len() > 1 {
         return Err(ChatError::SeveralGateways(found.into_keys().collect()));
     }
-    found
-        .pop_first()
-        .map(|(_, stream)| stream)
-        .ok_or(ChatError::NoGateway)
+    Ok(found.pop_first().map(|(_, stream)| stream))
 }
 
 async fn pipe(args: &ChatArgs) -> Result<u8, ChatError> {
@@ -236,6 +244,10 @@ async fn text(args: &ChatArgs) -> Result<Option<String>, ChatError> {
     {
         return Ok(Some(message.to_owned()));
     }
+    typed().await.map(Some)
+}
+
+async fn typed() -> Result<String, ChatError> {
     let mut text = Vec::new();
     let read = tokio::io::stdin()
         .take(MAX_LINE_BYTES as u64 + 1)
@@ -247,7 +259,7 @@ async fn text(args: &ChatArgs) -> Result<Option<String>, ChatError> {
     }
     let text = String::from_utf8(text)
         .map_err(|error| ChatError::Stdin(io::Error::new(io::ErrorKind::InvalidData, error)))?;
-    Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+    Ok(text.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
@@ -256,14 +268,7 @@ async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
         attachments.push(attach(path).await?);
     }
     let text = text(args).await?;
-    if let Some(out) = &args.out {
-        tokio::fs::create_dir_all(out)
-            .await
-            .map_err(|source| ChatError::Out {
-                path: out.clone(),
-                source,
-            })?;
-    }
+    make(args.out.as_deref()).await?;
     let (reader, mut writer) = connect(args.socket.as_deref()).await?.into_split();
     let request = request(args, text, &attachments);
     let asks = request.asks();
@@ -332,6 +337,16 @@ async fn send(args: &ChatArgs) -> Result<u8, ChatError> {
     }
 }
 
+async fn make(out: Option<&Path>) -> Result<(), ChatError> {
+    let Some(out) = out else { return Ok(()) };
+    tokio::fs::create_dir_all(out)
+        .await
+        .map_err(|source| ChatError::Out {
+            path: out.to_owned(),
+            source,
+        })
+}
+
 // The message's own connection takes no more requests unless it listens, so a stop has its own.
 async fn stop(args: &ChatArgs) -> Result<u8, ChatError> {
     let (reader, mut writer) = connect(args.socket.as_deref()).await?.into_split();
@@ -353,24 +368,28 @@ fn request(args: &ChatArgs, text: Option<String>, attachments: &[Attachment]) ->
         subject: args.subject.clone(),
         conversation: conversation(args.conversation.to_ascii_lowercase()),
         text,
-        files: attachments
-            .iter()
-            .map(|attachment| FileHeader {
-                name: attachment.path.file_name().map_or_else(
-                    || "attachment".to_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-                bytes: attachment.bytes,
-            })
-            .collect(),
+        files: headers(attachments),
         stop: args.stop,
         listen: args.listen,
     }
 }
 
+fn headers(attachments: &[Attachment]) -> Vec<FileHeader> {
+    attachments
+        .iter()
+        .map(|attachment| FileHeader {
+            name: attachment.path.file_name().map_or_else(
+                || "attachment".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
+            bytes: attachment.bytes,
+        })
+        .collect()
+}
+
 async fn write(
     writer: &mut OwnedWriteHalf,
-    request: &Request,
+    request: &impl serde::Serialize,
     attachments: Vec<Attachment>,
 ) -> Result<io::Result<()>, ChatError> {
     let mut line = serde_json::to_vec(request)?;
