@@ -2326,6 +2326,14 @@ impl Broker {
         if alternatives.is_empty() {
             return Some(ungranted_word(word));
         }
+        // The invocation refuses a memory itself, with the names open here and an audit record.
+        if self
+            .constraints
+            .get(capability)
+            .is_some_and(ConstraintSet::takes_memory)
+        {
+            return None;
+        }
         alternatives.sort_unstable();
         let reason = format!(
             "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.",

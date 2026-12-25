@@ -1816,6 +1816,22 @@ async fn prepare(
             .into_iter()
             .map(StartupWarning::UnloadedCapability),
     );
+    let constraints = keep(
+        &mut problems,
+        ConstraintCatalog::new(constraint_sets)
+            .and_then(|catalog| {
+                catalog
+                    .with_agent_credentials(
+                        config
+                            .agents
+                            .into_iter()
+                            .map(|(agent, binding)| (agent, binding.credentials))
+                            .collect(),
+                    )
+                    .with_memories(config.memories)
+            })
+            .map_err(BrokerdError::Broker),
+    );
     if let Some(timings) = &mut report.timings {
         timings.policy = Some(CheckPhase::record(
             "policy",
@@ -1826,25 +1842,14 @@ async fn prepare(
             None,
         ));
     }
-    let (Some(identity_directory), Some(policy), true) =
-        (identity_directory, policy, problems.is_empty())
+    let (Some(identity_directory), Some(policy), Some(constraints), true) =
+        (identity_directory, policy, constraints, problems.is_empty())
     else {
         return Err(problems);
     };
     if secrets_unchecked {
         report.warnings.push(StartupWarning::CredentialsUnchecked);
     }
-    let constraints = ConstraintCatalog::new(constraint_sets)
-        .map_err(|error| vec![BrokerdError::Broker(error)])?
-        .with_agent_credentials(
-            config
-                .agents
-                .into_iter()
-                .map(|(agent, binding)| (agent, binding.credentials))
-                .collect(),
-        )
-        .with_memories(config.memories)
-        .map_err(|error| vec![BrokerdError::Broker(error)])?;
     let leniency = if config.strict {
         Leniency::Strict
     } else {

@@ -4905,22 +4905,28 @@ async fn session_turn(
         MailNotices::Gateway => false,
         MailNotices::Command => mail::may_count(&leg),
     };
-    // Progress joins the leg after the count, or a followed thread would show work for a message the agent declines.
-    let leg = if counts_mail {
+    let mut memories = None;
+    // Progress joins the leg after these commands, or a followed thread would show work for a message the agent declines.
+    let leg = if counts_mail || !leg.memories().is_empty() {
         let leg = Arc::new(leg);
-        let runtime = ShellRuntime {
+        let runtime = || ShellRuntime {
             invoker: Arc::clone(&leg),
             limits: opening_limits,
             calls: calls.clone(),
             threads: runner.shell_threads.clone(),
         };
-        if let Some(notice) = mail::count(runner, runtime).await {
+        if counts_mail && let Some(notice) = mail::count(runner, runtime()).await {
             text.push_str("\n\n");
             text.push_str(&notice);
         }
-        // Only a gateway that is shutting down leaves the count holding the leg.
+        if !leg.memories().is_empty() {
+            let who = arrivals::runs_as(route, message);
+            memories = memories::listing(runner, runtime(), who).await;
+            deferred.memories = memories.as_deref().map(memories::recorded);
+        }
+        // Only a gateway that is shutting down leaves a command holding the leg.
         let Some(leg) = Arc::into_inner(leg) else {
-            return Ended::failed("mail-count-task");
+            return Ended::failed("opening-task");
         };
         leg
     } else {
@@ -4943,8 +4949,7 @@ async fn session_turn(
         && leg.participant().is_some()
         && leg.has_command_word("turso");
     let team_notes = leg.is_granted("turso.team-exec");
-    let open_memories = !leg.memories().is_empty();
-    let notes = (personal_notes || team_notes || open_memories).then(|| {
+    let notes = (personal_notes || team_notes).then(|| {
         (
             arrivals::runs_as(route, message),
             ShellRuntime {
@@ -5320,7 +5325,9 @@ async fn session_turn(
                 if team_notes {
                     learned::append_team(&mut text, &notes, &who);
                 }
-                memories::append(&mut text, &notes, &who);
+            }
+            if let Some(memories) = memories {
+                text.push_str(&memories);
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_receipt(receipt)
@@ -5664,6 +5671,7 @@ async fn session_turn(
                         opening,
                         cap,
                         &mut steers.raw_texts.lock(),
+                        deferred.memories.as_deref(),
                     );
                     retain_completed_work(
                         &mut captured,

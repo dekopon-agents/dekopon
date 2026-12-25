@@ -1,3 +1,4 @@
+use super::slack_room_journal::{RoomDriver, room_message, room_route};
 use super::*;
 use dekopon_broker_protocol::{Arg, BrokerResponse, OpenMemory, RunOutcome, StorageAccess};
 use dekopon_test_support::BrokerFixture;
@@ -53,7 +54,7 @@ fn memories(directory: &Path, words: &[&str], stored: Vec<Stored>) -> BrokerFixt
             ..
         } = &request.request
         {
-            let first = claim.subjects.name() == participants::speaker(1, "").subject.name();
+            let first = claim.subjects.name().to_string().contains(":u1");
             let listing = ResponseEnvelope::chat_capabilities(
                 vec![capability("cli-probe.upper")],
                 words.clone(),
@@ -209,18 +210,110 @@ async fn a_listing_of_full_memories_stays_within_two_kib() {
 }
 
 #[tokio::test]
-async fn listing_keys_leaves_three_quarters_of_the_turns_calls() {
+async fn long_keys_are_listed_whole_or_marked_as_cut() {
     let dir = temporary();
+    let many = format!(
+        "{FACTS}
+         WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<400)
+         INSERT INTO agent_fact SELECT printf('%0190d', n), '', '', '2026-12-09' FROM numbers;
+         INSERT INTO agent_fact VALUES (printf('%0300d', 7), '', '', '2026-12-10');"
+    );
+    let broker = memories(dir.path(), &["memory"], vec![stored("house", &many)]);
+    let prompts = room_prompts(&broker, &[1], 256).await;
+    let keys = listed(&prompts[0])
+        .split("\n  - ")
+        .skip(1)
+        .collect::<Vec<_>>();
+    assert_eq!(keys[0], format!("{} [cut]", "0".repeat(200)));
+    assert_eq!(keys[1], format!("{:0190}", 1));
+    assert!(
+        keys.len() > 5 && keys[1..].iter().all(|key| key.len() == 190),
+        "{keys:?}"
+    );
+}
+
+#[tokio::test]
+async fn listing_keys_leaves_three_quarters_of_the_turns_calls() {
     let kept = format!("{FACTS} INSERT INTO agent_fact VALUES ('kept', '', '', '2026-12-10');");
-    let mut broker = memories(
-        dir.path(),
-        &["memory"],
-        vec![stored("house", &kept), stored("team", &kept)],
-    );
-    let prompts = room_prompts(&broker, &[1], 8).await;
-    assert_eq!(
-        listed(&prompts[0]),
-        format!("{HEADING}{HELP}\n- house: about house\n  - kept\n- team: about team")
-    );
-    assert_eq!(broker.recorded().len(), 1 + 2);
+    for (calls, keys, runs) in [(8, "\n  - kept", 2), (7, "", 0)] {
+        let dir = temporary();
+        let mut broker = memories(
+            dir.path(),
+            &["memory"],
+            vec![stored("house", &kept), stored("team", &kept)],
+        );
+        let prompts = room_prompts(&broker, &[1], calls).await;
+        assert_eq!(
+            listed(&prompts[0]),
+            format!("{HEADING}{HELP}\n- house: about house{keys}\n- team: about team")
+        );
+        assert_eq!(broker.recorded().len(), 1 + runs);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_speaker_sees_in_the_rooms_history_what_an_earlier_turn_listed() {
+    let root = "1700000000.000001";
+    let kept = format!("{FACTS} INSERT INTO agent_fact VALUES ('kept', '', '', '2026-12-10');");
+    for private_thread in [false, true] {
+        let (directory, journal) = (temporary(), temporary());
+        let broker = memories(directory.path(), &["memory"], vec![stored("house", &kept)]);
+        let models = ModelScript::new((0..3).map(|_| answer("ok")));
+        let runner = journaled_runner(
+            learned::endpoint(&broker),
+            Arc::new(Arc::clone(&models)),
+            journal.path(),
+        );
+        let mut route = room_route();
+        if private_thread {
+            route.follow = true;
+            route.conversation.kind =
+                ConversationKindMatch::Kinds(vec![dekopon_broker_protocol::RouteKind::Channel]);
+        }
+        for (user, id, text) in [
+            ("u1", root, "alice asks"),
+            ("u2", "1700000000.000002", "bob asks"),
+            ("u1", "1700000000.000003", "alice again"),
+        ] {
+            let mut inbound = room_message(user, id, root, text);
+            if private_thread {
+                inbound.conversation.kind = ConversationKind::Thread;
+                inbound.slack_private_follow = true;
+                inbound.assets.clear();
+            }
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::new(RoomDriver::default()),
+            )
+            .await;
+        }
+        let listing = format!("{HEADING}{HELP}\n- house: about house\n  - kept");
+        for (turn, fresh) in [(1, false), (2, true)] {
+            let prompt = models.prompt(turn);
+            let (asked, history) = prompt.split_last().unwrap();
+            assert_eq!(asked.1.ends_with(&listing), fresh, "{asked:?}");
+            assert_eq!(asked.1.contains("Memories open"), fresh, "{asked:?}");
+            let shown = history
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, text))| text.contains("Memories open"))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            let [shown] = shown[..] else {
+                panic!("one earlier listing: {history:?}")
+            };
+            assert!(history[shown - 1].1.contains("alice asks"), "{history:?}");
+            assert_eq!(
+                history[shown],
+                (
+                    "user".to_owned(),
+                    format!(
+                        "[gateway: Shown with the message above, for the person who sent it.]\n{listing}"
+                    )
+                )
+            );
+        }
+    }
 }
