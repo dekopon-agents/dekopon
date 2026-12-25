@@ -409,7 +409,18 @@ async fn check_workspace_hold(session: Session) {
             matches!(save(&second, "other", 1).await, Err(ClientError::Remote { code, .. }) if code == ERROR_STORAGE_QUOTA)
         );
         drop((leg, lease));
-        save(&second, "other", 2).await.unwrap();
+        // The hold is a file lock, so it lasts until every copy of its descriptor closes, one inherited by a starting child process included.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while let Err(error) = save(&second, "other", 2).await {
+                assert!(
+                    matches!(&error, ClientError::Remote { code, .. } if code == ERROR_STORAGE_QUOTA),
+                    "{error:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the dropped hold makes room");
     }
     stop.send(()).unwrap();
     task.await.unwrap();
