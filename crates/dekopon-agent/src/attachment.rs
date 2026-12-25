@@ -254,7 +254,9 @@ impl fmt::Display for AttachmentReference {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum MediaSendRefusal {
-    #[error("WhatsApp has no GIF type. Ask the user for an MP4 copy of {asset}.")]
+    #[error(
+        "WhatsApp has no GIF type. Send a video of it instead: raster convert {asset} --format mp4. Without raster, ask the user for an MP4 copy."
+    )]
     WhatsappGif { asset: AttachmentReference },
     #[error("WhatsApp cannot send WebP replies. Ask the user for an MP4 copy of {asset}.")]
     WhatsappWebp { asset: AttachmentReference },
