@@ -2,6 +2,7 @@ use super::{
     durable_store::{anchor, job},
     follow_dispatch::{ALICE, DiscordFollow, denied, discord_post, unmapped},
     slack_question_restart::{Chat, any_chat, inbound, question_posts},
+    slack_room_journal::{RoomDriver, mapped, room_message, room_route},
     transport_supervision::{FakeTransport, ServiceInput},
     *,
 };
@@ -45,7 +46,7 @@ impl ModelFactory for Arc<Turns> {
 impl ChatModel for HeldTurn {
     fn complete(
         &self,
-        _messages: &[ModelMessage],
+        messages: &[ModelMessage],
         _tools: &[ModelTool],
         _options: &CompletionOptions,
         _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
@@ -54,7 +55,8 @@ impl ChatModel for HeldTurn {
         if let Some(held) = held {
             held.recv().ok();
         }
-        Ok(answer("done"))
+        let asked = messages.last().map(message_text).unwrap_or_default().1;
+        Ok(answer(&format!("done: {asked}")))
     }
 }
 
@@ -276,11 +278,18 @@ async fn people_are_answered_until_thirty_seconds_after_the_last_turn_ends() {
     room.running(1).await;
     room.signal().await;
     pass(20).await;
-    room.say(message_in("second", "still there?"));
+    room.say(InboundMessage {
+        subject: dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u8other").unwrap())
+            .unwrap(),
+        message_id: MessageId::Native("second-1".to_owned()),
+        ..message_in("second", "still there?")
+    });
     room.answered(1).await;
+    assert!(room.driver.replies()[0].contains("still there?"));
     pass(45).await;
     finish.send(()).unwrap();
     let ended = room.answered(2).await;
+    assert!(room.driver.replies()[1].contains("a long one"));
     room.stops_quietly_after(ended).await;
     assert_eq!(
         stop_lines(&capture),
@@ -318,12 +327,17 @@ async fn what_starts_no_turn_does_not_put_the_stop_off() {
         dekopon_broker_protocol::ERROR_UNAUTHENTICATED,
         "attestation refused",
     );
+    let full = ResponseEnvelope::error(
+        dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+        "too many connections",
+    );
     for (refusal, told) in [
         (None, 0),
         (Some(unmapped()), 2),
         (Some(denied()), 2),
         (Some(no_grant), 2),
         (Some(unauthenticated), 2),
+        (Some(full), 2),
     ] {
         let directory = temporary();
         let ignored = refusal.is_none();
@@ -347,6 +361,41 @@ async fn what_starts_no_turn_does_not_put_the_stop_off() {
         room.stops_quietly_after(asked).await;
         assert_eq!(driver.replies().len(), told);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_copy_of_a_message_and_a_cancelled_reminder_are_no_turns() {
+    let directory = temporary();
+    let journal = temporary();
+    let grants = (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect();
+    let (broker, _asked) = stub_broker(directory.path(), grants).await;
+    let models = ModelScript::new([answer("ok")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let id = wakes::once(&store, "call mom", now - Duration::from_secs(2));
+    let reminder = store.take_due(now).unwrap().fired.pop().expect("due");
+    store
+        .cancel_for(&wakes::anchor(), None, id)
+        .expect("still waits for its turn");
+    let said = room_message("u1", "1.000001", "1.000001", "question");
+    let ended = || runner.gate.activity().last_ended;
+    let run = |inbound| {
+        run_session(
+            Arc::clone(&runner),
+            room_route(),
+            inbound,
+            Arc::new(RoomDriver::default()),
+        )
+    };
+    run(reminder.fired.into_inbound()).await;
+    assert_eq!(ended(), None);
+    run(said.clone()).await;
+    let answered = ended();
+    assert!(answered.is_some());
+    run(said).await;
+    assert_eq!(ended(), answered);
+    assert_eq!(models.requests(), 1);
 }
 
 #[tokio::test(start_paused = true)]

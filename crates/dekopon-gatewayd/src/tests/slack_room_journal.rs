@@ -37,7 +37,7 @@ pub(super) fn room_message(user: &str, id: &str, root: &str, text: &str) -> Inbo
     inbound
 }
 
-fn mapped(principal: &str, grant: &str) -> ResponseEnvelope {
+pub(super) fn mapped(principal: &str, grant: &str) -> ResponseEnvelope {
     ResponseEnvelope::chat_capabilities(
         vec![capability(grant)],
         Vec::new(),

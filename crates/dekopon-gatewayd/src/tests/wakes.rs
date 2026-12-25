@@ -118,7 +118,7 @@ pub(super) fn slack_message(text: &str) -> InboundMessage {
     message
 }
 
-fn anchor() -> Anchor {
+pub(super) fn anchor() -> Anchor {
     Anchor::from_inbound(&slack_message("anchor"), &journal_route()).expect("anchorable")
 }
 
@@ -237,7 +237,7 @@ fn outcome(exit: u8, output: &str, truncated: bool) -> ScriptOutcome {
     }
 }
 
-fn once(store: &WakeStore, note: &str, now: SystemTime) -> WakeId {
+pub(super) fn once(store: &WakeStore, note: &str, now: SystemTime) -> WakeId {
     store
         .register(
             anchor(),

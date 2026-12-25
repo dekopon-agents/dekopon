@@ -492,6 +492,14 @@ pub(crate) struct SessionGate {
     in_flight: Arc<Mutex<Floor>>,
 }
 
+struct StartedTurn(Arc<Mutex<Option<tokio::time::Instant>>>);
+
+impl Drop for StartedTurn {
+    fn drop(&mut self) {
+        *self.0.lock() = Some(tokio::time::Instant::now());
+    }
+}
+
 enum Holder {
     Probe,
     Session(Mailbox),
@@ -1066,25 +1074,6 @@ impl MessageOutcome {
             | Self::ReplyFailed
             | Self::Cancelled
             | Self::Sealed
-            | Self::Unauthorized
-            | Self::FollowInactive
-            | Self::Steered
-            | Self::Queued
-            | Self::Busy
-            | Self::RouteLost
-            | Self::Unrouted => false,
-        }
-    }
-
-    const fn was_a_turn(self) -> bool {
-        match self {
-            Self::Answered
-            | Self::Declined
-            | Self::Refused
-            | Self::Failed
-            | Self::ReplyFailed
-            | Self::Cancelled => true,
-            Self::Sealed
             | Self::Unauthorized
             | Self::FollowInactive
             | Self::Steered
@@ -2886,9 +2875,6 @@ async fn run_admitted(
     )
     .instrument(session_span)
     .await;
-    if outcome.was_a_turn() {
-        *runner.gate.last_turn.lock() = Some(tokio::time::Instant::now());
-    }
     if !outcome.is_answer() {
         questions.tell_unanswered();
     }
@@ -4483,6 +4469,7 @@ async fn session_turn(
                 .unwrap_or_default(),
         });
     }
+    let _started = StartedTurn(Arc::clone(&runner.gate.last_turn));
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),
         max_steps: limits.max_steps,
