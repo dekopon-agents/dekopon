@@ -4282,6 +4282,7 @@ async fn session_turn(
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
+    let mentions_only_others = message.mentions_only_others;
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
     let unaddressed = is_follow
         || match &message.trigger_instructions {
@@ -5097,7 +5098,11 @@ async fn session_turn(
             } else if subagent_asked {
                 inputs = inputs.with_subagent_question();
             } else if reply_optional {
-                inputs = inputs.with_optional_reply();
+                inputs = if mentions_only_others {
+                    inputs.with_optional_reply_for_another()
+                } else {
+                    inputs.with_optional_reply()
+                };
             }
             let failover = chain.as_ref().map(|chain| failover::Model {
                 chain,

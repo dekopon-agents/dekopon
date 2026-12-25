@@ -867,6 +867,11 @@ impl SlackTransport {
                     .stop_cause(Some(&self.identity), &projection.control, false)
                     .is_some()
             });
+        let bot = self.identity.user_id.as_deref();
+        let poster_text = bound_inbound(top_text);
+        let mentions_agent =
+            explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
+        let mentions_only_others = !mentions_agent && mentions_another_user(&poster_text, bot);
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _)
                 if (kind == ConversationKind::GroupDirectMessage
@@ -899,13 +904,10 @@ impl SlackTransport {
                     thread_ts: root_ts.clone(),
                     user_id: user.to_owned(),
                 };
-                let bot = self.identity.user_id.as_deref();
-                let poster_text = bound_inbound(top_text);
-                addressed =
-                    explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
+                addressed = mentions_agent;
                 let inherited = !addressed
                     && !ambient
-                    && !mentions_another_user(&poster_text, bot)
+                    && !mentions_only_others
                     && self.thread_ownership.owns(&claim);
                 if !addressed && !inherited && !followed && !ambient && !stop {
                     return Ok(None);
@@ -961,6 +963,7 @@ impl SlackTransport {
             text: projection.text,
             assets: projection.assets,
             addressed: Some(addressed),
+            mentions_only_others,
             thread_continuation,
             reply: ReplyTarget::Slack {
                 channel: channel.to_owned(),
@@ -1062,6 +1065,7 @@ impl SlackTransport {
             slack_room_text: None,
             assets,
             addressed: late.addressed,
+            mentions_only_others: late.mentions_only_others,
             thread_continuation: late.thread_continuation,
             reply: late.reply,
             liveness: late.liveness,
@@ -4069,6 +4073,7 @@ struct LateForward {
     reply: ReplyTarget,
     liveness: Option<LivenessTarget>,
     addressed: Option<bool>,
+    mentions_only_others: bool,
     thread_continuation: Option<ThreadContinuation>,
 }
 
@@ -4082,6 +4087,7 @@ impl LateForward {
             reply: message.reply.clone(),
             liveness: message.liveness.clone(),
             addressed: message.addressed,
+            mentions_only_others: message.mentions_only_others,
             thread_continuation: message.thread_continuation.clone(),
         }
     }
@@ -9546,6 +9552,87 @@ mod driver_tests {
                 .expect("an addressed GIF is delivered");
             assert_eq!(addressed.text, GIF_LINE);
             assert_eq!(addressed.addressed, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_followed_slack_chat_knows_a_message_mentions_only_somebody_else() {
+        for experience in [SlackExperience::Agent, SlackExperience::Classic] {
+            let directory = crate::tests::temporary();
+            let generation = slack_generation(
+                directory.path(),
+                json!([{"transport": "scientist-slack",
+                    "conversation": {"kind": ["groupDirectMessage", "channel"]},
+                    "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+            )
+            .await;
+            let table = Arc::new(crate::follow::FollowTable::restored(
+                None,
+                Vec::new(),
+                std::time::SystemTime::now(),
+            ));
+            generation.set_follow(Some(Arc::clone(&table)));
+            let route = generation.load().routes_for_test().routes()[0].clone();
+            let mut transport = transport(UNREACHABLE, experience).with_generation(generation);
+            transport.identity.user_id = Some(BOT_USER.to_owned());
+            let rooms = [
+                (ConversationKind::GroupDirectMessage, "G0MPIM", "mpim", None),
+                (
+                    ConversationKind::Thread,
+                    "G0PRIVATE",
+                    "group",
+                    Some(INBOUND_TS),
+                ),
+                (
+                    ConversationKind::Thread,
+                    CHANNEL,
+                    "channel",
+                    Some(INBOUND_TS),
+                ),
+            ];
+            let mut posts = 0;
+            for (kind, channel, channel_type, thread) in rooms {
+                let conversation = Conversation {
+                    kind,
+                    container: Some(TEAM.to_ascii_lowercase()),
+                    id: channel.to_ascii_lowercase(),
+                    thread: Some(INBOUND_TS.to_owned()),
+                };
+                table
+                    .stay_and_write(
+                        &route.follow_key(&conversation),
+                        crate::follow::FollowHome::Retained,
+                        std::time::SystemTime::now(),
+                    )
+                    .expect("follow recorded");
+                for (text, expected) in [
+                    ("what broke?", false),
+                    ("<@UOTHER> what broke?", true),
+                    ("<!here> what broke?", false),
+                    ("<!subteam^S0123|@reviewers> what broke?", false),
+                    ("done\n*Sent using* <@UAPP|connector>", false),
+                    ("<@UBOT123> <@UOTHER> what broke?", false),
+                    ("<@UBOT123|bot> <@UOTHER> what broke?", false),
+                ] {
+                    posts += 1;
+                    let mut event = json!({
+                        "type": "message", "channel": channel, "channel_type": channel_type,
+                        "user": USER, "ts": format!("1700000001.{posts:06}"), "text": text,
+                    });
+                    if let Some(thread) = thread {
+                        event["thread_ts"] = json!(thread);
+                    }
+                    let inbound = transport
+                        .routable(TEAM, &event, &Span::none())
+                        .await
+                        .expect("readable")
+                        .expect("a followed chat admits every message");
+                    assert_eq!(
+                        inbound.mentions_only_others, expected,
+                        "{experience:?} {channel_type}: {text}"
+                    );
+                }
+            }
         }
     }
 

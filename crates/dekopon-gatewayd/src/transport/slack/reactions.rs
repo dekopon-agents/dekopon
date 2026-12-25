@@ -275,6 +275,7 @@ impl SlackTransport {
                 asset_overflow: false,
                 input_refusal: None,
                 addressed: Some(true),
+                mentions_only_others: false,
                 thread_continuation: None,
                 reply: ReplyTarget::Slack {
                     channel: channel.to_owned(),
