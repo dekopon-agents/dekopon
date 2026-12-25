@@ -685,62 +685,6 @@ async fn subscription_model_replays_reasoning_and_correlates_tool_results() {
     assert!(requests[1].contains("call_1"));
 }
 
-#[tokio::test]
-async fn subscription_model_refreshes_expired_credentials_before_inference() {
-    let refreshed_access = fake_access("acct-refreshed");
-    let server = MockServer::start(vec![
-        MockResponse::json(json!({
-            "access_token": refreshed_access,
-            "refresh_token": "refresh-new",
-            "expires_in": 3600
-        })),
-        MockResponse::sse(concat!(
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"refreshed\"}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
-        )),
-    ]);
-    let temp = TempDir::new().expect("temporary directory");
-    let path = temp.path().join("auth.json");
-    save_credentials(
-        &path,
-        &ChatGptCredentials {
-            version: AUTH_VERSION,
-            access: Redacted::new(fake_access("acct-old")),
-            refresh: Redacted::new("refresh-old".to_owned()),
-            expires_at: 0,
-            account_id: "acct-old".to_owned(),
-        },
-    )
-    .expect("save credentials");
-    let model = CodexClient::with_endpoints(
-        "gpt-test",
-        Some(&path),
-        Duration::from_secs(2),
-        ChatGptEndpoints::local(&server.base_url()),
-        format!("{}/responses", server.base_url()),
-        &[],
-    )
-    .expect("model client");
-
-    let turn = generate_turn(
-        &model,
-        &[ModelMessage::user("hello")],
-        &[],
-        &CompletionOptions::default(),
-        &mut ignored,
-    )
-    .await
-    .expect("model turn");
-
-    assert_eq!(turn.content.as_deref(), Some("refreshed"));
-    let credentials = load_credentials(&path).expect("refreshed credentials persisted");
-    assert_eq!(credentials.account_id, "acct-refreshed");
-    assert_eq!(credentials.refresh.expose(), "refresh-new");
-    let requests = server.requests.lock();
-    assert!(requests[0].contains("grant_type=refresh_token"));
-    assert!(requests[1].contains("chatgpt-account-id: acct-refreshed"));
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_renewal_that_never_connected_is_sent_when_the_port_opens() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
@@ -967,7 +911,9 @@ async fn a_rotated_credential_completes_the_turn_when_the_write_fails() {
 
     let turn = turn.expect("a rotated credential must still serve the turn");
     assert_eq!(turn.content.as_deref(), Some("rotated"));
-    assert!(server.requests()[1].contains("chatgpt-account-id: acct-refreshed"));
+    let requests = server.requests();
+    assert!(requests[0].contains("grant_type=refresh_token"));
+    assert!(requests[1].contains("chatgpt-account-id: acct-refreshed"));
     assert_eq!(
         load_credentials(&path)
             .expect("stored credentials")
