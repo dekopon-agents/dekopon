@@ -85,17 +85,19 @@ async fn a_saturated_follow_or_question_does_not_post_the_busy_reply() {
         crate::session::run_session_serving(
             Arc::clone(&runner),
             route(model_config()),
-            inbound,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
             (
-                crate::session::Serving {
-                    digest: Default::default(),
-                    calls: None,
-                    routes: Arc::default(),
+                inbound,
+                crate::session::Entering {
+                    asker,
+                    ..Default::default()
                 },
-                asker,
-                None,
             ),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            crate::session::Serving {
+                digest: Default::default(),
+                calls: None,
+                routes: Arc::default(),
+            },
             |_, _| None,
         )
         .await;

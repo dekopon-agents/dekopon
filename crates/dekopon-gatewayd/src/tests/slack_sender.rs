@@ -241,7 +241,7 @@ async fn replay(
     .unwrap()
     .with_generation(generation.clone());
     let identity = transport.connect().await.unwrap();
-    let mut running = Arc::into_inner(runner(broker.clone(), models, 4)).unwrap();
+    let mut running = Arc::into_inner(runner(broker.clone(), Arc::clone(&models), 4)).unwrap();
     running.follow = Some(follow);
     let gateway = Gateway::serving(
         Arc::new(running),
@@ -251,22 +251,28 @@ async fn replay(
     );
 
     let (send, receive) = dekopon_concurrency::Queue::refusing("gateway.inbound", 2);
-    for (index, sender) in order.into_iter().enumerate() {
-        let message = next_message(&mut transport).await;
-        assert_eq!(
-            message.addressed,
-            Some(index == 1 && sender.principal == ALICE.principal)
-        );
-        send.try_send(TransportEvent::Message(Box::new(message)))
-            .unwrap();
-    }
-    drop(send);
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(15),
-        gateway.serve(receive, std::future::pending(), Duration::from_secs(10)),
-    )
+    let speak = async move {
+        for (index, sender) in order.into_iter().enumerate() {
+            let message = next_message(&mut transport).await;
+            assert_eq!(
+                message.addressed,
+                Some(index == 1 && sender.principal == ALICE.principal)
+            );
+            // A line that is there when the first turn starts would be heard in it.
+            yield_until("the turn before has its answer", || {
+                models.requests() == 2 * index
+            })
+            .await;
+            send.try_send(TransportEvent::Message(Box::new(message)))
+                .unwrap();
+        }
+    };
+    let serve = gateway.serve(receive, std::future::pending(), Duration::from_secs(10));
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(serve, speak)
+    })
     .await
-    .expect("gateway drains the two back-to-back deliveries");
+    .expect("gateway drains the two deliveries");
     assert!(
         matches!(outcome, crate::ServeOutcome::TransportsLost),
         "{outcome:?}"
@@ -337,11 +343,7 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
         Arc::new(BTreeMap::from([(TRANSPORT.into(), transport.driver())])),
     );
     let mut sessions = tokio::task::JoinSet::new();
-    gateway.dispatch(
-        &mut sessions,
-        &mut crate::follow::Debounce::default(),
-        original,
-    );
+    gateway.dispatch(&mut sessions, original);
     assert!(sessions.is_empty());
 }
 
