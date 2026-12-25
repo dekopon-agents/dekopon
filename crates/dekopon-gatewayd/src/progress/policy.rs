@@ -362,7 +362,6 @@ impl Coordination {
 }
 
 pub(crate) struct ProgressInputs {
-    pub tracking: crate::message_status::Tracking,
     pub driver: Arc<dyn ChatDriver>,
     pub target: Option<LivenessTarget>,
     pub reply: ReplyTarget,
@@ -499,7 +498,6 @@ impl ProgressPolicy {
         let (terminal_tx, terminal_rx) = oneshot::channel();
         let cancellation = inputs.cancellation.clone();
         let adapter = Arc::new(ProgressAdapter::new(
-            inputs.tracking.clone(),
             inputs.transport.clone(),
             CallLines {
                 driver: Arc::clone(&inputs.driver),
@@ -1058,7 +1056,6 @@ enum Reaction {
     reason = "the existing renderer independently tracks each native surface's attempted writes"
 )]
 struct Live {
-    tracking: crate::message_status::Tracking,
     cancellation: SessionCancellation,
     driver: Arc<dyn ChatDriver>,
     target: Option<LivenessTarget>,
@@ -1115,7 +1112,6 @@ impl Live {
         now: Instant,
     ) -> Self {
         Self {
-            tracking: inputs.tracking,
             cancellation: inputs.cancellation,
             driver: inputs.driver,
             target: inputs.target,
@@ -1795,15 +1791,11 @@ impl Live {
             | Terminal::Silent) => self.visibility.final_delivery(terminal),
         };
         match &terminal {
-            Terminal::Silent => {}
+            Terminal::Silent | Terminal::Failed(_) | Terminal::Stopped(_) => {}
             Terminal::Answered(_) | Terminal::Question(_) => {
                 if let Some(plan) = &mut self.plan {
                     plan.answered();
                 }
-                self.tracking.set(crate::message_status::Stage::Answering);
-            }
-            Terminal::Failed(_) | Terminal::Stopped(_) => {
-                self.tracking.set(crate::message_status::Stage::Answering);
             }
         }
         self.coordination.seal();

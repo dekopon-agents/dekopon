@@ -56,7 +56,6 @@ pub(super) struct CallLines {
 }
 
 pub(crate) struct ProgressAdapter {
-    tracking: crate::message_status::Tracking,
     transport: String,
     calls: CallLines,
     events: Sender<QueuedEvent, Refuse>,
@@ -70,7 +69,6 @@ pub(crate) struct ProgressAdapter {
 
 impl ProgressAdapter {
     pub(super) fn new(
-        tracking: crate::message_status::Tracking,
         transport: String,
         calls: CallLines,
         events: Sender<QueuedEvent, Refuse>,
@@ -78,7 +76,6 @@ impl ProgressAdapter {
         counters: Arc<ProgressCounters>,
     ) -> Self {
         Self {
-            tracking,
             transport,
             calls,
             events,
@@ -205,7 +202,6 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn emit(&self, mut event: ProgressEvent) {
-        self.tracking.progress(&event);
         if let Some(call) = CallLine::of(&event) {
             let CallLines {
                 driver,

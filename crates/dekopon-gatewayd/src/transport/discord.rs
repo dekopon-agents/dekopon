@@ -2836,7 +2836,6 @@ mod unit_tests {
             ..LivenessSettings::default()
         };
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
-            tracking: Default::default(),
             driver,
             target: Some(target()),
             reply: ReplyTarget::Discord {

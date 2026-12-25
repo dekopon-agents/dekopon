@@ -190,7 +190,6 @@ fn begin(
 ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
     let liveness = Arc::clone(&fixture_liveness()[&ConversationKind::DirectMessage]);
     let (policy, sink) = ProgressPolicy::start(ProgressInputs {
-        tracking: Default::default(),
         driver: Arc::clone(driver),
         target: Some(target(channel)),
         reply: ReplyTarget::Slack {

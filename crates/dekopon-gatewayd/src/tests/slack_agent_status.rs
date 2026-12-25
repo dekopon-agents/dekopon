@@ -222,7 +222,6 @@ async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
             LivenessConfig::default(),
         );
         let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
-            tracking: Default::default(),
             driver: transport.driver(),
             target: Some(LivenessTarget::Slack {
                 channel_id: "C1".into(),
@@ -336,7 +335,6 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             ..ResolvedLiveness::default()
         });
         let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
-            tracking: Default::default(),
             driver: transport.driver(),
             target: message.liveness,
             reply: message.reply,

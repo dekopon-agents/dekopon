@@ -218,7 +218,6 @@ impl ServingGeneration {
 pub(crate) struct CurrentGeneration(
     Arc<ArcSwap<ServingGeneration>>,
     Arc<std::sync::OnceLock<Option<Arc<follow::FollowTable>>>>,
-    Arc<crate::message_status::History>,
 );
 
 impl CurrentGeneration {
@@ -235,12 +234,7 @@ impl CurrentGeneration {
                 _digest: String::new(),
             })),
             Arc::default(),
-            Arc::default(),
         )
-    }
-
-    pub(crate) fn messages(&self) -> &Arc<crate::message_status::History> {
-        &self.2
     }
 
     #[cfg(test)]
@@ -566,11 +560,7 @@ impl Gateway {
     }
 
     pub(crate) fn proxy_router(&self) -> axum::Router {
-        ModelProxy::router_current(CurrentGeneration(
-            Arc::clone(&self.active),
-            Arc::default(),
-            Arc::default(),
-        ))
+        ModelProxy::router_current(CurrentGeneration(Arc::clone(&self.active), Arc::default()))
     }
 
     #[cfg(test)]
@@ -1820,7 +1810,6 @@ fn reload_reason(problem: &GatewaydError) -> &'static str {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
-        | GatewaydError::MessageStatus(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Problems { .. } => "preparation",
@@ -1887,7 +1876,6 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
-        | GatewaydError::MessageStatus(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Problems { .. } => error_chain(problem),
@@ -1930,7 +1918,6 @@ fn reload_entries(problem: &GatewaydError) -> Vec<(&'static str, String)> {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
-        | GatewaydError::MessageStatus(_)
         | GatewaydError::WakeQueryTask(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Probe(_)
@@ -2235,11 +2222,7 @@ mod snapshot_tests {
         let serving = tokio::spawn(async move {
             axum::serve(
                 listener,
-                ModelProxy::router_current(CurrentGeneration(
-                    routed,
-                    Arc::default(),
-                    Arc::default(),
-                )),
+                ModelProxy::router_current(CurrentGeneration(routed, Arc::default())),
             )
             .await
             .unwrap()
