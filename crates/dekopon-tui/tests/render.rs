@@ -75,9 +75,7 @@ fn the_status_line_shows_the_subject() {
 
 #[test]
 fn header_identifies_synthetic_session_without_claiming_real_scope() {
-    let mut app = console(vec![agent("reviewer", "fixture")]);
-    app.scope_label = "console-smoke".into();
-    let drawn = frame(&app);
+    let drawn = frame(&console(vec![agent("reviewer", "fixture")]));
     assert!(drawn.contains("session: console-smoke"), "{drawn}");
     assert!(!drawn.contains("REQUESTED scope"), "{drawn}");
 }

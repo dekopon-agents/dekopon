@@ -997,16 +997,7 @@ where
         memory_tools,
         native_asset_bytes,
     } = extensions;
-    let mut script = script_tool(
-        &runtime.command_words(),
-        &runtime.command_word_help(),
-        &runtime.builtin_help(),
-    );
-    if runtime.fs_put_available() {
-        script
-            .description
-            .insert_str(SCRIPT_TOOL_DESCRIPTION.len(), KEEP_FILE_DESCRIPTION);
-    }
+    let mut script = bash_tool(runtime);
     if progress_notes {
         script.description.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
     }
@@ -2002,6 +1993,20 @@ impl<'a> Rejections<'a> {
         }
         if answered { Ok(()) } else { Err(*error) }
     }
+}
+
+#[must_use]
+pub fn bash_tool<R: ScriptRuntime + ?Sized>(runtime: &R) -> ModelTool {
+    let mut tool = script_tool(
+        &runtime.command_words(),
+        &runtime.command_word_help(),
+        &runtime.builtin_help(),
+    );
+    if runtime.fs_put_available() {
+        tool.description
+            .insert_str(SCRIPT_TOOL_DESCRIPTION.len(), KEEP_FILE_DESCRIPTION);
+    }
+    tool
 }
 
 fn script_tool(

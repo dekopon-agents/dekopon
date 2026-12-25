@@ -558,9 +558,11 @@ configCheck:
 # Console
 # ---------------------------------------------------------------------------------------------
 # An idle dekopon-console container for `kubectl exec -it deploy/<release> -c console --
-# dekopon-console`. UID 65535 reaches only the broker socket, through the IPC group, and holds no
-# model or provider credential. The broker must map UID 65535 with an attestor grant covering
-# `subject`, and Cedar decides what that `via` may do. Needs gateway.enabled for the catalog.
+# dekopon-console`, and for one whole script, `kubectl exec -i deploy/<release> -c console --
+# dekopon-console run --agent <agent> - < script.sh`. UID 65535 reaches only the broker socket,
+# through the IPC group, and holds no model or provider credential. The broker must map UID 65535
+# with an attestor grant covering `subject`, and Cedar decides what that `via` may do. Needs
+# gateway.enabled for the catalog.
 console:
   enabled: false
   image:

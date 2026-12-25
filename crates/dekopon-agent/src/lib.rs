@@ -151,6 +151,17 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     fn command_word_help(&self) -> BTreeMap<String, String> {
         self.invoker.command_word_help()
     }
+
+    fn builtin_help(&self) -> BTreeMap<&'static str, String> {
+        dekopon_shell::builtin_pages()
+            .filter(|page| {
+                page.offered_for
+                    .iter()
+                    .any(|capability| self.invoker.is_granted(capability))
+            })
+            .map(|page| (page.name, page.text))
+            .collect()
+    }
 }
 
 #[must_use]

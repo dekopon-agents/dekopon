@@ -23,7 +23,7 @@ use crate::{
     report::ErrorReport,
     session::{
         AgentSession, ConsoleOptions, LegHandle, SessionError, StopFlag, open_agent_with_assets,
-        session_channel,
+        session_channel, smoke_claim,
     },
     ui,
 };
@@ -78,9 +78,9 @@ fn restore() {
     }
 }
 
-pub(crate) struct RunningTurn {
-    pub(crate) events: UnboundedReceiver<ShellEntry>,
-    pub(crate) handle: tokio::task::JoinHandle<Result<(), SessionError>>,
+struct RunningTurn {
+    events: UnboundedReceiver<ShellEntry>,
+    handle: tokio::task::JoinHandle<Result<(), SessionError>>,
 }
 
 pub async fn run(
@@ -203,7 +203,7 @@ async fn finish_turn(app: &mut App, running: &mut Option<RunningTurn>, stop: &St
     settle_turn(app, joined, stop);
 }
 
-pub(crate) fn settle_turn(
+fn settle_turn(
     app: &mut App,
     joined: Result<Result<(), SessionError>, tokio::task::JoinError>,
     stop: &StopFlag,
@@ -382,7 +382,7 @@ fn clear_agent_context(app: &mut App) {
     app.mode = Mode::Browsing;
 }
 
-pub(crate) async fn dispatch(
+async fn dispatch(
     app: &mut App,
     action: Action,
     client: &BrokerClient,
@@ -467,22 +467,16 @@ async fn dispatch_in_context(
                 )));
                 return;
             }
-            options.scope = options.smoke_conversation.then(crate::session::smoke_claim);
             // A hop (including a refused hop) must never leave
             // the prior agent usable under the newly selected subject.
             clear_agent_context(app);
             app.subject = options.subject.to_string();
-            app.scope_label = options
-                .scope
-                .as_ref()
-                .map(|s| serde_json::to_string(s).expect("typed scope serializes"))
-                .unwrap_or_else(|| "subject-only".into());
             let assets = Arc::new(crate::session::assets::ConsoleAssets::default());
             match open_agent_with_assets(
                 client.clone(),
                 options.subject.clone(),
                 agent.clone(),
-                options.scope.clone(),
+                Some(smoke_claim()),
                 Arc::clone(&assets),
             )
             .await
@@ -551,7 +545,7 @@ async fn dispatch_in_context(
                 client.clone(),
                 options.subject.clone(),
                 agent,
-                options.scope.clone(),
+                Some(smoke_claim()),
                 assets,
             )
             .await
@@ -656,8 +650,4 @@ fn empty_surface(app: &App, operation: &str) -> ErrorReport {
 pub enum ConsoleExit {
     #[error("the terminal could not be driven")]
     Terminal(#[source] io::Error),
-    #[error("structured console: {0}")]
-    Structured(String),
-    #[error(transparent)]
-    Session(SessionError),
 }

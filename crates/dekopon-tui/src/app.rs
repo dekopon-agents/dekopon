@@ -1,7 +1,10 @@
 use dekopon_core::AgentId;
 use dekopon_protocol::Agent;
 
-use crate::{report::ErrorReport, session::AgentSession};
+use crate::{
+    report::ErrorReport,
+    session::{AgentSession, CONSOLE_CONVERSATION},
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Pane {
@@ -99,7 +102,6 @@ pub struct App {
     pub socket_path: String,
     pub subject: String,
     pub profile: Option<String>,
-    pub scope_label: String,
     pub broker_trace: Option<String>,
     pub assets: Option<std::sync::Arc<crate::session::assets::ConsoleAssets>>,
     pub last_error: Option<ErrorReport>,
@@ -125,7 +127,6 @@ impl App {
             socket_path,
             subject,
             profile: None,
-            scope_label: "subject-only".into(),
             broker_trace: None,
             assets: None,
             last_error: None,
@@ -147,7 +148,7 @@ impl App {
             .with("subject", self.subject.clone())
             .with("agent", agent)
             .with("profile", self.profile.as_deref().unwrap_or("subject-only"))
-            .with("scope", self.scope_label.clone())
+            .with("scope", CONSOLE_CONVERSATION)
             .with("broker socket", self.socket_path.clone());
         if let Some(trace) = &self.broker_trace {
             report = report.with("broker trace", trace.clone());

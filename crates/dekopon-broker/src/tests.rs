@@ -177,6 +177,7 @@ fn console_scope_refusal_audits_a_token_and_sends_only_the_wire_sentence() {
     assert_eq!(refusal.reason, "console-real-scope-denied");
     assert_eq!(refusal.wire, super::CONSOLE_REAL_SCOPE_REFUSAL);
     assert!(refusal.wire.starts_with("dekopon sandbox:"));
+    assert!(refusal.wire.contains("use `dekopon-console run`"));
 }
 
 #[test]

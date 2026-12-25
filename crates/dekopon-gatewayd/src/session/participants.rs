@@ -207,14 +207,7 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<I> {
         self.asker.command_word_help()
     }
     fn builtin_help(&self) -> BTreeMap<&'static str, String> {
-        dekopon_shell::builtin_pages()
-            .filter(|page| {
-                page.offered_for
-                    .iter()
-                    .any(|capability| self.asker.invoker.is_granted(capability))
-            })
-            .map(|page| (page.name, page.text))
-            .collect()
+        self.asker.builtin_help()
     }
 }
 
