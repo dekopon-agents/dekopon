@@ -1025,6 +1025,18 @@ mod tests {
     }
 
     #[test]
+    fn output_without_a_style_is_cut_at_its_limit_and_opens_no_copy() {
+        let limits = Limits::default();
+        let mut buffer = OutputBuffer::new(&limits);
+        buffer.push_fragment(&"x".repeat(limits.max_output_bytes + 1));
+        buffer.finish();
+
+        assert!(buffer.is_truncated());
+        let whole = buffer.take_whole().expect("cut");
+        assert!(whole.copy().is_none());
+    }
+
+    #[test]
     fn output_within_the_spool_size_passes_through_whatever_its_line_count() {
         let printed = "x\n".repeat(2_048);
         let mut buffer = spooling();

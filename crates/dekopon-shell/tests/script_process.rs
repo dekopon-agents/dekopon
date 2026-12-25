@@ -570,16 +570,28 @@ fn two_checks_in_one_trace_never_share_a_pipeline_number() {
 fn a_check_ends_when_its_gateway_dies() {
     const GATEWAY: &str = "TEST_IS_THE_GATEWAY";
     if std::env::var_os(GATEWAY).is_some() {
-        check("jq -n 'def f: f; f' | hold");
+        let provider = Provider::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let script = "jq -n '1, (def f: f; f)' | while read -r one; do progress $one; done";
+                check_with(script, Limits::default(), &provider)
+            });
+            within(|| !provider.notes.lock().is_empty());
+            std::io::stderr().write_all(b"jq is running\n").unwrap();
+        });
         return;
     }
     let mut gateway = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "a_check_ends_when_its_gateway_dies"])
         .env(GATEWAY, "1")
         .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    within(|| !processes(0, gateway.id()).is_empty());
+    let mut said = [0; b"jq is running\n".len()];
+    let mut stderr = gateway.stderr.take().unwrap();
+    stderr.read_exact(&mut said).unwrap();
+    assert_eq!(&said, b"jq is running\n");
     let process = processes(0, gateway.id())[0];
     within(|| processes(1, process) == [process]);
     gateway.kill().unwrap();

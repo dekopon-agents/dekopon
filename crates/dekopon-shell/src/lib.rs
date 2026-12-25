@@ -647,7 +647,11 @@ impl Interpreter {
         run: ProbeRun<'_>,
         invoker: &dyn CapabilityInvoker,
     ) -> ScriptOutcome {
-        let limits = self.limits;
+        // A check is refused for its bytes only, so a cut by lines in its error output would go unsaid.
+        let limits = Limits {
+            max_output_lines: self.limits.max_output_bytes,
+            ..self.limits
+        };
         let (prev, mut tree) = match run {
             ProbeRun::Initial(parent) => (None, parent.clone().with_timeout(limits.timeout)),
             ProbeRun::Tick(prev) => (
