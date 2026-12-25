@@ -292,6 +292,7 @@ pub(super) enum Authorized {
     },
     Preview(InboundMessage, Subject),
     Speech(InboundMessage),
+    Untagged(Box<overheard::Line>),
     Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Mail,
 }
@@ -490,7 +491,7 @@ async fn authorize(
             let candidate = mailbox
                 .line
                 .iter()
-                .zip(turn.selections(&mailbox.line))
+                .zip(turn.selections(&mailbox.line, tokio::time::Instant::now()))
                 .find(|(_, choice)| *choice == Selection::Ask);
             let Some((entry, _)) = candidate else {
                 break mailbox.take(&inputs.cancellation, mode);
@@ -562,6 +563,10 @@ async fn authorize(
             }
             Queued::Speech(message) => {
                 messages.push(Authorized::Speech(message));
+                continue;
+            }
+            Queued::Untagged(line) => {
+                messages.push(Authorized::Untagged(line));
                 continue;
             }
             Queued::Enrichment(late, by) => {

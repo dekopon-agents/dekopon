@@ -539,12 +539,9 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         panic!("group invitation is active");
     };
     second.message_id = MessageId::Follow(second_id.into(), invitation);
-    let stranger = room_message(
-        "u3",
-        "1700000000.000004",
-        "1700000000.000004",
-        "UNMAPPED-TEXT",
-    );
+    let stranger_id = "1700000000.000004";
+    let mut stranger = room_message("u3", stranger_id, stranger_id, "UNMAPPED-TEXT");
+    stranger.message_id = MessageId::Follow(stranger_id.into(), invitation);
     let third = room_message(
         "u4",
         "1700000000.000006",
@@ -1292,7 +1289,7 @@ async fn a_followed_group_keeps_a_job_notice_before_authored_steers_without_forw
     clippy::too_many_lines,
     reason = "one replay observes the broker, Slack targets and journal"
 )]
-async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_turn() {
+async fn waiting_room_lines_share_one_turn_after_a_long_tool_wait_and_a_failed_turn() {
     let directory = temporary();
     let journal = temporary();
     let hold = Arc::new(HeldRun::default());
@@ -1304,7 +1301,6 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
             upper_proposal("after-objection"),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-            mapped("alice", "cli-probe.upper"),
             mapped("alice", "cli-probe.upper"),
             mapped("bob", "cli-probe.reverse"),
             mapped("alice", "cli-probe.upper"),
@@ -1327,10 +1323,8 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
                 "reading the synthetic response body failed",
             ),
         )),
-        Ok(answer("Objection noted.")),
-        Ok(answer("Suggestion withdrawn.")),
-        Ok(answer("Here is what ran.")),
         Ok(answer("The explicit request gets its own answer.")),
+        Ok(answer("Here is what ran.")),
     ]);
     let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
     let (mut route, first) = followed_room(&mut runner, "Run the synthetic lookup.");
@@ -1393,19 +1387,17 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
         .unwrap();
 
     let replies = driver.0.lock();
-    assert_eq!(replies.len(), 5, "{replies:?}");
+    assert_eq!(replies.len(), 3, "{replies:?}");
     assert_eq!(replies[0].0, first.reply);
     assert!(
         replies[0]
             .1
             .contains("Anything I already did was not undone.")
     );
-    assert_eq!(models.requests(), 7);
+    assert_eq!(models.requests(), 5);
     for (index, (inbound, answer)) in [
-        (&objection, "Objection noted."),
-        (&correction, "Suggestion withdrawn."),
-        (&newest, "Here is what ran."),
         (&addressed, "The explicit request gets its own answer."),
+        (&newest, "Here is what ran."),
     ]
     .into_iter()
     .enumerate()
@@ -1429,7 +1421,7 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
         follow.ticket(&follow_key, SystemTime::now()).invitation(),
         Some(*invitation)
     );
-    let prompt = joined(&models.prompt(5));
+    let prompt = joined(&models.prompt(4));
     assert!(prompt.contains("LATER-TOOL-RESULT"), "{prompt}");
     assert!(
         prompt.contains("Messages can arrive during an earlier turn."),
@@ -1440,12 +1432,10 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
         "{prompt}"
     );
     assert!(
-        prompt.contains("[gateway: authenticated participant: alice]\nI object to that search.")
-    );
-    assert!(
         prompt.contains(
-            "[gateway: authenticated participant: alice]\nDisregard my earlier suggestion."
-        )
+            "[message from u1]\nI object to that search.\n[message from u1]\nDisregard my earlier suggestion."
+        ),
+        "{prompt}"
     );
 
     let mut claims = Vec::new();
@@ -1483,18 +1473,14 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
         claims,
         [
             first.subject.clone(),
-            objection.subject.clone(),
-            correction.subject.clone(),
+            addressed.subject.clone(),
             newest.subject.clone(),
-            addressed.subject.clone()
+            objection.subject.clone(),
         ]
     );
     let rows = room_rows(journal.path(), &route, &first);
-    assert_eq!(rows.len(), 5);
-    for ((header, _), inbound) in
-        rows.iter()
-            .zip([&first, &objection, &correction, &newest, &addressed])
-    {
+    assert_eq!(rows.len(), 3);
+    for ((header, _), inbound) in rows.iter().zip([&first, &addressed, &newest]) {
         assert_eq!(
             header["roomMessage"]["messageId"],
             json!(inbound.message_id.to_string())
@@ -1507,6 +1493,28 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
         json!({"Exit": 0})
     );
     assert_eq!(failed[5]["assistant"]["text"], replies[0].1);
+    let said: Vec<&str> = rows[2]
+        .1
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| {
+            item["user"]["text"]
+                .as_str()
+                .or_else(|| item["steer"]["text"].as_str())
+        })
+        .collect();
+    let [heard @ .., lead] = said.as_slice() else {
+        panic!("the turn's record keeps what it read");
+    };
+    assert_eq!(
+        heard,
+        [
+            "[gateway: authenticated participant: alice]\nI object to that search.",
+            "[gateway: authenticated participant: alice]\nDisregard my earlier suggestion.",
+        ]
+    );
+    assert!(lead.starts_with("[gateway: authenticated participant: bob]\nWhat actually ran?"));
     for (row, reply) in rows[1..].iter().zip(&replies[1..]) {
         assert_eq!(
             row.1.as_array().unwrap().last().unwrap()["assistant"]["text"],
@@ -1802,6 +1810,7 @@ async fn unanswered_room_messages_reset_the_pause_even_when_the_resumed_turn_is_
                     author: Subject::slack_user(TEAM, "u2").unwrap(),
                     message_id: id.into(),
                     native_root: id.into(),
+                    others: Vec::new(),
                 }),
             );
         }
@@ -4102,6 +4111,57 @@ async fn a_partial_move_copies_only_the_records_the_destination_shows_and_no_poo
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_partial_move_leaves_a_record_that_holds_a_post_the_destination_hides() {
+    let mut room = Lineage::new(
+        MemoryLevel::Channel,
+        vec![mapped("alice", "cli-probe.upper")],
+    )
+    .await;
+    let source = in_group(room_message("u1", S1, S1, ""), SOURCE);
+    let stem = room_stem(&room.route, &source, None);
+    for (id, others, text) in [
+        (S2, vec![S1], "HIDDEN-BEFORE"),
+        (S3, vec![S4, S1], "HIDDEN-AMONG"),
+        (S5, vec![S4], "ALL-SHOWN"),
+    ] {
+        append_captured_at(
+            room.runner.journal.as_ref().unwrap(),
+            &stem,
+            &[],
+            &captured(text, Some("noted")),
+            SystemTime::now() - Duration::from_secs(60),
+            Some(
+                serde_json::from_value(json!({
+                    "author": source.subject.name(), "messageId": id, "nativeRoot": id,
+                    "others": others
+                }))
+                .unwrap(),
+            ),
+        );
+    }
+    let (at, _) = marker_now().await;
+    let shown = vec![S2, S3, S4, S5];
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::Partial,
+        Some((SOURCE, shown.clone(), shown)),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    let prompt = room
+        .turn(
+            driver as Arc<dyn ChatDriver>,
+            in_group(room_message("u4", &next, &next, "after the move"), "groom"),
+        )
+        .await;
+
+    assert_eq!(
+        texts_in(&prompt, &["HIDDEN-BEFORE", "HIDDEN-AMONG", "ALL-SHOWN"]),
+        [false, false, true]
+    );
+    assert_eq!(room.ids("groom", None), [S5, next.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_moves_before_one_turn_are_each_carried_once_oldest_first() {
     let mut responses = (0..3)
         .map(|_| mapped("alice", "cli-probe.upper"))
@@ -5370,6 +5430,7 @@ fn legacy_room(
                         author: inbound.subject.name().clone(),
                         message_id: id.clone(),
                         native_root: id,
+                        others: Vec::new(),
                     }),
                     plan: None,
                     attachments: Default::default(),

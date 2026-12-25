@@ -263,12 +263,11 @@ async fn a_message_waiting_when_its_route_is_removed_never_runs() {
         )])),
     );
     let mut sessions = tokio::task::JoinSet::new();
-    let mut follow_pending = crate::follow::Debounce::default();
-    gateway.dispatch(&mut sessions, &mut follow_pending, message("first"));
+    gateway.dispatch(&mut sessions, message("first"));
     models.wait_until_entered().await;
     let mut waiting = message_from("drn:tel:number::999", "");
     waiting.assets = vec![pending("photo.png", "image/png", 12)];
-    gateway.dispatch(&mut sessions, &mut follow_pending, waiting);
+    gateway.dispatch(&mut sessions, waiting);
     generation.replace_routes_for_test(Arc::new(RoutingTable::default()));
     models.release();
     while let Some(result) = sessions.join_next().await {

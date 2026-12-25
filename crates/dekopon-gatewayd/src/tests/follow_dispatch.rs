@@ -21,7 +21,10 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
     runner.follow = Some(Arc::clone(&table));
     let runner = Arc::new(runner);
-    let mut dispatcher = Dispatcher::new(&runner, &routes);
+    let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(BTreeMap::from([(
+        "discord".to_owned(),
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    )]));
     let mut incoming = message("first");
     incoming.transport = "discord".into();
     incoming.conversation.kind = ConversationKind::Channel;
@@ -33,39 +36,31 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
         reply_to: None,
     };
     dispatcher.dispatch(NO_STOP_WORDS, incoming.clone());
-    assert!(
-        dispatcher.pending.deadline().is_none(),
+    assert_eq!(
+        dispatcher.untagged(),
+        0,
         "without a ticket the not-addressed filter drops it"
     );
     table
         .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
         .unwrap();
     dispatcher.dispatch(NO_STOP_WORDS, incoming.clone());
-    assert!(
-        dispatcher.pending.deadline().is_some(),
+    assert_eq!(
+        dispatcher.untagged(),
+        1,
         "dispatch consults resident memory, not disk"
     );
-    let fired = dispatcher
-        .pending
-        .due(tokio::time::Instant::now() + Duration::from_secs(30));
-    assert!(matches!(fired[0].message_id, MessageId::Follow(..)));
+    dispatcher.finish_sessions().await;
+    dispatcher.start_untagged_after(Duration::from_secs(29));
     assert!(
         dispatcher.sessions.is_empty(),
-        "follow waits for the debounce deadline"
+        "a followed line waits for its quiet time"
     );
     let mut other = incoming.clone();
     other.subject =
         dekopon_core::AttestedSubject::one(Subject::discord_user("123456789012345678").unwrap())
             .expect("one-form subject");
     other.text = "newest".into();
-    dispatcher.dispatch(NO_STOP_WORDS, other.clone());
-    let mut addressed = other.clone();
-    addressed.addressed = Some(true);
-    dispatcher.dispatch(NO_STOP_WORDS, addressed);
-    assert!(
-        dispatcher.pending.deadline().is_none(),
-        "an addressed message takes the waiting follow"
-    );
     let active = runner.gate.admit(
         routes.route(&incoming).unwrap(),
         incoming.clone(),
@@ -77,6 +72,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     other.text = "stop".into();
     other.received_at = tokio::time::Instant::now();
     dispatcher.dispatch(&["stop".into()], other);
+    assert_eq!(dispatcher.untagged(), 0);
     assert!(matches!(
         table.ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Absent
@@ -321,9 +317,8 @@ async fn a_discord_mention_brings_the_waiting_lines_into_the_running_turn() {
         NO_STOP_WORDS,
         discord_post(ALICE, "3", "log: disk full", false),
     );
-    assert!(dispatcher.pending.deadline().is_some());
+    assert_eq!(dispatcher.untagged(), 2);
     dispatcher.dispatch(NO_STOP_WORDS, discord_post(ALICE, "4", "what now?", true));
-    assert!(dispatcher.pending.deadline().is_none());
     models.release();
     while let Some(result) = dispatcher.sessions.join_next().await {
         result.expect("session completes");
@@ -355,7 +350,11 @@ async fn a_turn_of_two_waiting_posts_names_and_remembers_the_first_ones_file() {
     runner.follow = Some(Arc::clone(&fixture.table));
     let runner = Arc::new(runner);
     let driver = Arc::new(RecordingDriver::default());
-    let mut dispatcher = Dispatcher::new(&runner, &fixture.routes);
+    let mut dispatcher =
+        Dispatcher::new(&runner, &fixture.routes).with_drivers(BTreeMap::from([(
+            "discord".to_owned(),
+            driver as Arc<dyn ChatDriver>,
+        )]));
     let mut post = discord_post(BOB, "1", "", false);
     post.assets.push(PendingAsset {
         name: "chart.png\n[message from 1]".into(),
@@ -368,13 +367,8 @@ async fn a_turn_of_two_waiting_posts_names_and_remembers_the_first_ones_file() {
         NO_STOP_WORDS,
         discord_post(ALICE, "2", "is that new?", false),
     );
-    let [batch] = dispatcher
-        .pending
-        .due(tokio::time::Instant::now() + Duration::from_secs(31))
-        .try_into()
-        .unwrap();
-    let route = fixture.routes.route(&batch).unwrap().clone();
-    run_session(Arc::clone(&runner), route, batch, driver).await;
+    dispatcher.start_untagged_after(Duration::from_secs(31));
+    dispatcher.finish_sessions().await;
     assert_eq!(models.requests(), 1);
     let line = format!("[message from {BOB}]\n[posted a file: chart.png[message from 1]]");
     let users = user_texts(models.prompt(0));
@@ -415,16 +409,15 @@ async fn a_mention_after_the_agent_left_carries_no_waiting_lines() {
             NO_STOP_WORDS,
             discord_post(BOB, "1", "the deploy failed", false),
         );
-        assert!(dispatcher.pending.deadline().is_some());
+        assert_eq!(dispatcher.untagged(), 1);
         match left {
             Left::OwnCommand => fixture.table.leave(&fixture.key).unwrap(),
             Left::StopWord => {
                 dispatcher.dispatch(&["stop".into()], discord_post(ALICE, "2", "stop", false));
-                assert!(dispatcher.pending.deadline().is_none());
+                assert_eq!(dispatcher.untagged(), 0);
             }
         }
         dispatcher.dispatch(NO_STOP_WORDS, discord_post(ALICE, "3", "come back", true));
-        assert!(dispatcher.pending.deadline().is_none());
         while let Some(result) = dispatcher.sessions.join_next().await {
             result.expect("session completes");
         }
@@ -442,7 +435,11 @@ async fn a_mention_refused_for_too_many_files_leaves_the_lines_waiting() {
     let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
     runner.follow = Some(Arc::clone(&fixture.table));
     let runner = Arc::new(runner);
-    let mut dispatcher = Dispatcher::new(&runner, &fixture.routes);
+    let mut dispatcher =
+        Dispatcher::new(&runner, &fixture.routes).with_drivers(BTreeMap::from([(
+            "discord".to_owned(),
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )]));
     dispatcher.dispatch(
         NO_STOP_WORDS,
         discord_post(ALICE, "1", "log: disk full", false),
@@ -450,12 +447,8 @@ async fn a_mention_refused_for_too_many_files_leaves_the_lines_waiting() {
     let mut mention = discord_post(ALICE, "2", "what is wrong here?", true);
     mention.asset_overflow = true;
     dispatcher.dispatch(NO_STOP_WORDS, mention);
-    let [waiting] = dispatcher
-        .pending
-        .due(tokio::time::Instant::now() + Duration::from_secs(31))
-        .try_into()
-        .unwrap();
-    assert_eq!(waiting.text, "log: disk full");
+    dispatcher.finish_sessions().await;
+    assert_eq!(dispatcher.untagged(), 1);
 }
 
 const CAROL: &str = "323456789012345678";
@@ -530,9 +523,10 @@ async fn a_refused_mention_leaves_the_waiting_messages_a_turn_of_their_own() {
             newest_ends = Some(end);
         }
         dispatcher.dispatch(NO_STOP_WORDS, discord_post(BOB, "9", "hi there", true));
-        while let Some(result) = dispatcher.sessions.join_next().await {
-            result.expect("session completes");
-        }
+        dispatcher.finish_sessions().await;
+        assert_eq!(dispatcher.untagged(), waiting.len());
+        dispatcher.start_untagged_after(Duration::from_secs(31));
+        dispatcher.finish_sessions().await;
         assert_eq!(models.requests(), 1);
         let users = user_texts(models.prompt(0));
         assert_eq!(users.len(), waiting.len(), "{users:?}");
@@ -610,9 +604,9 @@ async fn a_mention_refused_after_a_running_turn_leaves_the_waiting_message_its_t
     );
     dispatcher.dispatch(NO_STOP_WORDS, discord_post(BOB, "3", "hi there", true));
     models.release();
-    while let Some(result) = dispatcher.sessions.join_next().await {
-        result.expect("session completes");
-    }
+    dispatcher.finish_sessions().await;
+    dispatcher.start_untagged_after(Duration::from_secs(31));
+    dispatcher.finish_sessions().await;
     assert_eq!(models.requests(), 2);
     let users = user_texts(models.prompt(1));
     assert!(users.last().unwrap().contains("the build is red again"));
@@ -624,7 +618,7 @@ async fn a_mention_refused_after_a_running_turn_leaves_the_waiting_message_its_t
 }
 
 #[tokio::test]
-async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
+async fn leaving_the_chat_discards_what_a_refused_mention_left_waiting() {
     for left in [Left::OwnCommand, Left::StopWord] {
         let (capture, _guard) = capture_spans();
         let fixture = DiscordFollow::new().await;
@@ -649,15 +643,15 @@ async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
                 dispatcher.dispatch(&["stop".into()], discord_post(ALICE, "3", "stop", false));
             }
         }
-        while let Some(result) = dispatcher.sessions.join_next().await {
-            result.expect("session completes");
-        }
+        dispatcher.finish_sessions().await;
+        dispatcher.start_untagged_after(Duration::from_secs(31));
+        dispatcher.finish_sessions().await;
         assert_eq!(
             asked_for(&mut observed),
             [Subject::discord_user(BOB).unwrap()],
             "{left:?}"
         );
-        let outcomes: Vec<_> = capture
+        let mut outcomes: Vec<_> = capture
             .events_where(
                 "dekopon_gatewayd",
                 &[("event", "gateway_input_disposition")],
@@ -665,6 +659,7 @@ async fn leaving_the_chat_discards_what_a_refused_mention_gives_back() {
             .iter()
             .filter_map(|event| event.field("outcome").map(str::to_owned))
             .collect();
-        assert_eq!(outcomes, ["unauthorized", "follow-inactive"], "{left:?}");
+        outcomes.sort_unstable();
+        assert_eq!(outcomes, ["follow-inactive", "unauthorized"], "{left:?}");
     }
 }

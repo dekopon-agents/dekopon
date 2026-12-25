@@ -285,8 +285,6 @@ impl SlackTransport {
                 receive_span: received.clone(),
                 received_at: Instant::now(),
                 arrival: observed.and_then(|first| arrival(event_ts, first.received_at)),
-                earlier: Vec::new(),
-                waiting: None,
                 tracking: Default::default(),
             })));
         Ok(())

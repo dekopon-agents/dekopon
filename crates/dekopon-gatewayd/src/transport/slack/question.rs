@@ -559,8 +559,6 @@ impl SlackReplier {
             receive_span: press.received,
             received_at: tokio::time::Instant::now(),
             arrival: press.arrival,
-            earlier: Vec::new(),
-            waiting: None,
             tracking: Default::default(),
         };
         Some(Resolution {
