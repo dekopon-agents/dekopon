@@ -145,6 +145,7 @@ mod message_traces;
 mod model_binding;
 mod model_probe;
 mod model_tools;
+mod other_mentions;
 mod partial_delivery_logs;
 mod participants;
 mod photo_burst;

@@ -139,6 +139,7 @@ struct DiscordMessage {
     assets: Vec<PendingAsset>,
     asset_overflow: bool,
     addressed: bool,
+    mentions_only_others: bool,
     received: Span,
     arrival: Option<Arrival>,
 }
@@ -666,13 +667,15 @@ impl DiscordTransport {
             }
             (None, _) | (Some(_), None) => bound_inbound(content),
         };
+        let mentions = message["mentions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let addressed = direct
             || role_mention.is_some()
-            || message["mentions"].as_array().is_some_and(|mentions| {
-                mentions
-                    .iter()
-                    .any(|mention| mention["id"].as_str() == self.identity.user_id.as_deref())
-            });
+            || mentions
+                .iter()
+                .any(|mention| mention["id"].as_str() == self.identity.user_id.as_deref());
         let incoming = DiscordMessage {
             user_id: user_id.to_owned(),
             channel_id: channel_id.to_owned(),
@@ -683,6 +686,7 @@ impl DiscordTransport {
                 .as_array()
                 .is_some_and(|files| files.len() > MAX_ATTACHMENTS),
             addressed,
+            mentions_only_others: !addressed && !mentions.is_empty(),
             received: received.clone(),
             arrival: arrival(message_id, received_at),
         };
@@ -791,6 +795,7 @@ impl DiscordTransport {
             assets,
             asset_overflow,
             addressed,
+            mentions_only_others,
             received,
             arrival,
         } = message;
@@ -815,6 +820,7 @@ impl DiscordTransport {
             text,
             assets,
             addressed: Some(addressed),
+            mentions_only_others,
             thread_continuation: None,
             reply: ReplyTarget::Discord {
                 channel_id: channel_id.clone(),

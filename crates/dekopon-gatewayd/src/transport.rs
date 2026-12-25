@@ -61,6 +61,7 @@ pub(crate) struct InboundMessage {
     pub asset_overflow: bool,
     pub input_refusal: Option<InputRefusal>,
     pub addressed: Option<bool>,
+    pub mentions_only_others: bool,
     pub thread_continuation: Option<ThreadContinuation>,
     pub reply: ReplyTarget,
     pub liveness: Option<LivenessTarget>,

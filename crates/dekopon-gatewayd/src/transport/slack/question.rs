@@ -541,6 +541,7 @@ impl SlackReplier {
             asset_overflow: false,
             input_refusal: None,
             addressed: Some(true),
+            mentions_only_others: false,
             thread_continuation: None,
             liveness: Some(LivenessTarget::Slack {
                 channel_id: press.channel.clone(),
