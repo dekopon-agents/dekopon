@@ -1,6 +1,9 @@
 use super::*;
 use crate::transport::LivenessTarget;
-use dekopon_agent::{prompt::ScriptRuntime, wake::WakeRegistrar};
+use dekopon_agent::{
+    prompt::{ScriptRuntime, turn_builtin_help},
+    wake::WakeRegistrar,
+};
 use dekopon_broker_protocol::WorkSink;
 use dekopon_concurrency::{Backpressure, Sender};
 use tokio::sync::oneshot;
@@ -207,7 +210,7 @@ impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<I> {
         self.asker.command_word_help()
     }
     fn builtin_help(&self) -> BTreeMap<&'static str, String> {
-        self.asker.builtin_help()
+        turn_builtin_help(&self.asker.invoker)
     }
 }
 

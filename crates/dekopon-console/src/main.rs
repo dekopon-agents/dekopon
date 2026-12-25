@@ -166,7 +166,8 @@ shortening of long output. Its stdout and stderr arrive together on stdout, as t
 No model is called. Effects are real: a command that posts or writes does so.
 
 Every run by the same subject as the same agent stands in one conversation of the console's own, so
-a file kept with `fs put` is there for the next run, until the broker restarts.
+a file kept with `fs put` is there for the next run, until the broker restarts or reclaims storage
+that has sat idle.
 
 Exit codes: the script's own, 124 when it is stopped after 30 seconds. With `error:` on stderr and
 nothing on stdout, 1 is the console's: no broker, unknown agent, refused session. 2 with a usage

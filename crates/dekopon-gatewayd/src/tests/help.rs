@@ -145,9 +145,6 @@ async fn the_first_request_bounds_each_grants_page_and_a_typed_help_prints_it_wh
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_sends_the_consoles_tool_text_and_adds_only_status_words() {
-    use dekopon_agent::{BrokerLeg, ShellRuntime, prompt::bash_tool};
-    use dekopon_broker_protocol::ChatTransportKind;
-
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let component = root.join("fs.wasm");
@@ -169,25 +166,15 @@ async fn a_turn_sends_the_consoles_tool_text_and_adds_only_status_words() {
     let runner = runner(broker.clone(), Arc::clone(&models), 1);
     let route = participants::shared_route();
     let speaker = participants::speaker(9, "Check files");
-    let mut claim = crate::children::tests::claim(
-        route.agent.as_str(),
-        ChatTransportKind::Local,
-        crate::children::tests::direct("console-smoke"),
-        None,
+    let options = dekopon_tui::ConsoleOptions::new(
+        speaker.subject.name().clone(),
+        dekopon_test_support::shell_threads(),
     );
-    claim.subjects = speaker.subject.clone();
-    claim.scope.as_mut().unwrap().transport = "console-smoke".parse().unwrap();
+    let agent = route.agent.clone();
     run_settled(runner, route, speaker, Arc::new(RecordingDriver::default())).await;
-    let leg = BrokerLeg::connect(broker.leg_client().unwrap(), Some(claim))
+    let console = dekopon_tui::script::tool_text(broker.leg_client().unwrap(), &options, agent)
         .await
         .unwrap();
-    let console = bash_tool(&ShellRuntime {
-        invoker: leg,
-        limits: dekopon_process::Limits::default(),
-        calls: dekopon_process::CallBudget::new(1),
-        threads: dekopon_test_support::shell_threads(),
-    })
-    .description;
     stop.send(()).unwrap();
     task.await.unwrap();
 

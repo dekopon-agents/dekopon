@@ -1,6 +1,6 @@
 use dekopon_agent::{
     BrokerLeg, BrokerLegError, ShellRuntime,
-    prompt::{ScriptRuntime as _, bash_tool},
+    prompt::{ScriptRuntime as _, bash_tool, turn_builtin_help},
 };
 use dekopon_broker_protocol::{BrokerClient, ClientError, ERROR_UNAUTHENTICATED};
 use dekopon_concurrency::offload;
@@ -46,7 +46,7 @@ pub async fn tool_text(
     agent: AgentId,
 ) -> Result<String, SessionError> {
     let shell = open_shell(client, options, agent).await?;
-    Ok(bash_tool(&shell).description)
+    Ok(bash_tool(&shell, &turn_builtin_help(&shell.invoker)).description)
 }
 
 fn print(shell: &ShellRuntime<BrokerLeg>, script: &str) -> Printed {
