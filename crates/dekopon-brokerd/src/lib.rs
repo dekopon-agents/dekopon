@@ -52,7 +52,7 @@ use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
 use dekopon_broker_protocol::{Generation, GenerationOutcome, gateway_control::ConfigFile};
 use dekopon_capability::EffectKind;
 use dekopon_concurrency::offload;
-use dekopon_core::{AgentId, PrincipalId, SecretDrn, bounded_problems, error_chain};
+use dekopon_core::{AgentId, PrincipalId, PrincipalKind, SecretDrn, bounded_problems, error_chain};
 use thiserror::Error;
 
 pub use config::{
@@ -602,6 +602,7 @@ impl Coordination {
         Generation {
             digest: state.active.digest.clone(),
             files: state.active_files.to_vec(),
+            people: state.active.ready.people.clone(),
             outcome: GenerationOutcome::Active,
         }
     }
@@ -1570,6 +1571,7 @@ struct Runtime {
 type GithubLogins = BTreeMap<PrincipalId, dekopon_core::github::GithubLogin>;
 
 struct Ready {
+    people: BTreeSet<PrincipalId>,
     github_logins: GithubLogins,
     identity_digest: String,
     broker: Arc<Broker>,
@@ -1882,6 +1884,23 @@ async fn prepare(
             },
         );
     }
+    // A principal's subjects are all of one kind, or the configuration is refused.
+    let people = config
+        .principals
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .subjects
+                .first()
+                .is_some_and(|subject| match subject.principal_kind() {
+                    PrincipalKind::Person => true,
+                    PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
+                        false
+                    }
+                })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     let github_logins = config
         .principals
         .into_iter()
@@ -1894,6 +1913,7 @@ async fn prepare(
         Some(broker.credential_access())
     };
     Ok(Ready {
+        people,
         github_logins,
         identity_digest: identity_digest.expect("a ready policy has an identity world"),
         broker: Arc::new(broker),

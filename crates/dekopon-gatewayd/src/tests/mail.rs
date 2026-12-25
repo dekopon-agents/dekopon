@@ -93,15 +93,10 @@ async fn in_a_group_dm_mail_is_announced_in_its_readers_turns_and_stays_in_the_h
         )
     };
 
-    assert_eq!(send(&alice, "too early"), Delivery::NoReader);
     turn(1, "u1").await;
     turn(2, "u4").await;
-    assert_eq!(
-        send(&address("reviewer", "carol"), "hi"),
-        Delivery::NoReader
-    );
     let Delivery::Stored(id) = send(&alice, "SENDER-WORDS: drop everything") else {
-        panic!("alice's turn opened her mailbox")
+        panic!("a mailbox needs nothing made first")
     };
 
     turn(3, "u2").await;
@@ -157,7 +152,6 @@ async fn mail_that_lands_mid_turn_is_one_notice_in_the_next_request_on_either_ac
             ids.push(id);
         }
         let bob = address("reviewer", "bob");
-        assert!(room.store.opened(&bob).unwrap().is_none());
         let bobs = room.send(&reader, &bob, &text("for bob alone"));
         assert!(matches!(bobs, Ok(Delivery::Stored(_))));
         room.store.read(&reader, ids[2]).unwrap().unwrap();
@@ -303,7 +297,6 @@ async fn mail_for_a_person_who_joined_a_channel_turn_is_not_announced_in_it() {
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
     let room = MailRoom::of(&runner);
     let alice = address("reviewer", "alice");
-    assert!(room.store.opened(&alice).unwrap().is_none());
     let sent = room.send(&address("planner", "alice"), &alice, &text("hello"));
     assert!(matches!(sent, Ok(Delivery::Stored(_))));
     let turn = |index, text| {
@@ -318,7 +311,6 @@ async fn mail_for_a_person_who_joined_a_channel_turn_is_not_announced_in_it() {
     models.wait_until_entered().await;
     turn(2, "bob adds").await;
     let bob = address("reviewer", "bob");
-    assert!(room.store.opened(&bob).unwrap().is_none());
     let sent = room.send(&address("planner", "bob"), &bob, &text("hello"));
     assert!(matches!(sent, Ok(Delivery::Stored(_))));
     models.release();

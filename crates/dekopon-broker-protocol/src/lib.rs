@@ -8,7 +8,11 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-use std::{collections::BTreeMap, fmt, io, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    time::Duration,
+};
 
 #[cfg(unix)]
 use std::{
@@ -1319,6 +1323,7 @@ pub struct Generation {
     pub digest: String,
     pub outcome: GenerationOutcome,
     pub files: Vec<gateway_control::ConfigFile>,
+    pub people: BTreeSet<PrincipalId>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]

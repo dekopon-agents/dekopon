@@ -4168,9 +4168,9 @@ async fn session_turn(
     }
     // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
     let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
-    let mailbox = mail::TurnMail::of(runner, route, &leg);
     let mail = match route.mail_notices {
         MailNotices::Gateway => {
+            let mailbox = mail::TurnMail::of(runner, route, &leg);
             if let Some(mail) = &mailbox
                 && let Some(notice) = mail.opening(&runner.gate, &cancellation, message).await
             {
@@ -4179,13 +4179,7 @@ async fn session_turn(
             }
             mailbox
         }
-        MailNotices::Command => {
-            // `mail who` finds the agents that read mail by their mailboxes, whichever store keeps the mail.
-            if let Some(mailbox) = mailbox {
-                mailbox.open_mailbox().await;
-            }
-            None
-        }
+        MailNotices::Command => None,
     };
     let as_sent = (!shared_room || registered.inventory.is_empty())
         && journaled

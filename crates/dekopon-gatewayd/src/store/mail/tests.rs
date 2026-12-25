@@ -41,9 +41,6 @@ fn a_full_mailbox_drops_its_oldest_read_mail_or_refuses_and_other_mailboxes_have
     ] {
         let (planner, reviewer) = (address("planner", "alice"), address("reviewer", "alice"));
         let bobs = address("reviewer", "bob");
-        for reader in [&reviewer, &bobs] {
-            assert!(store.opened(reader).unwrap().is_none());
-        }
         let send = |to| store.put(&planner, to, &text("hello"));
         let ids: Vec<_> = (0..HELD).map(|_| id(send(&reviewer))).collect();
         assert_eq!(send(&reviewer), Ok(Delivery::Full));
@@ -84,7 +81,6 @@ fn mail_survives_the_step_from_the_schema_before_it_and_a_restart_and_an_older_g
             .unwrap();
         assert_eq!(kept.as_value()["progressDetail"], "off");
         let store = MailStore::at_boot(Some(&acquired.store)).unwrap();
-        assert!(store.opened(&reviewer).unwrap().is_none());
         let seen = id(store.put(&planner, &reviewer, &text("first")));
         let waiting = id(store.put(&planner, &reviewer, &text("second")));
         store.read(&reviewer, seen).unwrap().unwrap();
@@ -120,7 +116,6 @@ fn a_send_that_fails_halfway_keeps_the_mail_it_would_have_pushed_out_and_stops_t
     let oldest = {
         let mut acquired = durable(directory.path(), STEPS);
         let store = MailStore::at_boot(Some(&acquired.store)).unwrap();
-        assert!(store.opened(&reviewer).unwrap().is_none());
         let ids: Vec<_> = (0..HELD)
             .map(|_| id(store.put(&planner, &reviewer, &text("hello"))))
             .collect();

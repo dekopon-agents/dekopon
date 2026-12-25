@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::store::MailAddress;
 
-use super::{REQUEST_BYTES, UNSIGNED, stored};
+use super::{REQUEST_BYTES, UNSIGNED};
 use crate::control::{
     Control, inline_schema,
     subagents::{decode, plain, signed_body, usage},
@@ -53,7 +53,7 @@ struct Template {
 struct Reachable {
     /// The address, written the way a send names it.
     to: String,
-    /// What the agent is for, from its configuration; absent once it has left the configuration.
+    /// What the agent is for, from its configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     about: Option<String>,
 }
@@ -187,14 +187,8 @@ pub(in crate::control) async fn who(
         }
     };
     let from = MailAddress::from(scope);
-    let candidates = {
-        let state = Arc::clone(&state);
-        let from = from.clone();
-        match stored(move || state.mail.store.others(&from)).await {
-            Ok(candidates) => candidates,
-            Err(response) => return response,
-        }
-    };
+    let generation = state.generation.load();
+    let candidates = generation.other_mailboxes(&from);
     let (own, others) = candidates
         .split_at(candidates.partition_point(|candidate| candidate.principal == from.principal));
     let answer = async {
@@ -237,7 +231,6 @@ pub(in crate::control) async fn who(
         passed = passing.len(),
         "gateway.mail.who"
     );
-    let generation = state.generation.load();
     let reachable = passing
         .iter()
         .map(|to| Reachable {
@@ -275,7 +268,7 @@ pub(in crate::control) fn describe() -> serde_json::Value {
                 "401": {"description": UNSIGNED},
                 "403": plain("A request names another provider's capability"),
                 "404": plain("No live call for the assertion's invocation"),
-                "503": plain("The mailboxes, the broker or the verifier clock is unavailable")
+                "503": plain("The broker or the verifier clock is unavailable")
             }
         }
     })

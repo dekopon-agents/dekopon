@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
     pin::Pin,
@@ -1002,6 +1002,7 @@ async fn handle(
                 None => Generation {
                     digest: String::new(),
                     files: Vec::new(),
+                    people: BTreeSet::new(),
                     outcome: GenerationOutcome::Refused,
                 },
             }),

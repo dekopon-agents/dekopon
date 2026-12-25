@@ -13,7 +13,8 @@ use dekopon_broker_protocol::{
 };
 use dekopon_concurrency::offload;
 use dekopon_core::{
-    MAX_RENDERED_PROBLEMS, Subject, bounded_problems, error_chain, github::GithubBatch,
+    AgentId, MAX_RENDERED_PROBLEMS, PrincipalId, Subject, bounded_problems, error_chain,
+    github::GithubBatch,
 };
 use dekopon_model_proxy::{CurrentProxy, ModelProxy};
 use dekopon_model_token_governor::Metering;
@@ -32,6 +33,7 @@ use crate::{
     routes::RoutingTable,
     session::{self, CancelOutcome, MessageOutcome, SessionRunner},
     spawn_tick,
+    store::MailAddress,
     transport::{
         self, CancelRequest, ChatDriver, InboundMessage, MessageId, StopPlace, TransportEvent,
         TransportIdentity,
@@ -187,10 +189,36 @@ pub(crate) struct ServingGeneration {
     stop_words: Arc<Vec<String>>,
     proxy: Option<Arc<ModelProxy>>,
     pub(crate) config: ServingConfig,
+    people: Arc<BTreeSet<PrincipalId>>,
     _digest: String,
 }
 
 impl ServingGeneration {
+    pub(crate) fn has_mailbox(&self, address: &MailAddress) -> bool {
+        self.people.contains(&address.principal) && self.routed_agents().contains(&address.agent)
+    }
+
+    fn routed_agents(&self) -> BTreeSet<&AgentId> {
+        let routes = self.routes.routes().iter();
+        routes.map(|route| &route.agent).collect()
+    }
+
+    pub(crate) fn other_mailboxes(&self, than: &MailAddress) -> Vec<MailAddress> {
+        let agents = self.routed_agents();
+        let (own, others): (Vec<_>, Vec<_>) = self
+            .people
+            .iter()
+            .flat_map(|principal| {
+                agents.iter().map(|agent| MailAddress {
+                    agent: (*agent).clone(),
+                    principal: principal.clone(),
+                })
+            })
+            .filter(|address| address != than)
+            .partition(|address| address.principal == than.principal);
+        own.into_iter().chain(others).collect()
+    }
+
     pub(crate) fn serving(&self, calls: Option<&Arc<LiveCalls>>) -> session::Serving {
         session::Serving {
             digest: self._digest.clone(),
@@ -231,6 +259,7 @@ impl CurrentGeneration {
                 stop_words,
                 proxy: None,
                 config: ServingConfig::default(),
+                people: Arc::default(),
                 _digest: String::new(),
             })),
             Arc::default(),
@@ -245,7 +274,16 @@ impl CurrentGeneration {
             stop_words: Arc::clone(&current.stop_words),
             proxy: current.proxy.clone(),
             config: ServingConfig::default(),
+            people: Arc::clone(&current.people),
             _digest: String::new(),
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_people_for_test(&self, people: BTreeSet<PrincipalId>) {
+        self.0.store(Arc::new(ServingGeneration {
+            people: Arc::new(people),
+            ..(*self.load()).clone()
         }));
     }
 
@@ -513,6 +551,7 @@ impl Gateway {
                 digest: broker_digest,
                 outcome: GenerationOutcome::Active,
                 files: Vec::new(),
+                people: BTreeSet::new(),
             },
             ResidentModels {
                 credentials: Arc::new(session::ConfiguredModels::default()),
@@ -541,6 +580,7 @@ impl Gateway {
                 gateway: candidate.files,
                 broker: broker.files,
             },
+            people: Arc::new(broker.people),
             _digest: gateway_digest.clone(),
         }));
         candidate.config.emit_effective_indicators();
@@ -2053,6 +2093,7 @@ impl ReloadState {
             gateway: candidate.files,
             broker: broker.files,
         };
+        let people = Arc::new(broker.people);
         let repaired = self.unsettled.take().is_some();
         if digest == self.gateway_digest {
             let serving = self.active.load();
@@ -2087,6 +2128,7 @@ impl ReloadState {
             stop_words: Arc::new(candidate.config.stop_words.clone()),
             proxy,
             config,
+            people,
             _digest: digest.clone(),
         }));
         candidate.config.emit_effective_indicators();
@@ -2213,6 +2255,7 @@ mod snapshot_tests {
             stop_words: Arc::new(Vec::new()),
             proxy: Some(Arc::clone(&old_proxy)),
             config: ServingConfig::default(),
+            people: Arc::default(),
             _digest: "old".into(),
         }));
         let previous = active.load_full();
@@ -2243,6 +2286,7 @@ mod snapshot_tests {
             stop_words: Arc::clone(&previous.stop_words),
             proxy: Some(Arc::clone(&next)),
             config: ServingConfig::default(),
+            people: Arc::default(),
             _digest: "new".into(),
         }));
         assert_eq!(active.load()._digest, "new");
