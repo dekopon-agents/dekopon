@@ -40,10 +40,7 @@ pub enum FileHygieneError {
         path: PathBuf,
         observed: &'static str,
     },
-    #[error(
-        "{} has mode {mode:04o}; a {tier} file must clear {forbidden:03o}",
-        path.display()
-    )]
+    #[error("{} has mode {mode:04o}; {}", path.display(), wanted_mode(*tier, *forbidden))]
     InsecureMode {
         path: PathBuf,
         tier: FileTier,
@@ -82,6 +79,15 @@ pub enum FileHygieneError {
         #[source]
         source: std::io::Error,
     },
+}
+
+fn wanted_mode(tier: FileTier, forbidden: u32) -> String {
+    match tier {
+        FileTier::Private => "a private file needs mode 0600".to_owned(),
+        FileTier::NotWorldWritable => {
+            format!("a {tier} file must clear {forbidden:03o}")
+        }
+    }
 }
 
 impl FileHygieneError {
@@ -224,7 +230,19 @@ pub fn read_trusted_file(
     options
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = options.open(path).map_err(io_error)?;
+    let file = options
+        .open(path)
+        .map_err(|source| match fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.is_symlink()
+                    || source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                check_trusted_metadata(path, &metadata, expected_uid, tier)
+                    .err()
+                    .unwrap_or_else(|| io_error(source))
+            }
+            Ok(_) | Err(_) => io_error(source),
+        })?;
     let metadata = file.metadata().map_err(io_error)?;
     check_trusted_metadata(path, &metadata, expected_uid, tier)?;
     read_bounded(path, file, metadata.len(), max_bytes)
@@ -395,6 +413,29 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_permission_hides_names_its_owner_and_otherwise_keeps_the_errno() {
+        let hidden = fixture(0o000, b"contents");
+        let expected = hidden.uid.wrapping_add(1);
+        let error = read_trusted_file(&hidden.path, expected, FileTier::Private, 8)
+            .expect_err("another uid's file is refused");
+        assert!(
+            matches!(&error, FileHygieneError::WrongOwner { path, owner, expected: wanted }
+                if *path == hidden.path && *owner == hidden.uid && *wanted == expected),
+            "{error}"
+        );
+
+        if hidden.uid != 0 {
+            let error = read_trusted_file(&hidden.path, hidden.uid, FileTier::Private, 8)
+                .expect_err("mode 0000 opens for nobody but root");
+            assert!(
+                matches!(&error, FileHygieneError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::PermissionDenied),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn a_symlink_is_refused_without_being_followed() {
         let target = fixture(0o600, b"contents");
         let link = target.root.path().join("link");
@@ -403,8 +444,10 @@ mod tests {
         let error = read_trusted_file(&link, target.uid, FileTier::Private, 8)
             .expect_err("O_NOFOLLOW refuses the open");
 
-        assert_eq!(error.category(), "io");
-        assert_eq!(error.path(), link);
+        assert!(
+            matches!(&error, FileHygieneError::NotRegular { path, observed: "symbolic link" } if *path == link),
+            "{error}"
+        );
     }
 
     fn resolved_root() -> (TempDir, PathBuf) {

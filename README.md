@@ -67,6 +67,8 @@ Then this, refused because only `upper` is granted:
 {"subject": "drn:tel:number::15550000001", "text": "run `probe reverse --text hello` and quote what it prints"}
 ```
 
+Next, [give it a login](docs/authorization.md#give-one-agent-a-login).
+
 ## Install
 
 Kubernetes, preferred:

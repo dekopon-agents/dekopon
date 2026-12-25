@@ -550,7 +550,7 @@ mod tests {
         assert!(matches!(
             EnvFile::load(&link, uid).unwrap_err(),
             EnvFileError::File {
-                source: FileHygieneError::Io { .. }
+                source: FileHygieneError::NotRegular { .. }
             }
         ));
         let directory = path.with_file_name("directory.env");
