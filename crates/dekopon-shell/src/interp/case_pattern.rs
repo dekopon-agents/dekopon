@@ -46,19 +46,6 @@ pub(super) fn matches(
     subject: &str,
     budget: &Budget,
 ) -> Result<bool, CommandFailure> {
-    let bytes = pattern
-        .len()
-        .saturating_mul(
-            size_of::<PatternChar>() + size_of::<Option<usize>>() + size_of::<Token<'_>>(),
-        )
-        .saturating_add(size_of::<Option<usize>>())
-        .saturating_add(
-            subject
-                .len()
-                .saturating_mul(size_of::<char>() + 2 * size_of::<bool>()),
-        )
-        .saturating_add(2 * size_of::<bool>());
-    let _scratch = budget.charge_value_bytes(bytes as u64)?;
     let mut normalized = Vec::with_capacity(pattern.len());
     let mut input = pattern.iter().copied();
     let mut pending = None;

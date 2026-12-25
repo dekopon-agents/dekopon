@@ -61,9 +61,12 @@ pub(super) struct Request {
     pub(super) attached: Option<File>,
 }
 
-// JSON at most doubles text, but for control characters.
-fn most_bytes(max_value_bytes: u64) -> u64 {
-    max_value_bytes.saturating_mul(2).saturating_add(1 << 20)
+// The gateway reads a whole request into its own memory, which nothing else limits.
+const MOST_REQUEST_BYTES: u64 = 65 << 20;
+
+fn oversized(bytes: u64) -> Option<String> {
+    (bytes > MOST_REQUEST_BYTES)
+        .then(|| format!("a job request of {bytes} bytes is over {MOST_REQUEST_BYTES}"))
 }
 
 struct Started {
@@ -101,9 +104,8 @@ impl<'a> Desk<'a> {
     }
 
     pub(super) fn serve(&self, host: Host<'_>, request: Request) -> (Served, Option<File>) {
-        let maximum = host.tree.limits().max_value_bytes;
-        if request.asked.bytes > most_bytes(maximum) {
-            return (Served::Limit(LimitExceeded::ValueBytes { maximum }), None);
+        if let Some(cause) = oversized(request.asked.bytes) {
+            return (Served::Failed(cause), None);
         }
         let served = request
             .asked
@@ -233,16 +235,14 @@ struct Remote {
 
 pub(super) struct RemoteJobs {
     control: Arc<Control>,
-    tree: TreeContext,
     started: Mutex<BTreeMap<JobId, Remote>>,
     results: Mutex<BTreeMap<JobId, Arc<JobResult>>>,
 }
 
 impl RemoteJobs {
-    pub(super) fn new(control: Arc<Control>, tree: TreeContext) -> Self {
+    pub(super) fn new(control: Arc<Control>) -> Self {
         Self {
             control,
-            tree,
             started: Mutex::new("shell.script_process.started", BTreeMap::new()),
             results: Mutex::new("shell.script_process.results", BTreeMap::new()),
         }
@@ -260,9 +260,8 @@ impl RemoteJobs {
 
     fn stored(&self, ask: &Ask, attached: Option<&File>) -> Result<Stored, JobRefusal> {
         let asked = Stored::of(ask).map_err(|error| unserved(error_chain(&error)))?;
-        let maximum = self.tree.limits().max_value_bytes;
-        if asked.bytes > most_bytes(maximum) {
-            return Err(LimitExceeded::ValueBytes { maximum }.into());
+        if let Some(cause) = oversized(asked.bytes) {
+            return Err(unserved(cause));
         }
         match self.control.jobs(&asked, attached) {
             Ok((Served::File { bytes }, Some(answer))) => Ok(Stored::received((bytes, answer))),
@@ -384,5 +383,38 @@ impl JobControl for RemoteJobs {
 
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
         self.ask::<Result<(), JobRefusal>>(&Ask::Kill(id), None)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dekopon_process::{CallBudget, CancelSignal, Limits};
+
+    use super::*;
+    use crate::builtins::test_support::NoCapabilities;
+
+    #[test]
+    fn a_job_request_over_its_limit_is_refused_unread() {
+        let limits = Limits::default();
+        let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
+        let (over, _signal) = CancelSignal::pair();
+        let stopped_calls = Mutex::new("shell.stopped_calls", Vec::new());
+        let desk = Desk::new("");
+        let host = Host {
+            invoker: &NoCapabilities,
+            limits,
+            tree: &tree,
+            over: &over,
+            stopped_calls: &stopped_calls,
+            desk: &desk,
+        };
+        let served = |bytes| {
+            let Stored { file, .. } = Stored::of(&Ask::List).unwrap();
+            let asked = Stored { file, bytes };
+            let attached = None;
+            desk.serve(host, Request { asked, attached }).0
+        };
+        assert!(matches!(served(MOST_REQUEST_BYTES), Served::File { .. }));
+        assert!(matches!(served(MOST_REQUEST_BYTES + 1), Served::Failed(_)));
     }
 }

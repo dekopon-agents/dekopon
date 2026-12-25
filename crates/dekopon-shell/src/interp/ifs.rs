@@ -1,13 +1,12 @@
 use std::{collections::HashSet, ops::Range};
 
-use dekopon_process::{LimitExceeded, RetainedBytes};
+use dekopon_process::LimitExceeded;
 
 use crate::{builtins::CommandFailure, limits::Budget};
 
 pub(super) struct Ifs {
     delimiters: HashSet<char>,
     bytes: [bool; 256],
-    _charge: RetainedBytes,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -67,17 +66,15 @@ impl Boundary {
 }
 
 impl Ifs {
-    pub(super) fn new(text: &str, budget: &Budget) -> Result<Self, LimitExceeded> {
-        let charge = budget.charge_value_bytes((text.len() * 16) as u64)?;
+    pub(super) fn new(text: &str) -> Self {
         let mut bytes = [false; 256];
         for byte in text.bytes() {
             bytes[usize::from(byte)] = true;
         }
-        Ok(Self {
+        Self {
             delimiters: text.chars().collect(),
             bytes,
-            _charge: charge,
-        })
+        }
     }
 
     pub(super) fn check_quoted(&self, text: &str) -> Result<(), CommandFailure> {
@@ -209,7 +206,6 @@ impl Ifs {
         };
         cursor.skip_whitespace(text, Whitespace::SpaceTabNewline);
         let mut ranges = Vec::new();
-        let mut retained = budget.charge_value_bytes(0)?;
         for index in 0..count {
             let remainder = cursor.offset(text.len());
             let mut field = cursor.word(text);
@@ -226,13 +222,9 @@ impl Ifs {
                 field = remainder..end;
             }
             budget.charge_step()?;
-            retained.grow(size_of::<Range<usize>>() as u64)?;
             ranges.push(field);
         }
-        Ok(ReadFields {
-            ranges,
-            _charge: retained,
-        })
+        Ok(ReadFields { ranges })
     }
 }
 
@@ -329,7 +321,6 @@ impl<I: Iterator<Item = (Kind, Range<usize>)>> ReadCursor<'_, I> {
 
 pub(super) struct ReadFields {
     ranges: Vec<Range<usize>>,
-    _charge: RetainedBytes,
 }
 
 impl ReadFields {

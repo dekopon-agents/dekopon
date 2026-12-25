@@ -514,7 +514,6 @@ impl WrittenFiles {
 pub(crate) struct ReturnedFile {
     pub(crate) written: Written,
     pub(crate) bytes: crate::interp::CapturedBytes,
-    pub(crate) charge: dekopon_process::RetainedBytes,
 }
 
 pub(crate) type Files = BTreeMap<String, ReturnedFile>;

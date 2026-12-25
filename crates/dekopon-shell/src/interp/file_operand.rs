@@ -119,7 +119,7 @@ impl Evaluator<'_> {
             let mut budget = self.budget.fork();
             let (_, mut target) = WriteTarget::split(self);
             let outcome = operation.run(
-                builtins::awk::StageReader::Ready(reader, None),
+                builtins::awk::StageReader::Ready(reader),
                 &mut budget,
                 &mut |bytes| {
                     // Output computed at the end of input, such as a count, is wrong if the read failed.

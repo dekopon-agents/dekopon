@@ -825,8 +825,6 @@ mod tests {
     struct RecordingInvoker {
         secret_uses: Mutex<Vec<Option<SecretUseProposal>>>,
         scripts_finished: AtomicU32,
-        tree: Option<TreeContext>,
-        retained: Mutex<Vec<u64>>,
         completion: Completion,
         admitted: Mutex<Vec<u32>>,
     }
@@ -838,19 +836,6 @@ mod tests {
             argv: &[String],
             stdin_piped: bool,
         ) -> Option<Result<crate::CommandProposal, CommandRun>> {
-            if matches!(word, "retained" | "render") {
-                let stdout = if word == "retained" {
-                    self.retained.lock().push(self.tree.as_ref()?.value_bytes());
-                    String::new()
-                } else {
-                    "abcdefgh".to_owned()
-                };
-                return Some(Err(CommandRun::Rendered {
-                    stdout,
-                    stderr: String::new(),
-                    status: 0,
-                }));
-            }
             Some(Ok(crate::CommandProposal {
                 capability: word.to_owned(),
                 input: json!({ "argv": argv, "stdin": stdin_piped.then_some("") }),
@@ -877,7 +862,7 @@ mod tests {
         }
 
         fn has_command_word(&self, word: &str) -> bool {
-            matches!(word, "gh-extra" | "retained" | "render")
+            word == "gh-extra"
         }
 
         fn run(
@@ -1095,191 +1080,6 @@ mod tests {
                 .exit_code,
             ExitCode::TIMEOUT
         );
-    }
-
-    #[test]
-    fn replacements_and_scope_drops_refund_retained_bytes() {
-        let limits = Limits {
-            max_value_bytes: 128,
-            ..Limits::default()
-        };
-        let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
-        let script = "f() { local y=abcdefgh; }; x=abcdefgh; ".to_owned()
-            + &"x=ijklmnop; f; echo abcdefgh > buf; ".repeat(20);
-        let outcome = Interpreter::new(limits, crate::test_threads()).run_with_tree(
-            &script,
-            &RecordingInvoker::default(),
-            &tree,
-        );
-        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{}", outcome.output);
-        assert_eq!(tree.value_bytes(), 0);
-    }
-
-    #[test]
-    fn substitution_arguments_keep_their_charges_until_the_command_finishes() {
-        let invoker = RecordingInvoker::default();
-        let limits = Limits {
-            max_value_bytes: 512,
-            ..Limits::default()
-        };
-        let tree = TreeContext::new(limits, CallBudget::new(4), crate::test_threads());
-        let word = format!("\"$(printf {})\"", "x".repeat(256));
-        let interpreter = Interpreter::new(limits, crate::test_threads());
-        let failed = interpreter.run_with_tree(&format!("gh-extra {word} {word}"), &invoker, &tree);
-        assert_eq!(failed.exit_code, ExitCode::SYNTAX, "{}", failed.output);
-        assert!(invoker.secret_uses.lock().is_empty());
-        assert_eq!(tree.value_bytes(), 0);
-        let script = format!("gh-extra {word} > /dev/null; gh-extra {word} > /dev/null");
-        assert_eq!(tree.value_bytes(), 0);
-        let next = interpreter.run_with_tree(&script, &invoker, &tree);
-        assert_eq!(next.exit_code, ExitCode::SUCCESS, "{}", next.output);
-        assert_eq!(tree.value_bytes(), 0);
-    }
-
-    #[test]
-    fn substitution_refunds_trailing_line_feeds_before_the_next_capture() {
-        let limits = Limits {
-            max_value_bytes: 256,
-            ..Limits::default()
-        };
-        let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
-        let invoker = RecordingInvoker {
-            tree: Some(tree.clone()),
-            ..RecordingInvoker::default()
-        };
-        let outcome = Interpreter::new(limits, crate::test_threads()).run_with_tree(
-            "v=$(printf 'x\\n\\n'); retained; w=$(printf 12345678); retained",
-            &invoker,
-            &tree,
-        );
-        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert_eq!(*invoker.retained.lock(), vec![50, 74]);
-        assert_eq!(tree.value_bytes(), 0);
-    }
-
-    #[test]
-    fn local_assignment_in_a_snapshot_does_not_copy_uncharged_globals() {
-        let limits = Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 96 * 1024,
-            ..Limits::default()
-        };
-        let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
-        let script = format!(
-            "big={}; f() {{ local n=0; n=1 sleep 1 | cat; }}; f",
-            "x".repeat(64 * 1024)
-        );
-        let outcome = Interpreter::new(limits, crate::test_threads()).run_with_tree(
-            &script,
-            &RecordingInvoker::default(),
-            &tree,
-        );
-        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert_eq!(tree.value_bytes(), 0);
-    }
-
-    #[test]
-    fn four_kib_value_headroom_is_enforced_and_streaming_bytes_are_not_retained() {
-        let limits = Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 4096,
-            ..Limits::default()
-        };
-        let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
-        let interpreter = Interpreter::new(limits, crate::test_threads());
-        let invoker = RecordingInvoker::default();
-        for script in [
-            "v=$(while true; do printf xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done | cat)",
-            "while true; do printf xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done | sort",
-            "while true; do printf xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done | tail -n 200",
-        ] {
-            let outcome = interpreter.run_with_tree(script, &invoker, &tree);
-            assert_ne!(
-                outcome.exit_code,
-                ExitCode::SUCCESS,
-                "{script}: {outcome:?}"
-            );
-            assert!(
-                outcome.output.contains("bytes of values"),
-                "{script}: {outcome:?}"
-            );
-            assert_eq!(tree.value_bytes(), 0, "{script}");
-        }
-        let streaming_limits = Limits {
-            max_value_bytes: 2 * 2 * 1024 * 1024 + 1024 * 1024 + 4096,
-            ..limits
-        };
-        let streaming_tree =
-            TreeContext::new(streaming_limits, CallBudget::new(1), crate::test_threads());
-        let script = format!("printf '{}' | cat | wc -c", "x".repeat(1024 * 1024));
-        let streamed = Interpreter::new(streaming_limits, crate::test_threads()).run_with_tree(
-            &script,
-            &invoker,
-            &streaming_tree,
-        );
-        assert_eq!(streamed.exit_code, ExitCode::SUCCESS, "{streamed:?}");
-        assert_eq!(streamed.output, "1048576");
-        assert_eq!(streaming_tree.value_bytes(), 0);
-    }
-
-    #[test]
-    fn redirect_keeps_source_charge_while_copying_to_a_buffer() {
-        let limits = Limits {
-            max_value_bytes: 15,
-            ..Limits::default()
-        };
-        let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
-        let invoker = RecordingInvoker {
-            tree: Some(tree.clone()),
-            ..RecordingInvoker::default()
-        };
-        let outcome = Interpreter::new(limits, crate::test_threads()).run_with_tree(
-            "render > buf",
-            &invoker,
-            &tree,
-        );
-        assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-        assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
-        assert_eq!(tree.value_bytes(), 0);
-    }
-
-    #[test]
-    fn storage_adopts_moved_charges_and_refunds_unset_and_replacement() {
-        for (maximum, script, expected) in [
-            (
-                128,
-                "x=$(printf abcdefgh); retained; x=a; retained; unset x; retained",
-                vec![57, 50, 33],
-            ),
-            (
-                128,
-                "printf abcdefgh > buf; retained; : > buf; retained; render >> buf; retained; : > buf; retained",
-                vec![41, 33, 41, 33],
-            ),
-            (
-                128,
-                "render > buf; retained; render >> buf; retained; : > buf; retained",
-                vec![41, 49, 33],
-            ),
-            (
-                128,
-                "cat <<EOF\n$(printf abcdefgh)\nEOF\nretained",
-                vec![33],
-            ),
-        ] {
-            let limits = Limits {
-                max_value_bytes: maximum,
-                ..Limits::default()
-            };
-            let tree = TreeContext::new(limits, CallBudget::new(1), crate::test_threads());
-            let invoker = RecordingInvoker {
-                tree: Some(tree.clone()),
-                ..RecordingInvoker::default()
-            };
-            let outcome = Interpreter::new(limits, crate::test_threads())
-                .run_with_tree(script, &invoker, &tree);
-            assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{}", outcome.output);
-            assert_eq!(*invoker.retained.lock(), expected, "{script}");
-            assert_eq!(tree.value_bytes(), 0);
-        }
     }
 
     fn streams() -> (super::Streams, std::os::unix::net::UnixStream) {
@@ -1769,26 +1569,6 @@ mod tests {
                 "{script}"
             );
         }
-    }
-
-    #[test]
-    fn a_value_budget_gap_cannot_turn_into_a_whole_copy_after_merging() {
-        let outcome = spooling_run(
-            r#"awk 'BEGIN { for (i=0; i<4400; i++) printf "%04095d\n", i }' >buf
-{ awk 'BEGIN { for (i=0; i<4000; i++) printf "%04095d\n", i }' | cat >&2; } 2>&1
-printf tail"#,
-        );
-        assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
-        let bytes = spooled_bytes(&outcome);
-        let expected: String = (0..4000).map(|i| format!("{i:04095}\n")).collect();
-        assert!(!bytes.is_empty() && bytes.len() < expected.len());
-        assert!(expected.as_bytes().starts_with(&bytes));
-        let (_, receipt) = outcome.whole.unwrap().settle(crate::Kept::Spooled {
-            id: "output".into(),
-        });
-        assert_eq!(receipt.bytes, 16_384_004);
-        assert_eq!(receipt.lines, 4001);
-        assert_eq!(receipt.spool(), Some(("output", bytes.len() as u64)));
     }
 
     #[test]

@@ -13,8 +13,8 @@ use std::{
 };
 
 use dekopon_core::env_file::JQ_WORKER_MARKER;
-use dekopon_process::{LimitExceeded, Limits};
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter, ScriptOutcome};
+use dekopon_process::Limits;
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter};
 use serde_json::{Value, json};
 
 const JQ_TEST: dekopon_process::ThreadName = dekopon_process::ThreadName::new("jq-test");
@@ -234,22 +234,11 @@ fn raw_output_decodes_strings_and_leaves_every_other_result_as_it_is() {
 }
 
 #[test]
-fn a_raw_string_is_charged_as_json_until_decoded_and_then_as_text() {
-    let run = |max_value_bytes| {
-        let limits = Limits {
-            max_value_bytes,
-            ..Limits::default()
-        };
-        Interpreter::new(limits, shell_threads())
-            .run(r#"jq -n -r '"\n" * 1500' > saved; wc -c saved"#, &Invoker)
-    };
-    let fits = run(4096);
+fn a_raw_string_is_decoded_before_it_is_saved() {
+    let fits = Interpreter::new(Limits::default(), shell_threads())
+        .run(r#"jq -n -r '"\n" * 1500' > saved; wc -c saved"#, &Invoker);
     assert_eq!(fits.exit_code.get(), 0, "{fits:?}");
     assert_eq!(fits.output.trim(), "1501");
-    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: 2048 });
-    let outcome = run(2048);
-    assert_eq!(outcome.exit_code, refused.exit_code, "{outcome:?}");
-    assert_eq!(outcome.output, refused.output);
 }
 
 #[test]
@@ -258,25 +247,6 @@ fn slurp_collects_multiple_documents() {
         .run("printf '1\\n2\\n' | jq -s .", &Invoker);
     assert_eq!(grouped.exit_code.get(), 0, "{grouped:?}");
     assert_eq!(grouped.output, "[1,2]");
-}
-
-#[test]
-fn slurp_refuses_documents_past_the_retained_budget() {
-    let refused = Interpreter::new(
-        Limits {
-            max_value_bytes: 1024,
-            ..Limits::default()
-        },
-        shell_threads(),
-    )
-    .run(
-        &format!("jq -s . <<EOF\n{}\nEOF", "1\n".repeat(1100)),
-        &Invoker,
-    );
-    assert!(
-        refused.output.contains("more than 1024 bytes"),
-        "{refused:?}"
-    );
 }
 
 #[test]
@@ -447,26 +417,6 @@ fn old_and_malformed_worker_headers_are_refused() {
 }
 
 #[test]
-fn binding_header_is_charged_before_worker_input() {
-    let outcome = Interpreter::new(
-        Limits {
-            max_value_bytes: 117,
-            ..Limits::default()
-        },
-        shell_threads(),
-    )
-    .run(
-        &format!("jq -n --arg s '{}' '1'", "\u{1}".repeat(16)),
-        &Invoker,
-    );
-    assert_eq!(outcome.exit_code.get(), 2, "{outcome:?}");
-    assert!(
-        outcome.output.contains("more than 117 bytes"),
-        "{outcome:?}"
-    );
-}
-
-#[test]
 fn non_json_values_and_deep_outputs_are_refused() {
     for source in [
         "nan",
@@ -490,7 +440,7 @@ fn host_filters_and_halt_do_not_escape_the_worker() {
 }
 
 #[test]
-fn output_steps_and_bytes_are_charged() {
+fn output_steps_are_charged() {
     let outcome = Interpreter::new(
         Limits {
             max_steps: 16,
@@ -503,42 +453,11 @@ fn output_steps_and_bytes_are_charged() {
         outcome.output.contains("step budget exhausted"),
         "{outcome:?}"
     );
-    let outcome = Interpreter::new(
-        Limits {
-            max_value_bytes: 1024,
-            ..Limits::default()
-        },
-        shell_threads(),
-    )
-    .run("jq -n '[range(5000)]'", &Invoker);
-    assert!(
-        outcome.output.contains("more than 1024 bytes"),
-        "{outcome:?}"
-    );
 }
 
 #[test]
-fn a_custom_value_byte_ceiling_refuses_a_single_jq_output_at_its_configured_maximum() {
-    let outcome = Interpreter::new(
-        Limits {
-            max_value_bytes: 1024,
-            ..Limits::default()
-        },
-        shell_threads(),
-    )
-    .run("jq -n '[range(5000)]'", &Invoker);
-    assert!(
-        outcome.output.contains("more than 1024 bytes"),
-        "{outcome:?}"
-    );
-}
-
-#[test]
-fn worker_framing_does_not_count_against_the_emitted_result_ceiling() {
-    let limits = Limits {
-        max_value_bytes: 128,
-        ..Limits::default()
-    };
+fn numbers_and_raw_strings_print_without_the_workers_framing() {
+    let limits = Limits::default();
     let number = Interpreter::new(limits, shell_threads()).run("jq -n 1234", &Invoker);
     assert_eq!(number.exit_code.get(), 0, "{number:?}");
     assert_eq!(number.output, "1234");
@@ -549,12 +468,6 @@ fn worker_framing_does_not_count_against_the_emitted_result_ceiling() {
         .run("jq -n -r '\"\\u0001\\u0002\\u0003\\u0004\"'", &Invoker);
     assert_eq!(escaped.exit_code.get(), 0, "{escaped:?}");
     assert_eq!(escaped.output, "\u{1}\u{2}\u{3}\u{4}");
-    let too_large = Interpreter::new(limits, shell_threads())
-        .run(&format!("jq -n -r '\"{}\"'", "x".repeat(129)), &Invoker);
-    assert!(
-        too_large.output.contains("more than 128 bytes"),
-        "{too_large:?}"
-    );
 }
 
 #[test]
@@ -639,7 +552,7 @@ fn an_unbounded_allocation_fails_the_stage_and_the_process_lives() {
 }
 
 #[test]
-fn a_max_value_bytes_sized_input_passes() {
+fn a_30_mib_input_passes() {
     let script = r#"
         awk 'BEGIN {
             text = sprintf("%1024s", ""); gsub(/ /, "x", text)

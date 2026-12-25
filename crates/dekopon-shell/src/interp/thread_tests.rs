@@ -169,3 +169,15 @@ fn a_feeder_that_never_started_fails_the_command() {
         Err(crate::builtins::CommandFailure::Status { status, .. }) if status != dekopon_process::ExitCode::SUCCESS
     ));
 }
+
+#[test]
+fn a_stage_whose_thread_never_started_is_refused_with_a_way_on() {
+    let unstarted = super::Stage::unstarted(2, &std::io::Error::other("no thread"));
+    let Err(super::StageFailure::Refused(message)) = unstarted.join() else {
+        panic!("a stage that never ran has no outcome")
+    };
+    assert_eq!(
+        message,
+        "dekopon-shell: pipeline stage 2 did not run: its thread could not start: no thread; run fewer stages at once, or retry later"
+    );
+}

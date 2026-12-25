@@ -141,7 +141,7 @@ impl Evaluator<'_> {
         let files = if options.reads_input() { files } else { &[] };
         let mut whole = StageOut::collecting();
         let failed = self.each_file(command, files, input, |evaluator, file, input| {
-            let before = whole.mark();
+            let before = whole.collected();
             let parsed = ParsedStream::Cat(&[]);
             if let Err(failure) =
                 evaluator.run_operand(command, Some(file), parsed, input, &mut whole)
@@ -154,7 +154,7 @@ impl Evaluator<'_> {
             whole.write(&mut target, b"\n")?;
             Ok(ControlFlow::Continue(()))
         })?;
-        let (documents, _charges) = whole.into_collected();
+        let documents = whole.into_collected();
         if let Some(status) = failed
             && documents.is_empty()
         {
@@ -164,7 +164,7 @@ impl Evaluator<'_> {
         let mut budget = self.budget.fork();
         let (_, mut target) = WriteTarget::split(self);
         ParsedStream::Jq(options).run(
-            builtins::awk::StageReader::Ready(reader, None),
+            builtins::awk::StageReader::Ready(reader),
             &mut budget,
             &mut |bytes| output.write(&mut target, bytes),
         )?;

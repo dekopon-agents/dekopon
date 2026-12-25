@@ -1,10 +1,9 @@
-use dekopon_process::{LimitExceeded, RetainedBytes};
+use dekopon_process::LimitExceeded;
 use serde::{Deserialize, Serialize};
 
 use super::{
     ArithExpr, Budget, CommandFailure, Evaluator, ExpansionOutput, FatalError, ListItem, Number,
-    RetainedText, VALUE_NODE_BYTES, Value, Word, grow_charge, is_variable_name, parse_subscript,
-    refund_charge, text_bytes,
+    Value, Word, is_variable_name, joined, parse_subscript,
 };
 use crate::ast::ArithNode;
 
@@ -42,20 +41,6 @@ impl Binding {
         match self {
             Self::Scalar(_) => 1,
             Self::Indexed(array) => array.count,
-        }
-    }
-
-    pub(super) fn bytes(&self) -> u64 {
-        match self {
-            Self::Scalar(text) => text_bytes(text),
-            Self::Indexed(array) => {
-                VALUE_NODE_BYTES
-                    + array
-                        .items
-                        .iter()
-                        .map(|item| item.as_deref().map_or(VALUE_NODE_BYTES, text_bytes))
-                        .sum::<u64>()
-            }
         }
     }
 }
@@ -152,10 +137,7 @@ impl Evaluator<'_> {
         word: &Word,
         on_text: Option<TextAccess>,
     ) -> Result<i64, CommandFailure> {
-        let mark = self.expansion_charges.len();
-        let fields = self.expand_word_with(word, ExpansionOutput::Legacy)?;
-        let text = self.join_expanded(mark, fields)?;
-        self.expansion_charges.truncate(mark);
+        let text = joined(self.expand_word_with(word, ExpansionOutput::Legacy)?);
         if text.trim().is_empty() {
             return Err(bad_subscript(name, &text));
         }
@@ -191,11 +173,9 @@ impl Evaluator<'_> {
         on_text: Option<TextAccess>,
     ) -> Result<Write, CommandFailure> {
         let index = self.subscript(name, subscript, on_text)?;
-        let RetainedText { text, retained } = self.expanded_assignment(word)?;
-        self.expansion_charges.extend(retained);
         Ok(Write {
             index: Some(index),
-            text,
+            text: self.expanded_assignment(word)?,
             append,
         })
     }
@@ -207,9 +187,7 @@ impl Evaluator<'_> {
         word: &Word,
         append: bool,
     ) -> Result<(), CommandFailure> {
-        let mark = self.expansion_charges.len();
         let write = self.element(name, subscript, word, append, Some(TextAccess::Write))?;
-        self.expansion_charges.truncate(mark);
         self.write_array(name, [write], true)
     }
 
@@ -219,23 +197,15 @@ impl Evaluator<'_> {
         items: &[ListItem],
         append: bool,
     ) -> Result<(), CommandFailure> {
-        let mark = self.expansion_charges.len();
         let mut writes = Vec::new();
-        let mut held = self.budget.charge_value_bytes(0)?;
         for item in items {
             match item {
                 ListItem::Plain(word) => {
-                    let start = self.expansion_charges.len();
-                    let fields = self.expand_word(word)?;
-                    self.expansion_charges.truncate(start);
-                    for text in fields {
-                        held.grow(VALUE_NODE_BYTES + text.len() as u64)?;
-                        writes.push(Write {
-                            index: None,
-                            text,
-                            append: false,
-                        });
-                    }
+                    writes.extend(self.expand_word(word)?.into_iter().map(|text| Write {
+                        index: None,
+                        text,
+                        append: false,
+                    }));
                 }
                 ListItem::Keyed {
                     subscript,
@@ -246,8 +216,6 @@ impl Evaluator<'_> {
                 }
             }
         }
-        self.expansion_charges.truncate(mark);
-        drop(held);
         self.write_array(name, writes, append)
     }
 
@@ -257,23 +225,16 @@ impl Evaluator<'_> {
         writes: impl IntoIterator<Item = Write>,
         append: bool,
     ) -> Result<(), CommandFailure> {
-        self.with_binding(name, |budget, slot, charges| {
+        self.with_binding(name, |budget, slot| {
             if !append {
                 *slot = None;
-                charges.clear();
-            }
-            match slot {
-                Some(Binding::Indexed(_)) => {}
-                Some(Binding::Scalar(_)) | None => {
-                    grow_charge(budget, charges, VALUE_NODE_BYTES)?;
-                }
             }
             let mut array = match slot.take() {
                 Some(Binding::Indexed(array)) => array,
                 Some(Binding::Scalar(text)) => Array::from_iter([text]),
                 None => Array::default(),
             };
-            let written = array.write(name, writes, budget, charges);
+            let written = array.write(name, writes, budget);
             *slot = Some(Binding::Indexed(array));
             written
         })
@@ -286,7 +247,6 @@ impl Array {
         name: &str,
         writes: impl IntoIterator<Item = Write>,
         budget: &mut Budget,
-        charges: &mut Vec<RetainedBytes>,
     ) -> Result<(), CommandFailure> {
         let mut next = self.items.len();
         for write in writes {
@@ -294,16 +254,16 @@ impl Array {
                 Some(index) => resolve(name, index, self.items.len())?,
                 None => next,
             };
-            self.put(budget, charges, index, write.text, write.append)?;
+            self.put(budget, index, write.text, write.append)?;
             next = index.saturating_add(1);
         }
         Ok(())
     }
 
-    pub(super) fn clear(&mut self, index: usize, charges: &mut Vec<RetainedBytes>) {
-        let Some(text) = self.items.get_mut(index).and_then(Option::take) else {
+    pub(super) fn clear(&mut self, index: usize) {
+        if self.items.get_mut(index).and_then(Option::take).is_none() {
             return;
-        };
+        }
         self.count -= 1;
         // An append goes after the last slot, so empty slots at the end must go.
         let kept = self
@@ -311,15 +271,12 @@ impl Array {
             .iter()
             .rposition(Option::is_some)
             .map_or(0, |last| last + 1);
-        let dropped = (self.items.len() - kept) as u64;
         self.items.truncate(kept);
-        refund_charge(charges, text.len() as u64 + dropped * VALUE_NODE_BYTES);
     }
 
     pub(super) fn put(
         &mut self,
         budget: &mut Budget,
-        charges: &mut Vec<RetainedBytes>,
         index: usize,
         text: String,
         append: bool,
@@ -328,25 +285,14 @@ impl Array {
         budget.charge_step()?;
         if let Some(current) = items.get_mut(index) {
             match current {
-                Some(existing) if append => {
-                    grow_charge(budget, charges, text.len() as u64)?;
-                    existing.push_str(&text);
-                }
+                Some(existing) if append => existing.push_str(&text),
                 Some(_) | None => {
-                    let before = current.as_ref().map_or(0, String::len) as u64;
-                    let after = text.len() as u64;
-                    grow_charge(budget, charges, after.saturating_sub(before))?;
-                    refund_charge(charges, before.saturating_sub(after));
                     *count += usize::from(current.is_none());
                     *current = Some(text);
                 }
             }
         } else {
             let holes = index - items.len();
-            let bytes = (holes as u64 + 1)
-                .saturating_mul(VALUE_NODE_BYTES)
-                .saturating_add(text.len() as u64);
-            grow_charge(budget, charges, bytes)?;
             for _ in 0..holes {
                 budget.charge_step()?;
             }

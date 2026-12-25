@@ -722,39 +722,6 @@ fn files_after_the_answer_are_not_read() {
 }
 
 #[test]
-fn jq_holds_several_files_within_the_retained_value_budget() {
-    let run = |script: &str, max_value_bytes: usize| {
-        let limits = Limits {
-            max_value_bytes: max_value_bytes as u64,
-            ..Limits::default()
-        };
-        Interpreter::new(limits, shell_threads()).run(script, &Workspace::default())
-    };
-    let one = big_text().len();
-    let blank = format!(": > e; jq -s length{}", " e".repeat(100));
-    let cut_off = format!("jq -s length{} seven", " cut-off.txt".repeat(20));
-    for (script, limit, fits) in [
-        ("jq -s length big.txt seven", one * 3 / 2, true),
-        ("jq -s length big.txt big.txt", one * 3 / 2, false),
-        (&blank, 200, true),
-        (&blank, 100, false),
-        (&cut_off, 100, true),
-    ] {
-        let outcome = run(&format!("{script}; echo reached"), limit);
-        assert_eq!(
-            !outcome.output.contains("bytes of values"),
-            fits,
-            "{script}: {outcome:?}"
-        );
-        assert_eq!(
-            outcome.output.ends_with("reached"),
-            fits,
-            "{script}: {outcome:?}"
-        );
-    }
-}
-
-#[test]
 fn a_capture_names_the_file_with_bad_bytes_and_keeps_the_next_one() {
     for (what, bytes) in [("an invalid byte", "/w=="), ("half a character", "ww==")] {
         for (command, kept) in [

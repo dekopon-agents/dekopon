@@ -15,7 +15,7 @@ use dekopon_process::{
     ExitCode,
     pipe::{PipeReader, ReadOutcome},
 };
-use dekopon_process::{LimitExceeded, RetainedBytes, ShellThreads, ThreadName};
+use dekopon_process::{LimitExceeded, ThreadName};
 use eval::{Engine, Flow, Text, Value};
 pub(crate) use lex::Bracket;
 use parse::{Program, Refusal};
@@ -106,41 +106,28 @@ impl From<AwkError> for CommandFailure {
 #[derive(Debug)]
 struct Compiled {
     program: Program,
-    regexes: Vec<ChargedRegex>,
+    regexes: Vec<Regex>,
 }
 
-#[derive(Debug)]
-struct ChargedRegex {
-    regex: Regex,
-    _charge: RetainedBytes,
-}
-
-impl ChargedRegex {
-    fn compile(source: &str, budget: &Budget) -> Result<Self, AwkError> {
-        crate::builtins::text::check_extended_length("awk", source).map_err(Refusal::Regex)?;
-        let charge = budget.charge_value_bytes(256 * 1024)?;
-        let rewritten = lex::rewrite_regex(source)?;
-        let regex = crate::builtins::text::build_extended("awk", &rewritten, source, false)
-            .map_err(Refusal::Regex)?;
-        if regex.captures_len() != 1 {
-            return Err(Refusal::InternalRegex.into());
-        }
-        Ok(Self {
-            regex,
-            _charge: charge,
-        })
+fn compile_regex(source: &str) -> Result<Regex, AwkError> {
+    crate::builtins::text::check_extended_length("awk", source).map_err(Refusal::Regex)?;
+    let rewritten = lex::rewrite_regex(source)?;
+    let regex = crate::builtins::text::build_extended("awk", &rewritten, source, false)
+        .map_err(Refusal::Regex)?;
+    if regex.captures_len() != 1 {
+        return Err(Refusal::InternalRegex.into());
     }
+    Ok(regex)
 }
 
 fn compile(source: &str, budget: &Budget) -> Result<Compiled, AwkError> {
     if source.len() > 8192 {
         return Err(Refusal::ProgramBytes(source.len()).into());
     }
-    let stack = budget.charge_value_bytes(ShellThreads::STACK_BYTES as u64)?;
     let [permit] = budget.tree().shell_threads().reserve()?;
     #[expect(
         clippy::disallowed_methods,
-        reason = "owner: compile joins the parser; bound: one admitted thread and a charged 2 MiB stack"
+        reason = "owner: compile joins the parser; bound: one admitted thread"
     )]
     let parsed = std::thread::scope(|scope| {
         let parser = permit
@@ -152,12 +139,11 @@ fn compile(source: &str, budget: &Budget) -> Result<Compiled, AwkError> {
             AwkError::Refused(Refusal::ParserPanic("parser task panicked".to_owned()))
         })?
     });
-    drop(stack);
     let program = parsed?;
     let regexes = program
         .regex_sources
         .iter()
-        .map(|source| ChargedRegex::compile(source, budget))
+        .map(|source| compile_regex(source))
         .collect::<Result<_, _>>()?;
     Ok(Compiled { program, regexes })
 }
@@ -166,7 +152,7 @@ fn compile(source: &str, budget: &Budget) -> Result<Compiled, AwkError> {
 pub(crate) struct Options {
     compiled: Compiled,
     assignments: Vec<(Text, Value)>,
-    separators: Vec<(Text, ChargedRegex)>,
+    separators: Vec<(Text, Regex)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -212,15 +198,15 @@ impl From<RunError> for CommandFailure {
 }
 
 pub(crate) enum StageReader<'a> {
-    Ready(PipeReader<StageObservation>, Option<RetainedBytes>),
+    Ready(PipeReader<StageObservation>),
     Inherited(Option<&'a mut PipeReader<StageObservation>>),
 }
 
 impl StageReader<'_> {
-    pub(crate) fn open(self) -> (PipeReader<StageObservation>, Option<RetainedBytes>) {
+    pub(crate) fn open(self) -> PipeReader<StageObservation> {
         match self {
-            Self::Ready(reader, charge) => (reader, charge),
-            Self::Inherited(reader) => (reader.map(std::mem::take).unwrap_or_default(), None),
+            Self::Ready(reader) => reader,
+            Self::Inherited(reader) => reader.map(std::mem::take).unwrap_or_default(),
         }
     }
 }
@@ -267,24 +253,21 @@ pub(crate) fn parse(
                 (name, value)
             };
             let decoded = lex::escapes(value).ok_or_else(|| Refusal::NonUtf8Escape(raw.into()))?;
-            let value = Text::build(value.len(), budget, || decoded)?;
+            let value = Text::owned(decoded);
             if field {
                 if value.as_str().is_empty() {
                     return Err(Refusal::EmptySeparator.into());
                 }
                 if value.as_str().chars().count() > 1 {
-                    let regex =
-                        ChargedRegex::compile(value.as_str(), budget).map_err(
-                            |error| match error {
-                                AwkError::Refused(Refusal::Regex(error)) => {
-                                    AwkError::Refused(Refusal::BadFieldRegex(error))
-                                }
-                                other @ (AwkError::Refused(_)
-                                | AwkError::Syntax { .. }
-                                | AwkError::Runtime(_)
-                                | AwkError::Limit(_)) => other,
-                            },
-                        )?;
+                    let regex = compile_regex(value.as_str()).map_err(|error| match error {
+                        AwkError::Refused(Refusal::Regex(error)) => {
+                            AwkError::Refused(Refusal::BadFieldRegex(error))
+                        }
+                        other @ (AwkError::Refused(_)
+                        | AwkError::Syntax { .. }
+                        | AwkError::Runtime(_)
+                        | AwkError::Limit(_)) => other,
+                    })?;
                     separators.push((value.clone(), regex));
                 }
             }
@@ -353,7 +336,7 @@ pub(crate) fn run_stream(
         .iter()
         .any(|rule| rule.phase != parse::Phase::Begin);
     if begin == Flow::Normal && needs_input && !engine.reader_gone {
-        let (mut reader, _charge) = input.open();
+        let mut reader = input.open();
         read_records(&mut engine, &mut reader, &mut emit)?;
     }
     if !engine.reader_gone {
@@ -368,25 +351,16 @@ fn read_records(
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<(), RunError> {
     let mut pending = Vec::new();
-    let mut charge = engine.budget.charge_value_bytes(0)?;
     while let ReadOutcome::Bytes(chunk) = reader.read(engine.budget.tree())? {
         engine.budget.charge_step()?;
         let mut rest = chunk.as_slice();
         while !rest.is_empty() {
             let end = rest.iter().position(|c| *c == b'\n');
             let length = end.unwrap_or(rest.len());
-            charge.grow(length as u64)?;
             pending.extend_from_slice(&rest[..length]);
             rest = &rest[length + usize::from(end.is_some())..];
             if end.is_some() {
-                let next_charge = engine.budget.charge_value_bytes(0)?;
-                let flow = record(
-                    engine,
-                    std::mem::take(&mut pending),
-                    std::mem::replace(&mut charge, next_charge),
-                    emit,
-                )?;
-                match flow {
+                match record(engine, std::mem::take(&mut pending), emit)? {
                     Flow::Exit(_) => return Ok(()),
                     Flow::Normal | Flow::Next => {}
                     Flow::Break | Flow::Continue => {
@@ -397,7 +371,7 @@ fn read_records(
         }
     }
     if !pending.is_empty() {
-        record(engine, pending, charge, emit)?;
+        record(engine, pending, emit)?;
     }
     Ok(())
 }
@@ -405,12 +379,11 @@ fn read_records(
 fn record(
     engine: &mut Engine<'_>,
     bytes: Vec<u8>,
-    charge: RetainedBytes,
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<Flow, RunError> {
     engine.budget.check_deadline()?;
     engine.nr += 1.0;
     let text = String::from_utf8(bytes).map_err(|_invalid_utf8| engine.error(RuntimeKind::Utf8))?;
-    engine.set_record(Value::input(Text::owned(text, charge)))?;
+    engine.set_record(Value::input(Text::owned(text)))?;
     engine.phase(parse::Phase::Record, emit)
 }

@@ -8,6 +8,7 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, JobControl, JobRefusal,
     JobSeed, JobWait, ProbeRun, Streams,
 };
+use dekopon_test_support::{GREEDY_OUTPUT, GREEDY_SCRIPTS};
 use parking_lot::Mutex;
 
 // Each test holds `ALONE`, so what the allocator counts is that test's.
@@ -51,11 +52,7 @@ impl CapabilityInvoker for Provider {
 fn shell() -> Interpreter {
     let _already_set =
         dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
-    let limits = Limits {
-        max_value_bytes: u64::MAX,
-        ..Limits::default()
-    };
-    Interpreter::new(limits, dekopon_test_support::shell_threads())
+    Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
 }
 
 #[test]
@@ -142,5 +139,26 @@ fn a_job_reads_a_100_mib_variable_the_gateway_never_holds() {
     assert!(
         grown < 4 << 20,
         "a 100 MiB variable took {grown} bytes here"
+    );
+}
+
+#[test]
+fn greedy_scripts_jobs_and_checks_take_none_of_the_gateways_memory() {
+    let _alone = ALONE.lock();
+    let shell = shell();
+    let provider = Provider::default();
+    let before = ALLOCATOR.max_allocated();
+    for greedy in GREEDY_SCRIPTS {
+        assert_eq!(shell.run(greedy, &provider).output, GREEDY_OUTPUT);
+        let checked = shell.run_probe(greedy, ProbeRun::Tick(""), &provider);
+        assert_eq!(checked.output, GREEDY_OUTPUT);
+        let jobs = OneJob::default();
+        shell.run(&format!("{{ {greedy}; }} &"), &jobs);
+        assert_eq!(*jobs.0.lock(), [GREEDY_OUTPUT]);
+    }
+    let grown = ALLOCATOR.max_allocated() - before;
+    assert!(
+        grown < 1 << 20,
+        "twelve scripts past 256 MiB took {grown} bytes here"
     );
 }

@@ -3,10 +3,9 @@ use super::*;
 use crate::jobs::{JobContext, Jobs};
 use dekopon_process::{ExitCode, Limits};
 use dekopon_shell::{Interpreter, ScriptOutcome};
+use dekopon_test_support::{GREEDY_OUTPUT, GREEDY_SCRIPTS};
 
 const GROWS: &str = "x=aaaaaaaa; while true; do x=\"$x$x\"; done";
-const OUT_OF_MEMORY: &str = "dekopon-shell: the script needed more than 256 MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.";
-
 struct Chat {
     _directory: tempfile::TempDir,
     jobs: Arc<Jobs>,
@@ -23,11 +22,7 @@ impl Chat {
         let jobs = Arc::new(Jobs::new(3, crate::threads::Owner::new(32)));
         let inbound = message("run");
         let anchor = crate::wake::Anchor::for_job(&inbound, &route(model_config())).unwrap();
-        let limits = Limits {
-            max_steps: u64::MAX,
-            max_value_bytes: u64::MAX,
-            ..Limits::default()
-        };
+        let limits = Limits::default();
         let job_limits = Limits { timeout, ..limits };
         let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, job_limits);
         Self {
@@ -62,7 +57,8 @@ async fn a_job_outlives_a_script_that_ran_out_of_memory_and_reports() {
     let mut chat = Chat::with_jobs_ending_after(Duration::from_secs(30)).await;
     let script = format!("word=outlived; {{ sleep 2; echo $word; }} & {GROWS}");
     let started = chat.run(&script);
-    assert_eq!(started.output, format!("[1]\n{OUT_OF_MEMORY}"));
+    let said = GREEDY_OUTPUT.strip_prefix("said\n").unwrap();
+    assert_eq!(started.output, format!("[1]\n{said}"));
     assert_eq!(chat.result(1)["outcome"], "running");
     let notice = chat.notice().await;
     assert!(
@@ -80,7 +76,6 @@ async fn a_job_keeps_what_it_printed_however_it_ended() {
     for (rest, kill, outcome, exit, said) in [
         ("sleep 60", true, "killed", 130, cancelled),
         ("sleep 60", false, "deadline", 124, too_long),
-        (GROWS, false, "failed", 2, OUT_OF_MEMORY),
     ] {
         let mut chat = Chat::with_jobs_ending_after(Duration::from_secs(3)).await;
         let started = chat.run(&format!("{{ echo a line; {rest}; }} &"));
@@ -105,6 +100,22 @@ async fn a_job_keeps_what_it_printed_however_it_ended() {
         assert_eq!(result["output"], format!("a line\n{said}"), "{result}");
         assert_eq!(chat.run("echo next & wait").output, "[2]\nnext");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_needs_too_much_memory_ends_alone_and_says_why() {
+    let mut chat = Chat::with_jobs_ending_after(Duration::from_secs(30)).await;
+    for (greedy, job) in GREEDY_SCRIPTS.into_iter().zip(1..) {
+        let started = chat.run(&format!("{{ {greedy}; }} &"));
+        assert_eq!(started.output, format!("[{job}]"), "{greedy}");
+        let notice = chat.notice().await;
+        assert!(notice.ends_with(GREEDY_OUTPUT), "{greedy}: {notice}");
+        let result = chat.result(job);
+        assert_eq!(result["outcome"], "failed", "{greedy}: {result}");
+        assert_eq!(result["exit"], 2, "{greedy}: {result}");
+        assert_eq!(result["output"], GREEDY_OUTPUT, "{greedy}");
+    }
+    assert_eq!(chat.run("echo next & wait").output, "[5]\nnext");
 }
 
 #[tokio::test(flavor = "multi_thread")]

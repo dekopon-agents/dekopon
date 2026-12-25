@@ -193,15 +193,11 @@ fn a_reader_that_stops_early_still_ends_a_writer_and_keeps_its_file() {
 }
 
 #[test]
-fn a_file_handed_over_by_a_pipe_is_counted_once() {
+fn a_file_handed_over_by_a_pipe_keeps_its_bytes() {
     let fill = r#"awk 'BEGIN { for (i = 0; i < 960; i++) printf "%01024d", i }'"#;
-    let outcome = run_with(
-        &format!("{{ {fill} > a; {fill} > b; }} | cat; {fill} > c; wc -c a"),
-        Limits {
-            max_value_bytes: STAGE_STACK + 3328 * 1024,
-            ..Limits::default()
-        },
-    );
+    let outcome = run(&format!(
+        "{{ {fill} > a; {fill} > b; }} | cat; {fill} > c; wc -c a"
+    ));
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{}", outcome.output);
     assert_eq!(outcome.output, (960 * 1024).to_string());
 }
@@ -284,12 +280,28 @@ fn a_file_the_last_command_replaced_takes_no_output_of_an_earlier_job() {
 }
 
 #[test]
+fn a_pipe_is_as_wide_as_the_thread_limit() {
+    let pipe = |readers: usize| run(&format!("echo hi{}", " | cat".repeat(readers)));
+    assert_eq!(pipe(16).output, "hi");
+    assert_eq!(
+        pipe(17).output,
+        "dekopon-shell: all 17 shell threads this process allows are busy; run fewer pipeline stages or provider calls at once, or retry later"
+    );
+}
+
+#[test]
 fn a_refused_redirect_leaves_a_newer_file_alone() {
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
-        r#"echo old > x; { awk 'BEGIN { for (i = 0; i < 512; i++) printf "%01024d", i }' > h; for i in 1 2 3 4 5; do cat h >> h; done; true > x | cat; } & echo new > x; wait; cat x"#,
+        &format!(
+            "echo old > x; {{ true > x{}; }} & echo new > x; wait; cat x",
+            " | cat".repeat(17)
+        ),
         &WithJobs::default(),
     );
-    assert!(outcome.output.contains("33554432 bytes"), "{outcome:?}");
+    assert!(
+        outcome.output.contains("all 17 shell threads"),
+        "{outcome:?}"
+    );
     assert!(outcome.output.ends_with("\nnew"), "{outcome:?}");
 }
 

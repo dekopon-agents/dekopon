@@ -507,7 +507,7 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
 }
 
 #[test]
-fn a_check_shares_its_turns_memory_and_steps_with_everything_else_in_the_turn() {
+fn a_check_shares_its_turns_steps_with_everything_else_in_the_turn() {
     let limits = Limits {
         max_steps: 5_000,
         ..Limits::default()
@@ -518,24 +518,6 @@ fn a_check_shares_its_turns_memory_and_steps_with_everything_else_in_the_turn() 
         let outcome = shell.run_probe(script, ProbeRun::Initial(tree), &Provider::default());
         (outcome.output, outcome.exit_code)
     };
-    let holds_12_mib = "x=aaaaaaaaaaaa; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; \
-                        do x=\"$x$x\"; done; echo ${#x}";
-    let alone = tree();
-    assert_eq!(
-        check(holds_12_mib, &alone),
-        ("12582912".to_owned(), ExitCode::SUCCESS)
-    );
-    assert_eq!(alone.value_bytes(), 0);
-    let shared = tree();
-    let held = shared.retain(24 << 20).unwrap();
-    let (output, exit) = check(holds_12_mib, &shared);
-    assert_eq!(exit, ExitCode::SYNTAX, "{output}");
-    assert!(
-        output.contains(&limits.max_value_bytes.to_string()),
-        "{output}"
-    );
-    assert_eq!(shared.value_bytes(), held.bytes());
-
     // `loops(150)` takes 1,812 steps, and is lent 2,048.
     // `nested-steps` takes 3,000 of the turn's steps, as a script a provider starts does.
     let loops = |count: u32| format!("i=0; while [ $i -lt {count} ]; do i=$((i+1)); done");
@@ -551,7 +533,7 @@ fn a_check_shares_its_turns_memory_and_steps_with_everything_else_in_the_turn() 
 }
 
 #[test]
-fn a_check_that_is_killed_has_spent_its_steps_and_holds_no_memory() {
+fn a_check_that_is_killed_has_spent_its_steps() {
     let limits = Limits {
         timeout: Duration::from_millis(700),
         max_steps: u64::MAX,
@@ -565,7 +547,6 @@ fn a_check_that_is_killed_has_spent_its_steps_and_holds_no_memory() {
     );
     assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
     assert!(tree.steps() > 1_000, "{}", tree.steps());
-    assert_eq!(tree.value_bytes(), 0);
 }
 
 #[test]
@@ -724,7 +705,6 @@ fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
     };
     let limits = Limits {
         max_steps: u64::MAX,
-        max_value_bytes: u64::MAX,
         ..Limits::default()
     };
     let outcome = interpreter(limits).run(&format!("{script} &"), &provider);

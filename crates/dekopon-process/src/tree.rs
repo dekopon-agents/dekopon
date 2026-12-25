@@ -244,12 +244,6 @@ impl Allowance {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-pub struct Unused {
-    pub steps: u64,
-    pub value_bytes: u64,
-}
-
 // A write end of the socket to the process a script runs in. A script that one of its commands'
 // providers starts joins that process through it.
 #[derive(Clone, Debug)]
@@ -262,54 +256,12 @@ pub struct TreeContext {
     deadline: Instant,
     calls: CallBudget,
     steps: Arc<Allowance>,
-    retained: Arc<Allowance>,
     limits: Limits,
     threads: ShellThreads,
     usage: UsageMeter,
     pub job_assets: Option<JobAssets>,
     pub tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
     pub process: Option<ProcessLink>,
-}
-
-#[derive(Debug)]
-#[must_use]
-pub struct RetainedBytes {
-    allowance: Arc<Allowance>,
-    bytes: u64,
-}
-
-impl RetainedBytes {
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    pub fn shrink(&mut self, bytes: u64) {
-        debug_assert!(bytes <= self.bytes);
-        self.bytes -= bytes;
-        self.allowance.give(bytes);
-    }
-
-    pub fn grow(&mut self, bytes: u64) -> Result<(), LimitExceeded> {
-        if !self.allowance.take(bytes) {
-            return Err(LimitExceeded::ValueBytes {
-                maximum: self.allowance.maximum,
-            });
-        }
-        self.bytes += bytes;
-        Ok(())
-    }
-
-    pub fn lend(&mut self, short: u64, batch: u64) -> Option<u64> {
-        let granted = self.allowance.lend(short, batch)?;
-        self.bytes += granted;
-        Some(granted)
-    }
-}
-
-impl Drop for RetainedBytes {
-    fn drop(&mut self) {
-        self.allowance.give(self.bytes);
-    }
 }
 
 impl TreeContext {
@@ -322,7 +274,6 @@ impl TreeContext {
             deadline: started.checked_add(limits.timeout).unwrap_or(started),
             calls,
             steps: Allowance::own(limits.max_steps),
-            retained: Allowance::own(limits.max_value_bytes),
             limits,
             threads,
             usage: UsageMeter::default(),
@@ -333,17 +284,13 @@ impl TreeContext {
     }
 
     #[must_use]
-    pub fn borrowing(mut self, steps: Lender, value_bytes: Lender) -> Self {
+    pub fn borrowing(mut self, steps: Lender) -> Self {
         self.steps = Allowance::borrowed(self.limits.max_steps, steps);
-        self.retained = Allowance::borrowed(self.limits.max_value_bytes, value_bytes);
         self
     }
 
-    pub fn take_unused(&self) -> Unused {
-        Unused {
-            steps: self.steps.take_unused(),
-            value_bytes: self.retained.take_unused(),
-        }
+    pub fn take_unused_steps(&self) -> u64 {
+        self.steps.take_unused()
     }
 
     pub fn lend_steps(&self, short: u64, batch: u64) -> Option<u64> {
@@ -437,21 +384,8 @@ impl TreeContext {
         }
     }
 
-    pub fn retain(&self, bytes: u64) -> Result<RetainedBytes, LimitExceeded> {
-        let mut retained = RetainedBytes {
-            allowance: Arc::clone(&self.retained),
-            bytes: 0,
-        };
-        retained.grow(bytes)?;
-        Ok(retained)
-    }
-
     pub fn steps(&self) -> u64 {
         self.steps.used()
-    }
-
-    pub fn value_bytes(&self) -> u64 {
-        self.retained.used()
     }
 
     pub fn check_active(&self) -> Result<(), LimitExceeded> {
