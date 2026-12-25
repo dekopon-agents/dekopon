@@ -92,6 +92,7 @@ async fn a_third_start_runs_in_the_foreground_until_another_person_releases_a_sl
     assert_eq!(finished(&runner.jobs.list(&oa)[0]).0, JobOutcome::Killed);
     let output = tool_output_of(&runner, &models, route, b).await;
     assert!(output.lines().any(|line| line == "status=0"), "{output}");
+    assert!(notices.try_recv().is_err());
     assert_eq!(
         finished(&runner.jobs.list(&ob)[1]),
         (JobOutcome::Succeeded, ExitCode::SUCCESS)

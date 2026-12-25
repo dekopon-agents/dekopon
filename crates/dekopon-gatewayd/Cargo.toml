@@ -90,7 +90,7 @@ tokio-rustls.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 tracing-opentelemetry.workspace = true
-dekopon-test-support = { path = "../dekopon-test-support", features = ["agent-runtime"] }
+dekopon-test-support = { path = "../dekopon-test-support" }
 dekopon-brokerd.workspace = true
 dekopon-storage-host.workspace = true
 # The paused clock the progress-policy tests drive: keep-alive ticks, coalescing windows, and a

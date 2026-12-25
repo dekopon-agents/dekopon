@@ -587,7 +587,7 @@ async fn whatsapp_gif_and_webp_refusals_reach_the_agent_before_the_final_reply()
         (
             "image/gif",
             &include_bytes!("../../tests/fixtures/media/cat-gallop-animated.gif")[..],
-            "WhatsApp has no GIF type. Ask the user for an MP4 copy of chat-asset:1.",
+            "WhatsApp has no GIF type. Send a video of it instead: raster convert chat-asset:1 --format mp4. Without raster, ask the user for an MP4 copy.",
         ),
         (
             "image/webp",

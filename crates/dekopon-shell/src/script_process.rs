@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fs::File,
     io::Read as _,
     os::{
@@ -151,7 +150,6 @@ enum Message {
         short: u64,
     },
     Return(Unused),
-    Help,
     Describe(String),
     Note {
         text: String,
@@ -535,13 +533,6 @@ impl<'env> Host<'env> {
                 }
                 Message::Return(unused) => {
                     loans.settle(unused);
-                    continue;
-                }
-                Message::Help => {
-                    if let Some(socket) = descriptors.next() {
-                        self.answer(socket, &self.invoker.command_word_help(), None)
-                            .await;
-                    }
                     continue;
                 }
                 Message::Describe(capability) => {

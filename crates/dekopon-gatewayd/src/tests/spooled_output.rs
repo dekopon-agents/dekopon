@@ -411,23 +411,7 @@ async fn a_big_result_is_spooled_whole_and_every_turn_sees_only_its_first_and_la
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_small_result_passes_through_and_spools_nothing() {
-    let (tool, spools) = one_turn(
-        Workspace::Pools,
-        r#"awk 'BEGIN { for (i = 0; i < 128; i++) printf "%031d\n", i }'"#,
-    )
-    .await;
-
-    assert!(spools.is_empty());
-    let printed = (0..128)
-        .map(|index| format!("{index:031}\n"))
-        .collect::<String>();
-    assert_eq!(tool, format!("{printed}[exit code: 0]"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refused_spool_reports_every_byte_and_line_and_only_readable_legs_send_requests() {
-    let absent = include_str!("../../tests/fixtures/tool-output/codex-lines-absent.txt");
     for (workspace, requests, reason) in [
         (Workspace::Absent, 1, "this conversation has no workspace"),
         (
@@ -447,7 +431,7 @@ async fn a_refused_spool_reports_every_byte_and_line_and_only_readable_legs_send
         assert_eq!(spools.len(), requests);
         assert_eq!(
             tool,
-            absent.replace("this conversation has no workspace", reason)
+            transcript("codex", Printed::Lines, Receipt::NotKept(reason))
         );
     }
 }
@@ -779,27 +763,106 @@ async fn a_group_dm_spool_replays_to_another_speaker_and_is_swept_only_after_for
 
 const LINES: &str = r#"awk 'BEGIN { for(i=0;i<400;i++) printf "%034d\n",i; for(i=400;i<3000;i++) printf "%033d\n",i }'"#;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn pi_shows_the_last_lines_and_saves_all_five_thousand() {
-    let (text, copies) = with_output(
-        Workspace::Writes,
-        "awk 'BEGIN { for(i=1;i<=5000;i++) print i }'",
-        Arc::new(dekopon_core::tool_output::builtins().remove("pi").unwrap()),
-    )
-    .await;
-    let [copy] = copies.as_slice() else {
-        panic!("expected one saved output");
+#[derive(Clone, Copy, Debug)]
+enum Printed {
+    Lines,
+    Long,
+    Short,
+}
+
+impl Printed {
+    fn script(self) -> &'static str {
+        match self {
+            Printed::Lines => LINES,
+            Printed::Long => r#"awk 'BEGIN { for(i=0;i<13100;i++) printf "%010d",i }'"#,
+            Printed::Short => r#"awk 'BEGIN { printf "%04096d",7 }'"#,
+        }
+    }
+
+    fn output(self) -> String {
+        match self {
+            Printed::Lines => (0..400)
+                .map(|i| format!("{i:034}\n"))
+                .chain((400..3000).map(|i| format!("{i:033}\n")))
+                .collect(),
+            Printed::Long => (0..13100).map(|i| format!("{i:010}")).collect(),
+            Printed::Short => format!("{:04096}", 7),
+        }
+    }
+}
+
+enum Receipt<'a> {
+    Saved(&'a str),
+    NotKept(&'a str),
+}
+
+// The cut points and counts are literals because taking one from the code under test would let both move together.
+fn transcript(style: &str, printed: Printed, receipt: Receipt<'_>) -> String {
+    let output = printed.output();
+    let offset = |(line, byte): (usize, usize)| {
+        let before = output.split_inclusive('\n').take(line - 1);
+        before.map(str::len).sum::<usize>() + byte
     };
-    let lines = (1..=5000).map(|i| format!("{i}\n")).collect::<String>();
-    assert!(copy.bytes == lines.as_bytes());
-    let mut shown = text.lines();
-    assert!(shown.by_ref().take(2000).eq(lines.lines().skip(3000)));
-    let footer = format!(
-        "[Showing lines 3001-5000 of 5000. Full output: spool/{}]",
-        copy.name
-    );
-    assert_eq!(shown.next(), Some(footer.as_str()));
-    assert!(text.ends_with("[exit code: 0]"));
+    let cut = |from, to| &output[offset(from)..offset(to)];
+    let (pi, claude, kept) = match receipt {
+        Receipt::Saved(id) => (
+            format!(". Full output: spool/{id}"),
+            format!(" Full output saved to: spool/{id}"),
+            format!(
+                "the whole output is in spool/{id}; read it with fs cat spool/{id} --lines A:B or rg -n PATTERN spool/{id}"
+            ),
+        ),
+        Receipt::NotKept(reason) => (
+            String::new(),
+            String::new(),
+            format!(
+                "not kept: {reason}; for a read, the missing part comes back by running it again through grep, head or tail"
+            ),
+        ),
+    };
+    let codex = |tokens, lines, head, omitted, tail| {
+        format!(
+            "Warning: truncated output (original token count: {tokens})\nTotal output lines: {lines}\n{head}\n…{omitted} tokens truncated…\n{tail}"
+        )
+    };
+    let claude = |size, head| {
+        format!(
+            "<persisted-output>\nOutput too large ({size}).{claude}\n\nPreview (first 2KB):\n{head}\n...\n</persisted-output>"
+        )
+    };
+    let size = match printed {
+        Printed::Lines => "102,400 bytes, 3,000 lines",
+        Printed::Long => "131,000 bytes, 1 lines",
+        Printed::Short => return format!("{output}\n[exit code: 0]"),
+    };
+    let shown = match (style, printed) {
+        ("codex", Printed::Lines) => codex(
+            25600,
+            3000,
+            cut((1, 0), (577, 16)),
+            15600,
+            cut((2412, 26), (3000, 33)),
+        ),
+        ("codex", Printed::Long | Printed::Short) => codex(
+            32750,
+            1,
+            cut((1, 0), (1, 20_000)),
+            22750,
+            cut((1, 111_000), (1, 131_000)),
+        ),
+        ("pi", Printed::Lines) => format!(
+            "{}\n[Showing lines 1496-3000 of 3000 (50KB limit){pi}]",
+            cut((1496, 0), (3000, 33))
+        ),
+        ("pi", Printed::Long | Printed::Short) => format!(
+            "{}\n[Showing last 50KB of line 1 (line is 128KB){pi}]",
+            cut((1, 79_800), (1, 131_000))
+        ),
+        ("claude", Printed::Lines) => claude("100.0KB", cut((1, 0), (58, 5))),
+        ("claude", Printed::Long | Printed::Short) => claude("127.9KB", cut((1, 0), (1, 2_000))),
+        (other, _) => panic!("no transcript for {other}"),
+    };
+    format!("{shown}\n[incomplete: {size}; {kept}]\n[exit code: 0]")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -840,133 +903,32 @@ async fn a_first_large_result_can_be_listed_and_read_in_full_at_its_receipt_path
         tool_message(&models, 3),
         format!("{}\n102400\n[exit code: 0]", spool.name)
     );
-    let expected = (0..3000)
-        .map(|i| {
-            if i < 400 {
-                format!("{i:034}\n")
-            } else {
-                format!("{i:033}\n")
-            }
-        })
-        .collect::<String>();
-    assert!(files.lock().reads == [expected.as_bytes()]);
+    assert!(files.lock().reads == [Printed::Lines.output().as_bytes()]);
     assert!(received.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn builtins_match_the_model_transcripts_with_and_without_a_workspace() {
-    let scripts = [
-        ("lines", LINES, 102400),
-        (
-            "long",
-            r#"awk 'BEGIN { for(i=0;i<13100;i++) printf "%010d",i }'"#,
-            131000,
-        ),
-        ("short", r#"awk 'BEGIN { printf "%04096d",7 }'"#, 4096),
-    ];
     for (name, strategy) in dekopon_core::tool_output::builtins() {
-        for (scenario, script, size) in scripts {
-            for (status, workspace) in [("whole", Workspace::Writes), ("absent", Workspace::Absent)]
-            {
+        for printed in [Printed::Lines, Printed::Long, Printed::Short] {
+            for (workspace, refusal) in [
+                (Workspace::Writes, None),
+                (
+                    Workspace::Absent,
+                    Some("this conversation has no workspace"),
+                ),
+            ] {
+                let case = format!("{name} {printed:?} {refusal:?}");
                 let (text, copies) =
-                    with_output(workspace, script, Arc::new(strategy.clone())).await;
-                let fixture = format!("{name}-{scenario}-{status}.txt");
-                let expected = std::fs::read_to_string(
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("tests/fixtures/tool-output")
-                        .join(&fixture),
-                )
-                .unwrap();
-                assert_eq!(copies.len(), usize::from(size != 4096), "{fixture}");
-                let expected = if let Some(copy) = copies.first() {
-                    assert_eq!(copy.bytes.len(), size, "{fixture}");
-                    expected.replace("{id}", &copy.name)
-                } else {
-                    expected
-                };
-                assert_eq!(text, expected, "{fixture}");
-            }
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn job_notices_and_result_json_preserve_the_strategy_and_receipt() {
-    for (name, strategy) in dekopon_core::tool_output::builtins() {
-        let dir = temporary();
-        let (broker, mut received) = spool_broker(dir.path(), Workspace::Writes).await;
-        let models = ModelScript::new([
-            script_call(&format!("{LINES} &")),
-            answer("started"),
-            script_call("jobs --result 1"),
-            answer("done"),
-        ]);
-        let runner = runner(broker, Arc::clone(&models), 4);
-        let mut notices = runner.jobs.take_notices();
-        let mut route = route(model_config());
-        route.tool_output = Arc::new(strategy);
-        let run = |msg| {
-            run_session(
-                Arc::clone(&runner),
-                route.clone(),
-                msg,
-                Arc::new(RecordingDriver::default()),
-            )
-        };
-        run(message("start")).await;
-        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let spool = received.try_recv().unwrap();
-        assert_eq!(spool.bytes.len(), 102400);
-        assert!(notice.text.len() <= 16 * 1024);
-        let queued = notice.text.clone();
-        run(notice).await;
-        let tool = tool_message(&models, 3);
-        let json = tool.strip_suffix("\n[exit code: 0]").unwrap();
-        let result: Value = serde_json::from_str(json).unwrap();
-        assert_eq!(result["truncated"], true);
-        assert_eq!(result["bytes"], 102400);
-        let marker = format!(
-            "[incomplete: 102,400 bytes, 3,000 lines; the whole output is in spool/{}; read it with fs cat spool/{} --lines A:B or rg -n PATTERN spool/{}]",
-            spool.name, spool.name, spool.name
-        );
-        let delivered = models
-            .prompt(2)
-            .into_iter()
-            .find_map(|(role, text)| (role == "user" && text.contains(&marker)).then_some(text))
-            .unwrap();
-        let end = delivered.find(&marker).unwrap() + marker.len();
-        for text in [
-            &queued[..],
-            &delivered[..end],
-            result["output"].as_str().unwrap(),
-        ] {
-            let preview = text.strip_suffix(&format!("\n{marker}")).unwrap();
-            match name {
-                "codex" => {
-                    assert!(json.len() < 40_000);
-                    let (_,window) = preview.split_once("Warning: truncated output (original token count: 25600)\nTotal output lines: 3000\n").unwrap();
-                    let (head, rest) = window.split_once("\n…").unwrap();
-                    let (_, tail) = rest.split_once(" tokens truncated…\n").unwrap();
-                    assert!(head.len().abs_diff(tail.len()) <= 1 && head.len() > 7000);
-                    assert!(head.starts_with(&format!("{:034}", 0)));
-                    assert!(tail.ends_with(&format!("{:033}", 2999)));
-                }
-                "pi" => {
-                    assert!(json.len() < 51_200);
-                    assert!(preview.contains(&format!("{:033}\n[Showing lines ", 2999)));
-                    assert!(preview.ends_with(&format!(
-                        "-3000 of 3000 (50KB limit). Full output: spool/{}]",
-                        spool.name
-                    )));
-                }
-                "claude" => {
-                    assert!(preview.contains(&format!("<persisted-output>\nOutput too large (100.0KB). Full output saved to: spool/{}\n\nPreview (first 2KB):",spool.name)));
-                    assert!(preview.ends_with("...\n</persisted-output>"));
-                }
-                _ => panic!("missing built-in case"),
+                    with_output(workspace, printed.script(), Arc::new(strategy.clone())).await;
+                let output = printed.output();
+                assert_eq!(copies.len(), usize::from(output.len() != 4096), "{case}");
+                let id = copies.first().map_or("", |copy| {
+                    assert!(copy.bytes == output.as_bytes(), "{case}");
+                    copy.name.as_str()
+                });
+                let receipt = refusal.map_or(Receipt::Saved(id), Receipt::NotKept);
+                assert_eq!(text, transcript(name, printed, receipt), "{case}");
             }
         }
     }

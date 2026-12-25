@@ -17,11 +17,9 @@ mod bash;
 mod broker;
 mod brokerd;
 mod capture;
-mod driver;
 mod exported;
+mod invoker;
 mod model;
-#[cfg(feature = "agent-runtime")]
-mod runtime;
 mod transcripts;
 mod worker;
 
@@ -29,19 +27,10 @@ pub use bash::bash_52;
 pub use broker::{BrokerFixture, Reply, next_broker_reply};
 pub use brokerd::brokerd_path;
 pub use capture::{CaptureLayer, Fields, Record};
-pub use driver::{
-    DriverCall, FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver,
-    RecordingProgress, RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream,
-    RecordingTyping, StreamCall,
-};
 pub use exported::ExportedSpans;
+pub use invoker::run_parsed;
 pub use model::{ScriptedStreamModel, scripted_text};
-#[cfg(feature = "agent-runtime")]
-pub use runtime::BlockedRuntime;
-pub use transcripts::{
-    CODEX_RESPONSES_TOOL_CALL, CODEX_RESPONSES_TWO_DELTAS, OPENAI_CHAT_COMPLETIONS_TOOL_CALL,
-    OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,
-};
+pub use transcripts::{CODEX_RESPONSES_TWO_DELTAS, OPENAI_CHAT_COMPLETIONS_TWO_DELTAS};
 pub use worker::{serve_as_the_worker, supply_worker, worker_program};
 
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);

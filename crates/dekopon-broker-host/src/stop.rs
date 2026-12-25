@@ -56,7 +56,7 @@ async fn deliver(
 #[derive(Debug)]
 enum Picked {
     NotYet(Vec<(Upcalls, LeftWork)>),
-    Login(Option<SecretDrn>),
+    Login(SecretDrn),
 }
 
 // The gateway tells jobs apart by login, so work declared before this call's first request waits
@@ -74,14 +74,14 @@ impl Default for WorkByHost {
 }
 
 impl WorkByHost {
-    pub async fn settle(&self, login: Option<SecretDrn>) -> Result<(), ConversationClosed> {
+    pub async fn settle(&self, login: SecretDrn) -> Result<(), ConversationClosed> {
         let before = std::mem::replace(&mut *self.0.lock(), Picked::Login(login.clone()));
         let held = match before {
             Picked::NotYet(held) => held,
             Picked::Login(_) => return Ok(()),
         };
         for (upcalls, work) in held {
-            deliver(&upcalls, work, login.clone()).await?;
+            deliver(&upcalls, work, Some(login.clone())).await?;
         }
         Ok(())
     }
@@ -97,7 +97,7 @@ impl WorkByHost {
             }
             Picked::Login(login) => login.clone(),
         };
-        Ok(deliver(upcalls, work, login).await?)
+        Ok(deliver(upcalls, work, Some(login)).await?)
     }
 }
 
@@ -238,8 +238,8 @@ mod tests {
             heard
         };
         let call = async {
-            by_host.settle(Some(a)).await.unwrap();
-            by_host.settle(Some(b)).await.unwrap();
+            by_host.settle(a).await.unwrap();
+            by_host.settle(b).await.unwrap();
             by_host.declare(&send, work("second")).await.unwrap();
             drop(send);
         };
@@ -261,7 +261,12 @@ mod tests {
         let by_host = WorkByHost::default();
         by_host.declare(&send, work("first")).await.unwrap();
         drop(receive);
-        assert!(by_host.settle(None).await.is_err());
+        assert!(
+            by_host
+                .settle("drn:secret:farm/a".parse().unwrap())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

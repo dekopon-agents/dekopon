@@ -39,11 +39,6 @@ use dekopon_model::{
     },
 };
 use dekopon_process::CancelSignal;
-use dekopon_test_support::{
-    FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver, RecordingProgress,
-    RecordingReaction, RecordingStatus, RecordingSteerAck, RecordingStream, RecordingTyping,
-    StreamCall,
-};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::{net::UnixListener, sync::mpsc};
@@ -193,6 +188,7 @@ mod slack_room_stop;
 mod slack_sender;
 mod slack_socket;
 mod slack_stream;
+mod slack_thread_import;
 mod slack_threads;
 mod slack_uploads;
 pub(crate) mod spooled_output;

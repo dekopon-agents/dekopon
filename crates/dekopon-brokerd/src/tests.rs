@@ -676,6 +676,100 @@ async fn ca_bundles_refuse_malformed_der_at_boot_and_reload() {
 }
 
 #[tokio::test]
+async fn a_refused_non_public_https_entry_is_named() {
+    let uid = current_uid();
+    let directory = tempfile::tempdir().expect("create configuration fixture");
+    let path = directory.path().join("broker.yaml");
+    let mut listed = provider_config(uid, json!(["cli-probe.wasm"]));
+    listed["policiesPath"] = json!("policies.cedar");
+    listed["capabilities"] = probe_capabilities();
+    fs::write(
+        directory.path().join("cli-probe.wasm"),
+        b"component fixture",
+    )
+    .expect("write provider path fixture");
+    write_owner_only(
+        &directory.path().join("policies.cedar"),
+        POLICIES.as_bytes(),
+    );
+
+    listed["http"] =
+        json!({"nonPublicHttps": ["mail.internal.example:443", "mail.internal.example:8443"]});
+    write_config(&path, &listed);
+    let resolved = config::load(&path, uid)
+        .await
+        .expect("one host may be listed on two ports, 443 among them");
+    assert_eq!(resolved.host_options.non_public_https.len(), 2);
+
+    for (entry, label) in [
+        ("files.internal.example", "`files.internal.example`"),
+        (
+            "files.internal.example:https",
+            "`files.internal.example:https`",
+        ),
+        ("10.43.0.1:443", "`10.43.0.1:443`"),
+        (
+            "https://files.internal.example:443",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "alice:hunter2@files.internal.example:443",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "https://alice:hunter2@files.internal.example:443/",
+            "number 2, for host `files.internal.example`,",
+        ),
+        (
+            "files.internal.example:443/hunter2?token=hunter2#hunter2",
+            "number 2, for host `files.internal.example`,",
+        ),
+        ("hunter2/x@files.internal.example:443", "number 2"),
+        ("alice:hunter2/x@files.internal.example:443", "number 2"),
+        ("alice:hunter2%40files.internal.example:443", "number 2"),
+    ] {
+        listed["http"]["nonPublicHttps"][1] = json!(entry);
+        write_config(&path, &listed);
+        let error = config::load(&path, uid)
+            .await
+            .expect_err("a malformed entry must refuse startup");
+        let reason = dekopon_broker_host::NonPublicHttpsAuthority::new(entry)
+            .expect_err("the entry is malformed");
+        assert_eq!(
+            error.to_string(),
+            format!("http.nonPublicHttps entry {label} is invalid: {reason}")
+        );
+        assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
+    }
+
+    listed["http"]["nonPublicHttps"][1] = json!("MAIL.internal.example:443");
+    write_config(&path, &listed);
+    let error = config::load(&path, uid)
+        .await
+        .expect_err("a repeated entry must refuse startup");
+    assert!(
+        matches!(&error, config::ConfigError::DuplicateNonPublicHttps { entry }
+            if entry == "MAIL.internal.example:443"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .ends_with("`MAIL.internal.example:443` is a duplicate"),
+        "{error}"
+    );
+
+    listed["http"]["nonPublicHttps"] = (1..=9)
+        .map(|port| json!(format!("mail.internal.example:{port}")))
+        .collect();
+    write_config(&path, &listed);
+    assert!(matches!(
+        config::load(&path, uid).await,
+        Err(config::ConfigError::TooManyNonPublicHttps { maximum: 8 })
+    ));
+}
+
+#[tokio::test]
 async fn plaintext_hosts_are_validated_at_startup() {
     let uid = current_uid();
     let directory = tempfile::tempdir().expect("create configuration fixture");
@@ -754,15 +848,6 @@ async fn plaintext_hosts_are_validated_at_startup() {
         Err(config::ConfigError::InvalidProviderSettings)
     ));
     private["providerSettings"]["openobserve"] = json!({"url": "https://openobserve-tls.openobserve.svc.cluster.local:5443/openobserve", "org": "default", "stream": "dekopon"});
-    private["http"]["nonPublicHttps"][0] =
-        json!("openobserve-tls.openobserve.svc.cluster.local:5443/path");
-    write_config(&path, &private);
-    assert!(matches!(
-        config::load(&path, uid).await,
-        Err(config::ConfigError::InvalidHttpsConfiguration)
-    ));
-    private["http"]["nonPublicHttps"][0] =
-        json!("openobserve-tls.openobserve.svc.cluster.local:5443");
     fs::write(&ca_file, b"not pem").expect("replace public test root");
     write_config(&path, &private);
     assert!(matches!(
@@ -5325,6 +5410,7 @@ forbid(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:example/login");
 "#;
+const LOGIN_UNUSABLE: &str = ": drn:secret:example/login can't be used here";
 const LOGIN_CLOSED_HERE: &str = ": this login isn't open to the person asking";
 const FETCH_WITH_LOGIN: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\", --bearer, \"drn:secret:example/login\"], capability: http-probe.fetch}\n";
 const FETCH: &str = "    - {step: fetch, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch}\n";
@@ -5335,7 +5421,7 @@ async fn a_step_naming_a_login_the_secret_map_does_not_bind_to_its_call_is_refus
     fixture.write(MAPPED_SUBJECT, FETCH_WITH_LOGIN);
     fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.conditional-write", "");
     fixture
-        .assert_login_refused("", "fetch-for-chat-agent")
+        .assert_login_refused(LOGIN_UNUSABLE, "fetch-for-chat-agent")
         .await;
 
     fixture.log_in(&json!([WORKFLOW_LOGIN]), "http-probe.fetch", "");
@@ -5349,7 +5435,7 @@ async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
     let pick = json!([WORKFLOW_LOGIN]);
     fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused(LOGIN_CLOSED_HERE, "fetch-for-chat-agent, no-login")
+        .assert_login_refused(LOGIN_UNUSABLE, "fetch-for-chat-agent, no-login")
         .await;
 
     fixture.log_in(&pick, "http-probe.fetch", "");
@@ -5413,6 +5499,21 @@ async fn a_step_is_refused_when_its_command_has_no_login_or_only_one_to_name() {
             "{refusal}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_step_naming_no_login_passes_with_the_one_pick_open_to_its_person() {
+    let fixture = WorkflowFixture::new();
+    fixture.write(MAPPED_SUBJECT, FETCH);
+    let permit = LOGIN_FORBIDDEN
+        .replace("no-login", "own-login")
+        .replace("forbid", "permit");
+    fixture.log_in(
+        &json!({"pick": [WORKFLOW_LOGIN]}),
+        "http-probe.fetch",
+        &permit,
+    );
+    assert!(fixture.refusals().await.is_empty());
 }
 
 #[tokio::test]

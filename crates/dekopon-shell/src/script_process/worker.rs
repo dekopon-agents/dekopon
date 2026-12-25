@@ -287,17 +287,6 @@ impl CapabilityInvoker for Gateway {
         self.surface.command_words.clone()
     }
 
-    fn command_word_help(&self) -> BTreeMap<String, String> {
-        match self.control.ask(&Message::Help, &[]) {
-            Ok(Ok((pages, _))) => pages,
-            Ok(Err(TooLarge { .. })) => BTreeMap::new(),
-            Err(error) => {
-                Streams::open_failed(&error);
-                BTreeMap::new()
-            }
-        }
-    }
-
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         let description = match self
             .control

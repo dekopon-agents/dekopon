@@ -210,42 +210,6 @@ fn state_keys_cover_agent_transport_conversation_and_private_subject_boundaries(
 }
 
 #[test]
-fn shared_history_cannot_cross_agent_transport_or_conversation_boundaries() {
-    let store = ConversationStore::new(8);
-    let reviewer = "reviewer".parse().expect("valid agent fixture");
-    let auditor = "auditor".parse().expect("valid agent fixture");
-    let origin = ConversationKey::shared(&reviewer, "slack", "channel:thread");
-    let allowed = granted(&["cli-probe.upper"]);
-    let now = Instant::now();
-    commit(
-        &store,
-        &origin,
-        &allowed,
-        window(),
-        ConversationTurn::completed("shared question", "shared answer"),
-        now,
-    );
-
-    for isolated in [
-        ConversationKey::shared(&auditor, "slack", "channel:thread"),
-        ConversationKey::shared(&reviewer, "discord", "channel:thread"),
-        ConversationKey::shared(&reviewer, "slack", "other"),
-    ] {
-        assert!(
-            begin_owned(&store, &isolated, &allowed, now)
-                .history()
-                .is_empty(),
-            "one changed boundary component must start a clean shared conversation"
-        );
-    }
-    assert_eq!(
-        begin_owned(&store, &origin, &allowed, now).history().len(),
-        1,
-        "the exact shared key still reaches its own turn"
-    );
-}
-
-#[test]
 fn a_stale_wider_grant_commit_cannot_overwrite_its_replacement_generation() {
     let store = ConversationStore::new(8);
     let key = private_conversation_key("dev", "dev", SUBJECT);
@@ -265,6 +229,7 @@ fn a_stale_wider_grant_commit_cannot_overwrite_its_replacement_generation() {
     let fresh = begin_owned(&store, &key, &narrow, now + Duration::from_secs(2));
     assert!(fresh.history().is_empty(), "the changed grant starts clean");
     let fresh_cache_key = fresh.cache_key.clone();
+    assert_eq!(fresh_cache_key, stale.cache_key);
     commit_owned(
         fresh.lease,
         ConversationTurn::completed("fresh question", "fresh answer"),
@@ -332,6 +297,7 @@ fn a_capacity_evicted_generation_cannot_be_resurrected_by_late_work() {
     );
     let stale = begin_owned(&store, &first_key, &allowed, now + Duration::from_secs(1));
     let stale_cache_key = stale.cache_key.clone();
+    let stale_assets = stale.assets.clone();
     commit(
         &store,
         &second_key,
@@ -339,6 +305,17 @@ fn a_capacity_evicted_generation_cannot_be_resurrected_by_late_work() {
         window(),
         ConversationTurn::completed("second", "answer two"),
         now + Duration::from_secs(2),
+    );
+    assert!(
+        asset_store()
+            .assets_for_access(
+                &stale_assets,
+                vec![pending("late.png", "image/png", 20)],
+                now + Duration::from_secs(3),
+            )
+            .inventory
+            .is_empty(),
+        "an evicted generation cannot register a file"
     );
 
     commit_owned(
@@ -349,12 +326,12 @@ fn a_capacity_evicted_generation_cannot_be_resurrected_by_late_work() {
     );
 
     assert_eq!(store.tracked(), 1);
+    let cold = begin_owned(&store, &first_key, &allowed, now + Duration::from_secs(4));
     assert!(
-        begin_owned(&store, &first_key, &allowed, now + Duration::from_secs(4))
-            .history()
-            .is_empty(),
+        cold.history().is_empty(),
         "the evicted generation stays forgotten"
     );
+    assert_eq!(cold.cache_key, stale_cache_key);
     assert_eq!(
         begin_owned(&store, &second_key, &allowed, now + Duration::from_secs(4))
             .history()

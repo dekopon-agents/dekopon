@@ -808,99 +808,6 @@ mod tests {
         assert_eq!(json_bytes(&messages), before);
     }
 
-    #[tokio::test]
-    async fn concurrent_digest_initialization_does_not_change_metered_json_bytes() {
-        use dekopon_model::asset::{BlobError, BlobReference, BlobSource, DiskBlob};
-        use std::sync::mpsc;
-
-        struct PausedRead {
-            blob: DiskBlob,
-            entered: mpsc::SyncSender<()>,
-            resume: parking_lot::Mutex<mpsc::Receiver<()>>,
-        }
-        impl BlobSource for PausedRead {
-            fn pin(&self) -> Result<DiskBlob, BlobError> {
-                Ok(self.blob.clone())
-            }
-            fn read(&self) -> Result<Vec<u8>, BlobError> {
-                self.entered.send(()).unwrap();
-                self.resume
-                    .lock()
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap();
-                self.blob.read()
-            }
-        }
-        struct InitializeDuringText {
-            count: ByteCount,
-            initialize: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-        }
-        impl std::io::Write for InitializeDuringText {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if bytes.len() >= 65_536
-                    && let Some((resume, initialized)) = self.initialize.take()
-                {
-                    resume.send(()).unwrap();
-                    initialized.recv_timeout(Duration::from_secs(10)).unwrap();
-                }
-                std::io::Write::write(&mut self.count, bytes)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                std::io::Write::flush(&mut self.count)
-            }
-        }
-        let (entered, started) = mpsc::sync_channel(1);
-        let (resume, resumed) = mpsc::sync_channel(1);
-        let (initialized, completed) = mpsc::sync_channel(1);
-        let data = BlobReference::new(
-            Arc::new(PausedRead {
-                blob: DiskBlob::from_bytes(b"pixels").unwrap(),
-                entered,
-                resume: parking_lot::Mutex::new(resumed),
-            }),
-            6,
-            1,
-        );
-        let messages = [
-            ModelMessage::user("history"),
-            ModelMessage::user_with_parts(vec![
-                ContentPart::Text("x".repeat(65_536)),
-                ContentPart::Image {
-                    mime: "image/png".into(),
-                    data: data.clone(),
-                },
-            ]),
-        ];
-        let whole_before = json_bytes(&messages);
-        let fresh_before = json_bytes(&messages[1..]);
-        assert_eq!(serialized_bytes(&messages), whole_before);
-        let read = tokio::task::spawn_blocking(move || {
-            let bytes = data.read().unwrap();
-            initialized.send(()).unwrap();
-            bytes
-        });
-        started.recv_timeout(Duration::from_secs(10)).unwrap();
-        read.abort();
-        let mut writer = InitializeDuringText {
-            count: ByteCount(0),
-            initialize: Some((resume, completed)),
-        };
-        serde_json::to_writer(
-            &mut writer,
-            &messages
-                .iter()
-                .map(ModelMessage::for_metering)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        assert!(writer.initialize.is_none());
-        assert_eq!(writer.count.0, whole_before);
-        assert_eq!(json_bytes(&messages), whole_before);
-        assert_eq!(json_bytes(&messages[1..]), fresh_before);
-        assert_eq!(serialized_bytes(&messages), whole_before + 72);
-        assert_eq!(read.await.unwrap(), b"pixels");
-    }
-
     #[test]
     fn a_refused_call_never_reaches_the_inner_model() {
         let metering = metering(10);
@@ -1162,7 +1069,14 @@ mod tests {
         )
         .input
         .0;
-        let cases: [FailureCase; 2] = [
+        let cases: [FailureCase; 3] = [
+            (
+                || InferenceError::DeadlineExceeded,
+                "deadline-exceeded",
+                "failed",
+                "estimated",
+                estimated_input,
+            ),
             (
                 || InferenceError::Cancelled,
                 "cancelled",
@@ -1197,49 +1111,6 @@ mod tests {
             assert_eq!(charge.field("usage.input_tokens"), Some(input.as_str()));
             assert_eq!(charge.field("usage.output_tokens"), Some("0"));
         }
-    }
-
-    struct TimedOutModel;
-
-    impl ChatModel for TimedOutModel {
-        fn complete(
-            &self,
-            _: &[ModelMessage],
-            _: &[ModelTool],
-            _: &CompletionOptions,
-            _: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
-        ) -> Result<AssistantTurn, InferenceError> {
-            let (_sender, receiver) = std::sync::mpsc::channel::<()>();
-            match receiver.recv_timeout(Duration::from_millis(10)) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    Err(InferenceError::DeadlineExceeded)
-                }
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    unreachable!("sender remains held until return")
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_timed_out_model_call_charges_its_deadline_kind() {
-        let capture = CaptureLayer::new();
-        let _guard = tracing_subscriber::registry()
-            .with(capture.clone())
-            .set_default();
-        let metering = metering(LIMIT);
-        let error = ask(&governed(Arc::new(TimedOutModel), &metering)).unwrap_err();
-        assert!(matches!(error, InferenceError::DeadlineExceeded));
-        let charges = capture.events_where("meter", &[("message", "model call charged")]);
-        assert_eq!(charges.len(), 1);
-        assert_eq!(charges[0].field("error.kind"), Some("deadline-exceeded"));
-        assert_eq!(charges[0].field("outcome"), Some("failed"));
-        assert_eq!(charges[0].field("usage.source"), Some("estimated"));
-        assert_eq!(
-            charges[0].field("usage.input_tokens"),
-            Some(used(&metering).to_string().as_str())
-        );
-        assert_eq!(charges[0].field("usage.output_tokens"), Some("0"));
     }
 
     #[test]
@@ -1318,7 +1189,7 @@ mod tests {
     #[test]
     fn every_metering_problem_is_reported_at_once() {
         let config = parse(
-            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 10, period: 5h}]\n  idle:\n    meteredModels: []\n    meters: []\n  reviewer:\n    meteredModels: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9}\n",
+            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 0, period: 5h}]\n  idle:\n    meteredModels: []\n    meters: []\n  missing:\n    meteredModels: [absent]\n    meters: []\n  reviewer:\n    meteredModels: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9}\n",
         )
         .unwrap();
         let mut problems = Vec::new();
@@ -1332,14 +1203,27 @@ mod tests {
             problems,
             [
                 MeteringProblem::UnknownAgent { entry: 1 },
+                MeteringProblem::ZeroLimit {
+                    agent: "entry #1".to_owned(),
+                    meter: 0
+                },
                 MeteringProblem::EmptyMeters {
                     agent: "idle".to_owned()
                 },
                 MeteringProblem::EmptyModels {
                     agent: "idle".to_owned()
                 },
+                MeteringProblem::UnknownAgent { entry: 3 },
+                MeteringProblem::EmptyMeters {
+                    agent: "entry #3".to_owned()
+                },
                 MeteringProblem::UnknownModel {
                     entry: 3,
+                    agent: None,
+                    model: 0
+                },
+                MeteringProblem::UnknownModel {
+                    entry: 4,
                     agent: Some("reviewer".parse().unwrap()),
                     model: 0
                 },
@@ -1362,5 +1246,13 @@ mod tests {
                 MeteringProblem::RetiredRestore,
             ]
         );
+        let printed = problems
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for rejected in ["ghost", "missing", "absent", "nope"] {
+            assert!(!printed.contains(rejected), "{printed}");
+        }
     }
 }

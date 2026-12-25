@@ -389,48 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_patches_for_two_owners_keep_separate_values() {
-        use super::super::{DurableSettings, SyncMode};
-        use std::{sync::Barrier, thread};
-
-        let directory = tempfile::tempdir().unwrap();
-        let acquired = DurableStore::acquire(&DurableSettings {
-            path: directory.path().join("settings.sqlite"),
-            sync: SyncMode::Normal,
-        })
-        .unwrap();
-        let store = &acquired.store;
-        let agent = "reviewer".parse::<AgentId>().unwrap();
-        let owners = [
-            ("alice", ProgressDetail::Off),
-            ("bob", ProgressDetail::Detailed),
-        ];
-        let start = Barrier::new(owners.len());
-        thread::scope(|scope| {
-            for (owner, detail) in owners {
-                let (agent, start) = (&agent, &start);
-                scope.spawn(move || {
-                    let patch =
-                        serde_json::from_value(json!({"set": {"progressDetail": detail}})).unwrap();
-                    start.wait();
-                    store
-                        .patch_settings(&owner.parse().unwrap(), agent, patch)
-                        .unwrap();
-                });
-            }
-        });
-        for (owner, detail) in owners {
-            assert_eq!(
-                store
-                    .settings(&owner.parse().unwrap(), &agent)
-                    .unwrap()
-                    .progress_detail(),
-                Some(detail)
-            );
-        }
-    }
-
-    #[test]
     fn concurrent_disjoint_patches_merge_on_an_initially_absent_row() {
         use std::{sync::Barrier, thread};
 

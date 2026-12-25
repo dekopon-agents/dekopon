@@ -792,7 +792,7 @@ async fn whatsapp_gif_and_either_webp_shape_refuse_before_any_requests() {
             "image/gif",
             &include_bytes!("../../../tests/fixtures/media/cat-gallop-animated.gif")[..],
             MediaSendRefusal::WhatsappGif { asset },
-            "WhatsApp has no GIF type. Ask the user for an MP4 copy of attachment 1.",
+            "WhatsApp has no GIF type. Send a video of it instead: raster convert attachment 1 --format mp4. Without raster, ask the user for an MP4 copy.",
         ),
         (
             "image/webp",

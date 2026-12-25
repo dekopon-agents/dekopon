@@ -20,8 +20,8 @@ mod vm_preconditions;
 pub use body::{BodyRefused, BodyReserve};
 pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use login::{
-    HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, SECRET_DENIED,
-    SECRET_UNBOUND, UnusableLogin,
+    AskedLogin, AskedScope, HostLogin, HostLogins, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal,
+    LoginRequest, SECRET_DENIED, SECRET_UNBOUND, UnusableLogin,
 };
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
@@ -115,8 +115,18 @@ pub enum RequestRefusal {
 enum DenialCause {
     Rule,
     Host(String),
-    UnboundLogin { host: String },
-    ClosedLogin,
+    UnboundLogin {
+        host: String,
+        asked: AskedScope,
+    },
+    OutsideLogin {
+        login: AskedLogin,
+        only_query: bool,
+        asked: AskedScope,
+    },
+    ClosedLogin {
+        asked: AskedScope,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,7 +156,7 @@ impl RequestDenial {
         }
     }
 
-    pub fn detail(&self) -> ProviderFailureDetail {
+    pub fn detail(&self, way_on: &str) -> ProviderFailureDetail {
         let Self {
             method,
             path,
@@ -156,14 +166,30 @@ impl RequestDenial {
         let mut message = match cause {
             DenialCause::Rule => format!("a rule here refuses {method} {path}"),
             DenialCause::Host(reason) => format!("{method} {path}: {reason}"),
-            DenialCause::UnboundLogin { host } => {
+            DenialCause::OutsideLogin {
+                login, only_query, ..
+            } => {
+                let query = if *only_query { " with a query" } else { "" };
+                let outside = match login {
+                    AskedLogin::Sends(secret) => secret.as_str(),
+                    AskedLogin::SendsNothing => "what this command may send without a login",
+                };
                 return ProviderFailureDetail::new(
                     self.label(),
-                    &format!("{LOGIN_UNBOUND} for {host}"),
+                    &format!("{method} {path}{query} is outside {outside}{way_on}"),
                 );
             }
-            DenialCause::ClosedLogin => {
-                return ProviderFailureDetail::new(self.label(), LOGIN_CLOSED);
+            DenialCause::UnboundLogin { host, .. } => {
+                return ProviderFailureDetail::new(
+                    self.label(),
+                    &format!("{LOGIN_UNBOUND} for {host}{way_on}"),
+                );
+            }
+            DenialCause::ClosedLogin { .. } => {
+                return ProviderFailureDetail::new(
+                    self.label(),
+                    &format!("{LOGIN_CLOSED}{way_on}"),
+                );
             }
         };
         if !advice.is_empty() {
@@ -176,16 +202,40 @@ impl RequestDenial {
     #[must_use]
     pub fn unbound_login_host(&self) -> Option<&str> {
         match &self.cause {
-            DenialCause::UnboundLogin { host } => Some(host),
-            DenialCause::Rule | DenialCause::Host(_) | DenialCause::ClosedLogin => None,
+            DenialCause::UnboundLogin { host, .. } => Some(host),
+            DenialCause::Rule
+            | DenialCause::Host(_)
+            | DenialCause::OutsideLogin { .. }
+            | DenialCause::ClosedLogin { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn outside_login(&self) -> Option<&AskedLogin> {
+        match &self.cause {
+            DenialCause::OutsideLogin { login, .. } => Some(login),
+            DenialCause::Rule
+            | DenialCause::Host(_)
+            | DenialCause::UnboundLogin { .. }
+            | DenialCause::ClosedLogin { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn asked_of_a_login(&self) -> Option<&AskedScope> {
+        match &self.cause {
+            DenialCause::UnboundLogin { asked, .. }
+            | DenialCause::OutsideLogin { asked, .. }
+            | DenialCause::ClosedLogin { asked } => Some(asked),
+            DenialCause::Rule | DenialCause::Host(_) => None,
         }
     }
 
     const fn label(&self) -> &'static str {
         match self.cause {
-            DenialCause::Rule | DenialCause::Host(_) => "denied",
+            DenialCause::Rule | DenialCause::Host(_) | DenialCause::OutsideLogin { .. } => "denied",
             DenialCause::UnboundLogin { .. } => SECRET_UNBOUND,
-            DenialCause::ClosedLogin => SECRET_DENIED,
+            DenialCause::ClosedLogin { .. } => SECRET_DENIED,
         }
     }
 }
@@ -310,15 +360,18 @@ impl PolicyViolation {
                 request, cause, sent,
             ))))
         };
-        match error.login.as_deref() {
-            Some(LoginRefusal::Unbound { host }) => {
-                return denied(DenialCause::UnboundLogin { host: host.clone() });
-            }
-            Some(LoginRefusal::Closed) => return denied(DenialCause::ClosedLogin),
-            Some(LoginRefusal::Failed(failure)) => {
-                return Some(Self::Login(Box::new(failure.clone())));
-            }
-            None => {}
+        if let Some(login::RefusedLogin { refusal, asked }) = error.login.as_deref() {
+            let asked = asked.clone();
+            return match refusal.clone() {
+                LoginRefusal::Unbound { host } => denied(DenialCause::UnboundLogin { host, asked }),
+                LoginRefusal::Outside { login, only_query } => denied(DenialCause::OutsideLogin {
+                    login,
+                    only_query,
+                    asked,
+                }),
+                LoginRefusal::Closed => denied(DenialCause::ClosedLogin { asked }),
+                LoginRefusal::Failed(failure) => Some(Self::Login(Box::new(failure))),
+            };
         }
         match error.code {
             ErrorCode::Denied => {
@@ -358,7 +411,7 @@ pub struct HttpError {
     request_limit: Option<u32>,
     transport_cause: Option<String>,
     refusal: Option<RequestRefusal>,
-    login: Option<Box<LoginRefusal>>,
+    login: Option<Box<login::RefusedLogin>>,
     // Set when `message` names where the request was going, which the console never prints.
     console_message: Option<&'static str>,
 }
@@ -465,11 +518,12 @@ impl NonPublicHttpsAuthority {
             || url.path() != "/"
             || url.query().is_some()
             || url.fragment().is_some()
-            || url.port().is_none()
             || !is_bare_hostname(host)
             || host.parse::<IpAddr>().is_ok()
-            || !authority
-                .eq_ignore_ascii_case(&format!("{host}:{}", url.port().unwrap_or_default()))
+            || !authority.eq_ignore_ascii_case(&format!(
+                "{host}:{}",
+                url.port_or_known_default().unwrap_or_default()
+            ))
         {
             return Err("authority must be an exact DNS hostname and explicit port");
         }
@@ -2524,25 +2578,6 @@ fn single_content_type(headers: &HeaderMap) -> Option<&str> {
     value.to_str().ok()
 }
 
-fn secret_allows_request(secret: &SecretUseGrant, request: &PreparedRequest) -> bool {
-    let port = request
-        .url
-        .port_or_known_default()
-        .unwrap_or(DEFAULT_HTTPS_PORT);
-    secret
-        .allowed_paths
-        .iter()
-        .any(|rule| rule.matches(request.url.path()))
-        && secret
-            .allowed_methods
-            .iter()
-            .any(|method| method == request.method.as_str())
-        && secret.allowed_hosts.iter().any(|authority| {
-            authority_matches(authority, &request.host, port, request.url.scheme())
-        })
-        && (secret.allow_query || request.url.query().is_none())
-}
-
 async fn resolve_destination(
     lookup: impl Future<Output = std::io::Result<impl Iterator<Item = SocketAddr>>>,
 ) -> Result<Vec<SocketAddr>, HttpError> {
@@ -3028,7 +3063,7 @@ mod tests {
             else {
                 panic!("expected an HTTP denial");
             };
-            assert_eq!(denial.detail().message, expected);
+            assert_eq!(denial.detail("").message, expected);
         }
     }
 
@@ -3061,7 +3096,7 @@ mod tests {
             panic!("expected an HTTP denial");
         };
         assert_eq!(
-            denial.detail().message,
+            denial.detail("").message,
             "GET [REDACTED]: HTTP method is not authorized for this invocation\n[REDACTED]"
         );
         assert!(!capture.text().contains("fixture-secret-value"));
@@ -3480,6 +3515,13 @@ mod tests {
             "*.openobserve.svc.cluster.local:5443",
             "169.254.169.254:5443",
             "openobserve-tls.openobserve.svc.cluster.local:5443@evil.example:443",
+            "mail.internal.example",
+            "mail.internal.example:",
+            "mail.internal.example:0443",
+            "user@mail.internal.example:443",
+            "mail.internal.example:443/path",
+            "10.43.0.1:443",
+            "[fd00::1]:443",
         ] {
             assert!(
                 super::NonPublicHttpsAuthority::new(authority).is_err(),
@@ -3915,7 +3957,7 @@ mod tests {
             let Some(PolicyViolation::Denied(denial)) = client.take_policy_violation("") else {
                 panic!("expected an HTTP denial");
             };
-            assert_eq!(denial.detail().message, format!("GET /: {expected}"));
+            assert_eq!(denial.detail("").message, format!("GET /: {expected}"));
         }
     }
 
@@ -5467,6 +5509,53 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::Denied, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_port_443_opens_a_private_address_on_that_port_only() {
+        let ceilings = HttpHostCeilings {
+            non_public_https: std::sync::Arc::new(vec![
+                super::NonPublicHttpsAuthority::new("mail.internal.example:443").unwrap(),
+            ]),
+            ..HttpHostCeilings::default()
+        };
+        for (allowed, uri, port, refused) in [
+            (
+                "mail.internal.example",
+                "https://mail.internal.example/",
+                443,
+                None,
+            ),
+            (
+                "mail.internal.example:443",
+                "https://mail.internal.example:443/",
+                443,
+                None,
+            ),
+            (
+                "mail.internal.example:8443",
+                "https://mail.internal.example:8443/",
+                8443,
+                Some(ErrorCode::Denied),
+            ),
+        ] {
+            let grant = grant(allowed.to_owned(), "GET");
+            let mut client = BufferedHttpClient::authorized(
+                grant.clone(),
+                ceilings.clone(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            client.resolver_answer = Some(vec![address("10.43.0.1", port)]);
+            let mut request = Request {
+                method: "GET".to_owned(),
+                uri: uri.to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            let error = client.prepare(&mut request, &grant, None).await.err();
+            assert_eq!(error.map(|error| error.code), refused, "{uri}");
         }
     }
 

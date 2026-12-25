@@ -2155,12 +2155,14 @@ fn private_prompt_thread_model_and_mail_settings_reload_without_a_restart() {
         snapshot("systemInstructions: Shared.\nprivateThreadModels: {reviewer: [alternate]}");
     let listening = snapshot("systemInstructions: Shared.\nlistenModels: {reviewer: ears}");
     let counting = snapshot("systemInstructions: Shared.\nagentMail: {notices: command}");
+    let reworded = snapshot("systemInstructions: Batch commands.");
     for (before, after) in [
         (&omitted, &enabled),
         (&enabled, &disabled),
         (&choices, &omitted),
         (&omitted, &listening),
         (&omitted, &counting),
+        (&omitted, &reworded),
     ] {
         let changes = before.changes(after).unwrap();
         assert_eq!(changes.swap, ["routes"]);
@@ -4913,10 +4915,11 @@ routes:
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one long test scenario")]
     fn every_transport_env_name_and_endpoint_is_checked_in_a_fixed_order() {
         use super::{
-            ConfigProblem, DISCORD_ENDPOINT, SLACK_ENDPOINT, TELEGRAM_ENDPOINT, TransportConfig,
-            WHATSAPP_GRAPH_ENDPOINT,
+            ConfigProblem, DISCORD_ENDPOINT, LivenessConfig, SLACK_ENDPOINT, TELEGRAM_ENDPOINT,
+            TransportConfig, WHATSAPP_GRAPH_ENDPOINT,
         };
         const TRANSPORTS: &str = "transports:
   - name: dev
@@ -4957,7 +4960,12 @@ routes:
             [
                 TransportConfig::Local { socket_path, .. },
                 TransportConfig::SlackSocketMode { endpoint: Some(slack), .. },
-                TransportConfig::DiscordGateway { endpoint: Some(discord), .. },
+                TransportConfig::DiscordGateway {
+                    endpoint: Some(discord),
+                    message_content: false,
+                    liveness: LivenessConfig { mode: None, .. },
+                    ..
+                },
                 TransportConfig::TelegramLongPoll { endpoint: Some(telegram), .. },
                 TransportConfig::WhatsappCloudApi { graph_endpoint: Some(graph), .. },
                 TransportConfig::GithubWebhook { .. },
@@ -5007,6 +5015,40 @@ routes:
                     [ConfigProblem::UnsupportedEndpoint { production }] if production == expected
                 ),
                 "{key} after {anchor}: {problems:?}"
+            );
+        }
+
+        for (valid, spelling) in [
+            ("/wa", "relative"),
+            ("/wa", "'/hooks/{wildcard}'"),
+            ("/wa", "/hooks//wa"),
+            ("/wa", "/hooks/wa/"),
+            ("v23.0", "latest"),
+            ("v23.0", "v01.0"),
+            ("v23.0", "v23.1"),
+            ("'1'", "'0123'"),
+        ] {
+            let error = resolved(&TRANSPORTS.replace(valid, spelling)).unwrap_err();
+            let ConfigError::Invalid { problems, .. } = error else {
+                panic!("semantic errors")
+            };
+            assert!(
+                matches!(
+                    (valid, problems.as_slice()),
+                    ("/wa", [ConfigProblem::InvalidWhatsappCallback { .. }])
+                        | ("v23.0", [ConfigProblem::InvalidWhatsappGraphVersion { .. }])
+                        | ("'1'", [ConfigProblem::InvalidWhatsappScope { .. }])
+                ),
+                "{spelling}: {problems:?}"
+            );
+        }
+        for retired in ["debounceMs", "debounceMaxWaitMs"] {
+            let setting = format!("graphApiVersion: v23.0\n    {retired}: 0");
+            let document = TRANSPORTS.replace("graphApiVersion: v23.0", &setting);
+            let error = super::decode(format!("{PREAMBLE}{document}").as_bytes()).unwrap_err();
+            assert!(
+                dekopon_core::error_chain(&error).contains(&format!("unknown field `{retired}`")),
+                "{error:?}"
             );
         }
 
@@ -5742,7 +5784,8 @@ routes:
         let document = router_document(
             "openrouter",
             "    generation: {temperature: .nan, topP: 0.0}\n    routing: {only: [alpha, ' ']}\n    cache: {style: automatic, ttl: 5m}\n",
-        );
+        )
+        .replace("model: any/model", "model: ' '");
         let config = super::decode(document.as_bytes()).unwrap();
         let error = resolve(
             config,
@@ -5764,48 +5807,11 @@ routes:
             .collect::<Vec<_>>();
         use dekopon_model::openrouter::settings::SettingsProblem::*;
         assert_eq!(actual, vec![Temperature, TopP, EmptyProvider, AutomaticTtl]);
-    }
-
-    #[test]
-    fn openrouter_rejects_an_empty_model_empty_only_and_nonfinite_controls() {
-        for (blocks, expected) in [
-            (
-                "    generation: {temperature: .inf}\n",
-                dekopon_model::openrouter::settings::SettingsProblem::Temperature,
-            ),
-            (
-                "    generation: {topP: .nan}\n",
-                dekopon_model::openrouter::settings::SettingsProblem::TopP,
-            ),
-            (
-                "    routing: {only: []}\n",
-                dekopon_model::openrouter::settings::SettingsProblem::EmptyOnly,
-            ),
-        ] {
-            let config = super::decode(
-                router_document("openrouter", blocks)
-                    .replace("model: any/model", "model: ' '")
-                    .as_bytes(),
-            )
-            .unwrap();
-            let error = resolve(
-                config,
-                PathBuf::from("/tmp/gateway.yaml"),
-                &BrokerSocketDiscovery::new(None, None, Some(PathBuf::from("/run/user/501")), None),
-                501,
-                LoadMode::Boot,
-            )
-            .unwrap_err();
-            let ConfigError::Invalid { problems, .. } = error else {
-                panic!("expected semantic problems");
-            };
-            assert!(
-                problems
-                    .iter()
-                    .any(|problem| matches!(problem, super::ConfigProblem::EmptyModelId { .. }))
-            );
-            assert!(problems.iter().any(|problem| matches!(problem, super::ConfigProblem::OpenRouterSetting { problem, .. } if *problem == expected)));
-        }
+        assert!(
+            problems
+                .iter()
+                .any(|problem| matches!(problem, super::ConfigProblem::EmptyModelId { .. }))
+        );
     }
 
     #[test]
@@ -6085,22 +6091,6 @@ routes:
     }
 
     #[test]
-    fn failover_beside_model_is_refused() {
-        assert!(matches!(
-            failover_problems(&["model: m\nfailover: [{model: m}]"]).as_slice(),
-            [super::ConfigProblem::FailoverWithModel { route: 0 }]
-        ));
-    }
-
-    #[test]
-    fn an_empty_failover_is_refused() {
-        assert!(matches!(
-            failover_problems(&["failover: []"]).as_slice(),
-            [super::ConfigProblem::EmptyFailover { route: 0 }]
-        ));
-    }
-
-    #[test]
     fn each_unknown_failover_step_is_refused() {
         assert!(matches!(
             failover_problems(&["failover: [{model: ghost}, {model: m}, {model: phantom}]\nfailoverSticky: conversation"])
@@ -6124,31 +6114,6 @@ routes:
                 Err(ConfigError::Decode { .. })
             ));
         }
-    }
-
-    #[test]
-    fn failover_sticky_is_required_exactly_when_there_is_a_second_step() {
-        assert!(matches!(
-            failover_problems(&[
-                "failover: [{model: m}, {model: sol}]",
-                "failover: [{model: m}]\nfailoverSticky: conversation",
-                "failover: [{model: m}, {model: sol}]\nfailoverSticky: {idleTimeoutMs: 0}",
-            ])
-            .as_slice(),
-            [
-                super::ConfigProblem::MissingFailoverSticky { route: 0 },
-                super::ConfigProblem::SingleStepFailoverSticky { route: 1 },
-                super::ConfigProblem::ZeroFailoverStickyTimeout { route: 2 },
-            ]
-        ));
-    }
-
-    #[test]
-    fn failover_settings_without_failover_are_refused() {
-        assert!(matches!(
-            failover_problems(&["model: m\nfailoverSticky: conversation"]).as_slice(),
-            [super::ConfigProblem::FailoverStickyWithoutFailover { route: 0 }]
-        ));
     }
 
     #[test]

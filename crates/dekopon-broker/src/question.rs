@@ -9,7 +9,10 @@ use dekopon_core::{CapabilityId, InvocationId, SecretUse};
 use thiserror::Error;
 
 use crate::{
-    AttestorGrant, AuthenticatedContext, Broker, logins::credential_failure, policy_facts,
+    AttestorGrant, AuthenticatedContext, Broker, SecretUseBinding,
+    credentials::{CommandKind, CommandLogin},
+    logins::{LoginNaming, credential_failure},
+    policy_facts,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -109,11 +112,23 @@ impl Broker {
         invocation: &InvocationId,
         capability: &CapabilityId,
     ) -> (Vec<Sender>, Option<&'static str>) {
+        let bindings = match self.unnamed_login(context, capability, CommandKind::Http) {
+            CommandLogin::One { binding, .. } | CommandLogin::LonePick(binding) => vec![binding],
+            CommandLogin::ByHost { bindings, .. } => bindings,
+            CommandLogin::Named
+            | CommandLogin::Anonymous
+            | CommandLogin::Unbound(_)
+            | CommandLogin::NeedsName { .. }
+            | CommandLogin::NeedsRunner { .. } => Vec::new(),
+        };
+        let logins = bindings
+            .into_iter()
+            .filter_map(SecretUseBinding::secret_use)
+            .collect::<Vec<_>>();
         // A send without a credential is allowed out, and the store it reaches refuses it.
-        let defaults = self.default_logins(context.actor(), capability);
-        let mut reason = defaults.is_empty().then_some("no-credential");
-        let mut senders = Vec::with_capacity(defaults.len());
-        for login in &defaults {
+        let mut reason = logins.is_empty().then_some("no-credential");
+        let mut senders = Vec::with_capacity(logins.len());
+        for login in &logins {
             match self.sender(context, invocation, capability, login) {
                 Ok(sender) => senders.push(sender),
                 Err(refused) => reason = reason.or(Some(refused)),
@@ -132,8 +147,14 @@ impl Broker {
         let mut decision = self
             .authorize_invocation(context, capability)
             .map_err(|refusal| refusal.reason)?;
-        self.bind_secret_use(context, capability, &mut decision, Some(secret_use))
-            .map_err(|refusal| refusal.reason)?;
+        self.bind_secret_use(
+            context,
+            capability,
+            &mut decision,
+            Some(secret_use),
+            LoginNaming::Unnamed,
+        )
+        .map_err(|refusal| refusal.reason)?;
         if let Some(egress) = self.egress_decision(context, capability, &decision.set)
             && !egress.decision.allowed
         {

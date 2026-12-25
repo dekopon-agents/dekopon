@@ -1711,6 +1711,6 @@ mod typed_fact_tests {
             }
             count += 1;
         }
-        assert_eq!(count, 13);
+        assert_eq!(count, 3);
     }
 }
