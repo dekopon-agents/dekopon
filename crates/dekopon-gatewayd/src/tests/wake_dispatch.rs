@@ -1932,6 +1932,134 @@ async fn a_stop_names_a_job_whose_own_turn_was_refused_and_is_owed_again() {
     );
 }
 
+struct RefusesOneBuild {
+    script: Arc<ModelScript>,
+    refuse: AtomicBool,
+}
+
+impl ModelFactory for Arc<RefusesOneBuild> {
+    fn build_bound(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        if self.refuse.swap(false, Ordering::SeqCst) {
+            return Err(SessionError::Model(InferenceError::DeadlineExceeded));
+        }
+        self.script.build_bound(model, runtime, cancel)
+    }
+}
+
+const STOPPED_AND_DROPPED: [&str; 2] = [
+    "[gateway: the person stopped job 2 (\"sleep 600\"). A stopped job doesn't report back, and what it already did was not undone.]",
+    "[gateway: job 1 (\"true\") had already ended when the person said stop, and the stop dropped its report. `jobs --result 1` shows the result.]",
+];
+
+struct AfterAStop {
+    room: Room,
+    models: Arc<RefusesOneBuild>,
+}
+
+impl AfterAStop {
+    async fn of_a_running_and_a_finished_job() -> Self {
+        let directory = temporary();
+        let broker = broker_back(directory.path(), Vec::new());
+        let models = Arc::new(RefusesOneBuild {
+            script: ModelScript::new([
+                script_call("true & sleep 600 &"),
+                answer("started"),
+                answer("on it"),
+                answer("still on it"),
+            ]),
+            refuse: AtomicBool::new(false),
+        });
+        let room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 4));
+        let after = Self { room, models };
+        after.say("start").await;
+        let inbound = wakes::slack_message("start");
+        let owner = crate::jobs::JobOwner::of(&inbound);
+        let jobs = &after.room.runner.jobs;
+        after.room.until(|| ended(&jobs.list(&owner), 1)).await;
+        let (stopped, untold) = jobs.cancel_owner_work(
+            &crate::transport::CancelRequest::of(&inbound),
+            crate::transport::OwnerStop::All,
+        );
+        assert!(!stopped.is_empty());
+        jobs.keep_untold_stops(untold);
+        after
+    }
+
+    async fn say(&self, text: &str) {
+        run_session(
+            Arc::clone(&self.room.runner),
+            persistent_route(model_config(), window()),
+            wakes::slack_message(text),
+            Arc::clone(&self.room.chat) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    fn heard(&self, request: usize) -> String {
+        self.models.script.prompt(request).pop().unwrap().1
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_notices_of_a_stop_leave_a_long_message_its_last_words() {
+    const LAST_WORDS: &str = "Do not deploy.";
+    let after = AfterAStop::of_a_running_and_a_finished_job().await;
+    let room_for_a_speaker = 100;
+    let logs = crate::transport::MAX_INBOUND_TEXT_BYTES - LAST_WORDS.len() - room_for_a_speaker;
+    after
+        .say(&format!("{}{LAST_WORDS}", "x".repeat(logs)))
+        .await;
+    let heard = after.heard(2);
+    for part in [LAST_WORDS].into_iter().chain(STOPPED_AND_DROPPED) {
+        let end = &heard[heard.floor_char_boundary(heard.len().saturating_sub(600))..];
+        assert_eq!(heard.matches(part).count(), 1, "{part}: {end}");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NeverReached {
+    NoFreeThread,
+    NoModelClient,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_reached_no_model_leaves_the_notices_of_a_stop_to_the_next_turn() {
+    for refusal in [NeverReached::NoFreeThread, NeverReached::NoModelClient] {
+        let after = AfterAStop::of_a_running_and_a_finished_job().await;
+        let mut held = None;
+        match refusal {
+            NeverReached::NoFreeThread => {
+                after
+                    .room
+                    .until(|| {
+                        held = after.room.runner.shell_threads.reserve::<4>().ok();
+                        held.is_some()
+                    })
+                    .await;
+            }
+            NeverReached::NoModelClient => after.models.refuse.store(true, Ordering::SeqCst),
+        }
+        after.say("what happened?").await;
+        assert_eq!(after.models.script.requests(), 2, "{refusal:?}");
+        drop(held);
+        after.say("go on").await;
+        let heard = after.heard(2);
+        for sentence in STOPPED_AND_DROPPED {
+            assert_eq!(heard.matches(sentence).count(), 1, "{refusal:?}: {heard}");
+        }
+        after.say("and then").await;
+        let heard = after.heard(3);
+        for sentence in STOPPED_AND_DROPPED {
+            assert!(!heard.contains(sentence), "{refusal:?}: {heard}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_script_that_waits_for_both_jobs_shows_each_result_once() {
     let directory = temporary();

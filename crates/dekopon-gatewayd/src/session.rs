@@ -4069,9 +4069,10 @@ async fn session_turn(
     let stop_notice = previous_stop
         .as_ref()
         .map(|notice| notice.told_to(&asset_access))
-        .map(Opening::Previous);
+        .map(Opening::Previous)
+        .and_then(companion);
     // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
-    let stopped_jobs = (!cancellation.signal().is_cancelled())
+    let mut stopped_jobs = (!cancellation.signal().is_cancelled())
         .then(|| {
             let chat = route.follow_key(&message.conversation);
             runner.jobs.take_untold_stops(&key, &chat)
@@ -4083,16 +4084,11 @@ async fn session_turn(
         runner.jobs.report_taken(*id);
     }
     let speaker = crate::jobs::JobOwner::of(message);
-    let stop_notice = stop_notice
-        .into_iter()
-        .chain(
-            stopped_jobs
-                .iter()
-                .flat_map(|jobs| jobs.told_to(&asset_access, &speaker)),
-        )
+    let job_notices: Vec<_> = stopped_jobs
+        .iter()
+        .flat_map(|jobs| jobs.told_to(&asset_access, &speaker))
         .filter_map(companion)
-        .collect::<Vec<_>>();
-    let stop_notice = (!stop_notice.is_empty()).then(|| stop_notice.join("\n"));
+        .collect();
     let inventory = Arc::new(Mutex::new(
         "asset.inventory",
         asset::InventoryUsage::default(),
@@ -4142,6 +4138,11 @@ async fn session_turn(
         shown
     });
     text.push_str(facts);
+    // Ahead of the person's words they would push the end of a long message past the inbound cut.
+    if !job_notices.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&job_notices.join("\n"));
+    }
     if let Some(time) = companion(Opening::Time(time_reference)) {
         text.push_str("\n\n");
         text.push_str(&time);
@@ -5169,6 +5170,13 @@ async fn session_turn(
     if message.slack_private_follow && !deferred.follows.is_empty() {
         // A private thread's invitation takes over from sender-owned continuation.
         release_thread_ownership(runner, message).await;
+    }
+    let never_reached_a_model = match &result {
+        Ok(turn) => turn.request.is_some(),
+        Err(failure) => failure.never_ran(),
+    };
+    if never_reached_a_model && let Some(stopped_jobs) = stopped_jobs.take() {
+        runner.jobs.keep_untold_stops(stopped_jobs);
     }
     let Turn {
         question,
