@@ -655,7 +655,7 @@ impl CapabilityInvoker for BrokerLeg {
             dekopon_shell::RunResult::Invoked { .. } | dekopon_shell::RunResult::Uncertain(_) => {
                 self.work_started();
             }
-            dekopon_shell::RunResult::Returned(_) => {}
+            dekopon_shell::RunResult::Returned(_) | dekopon_shell::RunResult::NotRun(_) => {}
         }
         if let dekopon_shell::RunResult::Invoked {
             capability,
@@ -669,6 +669,7 @@ impl CapabilityInvoker for BrokerLeg {
         if let Some((id, word, started)) = reported {
             let (dekopon_shell::RunResult::Invoked { result, .. }
             | dekopon_shell::RunResult::Returned(result)
+            | dekopon_shell::RunResult::NotRun(result)
             | dekopon_shell::RunResult::Uncertain(result)) = &outcome;
             self.emit(ProgressEvent::ToolFinished {
                 id,
@@ -865,7 +866,7 @@ fn storage_never_opened(error: &ClientError) -> Option<CapabilityCallResult> {
 fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
     use dekopon_shell::RunResult;
     if let Some(failed) = storage_never_opened(&error) {
-        RunResult::Returned(failed)
+        RunResult::NotRun(failed)
     // A broker over its connection limit refuses before it reads the request.
     } else if error.may_have_executed()
         || matches!(&error, ClientError::Remote { code, .. }
@@ -877,7 +878,7 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
             ),
         })
     } else {
-        RunResult::Returned(CapabilityCallResult::Failed {
+        RunResult::NotRun(CapabilityCallResult::Failed {
             error: error.to_string(),
             detail: None,
         })
@@ -1120,7 +1121,7 @@ impl BrokerLeg {
         use dekopon_broker_protocol::RunRequest;
         use dekopon_shell::RunResult;
         if self.cancel.is_cancelled() || tree.is_cancelled() {
-            return RunResult::Returned(CapabilityCallResult::Denied {
+            return RunResult::NotRun(CapabilityCallResult::Denied {
                 reason: "session-cancelled".to_owned(),
             });
         }
@@ -1155,18 +1156,18 @@ impl BrokerLeg {
             output,
         ) = match prepared {
             None => {
-                return RunResult::Returned(CapabilityCallResult::Denied {
+                return RunResult::NotRun(CapabilityCallResult::Denied {
                     reason: "script-cancelled".to_owned(),
                 });
             }
             Some(Err(refusal)) => {
                 dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.chat_asset_input.refused", reason = refusal.reason() }, "agent.chat_asset_input.refused");
-                return RunResult::Returned(self.asset_refusal(refusal));
+                return RunResult::NotRun(self.asset_refusal(refusal));
             }
             Some(Ok(prepared)) => prepared,
         };
         if cancel.is_cancelled() || tree.remaining().is_zero() {
-            return RunResult::Returned(CapabilityCallResult::Denied {
+            return RunResult::NotRun(CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),
             });
         }
@@ -1229,7 +1230,7 @@ impl BrokerLeg {
         output: std::os::fd::OwnedFd,
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
-        use dekopon_broker_protocol::RunOutcome;
+        use dekopon_broker_protocol::{Code, RunOutcome};
         use dekopon_shell::{RunResult, render_command};
         let streams = dekopon_shell::Streams {
             stdin: None,
@@ -1241,13 +1242,22 @@ impl BrokerLeg {
                 stderr,
                 status,
             } => render_command(streams, &stdout, stderr, status),
-            RunOutcome::Refused { error } => render_command(streams, "", error.message, 2),
-            RunOutcome::NotFound => render_command(
-                streams,
-                "",
-                format!("{}\n", dekopon_shell::command_not_found(word)),
-                127,
-            ),
+            RunOutcome::Refused { error } => {
+                let refused = CapabilityCallResult::Exited {
+                    status: Code::USAGE.status(),
+                    stderr: error.message,
+                };
+                // Every other code says the command was never judged, so a retry may go through.
+                if error.code == Code::USAGE.as_str() {
+                    RunResult::Returned(refused)
+                } else {
+                    RunResult::NotRun(refused)
+                }
+            }
+            RunOutcome::NotFound => RunResult::NotRun(CapabilityCallResult::Exited {
+                status: std::num::NonZeroU8::MIN.saturating_add(126),
+                stderr: format!("{}\n", dekopon_shell::command_not_found(word)),
+            }),
             RunOutcome::Invoked {
                 capability,
                 input,
@@ -2029,6 +2039,58 @@ mod tests {
                 outcome.output,
                 "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines"
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_append_starts_empty_only_when_the_broker_answers_that_the_path_is_wrong() {
+            use dekopon_broker_protocol::{ComponentFailure, RunOutcome};
+            let refused = |code: &str| RunOutcome::Refused {
+                error: ComponentFailure {
+                    code: code.to_owned(),
+                    message: "said why".to_owned(),
+                },
+            };
+            let stopped = |cause: &str, status: u8| {
+                format!(
+                    "`>> notes.md` did not run: {cause}; a name that isn't in the workspace starts empty\n{status}"
+                )
+            };
+            for (outcome, expected) in [
+                (refused("usage"), "0\nnew".to_owned()),
+                (refused("host-memory-budget"), stopped("said why", 2)),
+                (refused("broker-stopping"), stopped("said why", 2)),
+                (refused("command-failed"), stopped("said why", 2)),
+                (
+                    RunOutcome::NotFound,
+                    stopped("dekopon-shell: fs: command not found", 127),
+                ),
+            ] {
+                let directory = private_broker_directory();
+                let (mut leg, _observed) =
+                    stub_leg_observing(directory.path(), vec![ran(outcome)], None).await;
+                leg.command_words.insert("fs".to_owned());
+                leg.capabilities.insert(
+                    "fs.read".to_owned(),
+                    CapabilityDescription {
+                        capability: "fs.read".to_owned(),
+                        description: "Reads a file".to_owned(),
+                    },
+                );
+                let outcome = tokio::task::spawn_blocking(move || {
+                    dekopon_shell::Interpreter::new(
+                        Limits::default(),
+                        dekopon_test_support::shell_threads(),
+                    )
+                    .run(
+                        "echo new >> notes.md; status=$?; echo $status; if [ $status = 0 ]; then cat notes.md; fi",
+                        &leg,
+                    )
+                })
+                .await
+                .unwrap();
+                assert_eq!(outcome.output, expected);
+                assert_eq!(outcome.capability_calls, 0, "{expected}");
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]
