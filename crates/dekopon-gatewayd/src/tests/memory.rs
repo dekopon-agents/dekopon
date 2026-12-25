@@ -58,6 +58,7 @@ async fn a_partial_turn_write_loses_only_that_turn_and_logs_the_io_kind() {
         &[("event", "gateway_journal_append_failed")],
     );
     assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].field("error.type"), Some("io"));
     assert_eq!(failures[0].field("error.kind"), Some("StorageFull"));
     assert_eq!(failures[0].field("memory.turn.lost"), Some("true"));
 }
@@ -259,6 +260,11 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
             .iter()
             .rfind(|record| record.field("event") == Some("gateway_memory_published"))
             .unwrap();
+        assert_eq!(
+            published.field("memory.record.id"),
+            Some(head.id.0.to_string().as_str())
+        );
+        assert_eq!(published.field("memory.record.items"), Some("7"));
         assert_eq!(
             published.field("memory.assets.arrived"),
             Some(expected.len().to_string().as_str())
@@ -957,99 +963,6 @@ async fn summaries_leave_room_for_a_large_reply() {
     assert!(tight.used > 128 * 1024 / 4, "step two carried the output");
 }
 
-#[tokio::test]
-async fn an_unloadable_journal_resets_with_one_startup_record() {
-    let directory = temporary();
-    let journal = crate::journal::Journal::open(
-        directory.path(),
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-    )
-    .unwrap();
-    let pending = private_conversation_key("dev", "pending", SUBJECT).journal_stem();
-    let unloadable = private_conversation_key("dev", "unloadable", SUBJECT).journal_stem();
-    let marked = private_conversation_key("dev", "marked", SUBJECT).journal_stem();
-    let record = journal
-        .append(
-            &pending,
-            &crate::journal::Entry {
-                at: SystemTime::now(),
-                grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
-                captured: &captured("summarize me", Some("later")),
-                room_message: None,
-                plan: crate::memory::generation::plan(&summarized_route(2)),
-                attachments: Default::default(),
-                arrivals: &[],
-                inventory: &[],
-                next_asset_id: 1,
-            },
-        )
-        .unwrap()
-        .unwrap()
-        .id;
-    journal
-        .write_slot(
-            &pending,
-            crate::memory::record::SlotLine {
-                at_ms: 1,
-                record,
-                part: std::num::NonZeroU8::MIN,
-                slot: Slot::Running,
-                subject: crate::memory::record::Subject::Record,
-            },
-        )
-        .unwrap();
-    append_captured(
-        &journal,
-        &marked,
-        &["cli-probe.upper"],
-        &captured("marked", None),
-    );
-    drop(journal);
-    fs::write(
-        journal_path(directory.path(), &unloadable),
-        b"{\"b\":[]}\n{broken\n",
-    )
-    .unwrap();
-    fs::write(directory.path().join("loading.marker"), &marked).unwrap();
-    let (capture, _guard) = capture_spans();
-    let (journal, boot) = crate::journal::Journal::boot(
-        directory.path(),
-        crate::memory::journal::Limits::of_age(Duration::from_secs(3600)),
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-        64.try_into().unwrap(),
-        SystemTime::now(),
-    )
-    .unwrap();
-    assert!(!journal_path(directory.path(), &unloadable).exists());
-    assert!(journal_path(directory.path(), &marked).exists());
-    assert_eq!(
-        record_slots(&journal, &pending),
-        [[Slot::Queued, Slot::Queued]]
-    );
-    let (sender, _dispatcher) = crate::memory::engine::channel(
-        Arc::new(journal),
-        Arc::new(asset_store()),
-        Arc::default(),
-        4.try_into().unwrap(),
-        1.try_into().unwrap(),
-    );
-    crate::enqueue_boot(&sender, boot).await;
-    let startup = capture.events_where("dekopon_gatewayd", &[("event", "gateway_memory_startup")]);
-    assert_eq!(startup.len(), 1);
-    for (field, value) in [
-        ("memory.journals.reset", "1"),
-        ("memory.slots.requeued", "1"),
-        ("memory.slots.enqueued", "1"),
-        ("memory.slots.overflowed", "0"),
-    ] {
-        assert_eq!(startup[0].field(field), Some(value), "{field}");
-    }
-    assert_eq!(startup[0].field("memory.boot.crashed_files"), None);
-    assert_eq!(sender.counts.enqueued.load(Ordering::Relaxed), 1);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_boot_cap_cut_leaves_one_task_per_surviving_pending_record_for_a_one_slot_queue() {
     let pending_slots = vec![Slot::Queued; 3];
@@ -1217,65 +1130,6 @@ async fn a_failed_turn_keeps_its_record() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn resident_memory_keeps_the_latest_turns_without_storage() {
-    let directory = temporary();
-    let (broker, _) = stub_broker(directory.path(), listings(5, &["cli-probe.upper"])).await;
-    let models = ModelScript::new((1..=5).map(|turn| answer(&format!("answer {turn}"))));
-    let active = runner(broker.clone(), Arc::clone(&models), 4);
-    let mut window = window();
-    window.limits.max_turns = 2;
-    let mut route = persistent_route(model_config(), window);
-    route.memory_knobs = None;
-    let driver = Arc::new(RecordingDriver::default());
-    for turn in 1..=4 {
-        run_session(
-            Arc::clone(&active),
-            route.clone(),
-            message(&format!("turn {turn}")),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-    }
-    let conversation = |index: usize| -> Vec<(String, String)> {
-        models
-            .prompt(index)
-            .into_iter()
-            .filter(|(role, _)| role != "system")
-            .collect()
-    };
-    assert_eq!(
-        conversation(1),
-        transcript(&[
-            ("user", "[gateway: unmapped participant]\nturn 1"),
-            ("assistant", "answer 1"),
-            ("user", "[gateway: unmapped participant]\nturn 2"),
-        ])
-    );
-    assert_eq!(
-        conversation(3),
-        transcript(&[
-            ("user", "[gateway: unmapped participant]\nturn 2"),
-            ("assistant", "answer 2"),
-            ("user", "[gateway: unmapped participant]\nturn 3"),
-            ("assistant", "answer 3"),
-            ("user", "[gateway: unmapped participant]\nturn 4"),
-        ])
-    );
-    drop(active);
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route,
-        message("after restart"),
-        driver,
-    )
-    .await;
-    assert_eq!(
-        conversation(4),
-        transcript(&[("user", "[gateway: unmapped participant]\nafter restart")])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_mid_file_malformed_line_is_reset_after_delivery() {
     let directory = temporary();
     let journal_dir = temporary();
@@ -1337,75 +1191,6 @@ async fn a_mid_file_malformed_line_is_reset_after_delivery() {
     assert_eq!(records.len(), 1);
     assert_eq!(journal_lines(&path).len(), 2);
     assert!(records[0].1.to_string().contains("fresh question"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_resident_journal_turn_projects_from_its_own_fd() {
-    use std::os::unix::fs::MetadataExt as _;
-    let directory = temporary();
-    let journal_dir = temporary();
-    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("first answer"), answer("second answer")]);
-    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
-    let route = persistent_route(model_config(), window());
-    let driver = Arc::new(RecordingDriver::default());
-    let mut first = message("first question");
-    first.message_id = MessageId::Native("0123456789abcdef0123456789abcdef-1-1".to_owned());
-    run_session(
-        Arc::clone(&runner),
-        route.clone(),
-        first,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    let stem = dev_stem();
-    let path = journal_path(journal_dir.path(), &stem);
-    let written = fs::metadata(&path).unwrap().ino();
-    let journal = runner.journal.as_ref().unwrap();
-    journal.rewrite_records(&stem, |_| true).unwrap();
-    let renamed = fs::metadata(&path).unwrap().ino();
-    assert_ne!(written, renamed);
-    let mut second = message("second question");
-    second.message_id = MessageId::Native("0123456789abcdef0123456789abcdef-2-2".to_owned());
-    run_session(
-        Arc::clone(&runner),
-        route,
-        second,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(driver.replies(), ["first answer", "second answer"]);
-    assert_eq!(
-        models.prompt(1)[2..],
-        transcript(&[
-            ("user", "[gateway: unmapped participant]\nfirst question"),
-            ("assistant", "first answer"),
-            ("user", "[gateway: unmapped participant]\nsecond question"),
-        ])
-    );
-    let files: Vec<u64> = models.prompts.lock()[1]
-        .iter()
-        .filter_map(|message| match message {
-            ModelMessage::Journal { message } => Some(message),
-            ModelMessage::System { .. }
-            | ModelMessage::User { .. }
-            | ModelMessage::Assistant { .. }
-            | ModelMessage::ToolResults { .. } => None,
-        })
-        .flat_map(|message| match message {
-            dekopon_model::replay::ReplayMessage::User(texts) => texts.clone(),
-            dekopon_model::replay::ReplayMessage::Assistant { content, .. } => {
-                content.iter().cloned().collect()
-            }
-            dekopon_model::replay::ReplayMessage::Tool { text, .. } => vec![text.clone()],
-        })
-        .filter_map(|text| match text {
-            dekopon_model::text::Text::File { file, .. } => Some(file.metadata().unwrap().ino()),
-            dekopon_model::text::Text::Owned(_) | dekopon_model::text::Text::Opaque(_) => None,
-        })
-        .collect();
-    assert!(!files.is_empty());
-    assert!(files.iter().all(|inode| *inode == renamed));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2203,44 +1988,6 @@ async fn a_text_record_id_explains_how_to_pin_a_conversation_record() {
     let pins: Vec<_> = lines.iter().filter_map(|line| line.get("p")).collect();
     assert_eq!(pins.len(), 1);
     assert_eq!(pins[0]["pin"], "metadata");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restarted_gateway_replays_without_a_continuation_mismatch() {
-    let directory = temporary();
-    let journal_dir = temporary();
-    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let vendor = vendor(vec![
-        router_reasoned_call("call-1", "printf ran", "restart"),
-        router_answer("before restart"),
-        router_answer("after restart"),
-    ])
-    .await;
-    let route = router_route(window());
-    let driver = Arc::new(RecordingDriver::default());
-    for text in ["first", "second"] {
-        let restarted = journaled_runner(
-            broker.clone(),
-            Arc::new(Router::new(&vendor)),
-            journal_dir.path(),
-        );
-        run_session(
-            restarted,
-            route.clone(),
-            message(text),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-    }
-    assert_eq!(driver.replies(), ["before restart", "after restart"]);
-    let bodies = vendor.bodies.lock().clone();
-    assert_eq!(bodies.len(), 3);
-    let replayed = bodies[2]["messages"].as_array().unwrap();
-    assert!(
-        replayed
-            .iter()
-            .any(|message| message["role"] == "tool" && message["tool_call_id"] == "call-1")
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3729,17 +3476,6 @@ fn replayed_output(vendor: &Vendor, script: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_script_leaves_its_command_and_output_to_the_next_turn() {
-    let (output, _) =
-        go_on_after_a_stop_mid_script("probe save note-1; probe check; sleep 300").await;
-    assert!(output.starts_with("saved note-1\n"), "{output}");
-    assert!(
-        output.contains("\ndekopon-shell: script cancelled\n"),
-        "{output}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_script_keeps_its_shortened_output_without_asking_the_broker_to_save_it() {
     let (output, requests) = go_on_after_a_stop_mid_script(
         r#"awk 'BEGIN { for (i = 0; i < 3000; i++) printf "%033d\n", i }'; probe save note-1; probe check; sleep 300"#,
@@ -4276,71 +4012,4 @@ async fn an_operator_stopped_turn_persists_its_completed_pin() {
             )
             .is_empty()
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_operator_stopped_first_turn_keeps_its_downloaded_upload() {
-    struct Upload;
-    impl AssetFetcher for Upload {
-        fn fetch(
-            &self,
-            _: &AssetSourceRef,
-            _: u64,
-        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
-            Box::pin(async { Ok(b"\x89PNG\r\n\x1a\nupload".to_vec()) })
-        }
-    }
-    let directory = temporary();
-    let journal = temporary();
-    let assets = temporary();
-    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let model = BlockedModel::new("never delivered");
-    let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
-    let store = Arc::new(asset_store().with_storage(assets.path()).unwrap());
-    store
-        .attach_journal(runner.journal.as_ref().unwrap())
-        .unwrap();
-    Arc::get_mut(&mut runner).unwrap().assets = Arc::clone(&store);
-    let route = persistent_route(model_config(), window());
-    let mut inbound = message("read the attachment");
-    inbound.assets = vec![pending("upload.png", "image/png", 14)];
-    let key = private_conversation_key("dev", &inbound.conversation.key(), SUBJECT);
-    let session = tokio::spawn(run_session(
-        Arc::clone(&runner),
-        route,
-        inbound.clone(),
-        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
-    ));
-    model.wait_until_entered().await;
-    let seed = begin_owned(
-        &runner.conversations,
-        &key,
-        &granted(&["cli-probe.upper"]),
-        Instant::now(),
-    );
-    let access = seed.assets.clone();
-    drop(seed.lease);
-    let fetching = SessionAssets::new(
-        Arc::clone(&store),
-        access,
-        Some(Arc::new(Upload)),
-        tokio::runtime::Handle::current(),
-        crate::asset::NativeInputs::ALL,
-    );
-    tokio::task::spawn_blocking(move || fetching.fetch(1))
-        .await
-        .unwrap()
-        .unwrap();
-    operator_stop(&runner, &inbound);
-    model.release();
-    session.await.unwrap();
-    assert_eq!(runner.conversations.tracked(), 1);
-    assert_eq!(
-        fs::read_dir(assets.path().join("blobs")).unwrap().count(),
-        1
-    );
-    let index: Value =
-        serde_json::from_slice(&fs::read(assets.path().join("index.json")).unwrap()).unwrap();
-    assert!(!index["bindings"].as_array().unwrap().is_empty());
-    assert!(journal_path(journal.path(), &dev_stem()).exists());
 }

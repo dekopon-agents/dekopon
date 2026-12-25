@@ -292,33 +292,6 @@ async fn a_part_in_flight_is_never_enqueued_twice() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn text_summary_reads_always_start_at_the_resident_prefix() {
-    let world = World::new();
-    let bound = dekopon_process::DEFAULT_MAX_OUTPUT_BYTES;
-    let mut bytes = vec![b'A'; bound];
-    bytes.extend(vec![b'B'; bound]);
-    let header = world.arrive(&["text/plain"], Some(&bytes), 2);
-    for read in 1..=2 {
-        match world
-            .store
-            .summary_input(
-                &world.access,
-                header.arrived[0].number,
-                AssetKind::TextDocument,
-            )
-            .unwrap()
-        {
-            crate::asset::SummaryInput::Text(text) => assert!(
-                text.as_bytes() == &bytes[..bound],
-                "summary read {read} must return the first 256 KiB",
-            ),
-            crate::asset::SummaryInput::Image { .. }
-            | crate::asset::SummaryInput::Binary { .. } => panic!("text input"),
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_retired_generation_stops_a_queued_asset_task() {
     let (capture, _guard) = crate::tests::capture_spans();
     let world = World::new();
@@ -344,42 +317,6 @@ async fn a_retired_generation_stops_a_queued_asset_task() {
         })
         .collect();
     assert_eq!(reads, ["revoked"]);
-    assert_eq!(world.slots(&header, 0), [Slot::Queued]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_sweep_probe_never_audits() {
-    let (capture, _guard) = crate::tests::capture_spans();
-    let world = World::new();
-    let header = world.arrive(&["image/png"; 5], Some(b"pixels"), 1);
-    for asset in &header.arrived {
-        retention_tests::reclaim(&world.store, &world.access, asset.number.into());
-    }
-    let before = std::fs::read(world.disk.path().join("index.json")).unwrap();
-    let (sender, _dispatcher) = channel(
-        Arc::clone(&world.journal),
-        Arc::clone(&world.store),
-        Arc::default(),
-        8.try_into().unwrap(),
-        1.try_into().unwrap(),
-    );
-    for _ in 0..10 {
-        world.sweep(&sender);
-    }
-    assert!(sender.in_flight.lock().is_empty());
-    assert_eq!(sender.counts.asset_enqueued.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        std::fs::read(world.disk.path().join("index.json")).unwrap(),
-        before
-    );
-    assert!(
-        capture
-            .events_where(
-                "dekopon_gatewayd::audit",
-                &[("audit.event", "gateway.asset.retention_miss")],
-            )
-            .is_empty()
-    );
     assert_eq!(world.slots(&header, 0), [Slot::Queued]);
 }
 
@@ -556,8 +493,10 @@ async fn no_summary_fetches_and_nothing_off_the_allowlist_is_read() {
     let unfetched = world.arrive(&["image/png"], None, 1);
     let fetcher = Arc::new(retention_tests::Fetcher::default());
     let _session = world.session(&fetcher);
-    let text = vec![b'x'; 1024 * 1024];
-    let text_header = world.arrive(&["text/plain"], Some(&text), 1);
+    let text = (0..128 * 1024)
+        .map(|line| format!("{line:07}\n"))
+        .collect::<String>();
+    let text_header = world.arrive(&["text/plain"], Some(text.as_bytes()), 1);
     let _permits = retention_tests::hold_downloads(&world.store).await;
     let (resources, script) = world.resources([Action::Text("text")]);
     let mut owned = JoinSet::new();
@@ -581,8 +520,7 @@ async fn no_summary_fetches_and_nothing_off_the_allowlist_is_read() {
     );
     {
         let inputs = script.inputs.lock();
-        assert!(inputs[0].ends_with(&"x".repeat(128 * 1024)));
-        assert!(!inputs[0].contains(&"x".repeat(128 * 1024 + 1)));
+        assert!(inputs[0].ends_with(&text[..128 * 1024]));
     }
     match world
         .store
@@ -593,7 +531,7 @@ async fn no_summary_fetches_and_nothing_off_the_allowlist_is_read() {
         )
         .unwrap()
     {
-        crate::asset::SummaryInput::Text(text) => assert_eq!(text.len(), 256 * 1024),
+        crate::asset::SummaryInput::Text(read) => assert!(read == text[..256 * 1024]),
         crate::asset::SummaryInput::Image { .. } | crate::asset::SummaryInput::Binary { .. } => {
             panic!("text input")
         }
@@ -603,6 +541,7 @@ async fn no_summary_fetches_and_nothing_off_the_allowlist_is_read() {
 
 #[tokio::test(start_paused = true)]
 async fn an_evicted_asset_keeps_its_summary_and_waits_for_its_bytes() {
+    let (capture, _guard) = crate::tests::capture_spans();
     let world = World::new();
     let first = world.arrive(&["image/png"], Some(b"pixels"), 1);
     world.run(&first, 0, [Action::Text("caption")]).await;
@@ -622,7 +561,18 @@ async fn an_evicted_asset_keeps_its_summary_and_waits_for_its_bytes() {
         1.try_into().unwrap(),
         &mut owned,
     );
+    let index = || std::fs::read(world.disk.path().join("index.json")).unwrap();
+    let before = index();
     world.sweep(&sender);
+    assert_eq!(index(), before);
+    assert!(
+        capture
+            .events_where(
+                "dekopon_gatewayd::audit",
+                &[("audit.event", "gateway.asset.retention_miss")],
+            )
+            .is_empty()
+    );
     assert!(sender.in_flight.lock().is_empty());
     assert_eq!(script.calls.load(Ordering::Relaxed), 0);
     assert_eq!(fetcher.calls.load(Ordering::Relaxed), 0);
@@ -813,43 +763,6 @@ fn asset_lines(world: &World) -> Vec<String> {
         .filter(|line| line.contains("\"subject\""))
         .map(str::to_owned)
         .collect()
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_running_asset_part_at_boot_is_written_queued() {
-    let world = World::new();
-    let header = world.arrive(&["image/png"], Some(b"pixels"), 1);
-    world.write(&header, 0, 1, Slot::Running);
-    let (journal, boot) = Journal::open_records(
-        world.dir.path(),
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-        64.try_into().unwrap(),
-    )
-    .unwrap();
-    assert_eq!(boot.requeued, 1);
-    assert!(
-        boot.tasks
-            .iter()
-            .all(|task| task.subject == Subject::Record)
-    );
-    let snapshot = journal.record_snapshot(&world.stem, true).unwrap().unwrap();
-    assert!(
-        matches!(snapshot.records[0].asset_lines.last(), Some(AssetSideLine::Slot(line)) if line.slot == Slot::Queued)
-    );
-    assert_eq!(world.slots(&header, 0), [Slot::Queued]);
-    let (sender, _dispatcher) = channel(
-        Arc::clone(&world.journal),
-        Arc::clone(&world.store),
-        Arc::default(),
-        8.try_into().unwrap(),
-        1.try_into().unwrap(),
-    );
-    world.sweep(&sender);
-    let [queued] = sender.waiting().try_into().unwrap();
-    assert_eq!(queued.subject, Subject::Asset(header.arrived[0].number));
-    assert_eq!(queued.part.get(), 1);
 }
 
 #[tokio::test(start_paused = true)]

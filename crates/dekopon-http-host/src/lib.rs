@@ -518,11 +518,12 @@ impl NonPublicHttpsAuthority {
             || url.path() != "/"
             || url.query().is_some()
             || url.fragment().is_some()
-            || url.port().is_none()
             || !is_bare_hostname(host)
             || host.parse::<IpAddr>().is_ok()
-            || !authority
-                .eq_ignore_ascii_case(&format!("{host}:{}", url.port().unwrap_or_default()))
+            || !authority.eq_ignore_ascii_case(&format!(
+                "{host}:{}",
+                url.port_or_known_default().unwrap_or_default()
+            ))
         {
             return Err("authority must be an exact DNS hostname and explicit port");
         }
@@ -3514,6 +3515,13 @@ mod tests {
             "*.openobserve.svc.cluster.local:5443",
             "169.254.169.254:5443",
             "openobserve-tls.openobserve.svc.cluster.local:5443@evil.example:443",
+            "mail.internal.example",
+            "mail.internal.example:",
+            "mail.internal.example:0443",
+            "user@mail.internal.example:443",
+            "mail.internal.example:443/path",
+            "10.43.0.1:443",
+            "[fd00::1]:443",
         ] {
             assert!(
                 super::NonPublicHttpsAuthority::new(authority).is_err(),
@@ -5501,6 +5509,53 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::Denied, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_port_443_opens_a_private_address_on_that_port_only() {
+        let ceilings = HttpHostCeilings {
+            non_public_https: std::sync::Arc::new(vec![
+                super::NonPublicHttpsAuthority::new("mail.internal.example:443").unwrap(),
+            ]),
+            ..HttpHostCeilings::default()
+        };
+        for (allowed, uri, port, refused) in [
+            (
+                "mail.internal.example",
+                "https://mail.internal.example/",
+                443,
+                None,
+            ),
+            (
+                "mail.internal.example:443",
+                "https://mail.internal.example:443/",
+                443,
+                None,
+            ),
+            (
+                "mail.internal.example:8443",
+                "https://mail.internal.example:8443/",
+                8443,
+                Some(ErrorCode::Denied),
+            ),
+        ] {
+            let grant = grant(allowed.to_owned(), "GET");
+            let mut client = BufferedHttpClient::authorized(
+                grant.clone(),
+                ceilings.clone(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            client.resolver_answer = Some(vec![address("10.43.0.1", port)]);
+            let mut request = Request {
+                method: "GET".to_owned(),
+                uri: uri.to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            let error = client.prepare(&mut request, &grant, None).await.err();
+            assert_eq!(error.map(|error| error.code), refused, "{uri}");
         }
     }
 

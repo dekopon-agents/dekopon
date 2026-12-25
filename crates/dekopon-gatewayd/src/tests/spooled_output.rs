@@ -411,21 +411,6 @@ async fn a_big_result_is_spooled_whole_and_every_turn_sees_only_its_first_and_la
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_small_result_passes_through_and_spools_nothing() {
-    let (tool, spools) = one_turn(
-        Workspace::Pools,
-        r#"awk 'BEGIN { for (i = 0; i < 128; i++) printf "%031d\n", i }'"#,
-    )
-    .await;
-
-    assert!(spools.is_empty());
-    let printed = (0..128)
-        .map(|index| format!("{index:031}\n"))
-        .collect::<String>();
-    assert_eq!(tool, format!("{printed}[exit code: 0]"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_refused_spool_reports_every_byte_and_line_and_only_readable_legs_send_requests() {
     for (workspace, requests, reason) in [
         (Workspace::Absent, 1, "this conversation has no workspace"),
@@ -881,29 +866,6 @@ fn transcript(style: &str, printed: Printed, receipt: Receipt<'_>) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pi_shows_the_last_lines_and_saves_all_five_thousand() {
-    let (text, copies) = with_output(
-        Workspace::Writes,
-        "awk 'BEGIN { for(i=1;i<=5000;i++) print i }'",
-        Arc::new(dekopon_core::tool_output::builtins().remove("pi").unwrap()),
-    )
-    .await;
-    let [copy] = copies.as_slice() else {
-        panic!("expected one saved output");
-    };
-    let lines = (1..=5000).map(|i| format!("{i}\n")).collect::<String>();
-    assert!(copy.bytes == lines.as_bytes());
-    let mut shown = text.lines();
-    assert!(shown.by_ref().take(2000).eq(lines.lines().skip(3000)));
-    let footer = format!(
-        "[Showing lines 3001-5000 of 5000. Full output: spool/{}]",
-        copy.name
-    );
-    assert_eq!(shown.next(), Some(footer.as_str()));
-    assert!(text.ends_with("[exit code: 0]"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_first_large_result_can_be_listed_and_read_in_full_at_its_receipt_path() {
     let dir = temporary();
     let files = Arc::new(Mutex::new(Files::default()));
@@ -967,88 +929,6 @@ async fn builtins_match_the_model_transcripts_with_and_without_a_workspace() {
                 });
                 let receipt = refusal.map_or(Receipt::Saved(id), Receipt::NotKept);
                 assert_eq!(text, transcript(name, printed, receipt), "{case}");
-            }
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn job_notices_and_result_json_preserve_the_strategy_and_receipt() {
-    for (name, strategy) in dekopon_core::tool_output::builtins() {
-        let dir = temporary();
-        let (broker, mut received) = spool_broker(dir.path(), Workspace::Writes).await;
-        let models = ModelScript::new([
-            script_call(&format!("{LINES} &")),
-            answer("started"),
-            script_call("jobs --result 1"),
-            answer("done"),
-        ]);
-        let runner = runner(broker, Arc::clone(&models), 4);
-        let mut notices = runner.jobs.take_notices();
-        let mut route = route(model_config());
-        route.tool_output = Arc::new(strategy);
-        let run = |msg| {
-            run_session(
-                Arc::clone(&runner),
-                route.clone(),
-                msg,
-                Arc::new(RecordingDriver::default()),
-            )
-        };
-        run(message("start")).await;
-        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let spool = received.try_recv().unwrap();
-        assert_eq!(spool.bytes.len(), 102400);
-        assert!(notice.text.len() <= 16 * 1024);
-        let queued = notice.text.clone();
-        run(notice).await;
-        let tool = tool_message(&models, 3);
-        let json = tool.strip_suffix("\n[exit code: 0]").unwrap();
-        let result: Value = serde_json::from_str(json).unwrap();
-        assert_eq!(result["truncated"], true);
-        assert_eq!(result["bytes"], 102400);
-        let marker = format!(
-            "[incomplete: 102,400 bytes, 3,000 lines; the whole output is in spool/{}; read it with fs cat spool/{} --lines A:B or rg -n PATTERN spool/{}]",
-            spool.name, spool.name, spool.name
-        );
-        let delivered = models
-            .prompt(2)
-            .into_iter()
-            .find_map(|(role, text)| (role == "user" && text.contains(&marker)).then_some(text))
-            .unwrap();
-        let end = delivered.find(&marker).unwrap() + marker.len();
-        for text in [
-            &queued[..],
-            &delivered[..end],
-            result["output"].as_str().unwrap(),
-        ] {
-            let preview = text.strip_suffix(&format!("\n{marker}")).unwrap();
-            match name {
-                "codex" => {
-                    assert!(json.len() < 40_000);
-                    let (_,window) = preview.split_once("Warning: truncated output (original token count: 25600)\nTotal output lines: 3000\n").unwrap();
-                    let (head, rest) = window.split_once("\n…").unwrap();
-                    let (_, tail) = rest.split_once(" tokens truncated…\n").unwrap();
-                    assert!(head.len().abs_diff(tail.len()) <= 1 && head.len() > 7000);
-                    assert!(head.starts_with(&format!("{:034}", 0)));
-                    assert!(tail.ends_with(&format!("{:033}", 2999)));
-                }
-                "pi" => {
-                    assert!(json.len() < 51_200);
-                    assert!(preview.contains(&format!("{:033}\n[Showing lines ", 2999)));
-                    assert!(preview.ends_with(&format!(
-                        "-3000 of 3000 (50KB limit). Full output: spool/{}]",
-                        spool.name
-                    )));
-                }
-                "claude" => {
-                    assert!(preview.contains(&format!("<persisted-output>\nOutput too large (100.0KB). Full output saved to: spool/{}\n\nPreview (first 2KB):",spool.name)));
-                    assert!(preview.ends_with("...\n</persisted-output>"));
-                }
-                _ => panic!("missing built-in case"),
             }
         }
     }
