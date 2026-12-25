@@ -7,6 +7,38 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.133.0] - 2026-12-25
+
+### Added
+
+- `docs/authorization.md` shows how to give one agent a login, from the key file to the first request, and how to change it or take it back.
+
+### Changed
+
+- `jq` runs inside the script's own process, so a script that calls it many times is faster. All the `jq` in one script share its 256 MiB, and one that needs more ends the script: `jq … || echo failed` no longer catches that.
+- A `jq` filter that never ends and prints nothing runs to the script's time limit, also behind `| head -1`. Stop and the time limit end it by killing the script's process. A filter nested too deep ends that `jq`, or at worst its script, never the gateway.
+- The console shortens a script's long output as a chat with the default style does: whole up to 10,000 tokens, then the beginning and the end with a line that says how much there was.
+- `dekopon-brokerd check --materialized` and boot say what is wrong with a key file or secret map: its mode, its owner, that it is missing or that it is a link.
+- A script may use all 256 MiB of its process's memory. The separate 32 MiB count of the text it holds is gone.
+- A pipe may have as many stages as the shell thread limit allows, and a stage whose thread can't start says so.
+
+### Removed
+
+- The trace attribute `shell.command.duration_ns`. Each command's span still has its own start and end.
+- **Breaking for Rust users:** `dekopon_shell::run_jq_worker_if_requested` and `dekopon_core`'s `JQ_WORKER_MARKER` are gone, because `jq` needs no worker. `dekopon_shell::limits::OutputBuffer::push_line` is gone; use `push_block`. The console's `ShellEntry` has no `truncated` field; its `output` says when it was cut.
+- **Breaking for Rust users:** `Limits::max_value_bytes`, `LimitExceeded::ValueBytes` and `RetainedBytes` are gone. The script's process limits its memory.
+
+### Fixed
+
+- A broker that refuses to start writes the reason to its log, and to telemetry when its settings loaded and name a collector, as well as to stderr.
+- The broker exports warnings from every dekopon crate it runs, including storage sweep failures.
+
+## [dekopon-chart-0.99.22] - 2026-12-25
+
+### Changed
+
+- Chart 0.99.22 targets core v0.133.0 and renders the `v0.133.0` image tag.
+
 ## [0.132.0] - 2026-12-25
 
 ### Added
