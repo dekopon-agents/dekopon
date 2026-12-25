@@ -28,7 +28,7 @@ use tracing_subscriber::{
 
 fn shell_threads() -> dekopon_process::ShellThreads {
     let _already_set =
-        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-shell-jq-worker").into());
+        dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-script-process").into());
     dekopon_test_support::shell_threads()
 }
 
@@ -352,9 +352,9 @@ fn a_check_past_its_time_limit_leaves_nothing_running_and_closes_its_spans() {
         .output()
         .unwrap();
     let listed = String::from_utf8(listed.stdout).unwrap();
-    let worker = env!("CARGO_BIN_EXE_dekopon-shell-jq-worker");
+    let program = env!("CARGO_BIN_EXE_dekopon-script-process");
     let test = std::env::current_exe().unwrap();
-    let programs = [worker, test.to_str().unwrap()];
+    let programs = [program, test.to_str().unwrap()];
     let living: Vec<_> = listed
         .lines()
         .filter(|line| programs.iter().any(|program| line.contains(program)))
@@ -362,7 +362,7 @@ fn a_check_past_its_time_limit_leaves_nothing_running_and_closes_its_spans() {
         .collect();
     let orphans: Vec<_> = listed
         .lines()
-        .filter(|line| line.contains(worker))
+        .filter(|line| line.contains(program))
         .filter(|line| {
             let parent = line.split_whitespace().nth(1);
             !living.contains(&parent.unwrap())
@@ -570,24 +570,21 @@ fn two_checks_in_one_trace_never_share_a_pipeline_number() {
 }
 
 #[test]
-fn a_check_ends_with_everything_it_started_when_its_gateway_dies() {
+fn a_check_ends_when_its_gateway_dies() {
     const GATEWAY: &str = "TEST_IS_THE_GATEWAY";
     if std::env::var_os(GATEWAY).is_some() {
         check("jq -n 'def f: f; f' | hold");
         return;
     }
     let mut gateway = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_check_ends_with_everything_it_started_when_its_gateway_dies",
-        ])
+        .args(["--exact", "a_check_ends_when_its_gateway_dies"])
         .env(GATEWAY, "1")
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     within(|| !processes(0, gateway.id()).is_empty());
     let process = processes(0, gateway.id())[0];
-    within(|| processes(1, process).len() == 2);
+    within(|| processes(1, process) == [process]);
     gateway.kill().unwrap();
     gateway.wait().unwrap();
     within(|| processes(1, process).is_empty());

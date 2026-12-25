@@ -1166,7 +1166,7 @@ pub(crate) fn fatal_message(fatal: &FatalError) -> String {
         }
         FatalError::OutOfMemory => format!(
             "dekopon-shell: the script needed more than {} MiB of memory and was stopped. Work on less at once: stream with a pipe instead of holding text in a variable, or write to a file.",
-            crate::jq_worker::MEMORY_HEADROOM >> 20
+            crate::script_process::MEMORY_HEADROOM >> 20
         ),
         FatalError::Process(error) => format!("dekopon-shell: {error}"),
         FatalError::Unsupported(reason) | FatalError::Assertion(reason) => {
