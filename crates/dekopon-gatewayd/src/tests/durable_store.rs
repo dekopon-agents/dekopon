@@ -895,7 +895,7 @@ fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
                 subject: message.subject.name().canonical(),
                 via: dekopon_agent::CancelVia::StopReply,
             };
-            let stopped = jobs.cancel_owner_work(&request, crate::transport::OwnerStop::All);
+            let (stopped, _) = jobs.cancel_owner_work(&request, crate::transport::OwnerStop::All);
             assert_eq!(stopped.len(), 1);
         }
         jobs.seal();

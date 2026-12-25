@@ -11,6 +11,7 @@ const FIRST: &str = "1700000000.000001";
 const SECOND: &str = "1700000000.000002";
 const STOP: &str = "1700000000.000003";
 const NEXT: &str = "1700000000.000004";
+const LATER: &str = "1700000000.000005";
 const ALICE: &str = "u0alice";
 const BOB: &str = "u0bob";
 const CAROL: &str = "u0carol";
@@ -769,6 +770,81 @@ async fn a_finished_job_that_waited_behind_another_turn_starts_nothing_after_the
     mine.answer_upper("mine").await;
     assert_eq!(chat.finish().await, ["Started.", "Your answer."]);
     assert_eq!(models.requests(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_speaks_next_in_a_followed_chat_hears_once_of_the_report_its_stop_dropped() {
+    let readable = "`jobs --result 1` shows the result.";
+    let kept = "Its result is kept for the person who started it, where they started it.";
+    for (kind, stopper, speaker, result) in [
+        (ConversationKind::GroupDirectMessage, ALICE, BOB, readable),
+        (ConversationKind::GroupDirectMessage, CAROL, ALICE, kept),
+        (ConversationKind::Thread, ALICE, ALICE, kept),
+        (ConversationKind::Thread, BOB, ALICE, kept),
+        (ConversationKind::Thread, BOB, BOB, readable),
+    ] {
+        let case = format!("{kind:?}, {stopper} stops, {speaker} speaks next");
+        let in_chat = |user, ts, text| {
+            let mut msg = if kind == ConversationKind::Thread {
+                public_thread()
+            } else {
+                native_message(BOB, FIRST, FIRST, "")
+            };
+            let said = native_message(user, ts, FIRST, text);
+            msg.subject = said.subject;
+            msg.message_id = said.message_id;
+            msg.text = said.text;
+            msg
+        };
+        let models = ModelScript::new([
+            script_call("probe upper --text job & probe upper --text turn"),
+            answer("Back."),
+            answer("Again."),
+        ]);
+        let lead = in_chat(BOB, FIRST, "Work here and in the background.");
+        let route_kind = if kind == ConversationKind::Thread {
+            "channel"
+        } else {
+            "groupDirectMessage"
+        };
+        let mut chat = Chat::followed_in(&models, route_kind, &lead.conversation).await;
+        let id = invitation(&chat.table, &chat.key);
+        send(&chat.sender, followed(lead.clone(), id));
+        let mut turn = None;
+        for run in [chat.next_run().await, chat.next_run().await] {
+            if format!("{:?}", run.request.request).contains("turn") {
+                turn = Some(run);
+            } else {
+                run.answer_upper("job").await;
+            }
+        }
+        until("the finished job waits behind the turn", || {
+            chat.gate.has_waiting(&lead)
+        })
+        .await;
+        send(&chat.sender, followed(in_chat(stopper, STOP, "stop"), id));
+        until_left(&chat.table, &chat.key).await;
+        drop(turn);
+        send(&chat.sender, in_chat(speaker, NEXT, "What happened?"));
+        until("the next speaker is answered", || {
+            chat.driver.replies().contains(&"Back.".to_owned())
+        })
+        .await;
+        send(&chat.sender, in_chat(speaker, LATER, "And now?"));
+        until("the speaker is answered again", || {
+            chat.driver.replies().contains(&"Again.".to_owned())
+        })
+        .await;
+        chat.finish().await;
+        let heard = models.prompt(1).pop().unwrap().1;
+        let told = format!(
+            "[gateway: job 1 had already ended when the person said stop, and the stop dropped its report. {result}]"
+        );
+        assert_eq!(heard.matches(&told).count(), 1, "{case}: {heard}");
+        assert!(!heard.contains("the person stopped job"), "{case}: {heard}");
+        let heard = models.prompt(2).pop().unwrap().1;
+        assert!(!heard.contains("had already ended"), "{case}: {heard}");
+    }
 }
 
 #[tokio::test]

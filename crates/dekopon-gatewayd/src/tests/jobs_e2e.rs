@@ -2348,7 +2348,7 @@ async fn the_persons_stop_ends_a_job_a_scheduled_check_is_waiting_for() {
     let started = || capture.events_where("job", &[("message", "job.started")]);
     until(Duration::from_secs(5), || started().len() == 1).await;
     let stop = crate::transport::CancelRequest::of(&inbound);
-    let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
+    let (stopped, _) = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
     assert_eq!(stopped.len(), 1);
     tokio::time::timeout(Duration::from_secs(5), check)
         .await
@@ -3081,23 +3081,67 @@ async fn a_job_goes_on_after_the_job_it_waits_for_is_killed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_turn_hears_once_which_jobs_a_stop_ended() {
     let remembers = || persistent_route(model_config(), window());
-    let named = r#"job 1 ("sleep 3600")"#;
-    for (by, script, turn_runs, route, named) in [
-        (StopBy::Word, "sleep 3600 &", false, remembers(), named),
-        (StopBy::Button, "sleep 3600 &", false, remembers(), named),
+    let named = |job| {
+        format!(
+            "[gateway: the person stopped {job}. A stopped job doesn't report back, and what it already did was not undone.]"
+        )
+    };
+    let ended = |job| {
+        format!(
+            "[gateway: {job} had already ended when the person said stop, and the stop dropped its report. `jobs --result 1` shows the result.]"
+        )
+    };
+    let running_job = || named(r#"job 1 ("sleep 3600")"#);
+    let ended_job = || ended(r#"job 1 ("true")"#);
+    for (by, script, turn_runs, route, note) in [
+        (
+            StopBy::Word,
+            "sleep 3600 &",
+            false,
+            remembers(),
+            running_job(),
+        ),
+        (
+            StopBy::Button,
+            "sleep 3600 &",
+            false,
+            remembers(),
+            running_job(),
+        ),
         (
             StopBy::Button,
             "sleep 3600 & sleep 3600",
             true,
             remembers(),
-            named,
+            running_job(),
         ),
         (
             StopBy::Word,
             "sleep 3600 &",
             false,
             route(model_config()),
-            "job 1",
+            named("job 1"),
+        ),
+        (
+            StopBy::Word,
+            "true & sleep 3600",
+            true,
+            remembers(),
+            ended_job(),
+        ),
+        (
+            StopBy::Button,
+            "true & sleep 3600",
+            true,
+            remembers(),
+            ended_job(),
+        ),
+        (
+            StopBy::Word,
+            "true & sleep 3600",
+            true,
+            route(model_config()),
+            ended("job 1"),
         ),
     ] {
         let directory = temporary();
@@ -3130,7 +3174,8 @@ async fn the_next_turn_hears_once_which_jobs_a_stop_ended() {
         let owner = JobOwner::of(&message("start"));
         let first = say("start");
         until(Duration::from_secs(10), || {
-            running(&runner.jobs.list(&owner))
+            let jobs = runner.jobs.list(&owner);
+            !jobs.is_empty() && running(&jobs) != script.starts_with("true")
         })
         .await;
         let first = if turn_runs {
@@ -3154,15 +3199,12 @@ async fn the_next_turn_hears_once_which_jobs_a_stop_ended() {
             "{by:?}: {said:?}"
         );
         settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
-        let note = format!(
-            "[gateway: the person stopped {named}. A stopped job doesn't report back, and what it already did was not undone.]"
-        );
         say("go on").await.unwrap();
         let heard = &models.prompt(next).pop().unwrap().1;
         assert_eq!(heard.matches(&note).count(), 1, "{by:?}: {heard}");
         say("and then").await.unwrap();
         let heard = &models.prompt(next + 1).pop().unwrap().1;
-        assert!(!heard.contains("the person stopped"), "{by:?}: {heard}");
+        assert!(!heard.contains("the person"), "{by:?}: {heard}");
     }
 }
 
@@ -3266,9 +3308,9 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
         tokio::task::block_in_place(|| shell.run("sleep 3600 &", &ProbeInvoker(context)));
         let stop = cancel(SUBJECT, CancelVia::Button);
-        let stopped = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
+        let (stopped, untold) = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
-        jobs.tell_agent(&stopped);
+        jobs.keep_untold_stops(untold);
         assert_eq!(jobs.take_untold_stops(&key, "").is_none(), read_only);
     }
 }
