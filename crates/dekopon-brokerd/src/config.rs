@@ -2141,7 +2141,7 @@ providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}",
         const WRITTEN: &str = "sentinel-7b4e926a";
         const NUMBER: &str = "4155550100";
         let base = "apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: /run/broker.sock\n";
-        for (settings, expected) in [
+        for (document, expected) in [
             (
                 format!("strict: true\n{WRITTEN}: 1\n"),
                 "line 4, at the top level: a key dekopon doesn't know",
@@ -2184,8 +2184,14 @@ providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}",
                 format!("{WRITTEN}: 1\nstrict: \"open\n"),
                 "line 5, column 1: not strict valid YAML/JSON",
             ),
-        ] {
-            let error = single_file(&format!("{base}{settings}")).await;
+        ]
+        .map(|(settings, expected)| (format!("{base}{settings}"), expected))
+        .into_iter()
+        .chain([(
+            format!("apiVersion: !x%3A%20missing%20field%20%60{WRITTEN}%60%20at%20y example\n"),
+            "line 1, under apiVersion: a value dekopon can't use",
+        )]) {
+            let error = single_file(&document).await;
             assert_eq!(
                 error.to_string(),
                 format!("broker configuration in brokerd.yaml, {expected}")

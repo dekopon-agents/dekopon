@@ -121,12 +121,15 @@ impl Fault {
     // and everything but the name of a missing key can quote that file.
     fn of(error: &serde_yaml::Error) -> Self {
         let text = error.to_string();
-        let verdict = match error.location() {
-            Some(_) => text
-                .rsplit_once(" at ")
-                .map_or(text.as_str(), |(verdict, _)| verdict),
-            None => &text,
-        };
+        // serde_yaml leaves the position out at 1:1, where an " at " can only be the file's own.
+        let position = error
+            .location()
+            .map(|at| (at.line(), at.column()))
+            .filter(|at| *at != (1, 1))
+            .map(|(line, column)| format!(" at line {line} column {column}"));
+        let verdict = position
+            .and_then(|position| text.strip_suffix(&position))
+            .unwrap_or(&text);
         let follows_path = |before: &str| before.is_empty() || before.ends_with(": ");
         if verdict
             .match_indices("unknown field `")
