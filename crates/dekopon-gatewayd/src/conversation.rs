@@ -8,7 +8,7 @@ use std::{
 };
 
 use dekopon_agent::prompt::{ConversationTurn, History};
-use dekopon_broker_protocol::RetiredWorkspace;
+use dekopon_broker_protocol::{ContinuityPolicy, RetiredWorkspace};
 use dekopon_core::{AgentId, Subject};
 use sha2::{Digest, Sha256, digest::Update};
 
@@ -498,7 +498,15 @@ impl ConversationStore {
         seed: Seed,
         now: Instant,
     ) -> ConversationSeed<'_> {
-        self.begin_in(key, None, granted, window, seed, now)
+        self.begin_in(
+            key,
+            None,
+            granted,
+            ContinuityPolicy::Paranoid,
+            window,
+            seed,
+            now,
+        )
     }
 
     #[expect(
@@ -510,6 +518,7 @@ impl ConversationStore {
         key: &ConversationKey,
         room: Option<&ConversationKey>,
         granted: &[String],
+        continuity: ContinuityPolicy,
         window: MemoryWindow,
         seed: Seed,
         now: Instant,
@@ -564,7 +573,9 @@ impl ConversationStore {
                 Slot {
                     generation: allocate_generation(next_generation),
                     asset_fence: Arc::new(
-                        AssetFence::new().with_grant(crate::memory::journal::grant_digest(granted)),
+                        AssetFence::new()
+                            .with_grant(GrantDigest::of(granted).hex())
+                            .with_continuity(continuity),
                     ),
                     room: room.cloned(),
                     granted: granted.to_vec(),

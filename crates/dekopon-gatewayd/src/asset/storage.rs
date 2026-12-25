@@ -71,29 +71,55 @@ impl StoreFailure {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub(crate) struct StoredKey {
+pub(crate) struct ChatFile {
     stem: String,
     id: u64,
     at_ms: u64,
-    grant: String,
 }
 
-impl StoredKey {
-    pub(crate) fn new(stem: String, id: u64, arrived: Duration, grant: String) -> Self {
+impl ChatFile {
+    pub(crate) fn new(stem: String, id: u64, arrived: Duration) -> Self {
         Self {
             stem,
             id,
             at_ms: arrived.as_millis() as u64,
-            grant,
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+struct StoredKey {
+    #[serde(flatten)]
+    file: ChatFile,
+    grant: String,
+}
+
+struct Sought {
+    key: StoredKey,
+    continuity: ContinuityPolicy,
+}
+
+impl Sought {
     fn of(key: &AssetStateKey, asset: &AssetRef) -> Self {
-        Self::new(
-            key.conversation.journal_stem(),
-            asset.id,
-            asset.arrived.duration_since(UNIX_EPOCH).unwrap_or_default(),
-            key.grant.as_ref().clone(),
-        )
+        Self {
+            key: StoredKey {
+                file: ChatFile::new(
+                    key.conversation.journal_stem(),
+                    asset.id,
+                    asset.arrived.duration_since(UNIX_EPOCH).unwrap_or_default(),
+                ),
+                grant: key.grant.as_ref().clone(),
+            },
+            continuity: key.continuity,
+        }
+    }
+
+    fn finds(&self, stored: &StoredKey) -> bool {
+        self.key.file == stored.file
+            && match self.continuity {
+                ContinuityPolicy::Relaxed => true,
+                ContinuityPolicy::Paranoid => self.key.grant == stored.grant,
+            }
     }
 }
 
@@ -155,7 +181,7 @@ pub(crate) struct Retention {
     dir: Option<PathBuf>,
     index: Index,
     persisted: Option<[u8; 32]>,
-    references: HashSet<StoredKey>,
+    references: HashSet<ChatFile>,
     orphans: Vec<DiskBlob>,
     starting: bool,
     publications: Vec<Arc<PublicationRange>>,
@@ -345,12 +371,12 @@ impl Retention {
     }
 
     pub(super) fn lookup(&self, key: &AssetStateKey, asset: &mut AssetRef) -> Attachment {
-        let key = StoredKey::of(key, asset);
+        let sought = Sought::of(key, asset);
         let Some(binding) = self
             .index
             .bindings
             .iter()
-            .find(|binding| binding.key == key)
+            .find(|binding| sought.finds(&binding.key))
         else {
             return match asset.source.as_ref().map(Refill::of) {
                 Some(Refill::None) => Attachment::Evicted,
@@ -403,11 +429,13 @@ impl Retention {
         tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.store_failed",
             reason = reason.label(), asset.bytes = asset.size.unwrap_or_default(),
             asset.store.bytes = self.bytes, asset.store.budget_bytes = self.budget }, "gateway.asset.store_failed");
-        let key = StoredKey::of(key, asset);
-        self.index.bindings.retain(|binding| binding.key != key);
+        let sought = Sought::of(key, asset);
+        self.index
+            .bindings
+            .retain(|binding| !sought.finds(&binding.key));
         self.index.bindings.push(Binding {
-            retained: self.references.contains(&key),
-            key,
+            retained: self.references.contains(&sought.key.file),
+            key: sought.key,
             digest: None,
             failure: Some(reason),
             encoding: asset.encoding,
@@ -425,13 +453,11 @@ impl Retention {
     }
 
     pub(super) fn is_bound(&self, key: &AssetStateKey, asset: &AssetRef, digest: &str) -> bool {
-        let key = StoredKey::of(key, asset);
+        let sought = Sought::of(key, asset);
         self.resident(digest)
-            && self
-                .index
-                .bindings
-                .iter()
-                .any(|binding| binding.key == key && binding.digest.as_deref() == Some(digest))
+            && self.index.bindings.iter().any(|binding| {
+                sought.finds(&binding.key) && binding.digest.as_deref() == Some(digest)
+            })
     }
 
     pub(super) fn pin(&mut self, digest: &str, recency: Recency) -> Result<DiskBlob, BlobError> {
@@ -562,7 +588,7 @@ impl Retention {
     #[cfg(test)]
     pub(super) fn publication_count(&self, key: &AssetStateKey, asset: &AssetRef) -> usize {
         self.binding_publications
-            .get(&StoredKey::of(key, asset))
+            .get(&Sought::of(key, asset).key)
             .copied()
             .unwrap_or_default()
     }
@@ -674,26 +700,26 @@ impl Retention {
         if let Some(file) = self.index.files.get_mut(&digest) {
             file.used = self.index.clock;
         }
-        let stored_key = StoredKey::of(key, asset);
+        let sought = Sought::of(key, asset);
         let class = asset.source.as_ref().map_or(Refill::Platform, Refill::of);
         self.index
             .bindings
-            .retain(|binding| binding.key != stored_key);
+            .retain(|binding| !sought.finds(&binding.key));
         {
             self.index.bindings.push(Binding {
-                key: stored_key.clone(),
+                key: sought.key.clone(),
                 digest: Some(digest.clone()),
                 failure: None,
                 encoding: asset.encoding,
                 sent: asset.sent,
                 class,
-                retained: self.references.contains(&stored_key),
+                retained: self.references.contains(&sought.key.file),
             });
         }
         self.persist()?;
         #[cfg(test)]
         {
-            *self.binding_publications.entry(stored_key).or_default() += 1;
+            *self.binding_publications.entry(sought.key).or_default() += 1;
         }
         Ok(())
     }
@@ -716,8 +742,13 @@ impl Retention {
     }
 
     pub(super) fn mark_sent(&mut self, key: &AssetStateKey, asset: &AssetRef) {
-        let stored = StoredKey::of(key, asset);
-        if let Some(binding) = self.index.bindings.iter_mut().find(|b| b.key == stored) {
+        let sought = Sought::of(key, asset);
+        if let Some(binding) = self
+            .index
+            .bindings
+            .iter_mut()
+            .find(|binding| sought.finds(&binding.key))
+        {
             binding.sent = true;
         }
     }
@@ -727,8 +758,13 @@ impl Retention {
         key: &AssetStateKey,
         asset: &AssetRef,
     ) -> Result<(), BlobError> {
-        let stored = StoredKey::of(key, asset);
-        if let Some(index) = self.index.bindings.iter().position(|b| b.key == stored) {
+        let sought = Sought::of(key, asset);
+        if let Some(index) = self
+            .index
+            .bindings
+            .iter()
+            .position(|binding| sought.finds(&binding.key))
+        {
             let binding = self.index.bindings.remove(index);
             if let Err(error) = self.persist() {
                 self.index.bindings.insert(index, binding);
@@ -749,16 +785,18 @@ impl Retention {
                 | Attachment::NotStored(_)
                 | Attachment::PlatformGone => (),
             }
-            let stored = StoredKey::of(key, &row.asset);
+            let sought = Sought::of(key, &row.asset);
             if self.dir.is_none()
-                || (!self.references.contains(&stored)
+                || (!self.references.contains(&sought.key.file)
                     && !self
                         .publications
                         .iter()
                         .filter(|publication| Arc::strong_count(publication) > 1)
-                        .any(|publication| publication.contains(key, stored.id)))
+                        .any(|publication| publication.contains(key, row.asset.id)))
             {
-                self.index.bindings.retain(|binding| binding.key != stored);
+                self.index
+                    .bindings
+                    .retain(|binding| !sought.finds(&binding.key));
             }
         }
         if let Err(error) = self.collect() {
@@ -857,10 +895,10 @@ impl Retention {
         Ok(())
     }
 
-    pub(crate) fn retain_record(&mut self, keys: impl IntoIterator<Item = StoredKey>) {
-        self.references.extend(keys);
+    pub(crate) fn retain_record(&mut self, files: impl IntoIterator<Item = ChatFile>) {
+        self.references.extend(files);
         for binding in &mut self.index.bindings {
-            if self.references.contains(&binding.key) {
+            if self.references.contains(&binding.key.file) {
                 binding.retained = true;
             }
         }
@@ -870,13 +908,13 @@ impl Retention {
         self.index.bindings.retain(|binding| {
             binding.retained
                 || binding.class == Refill::None
-                || binding.key.stem != stem
-                || binding.key.id >= next_id
+                || binding.key.file.stem != stem
+                || binding.key.file.id >= next_id
                 || self
                     .publications
                     .iter()
                     .filter(|publication| Arc::strong_count(publication) > 1)
-                    .any(|publication| publication.contains_stored(&binding.key))
+                    .any(|publication| publication.contains_stored(&binding.key.file))
         });
         self.collect()
     }
@@ -884,13 +922,13 @@ impl Retention {
     // A conversation absent from the map was not read, so its references and bindings stay.
     pub(crate) fn reconcile_conversations(
         &mut self,
-        conversations: HashMap<String, HashSet<StoredKey>>,
+        conversations: HashMap<String, HashSet<ChatFile>>,
     ) -> Result<(), BlobError> {
         self.index.bindings.retain_mut(|binding| {
-            let Some(references) = conversations.get(&binding.key.stem) else {
+            let Some(references) = conversations.get(&binding.key.file.stem) else {
                 return true;
             };
-            if references.contains(&binding.key) {
+            if references.contains(&binding.key.file) {
                 binding.retained = true;
                 true
             } else {
@@ -898,17 +936,17 @@ impl Retention {
             }
         });
         self.references
-            .retain(|key| !conversations.contains_key(&key.stem));
+            .retain(|file| !conversations.contains_key(&file.stem));
         self.references
             .extend(conversations.into_values().flatten());
         self.collect()
     }
 
-    pub(crate) fn reconcile(&mut self, references: &HashSet<StoredKey>) -> Result<(), BlobError> {
+    pub(crate) fn reconcile(&mut self, references: &HashSet<ChatFile>) -> Result<(), BlobError> {
         self.references.clone_from(references);
         let starting = self.starting;
         self.index.bindings.retain_mut(|binding| {
-            if references.contains(&binding.key) {
+            if references.contains(&binding.key.file) {
                 binding.retained = true;
                 true
             } else {
@@ -947,10 +985,9 @@ impl PublicationRange {
         self.key == *key && id < self.end.load(Ordering::Acquire)
     }
 
-    fn contains_stored(&self, key: &StoredKey) -> bool {
-        key.stem == self.key.conversation.journal_stem()
-            && key.grant == *self.key.grant
-            && key.id < self.end.load(Ordering::Acquire)
+    fn contains_stored(&self, file: &ChatFile) -> bool {
+        file.stem == self.key.conversation.journal_stem()
+            && file.id < self.end.load(Ordering::Acquire)
     }
 }
 

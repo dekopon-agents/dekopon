@@ -73,10 +73,10 @@ probe can only read.
   and sessions with that agent.
 - **Audience.** The [replay audience](memory.md#who-the-history-replays-to) can read earlier
   tool arguments and results. Fresh calls use the current speaker’s authority. Shared Slack
-  rooms share live files and workspace files can follow a group DM move.
-- **Revocation.** Shared Slack rooms and relaxed journals retain history across grant changes.
-  Grant-scoped replay compares capability names, so tighter constraints alone preserve earlier
-  results. Transcripts and telemetry keep their own copies.
+  rooms and relaxed channels share live files. Workspace files can follow a group DM move.
+- **Revocation.** Shared Slack rooms and relaxed journals retain history and files across grant
+  changes. Grant-scoped replay compares capability names, so tighter constraints alone preserve
+  earlier results. Transcripts and telemetry keep their own copies.
 - **Residence.** The gateway UID owns resident history and 0600 journal files. Any process under
   that UID can read them.
 
