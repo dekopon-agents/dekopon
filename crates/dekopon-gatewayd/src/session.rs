@@ -51,6 +51,7 @@ use crate::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
         SealedConversation, Seed, Window,
     },
+    gateway::quiet::Activity,
     jobs::{JobContext, TurnQuestions},
     journal::{self, Journal},
     left_work::{TurnWork, WorkScope},
@@ -485,9 +486,18 @@ pub(crate) const MAX_REFUSALS: usize = 100;
 #[derive(Clone)]
 pub(crate) struct SessionGate {
     stranger_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
+    last_turn: Arc<Mutex<Option<tokio::time::Instant>>>,
     permits: Arc<Semaphore<Refuse>>,
     refusals: Arc<Semaphore<Refuse>>,
     in_flight: Arc<Mutex<Floor>>,
+}
+
+struct StartedTurn(Arc<Mutex<Option<tokio::time::Instant>>>);
+
+impl Drop for StartedTurn {
+    fn drop(&mut self) {
+        *self.0.lock() = Some(tokio::time::Instant::now());
+    }
 }
 
 enum Holder {
@@ -1143,9 +1153,27 @@ impl SessionGate {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             stranger_reply: Arc::new(Mutex::new("session.stranger_reply", None)),
+            last_turn: Arc::new(Mutex::new("session.last_turn", None)),
             permits: Arc::new(Semaphore::refusing("session.permits", max_concurrent)),
             refusals: Arc::new(Semaphore::refusing("session.refusals", MAX_REFUSALS)),
             in_flight: Arc::new(Mutex::new("session.in_flight", Floor::default())),
+        }
+    }
+
+    pub(crate) fn activity(&self) -> Activity {
+        let running = self
+            .in_flight
+            .lock()
+            .holders
+            .values()
+            .map(|holder| match holder {
+                Holder::Session(mailbox) => mailbox.active.len(),
+                Holder::Probe => 0,
+            })
+            .sum();
+        Activity {
+            running,
+            last_ended: *self.last_turn.lock(),
         }
     }
 
@@ -4436,6 +4464,7 @@ async fn session_turn(
                 .unwrap_or_default(),
         });
     }
+    let _started = StartedTurn(Arc::clone(&runner.gate.last_turn));
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),
         max_steps: limits.max_steps,

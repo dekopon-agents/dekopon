@@ -1128,7 +1128,13 @@ async fn boot_with(
         if let Some(service) = service {
             return dekopon_gatewayd::run_fauxlack(gateway_path, shutdown, service, 32).await;
         }
-        dekopon_gatewayd::run(gateway_path, shutdown, 32).await
+        dekopon_gatewayd::run(
+            gateway_path,
+            futures_util::stream::once(shutdown),
+            Duration::ZERO,
+            32,
+        )
+        .await
     });
     #[cfg(feature = "fauxlack")]
     let in_process = timing.fauxlack.is_some();

@@ -358,6 +358,10 @@ gateway:
   # transport, a model endpoint, and an agent catalog, and the chart can invent none of them.
   enabled: false
 
+  # The longest a stopping gateway keeps answering while it waits for 30 seconds without a turn or a
+  # job; 0 stops at once. terminationGracePeriodSeconds must cover it.
+  shutdownWaitSeconds: 600
+
   # Size route limits and generation.maxOutputTokens for the work.
   # See https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#route-and-model-limits
   config:
@@ -632,21 +636,22 @@ volumeSizes:
 # Termination
 # ---------------------------------------------------------------------------------------------
 # The containers stop in SEQUENCE — the gateway's container first, then the broker sidecar — so
-# this is the SUM of both drains, not the larger of the two. dekopon-gatewayd drains in-flight sessions
-# for its own shutdownGraceMs and dekopon-brokerd only then drains connections for its
-# serverLimits.shutdownGraceMs; both default to 120000, so the default here is 120 + 120 +
-# drainBudget.bufferSeconds. Whichever daemon is still draining when this expires is SIGKILLed,
+# this is the SUM of the gateway's wait and both drains, not the largest of them. dekopon-gatewayd
+# waits up to gateway.shutdownWaitSeconds for a pause, then drains in-flight sessions for its own
+# shutdownGraceMs, and dekopon-brokerd only then drains connections for its
+# serverLimits.shutdownGraceMs. Both drains default to 120000, so the default here is 600 + 120 +
+# 120 + drainBudget.bufferSeconds. Whichever daemon is still draining when this expires is SIGKILLed,
 # which for the broker is mid-invocation.
 #
-# The chart asserts this at template time, so lowering it without lowering a shutdownGraceMs is a
+# The chart asserts this at template time, so lowering it without lowering one of the parts is a
 # refused render rather than a kill nobody sees until an invocation is cut off.
-terminationGracePeriodSeconds: 270
+terminationGracePeriodSeconds: 870
 
 drainBudget:
-  # Seconds on top of the two drains: the kubelet's SIGTERM delivery and per-container bookkeeping,
-  # each daemon's telemetry flush (an OTLP exporter can burn its whole exportTimeoutMs against a
-  # restarting collector), and the sidecar stop that only begins once the gateway's container is
-  # gone.
+  # Seconds on top of the wait and the two drains: the kubelet's SIGTERM delivery and per-container
+  # bookkeeping, each daemon's telemetry flush (an OTLP exporter can burn its whole exportTimeoutMs
+  # against a restarting collector), and the sidecar stop that only begins once the gateway's
+  # container is gone.
   bufferSeconds: 30
   # Required for each daemon using configDirectory because the chart cannot read its shutdown
   # grace; also set these when an existingSecret uses a non-default grace (the default is 120000 ms).

@@ -99,7 +99,7 @@ def mounts(container):
 
 def test_live_gateway_directory_and_nested_skills():
     _, deployment, pod, volumes, gateway, broker, init = render("-f", str(DIRECTORY))
-    assert gateway["args"] == ["--config", "/etc/dekopon-gateway"]
+    assert gateway["args"] == ["--config", "/etc/dekopon-gateway", "--shutdown-wait=600s"]
     assert mounts(gateway)["gateway-config"] == {
         "name": "gateway-config", "mountPath": "/etc/dekopon-gateway", "readOnly": True,
     }
@@ -135,7 +135,7 @@ def test_inline_gateway_source_changes_without_broker_roll():
     first = gateway_config("before")
     second = gateway_config("after")
     for docs, _, pod, volumes, gateway, broker, init in (first, second):
-        assert gateway["args"] == ["--config", "/etc/dekopon-gateway/gatewayd.yaml"]
+        assert gateway["args"] == ["--config", "/etc/dekopon-gateway/gatewayd.yaml", "--shutdown-wait=600s"]
         assert volumes["gateway-config"]["secret"]["items"] == [
             {"key": "gatewayd.yaml", "path": "gatewayd.yaml"},
         ]

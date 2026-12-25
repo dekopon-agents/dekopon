@@ -49,7 +49,7 @@ def runtime_flags(arguments):
 
 def test_each_optional_value_and_unset_defaults():
     base = containers(render())
-    assert base["gateway"]["args"] == ["--config", "/etc/dekopon-gateway"]
+    assert base["gateway"]["args"] == ["--config", "/etc/dekopon-gateway", "--shutdown-wait=600s"]
     assert base["broker"]["args"] == ["--config", "/etc/dekopon/broker.d"]
     for daemon, extra in (("gateway", "shell"), ("broker", "cpu")):
         fields = FLAGS | {extra + "Threads": (extra + "-threads", "3")}
@@ -61,6 +61,28 @@ def test_each_optional_value_and_unset_defaults():
             assert changed[daemon]["args"] == base[daemon]["args"] + [f"--{flag}={value}"]
             other = "broker" if daemon == "gateway" else "gateway"
             assert changed[other]["args"] == base[other]["args"]
+
+
+def test_a_stop_has_time_for_the_wait():
+    for args, wait, grace in (
+        ((), 600, 870),
+        (("--set", "gateway.shutdownWaitSeconds=0", "--set", "terminationGracePeriodSeconds=270"), 0, 270),
+    ):
+        docs = render(*args, "--set", "gateway.service.enabled=true",
+                      "--set", "configCheck.enabled=true",
+                      "--set", "configCheck.broker.configMap=check-broker",
+                      "--set", "configCheck.gateway.configMap=check-gateway",
+                      "--set", "configCheck.gateway.catalogConfigMap=check-agents")
+        rendered = containers(docs)
+        assert f"--shutdown-wait={wait}s" in rendered["gateway"]["args"]
+        for name, container in rendered.items():
+            flagged = any(argument.startswith("--shutdown-wait") for argument in container.get("args", []))
+            assert flagged == (name == "gateway"), name
+        spec = next(doc for doc in docs if doc["kind"] == "Deployment")["spec"]
+        assert spec["template"]["spec"]["terminationGracePeriodSeconds"] == grace
+        assert spec["progressDeadlineSeconds"] == grace + 600
+        service = next(doc for doc in docs if doc["kind"] == "Service")
+        assert service["spec"]["publishNotReadyAddresses"] is True
 
 
 def test_runtime_values_reach_every_daemon_invocation():
@@ -133,6 +155,7 @@ def test_broker_reads_the_selected_secret_key_as_the_complete_config_file():
 
 if __name__ == "__main__":
     test_each_optional_value_and_unset_defaults()
+    test_a_stop_has_time_for_the_wait()
     test_runtime_values_reach_every_daemon_invocation()
     test_only_broker_declares_file_termination_policy()
     test_broker_reads_the_selected_secret_key_as_the_complete_config_file()
