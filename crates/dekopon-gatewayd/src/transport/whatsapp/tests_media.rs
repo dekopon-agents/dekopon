@@ -1,5 +1,5 @@
 use super::*;
-use crate::transport::webhook::hmac_sha256;
+use crate::transport::{PostFate, webhook::hmac_sha256};
 use axum::{body::Body, http::HeaderMap, response::IntoResponse as _};
 use dekopon_agent::attachment::GeneratedImage;
 use parking_lot::Mutex;
@@ -609,7 +609,7 @@ async fn whatsapp_logs_the_last_refusal_and_does_not_retry_other_failures() {
             .reply(&target(), OutboundReply::text("answer"))
             .await
             .expect_err("refused");
-        assert!(matches!(error, TransportError::Service { .. }));
+        assert!(matches!(error, TransportError::ReplyRefused { .. }));
         assert_eq!(peer.requests.lock().len(), attempts);
         let refused =
             capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
@@ -993,11 +993,11 @@ async fn invalid_image_envelopes_and_unsigned_photos_enqueue_nothing() {
 
 #[tokio::test]
 async fn malformed_upload_or_message_success_is_not_delivery() {
-    for (case, reason) in [
-        ("upload-id", "upload-id"),
-        ("upload-large", "response-too-large"),
-        ("message-id", "message-acceptance"),
-        ("message-html", "not valid JSON"),
+    for (case, fate) in [
+        ("upload-id", PostFate::Refused),
+        ("upload-large", PostFate::Refused),
+        ("message-id", PostFate::Unconfirmed),
+        ("message-html", PostFate::Unconfirmed),
     ] {
         let peer = MediaPeer::new(move |_, index| match (case, index) {
             ("upload-id", 0) => json_reply(json!({"id":"../invalid"})),
@@ -1012,7 +1012,7 @@ async fn malformed_upload_or_message_success_is_not_delivery() {
             .reply(&target(), OutboundReply::with_images("", vec![png()]))
             .await
             .expect_err("not delivery");
-        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(error.fate(), fate, "{case}: {error}");
         assert!(!matches!(error, TransportError::PartialDelivery { .. }));
         peer.finish().await;
     }

@@ -3815,6 +3815,7 @@ impl PermanentReactionError {
             | TransportError::SessionStartLimit { .. }
             | TransportError::RestCooldown
             | TransportError::ProgressCooldown
+            | TransportError::MediaUpload(_)
             | TransportError::PartialDelivery { .. }
             | TransportError::AttachmentsMissing { .. }
             | TransportError::AttachmentsUnconfirmed

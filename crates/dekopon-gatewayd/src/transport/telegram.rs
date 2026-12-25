@@ -822,7 +822,7 @@ impl TelegramDriver {
         }
         self.edit_text(
             message,
-            chunks[0].clone(),
+            chunks[0].text.clone(),
             false,
             LinkPreviews::Default,
             reply.footer.as_ref(),
@@ -995,11 +995,13 @@ impl ChatDriver for TelegramDriver {
         let (chat_id, reply_to, message_thread_id) = (*chat_id, *reply_to, *message_thread_id);
         if !images.is_empty() {
             let total = images.len();
+            let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
+            let captioned = if caption_fits { text.len() } else { 0 };
             let unsent = |sent: usize, error| TransportError::PartialDelivery {
+                confirmed: captioned,
                 source: Box::new(error),
                 failed_attachments: (sent..total).collect(),
             };
-            let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
             let caption = footer.and_then(|footer| {
                 crate::progress::Footer::caption(
                     text,
@@ -1034,10 +1036,16 @@ impl ChatDriver for TelegramDriver {
                 reply.text.clear();
             }
             return self
-                .send_text_chunks(chat_id, reply_to, message_thread_id, &reply, true)
+                .send_text_chunks(
+                    chat_id,
+                    reply_to,
+                    message_thread_id,
+                    &reply,
+                    Some(captioned),
+                )
                 .await;
         }
-        self.send_text_chunks(chat_id, reply_to, message_thread_id, &reply, false)
+        self.send_text_chunks(chat_id, reply_to, message_thread_id, &reply, None)
             .await
     }
 
@@ -1073,9 +1081,9 @@ impl TelegramDriver {
         reply_to: Option<i64>,
         message_thread_id: Option<i64>,
         reply: &OutboundReply,
-        prior_accepted: bool,
+        captioned: Option<usize>,
     ) -> Result<(), TransportError> {
-        let mut accepted = prior_accepted;
+        let mut arrived = captioned;
         let mut delivered = false;
         let footer = reply.footer.as_ref();
         let chunks = crate::progress::Footer::chunks(
@@ -1086,30 +1094,31 @@ impl TelegramDriver {
         );
         let last = chunks.len().saturating_sub(1);
         for (index, chunk) in chunks.into_iter().enumerate() {
-            let first_text_reply = (!prior_accepted && index == 0)
+            let first_text_reply = (captioned.is_none() && index == 0)
                 .then_some(reply_to)
                 .flatten();
-            match self
+            let sent = self
                 .send_text(
                     chat_id,
                     first_text_reply,
                     message_thread_id,
-                    chunk,
+                    chunk.text,
                     if index == last { footer } else { None },
                 )
-                .await
-            {
-                Ok(()) => {
-                    accepted = true;
+                .await;
+            match (sent, arrived) {
+                (Ok(()), _) => {
+                    arrived = Some(chunk.confirms);
                     delivered = true;
                 }
-                Err(error) if accepted => {
+                (Err(error), Some(confirmed)) => {
                     return Err(TransportError::PartialDelivery {
+                        confirmed,
                         source: Box::new(error),
                         failed_attachments: Vec::new(),
                     });
                 }
-                Err(error) => return Err(first_part_failure(error)),
+                (Err(error), None) => return Err(first_part_failure(error)),
             }
         }
         delivered.then_some(()).ok_or(TransportError::Response)
@@ -1199,8 +1208,8 @@ impl TelegramDriver {
                 .map_err(super::request_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
-            let bytes = response.bytes().await.map_err(super::request_failed)?;
-            let mut body = super::reply_body(status, &bytes)?;
+            let read = response.bytes().await.map_err(super::request_failed);
+            let mut body = super::reply_body(status, read)?;
             if status.is_success() && body["ok"] == true {
                 let result = body["result"].take();
                 if result["message_id"].as_i64().is_none_or(|id| id <= 0)
@@ -1223,6 +1232,9 @@ impl TelegramDriver {
                     && delay.is_some());
             if flooded && retry.wait(delay.or(header)).await {
                 continue;
+            }
+            if status.is_success() && body["ok"] != false {
+                return Err(TransportError::Response);
             }
             return Err(TransportError::ReplyRefused {
                 status: status.as_u16(),

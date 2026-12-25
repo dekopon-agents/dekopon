@@ -824,6 +824,19 @@ pub(crate) enum ReplyTarget {
 }
 
 impl ReplyTarget {
+    pub(crate) const fn service(&self) -> &'static str {
+        match self {
+            Self::Fauxlack { .. } => "Fauxlack",
+            Self::Slack { .. } => "Slack",
+            Self::Discord { .. } => "Discord",
+            Self::Telegram { .. } => "Telegram",
+            Self::WhatsApp { .. } => "WhatsApp",
+            Self::GithubTrace => "GitHub",
+            Self::Check => "the check",
+            Self::Local { .. } => "the terminal",
+        }
+    }
+
     pub(crate) fn owe(&self) -> Option<local::Owed> {
         match self {
             Self::Local { place, .. } => Some(place.owe()),
@@ -1371,8 +1384,11 @@ pub enum TransportError {
         #[source]
         source: Box<TransportError>,
     },
+    #[error("chat service did not take the media, so its message was not sent")]
+    MediaUpload(#[source] Box<TransportError>),
     #[error("chat service accepted only part of the reply")]
     PartialDelivery {
+        confirmed: usize,
         failed_attachments: Vec<usize>,
         #[source]
         source: Box<TransportError>,
@@ -1410,8 +1426,60 @@ fn request_failed(source: reqwest::Error) -> TransportError {
 }
 
 impl TransportError {
+    // Whether the service can have taken the message whose post ended this way.
+    pub(crate) fn fate(&self) -> PostFate {
+        match self {
+            Self::Undelivered { fate, .. } => *fate,
+            Self::PartialDelivery { source, .. } => source.fate(),
+            Self::ReplyRefused { status, .. } => match status {
+                500..=599 => PostFate::Unconfirmed,
+                _ => PostFate::Refused,
+            },
+            // Only a connection that never opened proves the service never saw the request.
+            Self::Request(source) => {
+                if source
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_connect)
+                {
+                    PostFate::Refused
+                } else {
+                    PostFate::Unconfirmed
+                }
+            }
+            Self::Response
+            | Self::MalformedResponse(_)
+            | Self::Io(_)
+            | Self::AttachmentsMissing { .. }
+            | Self::AttachmentsUnconfirmed => PostFate::Unconfirmed,
+            Self::MediaUpload(_)
+            | Self::Service { .. }
+            | Self::RestCooldown
+            | Self::ProgressCooldown
+            | Self::Closed
+            | Self::AnswerStopped { .. }
+            | Self::Attachment(_)
+            | Self::AttachmentTask { .. }
+            | Self::AssetType { .. }
+            | Self::MediaSend(_)
+            | Self::AssetTooLarge { .. }
+            | Self::AssetRefused { .. }
+            | Self::MissingCredential { .. }
+            | Self::EmptyCredential { .. }
+            | Self::NonUtf8Credential { .. }
+            | Self::SessionStartLimit { .. }
+            | Self::DisallowedIntents
+            | Self::ConnectTimeout
+            | Self::RecoveryExhausted { .. }
+            | Self::IdentityChanged
+            | Self::InsecureSocket { .. }
+            | Self::Subject(_)
+            | Self::Entropy(_) => PostFate::Refused,
+        }
+    }
+
     pub const fn category(&self) -> &'static str {
         match self {
+            Self::MediaUpload(source) => (**source).category(),
             Self::Attachment(_) => "attachment-storage",
             Self::AttachmentTask { .. } => "attachment-task",
             Self::AssetType { .. } => "asset-type",
@@ -1523,14 +1591,33 @@ impl TextUnit {
     }
 }
 
+pub(crate) struct Chunk {
+    pub text: String,
+    // Bytes of the whole answer the chat holds once this chunk lands.
+    pub confirms: usize,
+}
+
 pub(crate) fn split_message(text: &str, max_units: usize, unit: TextUnit) -> Vec<String> {
+    split_answer(text, max_units, unit)
+        .into_iter()
+        .map(|chunk| chunk.text)
+        .collect()
+}
+
+pub(crate) fn split_answer(text: &str, max_units: usize, unit: TextUnit) -> Vec<Chunk> {
     if text.trim().is_empty() {
-        return vec!["[empty response]".to_owned()];
+        return vec![Chunk {
+            text: "[empty response]".to_owned(),
+            confirms: 0,
+        }];
     }
     let content_end = text.trim_end().len();
     message_parts(text, max_units, unit, |_: &MessagePart| None)
         .take_while(|part| part.source.start < content_end)
-        .map(|part| part.text)
+        .map(|part| Chunk {
+            text: part.text,
+            confirms: part.source.end,
+        })
         .collect()
 }
 
@@ -1821,8 +1908,23 @@ fn retry_after_header(response: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)))
 }
 
-fn reply_body(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, TransportError> {
-    match serde_json::from_slice(bytes) {
+fn reply_body(
+    status: reqwest::StatusCode,
+    read: Result<impl AsRef<[u8]>, TransportError>,
+) -> Result<Value, TransportError> {
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(error) if !status.is_success() => {
+            tracing::debug!(
+                category = error.category(),
+                error = dekopon_core::cause_chain(&error),
+                "gateway.reply.unread_error_body"
+            );
+            return Ok(Value::Null);
+        }
+        Err(error) => return Err(error),
+    };
+    match serde_json::from_slice(bytes.as_ref()) {
         Ok(body) => Ok(body),
         Err(error) if !status.is_success() => {
             tracing::debug!(
@@ -1844,11 +1946,9 @@ fn reply_refused(status: reqwest::StatusCode, service_code: Option<i64>) -> Tran
         http.response.status_code = status.as_u16(),
         service_code
     );
-    TransportError::Service {
-        code: service_code.map_or_else(
-            || dekopon_core::RemoteText::numbered("http-", i64::from(status.as_u16())),
-            |code| dekopon_core::RemoteText::numbered("", code),
-        ),
+    TransportError::ReplyRefused {
+        status: status.as_u16(),
+        service_code,
     }
 }
 

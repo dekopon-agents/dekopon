@@ -592,6 +592,7 @@ impl ChatDriver for PartialDeliveryDriver {
         _reply: OutboundReply,
     ) -> Result<(), TransportError> {
         Err(TransportError::PartialDelivery {
+            confirmed: 0,
             failed_attachments: Vec::new(),
             source: Box::new(TransportError::Response),
         })

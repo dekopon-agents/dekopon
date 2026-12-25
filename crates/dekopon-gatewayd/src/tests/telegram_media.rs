@@ -286,7 +286,10 @@ async fn telegram_reports_partial_delivery_when_long_image_text_fails_after_the_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo() {
-    use crate::progress::Delivery;
+    use crate::{
+        progress::{Delivery, UndeliveredAnswer, UnsentFiles},
+        transport::PostFate,
+    };
 
     let photos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let http = spawn_http_mock(move |path, _body| {
@@ -316,10 +319,16 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
         )
         .await;
     assert_eq!(
-        Delivery::of(result),
-        Delivery::Partial {
-            failed_attachments: vec![1, 2],
-            cause: "service"
+        Delivery::of(result, "Telegram"),
+        Delivery::Undelivered {
+            confirmed: "three kittens".len(),
+            cause: "service",
+            answer: UndeliveredAnswer {
+                fate: PostFate::Refused,
+                rest: true,
+                said: "Telegram said 400".to_owned(),
+            },
+            files: UnsentFiles::Only(vec![1, 2]),
         }
     );
     let events = capture.events_where("dekopon_gatewayd", &[("error.type", "partial-delivery")]);

@@ -335,6 +335,12 @@ pub(super) fn failure(reason: &'static str) -> TransportError {
     coded(reason.into())
 }
 
+// Meta took the call and its answer can't be read.
+pub(super) fn unreadable(reason: &'static str) -> TransportError {
+    refused(reason);
+    TransportError::Response
+}
+
 fn coded(code: dekopon_core::RemoteText) -> TransportError {
     refused(&code);
     TransportError::Service { code }
@@ -411,7 +417,7 @@ async fn read_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>,
         .map_err(BodyFailure::into_service)
 }
 
-pub(super) async fn json_response(response: reqwest::Response) -> Result<Value, TransportError> {
+async fn json_response(response: reqwest::Response) -> Result<Value, TransportError> {
     let bytes = read_body(response, MAX_GRAPH_RESPONSE_BYTES).await?;
     serde_json::from_slice(&bytes).map_err(|source| {
         dekopon_core::warn_event!(
@@ -548,6 +554,7 @@ impl WhatsappDriver {
         &self,
         error: TransportError,
         accepted: usize,
+        confirmed: usize,
         unsent: std::ops::Range<usize>,
     ) -> TransportError {
         if accepted == 0 {
@@ -561,6 +568,7 @@ impl WhatsappDriver {
             delivered = accepted
         );
         TransportError::PartialDelivery {
+            confirmed,
             failed_attachments: unsent.collect(),
             source: Box::new(error),
         }
@@ -611,12 +619,12 @@ impl WhatsappDriver {
                 .and_then(Value::as_str)
                 .filter(|id| media_id(id))
                 .map(str::to_owned)
-                .ok_or_else(|| failure("upload-id"))
+                .ok_or_else(|| unreadable("upload-id"))
         }
         .instrument(upload.clone())
         .await;
         record_media_result(&upload, started, &result);
-        let id = result?;
+        let id = result.map_err(|error| TransportError::MediaUpload(Box::new(error)))?;
         let send = tracing::info_span!(
             "whatsapp.image_send",
             media = kind,
