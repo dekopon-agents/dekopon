@@ -345,11 +345,7 @@ async fn slack_follow_mute_and_lapse_close_the_ticket_without_a_model_call() {
         );
         let mut sessions = tokio::task::JoinSet::new();
         let (capture, _guard) = capture_spans();
-        gateway.dispatch(
-            &mut sessions,
-            &mut crate::follow::Debounce::default(),
-            inbound,
-        );
+        gateway.dispatch(&mut sessions, inbound);
         while let Some(result) = sessions.join_next().await {
             result.unwrap();
         }
@@ -640,7 +636,7 @@ async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() {
+async fn a_lapse_while_a_line_waits_records_the_leave_on_that_lines_trace() {
     use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
     use tracing_subscriber::prelude::*;
@@ -664,7 +660,8 @@ async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() 
         crate::transport::receive_span(dekopon_broker_protocol::ChatTransportKind::Slack);
     let expected = received.context().span().span_context().clone();
     assert!(expected.is_valid());
-    let mut incoming = owned_slack_message("later", true);
+    let mut incoming = owned_slack_message("later", false);
+    incoming.addressed = Some(false);
     incoming.transport = "scientist-slack".to_owned();
     incoming.receive_span = received.clone();
     let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
@@ -694,7 +691,10 @@ async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() 
         Arc::new(running),
         Arc::clone(&fixture.routes),
         Arc::default(),
-        Arc::default(),
+        Arc::new(BTreeMap::from([(
+            "scientist-slack".to_owned(),
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )])),
         Arc::default(),
         receiver,
         shutdown,

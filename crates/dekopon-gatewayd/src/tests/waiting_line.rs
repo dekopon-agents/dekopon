@@ -581,9 +581,10 @@ fn a_wake_a_job_and_a_followed_line_take_no_waiting_place() {
     };
     let mut follow = message_in("follow", "");
     follow.message_id = MessageId::Follow("native-id".into(), 0);
-    for unattended in [wake, job, follow] {
+    for unattended in [wake, job] {
         assert!(matches!(admit(&gate, unattended), Admit::Saturated(..)));
     }
+    assert!(matches!(admit(&gate, follow), Admit::Queued));
     in_line(&gate, message_in("person", ""));
 }
 
@@ -787,17 +788,19 @@ async fn wait_with_a_question(
         crate::session::run_session_serving(
             Arc::clone(&runner),
             remembering.clone(),
-            question.clone(),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
             (
-                crate::session::Serving {
-                    digest: Default::default(),
-                    calls: None,
-                    routes: Arc::default(),
+                question.clone(),
+                crate::session::Entering {
+                    asker: Some(crate::session::Asker::Subagent(landed, None)),
+                    ..Default::default()
                 },
-                Some(crate::session::Asker::Subagent(landed, None)),
-                None,
             ),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            crate::session::Serving {
+                digest: Default::default(),
+                calls: None,
+                routes: Arc::default(),
+            },
             |_, _| None,
         )
         .with_current_subscriber(),
@@ -1152,9 +1155,8 @@ async fn a_plain_stop_in_a_fresh_slack_thread_reaches_the_request_that_waits() {
             )])),
         );
         let mut sessions = tokio::task::JoinSet::new();
-        let mut pending = crate::follow::Debounce::default();
         let asked = next_message(&mut transport).await;
-        gateway.dispatch(&mut sessions, &mut pending, asked.clone());
+        gateway.dispatch(&mut sessions, asked.clone());
         assert!(runner.gate.has_waiting(&asked));
 
         let other = next_message(&mut transport).await;
@@ -1164,14 +1166,14 @@ async fn a_plain_stop_in_a_fresh_slack_thread_reaches_the_request_that_waits() {
             "ordinary talk is still dropped"
         );
         assert_eq!(other.addressed, Some(false));
-        gateway.dispatch(&mut sessions, &mut pending, other);
+        gateway.dispatch(&mut sessions, other);
         assert!(
             runner.gate.has_waiting(&asked),
             "only its sender may stop it"
         );
 
         let stop = next_message(&mut transport).await;
-        gateway.dispatch(&mut sessions, &mut pending, stop);
+        gateway.dispatch(&mut sessions, stop);
         assert!(!runner.gate.has_waiting(&asked));
         drop(held);
         while let Some(session) = sessions.join_next().await {
@@ -1207,11 +1209,7 @@ async fn a_message_whose_trigger_a_reload_removed_leaves_the_line_without_a_turn
         "Review the linked PR.".into(),
     ));
     let mut sessions = tokio::task::JoinSet::new();
-    gateway.dispatch(
-        &mut sessions,
-        &mut crate::follow::Debounce::default(),
-        linked.clone(),
-    );
+    gateway.dispatch(&mut sessions, linked.clone());
     assert!(runner.gate.has_waiting(&linked));
     triggered
         .generation

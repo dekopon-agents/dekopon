@@ -250,9 +250,9 @@ async fn spawn_denied_before_http_preserves_the_reason_and_points_to_models_once
         run_session_serving(
             Arc::clone(&runner),
             route(&routes, "writer"),
-            inbound,
+            (inbound, Default::default()),
             Arc::new(RecordingDriver::default()),
-            (generation.load().serving(Some(&fixture.live)), None, None),
+            generation.load().serving(Some(&fixture.live)),
             |_, _| None,
         )
         .await;
@@ -333,9 +333,9 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     run_session_serving(
         Arc::clone(&runner),
         bound,
-        inbound,
+        (inbound, Default::default()),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        (generation.load().serving(Some(&calls)), None, None),
+        generation.load().serving(Some(&calls)),
         move |_, queued| Some((queued.clone(), generation.load().serving(Some(&calls)))),
     )
     .await;
@@ -493,9 +493,9 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
         run_session_serving(
             Arc::clone(&runner),
             bound.clone(),
-            inbound,
+            (inbound, Default::default()),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
-            (generation.load().serving(Some(&fixture.live)), None, None),
+            generation.load().serving(Some(&fixture.live)),
             |_, _| None,
         )
         .await;
@@ -561,9 +561,9 @@ async fn a_followed_turn_lists_and_spawns_and_a_stop_ends_child_inference_and_co
         let turn = run_session_serving(
             Arc::clone(&runner),
             bound.clone(),
-            inbound,
+            (inbound, Default::default()),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
-            (generation.load().serving(Some(&fixture.live)), None, None),
+            generation.load().serving(Some(&fixture.live)),
             |_, _| None,
         );
         let stop_child = async {
@@ -758,9 +758,9 @@ async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
             run_session_serving(
                 Arc::clone(&runner),
                 route(&routes, "writer"),
-                inbound,
+                (inbound, Default::default()),
                 Arc::new(RecordingDriver::default()),
-                (generation.load().serving(Some(&calls)), None, None),
+                generation.load().serving(Some(&calls)),
                 move |_, queued| Some((queued.clone(), generation.load().serving(Some(&calls)))),
             )
         };
@@ -1688,9 +1688,9 @@ async fn a_subagent_nobody_can_answer_is_refused_and_never_offered_a_question() 
     run_session_serving(
         Arc::clone(&runner),
         route(&routes, "writer"),
-        inbound,
+        (inbound, Default::default()),
         Arc::new(RecordingDriver::default()),
-        (generation.load().serving(Some(&calls)), None, None),
+        generation.load().serving(Some(&calls)),
         |_, _| None,
     )
     .await;
@@ -1768,9 +1768,9 @@ async fn a_subagent_with_no_calls_left_is_never_told_to_ask() {
         run_session_serving(
             Arc::clone(&runner),
             bound,
-            inbound,
+            (inbound, Default::default()),
             Arc::new(RecordingDriver::default()),
-            (generation.load().serving(Some(&calls)), None, None),
+            generation.load().serving(Some(&calls)),
             |_, _| None,
         )
         .await;
@@ -1889,9 +1889,9 @@ impl Priced {
             run_session_serving(
                 Arc::clone(&runner),
                 bound.clone(),
-                inbound,
+                (inbound, Default::default()),
                 Arc::clone(&driver),
-                (generation.load().serving(Some(&calls)), None, None),
+                generation.load().serving(Some(&calls)),
                 |_, _| None,
             )
             .await;

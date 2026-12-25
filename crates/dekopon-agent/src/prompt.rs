@@ -467,6 +467,7 @@ pub struct SessionInputs<'a> {
     prompt: &'a str,
     receipt: Option<ReadReceipt>,
     earlier: &'a [String],
+    later: &'a [String],
     live_note: Option<&'a str>,
     recorded: Option<&'a str>,
     system: Option<&'a str>,
@@ -508,6 +509,7 @@ impl<'a> SessionInputs<'a> {
             prompt,
             receipt: None,
             earlier: &[],
+            later: &[],
             live_note: None,
             recorded: None,
             system: None,
@@ -671,6 +673,12 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
+    pub const fn with_later(mut self, later: &'a [String]) -> Self {
+        self.later = later;
+        self
+    }
+
+    #[must_use]
     pub const fn with_steering(mut self, steering: &'a dyn ArrivalSource) -> Self {
         self.steering = Some(steering);
         self
@@ -762,6 +770,7 @@ where
         prompt,
         receipt,
         earlier,
+        later,
         live_note,
         recorded,
         system,
@@ -843,12 +852,17 @@ where
         Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
         None => ModelMessage::user(prompt),
     });
+    messages.extend(later.iter().cloned().map(ModelMessage::user));
 
     let (user, instruction) = match recorded {
         Some(recorded) => (recorded, None),
         None => (prompt, trailing.as_deref()),
     };
-    let mut opening = earlier.iter().map(String::as_str).chain([user]);
+    let mut opening = earlier
+        .iter()
+        .map(String::as_str)
+        .chain([user])
+        .chain(later.iter().map(String::as_str));
     let mut record = RecordBuilder::new(
         instruction,
         opening.next().unwrap_or(user),

@@ -296,6 +296,7 @@ pub(super) enum Authorized {
     },
     Preview(InboundMessage, Subject),
     Speech(InboundMessage),
+    Untagged(Box<FollowUp>),
     Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Mail,
 }
@@ -566,6 +567,10 @@ async fn authorize(
             }
             Queued::Speech(message) => {
                 messages.push(Authorized::Speech(message));
+                continue;
+            }
+            Queued::Untagged(line) => {
+                messages.push(Authorized::Untagged(line));
                 continue;
             }
             Queued::Enrichment(late, by) => {

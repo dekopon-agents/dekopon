@@ -859,6 +859,25 @@ impl SlackTransport {
             .and(observed.as_ref())
             .map_or_else(tokio::time::Instant::now, |first| first.received_at);
         let mut addressed = explicitly_addressed;
+        let bot = self.identity.user_id.as_deref();
+        let poster_text = bound_inbound(top_text);
+        let names_bot =
+            explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
+        let continuation = (kind != ConversationKind::DirectMessage
+            && self.experience == SlackExperience::Agent)
+            .then(|| {
+                let claim = ThreadClaim::Slack {
+                    team_id: team.to_owned(),
+                    channel_id: channel.to_owned(),
+                    thread_ts: root_ts.clone(),
+                    user_id: user.to_owned(),
+                };
+                let inherited = !names_bot
+                    && !ambient
+                    && !mentions_another_user(&poster_text, bot)
+                    && self.thread_ownership.owns(&claim);
+                ThreadContinuation { claim, inherited }
+            });
         // The thread becomes its asker's only once their turn starts, and until then a plain stop
         // must still reach the request that waits for a place.
         let stop = thread_ts.is_some()
@@ -885,32 +904,30 @@ impl SlackTransport {
                         o.invitation
                     }
                 });
-                let Some(id) = group_message_id(ts, explicitly_addressed, stop, observed, ticket)
-                else {
-                    return Ok(None);
-                };
-                message_id = id;
-                None
+                let continuation = continuation.filter(|_| private_thread);
+                let own_request = !stop
+                    && continuation
+                        .as_ref()
+                        .is_some_and(|continuation| continuation.inherited);
+                if !own_request {
+                    let Some(id) =
+                        group_message_id(ts, explicitly_addressed, stop, observed, ticket)
+                    else {
+                        return Ok(None);
+                    };
+                    message_id = id;
+                }
+                continuation
             }
             (true, SlackExperience::Agent) => {
-                let claim = ThreadClaim::Slack {
-                    team_id: team.to_owned(),
-                    channel_id: channel.to_owned(),
-                    thread_ts: root_ts.clone(),
-                    user_id: user.to_owned(),
-                };
-                let bot = self.identity.user_id.as_deref();
-                let poster_text = bound_inbound(top_text);
-                addressed =
-                    explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
-                let inherited = !addressed
-                    && !ambient
-                    && !mentions_another_user(&poster_text, bot)
-                    && self.thread_ownership.owns(&claim);
+                addressed = names_bot;
+                let inherited = continuation
+                    .as_ref()
+                    .is_some_and(|continuation| continuation.inherited);
                 if !addressed && !inherited && !followed && !ambient && !stop {
                     return Ok(None);
                 }
-                Some(ThreadContinuation { claim, inherited })
+                continuation
             }
             (true, SlackExperience::Classic)
                 if !explicitly_addressed && !followed && !ambient && !stop =>
@@ -978,8 +995,6 @@ impl SlackTransport {
             receive_span: received.clone(),
             received_at,
             arrival: observed.and_then(|first| arrival(ts, first.received_at)),
-            earlier: Vec::new(),
-            waiting: None,
             tracking: Default::default(),
             asset_overflow: projection.asset_overflow,
             input_refusal: None,
@@ -1068,8 +1083,6 @@ impl SlackTransport {
             receive_span: received.clone(),
             received_at: tokio::time::Instant::now(),
             arrival: arrival(ts, tokio::time::Instant::now()),
-            earlier: Vec::new(),
-            waiting: None,
             tracking: Default::default(),
             asset_overflow: file_count > MAX_ATTACHMENTS,
             input_refusal: None,

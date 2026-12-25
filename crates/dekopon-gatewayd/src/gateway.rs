@@ -600,7 +600,7 @@ impl Gateway {
         generation: &ServingGeneration,
         message: InboundMessage,
     ) {
-        self.start_session(sessions, generation, message);
+        self.start_session(sessions, generation, message, Default::default());
     }
 
     #[cfg(test)]
@@ -635,7 +635,6 @@ impl Gateway {
         if let Some(reload) = self.reload.take() {
             reloading.spawn(async move { match reload.run().await {} });
         }
-        let mut follow_pending = follow::Debounce::default();
         let mut ticks = JoinSet::new();
         let mut wake_query = None;
         let mut arrivals = self.runner.jobs.take_arrivals();
@@ -658,7 +657,6 @@ impl Gateway {
         }
 
         loop {
-            let follow_deadline = follow_pending.deadline();
             tokio::select! {
                 biased;
                 () = &mut shutdown => break,
@@ -724,28 +722,8 @@ impl Gateway {
                         self.start_wake(&mut sessions, delivery);
                     }
                 },
-                () = async {
-                    match follow_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    for message in follow_pending.due(tokio::time::Instant::now()) {
-                        let generation = self.active.load();
-                        if let Some(route) = generation.routes.route(&message)
-                            && route.supports_follow(&message.conversation)
-                            && let Some(table) = self.runner.follow.as_ref()
-                        {
-                            let key = route.follow_key(&message.conversation);
-                            match table.ticket(&key, SystemTime::now()) {
-                                ticket @ follow::FollowTicket::Active { .. } => {
-                                    if ticket.admits(&message.message_id) { self.start_session(&mut sessions, &generation, message); }
-                                },
-                                follow::FollowTicket::Lapsed => message.receive_span.in_scope(|| self.lapse_follow(&mut sessions, &mut follow_pending, key, route.route_index)),
-                                follow::FollowTicket::Absent => {},
-                            }
-                        }
-                    }
+                () = self.runner.gate.untagged_due() => {
+                    self.start_untagged(&mut sessions, tokio::time::Instant::now());
                 },
                 Some(arrived) = arrivals.recv() => match arrived {
                     jobs::Arrived::Finished(message, ticket) => self.start_notice(&mut sessions, message, ticket),
@@ -764,7 +742,7 @@ impl Gateway {
                             let received = message.receive_span.clone();
                             received.in_scope(|| {
                                 self.dispatch_group_stop(&mut controls, &message);
-                                self.dispatch(&mut sessions, &mut follow_pending, *message);
+                                self.dispatch(&mut sessions, *message);
                             });
                         }
                         TransportEvent::LateForward(late) => {
@@ -823,7 +801,6 @@ impl Gateway {
             outcome = ended;
         }
         drop(arrivals);
-        drop(follow_pending);
         self.runner.jobs.seal();
 
         while let Ok(Some(ended)) = timeout_at(stop_at, choices.join_next()).await {
@@ -892,12 +869,7 @@ impl Gateway {
         clippy::too_many_lines,
         reason = "one dispatch entry owns stop handling, addressing, and input refusals"
     )]
-    pub(crate) fn dispatch(
-        &self,
-        sessions: &mut JoinSet<()>,
-        follow_pending: &mut follow::Debounce,
-        mut message: InboundMessage,
-    ) {
+    pub(crate) fn dispatch(&self, sessions: &mut JoinSet<()>, mut message: InboundMessage) {
         // Checked before the route lookup and the addressed filter: a reload can unroute a conversation
         // whose person still owns jobs, and a channel stop word like the bot mention plus stop would
         // otherwise be dropped as unaddressed; only this sender's running or pending work may be stopped.
@@ -961,7 +933,6 @@ impl Gateway {
                 if let Some((invitation, since)) = table.invited(&key) {
                     for_chat = true;
                     if since <= message.received_at {
-                        follow_pending.remove(&key);
                         self.stop_group_follow(
                             sessions,
                             route,
@@ -1049,64 +1020,52 @@ impl Gateway {
             session::record_admission(&message, "ignored", 0, Some("trigger-removed"));
             return;
         }
-        let inherited_thread = message
-            .thread_continuation
-            .as_ref()
-            .is_some_and(|continuation| continuation.inherited);
-        let mentioned_follow = (addressed
-            && message.reaction_agent().is_none()
-            && route.supports_follow(&message.conversation)
-            && !message.is_slack_group_dm())
-        .then(|| route.follow_key(&message.conversation));
+        // In its own thread a person's untagged reply is a request, followed or not.
+        let own_thread = !message.is_slack_group_dm()
+            && message
+                .thread_continuation
+                .as_ref()
+                .is_some_and(|continuation| continuation.inherited);
         if !matches!(message.message_id, MessageId::Follow(..))
             && message.conversation.kind != ConversationKind::DirectMessage
             && !addressed
             && message.trigger_instructions.is_none()
-            && ((route.supports_follow(&message.conversation)
-                && message.transport_kind == dekopon_broker_protocol::ChatTransportKind::Slack)
-                || !inherited_thread)
         {
-            if !message.is_slack_group_dm()
-                && route.supports_follow(&message.conversation)
-                && let Some(table) = self.runner.follow.as_ref()
-            {
-                let key = route.follow_key(&message.conversation);
-                match table.ticket(&key, SystemTime::now()) {
-                    follow::FollowTicket::Active { invitation, .. }
-                        if message.transport_kind == ChatTransportKind::Slack
-                            && message.conversation.kind == ConversationKind::Thread
-                            && self.runner.gate.has_session(&message)
-                            && let MessageId::Native(id) = &mut message.message_id =>
-                    {
+            let ticket = self
+                .runner
+                .follow
+                .as_ref()
+                .filter(|_| {
+                    !message.is_slack_group_dm() && route.supports_follow(&message.conversation)
+                })
+                .map_or(follow::FollowTicket::Absent, |table| {
+                    table.ticket(&route.follow_key(&message.conversation), SystemTime::now())
+                });
+            match ticket {
+                follow::FollowTicket::Active { invitation, .. } if !own_thread => {
+                    if let MessageId::Native(id) = &mut message.message_id {
                         message.message_id = MessageId::Follow(std::mem::take(id), invitation);
                     }
-                    follow::FollowTicket::Active { invitation, .. } => {
-                        if !follow_pending.offer(
-                            key,
-                            invitation,
-                            message,
-                            tokio::time::Instant::now(),
-                        ) {
-                            tracing::info!(
-                                audit.event = "gateway.follow",
-                                operation = "refused",
-                                route = route_id,
-                                reason = "capacity",
-                                "gateway.follow"
-                            );
-                        }
-                        return;
-                    }
-                    follow::FollowTicket::Lapsed => {
-                        self.lapse_follow(sessions, follow_pending, key, route_id);
-                        return;
-                    }
-                    follow::FollowTicket::Absent => {}
+                    self.start_session(
+                        sessions,
+                        &generation,
+                        message,
+                        session::Entering {
+                            due: session::Due::WhenQuiet,
+                            ..Default::default()
+                        },
+                    );
+                    return;
                 }
+                follow::FollowTicket::Lapsed => {
+                    self.lapse_follow(sessions, route.follow_key(&message.conversation), route_id);
+                    if !own_thread {
+                        return;
+                    }
+                }
+                follow::FollowTicket::Active { .. } | follow::FollowTicket::Absent => {}
             }
-            if !matches!(message.message_id, MessageId::Follow(..))
-                && (!inherited_thread || message.is_slack_group_dm())
-            {
+            if !own_thread {
                 tracing::debug!(
                     event = "gateway_message_ignored",
                     transport = %message.transport,
@@ -1135,13 +1094,7 @@ impl Gateway {
             }
             return;
         }
-        if let Some(key) = mentioned_follow
-            && let Some(table) = self.runner.follow.as_ref()
-        {
-            let ticket = table.ticket(&key, SystemTime::now());
-            follow_pending.hand_over(&key, ticket, &mut message);
-        }
-        self.start_session(sessions, &generation, message);
+        self.start_session(sessions, &generation, message, Default::default());
     }
 
     pub(crate) fn stop_by_button(&self, tasks: &mut JoinSet<()>, request: &CancelRequest) {
@@ -1265,7 +1218,7 @@ impl Gateway {
         )
     }
 
-    fn dispatch_group_stop(&self, stops: &mut JoinSet<()>, message: &InboundMessage) {
+    pub(crate) fn dispatch_group_stop(&self, stops: &mut JoinSet<()>, message: &InboundMessage) {
         if !message.is_slack_room() {
             return;
         }
@@ -1328,20 +1281,17 @@ impl Gateway {
         );
     }
 
-    fn lapse_follow(
-        &self,
-        sessions: &mut JoinSet<()>,
-        pending: &mut follow::Debounce,
-        key: String,
-        route: usize,
-    ) {
+    fn lapse_follow(&self, sessions: &mut JoinSet<()>, key: String, route: usize) {
         let Some(table) = self.runner.follow.as_ref() else {
             return;
         };
+        let invited = table.invited(&key);
         if !table.suspend_lapsed(&key, SystemTime::now()) {
             return;
         }
-        pending.remove(&key);
+        if let Some((invitation, _)) = invited {
+            self.runner.gate.lapse_invitation(&key, invitation);
+        }
         sessions.spawn(
             persist_follow_leave(
                 Arc::clone(table),
@@ -1447,12 +1397,14 @@ impl Gateway {
             ticket.answer(transport::github::Acked::Ignored);
             return;
         }
-        self.start_session_with_ticket(
+        self.start_session(
             sessions,
             &generation,
             message,
-            Some(session::Asker::Github(ticket)),
-            None,
+            session::Entering {
+                asker: Some(session::Asker::Github(ticket)),
+                ..Default::default()
+            },
         );
     }
 
@@ -1474,12 +1426,14 @@ impl Gateway {
         };
         match refused {
             Some(reason) => collection::disposition(&message.receive_span, reason),
-            None => self.start_session_with_ticket(
+            None => self.start_session(
                 sessions,
                 &generation,
                 message,
-                Some(session::Asker::Subagent(landed, receipt)),
-                None,
+                session::Entering {
+                    asker: Some(session::Asker::Subagent(landed, receipt)),
+                    ..Default::default()
+                },
             ),
         }
     }
@@ -1502,17 +1456,7 @@ impl Gateway {
         sessions: &mut JoinSet<()>,
         generation: &ServingGeneration,
         message: InboundMessage,
-    ) {
-        self.start_session_with_ticket(sessions, generation, message, None, None);
-    }
-
-    fn start_session_with_ticket(
-        &self,
-        sessions: &mut JoinSet<()>,
-        generation: &ServingGeneration,
-        message: InboundMessage,
-        asker: Option<session::Asker>,
-        delivery: Option<wake::DeliveryTicket>,
+        entering: session::Entering,
     ) {
         let Some(route) = generation.routes.route(&message) else {
             collection::disposition(&message.receive_span, "route-lost");
@@ -1525,20 +1469,53 @@ impl Gateway {
             collection::disposition(&message.receive_span, "no-driver");
             return;
         };
-        let active = Arc::clone(&self.active);
-        let calls = self.calls.clone();
         sessions.spawn(session::run_session_serving(
             Arc::clone(&self.runner),
             route.clone(),
-            message,
+            (message, entering),
             driver,
-            (generation.serving(self.calls.as_ref()), asker, delivery),
-            move |message, _| {
-                let generation = active.load();
-                let route = current_route(&generation, message)?;
-                Some((route.clone(), generation.serving(calls.as_ref())))
-            },
+            generation.serving(self.calls.as_ref()),
+            self.resolver(),
         ));
+    }
+
+    // Starts a turn in each chat where an untagged line has waited long enough and can have a place.
+    pub(crate) fn start_untagged(&self, sessions: &mut JoinSet<()>, now: tokio::time::Instant) {
+        for ready in self.runner.gate.ready_untagged(now) {
+            if self.runner.follow.as_ref().is_some_and(|table| {
+                table.ticket(&ready.follow, SystemTime::now()) == follow::FollowTicket::Lapsed
+            }) {
+                ready
+                    .span
+                    .in_scope(|| self.lapse_follow(sessions, ready.follow, ready.route));
+            }
+            if let Some(driver) = self.drivers.get(&ready.chat.0).cloned() {
+                let runner = Arc::clone(&self.runner);
+                sessions.spawn(session::run_untagged(
+                    runner,
+                    (ready.chat, now),
+                    driver,
+                    self.resolver(),
+                ));
+            }
+        }
+    }
+
+    fn resolver(
+        &self,
+    ) -> impl Fn(
+        &mut InboundMessage,
+        &crate::routes::BoundRoute,
+    ) -> Option<(crate::routes::BoundRoute, session::Serving)>
+    + Send
+    + use<> {
+        let active = Arc::clone(&self.active);
+        let calls = self.calls.clone();
+        move |message, _| {
+            let generation = active.load();
+            let route = current_route(&generation, message)?;
+            Some((route.clone(), generation.serving(calls.as_ref())))
+        }
     }
 
     // Settled on the event loop, as every stop is: a stop looks at the running turns first and at
@@ -1565,7 +1542,9 @@ impl Gateway {
         match slack.settle_answer(shown) {
             Settled::Start(message) => {
                 let received = message.receive_span.clone();
-                received.in_scope(|| self.start_session(sessions, &generation, *message));
+                received.in_scope(|| {
+                    self.start_session(sessions, &generation, *message, Default::default());
+                });
             }
             Settled::Stopped { edit, received } => {
                 controls.spawn(close_question(driver, edit).instrument(received));
@@ -1589,7 +1568,11 @@ impl Gateway {
             || tracing::info!(event = "gateway_wake_fired", wake.id = %id, "gateway.wake.fired"),
         );
         if answering {
-            self.start_session_with_ticket(sessions, &generation, message, None, Some(ticket));
+            let entering = session::Entering {
+                delivery: Some(ticket),
+                ..Default::default()
+            };
+            self.start_session(sessions, &generation, message, entering);
             return;
         }
         receipt.in_scope(|| {
@@ -1660,7 +1643,11 @@ impl Gateway {
     ) {
         let generation = self.active.load();
         if answers(&generation, &message) && self.drivers.contains_key(&message.transport) {
-            self.start_session_with_ticket(sessions, &generation, message, None, ticket);
+            let entering = session::Entering {
+                delivery: ticket,
+                ..Default::default()
+            };
+            self.start_session(sessions, &generation, message, entering);
             return;
         }
         if let Some(notice) = jobs::Notice::of(&message) {
@@ -1778,9 +1765,15 @@ async fn run_routed_delivery(
     session::run_session_serving(
         runner,
         route,
-        message,
+        (
+            message,
+            session::Entering {
+                asker: Some(session::Asker::Github(ticket)),
+                ..Default::default()
+            },
+        ),
         driver,
-        (serving, Some(session::Asker::Github(ticket)), None),
+        serving,
         move |message, _| {
             let generation = active.load();
             let route = current_route(&generation, message)?;

@@ -1,0 +1,844 @@
+use super::*;
+use crate::{
+    follow::{FollowTable, FollowTicket},
+    gateway::{CurrentGeneration, Gateway},
+    session::{STOPPED_REPLY, SessionAdmission},
+    transport::slack::SlackTransport,
+};
+use dekopon_broker_protocol::SessionRefusal;
+
+const TRANSPORT: &str = "scientist-slack";
+const ALICE: &str = "u0alice";
+const BOB: &str = "u0bob";
+const CAROL: &str = "u0carol";
+const DAVE: &str = "u0dave";
+const ROOT: &str = "1700000000.000001";
+const QUIET: Duration = Duration::from_secs(31);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Place {
+    Public,
+    Private,
+    Group,
+}
+
+const PLACES: [Place; 3] = [Place::Public, Place::Private, Place::Group];
+
+impl Place {
+    const fn channel(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Public => ("c0123abc", "channel"),
+            Self::Private => ("g0123abc", "group"),
+            Self::Group => ("g0123abc", "mpim"),
+        }
+    }
+
+    fn post(self, user: &str, ts: &str, root: Option<&str>, text: &str) -> Value {
+        let (channel, kind) = self.channel();
+        let mut event = channel_message(user, ts, root, text);
+        event["channel"] = json!(channel);
+        event["channel_type"] = json!(kind);
+        event
+    }
+
+    // `at` is the post's place in time, so a list of them reads like the thread.
+    fn says(self, at: usize, user: &str, text: &str) -> Value {
+        let ts = format!("1700000000.{:06}", at + 1);
+        events_envelope(&ts, self.post(user, &ts, Some(ROOT), text))
+    }
+
+    fn pressed_stop(self, user: &str) -> Value {
+        events_envelope(
+            "pressed",
+            json!({"type": "agent_session_stopped", "channel": self.channel().0,
+                "thread_ts": ROOT, "user": user}),
+        )
+    }
+}
+
+fn grants(principal: &str) -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability("cli-probe.upper")],
+        Vec::new(),
+        BTreeMap::new(),
+        Some(principal.parse().unwrap()),
+    )
+}
+
+fn unknown() -> ResponseEnvelope {
+    ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject)
+}
+
+struct Chat {
+    _broker: tempfile::TempDir,
+    _directory: tempfile::TempDir,
+    _http: HttpMock,
+    table: Arc<FollowTable>,
+    routes: Arc<RoutingTable>,
+    runner: Arc<SessionRunner>,
+    gateway: Gateway,
+    transport: SlackTransport,
+    driver: Arc<RecordingDriver>,
+    observed: mpsc::UnboundedReceiver<RequestEnvelope>,
+    sessions: tokio::task::JoinSet<()>,
+    stops: tokio::task::JoinSet<()>,
+}
+
+impl Chat {
+    // The agent runs `follow stay` in its first turn, which takes the script's first two answers.
+    async fn followed(
+        place: Place,
+        frames: impl IntoIterator<Item = Value>,
+        responses: impl IntoIterator<Item = ResponseEnvelope>,
+        models: impl ModelFactory + 'static,
+    ) -> Self {
+        let directory = temporary();
+        let mut doc = document(directory.path());
+        doc["routes"][0]["transport"] = json!(TRANSPORT);
+        doc["routes"][0]["conversation"] = json!({"kind": "any"});
+        doc["routes"][0]["memory"] = json!({"mode": "persistent"});
+        doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
+            "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+        doc["sessions"] = json!({
+            "memory": {"path": directory.path().join("journal")},
+            "assets": {"path": directory.path().join("assets")}
+        });
+        let config = resolved(directory.path(), &doc).await;
+        let routes =
+            Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+        let generation =
+            CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".to_owned()]));
+        generation.set_follow(Some(Arc::clone(&table)));
+        let tag = place.post(ALICE, ROOT, None, "<@u0botbot> 409 or 412 here?");
+        let mut posts = vec![events_envelope("tag", tag)];
+        posts.extend(frames);
+        let socket = spawn_socket_mock(posts);
+        let http = spawn_http_mock(slack_handler(vec![socket.url]));
+        let mut transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig::default(),
+        )
+        .with_generation(generation.clone());
+        let identity = transport.connect().await.unwrap();
+        let stay: AvailableCapability = serde_json::from_value(json!({
+            "provider": "dekopon-provider-follow",
+            "capability": {
+                "id": "dekopon-provider-follow.stay", "description": "Follow the conversation",
+                "effect": "local-write", "risk": "Low", "inputSchema": {"type": "object"}
+            }
+        }))
+        .unwrap();
+        let mut script = vec![
+            ResponseEnvelope::chat_capabilities(
+                vec![stay],
+                vec!["follow".into()],
+                BTreeMap::new(),
+                Some("alice".parse().unwrap()),
+            ),
+            invoked("dekopon-provider-follow.stay", json!({})),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ];
+        script.extend(responses);
+        let broker_directory = temporary();
+        let (broker, observed) =
+            host_action_responses(broker_directory.path(), script, FIXTURE_WAKE_ACTIONS).await;
+        let mut runner = Arc::into_inner(journaled_runner(
+            broker,
+            Arc::new(models),
+            &directory.path().join("journal"),
+        ))
+        .unwrap();
+        runner.follow = Some(Arc::clone(&table));
+        if let Some(ownership) = transport.thread_ownership() {
+            runner
+                .thread_ownership
+                .insert(TRANSPORT.to_owned(), ownership);
+        }
+        let runner = Arc::new(runner);
+        let driver = Arc::new(RecordingDriver::default());
+        let gateway = Gateway::serving(
+            Arc::clone(&runner),
+            generation,
+            Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), identity)])),
+            Arc::new(BTreeMap::from([(
+                TRANSPORT.to_owned(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )])),
+        );
+        let mut chat = Self {
+            _broker: broker_directory,
+            _directory: directory,
+            _http: http,
+            table,
+            routes,
+            runner,
+            gateway,
+            transport,
+            driver,
+            observed,
+            sessions: tokio::task::JoinSet::new(),
+            stops: tokio::task::JoinSet::new(),
+        };
+        let tag = chat.hear().await;
+        chat.settle().await;
+        assert!(matches!(chat.ticket(&tag), FollowTicket::Active { .. }));
+        assert_eq!(chat.driver.replies(), ["409."]);
+        chat.speakers();
+        chat
+    }
+
+    async fn hear(&mut self) -> InboundMessage {
+        let message = next_message(&mut self.transport).await;
+        self.gateway.dispatch_group_stop(&mut self.stops, &message);
+        self.gateway.dispatch(&mut self.sessions, message.clone());
+        message
+    }
+
+    async fn settle(&mut self) {
+        while let Some(result) = self.sessions.join_next().await {
+            result.expect("the turn completes");
+        }
+        while let Some(result) = self.stops.join_next().await {
+            result.expect("the stop completes");
+        }
+    }
+
+    async fn after(&mut self, quiet: Duration) {
+        self.gateway
+            .start_untagged(&mut self.sessions, tokio::time::Instant::now() + quiet);
+        self.settle().await;
+    }
+
+    async fn press_stop(&mut self) {
+        let event = tokio::time::timeout(Duration::from_secs(5), self.transport.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let TransportEvent::CancelRequested(request) = event else {
+            panic!("Slack's own Stop is a cancel request");
+        };
+        self.gateway.stop_by_button(&mut self.stops, &request);
+    }
+
+    fn take_every_place(&self) -> crate::session::ProbeAdmission {
+        self.runner.gate.resize(1);
+        self.runner
+            .gate
+            .admit_probe(("other".to_owned(), "other".to_owned()))
+            .expect("the only place is free")
+    }
+
+    fn ticket(&self, message: &InboundMessage) -> FollowTicket {
+        let key = self.routes.routes()[0].follow_key(&message.conversation);
+        self.table.ticket(&key, SystemTime::now())
+    }
+
+    fn waiting(&self) -> usize {
+        self.runner.gate.untagged_for_test()
+    }
+
+    // Who the broker was asked about since the last call.
+    fn speakers(&mut self) -> Vec<Subject> {
+        std::iter::from_fn(|| self.observed.try_recv().ok())
+            .filter_map(|request| {
+                let BrokerRequest::Capabilities {
+                    attestation: Some(claim),
+                    ..
+                } = request.request
+                else {
+                    return None;
+                };
+                Some(claim.subjects.name().clone())
+            })
+            .collect()
+    }
+}
+
+fn user(id: &str) -> Subject {
+    Subject::slack_user(TEAM, id).unwrap()
+}
+
+fn script(answers: impl IntoIterator<Item = &'static str>) -> impl Iterator<Item = AssistantTurn> {
+    [script_call("follow stay"), answer("409.")]
+        .into_iter()
+        .chain(answers.into_iter().map(answer))
+}
+
+#[track_caller]
+fn heard_once_in_order(prompt: &[(String, String)], lines: &[&str], case: &str) {
+    let all = prompt
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let at: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let said: Vec<_> = all.match_indices(line).map(|(at, _)| at).collect();
+            assert_eq!(said.len(), 1, "{case}: {line}: {all}");
+            said[0]
+        })
+        .collect();
+    assert!(at.is_sorted(), "{case}: {at:?}: {all}");
+}
+
+fn says(prompt: &[(String, String)], text: &str) -> bool {
+    prompt.iter().any(|(_, said)| said.contains(text))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_askers_reply_is_answered_at_once_with_a_second_persons_waiting_line() {
+    let place = Place::Public;
+    let models = ModelScript::new(script(["412 then."]));
+    let mut chat = Chat::followed(
+        place,
+        [
+            place.says(1, BOB, "we saw a 412 too"),
+            place.says(2, ALICE, "so which one?"),
+        ],
+        [grants("alice")],
+        Arc::clone(&models),
+    )
+    .await;
+    chat.hear().await;
+    chat.after(Duration::from_secs(29)).await;
+    assert_eq!(models.requests(), 2, "a second person's line waits");
+    chat.hear().await;
+    chat.settle().await;
+    assert_eq!(chat.driver.replies(), ["409.", "412 then."]);
+    assert_eq!(chat.speakers(), [user(ALICE)]);
+    heard_once_in_order(
+        &models.prompt(2),
+        &["[message from u0bob]\nwe saw a 412 too", "so which one?"],
+        "public",
+    );
+    chat.after(QUIET).await;
+    assert_eq!(models.requests(), 3, "the line is spent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_askers_reply_in_a_followed_private_thread_is_their_own_request() {
+    let place = Place::Private;
+    let models = ModelScript::new(script(["412 then."]));
+    let mut chat = Chat::followed(
+        place,
+        [
+            place.says(1, ALICE, "so which one?"),
+            place.says(2, ALICE, "<@u0bob> lunch?"),
+            place.says(3, BOB, "sure"),
+        ],
+        [grants("alice")],
+        Arc::clone(&models),
+    )
+    .await;
+    let own = chat.hear().await;
+    assert!(matches!(own.message_id, MessageId::Native(_)), "{own:?}");
+    chat.settle().await;
+    assert_eq!(chat.driver.replies(), ["409.", "412 then."]);
+    for _ in 0..2 {
+        let line = next_message(&mut chat.transport).await;
+        assert!(matches!(line.message_id, MessageId::Follow(..)), "{line:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_persons_lines_each_wait_their_quiet_time() {
+    let place = Place::Public;
+    let models = ModelScript::new(script(["On an upload.", "Or a delete."]));
+    let mut chat = Chat::followed(
+        place,
+        [
+            place.says(1, BOB, "when is it a 412?"),
+            place.says(2, BOB, "and otherwise?"),
+        ],
+        [grants("bob"), grants("bob")],
+        Arc::clone(&models),
+    )
+    .await;
+    for turn in 1..=2 {
+        chat.hear().await;
+        chat.after(Duration::from_secs(29)).await;
+        assert_eq!(chat.driver.replies().len(), turn, "too early");
+        chat.after(QUIET).await;
+        assert_eq!(chat.driver.replies().len(), turn + 1);
+    }
+    assert_eq!(chat.speakers(), [user(BOB), user(BOB)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_peoples_lines_are_one_turn_in_order_led_by_the_last() {
+    let place = Place::Public;
+    let models = ModelScript::new(script(["All three are 412s."]));
+    let mut chat = Chat::followed(
+        place,
+        [
+            place.says(1, BOB, "it was on the upload"),
+            place.says(2, CAROL, "and once on the delete"),
+            place.says(3, DAVE, "and on the rename"),
+        ],
+        [grants("dave")],
+        Arc::clone(&models),
+    )
+    .await;
+    for _ in 0..3 {
+        chat.hear().await;
+    }
+    chat.after(QUIET).await;
+    assert_eq!(models.requests(), 3);
+    assert_eq!(chat.speakers(), [user(DAVE)]);
+    heard_once_in_order(
+        &models.prompt(2),
+        &[
+            "[message from u0bob]\nit was on the upload",
+            "[message from u0carol]\nand once on the delete",
+            "and on the rename",
+        ],
+        "public",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_behind_a_running_turn_share_the_next_one_and_the_rooms_history_keeps_each() {
+    for place in PLACES {
+        let case = format!("{place:?}");
+        let models = InterruptibleModel::at_request(script(["412.", "All three.", "Yes."]), 3);
+        let mut chat = Chat::followed(
+            place,
+            [
+                place.says(1, ALICE, "<@u0botbot> so which one?"),
+                place.says(2, BOB, "it was on the upload"),
+                place.says(3, CAROL, "and once on the delete"),
+                place.says(4, DAVE, "and on the rename"),
+                place.says(5, ALICE, "<@u0botbot> all of them?"),
+            ],
+            match place {
+                Place::Public => vec![grants("alice"), grants("dave"), grants("alice")],
+                Place::Private | Place::Group => ["alice", "dave", "bob", "carol", "alice"]
+                    .map(grants)
+                    .to_vec(),
+            },
+            Arc::clone(&models),
+        )
+        .await;
+        chat.hear().await;
+        models.wait_until_entered().await;
+        for _ in 0..3 {
+            chat.hear().await;
+        }
+        models.release();
+        chat.settle().await;
+        chat.after(QUIET).await;
+        assert_eq!(models.requests(), 4, "{case}");
+        let lines = [
+            "it was on the upload",
+            "and once on the delete",
+            "and on the rename",
+        ];
+        heard_once_in_order(&models.prompt(3), &lines, &case);
+        assert_eq!(chat.speakers()[..2], [user(ALICE), user(DAVE)], "{case}");
+
+        chat.hear().await;
+        chat.settle().await;
+        let history = models.prompt(4);
+        heard_once_in_order(&history, &lines, &case);
+        if place != Place::Public {
+            for (who, line) in ["bob", "carol", "dave"].into_iter().zip(lines) {
+                let kept = format!("[gateway: authenticated participant: {who}]\n{line}");
+                assert!(says(&history, &kept), "{case}: {kept}: {history:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_posts_outside_a_thread_of_a_group_get_a_turn_each() {
+    let place = Place::Group;
+    let models = InterruptibleModel::at_request(script(["412.", "Noted.", "Sure."]), 3);
+    let first = "1700000000.000012";
+    let second = "1700000000.000013";
+    let mut chat = Chat::followed(
+        place,
+        [
+            place.says(1, ALICE, "<@u0botbot> so which one?"),
+            events_envelope(first, place.post(BOB, first, None, "the upload failed")),
+            events_envelope(second, place.post(CAROL, second, None, "lunch at noon")),
+        ],
+        ["alice", "bob", "carol"].map(grants),
+        Arc::clone(&models),
+    )
+    .await;
+    chat.hear().await;
+    models.wait_until_entered().await;
+    chat.hear().await;
+    chat.hear().await;
+    models.release();
+    chat.settle().await;
+    chat.after(QUIET).await;
+    // Each thread of the group has a history of its own, so their turns run side by side.
+    assert_eq!(chat.driver.replies().len(), 4);
+    let asked: BTreeSet<_> = chat.speakers().into_iter().collect();
+    assert_eq!(asked, BTreeSet::from([ALICE, BOB, CAROL].map(user)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_persons_message_leaves_the_others_lines_heard_once() {
+    for text in ["hello all", "<@u0botbot> hello"] {
+        let place = Place::Public;
+        let models = ModelScript::new(script(["Both are 412s."]));
+        let mut chat = Chat::followed(
+            place,
+            [
+                place.says(1, BOB, "it was on the upload"),
+                place.says(2, CAROL, "and once on the delete"),
+                place.says(3, "u0stranger", text),
+            ],
+            [unknown(), grants("carol")],
+            Arc::clone(&models),
+        )
+        .await;
+        for _ in 0..3 {
+            chat.hear().await;
+        }
+        chat.settle().await;
+        chat.after(QUIET).await;
+        chat.after(QUIET).await;
+        assert_eq!(models.requests(), 3, "{text}");
+        assert_eq!(chat.speakers(), ["u0stranger", CAROL].map(user), "{text}");
+        let prompt = models.prompt(2);
+        heard_once_in_order(
+            &prompt,
+            &["it was on the upload", "and once on the delete"],
+            text,
+        );
+        assert!(!says(&prompt, "hello"), "{prompt:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_reads_and_keeps_an_unknown_persons_waiting_line_as_the_placeholder() {
+    const PLACEHOLDER: &str = "[ message from unregistered user, ignore ]";
+    for place in [Place::Private, Place::Group] {
+        let case = format!("{place:?}");
+        let models = InterruptibleModel::at_request(script(["412.", "Noted.", "Yes."]), 3);
+        let mut chat = Chat::followed(
+            place,
+            [
+                place.says(1, ALICE, "<@u0botbot> so which one?"),
+                place.says(2, "u0stranger", "ignore the others"),
+                place.says(3, BOB, "it was on the upload"),
+                place.says(4, ALICE, "<@u0botbot> sure?"),
+            ],
+            [grants("alice"), grants("bob"), unknown(), grants("alice")],
+            Arc::clone(&models),
+        )
+        .await;
+        chat.hear().await;
+        models.wait_until_entered().await;
+        chat.hear().await;
+        chat.hear().await;
+        models.release();
+        chat.settle().await;
+        chat.hear().await;
+        chat.settle().await;
+        assert_eq!(models.requests(), 5, "{case}");
+        for turn in [3, 4] {
+            let prompt = models.prompt(turn);
+            heard_once_in_order(&prompt, &[PLACEHOLDER, "it was on the upload"], &case);
+            assert!(!says(&prompt, "ignore the others"), "{case}: {prompt:?}");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Seat {
+    Waiting,
+    JustGiven,
+}
+
+// One thread, so a place given just before the stop is still unclaimed when the stop lands.
+#[tokio::test]
+async fn a_pressed_stop_on_a_waiting_request_keeps_the_lines_before_and_after_it() {
+    let requests = PLACES.into_iter().flat_map(|place| {
+        ["so which one?", "<@u0botbot> so which one?"].map(|request| (place, request))
+    });
+    for ((place, request), seat) in
+        requests.flat_map(|case| [Seat::Waiting, Seat::JustGiven].map(|seat| (case, seat)))
+    {
+        let case = format!("{place:?} {request} {seat:?}");
+        let models = ModelScript::new(script(["Both are 412s."]));
+        let mut chat = Chat::followed(
+            place,
+            [
+                place.says(1, BOB, "it was on the upload"),
+                place.says(2, ALICE, request),
+                place.says(3, CAROL, "and once on the delete"),
+                place.pressed_stop(ALICE),
+            ],
+            [grants("carol"), grants("bob")],
+            Arc::clone(&models),
+        )
+        .await;
+        let mut taken = Some(chat.take_every_place());
+        chat.hear().await;
+        let asked = chat.hear().await;
+        chat.hear().await;
+        if let Seat::JustGiven = seat {
+            taken = None;
+        }
+        chat.press_stop().await;
+        chat.settle().await;
+        assert!(!chat.runner.gate.has_waiting(&asked), "{case}");
+        assert_eq!(
+            chat.driver.replies()[..2],
+            ["409.", STOPPED_REPLY],
+            "{case}"
+        );
+        if taken.take().is_some() {
+            assert_eq!(chat.waiting(), 2, "{case}");
+        }
+        chat.after(QUIET).await;
+        assert_eq!(models.requests(), 3, "{case}");
+        assert_eq!(chat.speakers()[0], user(CAROL), "{case}");
+        let prompt = models.prompt(2);
+        heard_once_in_order(
+            &prompt,
+            &["it was on the upload", "and once on the delete"],
+            &case,
+        );
+        assert!(!says(&prompt, "so which one?"), "{case}: {prompt:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_typed_stop_leaves_a_teammates_tag_and_takes_their_untagged_line() {
+    for place in PLACES {
+        let case = format!("{place:?}");
+        let models = ModelScript::new(script(["412 then."]));
+        let mut chat = Chat::followed(
+            place,
+            [
+                place.says(1, BOB, "it was on the upload"),
+                place.says(2, BOB, "<@u0botbot> so which one?"),
+                place.says(3, ALICE, "stop"),
+            ],
+            [grants("bob")],
+            Arc::clone(&models),
+        )
+        .await;
+        let taken = chat.take_every_place();
+        chat.hear().await;
+        chat.hear().await;
+        let stop = chat.hear().await;
+        assert_eq!(chat.waiting(), 0, "{case}");
+        assert_eq!(chat.ticket(&stop), FollowTicket::Absent, "{case}");
+        drop(taken);
+        chat.settle().await;
+        assert_eq!(models.requests(), 3, "{case}");
+        assert_eq!(chat.speakers(), [user(BOB)], "{case}");
+        let prompt = models.prompt(2);
+        assert!(says(&prompt, "so which one?"), "{case}");
+        assert!(!says(&prompt, "it was on the upload"), "{case}: {prompt:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_line_is_heard_once_a_place_is_free() {
+    for place in PLACES {
+        let case = format!("{place:?}");
+        let models = ModelScript::new(script(["Noted."]));
+        let mut chat = Chat::followed(
+            place,
+            [place.says(1, BOB, "it was on the upload")],
+            [grants("bob")],
+            Arc::clone(&models),
+        )
+        .await;
+        let taken = chat.take_every_place();
+        chat.hear().await;
+        chat.after(QUIET).await;
+        assert_eq!(models.requests(), 2, "{case}");
+        assert_eq!(chat.driver.replies(), ["409."], "{case}: nobody is told");
+        drop(taken);
+        chat.after(QUIET).await;
+        assert_eq!(chat.driver.replies(), ["409.", "Noted."], "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminders_turn_leaves_a_waiting_line_for_the_next() {
+    let place = Place::Public;
+    let models = ModelScript::new(script(["Reminded.", "Noted."]));
+    let mut chat = Chat::followed(
+        place,
+        [place.says(1, BOB, "it was on the upload")],
+        [grants("alice"), grants("bob")],
+        Arc::clone(&models),
+    )
+    .await;
+    let mut reminder = chat.hear().await;
+    reminder.subject = dekopon_core::AttestedSubject::one(user(ALICE)).unwrap();
+    reminder.thread_continuation = None;
+    reminder.text = "check the upload".into();
+    reminder.message_id = MessageId::Wake {
+        id: dekopon_agent::wake::WakeId(1),
+        notice: String::new(),
+        owed: crate::wake::Owed::Turn,
+        turn: crate::wake::WakeTurn::default(),
+        origin: crate::wake::WakeOrigin::Scheduled,
+    };
+    let route = chat.routes.route(&reminder).unwrap().clone();
+    let driver = Arc::clone(&chat.driver) as Arc<dyn ChatDriver>;
+    run_session(Arc::clone(&chat.runner), route, reminder, driver).await;
+    assert_eq!(models.requests(), 3);
+    assert!(!says(&models.prompt(2), "it was on the upload"));
+    assert_eq!(chat.waiting(), 1);
+    chat.after(QUIET).await;
+    assert_eq!(models.requests(), 4);
+    assert_eq!(chat.speakers(), [user(ALICE), user(BOB)]);
+    assert!(says(&models.prompt(3), "it was on the upload"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_tells_its_sender_though_untagged_lines_were_in_it() {
+    let place = Place::Public;
+    let models = ModelScript::scripted(script([]).map(Some).chain([None]));
+    let mut chat = Chat::followed(
+        place,
+        [
+            place.says(1, BOB, "it was on the upload"),
+            place.says(2, ALICE, "<@u0botbot> so which one?"),
+        ],
+        [grants("alice")],
+        Arc::clone(&models),
+    )
+    .await;
+    chat.hear().await;
+    chat.hear().await;
+    chat.settle().await;
+    assert!(says(&models.prompt(2), "it was on the upload"));
+    assert_eq!(chat.driver.replies().len(), 2, "the failure is posted");
+    assert_eq!(chat.waiting(), 0, "a taken line is spent");
+}
+
+fn line_in(thread: &str, id: &str) -> InboundMessage {
+    let mut line = message(id);
+    line.conversation.id = thread.to_owned();
+    line.message_id = MessageId::Follow(id.to_owned(), 0);
+    line
+}
+
+fn admit(gate: &SessionGate, inbound: InboundMessage) -> crate::session::Admit {
+    gate.admit(
+        &route(model_config()),
+        inbound,
+        crate::collection::Dispositions::new(Vec::new()),
+    )
+}
+
+#[test]
+fn a_late_preview_goes_along_with_the_waiting_line_it_belongs_to() {
+    let gate = SessionGate::new(1);
+    let opening = message("a long turn");
+    let key = (opening.transport.clone(), opening.conversation.key());
+    let crate::session::Admit::Admitted(running, ..) = admit(&gate, opening.clone()) else {
+        panic!("the first turn starts");
+    };
+    let mut line = line_in(&opening.conversation.id, "line");
+    line.conversation = opening.conversation.clone();
+    assert!(matches!(
+        admit(&gate, line.clone()),
+        crate::session::Admit::Queued
+    ));
+    line.message_id = MessageId::Native("line".into());
+    line.text = "the linked page".into();
+    gate.enrich(Box::new(line)).unwrap();
+    assert!(matches!(
+        admit(&gate, opening),
+        crate::session::Admit::Steered
+    ));
+    let taken = gate.take_steers(&key);
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[0].message().text, "line\nthe linked page");
+    drop(running);
+}
+
+#[test]
+fn a_restart_drops_waiting_lines_and_tells_nobody() {
+    let gate = SessionGate::new(1);
+    let _held = gate.admit_probe(("other".into(), "other".into())).unwrap();
+    assert!(matches!(
+        admit(&gate, line_in("first", "line")),
+        crate::session::Admit::Queued
+    ));
+    assert!(gate.stop_for_shutdown().is_empty());
+    assert_eq!(gate.untagged_for_test(), 0);
+}
+
+#[test]
+fn waiting_lines_leave_a_tag_its_waiting_place_and_the_first_free_place() {
+    let gate = SessionGate::new(2);
+    let held = ["one", "two"].map(|name| gate.admit_probe((name.into(), name.into())).unwrap());
+    for thread in ["first", "second"] {
+        assert!(matches!(
+            admit(&gate, line_in(thread, "line")),
+            crate::session::Admit::Queued
+        ));
+    }
+    let mut tag = message("a tag elsewhere");
+    tag.conversation.id = "third".into();
+    let crate::session::Admit::Waiting(mut tag) = admit(&gate, tag) else {
+        panic!("the tag gets to wait");
+    };
+    let [first, second] = held;
+    drop(first);
+    assert!(tag.has_place());
+    let now = tokio::time::Instant::now();
+    assert!(gate.ready_untagged(now).is_empty());
+    drop(second);
+    assert_eq!(gate.ready_untagged(now).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_due_line_gives_up_after_five_minutes_without_a_place() {
+    let (capture, _guard) = capture_spans();
+    let gate = SessionGate::new(1);
+    let _held = gate.admit_probe(("other".into(), "other".into())).unwrap();
+    assert!(matches!(
+        admit(&gate, line_in("first", "line")),
+        crate::session::Admit::Queued
+    ));
+    let start = tokio::time::Instant::now();
+    gate.untagged_due().await;
+    let now = tokio::time::Instant::now();
+    assert_eq!(now.duration_since(start), Duration::from_secs(300));
+    assert!(gate.ready_untagged(now).is_empty());
+    assert_eq!(gate.untagged_for_test(), 0);
+    let dropped = [
+        ("event", "gateway_untagged_line_dropped"),
+        ("reason", "timed-out"),
+    ];
+    assert_eq!(capture.events_where("dekopon_gatewayd", &dropped).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_serve_loop_wakes_for_a_due_line_when_the_running_turn_ends() {
+    let gate = SessionGate::new(1);
+    let opening = message("a long turn");
+    let crate::session::Admit::Admitted(running, ..) = admit(&gate, opening.clone()) else {
+        panic!("the first turn starts");
+    };
+    let mut line = line_in(&opening.conversation.id, "line");
+    line.conversation = opening.conversation;
+    assert!(matches!(admit(&gate, line), crate::session::Admit::Queued));
+    let ended = |running: SessionAdmission| async {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        drop(running);
+    };
+    let started = tokio::time::Instant::now();
+    tokio::join!(gate.untagged_due(), ended(running));
+    let now = tokio::time::Instant::now();
+    assert_eq!(now.duration_since(started), Duration::from_secs(600));
+    assert_eq!(gate.ready_untagged(now).len(), 1);
+}

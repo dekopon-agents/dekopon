@@ -25,7 +25,7 @@ pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
     })
 }
 
-const UNREGISTERED_ROOM_MESSAGE: &str = "[ message from unregistered user, ignore ]";
+pub(super) const UNREGISTERED_ROOM_MESSAGE: &str = "[ message from unregistered user, ignore ]";
 
 pub(super) async fn record_refusal(
     runner: &SessionRunner,
@@ -91,31 +91,40 @@ impl Previews {
     pub(super) fn retain_authored(
         &self,
         captured: &mut CapturedTurn,
-        id: &str,
-        text: String,
+        opening: Vec<(String, String)>,
         cap: usize,
         steers: &mut [TakenSteer],
     ) {
-        let mut text = Some(self.keep(id, text, cap));
+        let mut opening = opening.into_iter();
         let mut steers = steers.iter_mut();
         captured.original.retain_mut(|item| {
             match item {
                 Item::User(_) => {
-                    let Some(authored) = text.take() else {
+                    let Some((id, text)) = opening.next() else {
                         return false;
                     };
-                    *item = Item::User(authored);
+                    *item = Item::User(self.keep(&id, text, cap));
                 }
-                Item::Steer(_) => match steers.next() {
-                    Some(TakenSteer::Notice) => {}
-                    Some(TakenSteer::Person { room_text, .. }) => {
-                        let Some((id, text)) = room_text.take() else {
-                            return false;
-                        };
+                Item::Steer(_) => {
+                    if let Some((id, text)) = opening.next() {
                         *item = Item::Steer(self.keep(&id, text, cap));
+                        return true;
                     }
-                    None => return false,
-                },
+                    let (id, text) = match steers.next() {
+                        Some(TakenSteer::Notice) => return true,
+                        Some(TakenSteer::Untagged(room)) => {
+                            (std::mem::take(&mut room.id), std::mem::take(&mut room.text))
+                        }
+                        Some(TakenSteer::Person { room_text, .. }) => {
+                            let Some(kept) = room_text.take() else {
+                                return false;
+                            };
+                            kept
+                        }
+                        None => return false,
+                    };
+                    *item = Item::Steer(self.keep(&id, text, cap));
+                }
                 Item::Asset(_) => return false,
                 Item::Instruction(_)
                 | Item::Assistant(_)

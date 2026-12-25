@@ -596,7 +596,7 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
 }
 
 #[tokio::test]
-async fn busy_slack_threads_admit_follow_messages_before_debounce_can_combine_them() {
+async fn a_running_followed_turn_takes_its_speakers_next_lines_without_their_quiet_time() {
     let fixture = SlackFollowFixture::new().await;
     let now = SystemTime::now();
     fixture
@@ -624,14 +624,14 @@ async fn busy_slack_threads_admit_follow_messages_before_debounce_can_combine_th
             Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
         )]));
     for text in ["second", "third"] {
-        let mut incoming = owned_slack_message(text, true);
+        let mut incoming = owned_slack_message(text, false);
+        incoming.addressed = Some(false);
         incoming.message_id = MessageId::Native(text.into());
         dispatcher.dispatch(NO_STOP_WORDS, incoming);
     }
     while let Some(task) = dispatcher.sessions.join_next().await {
         task.unwrap();
     }
-    assert!(dispatcher.pending.deadline().is_none());
     assert!(!*holder.cancellation().model_watch().borrow());
     let messages = running.gate.take_steers(&key);
     assert_eq!(messages.len(), 2);

@@ -2004,18 +2004,33 @@ async fn stored_memory_keeps_exchanges_and_arrivals_beside_their_messages() {
     let (entered, entering) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
     *router.gate.lock() = Some((entered, released));
-    let runner = journaled_runner(broker, Arc::new(router), journal_dir.path());
+    let (runner, table) = followed(broker, Arc::new(router), journal_dir.path());
     let mut route = router_route(window());
     route.steering = crate::config::Steering::Boundary;
+    route.follow = true;
+    let mut line = message("earlier-sentinel");
+    let key = route.follow_key(&line.conversation);
+    let now = SystemTime::now();
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, now)
+        .unwrap();
+    let invitation = table.ticket(&key, now).invitation().unwrap();
+    line.message_id = MessageId::Follow("earlier".into(), invitation);
+    assert!(matches!(
+        runner.gate.admit_due(
+            &route,
+            line,
+            crate::collection::Dispositions::new(Vec::new()),
+            crate::session::Due::WhenQuiet,
+        ),
+        crate::session::Admit::Queued
+    ));
     let driver = Arc::new(RecordingDriver::default());
     let held = tokio::spawn(run_session(
         Arc::clone(&runner),
         route.clone(),
         {
             let mut inbound = message("user-sentinel");
-            inbound
-                .earlier
-                .push("[message from alice]\nearlier-sentinel".into());
             inbound.assets.push(pending("first.png", "image/png", 3));
             inbound
         },
