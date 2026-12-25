@@ -583,6 +583,7 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
         let Admit::Admitted(holder, _, _) = admit(&gate, &route, first.clone()) else {
             panic!("first admitted")
         };
+        assert!(gate.take_steers(&key).is_empty());
         assert!(matches!(admit(&gate, incoming, msg.clone()), Admit::Queued));
         gate.resolve_mapping(&key, &holder.cancellation(), true);
         assert!(gate.take_steers(&key).is_empty());

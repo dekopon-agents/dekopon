@@ -334,15 +334,28 @@ impl<'a> MailboxLease<'a> {
             emit(progress, ProgressEvent::Steered { turn: model_turns });
         }
         for steer in steers {
-            match steer.expects {
-                Expects::Reply => self.expects = Expects::Reply,
-                Expects::Nothing => {}
-            }
+            self.expects = self.expects.max(steer.expects);
             self.staged.extend(steer.receipt);
             let prompt = steer.text;
             record.steer(&prompt);
             messages.push(ModelMessage::user(prompt));
         }
+    }
+
+    fn read_into(
+        &self,
+        mode: ReplyMode,
+        notice: &mut Option<ReplyNotice>,
+        messages: &mut Vec<ModelMessage>,
+        record: &mut RecordBuilder,
+    ) -> ReplyMode {
+        let mode = mode.having_read(self.expects);
+        if !mode.is_optional()
+            && let Some(notice) = notice.take()
+        {
+            notice.withdraw(messages, record);
+        }
+        mode
     }
 
     // A stop between staging and the request leaves these unread.
@@ -401,7 +414,7 @@ enum ReplyMode {
 impl ReplyMode {
     const fn having_read(self, expects: Expects) -> Self {
         match (self, expects) {
-            (Self::SubagentQuestion, Expects::Reply) => Self::Required,
+            (_, Expects::Answer) | (Self::SubagentQuestion, Expects::Reply) => Self::Required,
             (
                 mode @ (Self::Required
                 | Self::Optional
@@ -412,6 +425,17 @@ impl ReplyMode {
                 Expects::Nothing | Expects::Reply,
             )
             | (mode @ Self::SubagentQuestion, Expects::Nothing) => mode,
+        }
+    }
+
+    const fn is_optional(self) -> bool {
+        match self {
+            Self::Optional | Self::OptionalForAnother => true,
+            Self::Required
+            | Self::QuietFollow
+            | Self::QuietDigest
+            | Self::QuietRepeat
+            | Self::SubagentQuestion => false,
         }
     }
 
@@ -475,7 +499,6 @@ pub struct SessionInputs<'a> {
     prompt: &'a str,
     receipt: Option<ReadReceipt>,
     earlier: &'a [String],
-    later: &'a [String],
     live_note: Option<&'a str>,
     recorded: Option<&'a str>,
     system: Option<&'a str>,
@@ -517,7 +540,6 @@ impl<'a> SessionInputs<'a> {
             prompt,
             receipt: None,
             earlier: &[],
-            later: &[],
             live_note: None,
             recorded: None,
             system: None,
@@ -681,12 +703,6 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_later(mut self, later: &'a [String]) -> Self {
-        self.later = later;
-        self
-    }
-
-    #[must_use]
     pub const fn with_steering(mut self, steering: &'a dyn ArrivalSource) -> Self {
         self.steering = Some(steering);
         self
@@ -747,6 +763,23 @@ impl<'a> SessionInputs<'a> {
     }
 }
 
+struct ReplyNotice {
+    at: usize,
+    without_it: Option<String>,
+}
+
+impl ReplyNotice {
+    fn withdraw(self, messages: &mut Vec<ModelMessage>, record: &mut RecordBuilder) {
+        record.replace_instruction(self.without_it.as_deref());
+        match self.without_it {
+            Some(rest) => messages[self.at] = ModelMessage::system(rest),
+            None => {
+                messages.remove(self.at);
+            }
+        }
+    }
+}
+
 struct SessionExtensions<'a> {
     receipt: Option<ReadReceipt>,
     record: &'a mut RecordBuilder,
@@ -762,6 +795,7 @@ struct SessionExtensions<'a> {
     steering: Option<&'a dyn ArrivalSource>,
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode,
+    reply_notice: Option<ReplyNotice>,
     decline_offer: DeclineOffer,
     at_limit: AtLimit,
     skills: &'a [Skill],
@@ -784,7 +818,6 @@ where
         prompt,
         receipt,
         earlier,
-        later,
         live_note,
         recorded,
         system,
@@ -848,6 +881,7 @@ where
         ],
     };
     let mut trailing = turn_notice.and_then(|notice| companion(Opening::Memory(notice)));
+    let without_it = trailing.clone();
     for reply in instructions
         .iter()
         .filter_map(|text| companion(Opening::Reply(text)))
@@ -866,23 +900,22 @@ where
     if memory_notice.is_none() {
         options = options.with_instruction_prefix(stable_system);
     }
+    let reply_notice = reply_mode.is_optional().then_some(ReplyNotice {
+        at: messages.len(),
+        without_it,
+    });
     messages.extend(trailing.as_deref().map(ModelMessage::system));
     messages.extend(earlier.iter().cloned().map(ModelMessage::user));
     messages.push(match live_note {
         Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
         None => ModelMessage::user(prompt),
     });
-    messages.extend(later.iter().cloned().map(ModelMessage::user));
 
     let (user, instruction) = match recorded {
         Some(recorded) => (recorded, None),
         None => (prompt, trailing.as_deref()),
     };
-    let mut opening = earlier
-        .iter()
-        .map(String::as_str)
-        .chain([user])
-        .chain(later.iter().map(String::as_str));
+    let mut opening = earlier.iter().map(String::as_str).chain([user]);
     let mut record = RecordBuilder::new(
         instruction,
         opening.next().unwrap_or(user),
@@ -915,6 +948,7 @@ where
             steering,
             progress,
             reply_mode,
+            reply_notice,
             decline_offer,
             at_limit,
             skills,
@@ -1023,6 +1057,7 @@ where
         steering: _,
         progress,
         mut reply_mode,
+        mut reply_notice,
         decline_offer,
         at_limit,
         skills,
@@ -1113,6 +1148,8 @@ where
         if let Some(progress) = progress {
             progress.tools_done();
         }
+        // What arrived at the last seal counts before a limit asks whether the turn may stay silent.
+        reply_mode = lease.read_into(reply_mode, &mut reply_notice, &mut messages, record);
         if closing.is_none() && reached.is_none() {
             if completed_turns == limits.max_steps {
                 reached = Some(Closing::at(Limit::Steps {
@@ -1139,7 +1176,7 @@ where
         // What arrives now runs as its own turn, because this one can no longer act on it.
         if closing.is_none() {
             lease.take(&mut messages, record, progress, model_turns);
-            reply_mode = reply_mode.having_read(lease.expects);
+            reply_mode = lease.read_into(reply_mode, &mut reply_notice, &mut messages, record);
         }
         lease.enter_request();
         let model_span = tracing::info_span!(
@@ -6726,6 +6763,118 @@ mod tests {
                     None => ReplyDisposition::Suppress,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn a_request_that_joins_an_optional_turn_must_be_answered_and_ends_its_leave_to_stay_silent() {
+        struct InTime;
+        impl CancellationProbe for InTime {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+        struct OutOfTime;
+        impl CancellationProbe for OutOfTime {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+
+            fn out_of_time(&self) -> Option<super::Duration> {
+                Some(super::Duration::from_secs(1))
+            }
+        }
+        struct Arriving {
+            opening: Mutex<Vec<Shown>>,
+            sealing: Mutex<Vec<Shown>>,
+        }
+        impl ArrivalSource for Arriving {
+            fn take(&self) -> Vec<Shown> {
+                std::mem::take(&mut *self.opening.lock())
+            }
+
+            fn seal_or_take(&self) -> Handoff {
+                let arrived = std::mem::take(&mut *self.sealing.lock());
+                if arrived.is_empty() {
+                    Handoff::Sealed(self.seal())
+                } else {
+                    Handoff::Steers(arrived)
+                }
+            }
+
+            fn begin_last_call(&self) -> Vec<Shown> {
+                Vec::new()
+            }
+
+            fn seal(&self) -> Seal {
+                Seal::Sealed { leftover: 0 }
+            }
+        }
+        let tag = || vec![Shown::requiring_answer("which one?".to_owned())];
+        let own = || vec![Shown::expecting_reply("never mind".to_owned())];
+        let memory = || {
+            super::MemoryNotice::new(&[super::MemoryFact::ThreadWithoutMemory(None)], None).unwrap()
+        };
+        let no = || decline(json!({}));
+        let done = || answer("The first one.");
+        let noted = || answer("Noted.");
+        for (opening, sealing, late, noticed, turns, silent) in [
+            (tag(), vec![], false, true, vec![no(), done()], false),
+            (tag(), vec![], false, false, vec![no(), done()], false),
+            (
+                vec![],
+                tag(),
+                false,
+                true,
+                vec![noted(), no(), done()],
+                false,
+            ),
+            (vec![], tag(), true, true, vec![noted(), done()], false),
+            (own(), vec![], false, true, vec![no()], true),
+        ] {
+            let model = ScriptedModel::new(turns);
+            let mut inputs = SessionInputs::new("hm, odd", limits(4, 4))
+                .with_system(Some("rules"))
+                .with_cancellation(if late { &OutOfTime } else { &InTime })
+                .with_optional_reply();
+            if noticed {
+                inputs = inputs.with_turn_notice(Some(memory()));
+            }
+            let steers = Arriving {
+                opening: Mutex::new(opening),
+                sealing: Mutex::new(sealing),
+            };
+            let (outcome, captured) = run_prompt_session(
+                &model,
+                &RecordingRuntime::new(0),
+                inputs.with_steering(&steers),
+                &[],
+            );
+            let kept = captured.unwrap().original;
+            let leave = |text: &str| text.contains("Default to silence");
+            let last = model.observed_messages.lock().last().cloned().unwrap();
+            let told = last
+                .iter()
+                .any(|message| message.role() == "system" && message.content().is_some_and(leave));
+            let recalled = kept
+                .iter()
+                .any(|item| matches!(item, Item::Instruction(note) if leave(note.text())));
+            assert_eq!((told, recalled), (silent, silent));
+            if noticed {
+                assert!(last.iter().any(|message| {
+                    message.role() == "system"
+                        && message
+                            .content()
+                            .is_some_and(|text| text.contains(memory().text()))
+                }));
+            }
+            let outcome = outcome.unwrap();
+            let expected = if silent {
+                ReplyDisposition::Suppress
+            } else {
+                ReplyDisposition::Send
+            };
+            assert_eq!(outcome.disposition, expected);
         }
     }
 

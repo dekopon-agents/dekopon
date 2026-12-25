@@ -1624,6 +1624,7 @@ async fn a_copied_room_spool_survives_until_both_journals_let_go_even_across_res
                 author: "drn:slack:user:t0123abc:u1".parse().unwrap(),
                 message_id: "1700000000.000001".into(),
                 native_root: "1700000000.000001".into(),
+                others: Vec::new(),
             }),
         );
         assert!(journal.marked_spools().unwrap().contains("shared"));

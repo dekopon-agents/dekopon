@@ -22,6 +22,7 @@ pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
             .clone()
             .unwrap_or_else(|| message_id.clone()),
         message_id,
+        others: Vec::new(),
     })
 }
 
@@ -38,6 +39,7 @@ pub(super) async fn record_refusal(
         key,
         message,
         participant,
+        others: &[],
     };
     record_message(runner, route, room, &Previews::default(), None).await;
 }
@@ -47,6 +49,7 @@ pub(super) struct Room<'a> {
     pub(super) key: &'a ConversationKey,
     pub(super) message: &'a InboundMessage,
     pub(super) participant: Option<&'a SessionParticipant>,
+    pub(super) others: &'a [String],
 }
 
 #[derive(Default)]
@@ -201,6 +204,7 @@ async fn record_message(
         key,
         message,
         participant,
+        others,
     } = room;
     let (Some(journal), Some(window), Some(source)) = (
         runner.journal.clone(),
@@ -208,6 +212,10 @@ async fn record_message(
         source(message),
     ) else {
         return;
+    };
+    let source = RoomMessage {
+        others: others.to_vec(),
+        ..source
     };
     let text = match participant {
         Some(participant) => {
@@ -497,10 +505,9 @@ impl Lineage<'_> {
                         forget_after,
                         |header| {
                             header.at_ms < moved_us / 1000
-                                && header
-                                    .room_message
-                                    .as_ref()
-                                    .is_some_and(|room| messages.contains(&room.message_id))
+                                && header.room_message.as_ref().is_some_and(|room| {
+                                    room.posts().all(|post| messages.contains(post))
+                                })
                         },
                         &mut requeue,
                     );

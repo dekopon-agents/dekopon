@@ -534,7 +534,13 @@ impl Mailbox {
 
     // Untagged lines have a limit of their own, so they never take a request's place.
     fn requests(&self) -> impl Iterator<Item = &FollowUp> {
-        self.line.iter().filter(|queued| !queued.untagged())
+        let mut with_untagged = false;
+        self.line.iter().filter(move |queued| {
+            if queued.scope != JoinScope::WithPost {
+                with_untagged = queued.untagged();
+            }
+            !with_untagged
+        })
     }
 
     fn waiting(&self, message: &InboundMessage) -> usize {
@@ -594,7 +600,10 @@ impl Mailbox {
                 .find(|turn| turn.matches(&entry.message))
             && running.cancellation.running()
         {
-            let choice = running.selections(self.line.iter().chain([&entry])).last();
+            let now = entry.admitted_at;
+            let choice = running
+                .selections(self.line.iter().chain([&entry]), now)
+                .last();
             if choice == Some(Selection::Take) {
                 if let Lands::Interrupt(who) = &entry.plan.lands
                     && who == &running.lead
@@ -688,7 +697,9 @@ impl Mailbox {
             }
             !withdrawn
         });
-        let selected: Vec<_> = turn.selections(&self.line).collect();
+        let selected: Vec<_> = turn
+            .selections(&self.line, tokio::time::Instant::now())
+            .collect();
         if mode.seals()
             && !self.line.iter().zip(&selected).any(|(part, selection)| {
                 *selection == Selection::Take
@@ -703,13 +714,8 @@ impl Mailbox {
             });
         }
         turn.cancellation.rearm_model();
-        let hears = turn.hears_untagged()
-            && self.line.iter().zip(&selected).any(|(part, selection)| {
-                *selection == Selection::Take
-                    && part.scope != JoinScope::WithPost
-                    && part.plan.post()
-                    && Attendance::of(&part.message) == Attendance::Person
-            });
+        let hears = turn.hears_all(self.line.iter().zip(&selected));
+        turn.rest = overheard::Rest::Taken;
         let mut taken = Vec::new();
         let mut rides_with_heard = false;
         for (mut entry, choice) in std::mem::take(&mut self.line).into_iter().zip(selected) {
@@ -718,10 +724,13 @@ impl Mailbox {
             }
             if choice != Selection::Take {
                 if rides_with_heard && let Some(Queued::Untagged(line)) = taken.last_mut() {
-                    line.message.absorb(entry.message);
-                } else if hears && entry.untagged() && turn.matches(&entry.message) {
+                    line.entry.message.absorb(entry.message);
+                } else if hears
+                    && turn.overhears(&entry)
+                    && let Some(by) = turn.introduction(&entry)
+                {
                     rides_with_heard = true;
-                    taken.push(Queued::Untagged(Box::new(entry)));
+                    taken.push(Queued::Untagged(Box::new(overheard::Line { entry, by })));
                 } else {
                     self.line.push_back(entry);
                 }
@@ -781,6 +790,9 @@ struct Running {
     mapping: participants::Mapping,
     joined: BTreeSet<Subject>,
     refused: BTreeSet<Subject>,
+    follow: String,
+    rest: overheard::Rest,
+    introductions: Option<BTreeMap<Subject, overheard::Introduction>>,
     turn: VecDeque<TurnId>,
     reader: Option<mail::Reader>,
 }
@@ -795,7 +807,7 @@ pub(crate) enum Queued {
     Notice(InboundMessage, Vec<crate::wake::DeliveryTicket>),
     Enrichment(InboundMessage, Subject),
     Speech(InboundMessage),
-    Untagged(Box<FollowUp>),
+    Untagged(Box<overheard::Line>),
     Mail,
 }
 
@@ -807,7 +819,7 @@ impl Queued {
             | Self::Notice(message, _)
             | Self::Enrichment(message, _)
             | Self::Speech(message) => message,
-            Self::Untagged(line) => &line.message,
+            Self::Untagged(line) => &line.entry.message,
             Self::Mail => panic!("a mail notice is written when it is shown"),
         }
     }
@@ -867,6 +879,7 @@ impl Running {
     fn selections<'a>(
         &'a self,
         line: impl IntoIterator<Item = &'a FollowUp>,
+        now: tokio::time::Instant,
     ) -> impl Iterator<Item = Selection> {
         let mut held = false;
         let mut held_untagged = false;
@@ -893,11 +906,15 @@ impl Running {
             let untagged = part.untagged();
             // A request passes the untagged lines before it, because the turn it joins takes them.
             let behind = post && (held || (untagged && held_untagged));
+            let early = untagged && (!self.hears_untagged() || part.waits_for_quiet(now));
             let choice = match &part.plan.lands {
                 Lands::Rides if native => Selection::Take,
                 Lands::RidesWith(who) if native && self.has(who) => Selection::Take,
                 Lands::Interrupt(who) | Lands::NextStep(who)
-                    if compatible && self.company.accepts(&part.plan.voice) && !behind =>
+                    if compatible
+                        && self.company.accepts(&part.plan.voice)
+                        && !behind
+                        && !early =>
                 {
                     if self.lead == *who
                         || (part.scope == JoinScope::CurrentTurn
@@ -960,6 +977,9 @@ impl Running {
             participation: TurnParticipation::of(message),
             joined: BTreeSet::new(),
             refused: BTreeSet::new(),
+            follow: route.follow_key(&message.conversation),
+            rest: overheard::Rest::Waiting,
+            introductions: slack_history::enabled(route, message).then(BTreeMap::new),
             turn: turn_ids(message),
             reader: None,
         })
@@ -1401,20 +1421,14 @@ impl SessionGate {
             }
             Some(Holder::Probe) | None => None,
         };
-        cancellation.map_or_else(Vec::new, |token| self.take_turn_steers(key, &token))
-    }
-
-    fn take_turn_steers(
-        &self,
-        key: &AdmissionKey,
-        cancellation: &SessionCancellation,
-    ) -> Vec<Queued> {
-        match self.take(key, cancellation, participants::DrainMode::Take) {
-            Taken::Steers(parts) => parts,
-            Taken::Sealed(_) => Vec::new(),
+        let taken = cancellation.map(|token| self.take(key, &token, participants::DrainMode::Take));
+        match taken {
+            Some(Taken::Steers(parts)) => parts,
+            Some(Taken::Sealed(_)) | None => Vec::new(),
         }
     }
 
+    #[cfg(test)]
     fn take(
         &self,
         key: &AdmissionKey,
@@ -1427,6 +1441,7 @@ impl SessionGate {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn seal_or_take(
         &self,
         key: &AdmissionKey,
@@ -1471,7 +1486,7 @@ impl SessionGate {
                 }
             }
             let mut ended = false;
-            for queued in std::mem::take(&mut mailbox.line) {
+            for mut queued in std::mem::take(&mut mailbox.line) {
                 if queued.scope == JoinScope::WithPost {
                     if ended {
                         queued.message.unheld();
@@ -1492,7 +1507,11 @@ impl SessionGate {
                     // Nobody asked for an answer to a followed line, so it is dropped on purpose.
                     Attendance::Followed => {
                         ended = true;
-                        crate::collection::disposition(&queued.message.receive_span, "stopped");
+                        queued.message.tracking.finished(TurnEnd {
+                            stopped_by: Some(CancelSource::Operator),
+                            ..MessageOutcome::Cancelled.into()
+                        });
+                        queued.receipts.stopped();
                     }
                     Attendance::Unattended => {
                         ended = false;
@@ -1686,7 +1705,7 @@ fn seal_locked(
             .find(|running| running.owns(cancellation))
             .map_or(0, |running| {
                 running
-                    .selections(&mailbox.line)
+                    .selections(&mailbox.line, tokio::time::Instant::now())
                     .filter(|choice| *choice == Selection::Take)
                     .count()
             }),
@@ -3186,9 +3205,20 @@ struct SessionSteers {
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
     previews: Mutex<slack_history::Previews>,
+    room_posts: Mutex<Vec<String>>,
     questions: Arc<TurnQuestions>,
     listening: overheard::Listening,
     runtime: tokio::runtime::Handle,
+}
+
+impl SessionSteers {
+    fn others(&self) -> Vec<String> {
+        self.room_posts.lock().clone()
+    }
+
+    fn drain(&self, mode: participants::DrainMode) -> Taken {
+        self.runtime.block_on(self.listening.drain(mode))
+    }
 }
 
 impl ArrivalSource for SessionSteers {
@@ -3198,7 +3228,10 @@ impl ArrivalSource for SessionSteers {
                 participants::Batch::Steers(steers) => steers.stage(self),
                 participants::Batch::Sealed(_) => Vec::new(),
             },
-            None => self.stage(self.gate.take_turn_steers(&self.key, &self.cancellation)),
+            None => match self.drain(participants::DrainMode::Take) {
+                Taken::Steers(steers) => self.stage(steers),
+                Taken::Sealed(_) => Vec::new(),
+            },
         };
         // A cancellation can follow seal_or_take before the next model request calls take.
         self.previews.lock().sent();
@@ -3212,7 +3245,7 @@ impl ArrivalSource for SessionSteers {
                 participants::Batch::Sealed(seal) => Handoff::Sealed(seal),
             };
         }
-        match self.gate.seal_or_take(&self.key, &self.cancellation) {
+        match self.drain(participants::DrainMode::SealOrTake) {
             Taken::Steers(steers) => Handoff::Steers(self.stage(steers)),
             Taken::Sealed(seal) => Handoff::Sealed(seal),
         }
@@ -3267,16 +3300,14 @@ impl SessionSteers {
                     shown.push(self.stage_request(message, participant.as_ref(), handle));
                 }
                 participants::Authorized::Untagged(line) => {
-                    let heard = self
-                        .runtime
-                        .block_on(self.listening.hear(*line, &self.tracking));
-                    if let Some((heard, receipts)) = heard {
+                    if let Some((heard, receipts)) = self.listening.hear(*line, &self.tracking) {
                         receipts.finish(MessageOutcome::Steered);
                         self.raw_texts.lock().push(match heard.room {
                             Some(room) => {
                                 if room.with_preview {
                                     self.previews.lock().stage(&room.id);
                                 }
+                                self.room_posts.lock().push(room.id.clone());
                                 TakenSteer::Untagged(room)
                             }
                             None => TakenSteer::Notice,
@@ -3343,6 +3374,7 @@ impl SessionSteers {
             | MessageId::Github(_)
             | MessageId::Wake { .. } => String::new(),
         };
+        let optional = answer_is_optional(&steer);
         self.tracking.absorb(steer.tracking);
         let seconds = steer
             .received_at
@@ -3377,6 +3409,7 @@ impl SessionSteers {
                 if room.preview_visible(&prompt) {
                     self.previews.lock().stage(id);
                 }
+                self.room_posts.lock().push(id.to_owned());
                 (
                     id.to_owned(),
                     attributed_prompt(participant, room.authored()),
@@ -3388,7 +3421,11 @@ impl SessionSteers {
             text: steer.text,
             arrived: registered.arrived,
         });
-        Shown::expecting_reply(prompt)
+        if optional {
+            Shown::expecting_reply(prompt)
+        } else {
+            Shown::requiring_answer(prompt)
+        }
     }
 
     fn user_text(&self, prompt: &str) -> String {
@@ -3416,6 +3453,14 @@ impl SessionSteers {
             .collect::<Vec<_>>()
             .join("\n\n")
     }
+}
+
+fn answer_is_optional(message: &InboundMessage) -> bool {
+    Attendance::of(message) == Attendance::Followed
+        || message
+            .thread_continuation
+            .as_ref()
+            .is_some_and(|continuation| continuation.inherited)
 }
 
 fn task_time_reference(
@@ -4436,29 +4481,29 @@ async fn session_turn(
         broker: runner.broker.clone(),
         route: route.clone(),
         follow: follow.map(Arc::clone),
-        room: shared_room,
+        gate: runner.gate.clone(),
+        key: admission_key(message),
         cancellation: cancellation.clone(),
-        speakers: Mutex::new(
-            "session.untagged_speakers",
-            BTreeMap::from([(message.subject.name().clone(), participant.clone())]),
-        ),
     };
-    let untagged = runner
-        .gate
-        .take_untagged(&admission_key(message), &cancellation);
-    let untagged = listening.hear_all(untagged, message, receipts).await;
+    if let Some(participant) = &participant {
+        listening.introduce(
+            message.subject.name(),
+            overheard::Introduction::Registered(participant.clone()),
+        );
+    }
     let mut opening_previews = slack_history::Previews::for_post(message, &text);
-    let (mut earlier, before): (Vec<_>, Vec<_>) = untagged
-        .before
+    let (mut earlier, before): (Vec<_>, Vec<_>) = listening
+        .before_the_lead(message, receipts)
+        .await
         .into_iter()
         .map(|heard| (heard.text, heard.room))
         .unzip();
-    let (later, after): (Vec<_>, Vec<_>) = untagged
-        .after
-        .into_iter()
-        .map(|heard| (heard.text, heard.room))
-        .unzip();
-    for room in before.iter().chain(&after).flatten() {
+    let room_posts = before
+        .iter()
+        .flatten()
+        .map(|room| room.id.clone())
+        .collect();
+    for room in before.iter().flatten() {
         if room.with_preview {
             opening_previews.stage(&room.id);
         }
@@ -4488,6 +4533,7 @@ async fn session_turn(
         raw_texts: Mutex::new("session.raw_texts", Vec::new()),
         opening: message.message_id.native_id().map(str::to_owned),
         previews: Mutex::new("session.previews", opening_previews),
+        room_posts: Mutex::new("session.room_posts", room_posts),
     });
     let session_steers = Arc::clone(&steers);
     let shell = ShellLimits {
@@ -4514,11 +4560,7 @@ async fn session_turn(
         .await
         .unwrap_or(route.progress_detail);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
-    let reply_optional = is_follow
-        || message
-            .thread_continuation
-            .as_ref()
-            .is_some_and(|continuation| continuation.inherited);
+    let reply_optional = answer_is_optional(message);
     let mentions_only_others = message.mentions_only_others;
     let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
     let unaddressed = is_follow
@@ -4965,7 +5007,7 @@ async fn session_turn(
         .summaries
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
-    let (preceding, following) = (earlier.len(), later.len());
+    let preceding = earlier.len();
     let room_record = room_message.map(|(source, authored)| {
         let text = if as_sent {
             text.clone()
@@ -4973,7 +5015,7 @@ async fn session_turn(
             let shown = shown_notice.as_deref().unwrap_or(authored);
             attributed_prompt(participant.as_ref(), shown)
         };
-        (source, text, before, after)
+        (source, text, before)
     });
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
@@ -5235,7 +5277,6 @@ async fn session_turn(
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_receipt(receipt)
                 .with_earlier(&earlier)
-                .with_later(&later)
                 .with_live_note(live_note.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
@@ -5414,6 +5455,7 @@ async fn session_turn(
                         StoppedTurn {
                             by,
                             participant: participant.as_ref(),
+                            others: steers.others(),
                             seal_key: &seal_key,
                             deferred,
                             delivery: unposted_reminder(&progress),
@@ -5452,6 +5494,7 @@ async fn session_turn(
                     key: &key,
                     message,
                     participant: participant.as_ref(),
+                    others: &steers.others(),
                 },
                 &mut deferred,
                 &slack_history::Previews::default(),
@@ -5552,7 +5595,7 @@ async fn session_turn(
                 && runner.journal.is_some()
             {
                 let mut captured = captured;
-                let source = room_record.map(|(source, text, before, after)| {
+                let source = room_record.map(|(source, text, before)| {
                     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
                     let line = |room: overheard::RoomText| (room.id, room.text);
                     let opening = before
@@ -5560,7 +5603,6 @@ async fn session_turn(
                         .flatten()
                         .map(line)
                         .chain([(source.message_id.clone(), text)])
-                        .chain(after.into_iter().flatten().map(line))
                         .collect();
                     previews.retain_authored(
                         &mut captured,
@@ -5576,7 +5618,10 @@ async fn session_turn(
                             ToolReasoning::Drop
                         },
                     );
-                    source
+                    RoomMessage {
+                        others: steers.others(),
+                        ..source
+                    }
                 });
                 deferred.record = Some(PostReply {
                     key: journal_key.clone(),
@@ -5604,7 +5649,6 @@ async fn session_turn(
                     arrivals: std::iter::repeat_with(Vec::new)
                         .take(preceding)
                         .chain([registered.arrived])
-                        .chain(std::iter::repeat_with(Vec::new).take(following))
                         .chain(steers.raw_texts.lock().iter_mut().map(|steer| match steer {
                             TakenSteer::Person { arrived, .. } => std::mem::take(arrived),
                             TakenSteer::Untagged(_) | TakenSteer::Notice => Vec::new(),
@@ -5634,6 +5678,7 @@ async fn session_turn(
             StoppedTurn {
                 by,
                 participant: participant.as_ref(),
+                others: steers.others(),
                 seal_key: &seal_key,
                 deferred,
                 delivery: unposted_reminder(&progress),
@@ -6009,6 +6054,7 @@ async fn session_turn(
             key: &key,
             message,
             participant: participant.as_ref(),
+            others: &steers.others(),
         },
         &mut deferred,
         &previews,
@@ -6399,6 +6445,7 @@ async fn deliver_stop(
 struct StoppedTurn<'a> {
     by: CancelSource,
     participant: Option<&'a SessionParticipant>,
+    others: Vec<String>,
     seal_key: &'a ConversationKey,
     deferred: Deferred,
     delivery: DeliveryDisposition,
@@ -6421,6 +6468,7 @@ async fn stopped(
     let StoppedTurn {
         by,
         participant,
+        others,
         seal_key,
         mut deferred,
         delivery,
@@ -6432,6 +6480,7 @@ async fn stopped(
             key,
             message,
             participant,
+            others: &others,
         },
         &mut deferred,
         &slack_history::Previews::default(),
@@ -6601,36 +6650,26 @@ async fn claim_thread_ownership(
 
 // A leave ends continuation for every sender in the thread, so only a fresh mention wakes the agent.
 async fn release_thread_ownership(runner: &SessionRunner, message: &InboundMessage) {
-    let Some(continuation) = &message.thread_continuation else {
+    let Some(claim) = message.thread_claim() else {
         return;
     };
     if let Some(ownership) = runner.thread_ownership.get(&message.transport) {
-        ownership.release_thread(&continuation.claim);
+        ownership.release_thread(&claim);
     }
     if let Some(key) = store_key(message) {
-        persist_ownership(
-            runner,
-            key,
-            crate::store::Change::Release(continuation.claim.clone()),
-        )
-        .await;
+        persist_ownership(runner, key, crate::store::Change::Release(claim)).await;
     }
 }
 
 async fn revoke_thread_ownership(runner: &SessionRunner, message: &InboundMessage) {
-    let Some(continuation) = &message.thread_continuation else {
+    let Some(claim) = message.thread_claim() else {
         return;
     };
     if let Some(ownership) = runner.thread_ownership.get(&message.transport) {
-        ownership.revoke(&continuation.claim);
+        ownership.revoke(&claim);
     }
     if let Some(key) = store_key(message) {
-        persist_ownership(
-            runner,
-            key,
-            crate::store::Change::Revoke(continuation.claim.clone()),
-        )
-        .await;
+        persist_ownership(runner, key, crate::store::Change::Revoke(claim)).await;
     }
 }
 

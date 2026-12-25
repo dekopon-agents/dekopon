@@ -167,6 +167,24 @@ impl InboundMessage {
         self.is_slack_group_dm() || self.slack_private_follow
     }
 
+    // A button's answer, a reminder or a job's notice carries no claim, but its thread can have one.
+    pub(crate) fn thread_claim(&self) -> Option<ThreadClaim> {
+        if let Some(continuation) = &self.thread_continuation {
+            return Some(continuation.claim.clone());
+        }
+        let threaded = match self.conversation.kind {
+            ConversationKind::Channel | ConversationKind::Thread => true,
+            ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => false,
+        };
+        (threaded && self.transport_kind == ChatTransportKind::Slack).then_some(())?;
+        Some(ThreadClaim::Slack {
+            team_id: self.conversation.container.clone()?,
+            channel_id: self.conversation.id.clone(),
+            thread_ts: self.conversation.thread.clone()?,
+            user_id: self.subject.name().id().to_owned(),
+        })
+    }
+
     pub(crate) fn control_text(&self) -> &str {
         self.control_text.as_deref().unwrap_or(&self.text)
     }

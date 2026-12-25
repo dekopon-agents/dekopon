@@ -221,6 +221,8 @@ fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
     let crate::session::Admit::Admitted(admission, _, _) = first else {
         panic!("first turn admitted")
     };
+    let key = ("dev".into(), "dev".into());
+    assert!(gate.take_steers(&key).is_empty());
     let mut follow = message("ambient");
     follow.message_id = MessageId::Follow("next".into(), 0);
     assert!(matches!(
@@ -228,7 +230,7 @@ fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
         crate::session::Admit::Queued
     ));
     assert!(
-        gate.take_steers(&("dev".into(), "dev".into())).is_empty(),
+        gate.take_steers(&key).is_empty(),
         "follow never joins the active turn's steer queue"
     );
     drop(admission);

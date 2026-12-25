@@ -1810,6 +1810,7 @@ async fn unanswered_room_messages_reset_the_pause_even_when_the_resumed_turn_is_
                     author: Subject::slack_user(TEAM, "u2").unwrap(),
                     message_id: id.into(),
                     native_root: id.into(),
+                    others: Vec::new(),
                 }),
             );
         }
@@ -4110,6 +4111,57 @@ async fn a_partial_move_copies_only_the_records_the_destination_shows_and_no_poo
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_partial_move_leaves_a_record_that_holds_a_post_the_destination_hides() {
+    let mut room = Lineage::new(
+        MemoryLevel::Channel,
+        vec![mapped("alice", "cli-probe.upper")],
+    )
+    .await;
+    let source = in_group(room_message("u1", S1, S1, ""), SOURCE);
+    let stem = room_stem(&room.route, &source, None);
+    for (id, others, text) in [
+        (S2, vec![S1], "HIDDEN-BEFORE"),
+        (S3, vec![S4, S1], "HIDDEN-AMONG"),
+        (S5, vec![S4], "ALL-SHOWN"),
+    ] {
+        append_captured_at(
+            room.runner.journal.as_ref().unwrap(),
+            &stem,
+            &[],
+            &captured(text, Some("noted")),
+            SystemTime::now() - Duration::from_secs(60),
+            Some(
+                serde_json::from_value(json!({
+                    "author": source.subject.name(), "messageId": id, "nativeRoot": id,
+                    "others": others
+                }))
+                .unwrap(),
+            ),
+        );
+    }
+    let (at, _) = marker_now().await;
+    let shown = vec![S2, S3, S4, S5];
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::Partial,
+        Some((SOURCE, shown.clone(), shown)),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    let prompt = room
+        .turn(
+            driver as Arc<dyn ChatDriver>,
+            in_group(room_message("u4", &next, &next, "after the move"), "groom"),
+        )
+        .await;
+
+    assert_eq!(
+        texts_in(&prompt, &["HIDDEN-BEFORE", "HIDDEN-AMONG", "ALL-SHOWN"]),
+        [false, false, true]
+    );
+    assert_eq!(room.ids("groom", None), [S5, next.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_moves_before_one_turn_are_each_carried_once_oldest_first() {
     let mut responses = (0..3)
         .map(|_| mapped("alice", "cli-probe.upper"))
@@ -5378,6 +5430,7 @@ fn legacy_room(
                         author: inbound.subject.name().clone(),
                         message_id: id.clone(),
                         native_root: id,
+                        others: Vec::new(),
                     }),
                     plan: None,
                     attachments: Default::default(),

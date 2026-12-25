@@ -4497,6 +4497,7 @@ pub(crate) mod retention_tests {
                             author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
                             message_id: ts.to_owned(),
                             native_root: ts.to_owned(),
+                            others: Vec::new(),
                         }),
                         plan: None,
                         attachments: Default::default(),

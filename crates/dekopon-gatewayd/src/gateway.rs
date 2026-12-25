@@ -1455,13 +1455,14 @@ impl Gateway {
         &self,
         sessions: &mut JoinSet<()>,
         generation: &ServingGeneration,
-        message: InboundMessage,
+        mut message: InboundMessage,
         entering: session::Entering,
     ) {
         let Some(route) = generation.routes.route(&message) else {
             collection::disposition(&message.receive_span, "route-lost");
             return;
         };
+        join_followed_room(self.runner.follow.as_deref(), route, &mut message);
         let Some(driver) = self.drivers.get(&message.transport).cloned() else {
             message.receive_span.in_scope(
                 || dekopon_core::error_event!(event: "gateway_message_ignored", class: "no-driver"),
@@ -1511,9 +1512,11 @@ impl Gateway {
     + use<> {
         let active = Arc::clone(&self.active);
         let calls = self.calls.clone();
+        let follow = self.runner.follow.clone();
         move |message, _| {
             let generation = active.load();
             let route = current_route(&generation, message)?;
+            join_followed_room(follow.as_deref(), route, message);
             Some((route.clone(), generation.serving(calls.as_ref())))
         }
     }
@@ -1691,6 +1694,34 @@ fn persist_follow_leave(
                 "gateway.follow"
             ),
         }
+    }
+}
+
+// A question can be asked, and a request can wait, from before its private thread was followed.
+fn join_followed_room(
+    table: Option<&follow::FollowTable>,
+    route: &crate::routes::BoundRoute,
+    message: &mut InboundMessage,
+) {
+    let asked = match message.message_id {
+        MessageId::Native(_) | MessageId::QuestionAnswer(_) => true,
+        MessageId::Follow(..)
+        | MessageId::Github(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job { .. }
+        | MessageId::Subagent { .. } => false,
+    };
+    if asked
+        && !message.is_slack_room()
+        && message.slack_room_text.is_some()
+        && message.conversation.thread.is_some()
+        && route.supports_follow(&message.conversation)
+        && let Some(table) = table
+    {
+        message.slack_private_follow = table
+            .ticket(&route.follow_key(&message.conversation), SystemTime::now())
+            .invitation()
+            .is_some();
     }
 }
 

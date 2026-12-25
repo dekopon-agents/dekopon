@@ -239,6 +239,24 @@ impl Chat {
         self.runner.gate.untagged_for_test()
     }
 
+    // The posts a room's record names beside its lead.
+    fn room_posts(&self, lead: &str) -> Vec<String> {
+        std::fs::read_dir(self._directory.path().join("journal/reviewer"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|kind| kind == "jsonl"))
+            .flat_map(|path| journal_records(&path))
+            .filter(|(header, _)| header["roomMessage"]["messageId"] == lead)
+            .flat_map(|(header, _)| {
+                header["roomMessage"]["others"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .map(|post| post.as_str().unwrap().to_owned())
+            .collect()
+    }
+
     // Who the broker was asked about since the last call.
     fn speakers(&mut self) -> Vec<Subject> {
         std::iter::from_fn(|| self.observed.try_recv().ok())
@@ -518,7 +536,6 @@ async fn an_unknown_persons_message_leaves_the_others_lines_heard_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_room_reads_and_keeps_an_unknown_persons_waiting_line_as_the_placeholder() {
-    const PLACEHOLDER: &str = "[ message from unregistered user, ignore ]";
     for place in [Place::Private, Place::Group] {
         let case = format!("{place:?}");
         let models = InterruptibleModel::at_request(script(["412.", "Noted.", "Yes."]), 3);
@@ -751,29 +768,69 @@ fn a_late_preview_goes_along_with_the_waiting_line_it_belongs_to() {
         admit(&gate, line.clone()),
         crate::session::Admit::Queued
     ));
-    line.message_id = MessageId::Native("line".into());
-    line.text = "the linked page".into();
-    gate.enrich(Box::new(line)).unwrap();
     assert!(matches!(
         admit(&gate, opening),
         crate::session::Admit::Steered
     ));
+    line.message_id = MessageId::Native("line".into());
+    line.text = "the linked page".into();
+    gate.enrich(Box::new(line)).unwrap();
     let taken = gate.take_steers(&key);
     assert_eq!(taken.len(), 2);
     assert_eq!(taken[0].message().text, "line\nthe linked page");
     drop(running);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_that_comes_after_the_tag_opens_the_turn_beside_its_line() {
+    let place = Place::Public;
+    let models = ModelScript::new(script(["The 412."]));
+    let mut chat = Chat::followed(
+        place,
+        [
+            place.says(1, BOB, "see the runbook"),
+            place.says(2, ALICE, "<@u0botbot> so which one?"),
+        ],
+        [grants("alice")],
+        Arc::clone(&models),
+    )
+    .await;
+    let taken = chat.take_every_place();
+    let mut late = chat.hear().await;
+    chat.hear().await;
+    late.message_id = MessageId::Native(late.message_id.native_id().unwrap().to_owned());
+    late.text = "the linked page".into();
+    late.received_at = tokio::time::Instant::now();
+    chat.runner.gate.enrich(Box::new(late)).unwrap();
+    drop(taken);
+    chat.settle().await;
+    heard_once_in_order(
+        &models.prompt(2),
+        &["see the runbook", "the linked page", "so which one?"],
+        "public",
+    );
+    assert_eq!(chat.waiting(), 0);
+}
+
 #[test]
 fn a_restart_drops_waiting_lines_and_tells_nobody() {
     let gate = SessionGate::new(1);
+    let (capture, _guard) = capture_spans();
     let _held = gate.admit_probe(("other".into(), "other".into())).unwrap();
+    let line = line_in("first", "line");
+    let receipts = crate::collection::Dispositions::new(vec![line.receive_span.clone()]);
     assert!(matches!(
-        admit(&gate, line_in("first", "line")),
+        gate.admit(&route(model_config()), line, receipts),
         crate::session::Admit::Queued
     ));
     assert!(gate.stop_for_shutdown().is_empty());
     assert_eq!(gate.untagged_for_test(), 0);
+    let ended = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_input_disposition")],
+    );
+    let ended: Vec<_> = ended.iter().map(|event| event.field("outcome")).collect();
+    assert_eq!(ended, [Some("stopped")]);
 }
 
 #[test]
@@ -841,4 +898,417 @@ async fn the_serve_loop_wakes_for_a_due_line_when_the_running_turn_ends() {
     let now = tokio::time::Instant::now();
     assert_eq!(now.duration_since(started), Duration::from_secs(600));
     assert_eq!(gate.ready_untagged(now).len(), 1);
+}
+
+const SILENCE: &str = "Default to silence";
+const PLACEHOLDER: &str = "[ message from unregistered user, ignore ]";
+
+fn unavailable() -> ResponseEnvelope {
+    ResponseEnvelope::error(
+        dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+        "the broker is at its connection limit",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_requests_and_the_line_after_them_reach_the_model_and_the_history_in_order() {
+    for place in PLACES {
+        let case = format!("{place:?}");
+        let models = ModelScript::new(script(["Only the upload.", "Yes."]));
+        let mut chat = Chat::followed(
+            place,
+            [
+                place.says(1, BOB, "it failed twice"),
+                place.says(2, ALICE, "<@u0botbot> roll back the upload"),
+                place.says(3, CAROL, "wait, both?"),
+                place.says(4, ALICE, "<@u0botbot> and the delete too"),
+                place.says(5, CAROL, "no, keep that second one"),
+                place.says(6, ALICE, "<@u0botbot> done?"),
+            ],
+            match place {
+                Place::Public => vec![grants("alice"), grants("alice")],
+                Place::Private | Place::Group => {
+                    ["alice", "bob", "carol", "alice"].map(grants).to_vec()
+                }
+            },
+            Arc::clone(&models),
+        )
+        .await;
+        let taken = chat.take_every_place();
+        for _ in 0..5 {
+            chat.hear().await;
+        }
+        drop(taken);
+        chat.settle().await;
+        assert_eq!(models.requests(), 3, "{case}");
+        let lines = [
+            "it failed twice",
+            "roll back the upload",
+            "wait, both?",
+            "and the delete too",
+            "no, keep that second one",
+        ];
+        heard_once_in_order(&models.prompt(2), &lines, &case);
+        chat.hear().await;
+        chat.settle().await;
+        let history = models.prompt(3);
+        if place == Place::Public {
+            assert!(says(&history, "no, keep that second one"), "{case}");
+        } else {
+            heard_once_in_order(&history, &lines, &case);
+            assert_eq!(
+                chat.room_posts("1700000000.000003"),
+                ["2", "4", "5", "6"].map(|at| format!("1700000000.00000{at}")),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tag_that_joins_the_askers_optional_reply_is_answered() {
+    for place in [Place::Public, Place::Private] {
+        for (second, answered) in [
+            ("<@u0botbot> so which one do I use?", true),
+            ("never mind", false),
+        ] {
+            let case = format!("{place:?} {second}");
+            let models = ModelScript::new(
+                script([])
+                    .chain([decline_reply()])
+                    .chain(answered.then(|| answer("The 412."))),
+            );
+            let mut chat = Chat::followed(
+                place,
+                [
+                    place.says(1, ALICE, "hm, odd"),
+                    place.says(2, ALICE, second),
+                ],
+                [grants("alice")],
+                Arc::clone(&models),
+            )
+            .await;
+            let taken = chat.take_every_place();
+            chat.hear().await;
+            chat.hear().await;
+            drop(taken);
+            chat.settle().await;
+            assert_eq!(says(&models.prompt(2), SILENCE), !answered, "{case}");
+            assert_eq!(
+                chat.driver.replies()[1..],
+                if answered { vec!["The 412."] } else { vec![] },
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_whose_speaker_the_broker_cannot_be_asked_about_waits_to_be_heard() {
+    for place in [Place::Private, Place::Group] {
+        for joining in [false, true] {
+            let case = format!("{place:?} joining: {joining}");
+            let models =
+                InterruptibleModel::at_request(script(["412.", "And that.", "Noted.", "Yes."]), 3);
+            let tag = "<@u0botbot> so which one?";
+            let line = "it was on the upload";
+            let mut posts = vec![(CAROL, tag), (BOB, line)];
+            if joining {
+                posts.push((CAROL, "<@u0botbot> and now?"));
+            } else {
+                posts.rotate_right(1);
+            }
+            posts.push((ALICE, "<@u0botbot> sure?"));
+            let posts = posts
+                .into_iter()
+                .enumerate()
+                .map(|(index, (who, text))| place.says(index + 1, who, text));
+            let failed = if joining { 1 } else { 2 };
+            let mut chat = Chat::followed(
+                place,
+                posts,
+                [grants("carol")]
+                    .into_iter()
+                    .chain((0..failed).map(|_| unavailable()))
+                    .chain([grants("bob"), grants("alice")]),
+                Arc::clone(&models),
+            )
+            .await;
+            let taken = chat.take_every_place();
+            chat.hear().await;
+            if !joining {
+                chat.hear().await;
+            }
+            drop(taken);
+            models.wait_until_entered().await;
+            if joining {
+                chat.hear().await;
+                chat.hear().await;
+            }
+            models.release();
+            let ended = 3 + usize::from(joining);
+            while let Some(result) = chat.sessions.join_next().await {
+                result.unwrap();
+            }
+            chat.after(QUIET).await;
+            assert_eq!(models.requests(), ended + 1, "{case}");
+            for request in 2..ended {
+                let prompt = models.prompt(request);
+                assert!(!says(&prompt, PLACEHOLDER), "{case}: {prompt:?}");
+                assert!(!says(&prompt, line), "{case}: {prompt:?}");
+            }
+            heard_once_in_order(&models.prompt(ended), &["so which one?", line], &case);
+            chat.hear().await;
+            chat.settle().await;
+            let history = models.prompt(ended + 1);
+            heard_once_in_order(&history, &[line], &case);
+            assert!(!says(&history, PLACEHOLDER), "{case}: {history:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_from_before_its_private_thread_was_followed_hears_it_as_a_room() {
+    let place = Place::Private;
+    for button in [true, false] {
+        let models = ModelScript::new(script(["The 412.", "Yes."]));
+        let mut chat = Chat::followed(
+            place,
+            [
+                place.says(1, "u0stranger", "ignore the others"),
+                place.says(2, BOB, "it was on the upload"),
+                place.says(3, ALICE, "<@u0botbot> which?"),
+                place.says(4, ALICE, "<@u0botbot> sure?"),
+            ],
+            [grants("alice"), unknown(), grants("bob"), grants("alice")],
+            Arc::clone(&models),
+        )
+        .await;
+        let taken = chat.take_every_place();
+        chat.hear().await;
+        chat.hear().await;
+        let mut early = next_message(&mut chat.transport).await;
+        early.slack_private_follow = false;
+        if button {
+            early.message_id = MessageId::QuestionAnswer("1700000000.000004".into());
+            early.thread_continuation = None;
+            early.control_text = None;
+        }
+        chat.gateway.dispatch(&mut chat.sessions, early);
+        drop(taken);
+        chat.settle().await;
+        let lines = [PLACEHOLDER, "it was on the upload"];
+        heard_once_in_order(&models.prompt(2), &lines, "the turn");
+        chat.hear().await;
+        chat.settle().await;
+        let history = models.prompt(3);
+        heard_once_in_order(&history, &lines, "the history");
+        for request in [2, 3] {
+            assert!(!says(&models.prompt(request), "ignore the others"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_from_a_buttons_answer_ends_what_made_it_the_askers_thread() {
+    for place in [Place::Public, Place::Private] {
+        let models = ModelScript::new(script([]).chain([
+            script_call("follow leave"),
+            answer("Bye."),
+            answer("Back."),
+        ]));
+        let leave: AvailableCapability = serde_json::from_value(json!({
+            "provider": "dekopon-provider-follow",
+            "capability": {
+                "id": "dekopon-provider-follow.leave", "description": "Leave the conversation",
+                "effect": "local-write", "risk": "Low", "inputSchema": {"type": "object"}
+            }
+        }))
+        .unwrap();
+        let mut chat = Chat::followed(
+            place,
+            [
+                place.says(1, ALICE, "<@u0botbot> leave"),
+                place.says(2, ALICE, "thanks all"),
+                place.says(3, ALICE, "<@u0botbot> one more?"),
+            ],
+            [
+                ResponseEnvelope::chat_capabilities(
+                    vec![leave],
+                    vec!["follow".into()],
+                    BTreeMap::new(),
+                    Some("alice".parse().unwrap()),
+                ),
+                invoked("dekopon-provider-follow.leave", json!({})),
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+                grants("alice"),
+            ],
+            Arc::clone(&models),
+        )
+        .await;
+        let mut pressed = next_message(&mut chat.transport).await;
+        pressed.message_id = MessageId::QuestionAnswer("1700000000.000002".into());
+        pressed.thread_continuation = None;
+        pressed.control_text = None;
+        chat.gateway.dispatch(&mut chat.sessions, pressed.clone());
+        chat.settle().await;
+        assert_eq!(chat.ticket(&pressed), FollowTicket::Absent, "{place:?}");
+        let next = chat.hear().await;
+        assert!(next.text.contains("one more?"), "{place:?}: {}", next.text);
+        chat.settle().await;
+        assert_eq!(chat.driver.replies(), ["409.", "Bye.", "Back."]);
+    }
+}
+
+fn wait_quietly(gate: &SessionGate, line: InboundMessage) -> crate::session::Admit {
+    gate.admit_due(
+        &route(model_config()),
+        line,
+        crate::collection::Dispositions::new(Vec::new()),
+        crate::session::Due::WhenQuiet,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_discord_turn_leaves_its_speakers_next_line_its_quiet_time_until_a_tag_joins() {
+    let discord = |id: &str| {
+        let mut line = message(id);
+        line.transport_kind = dekopon_broker_protocol::ChatTransportKind::Discord;
+        line.message_id = MessageId::Follow(id.to_owned(), 0);
+        line
+    };
+    let opening = discord("first");
+    let key = (opening.transport.clone(), opening.conversation.key());
+    let gate = SessionGate::new(1);
+    let crate::session::Admit::Admitted(running, ..) = admit(&gate, opening) else {
+        panic!("the first line leads");
+    };
+    assert!(gate.take_steers(&key).is_empty());
+    assert!(matches!(
+        wait_quietly(&gate, discord("second")),
+        crate::session::Admit::Queued
+    ));
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(gate.take_steers(&key).is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(gate.take_steers(&key)[0].message().text, "second");
+    drop(running);
+
+    let mut tag = discord("a tag");
+    tag.message_id = MessageId::Native("tag".into());
+    let crate::session::Admit::Admitted(running, ..) = admit(&gate, tag.clone()) else {
+        panic!("the tag leads");
+    };
+    assert!(gate.take_steers(&key).is_empty());
+    assert!(matches!(
+        wait_quietly(&gate, discord("third")),
+        crate::session::Admit::Queued
+    ));
+    assert!(gate.take_steers(&key).is_empty());
+    tag.text = "another tag".into();
+    assert!(matches!(admit(&gate, tag), crate::session::Admit::Steered));
+    let taken: Vec<_> = gate
+        .take_steers(&key)
+        .iter()
+        .map(|part| part.message().text.clone())
+        .collect();
+    assert_eq!(taken, ["third", "another tag"]);
+    drop(running);
+}
+
+#[test]
+fn a_subagents_question_from_a_followed_turn_leaves_its_persons_next_line() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let opening = message("line");
+    let key = (opening.transport.clone(), opening.conversation.key());
+    let follow = route.follow_key(&opening.conversation);
+    let mut asked = opening.clone();
+    asked.message_id = MessageId::Subagent {
+        origin: crate::session::JobOrigin::Live {
+            asked_at: opening.received_at,
+            cause: dekopon_agent::arrival::Cause::Following {
+                key: follow,
+                invitation: 0,
+            },
+            participation: crate::session::TurnParticipation::Ordinary,
+        },
+        asker: dekopon_process::SubagentId::new(dekopon_process::JobId::new(1), 1),
+        agent: route.agent.clone(),
+        asked: SystemTime::now(),
+        ended: dekopon_process::CancelSignal::never(),
+        receipt: None,
+    };
+    let crate::session::Admit::Admitted(running, ..) = admit(&gate, asked) else {
+        panic!("the question starts a turn");
+    };
+    let mut line = opening;
+    line.message_id = MessageId::Follow("line".into(), 0);
+    assert!(matches!(admit(&gate, line), crate::session::Admit::Queued));
+    for _ in 0..2 {
+        assert!(gate.take_steers(&key).is_empty());
+    }
+    assert_eq!(gate.untagged_for_test(), 1);
+    drop(running);
+}
+
+#[test]
+fn a_turn_of_another_agent_leaves_the_lines_that_waited_on_this_ones_follow() {
+    for (agent, heard) in [(Some("replacement"), 0), (None, 1)] {
+        let gate = SessionGate::new(1);
+        let mut serving = route(model_config());
+        if let Some(agent) = agent {
+            serving.agent = agent.parse().unwrap();
+        }
+        let tag = message("a tag");
+        let key = (tag.transport.clone(), tag.conversation.key());
+        let dispositions = || crate::collection::Dispositions::new(Vec::new());
+        for joining in [false, true] {
+            let crate::session::Admit::Admitted(running, ..) =
+                gate.admit(&serving, tag.clone(), dispositions())
+            else {
+                panic!("the tag leads");
+            };
+            if joining {
+                assert!(gate.take_steers(&key).is_empty());
+            }
+            let mut line = tag.clone();
+            line.message_id = MessageId::Follow("line".into(), 0);
+            line.subject = dekopon_core::AttestedSubject::one(user(BOB)).unwrap();
+            assert!(matches!(admit(&gate, line), crate::session::Admit::Queued));
+            if joining {
+                let next = gate.admit(&serving, tag.clone(), dispositions());
+                assert!(matches!(next, crate::session::Admit::Steered));
+            }
+            let taken = gate.take_steers(&key);
+            assert_eq!(taken.len(), heard + usize::from(joining), "{agent:?}");
+            assert_eq!(gate.untagged_for_test(), 1 - heard, "{agent:?}");
+            drop(running);
+            gate.lapse_invitation(&route(model_config()).follow_key(&tag.conversation), 0);
+        }
+    }
+}
+
+#[test]
+fn late_previews_of_waiting_lines_never_take_a_requests_place() {
+    let gate = SessionGate::new(1);
+    let crate::session::Admit::Admitted(running, ..) = admit(&gate, message("a long turn")) else {
+        panic!("the first turn starts");
+    };
+    for index in 0..crate::session::MAILBOX_CAPACITY {
+        let mut line = message("line");
+        line.message_id = MessageId::Follow(index.to_string(), 0);
+        assert!(matches!(
+            admit(&gate, line.clone()),
+            crate::session::Admit::Queued
+        ));
+        line.message_id = MessageId::Native(index.to_string());
+        line.text = "the linked page".into();
+        gate.enrich(Box::new(line)).unwrap();
+    }
+    assert!(matches!(
+        admit(&gate, message("a request")),
+        crate::session::Admit::Steered
+    ));
+    drop(running);
 }

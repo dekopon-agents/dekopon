@@ -1,4 +1,5 @@
 use dekopon_agent::arrival::companion;
+use participants::DrainMode;
 
 use super::*;
 use crate::follow::{FollowTable, Overheard, beside_its_files};
@@ -13,6 +14,31 @@ pub(crate) enum Due {
     WhenQuiet,
 }
 
+// A turn takes every line that waited when it began, and later ones only along with a request.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Rest {
+    Waiting,
+    Taken,
+}
+
+#[derive(Clone)]
+pub(super) enum Introduction {
+    NotNeeded,
+    Registered(SessionParticipant),
+    Unregistered,
+}
+
+pub(crate) struct Line {
+    pub(super) entry: FollowUp,
+    pub(super) by: Introduction,
+}
+
+#[derive(Clone, Copy)]
+enum Lines {
+    BeforeTheLead,
+    WithTheStep,
+}
+
 impl FollowUp {
     pub(super) fn untagged(&self) -> bool {
         self.plan.starts().is_some()
@@ -20,6 +46,11 @@ impl FollowUp {
                 Attendance::Followed => true,
                 Attendance::Person | Attendance::Unattended => false,
             }
+    }
+
+    // In a Slack thread a running turn takes its speaker's next lines at once.
+    pub(super) fn waits_for_quiet(&self, now: tokio::time::Instant) -> bool {
+        self.due > now && self.message.transport_kind != ChatTransportKind::Slack
     }
 
     pub(super) fn finish(self, outcome: MessageOutcome) {
@@ -52,6 +83,41 @@ impl Running {
             ) => true,
             (Attendance::Person | Attendance::Followed, TurnParticipation::PosterOnly)
             | (Attendance::Unattended, _) => false,
+        }
+    }
+
+    // After a reload the turn can belong to another agent than the follow a line waited on.
+    pub(super) fn overhears(&self, line: &FollowUp) -> bool {
+        self.hears_untagged()
+            && line.untagged()
+            && self.matches(&line.message)
+            && line
+                .plan
+                .starts()
+                .and_then(|who| who.cause.invitation())
+                .is_some_and(|(follow, _)| follow == self.follow)
+    }
+
+    pub(super) fn hears_all<'a>(
+        &self,
+        mut selected: impl Iterator<Item = (&'a FollowUp, &'a Selection)>,
+    ) -> bool {
+        match self.rest {
+            Rest::Waiting => true,
+            Rest::Taken => selected.any(|(part, selection)| {
+                *selection == Selection::Take
+                    && part.scope != JoinScope::WithPost
+                    && part.plan.post()
+                    && Attendance::of(&part.message) == Attendance::Person
+            }),
+        }
+    }
+
+    // None until the broker has said who a line's speaker is, which a room's history needs.
+    pub(super) fn introduction(&self, line: &FollowUp) -> Option<Introduction> {
+        match &self.introductions {
+            Some(known) => known.get(line.message.subject.name()).cloned(),
+            None => Some(Introduction::NotNeeded),
         }
     }
 }
@@ -122,6 +188,69 @@ impl Mailbox {
                 && queued.due <= now
                 && same_conversation(&queued.message.conversation, &first.message.conversation)
         })
+    }
+
+    fn unintroduced(
+        &self,
+        cancellation: &SessionCancellation,
+        lines: Lines,
+        unanswered: &BTreeSet<Subject>,
+    ) -> Option<InboundMessage> {
+        let turn = self.active.iter().find(|turn| turn.owns(cancellation))?;
+        if turn.introductions.is_none() || !turn.cancellation.running() {
+            return None;
+        }
+        let hears = match lines {
+            Lines::BeforeTheLead => true,
+            Lines::WithTheStep => {
+                let selected: Vec<_> = turn
+                    .selections(&self.line, tokio::time::Instant::now())
+                    .collect();
+                turn.hears_all(self.line.iter().zip(&selected))
+            }
+        };
+        self.line
+            .iter()
+            .filter(|line| hears && turn.overhears(line))
+            .filter(|line| match lines {
+                Lines::BeforeTheLead => line.admitted_at <= turn.admitted_at,
+                Lines::WithTheStep => true,
+            })
+            .find(|line| {
+                turn.introduction(line).is_none()
+                    && !unanswered.contains(line.message.subject.name())
+            })
+            .map(|line| line.message.clone())
+    }
+
+    // A turn that was stopped before it could read them leaves them for the next one.
+    fn before_the_lead(&mut self, cancellation: &SessionCancellation) -> Vec<Line> {
+        let Self { active, line, .. } = self;
+        let Some(turn) = active
+            .iter()
+            .find(|turn| turn.owns(cancellation) && turn.cancellation.running())
+        else {
+            return Vec::new();
+        };
+        let mut taken: Vec<Line> = Vec::new();
+        let mut rides_with_heard = false;
+        for entry in std::mem::take(line) {
+            if entry.scope == JoinScope::WithPost {
+                match taken.last_mut().filter(|_| rides_with_heard) {
+                    Some(post) => post.entry.message.absorb(entry.message),
+                    None => line.push_back(entry),
+                }
+                continue;
+            }
+            let before = turn.overhears(&entry) && entry.admitted_at <= turn.admitted_at;
+            let by = turn.introduction(&entry).filter(|_| before);
+            rides_with_heard = by.is_some();
+            match by {
+                Some(by) => taken.push(Line { entry, by }),
+                None => line.push_back(entry),
+            }
+        }
+        taken
     }
 
     // It waits for a place from when it's due, or from when the chat's last turn ended.
@@ -288,55 +417,6 @@ impl SessionGate {
         let mut floor = self.in_flight.lock();
         self.start_ready(&mut floor, (key, now), (None, None), resolve, withheld)
     }
-
-    // A turn that was stopped before it could read them leaves them for the next one.
-    pub(super) fn take_untagged(
-        &self,
-        key: &AdmissionKey,
-        cancellation: &SessionCancellation,
-    ) -> Untagged<FollowUp> {
-        let mut taken = Untagged::default();
-        let mut floor = self.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = floor.holders.get_mut(key) else {
-            return taken;
-        };
-        let Some((conversation, led_at)) = mailbox
-            .turn(cancellation)
-            .filter(|turn| turn.hears_untagged() && turn.cancellation.running())
-            .map(|turn| (turn.native_conversation.clone(), turn.admitted_at))
-        else {
-            return taken;
-        };
-        for entry in mailbox.withdraw(|_, entry| {
-            entry.untagged() && same_conversation(&entry.message.conversation, &conversation)
-        }) {
-            let side = if entry.admitted_at <= led_at {
-                &mut taken.before
-            } else {
-                &mut taken.after
-            };
-            if entry.scope != JoinScope::WithPost {
-                side.push(entry);
-            } else if let Some(line) = side.last_mut() {
-                line.message.absorb(entry.message);
-            }
-        }
-        taken
-    }
-}
-
-pub(super) struct Untagged<T> {
-    pub(super) before: Vec<T>,
-    pub(super) after: Vec<T>,
-}
-
-impl<T> Default for Untagged<T> {
-    fn default() -> Self {
-        Self {
-            before: Vec::new(),
-            after: Vec::new(),
-        }
-    }
 }
 
 pub(super) struct RoomText {
@@ -354,73 +434,115 @@ pub(super) struct Listening {
     pub(super) broker: ResolvedBroker,
     pub(super) route: BoundRoute,
     pub(super) follow: Option<Arc<FollowTable>>,
-    pub(super) room: bool,
+    pub(super) gate: SessionGate,
+    pub(super) key: AdmissionKey,
     pub(super) cancellation: SessionCancellation,
-    pub(super) speakers: Mutex<BTreeMap<Subject, Option<SessionParticipant>>>,
 }
 
 impl Listening {
-    pub(super) async fn hear_all(
+    pub(super) fn introduce(&self, who: &Subject, by: Introduction) {
+        if let Some(Holder::Session(mailbox)) =
+            self.gate.in_flight.lock().holders.get_mut(&self.key)
+            && let Some(turn) = mailbox.turn(&self.cancellation)
+            && let Some(known) = &mut turn.introductions
+        {
+            known.insert(who.clone(), by);
+        }
+    }
+
+    pub(super) async fn drain(&self, mode: DrainMode) -> Taken {
+        self.introduced(Lines::WithTheStep, |mailbox| {
+            mailbox.take(&self.cancellation, mode)
+        })
+        .await
+        .unwrap_or(Taken::Sealed(Seal::Stopped))
+    }
+
+    pub(super) async fn before_the_lead(
         &self,
-        lines: Untagged<FollowUp>,
         message: &InboundMessage,
         receipts: &mut Dispositions,
-    ) -> Untagged<Heard> {
-        let mut heard = Untagged::default();
-        for (lines, heard) in [
-            (lines.before, &mut heard.before),
-            (lines.after, &mut heard.after),
-        ] {
-            for line in lines {
-                if let Some((text, mut own)) = self.hear(line, &message.tracking).await {
-                    for span in &own.spans {
-                        dekopon_telemetry::link_span(&tracing::Span::current(), span);
-                    }
-                    receipts.absorb(&mut own);
-                    heard.push(text);
+    ) -> Vec<Heard> {
+        let lines = self
+            .introduced(Lines::BeforeTheLead, |mailbox| {
+                mailbox.before_the_lead(&self.cancellation)
+            })
+            .await
+            .unwrap_or_default();
+        let mut heard = Vec::new();
+        for line in lines {
+            if let Some((text, mut own)) = self.hear(line, &message.tracking) {
+                for span in &own.spans {
+                    dekopon_telemetry::link_span(&tracing::Span::current(), span);
                 }
+                receipts.absorb(&mut own);
+                heard.push(text);
             }
         }
         heard
     }
 
-    pub(super) async fn hear(
-        &self,
-        line: FollowUp,
-        tracking: &Tracking,
-    ) -> Option<(Heard, Dispositions)> {
-        if !self.still_follows(&line) {
-            line.finish(MessageOutcome::FollowInactive);
+    // A line whose speaker the broker couldn't be asked about stays in the queue.
+    async fn introduced<T>(&self, lines: Lines, take: impl FnOnce(&mut Mailbox) -> T) -> Option<T> {
+        let mut unanswered = BTreeSet::new();
+        loop {
+            let line = {
+                let mut floor = self.gate.in_flight.lock();
+                let Some(Holder::Session(mailbox)) = floor.holders.get_mut(&self.key) else {
+                    return None;
+                };
+                match mailbox.unintroduced(&self.cancellation, lines, &unanswered) {
+                    Some(line) => line,
+                    None => return Some(take(mailbox)),
+                }
+            };
+            let found = tokio::select! {
+                found = self.look_up(&line) => found,
+                () = self.cancellation.cancelled() => None,
+            };
+            let who = line.subject.name();
+            match found {
+                Some(by) => self.introduce(who, by),
+                None => {
+                    unanswered.insert(who.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn hear(&self, line: Line, tracking: &Tracking) -> Option<(Heard, Dispositions)> {
+        let Line { entry, by } = line;
+        if !self.still_follows(&entry) {
+            entry.finish(MessageOutcome::FollowInactive);
             return None;
         }
         let FollowUp {
             message, receipts, ..
-        } = line;
+        } = entry;
         let mut text = companion(Overheard(&message))?;
-        let room = if self.room {
-            let (words, with_preview) = match self.speaker(&message).await {
-                Some(speaker) => {
-                    let authored = message.slack_authored().unwrap_or(&message.text);
-                    let with_preview = message
-                        .slack_room_text
-                        .as_ref()
-                        .is_some_and(|room| room.preview_visible(&text));
-                    let words = beside_its_files(&message, authored);
-                    (attributed_prompt(Some(&speaker), &words), with_preview)
-                }
-                None => {
-                    slack_history::UNREGISTERED_ROOM_MESSAGE.clone_into(&mut text);
-                    (text.clone(), false)
-                }
-            };
-            message.message_id.native_id().map(|id| RoomText {
-                id: id.to_owned(),
-                text: words,
-                with_preview,
-            })
-        } else {
-            None
+        let kept = match by {
+            Introduction::NotNeeded => None,
+            Introduction::Registered(speaker) => {
+                let authored = message.slack_authored().unwrap_or(&message.text);
+                let with_preview = message
+                    .slack_room_text
+                    .as_ref()
+                    .is_some_and(|room| room.preview_visible(&text));
+                let words = beside_its_files(&message, authored);
+                Some((attributed_prompt(Some(&speaker), &words), with_preview))
+            }
+            Introduction::Unregistered => {
+                slack_history::UNREGISTERED_ROOM_MESSAGE.clone_into(&mut text);
+                Some((text.clone(), false))
+            }
         };
+        let room = kept
+            .zip(message.message_id.native_id())
+            .map(|((text, with_preview), id)| RoomText {
+                id: id.to_owned(),
+                text,
+                with_preview,
+            });
         tracking.absorb(message.tracking);
         Some((Heard { text, room }, receipts))
     }
@@ -437,33 +559,22 @@ impl Listening {
             })
     }
 
-    // A room's history names its people, and an unknown one's words never reach the model there.
-    async fn speaker(&self, line: &InboundMessage) -> Option<SessionParticipant> {
-        let who = line.subject.name();
-        let known = self.speakers.lock().get(who).cloned();
-        if let Some(known) = known {
-            return known;
-        }
-        let found = tokio::select! {
-            found = self.look_up(line) => found,
-            () = self.cancellation.cancelled() => return None,
-        };
-        self.speakers.lock().insert(who.clone(), found.clone());
-        found
-    }
-
-    async fn look_up(&self, line: &InboundMessage) -> Option<SessionParticipant> {
+    async fn look_up(&self, line: &InboundMessage) -> Option<Introduction> {
         match connect_through(&self.broker, &self.route, line).await {
-            Ok(leg) => leg.participant().cloned(),
+            Ok(leg) => Some(
+                leg.participant()
+                    .cloned()
+                    .map_or(Introduction::Unregistered, Introduction::Registered),
+            ),
             Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
                 SessionRefusal::AgentDenied { principal },
-            )))) => Some(SessionParticipant {
+            )))) => Some(Introduction::Registered(SessionParticipant {
                 principal,
                 github_login: None,
-            }),
+            })),
             Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
                 SessionRefusal::UnmappedSubject,
-            )))) => None,
+            )))) => Some(Introduction::Unregistered),
             Err(error) => {
                 dekopon_core::warn_event!(
                     event: "gateway_untagged_speaker_lookup_failed",
