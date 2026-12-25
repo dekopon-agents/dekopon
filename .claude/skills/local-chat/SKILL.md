@@ -17,6 +17,9 @@ Repeat `-c` to continue a conversation, or choose a fresh name to compare prompt
 earlier turns. Each message is a real, paid model turn. `dekopon-gatewayd chat --help` covers
 files, commands as they run, background results, stopping and exit codes.
 
+`chat` is always a direct message. For a channel, a thread, a group or a second person, use
+`dekopon-gatewayd fauxlack post` and `fauxlack read`; `dekopon-gatewayd fauxlack --help` starts there.
+
 Stderr names your message's trace on a line that begins `trace <id>`. Follow it with
 `grep -F -- '<id>' logs/gatewayd.log logs/brokerd.log`, even on failure. A daemon started
 without `--log-file` logs to its terminal instead. A local list refusal stops at the gateway.

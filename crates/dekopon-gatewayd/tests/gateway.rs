@@ -819,19 +819,13 @@ impl Indicators {
 
 #[derive(Default)]
 struct Timing {
-    #[cfg(feature = "fauxlack")]
     subscriptions: Option<subscriptions::Settings>,
-    #[cfg(feature = "fauxlack")]
     wakes: Option<Vec<Value>>,
-    #[cfg(feature = "fauxlack")]
     digest_api: Option<String>,
-    #[cfg(feature = "fauxlack")]
     fauxlack: Option<dekopon_gatewayd::fauxlack::Fauxlack>,
-    #[cfg(feature = "fauxlack")]
     fauxlack_servers: Vec<String>,
-    #[cfg(feature = "fauxlack")]
+    fauxlack_socket: Option<&'static str>,
     fauxlack_memory: bool,
-    #[cfg(feature = "fauxlack")]
     asset_grant: Option<dekopon_capability::AssetConstraints>,
     jobs: bool,
     only_person: bool,
@@ -931,8 +925,7 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
         broker_document["capabilities"]["cli-probe"]["capabilities"]["cli-probe.write"] = json!({});
         policies = policies.replace("cli-probe.upper", "cli-probe.write");
     }
-    #[cfg(feature = "fauxlack")]
-    if timing.fauxlack.is_some() {
+    if timing.fauxlack.is_some() || timing.fauxlack_socket.is_some() {
         fauxlack::configure_broker(
             &mut broker_document,
             &mut policies,
@@ -942,7 +935,6 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
             broker_document["capabilities"]["http-probe"]["constraints"]["asset"] = json!(grant);
         }
     }
-    #[cfg(feature = "fauxlack")]
     if timing.wakes.is_some() && timing.fauxlack.is_some() {
         digests::configure_broker(
             &mut broker_document,
@@ -968,10 +960,7 @@ permit(principal, action == Dekopon::Action::"http-probe.fetch", resource == Dek
 when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
 "#));
     }
-    #[cfg(feature = "fauxlack")]
     let wakes = timing.wakes.is_some() || timing.subscriptions.is_some();
-    #[cfg(not(feature = "fauxlack"))]
-    let wakes = false;
     configure_gateway_actions(
         &mut broker_document,
         &mut policies,
@@ -981,10 +970,8 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
     (broker_document, policies)
 }
 
-#[cfg_attr(not(feature = "fauxlack"), expect(unused_variables))]
 fn fixture_catalog(timing: &Timing) -> String {
     let catalog = catalog_text();
-    #[cfg(feature = "fauxlack")]
     if timing.subscriptions.is_some() {
         return subscriptions::with_route_agent(catalog);
     }
@@ -1078,20 +1065,20 @@ async fn boot_with(
             "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
         }}});
     }
-    #[cfg(feature = "fauxlack")]
-    if timing.fauxlack.is_some() {
+    if timing.fauxlack.is_some() || timing.fauxlack_socket.is_some() {
         fauxlack::configure_gateway(&mut config, &timing.fauxlack_servers);
+        if let Some(socket) = timing.fauxlack_socket {
+            pretend::configure_gateway(&directory.path().join(socket), &mut config);
+        }
         if timing.fauxlack_memory {
             for route in config["routes"].as_array_mut().unwrap() {
                 route["memory"] = json!({"mode":"persistent"});
             }
         }
     }
-    #[cfg(feature = "fauxlack")]
     if let Some(settings) = &timing.subscriptions {
         settings.configure_gateway(directory.path(), &mut config);
     }
-    #[cfg(feature = "fauxlack")]
     if let Some(rows) = &timing.wakes {
         configure_wakes(directory.path(), rows, &mut config);
         if timing.fauxlack.is_none() {
@@ -1114,7 +1101,6 @@ async fn boot_with(
         &serde_json::to_vec(&config).expect("gateway config serializes"),
     );
     let (stop_gateway, gateway_stopped) = oneshot::channel::<()>();
-    #[cfg(feature = "fauxlack")]
     let service = timing.fauxlack.clone();
     let mut gateway = tokio::spawn(async move {
         let shutdown = async move {
@@ -1124,7 +1110,6 @@ async fn boot_with(
             )]
             let _ = gateway_stopped.await;
         };
-        #[cfg(feature = "fauxlack")]
         if let Some(service) = service {
             return dekopon_gatewayd::run_fauxlack(gateway_path, shutdown, service, 32).await;
         }
@@ -1136,14 +1121,10 @@ async fn boot_with(
         )
         .await
     });
-    #[cfg(feature = "fauxlack")]
-    let in_process = timing.fauxlack.is_some();
-    #[cfg(not(feature = "fauxlack"))]
-    let in_process = false;
-    if !in_process {
-        wait_for_socket(&directory.path().join("dev.sock"), &mut gateway).await;
+    if timing.fauxlack.is_none() {
+        let socket = timing.fauxlack_socket.unwrap_or("dev.sock");
+        wait_for_socket(&directory.path().join(socket), &mut gateway).await;
     }
-    #[cfg(feature = "fauxlack")]
     if let Some(chat) = &timing.fauxlack {
         for server in &timing.fauxlack_servers {
             chat.server(server).attached("udekopon").await;
@@ -2444,18 +2425,18 @@ mod chat;
 #[path = "gateway/env_file.rs"]
 mod env_file;
 
-#[cfg(feature = "fauxlack")]
 #[path = "gateway/fauxlack.rs"]
 mod fauxlack;
+
+#[path = "gateway/pretend.rs"]
+mod pretend;
 
 #[path = "gateway/script_process.rs"]
 mod script_process;
 
-#[cfg(feature = "fauxlack")]
 #[path = "gateway/subscriptions.rs"]
 mod subscriptions;
 
-#[cfg(feature = "fauxlack")]
 fn configure_store(directory: &Path, config: &mut Value) {
     let state = directory.join("state");
     config["sessions"]["wakes"] = json!({});
@@ -2468,7 +2449,6 @@ fn configure_store(directory: &Path, config: &mut Value) {
     fs::create_dir_all(&state).unwrap();
 }
 
-#[cfg(feature = "fauxlack")]
 fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
     configure_store(directory, config);
     let state = directory.join("state");
@@ -2484,7 +2464,6 @@ fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
     }
 }
 
-#[cfg(feature = "fauxlack")]
 fn seed_wakes(path: &Path, rows: &[Value]) {
     let mut chats = std::collections::BTreeMap::<String, Vec<&Value>>::new();
     for row in rows {
@@ -2526,7 +2505,6 @@ fn seed_wakes(path: &Path, rows: &[Value]) {
     }
 }
 
-#[cfg(feature = "fauxlack")]
 fn stored_wakes(directory: &Path) -> Vec<Value> {
     let path = directory.join("state").join("state.sqlite");
     let connection = rusqlite::Connection::open(&path).expect("the stopped gateway's store opens");
@@ -2551,6 +2529,5 @@ fn stored_wakes(directory: &Path) -> Vec<Value> {
     rows
 }
 
-#[cfg(feature = "fauxlack")]
 #[path = "gateway/digests.rs"]
 mod digests;

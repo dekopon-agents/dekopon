@@ -1561,7 +1561,6 @@ dependencies = [
  "dekopon-concurrency",
  "dekopon-config",
  "dekopon-core",
- "dekopon-gatewayd",
  "dekopon-http-host",
  "dekopon-model",
  "dekopon-model-auth",

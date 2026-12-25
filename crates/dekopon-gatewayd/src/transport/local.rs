@@ -46,9 +46,9 @@ use crate::{
     },
 };
 
-mod connection;
+pub(crate) mod connection;
 mod place;
-mod upload;
+pub(crate) mod upload;
 pub(crate) mod wire;
 
 pub(crate) use place::{Owed, Place};
@@ -57,7 +57,7 @@ const INBOUND_BUFFER: usize = 64;
 const OUTBOUND_BUFFER: usize = 16;
 const CALL_LINES: usize = 256;
 const OPEN_TURNS: usize = 256;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPING_RENEWAL: Duration = Duration::from_secs(8);
 const TRUNCATION_MARKER: char = '…';
 
@@ -965,7 +965,7 @@ impl CancelButton for LocalDriver {
     }
 }
 
-fn ending(end: TurnEnd) -> (Outcome, Option<&'static str>) {
+pub(crate) fn ending(end: TurnEnd) -> (Outcome, Option<&'static str>) {
     let outcome = match end.outcome {
         MessageOutcome::Answered => Outcome::Answered,
         MessageOutcome::Steered => Outcome::Steered,
@@ -1018,7 +1018,7 @@ fn shown_text(text: &StreamedText) -> String {
     shown
 }
 
-fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), TransportError> {
+pub(crate) fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), TransportError> {
     let uid = rustix::process::geteuid().as_raw();
     let parent = path
         .parent()
@@ -1087,7 +1087,7 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), TransportError> {
     ))
 }
 
-struct SocketGuard {
+pub(crate) struct SocketGuard {
     path: PathBuf,
     device: u64,
     inode: u64,

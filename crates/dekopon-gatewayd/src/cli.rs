@@ -59,9 +59,21 @@ pub enum Command {
     ///
     /// The message takes the same path as one from a chat service: the same person, route and
     /// limits, and a real model turn that costs what such a turn costs. The gateway needs a `local`
-    /// transport that lists the person and a route for it.
+    /// transport that lists the person and a route for it. This is always a direct message; to try a
+    /// channel, a thread or a group, use `dekopon-gatewayd fauxlack`.
     #[command(after_help = CHAT_HELP)]
     Chat(ChatArgs),
+    /// Post into the pretend chat of a running gateway, as anyone in it, or print what it holds.
+    ///
+    /// The pretend chat has people, channels, threads, groups and direct messages, all declared
+    /// under the key `fauxlack` in the gateway's settings. A post takes the same path as one from a
+    /// chat service: the person's own permissions, routes and limits, and a real model turn that
+    /// costs what such a turn costs. Reading costs nothing.
+    #[command(after_help = FAUXLACK_HELP)]
+    Fauxlack {
+        #[command(subcommand)]
+        command: FauxlackCommand,
+    },
     /// Print the versioned gateway control OpenAPI contract
     ControlOpenapi,
     /// Print the built-in toolOutput strategies and their parameters as YAML.
@@ -158,6 +170,99 @@ until every declared byte has arrived. {"subject":...,"conversation":...,"stop":
 and is answered by {"cancel":{"acked":true}}. "listen":true, with a message or alone, hears late
 results for as long as stdin stays open, and {"listen":{"ended":true}} says nothing more is owed.
 "subject" may be left out wherever --as may."#;
+
+const FAUXLACK_HELP: &str = r#"Example, for a gateway on the settings that examples/native-readonly/render.py writes:
+  dekopon-gatewayd fauxlack post --from alice --in team '@dekopon shout hello'
+
+`post` prints the id of the message and of its thread, then each command the agent runs, its answer,
+and the trace id. To have a second person write into that thread, name the thread:
+  dekopon-gatewayd fauxlack post --from bob --in team --thread m1766620800001 '@dekopon and shout bye'
+  dekopon-gatewayd fauxlack read --in team --thread m1766620800001
+
+Leave out --from or --in to be told, at no cost, which people and places there are. In a channel, a
+thread or a group an agent answers only a text that mentions it, the second one of the same person
+too. In a direct message it answers every text.
+
+Anyone who runs as the gateway's user can write as any person in the pretend chat, with whatever the
+broker's policy grants that person."#;
+
+const FAUXLACK_POST_HELP: &str = r#"The answer goes to stdout. The ids, the commands, the trace id and every other word go to stderr;
+search the gateway and broker logs for the trace id.
+
+Ctrl-C ends this person's running turn and background jobs in that place. The command waits a few
+seconds for the turn to end and exits 4. A second Ctrl-C exits at once. A command that is killed stops
+nothing. A post into a place where a turn is running may join that turn, and then its answer goes to
+the command that started it.
+
+A background job, a reminder or a watch can answer after this command has ended. `fauxlack read`
+shows that answer.
+
+Exit codes:
+  0  answered, joined a running turn, or posted where no agent was asked
+  1  the turn failed, the gateway went away, or a returned file was not saved
+  2  refused, malformed, or the gateway is stopping or not there
+  3  the gateway is full, or running turns hold all the files it keeps
+  4  stopped
+  5  timed out"#;
+
+const FAUXLACK_READ_HELP: &str = r#"Each message is printed with its id and author, and a thread's answers stand indented under the message
+that began it. A channel is printed with all its threads. The gateway keeps the newest 512 messages of
+a server, with at most 32 MiB of files, and whatever a running turn still needs. It loses them all when
+it stops, though the agent may still remember a direct message or a group."#;
+
+/// Operations on the pretend chat.
+#[derive(Debug, Subcommand)]
+pub enum FauxlackCommand {
+    /// Post one message and print what the agent does and answers.
+    #[command(after_help = FAUXLACK_POST_HELP)]
+    Post(FauxlackPostArgs),
+    /// Print a channel, thread, group or direct message as it stands.
+    #[command(after_help = FAUXLACK_READ_HELP)]
+    Read(FauxlackReadArgs),
+}
+
+/// Where in the pretend chat, and on which gateway.
+#[derive(Debug, Args)]
+pub struct FauxlackPlace {
+    /// Channel, group or direct message, by id or channel name; left out, the refusal lists them.
+    #[arg(long = "in", value_name = "PLACE")]
+    pub place: Option<String>,
+    /// Thread of that channel, by the id of any message in it.
+    #[arg(long, value_name = "ID")]
+    pub thread: Option<String>,
+    /// Server the place is on; needed only when the settings declare several.
+    #[arg(long, value_name = "ID")]
+    pub server: Option<String>,
+    /// Save the files that come with the messages in this directory, creating it if needed.
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+    /// Socket of the pretend chat; without it, the one gateway this user runs on this machine.
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+}
+
+/// Options for one message in the pretend chat.
+#[derive(Debug, Args)]
+pub struct FauxlackPostArgs {
+    /// Person who writes, by id or name; left out, the refusal lists them.
+    #[arg(long, value_name = "PERSON")]
+    pub from: Option<String>,
+    #[command(flatten)]
+    pub place: FauxlackPlace,
+    /// Attach a file; repeat for more.
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<PathBuf>,
+    /// What to say; `-`, or nothing at all when there is no --file, reads it from stdin.
+    #[arg(value_name = "MESSAGE")]
+    pub message: Option<String>,
+}
+
+/// Options for printing a place in the pretend chat.
+#[derive(Debug, Args)]
+pub struct FauxlackReadArgs {
+    #[command(flatten)]
+    pub place: FauxlackPlace,
+}
 
 /// Options for one message to a running gateway.
 #[expect(
