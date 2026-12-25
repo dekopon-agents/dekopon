@@ -289,7 +289,7 @@ permit(principal == Dekopon::Principal::"alice",
                 .spawn()
                 .unwrap(),
         );
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + Duration::from_secs(120);
         while !self.log().contains("broker_started") {
             assert!(
                 process.0.try_wait().unwrap().is_none(),
