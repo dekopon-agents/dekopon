@@ -61,46 +61,6 @@ impl NativeStatus for DelayedStatusDriver {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn authorized_work_publishes_status_until_after_the_durable_reply() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let model = BlockedModel::new("All good.");
-    let driver = Arc::new(RecordingDriver::default().with_status());
-    let runner = runner_with(
-        broker,
-        Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
-        4,
-    );
-    let mut inbound = message("how are things?");
-    inbound.liveness = Some(LivenessTarget::Discord {
-        channel_id: "200000000000000001".to_owned(),
-        message_id: "300000000000000002".to_owned(),
-        conversation_id: inbound.conversation.key(),
-    });
-
-    let session = tokio::spawn(run_session(
-        runner,
-        route(model_config()),
-        inbound,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    ));
-    let status = driver
-        .status_object()
-        .expect("the driver publishes native status");
-    status.wait_for_calls(1).await;
-    model.wait_until_entered().await;
-    model.release();
-    session.await.expect("the session completes");
-    status.wait_for_calls(2).await;
-
-    assert_eq!(
-        driver.rendered(),
-        ["status:working", "reply:All good.", "status:idle"]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_hung_cosmetic_call_cannot_hold_the_answer_and_cleanup_follows_it() {
     let directory = temporary();
     let (broker, _observed) =

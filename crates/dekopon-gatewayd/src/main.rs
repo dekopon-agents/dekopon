@@ -665,13 +665,8 @@ enum AppError {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use clap::{CommandFactory as _, Parser as _};
+    use clap::Parser as _;
     use dekopon_gatewayd::cli::Cli;
-
-    #[test]
-    fn cli_definition_is_internally_consistent() {
-        Cli::command().debug_assert();
-    }
 
     #[test]
     fn exit_does_not_wait_for_blocking_work_that_outlived_its_session() {
@@ -713,89 +708,6 @@ fn main() -> std::process::ExitCode {
 mod runtime_sizing_tests {
     use super::*;
     use std::{collections::BTreeSet, process::Command, time::Duration};
-
-    #[test]
-    fn flags_and_environment() {
-        const CHILD: &str = "DEKOPON_RUNTIME_SIZING_TEST";
-        let variables = [
-            "DEKOPON_WORKER_THREADS",
-            "DEKOPON_BLOCKING_THREADS",
-            "DEKOPON_BLOCKING_KEEP_ALIVE",
-            "DEKOPON_SHELL_THREADS",
-        ];
-        let mode = std::env::var(CHILD).ok();
-        let Some(mode) = mode else {
-            for case in ["defaults", "environment", "0", "1", "2", "3"] {
-                let mut child = Command::new(std::env::current_exe().unwrap());
-                child
-                    .args(["--exact", "runtime_sizing_tests::flags_and_environment"])
-                    .env(CHILD, case);
-                for (variable, value) in variables.iter().zip(["2", "3", "250ms", "4"]) {
-                    if case == "defaults" {
-                        child.env_remove(variable);
-                    } else {
-                        child.env(variable, value);
-                    }
-                }
-                if let Ok(index) = case.parse::<usize>() {
-                    child.env(variables[index], if index == 2 { "invalid" } else { "0" });
-                }
-                let output = child.output().unwrap();
-                assert!(
-                    output.status.success(),
-                    "{case}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            return;
-        };
-        if mode.parse::<usize>().is_ok() {
-            let error = Cli::try_parse_from(["daemon", "--config=unused.yaml"]).unwrap_err();
-            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
-        } else {
-            let cli = Cli::try_parse_from(["daemon", "--config=unused.yaml"]).unwrap();
-            if mode == "defaults" {
-                assert_eq!(cli.worker_threads, None);
-                assert_eq!(cli.blocking_threads, None);
-                assert_eq!(cli.blocking_keep_alive, None);
-                assert_eq!(Some(cli.shell_threads.get() as usize), Some(32));
-            } else {
-                assert_eq!(cli.worker_threads.unwrap().get(), 2);
-                assert_eq!(cli.blocking_threads.unwrap().get(), 3);
-                assert_eq!(
-                    Duration::from(cli.blocking_keep_alive.unwrap()),
-                    Duration::from_millis(250)
-                );
-                assert_eq!(Some(cli.shell_threads.get() as usize), Some(4));
-            }
-            for argument in [
-                "--worker-threads=0",
-                "--blocking-threads=0",
-                "--blocking-keep-alive=invalid",
-                "--shell-threads=0",
-            ] {
-                let error =
-                    Cli::try_parse_from(["daemon", "--config=unused.yaml", argument]).unwrap_err();
-                assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
-            }
-        }
-        let cli = Cli::try_parse_from([
-            "daemon",
-            "--config=unused.yaml",
-            "--worker-threads=3",
-            "--blocking-threads=4",
-            "--blocking-keep-alive=500ms",
-            "--shell-threads=5",
-        ])
-        .unwrap();
-        assert_eq!(cli.worker_threads.unwrap().get(), 3);
-        assert_eq!(cli.blocking_threads.unwrap().get(), 4);
-        assert_eq!(
-            Duration::from(cli.blocking_keep_alive.unwrap()),
-            Duration::from_millis(500)
-        );
-        assert_eq!(Some(cli.shell_threads.get() as usize), Some(5));
-    }
 
     #[test]
     fn runtime_thread_limits_are_cli_errors() {

@@ -47,40 +47,16 @@ async fn a_complete_configuration_resolves_with_documented_defaults() {
     ));
 }
 
-async fn route_without_limits() -> crate::routes::BoundRoute {
+#[tokio::test]
+async fn a_route_without_limits_binds_the_documented_ones() {
     let directory = temporary();
     let config = resolved(directory.path(), &document(directory.path())).await;
     let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
-    table.routes()[0].clone()
-}
-
-#[tokio::test]
-async fn a_route_without_limits_allows_one_hundred_steps() {
-    assert_eq!(route_without_limits().await.limits.max_steps, 100);
-}
-
-#[tokio::test]
-async fn a_route_without_limits_allows_two_hundred_fifty_six_capability_calls() {
-    assert_eq!(
-        route_without_limits().await.limits.max_capability_calls,
-        256
-    );
-}
-
-#[tokio::test]
-async fn a_route_without_limits_allows_five_and_a_half_minutes_per_script() {
-    assert_eq!(
-        route_without_limits().await.script_timeout,
-        Duration::from_secs(330)
-    );
-}
-
-#[tokio::test]
-async fn a_route_without_limits_allows_thirty_minutes_per_turn() {
-    assert_eq!(
-        route_without_limits().await.max_duration,
-        Some(Duration::from_secs(1800))
-    );
+    let route = &table.routes()[0];
+    assert_eq!(route.limits.max_steps, 100);
+    assert_eq!(route.limits.max_capability_calls, 256);
+    assert_eq!(route.script_timeout, Duration::from_secs(330));
+    assert_eq!(route.max_duration, Some(Duration::from_secs(1800)));
 }
 
 #[tokio::test]

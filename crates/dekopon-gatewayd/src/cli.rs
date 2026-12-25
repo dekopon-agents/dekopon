@@ -476,6 +476,31 @@ mod tests {
     }
 
     #[test]
+    fn runtime_sizing_flags_parse_and_shell_threads_default_to_32() {
+        let cli = Cli::try_parse_from([
+            "dekopon-gatewayd",
+            "--config=unused.yaml",
+            "--worker-threads=3",
+            "--blocking-threads=4",
+            "--blocking-keep-alive=500ms",
+            "--shell-threads=5",
+        ])
+        .unwrap();
+        assert_eq!(cli.worker_threads.unwrap().get(), 3);
+        assert_eq!(cli.blocking_threads.unwrap().get(), 4);
+        assert_eq!(cli.blocking_keep_alive.unwrap().as_millis(), 500);
+        assert_eq!(cli.shell_threads.get(), 5);
+
+        // The parsed default would read DEKOPON_SHELL_THREADS from whoever runs the tests.
+        let command = Cli::command();
+        let shell_threads = command
+            .get_arguments()
+            .find(|argument| argument.get_id() == "shell_threads")
+            .unwrap();
+        assert_eq!(shell_threads.get_default_values(), ["32"]);
+    }
+
+    #[test]
     fn parses_chatgpt_auth_commands() {
         let cli = Cli::try_parse_from([
             "dekopon-gatewayd",

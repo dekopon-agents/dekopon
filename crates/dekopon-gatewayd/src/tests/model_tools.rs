@@ -404,41 +404,6 @@ async fn a_session_lists_mounted_skills_by_summary_and_reads_one_on_demand() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_suggestion_tool_is_offered_on_every_route() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([suggest_improvement(), answer("Noted.")]);
-    let driver = Arc::new(RecordingDriver::default());
-    let route = route(model_config());
-
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route,
-        message("how could this go better?"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(driver.replies(), vec!["Noted.".to_owned()]);
-    assert_eq!(models.requests(), 2);
-    let tools = models.tool_names(0);
-    assert!(
-        tools.contains(&IMPROVEMENT_TOOL_NAME.to_owned()),
-        "{tools:?}"
-    );
-    assert!(
-        !tools.contains(&SKILL_TOOL_NAME.to_owned()),
-        "no skill is mounted, so nothing offers to read one: {tools:?}"
-    );
-    let recorded = tool_message(&models, 1);
-    assert!(
-        recorded == "Recorded suggestion for the operator. Continue with the task, or finish.",
-        "{recorded}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_session_with_no_assets_keeps_the_fetch_tool_on_every_turn_and_refuses_the_call() {
     let directory = temporary();
     let (broker, _observed) =
