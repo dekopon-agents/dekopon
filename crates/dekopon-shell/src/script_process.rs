@@ -579,6 +579,7 @@ impl<'env> Host<'env> {
                     output.push_preview(id, result);
                 }
             }
+            Printed::ShowPreviews => output.show_previews(),
             Printed::Reserve(bytes) => output.fit_job_metadata(bytes),
             Printed::Stopped(calls) => output.keep_stopped(calls),
         }

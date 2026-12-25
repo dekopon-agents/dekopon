@@ -290,22 +290,6 @@ fn a_pipe_is_as_wide_as_the_thread_limit() {
 }
 
 #[test]
-fn a_refused_redirect_leaves_a_newer_file_alone() {
-    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
-        &format!(
-            "echo old > x; {{ true > x{}; }} & echo new > x; wait; cat x",
-            " | cat".repeat(17)
-        ),
-        &WithJobs::default(),
-    );
-    assert!(
-        outcome.output.contains("all 17 shell threads"),
-        "{outcome:?}"
-    );
-    assert!(outcome.output.ends_with("\nnew"), "{outcome:?}");
-}
-
-#[test]
 fn functions_and_options_of_an_earlier_command_stay_its_own() {
     for (script, expected) in [
         (

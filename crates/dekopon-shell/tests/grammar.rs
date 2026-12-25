@@ -533,6 +533,18 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ("an_assignment_only_redirect_truncates_its_buffer", &[
         prints("printf old > buf; x=value > buf; cat buf", ""),
     ]),
+    ("text_commands_print_what_they_select", &[
+        prints("grep -i X <<EOF\nxxxxxxxx\nabc\nEOF", "xxxxxxxx"),
+        prints("echo -ne '12345678\\nabcdefgh\\n' | tail -n 1", "abcdefgh"),
+        prints("echo İ | sed s/i/y/i", "İ"),
+        prints("echo -ne 'abc\\nabc\\nabc\\nmatch\\n' | grep -B2 match", "abc\nabc\nmatch"),
+        prints("echo a | cat; echo b | cat", "a\nb"),
+        prints("big=old; echo \"$(big=x other=new; echo ok)\"", "ok"),
+    ]),
+    ("a_strip_or_replace_can_take_its_pattern_from_its_own_source", &[
+        prints("a=(xx); echo \"[${a[*]#${a[*]}}][${a[*]%${a[*]}}]\"", "[][]"),
+        prints("a=(xx); echo \"[${a[*]/${a[*]}/y}][${a[*]//${a[*]}/y}]\"", "[y][y]"),
+    ]),
     ("named_buffers_append_exact_bytes_and_start_over_on_replacement", &[
         prints("printf a > buf; printf b >> buf; cat buf", "ab"),
         prints("echo a > buf; printf b >> buf; cat buf | wc -c", "3"),
@@ -1246,6 +1258,20 @@ fn grep_quiet_context_and_head_bytes_change_pipeline_effects() {
         assert_eq!(code(script), 2, "{script}");
     }
     assert_eq!(code("set -o pipefail; printf a | grep -q z"), 1);
+}
+
+#[test]
+fn a_mebibyte_through_two_pipes_is_counted_whole() {
+    let script = format!("printf '{}' | cat | wc -c", "x".repeat(1024 * 1024));
+    assert_eq!(output(&script), "1048576");
+}
+
+#[test]
+fn a_loop_of_reads_from_floods_keeps_each_first_line() {
+    let flood = "x".repeat(128 * 1024);
+    let script =
+        format!("for i in 1 2 3 4 5 6 7 8 9 10; do printf 'a\\n{flood}' | read x; done; echo $x");
+    assert_eq!(output(&script), "a");
 }
 
 #[test]
@@ -4276,6 +4302,34 @@ fn wait_preserves_line_endings_and_the_scripts_remaining_room() {
     );
     assert!(outcome.whole.is_none());
     assert!(outcome.output.ends_with(&format!("{:0986}", 0)));
+}
+
+#[test]
+fn waiting_for_more_jobs_than_a_script_previews_loses_none_of_their_results() {
+    let shell =
+        Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default());
+    let batch = "i=0; while [ $i -lt 256 ]; do i=$((i+1)); echo said $i & wait; done";
+    let said = (1..=256)
+        .map(|job| format!("[{job}]\nsaid {job}\n"))
+        .collect::<String>();
+    // With the 257 lines of job numbers, this is all the output a script may show.
+    let fills = format!("echo -n {} & wait", "x".repeat(38_566));
+    let cut = "[257]\nWarning: truncated output";
+    for (then, shown, last) in [
+        ("echo last & wait", "[257]\nlast", "last"),
+        (&fills, cut, "[see jobs --result 257]"),
+        (
+            &format!("{fills}; echo last & wait"),
+            cut,
+            "[see jobs --result 258]",
+        ),
+    ] {
+        let output = shell
+            .run(&format!("{batch}; {then}"), &WithJobs::default())
+            .output;
+        assert!(output.contains(&format!("{said}{shown}")), "{output}");
+        assert!(output.ends_with(last), "{output}");
+    }
 }
 
 #[test]

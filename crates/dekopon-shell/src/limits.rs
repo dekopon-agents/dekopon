@@ -175,6 +175,7 @@ pub struct OutputBuffer {
     pending_truncated: bool,
     whole: Option<Arc<Mutex<Capture>>>,
     copy: Spill,
+    previewed: usize,
     child: Option<ChildOutput>,
     gateway: Option<Arc<Control>>,
 }
@@ -185,6 +186,7 @@ pub(crate) enum Printed {
     Bytes(#[serde(with = "crate::script_process::bytes")] Vec<u8>),
     Omitted(Counts),
     Preview(JobId),
+    ShowPreviews,
     Reserve(usize),
     Stopped(String),
 }
@@ -586,6 +588,7 @@ impl OutputBuffer {
             pending_truncated: false,
             whole: None,
             copy: Spill::Held,
+            previewed: 0,
             child: None,
             gateway: None,
         }
@@ -666,17 +669,25 @@ impl OutputBuffer {
         id: JobId,
         result: &Arc<crate::JobResult>,
     ) -> Option<usize> {
-        let capture = self.whole.as_ref()?.lock();
-        // Each preview keeps its job's result in the gateway until the script ends.
-        if capture.bound.is_some()
-            || capture.previews.len() == crate::FINISHED_JOBS
-            || result.output.receipt.bytes == 0
-        {
+        if self.whole.as_ref()?.lock().bound.is_some() || result.output.receipt.bytes == 0 {
             return None;
         }
-        drop(capture);
+        // Each preview keeps its job's result in the gateway until the script ends.
+        if self.previewed == crate::FINISHED_JOBS {
+            self.show_previews();
+            return None;
+        }
+        self.previewed += 1;
         self.push_preview(id, Arc::clone(result));
         Some(result.output.retained_bytes())
+    }
+
+    // A result printed whole is fitted to the room left, which counts only what is already shown.
+    pub(crate) fn show_previews(&mut self) {
+        self.relay(|| Printed::ShowPreviews);
+        if let Some(whole) = &self.whole {
+            whole.lock().expand_previews();
+        }
     }
 
     pub(crate) fn push_preview(&mut self, id: JobId, result: Arc<crate::JobResult>) {
@@ -1596,10 +1607,14 @@ mod tests {
         for id in ids.by_ref().take(crate::FINISHED_JOBS) {
             assert!(buffer.reserve_preview(id, &result).is_some());
         }
-        assert_eq!(buffer.reserve_preview(ids.next().unwrap(), &result), None);
         assert_eq!(
             std::sync::Arc::strong_count(&result),
             1 + crate::FINISHED_JOBS
         );
+        for id in ids.take(2) {
+            assert_eq!(buffer.reserve_preview(id, &result), None);
+            assert_eq!(std::sync::Arc::strong_count(&result), 1);
+        }
+        assert_eq!(buffer.render(), ["said"; crate::FINISHED_JOBS].join("\n"));
     }
 }
