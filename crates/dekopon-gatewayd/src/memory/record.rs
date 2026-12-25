@@ -71,6 +71,15 @@ pub(crate) struct RoomMessage {
     pub author: dekopon_core::Subject,
     pub message_id: String,
     pub native_root: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<String>,
+}
+
+impl RoomMessage {
+    // The record holds the words of each of these, or an answer that read them.
+    pub(crate) fn posts(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.message_id).chain(&self.others)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -332,11 +332,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
                 Arc::default(),
             );
             let mut sessions = tokio::task::JoinSet::new();
-            gateway.dispatch(
-                &mut sessions,
-                &mut crate::follow::Debounce::default(),
-                inbound.clone(),
-            );
+            gateway.dispatch(&mut sessions, inbound.clone());
             assert_eq!(sessions.len(), 1);
             tokio::time::timeout(Duration::from_secs(10), async {
                 while let Some(result) = sessions.join_next().await {

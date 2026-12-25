@@ -321,13 +321,9 @@ impl Rig {
         run_session_serving(
             Arc::clone(&runner),
             bound,
-            inbound,
+            (inbound, Default::default()),
             Arc::new(RecordingDriver::default()),
-            (
-                self.generation.load().serving(Some(&self.calls)),
-                None,
-                None,
-            ),
+            self.generation.load().serving(Some(&self.calls)),
             |_, _| None,
         )
         .await;

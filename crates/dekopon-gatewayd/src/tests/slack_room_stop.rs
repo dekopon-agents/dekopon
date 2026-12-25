@@ -1189,24 +1189,25 @@ async fn a_public_threads_redelivered_stop_cannot_end_a_newer_invitation() {
                 let mut running =
                     Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
                 running.follow = Some(Arc::clone(&table));
+                let waiting = Arc::new(running);
                 let gateway = Gateway::serving(
-                    Arc::new(running),
+                    Arc::clone(&waiting),
                     generation,
                     Arc::default(),
                     Arc::default(),
                 );
-                let mut pending = crate::follow::Debounce::default();
                 let mut sessions = tokio::task::JoinSet::new();
                 let redelivered = next_message(&mut slack).await;
                 assert_eq!(redelivered.message_id, MessageId::Native(STOP.to_owned()));
-                gateway.dispatch(&mut sessions, &mut pending, redelivered);
+                gateway.dispatch(&mut sessions, redelivered);
                 assert_eq!(invitation(&table, &key), new, "{said:?}");
-                assert!(
-                    pending.deadline().is_none(),
+                assert_eq!(
+                    waiting.gate.untagged_for_test(),
+                    0,
                     "{said:?}: the old stop is not chatter for the new invitation"
                 );
                 let fresh = next_message(&mut slack).await;
-                gateway.dispatch(&mut sessions, &mut pending, fresh);
+                gateway.dispatch(&mut sessions, fresh);
                 assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
                 while let Some(saved) = sessions.join_next().await {
                     saved.unwrap();

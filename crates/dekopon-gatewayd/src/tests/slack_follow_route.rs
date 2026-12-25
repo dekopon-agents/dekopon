@@ -41,7 +41,7 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
                 team_id: TEAM.to_owned(),
                 channel_id: "c0123abc".to_owned(),
                 thread_ts: "1700000000.000001".to_owned(),
-                user_id: "u9xyz".to_owned(),
+                user_id: "u7third".to_owned(),
             });
         }
         let first = next_message(&mut transport).await;
@@ -61,6 +61,7 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         )
         .await;
         let models = ModelScript::new([decline_reply()]);
+        let driver = Arc::new(RecordingDriver::default());
         let mut running = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
         running.follow = Some(Arc::clone(&fixture.table));
         let running = Arc::new(running);
@@ -68,30 +69,30 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
             Arc::clone(&running),
             Arc::clone(&fixture.routes),
             Arc::default(),
-            Arc::default(),
+            Arc::new(BTreeMap::from([(
+                "scientist-slack".to_owned(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )])),
             Arc::default(),
         );
-        let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        gateway.dispatch(&mut sessions, &mut pending, first);
-        gateway.dispatch(&mut sessions, &mut pending, second.clone());
-        assert!(sessions.is_empty(), "follow text waits instead of steering");
-        let [batch] = pending
-            .due(tokio::time::Instant::now() + Duration::from_secs(31))
-            .try_into()
-            .unwrap();
-        assert_eq!(batch.subject, second.subject);
-        assert_eq!(batch.earlier, ["[message from u9xyz]\nfirst text"]);
-        assert_eq!(batch.text, "second text");
-        let driver = Arc::new(RecordingDriver::default());
-        let route = fixture.routes.route(&batch).unwrap().clone();
-        run_session(
-            running,
-            route,
-            batch,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
+        gateway.dispatch(&mut sessions, first);
+        gateway.dispatch(&mut sessions, second.clone());
+        while let Some(result) = sessions.join_next().await {
+            result.expect("the line is in the queue");
+        }
+        assert_eq!(
+            models.requests(),
+            0,
+            "follow text waits instead of steering"
+        );
+        gateway.start_untagged(
+            &mut sessions,
+            tokio::time::Instant::now() + Duration::from_secs(31),
+        );
+        while let Some(result) = sessions.join_next().await {
+            result.expect("the turn of both lines completes");
+        }
         assert!(driver.replies().is_empty());
         assert_eq!(models.requests(), 1);
         let prompt = models.prompt(0);
@@ -184,24 +185,27 @@ async fn a_slack_mention_takes_the_waiting_lines_whoever_sends_it() {
         let models = ModelScript::new([answer("The disk is full.")]);
         let driver = Arc::new(RecordingDriver::default());
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
-        let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
         for _ in 0..2 {
             let line = next_message(&mut transport).await;
-            gateway.dispatch(&mut sessions, &mut pending, line);
+            gateway.dispatch(&mut sessions, line);
         }
-        assert!(sessions.is_empty());
+        while let Some(result) = sessions.join_next().await {
+            result.expect("the line is in the queue");
+        }
+        assert_eq!(models.requests(), 0);
         let mention = next_message(&mut transport).await;
         let asker = mention.subject.clone();
-        gateway.dispatch(&mut sessions, &mut pending, mention);
+        gateway.dispatch(&mut sessions, mention);
         assert_eq!(sessions.len(), 1);
-        assert!(
-            pending.deadline().is_none(),
-            "no second turn waits, {mentioner}"
-        );
         while let Some(result) = sessions.join_next().await {
             result.expect("mention session completes");
         }
+        gateway.start_untagged(
+            &mut sessions,
+            tokio::time::Instant::now() + Duration::from_secs(31),
+        );
+        assert!(sessions.is_empty(), "no second turn waits, {mentioner}");
         assert_eq!(models.requests(), 1);
         assert_eq!(driver.replies(), ["The disk is full."]);
         let prompt = models.prompt(0);
@@ -284,11 +288,10 @@ async fn a_slack_mention_names_the_files_of_the_post_it_takes() {
         let models = ModelScript::new([answer("Let me look.")]);
         let driver = Arc::new(RecordingDriver::default());
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
-        let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
         for _ in 0..2 {
             let message = next_message(&mut transport).await;
-            gateway.dispatch(&mut sessions, &mut pending, message);
+            gateway.dispatch(&mut sessions, message);
         }
         while let Some(result) = sessions.join_next().await {
             result.expect("mention session completes");
@@ -302,6 +305,10 @@ async fn a_slack_mention_names_the_files_of_the_post_it_takes() {
             .collect();
         assert_eq!(users.len(), 2, "{users:?}");
         assert_eq!(users[0], format!("[message from u9xyz]\n{shown}"));
+        assert!(
+            !prompt.iter().any(|(_, text)| text.contains("chat-asset:")),
+            "{prompt:?}"
+        );
         assert!(users[1].contains("what does this show?"));
     }
 }
@@ -413,16 +420,9 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
         let models = ModelScript::new([answer("Edited.")]);
         let driver = Arc::new(RecordingDriver::default());
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
-        let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        gateway.dispatch(&mut sessions, &mut pending, owned);
-        if ticket {
-            assert!(sessions.is_empty(), "an Active ticket still debounces");
-            assert!(pending.deadline().is_some());
-            continue;
-        }
+        gateway.dispatch(&mut sessions, owned);
         assert_eq!(sessions.len(), 1);
-        assert!(pending.deadline().is_none());
         while let Some(result) = sessions.join_next().await {
             result.expect("owned continuation session completes");
         }
@@ -467,11 +467,9 @@ async fn a_slack_follow_dispatch_without_a_ticket_starts_only_an_inherited_conti
         };
         let driver = Arc::new(RecordingDriver::default());
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
-        let mut pending = crate::follow::Debounce::default();
         let mut sessions = tokio::task::JoinSet::new();
-        gateway.dispatch(&mut sessions, &mut pending, message);
+        gateway.dispatch(&mut sessions, message);
         assert_eq!(sessions.len(), usize::from(inherited));
-        assert!(pending.deadline().is_none());
         while let Some(result) = sessions.join_next().await {
             result.expect("inherited continuation session completes");
         }

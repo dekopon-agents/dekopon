@@ -559,7 +559,7 @@ mod tests {
         else {
             panic!("opening")
         };
-        let mut other = crate::tests::owned_slack_message("overheard", false);
+        let other = crate::tests::owned_slack_message("overheard", false);
         {
             let mut entries = gate.in_flight.lock();
             let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&key) else {
@@ -568,7 +568,7 @@ mod tests {
             mailbox
                 .ride(
                     Box::new(message("envelope")),
-                    crate::follow::Overheard(&mut other),
+                    crate::follow::Overheard(&other),
                     route,
                     None,
                 )
