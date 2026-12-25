@@ -2847,6 +2847,7 @@ mod unit_tests {
                 reply_to: Some("200".into()),
             },
             transport: "dev".into(),
+            conversation: dekopon_broker_protocol::ConversationKind::Channel,
             detail: ProgressDetail::Plain,
             liveness: Arc::new(ResolvedLiveness {
                 settings,

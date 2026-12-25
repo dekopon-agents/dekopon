@@ -2273,11 +2273,13 @@ async fn no_journal_write_precedes_delivery() {
     let held = hold_journal(runner.journal.as_ref().unwrap());
     let mut stopped = persistent_route(model_config(), window());
     stopped.max_duration = Some(Duration::from_millis(300));
+    let mut inbound = message("take too long");
+    inbound.conversation.kind = ConversationKind::Thread;
     let driver = Arc::new(RecordingDriver::default());
     let session = tokio::spawn(run_session(
         Arc::clone(&runner),
         stopped,
-        message("take too long"),
+        inbound,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     ));
     until("the wall-clock stop delivered", || {
@@ -3747,25 +3749,70 @@ async fn a_thread_reply_recalls_its_stopped_channel_root() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_wall_clock_stop_seals_the_turn_after_recording_what_the_model_saw() {
+async fn a_thread_reply_recalls_its_channel_root_that_ran_out_of_time() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
+    let mut route = persistent_route(model_config(), window());
+    route.conversation.kind = ConversationKindMatch::Any;
+    route.max_duration = Some(Duration::from_secs(30));
+    let driver = Arc::new(RecordingDriver::default());
+    let (model, session) = begin_parked_turn(
+        &mut runner,
+        route.clone(),
+        threaded(ConversationKind::Channel, ROOT, "summarize the report"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    finish_wall_clock_turn(&model, session).await;
+    let next = ModelScript::new([answer("carried on")]);
+    Arc::get_mut(&mut runner).unwrap().models =
+        Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+    run_session(
+        runner,
+        route,
+        threaded(ConversationKind::Thread, REPLY, "carry on"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(
+        driver.replies(),
+        [crate::session::CHAT_WALL_CLOCK_REPLY, "carried on"]
+    );
+    assert!(
+        next.prompt(0)
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("summarize the report")),
+        "{:?}",
+        next.prompt(0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_stop_seals_the_thread_after_recording_what_the_model_saw() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
     let mut route = persistent_route(model_config(), window());
     route.max_duration = Some(Duration::from_secs(30));
+    let mut inbound = message("summarize the report");
+    inbound.conversation.kind = ConversationKind::Thread;
+    let stem = ConversationKey::of(&route.agent, &route.transport, &inbound.conversation, None)
+        .journal_stem();
     let driver = Arc::new(RecordingDriver::default());
     let (model, session) = begin_parked_turn(
         &mut runner,
         route,
-        message("summarize the report"),
+        inbound,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
     finish_wall_clock_turn(&model, session).await;
     assert_eq!(driver.replies(), [crate::session::WALL_CLOCK_REPLY]);
     assert_eq!(runner.conversations.tracked(), 0);
-    let records = journal_records(&journal_path(journal.path(), &dev_stem()));
+    let records = journal_records(&journal_path(journal.path(), &stem));
     assert_eq!(records.len(), 1);
     let body = records[0].1.to_string();
     assert!(body.contains("summarize the report"));

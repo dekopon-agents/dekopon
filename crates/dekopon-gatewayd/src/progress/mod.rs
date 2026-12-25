@@ -1,16 +1,17 @@
 use std::time::Duration;
 
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
+use dekopon_broker_protocol::ConversationKind;
 use dekopon_model::error::{FailureClass, InferenceError, InferenceErrorKind, TransportFailure};
 use dekopon_model_auth::chatgpt::ChatGptError;
 
 use crate::transport::PostFate;
 
 use crate::session::{
-    EMPTY_ANSWER_REPLY, FAILURE_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY,
-    MODEL_CONTEXT_TOO_LONG_REPLY, MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY,
-    MODEL_OUT_OF_CREDIT_REPLY, MODEL_PROVIDER_REPLY, MODEL_RATE_LIMITED_REPLY, SESSION_TASK_REPLY,
-    WALL_CLOCK_REPLY,
+    CHAT_WALL_CLOCK_REPLY, EMPTY_ANSWER_REPLY, FAILURE_REPLY, MAX_STEPS_REPLY,
+    MODEL_AUTHENTICATION_REPLY, MODEL_CONTEXT_TOO_LONG_REPLY, MODEL_DEADLINE_REPLY,
+    MODEL_DECLINED_REPLY, MODEL_OUT_OF_CREDIT_REPLY, MODEL_PROVIDER_REPLY,
+    MODEL_RATE_LIMITED_REPLY, SESSION_TASK_REPLY, WALL_CLOCK_REPLY, seals,
 };
 
 mod adapter;
@@ -160,6 +161,7 @@ pub(crate) enum ModelReply {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StopCause {
     Cancelled(CancelSource),
+    SealedThread,
     Model(InferenceErrorKind, ModelReply),
     EmptyAnswer,
     MaxSteps,
@@ -167,6 +169,14 @@ pub(crate) enum StopCause {
 }
 
 impl StopCause {
+    pub(crate) const fn cancelled(by: CancelSource, kind: ConversationKind) -> Self {
+        if seals(by, kind) {
+            Self::SealedThread
+        } else {
+            Self::Cancelled(by)
+        }
+    }
+
     pub(crate) fn model(error: &InferenceError) -> Self {
         let kind = error.kind();
         if let Some(delay) = error.long_retry_after() {
@@ -219,7 +229,8 @@ impl StopCause {
             }
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
-            }) => WALL_CLOCK_REPLY,
+            }) => CHAT_WALL_CLOCK_REPLY,
+            Self::SealedThread => WALL_CLOCK_REPLY,
             Self::Model(_, ModelReply::Wait(delay)) => {
                 let minutes = delay.as_secs().saturating_add(30) / 60;
                 return format!(
@@ -238,7 +249,8 @@ impl StopCause {
 impl StopCause {
     pub(crate) fn notice(self) -> dekopon_agent::arrival::PreviousTurn {
         let reason = match self {
-            Self::Cancelled(CancelSource::Budget {
+            Self::SealedThread
+            | Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             }) => return dekopon_agent::arrival::PreviousTurn::TimedOut,
             Self::Cancelled(source) => cancel_reason(source).to_owned(),
