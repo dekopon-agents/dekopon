@@ -152,6 +152,7 @@ mod private_prompt;
 mod progress_delivery;
 mod prompt_cache_key;
 mod pull_request_links;
+mod quiet_stop;
 mod reload_admission;
 #[path = "tests/reload_evidence.rs"]
 mod reload_evidence;

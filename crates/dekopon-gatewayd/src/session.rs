@@ -51,6 +51,7 @@ use crate::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past,
         SealedConversation, Seed, Window,
     },
+    gateway::quiet::Activity,
     jobs::{JobContext, TurnQuestions},
     journal::{self, Journal},
     left_work::{TurnWork, WorkScope},
@@ -485,6 +486,7 @@ pub(crate) const MAX_REFUSALS: usize = 100;
 #[derive(Clone)]
 pub(crate) struct SessionGate {
     stranger_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
+    last_turn: Arc<Mutex<Option<tokio::time::Instant>>>,
     permits: Arc<Semaphore<Refuse>>,
     refusals: Arc<Semaphore<Refuse>>,
     in_flight: Arc<Mutex<Floor>>,
@@ -1074,6 +1076,25 @@ impl MessageOutcome {
         }
     }
 
+    const fn was_a_turn(self) -> bool {
+        match self {
+            Self::Answered
+            | Self::Declined
+            | Self::Refused
+            | Self::Failed
+            | Self::ReplyFailed
+            | Self::Cancelled => true,
+            Self::Sealed
+            | Self::Unauthorized
+            | Self::FollowInactive
+            | Self::Steered
+            | Self::Queued
+            | Self::Busy
+            | Self::RouteLost
+            | Self::Unrouted => false,
+        }
+    }
+
     const fn is_error(self) -> bool {
         match self {
             Self::Failed | Self::ReplyFailed => true,
@@ -1143,9 +1164,27 @@ impl SessionGate {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             stranger_reply: Arc::new(Mutex::new("session.stranger_reply", None)),
+            last_turn: Arc::new(Mutex::new("session.last_turn", None)),
             permits: Arc::new(Semaphore::refusing("session.permits", max_concurrent)),
             refusals: Arc::new(Semaphore::refusing("session.refusals", MAX_REFUSALS)),
             in_flight: Arc::new(Mutex::new("session.in_flight", Floor::default())),
+        }
+    }
+
+    pub(crate) fn activity(&self) -> Activity {
+        let running = self
+            .in_flight
+            .lock()
+            .holders
+            .values()
+            .map(|holder| match holder {
+                Holder::Session(mailbox) => mailbox.active.len(),
+                Holder::Probe => 0,
+            })
+            .sum();
+        Activity {
+            running,
+            last_ended: *self.last_turn.lock(),
         }
     }
 
@@ -2847,6 +2886,9 @@ async fn run_admitted(
     )
     .instrument(session_span)
     .await;
+    if outcome.was_a_turn() {
+        *runner.gate.last_turn.lock() = Some(tokio::time::Instant::now());
+    }
     if !outcome.is_answer() {
         questions.tell_unanswered();
     }

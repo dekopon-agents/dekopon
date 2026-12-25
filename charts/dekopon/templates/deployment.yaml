@@ -30,6 +30,8 @@ spec:
   # of one family eventually revoke it for both.
   replicas: 1
   revisionHistoryLimit: 2
+  # A stopping pod may take its whole grace, and Recreate counts that against the deadline.
+  progressDeadlineSeconds: {{ add (.Values.terminationGracePeriodSeconds | int64) 600 }}
   strategy:
     # Never RollingUpdate. A rollout that briefly runs two pods runs two holders of each rotating
     # credential, and the RWO volume cannot be attached twice either.
@@ -346,7 +348,7 @@ spec:
           image: {{ include "dekopon.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["dekopon-gatewayd"]
-          args: ["--config", "{{ $gcfg }}{{ if not .Values.gateway.configDirectory.configMap }}/gatewayd.yaml{{ end }}"{{- range include "dekopon.runtimeArgs" (dict "ctx" . "daemon" "gateway") | fromJsonArray }}, {{ . | quote }}{{- end }}]
+          args: ["--config", "{{ $gcfg }}{{ if not .Values.gateway.configDirectory.configMap }}/gatewayd.yaml{{ end }}", "--shutdown-wait={{ .Values.gateway.shutdownWaitSeconds | int64 }}s"{{- range include "dekopon.runtimeArgs" (dict "ctx" . "daemon" "gateway") | fromJsonArray }}, {{ . | quote }}{{- end }}]
           securityContext:
             {{- toYaml (mergeOverwrite (deepCopy .Values.securityContext) (dict "runAsUser" 65533 "runAsGroup" 65533)) | nindent 12 }}
           env:

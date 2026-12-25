@@ -40,6 +40,7 @@ use crate::{
     via_label, wake,
 };
 
+pub(crate) mod quiet;
 mod reload;
 
 pub(crate) struct Gateway {
@@ -53,6 +54,7 @@ pub(crate) struct Gateway {
     store_fatal: Option<crate::store::FatalWatch>,
     replay: Option<wake::Replay>,
     calls: Option<Arc<LiveCalls>>,
+    quiet: Option<quiet::QuietWatch>,
 }
 
 struct Stopped {
@@ -470,7 +472,13 @@ impl Gateway {
             store_fatal: None,
             replay: None,
             calls: None,
+            quiet: None,
         }
+    }
+
+    pub(crate) fn with_quiet_watch(mut self, quiet: quiet::QuietWatch) -> Self {
+        self.quiet = Some(quiet);
+        self
     }
 
     pub(crate) fn with_live_calls(mut self, calls: Arc<LiveCalls>) -> Self {
@@ -642,6 +650,7 @@ impl Gateway {
         tokio::pin!(shutdown);
         let mut outcome = ServeOutcome::Shutdown;
         let mut store_fatal = self.store_fatal.take();
+        let mut quiet = self.quiet.take();
         if let Some(store) = self.durable.clone()
             && let Ok(Err(crate::store::StoreFailed)) =
                 offload(move || store.first_served(SystemTime::now())).await
@@ -805,7 +814,14 @@ impl Gateway {
                             self.stop_by_button(&mut controls, &request);
                         }
                     }
-                }
+                },
+                // Last, so whatever has already arrived starts its turn before the quiet can end.
+                () = async {
+                    match quiet.as_mut() {
+                        Some(quiet) => quiet.reached(&self.runner).await,
+                        None => std::future::pending().await,
+                    }
+                }, if sessions.is_empty() && choices.is_empty() && follow_deadline.is_none() => {},
             }
         }
 

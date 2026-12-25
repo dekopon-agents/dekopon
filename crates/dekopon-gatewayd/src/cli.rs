@@ -30,6 +30,15 @@ pub struct Cli {
         default_value = "32"
     )]
     pub shell_threads: std::num::NonZeroU32,
+    /// After SIGTERM or SIGINT, keep answering until 30 seconds pass with no turn and no job, for at
+    /// most this long (default: 0s, stop at once). A second signal stops at once.
+    #[arg(
+        long,
+        env = "DEKOPON_SHUTDOWN_WAIT",
+        value_name = "DURATION",
+        default_value = "0s"
+    )]
+    pub shutdown_wait: humantime::Duration,
     /// Strict owner-controlled gateway YAML/JSON configuration; unused by auth.
     #[arg(long, value_name = "PATH", required = true)]
     pub config: Option<PathBuf>,

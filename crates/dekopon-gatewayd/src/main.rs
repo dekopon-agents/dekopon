@@ -22,7 +22,7 @@ mod auth_render;
 mod auth_result;
 
 #[cfg(unix)]
-use std::{future::Future, io, process::ExitCode, time::Duration};
+use std::{future::Future, io, process::ExitCode, task::Poll, time::Duration};
 
 #[cfg(unix)]
 use clap::{CommandFactory as _, Parser as _, error::ErrorKind};
@@ -32,6 +32,8 @@ use dekopon_core::error_chain;
 use dekopon_gatewayd::cli::Cli;
 #[cfg(unix)]
 use dekopon_telemetry::{Console, ConsoleFilter, ConsoleFormat, ConsoleWriter, Install};
+#[cfg(unix)]
+use futures_util::Stream;
 #[cfg(unix)]
 use thiserror::Error;
 #[cfg(unix)]
@@ -164,7 +166,13 @@ fn main() -> ExitCode {
     };
     match bounded_runtime(builder, BLOCKING_EXIT_TIMEOUT, async {
         dekopon_concurrency::Pool::install("gatewayd.blocking", blocking_threads(&cli));
-        serve(config, cli.shell_threads.get(), log).await
+        serve(
+            config,
+            cli.shutdown_wait.into(),
+            cli.shell_threads.get(),
+            log,
+        )
+        .await
     }) {
         Ok(code) => code,
         Err(error) => {
@@ -523,6 +531,7 @@ fn catalog_skill_problem(error: &dekopon_config::SkillError) -> String {
 #[cfg(unix)]
 async fn serve(
     config: &std::path::Path,
+    shutdown_wait: Duration,
     shell_threads: u32,
     log: Option<dekopon_telemetry::LogFile>,
 ) -> ExitCode {
@@ -563,7 +572,7 @@ async fn serve(
         }
     };
 
-    let serving = execute(config, shell_threads);
+    let serving = execute(config, shutdown_wait, shell_threads);
     let result = if settings.is_some() {
         tokio::select! {
             biased;
@@ -604,27 +613,30 @@ async fn serve(
 }
 
 #[cfg(unix)]
-async fn execute(config: &std::path::Path, shell_threads: u32) -> Result<(), AppError> {
-    let mut terminate = signal(SignalKind::terminate()).map_err(AppError::Signal)?;
-    let shutdown = async move {
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                if let Err(error) = result {
-                    dekopon_core::error_event!(
-                        event: "gateway_signal_failed",
-                        class: "signal-handler",
-                        error: &error,
-                        signal = "interrupt"
-                    );
-                }
-            }
-            _ = terminate.recv() => {}
-        }
-    };
-    dekopon_gatewayd::run(config, shutdown, shell_threads)
+async fn execute(
+    config: &std::path::Path,
+    shutdown_wait: Duration,
+    shell_threads: u32,
+) -> Result<(), AppError> {
+    let signals = stop_signals()?;
+    dekopon_gatewayd::run(config, signals, shutdown_wait, shell_threads)
         .await
         .map_err(AppError::Gateway)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn stop_signals() -> Result<impl Stream<Item = ()> + Send, AppError> {
+    let mut terminate = signal(SignalKind::terminate()).map_err(AppError::Signal)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(AppError::Signal)?;
+    // Both streams stay open, so a second signal is kept whenever it comes.
+    Ok(futures_util::stream::poll_fn(move |context| {
+        if terminate.poll_recv(context).is_ready() || interrupt.poll_recv(context).is_ready() {
+            Poll::Ready(Some(()))
+        } else {
+            Poll::Pending
+        }
+    }))
 }
 
 #[cfg(unix)]
@@ -642,6 +654,36 @@ mod tests {
 
     use clap::Parser as _;
     use dekopon_gatewayd::cli::Cli;
+    use futures_util::StreamExt as _;
+
+    #[tokio::test]
+    async fn a_second_signal_of_either_kind_is_kept_until_it_is_asked_for() {
+        let mut signals = std::pin::pin!(super::stop_signals().unwrap());
+        for pair in [["TERM", "TERM"], ["TERM", "INT"], ["INT", "TERM"]] {
+            for signal in pair {
+                let sent = std::process::Command::new("kill")
+                    .args([&format!("-{signal}"), &std::process::id().to_string()])
+                    .status()
+                    .unwrap();
+                assert!(sent.success());
+                tokio::time::timeout(Duration::from_secs(10), signals.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+        assert!(futures_util::FutureExt::now_or_never(signals.next()).is_none());
+    }
+
+    #[test]
+    fn a_stop_waits_only_when_the_flag_says_so() {
+        let wait = |flag: &[&str]| {
+            let arguments = ["gateway", "--config=gateway.yaml"];
+            Duration::from(Cli::parse_from(arguments.iter().chain(flag)).shutdown_wait)
+        };
+        assert_eq!(wait(&[]), Duration::ZERO);
+        assert_eq!(wait(&["--shutdown-wait=600s"]), Duration::from_secs(600));
+    }
 
     #[test]
     fn exit_does_not_wait_for_blocking_work_that_outlived_its_session() {

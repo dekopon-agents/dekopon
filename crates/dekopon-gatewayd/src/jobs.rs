@@ -34,6 +34,7 @@ use crate::{
     children::{Refused, Subagent},
     config::ResolvedBroker,
     conversation::ConversationKey,
+    gateway::quiet::Activity,
     left_work::{LeftWork, WorkScope},
     routes::BoundRoute,
     transport::{
@@ -62,6 +63,14 @@ enum Keeper {
 }
 
 impl Keeper {
+    // A watch's check keeps its jobs under a run; the next start checks again, so a stop needn't wait.
+    fn holds_a_stop(self) -> bool {
+        match self {
+            Self::Conversation => true,
+            Self::Run(_) => false,
+        }
+    }
+
     fn has_ended(self, runs: &BTreeSet<RunId>) -> bool {
         match self {
             Self::Conversation => false,
@@ -313,6 +322,7 @@ struct Table {
     runs: BTreeSet<RunId>,
     next_run: u64,
     sealed: bool,
+    last_ended: Option<tokio::time::Instant>,
 }
 
 impl Table {
@@ -452,6 +462,7 @@ impl Jobs {
                 runs: BTreeSet::new(),
                 next_run: 0,
                 sealed: false,
+                last_ended: None,
             }),
             ended: parking_lot::Condvar::new(),
             permits: Semaphore::refusing("jobs.slots", maximum),
@@ -692,6 +703,9 @@ impl Jobs {
                 (row.turn_received_at, row.invitation.clone()),
             )
         });
+        if run.keeper.holds_a_stop() {
+            table.last_ended = Some(tokio::time::Instant::now());
+        }
         table.trim_results();
         drop(permit);
         drop(table);
@@ -791,6 +805,22 @@ impl Jobs {
     #[cfg(test)]
     pub(crate) fn free_permits(&self) -> usize {
         self.permits.available_permits()
+    }
+
+    pub(crate) fn activity(&self) -> Activity {
+        let table = self.table.lock();
+        let running = table
+            .rows
+            .iter()
+            .filter(|row| match row.state {
+                RowState::Running { .. } => row.owner.keeper.holds_a_stop(),
+                RowState::Finished { .. } => false,
+            })
+            .count();
+        Activity {
+            running,
+            last_ended: table.last_ended,
+        }
     }
 
     pub(crate) fn list(&self, owner: &JobOwner) -> Vec<JobSummary> {
