@@ -1249,6 +1249,8 @@ fn link_command(config: &Path, drn: &str, options: &[&str]) -> Command {
         .arg(config)
         .args(["secret", "link", drn])
         .args(options)
+        .env_remove("DEKOPON_SECRET_PAGE_LISTEN")
+        .env_remove("DEKOPON_SECRET_PAGE_URL")
         .env("RUST_LOG", "trace")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1458,7 +1460,7 @@ async fn a_document_that_logins_share_keeps_its_lines_and_a_failed_save_leaves_t
     ] {
         assert!(page.contains(named), "{page}");
     }
-    let (status, page) = link.paste(&"x".repeat(1024 * 1024 + 1)).await.unwrap();
+    let (status, page) = link.paste(&"\r\n".repeat(1024 * 1024 + 1)).await.unwrap();
     assert_eq!(status, 422);
     assert!(page.contains("source response is too large"), "{page}");
 
@@ -1481,6 +1483,49 @@ async fn a_document_that_logins_share_keeps_its_lines_and_a_failed_save_leaves_t
     assert!(told.contains("could not save the key") && told.contains(folder.to_str().unwrap()));
 }
 
+#[tokio::test]
+async fn a_key_whose_folder_cannot_be_synced_is_saved_once_with_a_warning() {
+    // Root opens a folder of any mode.
+    if dekopon_brokerd::current_uid() == 0 {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let folder = fixture.path("keys");
+    fs::create_dir(&folder).unwrap();
+    let source = json!({"kind": "secureFile", "path": folder.join("typed")});
+    fixture.bind(TYPED, "api.example.test", source);
+    let config = fixture.finish("api.example.test");
+    // Files can be made and replaced here, but the folder can't be opened to sync it.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+    let warning = "the new key is in place, but a power failure could bring the old one back: ";
+
+    let link = Link::open(&config, TYPED, &[]);
+    let _held_open = link.start_request(1);
+    let first = "made-up-fixture-first-key";
+    let (status, page) = link.paste(first).await.unwrap();
+    assert_eq!(status, 200, "{page}");
+    // The page may already have stopped taking connections, which refuses the key as well.
+    if let Ok((status, page)) = link.paste("made-up-fixture-second-key").await {
+        assert_eq!(status, 410, "{page}");
+    }
+    let (code, printed, told) = link.end().await;
+    assert_eq!(code, Some(0), "{told}");
+    assert!(printed.starts_with("saved "), "{printed}");
+    assert!(
+        told.contains(warning) && told.lines().count() == 1,
+        "{told}"
+    );
+    assert!(told.contains(folder.to_str().unwrap()), "{told}");
+    assert_eq!(fs::read_to_string(folder.join("typed")).unwrap(), first);
+
+    let (saved, text) = set_from_pipe(&config, TYPED, "made-up-fixture-set-key");
+    assert!(
+        saved && text.contains("saved ") && text.contains(warning),
+        "{text}"
+    );
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn a_taken_port_is_refused_without_a_link_and_the_public_address_is_printed() {
     let mut fixture = Fixture::new();
@@ -1488,22 +1533,45 @@ fn a_taken_port_is_refused_without_a_link_and_the_public_address_is_printed() {
     let config = fixture.finish("api.example.test");
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = held.local_addr().unwrap().to_string();
-    let refused = |options: &[&str], reason: &str| {
-        let output = link_command(&config, TYPED, options).output().unwrap();
+    let refused = |options: &[&str], variables: &[(&str, &str)], reason: &str| {
+        let output = link_command(&config, TYPED, options)
+            .args(["--expires", "0s"])
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap();
         let told = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(1), "{told}");
         assert!(output.stdout.is_empty() && told.contains(reason), "{told}");
+        assert!(!told.contains(FIXTURE), "{told}");
     };
     let reason = format!("cannot open the page on {taken}; another link may still be open there");
-    refused(&["--listen", &taken], &reason);
+    refused(&["--listen", &taken], &[], &reason);
+    refused(&[], &[("DEKOPON_SECRET_PAGE_LISTEN", &taken)], &reason);
     for base in ["dekopon.example.com:9082", "ftp://dekopon.example.com"] {
-        refused(&["--url", base], "must start with http:// or https://");
+        refused(&["--url", base], &[], "must start with http:// or https://");
     }
-
     refused(
         &["--url", "dekopon.example.com"],
+        &[],
         "must be an address such as",
     );
+    for base in [
+        "https://made-up-fixture-user@dekopon.example.com",
+        "https://:made-up-fixture-password@dekopon.example.com",
+        "https://dekopon.example.com/?made-up-fixture-query",
+        "https://dekopon.example.com/#made-up-fixture-fragment",
+    ] {
+        let reason = "must have no user name, password, ? or #";
+        refused(&["--url", base], &[], reason);
+        refused(&[], &[("DEKOPON_SECRET_PAGE_URL", base)], reason);
+        let help = link_command(&config, TYPED, &["--help"])
+            .env("DEKOPON_SECRET_PAGE_URL", base)
+            .output()
+            .unwrap();
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert!(help.contains("DEKOPON_SECRET_PAGE_URL"), "{help}");
+        assert!(!help.contains(FIXTURE), "{help}");
+    }
 
     drop(held);
     let output = link_command(&config, TYPED, &["--expires", "0s"])

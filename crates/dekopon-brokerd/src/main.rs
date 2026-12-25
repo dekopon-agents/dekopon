@@ -22,7 +22,7 @@ use std::{io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 #[cfg(unix)]
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum, error::ErrorKind};
 #[cfg(unix)]
-use dekopon_core::error_chain;
+use dekopon_core::{error_chain, private_file::Placed};
 #[cfg(unix)]
 use dekopon_telemetry::{Console, ConsoleFilter, ConsoleFormat, ConsoleWriter, Install};
 #[cfg(unix)]
@@ -137,7 +137,12 @@ enum SecretCommand {
         /// Public base address that reaches the page, such as https://dekopon.example.com. The
         /// command adds /secret/ and 48 hexadecimal digits. Without it the link is http:// and the
         /// listening address, which by default opens only on this machine.
-        #[arg(long, env = "DEKOPON_SECRET_PAGE_URL", value_name = "URL")]
+        #[arg(
+            long,
+            env = "DEKOPON_SECRET_PAGE_URL",
+            hide_env_values = true,
+            value_name = "URL"
+        )]
         url: Option<String>,
         /// How long the link stays open.
         #[arg(long, value_name = "DURATION", default_value = "15m")]
@@ -624,12 +629,25 @@ async fn set_secret(
     let prompt = format!("{} for {login} (hidden): ", slot.wanted());
     dekopon_concurrency::offload(move || {
         let key = secret_prompt::read_key(&prompt).map_err(AppError::KeyRead)?;
-        Ok::<_, AppError>(slot.store(&key)?)
+        warn_unless_synced(&slot.store(&key)?);
+        Ok::<_, AppError>(())
     })
     .await
     .map_err(AppError::SecretWorker)??;
     println!("saved {login}");
     Ok(())
+}
+
+#[cfg(unix)]
+fn warn_unless_synced(placed: &Placed) {
+    match placed {
+        Placed::Synced => {}
+        Placed::Unsynced(error) => eprintln!(
+            "dekopon-brokerd: the new key is in place, but a power failure could bring the old \
+             one back: {}",
+            error_chain(error)
+        ),
+    }
 }
 
 #[cfg(unix)]

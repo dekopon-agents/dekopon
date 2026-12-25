@@ -21,8 +21,8 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use tokio::{sync::Notify, task::JoinSet, time::timeout};
 use url::Url;
 
-// A form triples most bytes, so a key a little over the limit still gets the slot's own refusal.
-const MAX_BODY_BYTES: usize = 4 * HARD_MAX_SOURCE_RESPONSE_BYTES;
+// A form sends a line break as six bytes, so any key the slot could take gets the slot's answer.
+const MAX_BODY_BYTES: usize = 7 * HARD_MAX_SOURCE_RESPONSE_BYTES;
 const LAST_ANSWERS: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +33,11 @@ pub(crate) enum SecretPageError {
     Malformed(#[source] url::ParseError),
     #[error("--url (or DEKOPON_SECRET_PAGE_URL) must start with http:// or https://")]
     Scheme,
+    #[error(
+        "--url (or DEKOPON_SECRET_PAGE_URL) must have no user name, password, ? or #, because \
+         everyone who gets the link sees them"
+    )]
+    Extra,
     #[error("could not make a random link")]
     Random,
     #[error(
@@ -59,10 +64,17 @@ pub(crate) enum SecretPageError {
 
 fn public_base(text: &str) -> Result<Url, SecretPageError> {
     let base = Url::parse(text).map_err(SecretPageError::Malformed)?;
-    match base.scheme() {
-        "http" | "https" => Ok(base),
-        _ => Err(SecretPageError::Scheme),
+    if !matches!(base.scheme(), "http" | "https") {
+        return Err(SecretPageError::Scheme);
     }
+    let extra = !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some();
+    if extra {
+        return Err(SecretPageError::Extra);
+    }
+    Ok(base)
 }
 
 #[derive(Clone, Copy)]
@@ -90,7 +102,7 @@ impl Page {
         // Held while the file is written, so one key wins and the time limit can't pass in between.
         let mut link = self.link.lock();
         match *link {
-            Link::Open => self.slot.store(key).map_err(Refusal::Slot)?,
+            Link::Open => crate::warn_unless_synced(&self.slot.store(key).map_err(Refusal::Slot)?),
             Link::Used => return Err(Refusal::Used),
             Link::Expired => return Err(Refusal::Expired),
         }
