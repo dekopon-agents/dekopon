@@ -224,6 +224,38 @@ impl LoopbackServer {
     }
 
     #[must_use]
+    pub fn until_stopped(response: &[u8]) -> Self {
+        let response = response.to_vec();
+        Self::bind_with("127.0.0.1:0", move |listener, sender| {
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                stream
+                    .set_read_timeout(Some(FIXTURE_TIMEOUT))
+                    .expect("set fixture timeout");
+                let request = read_request(&mut stream);
+                if request.is_empty() {
+                    return;
+                }
+                sender.send(request).expect("record fixture request");
+                stream.write_all(&response).expect("write fixture response");
+                stream.flush().expect("flush fixture response");
+            }
+        })
+        .expect("bind loopback fixture")
+    }
+
+    #[must_use]
+    pub fn stop(mut self) -> Vec<Vec<u8>> {
+        drop(TcpStream::connect(&self.authority).expect("reach the fixture"));
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("fixture server exits");
+        }
+        self.recorded()
+    }
+
+    #[must_use]
     pub fn stalled() -> Self {
         Self::bind_with("127.0.0.1:0", |listener, sender| {
             let Ok((mut stream, _)) = listener.accept() else {

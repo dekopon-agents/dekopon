@@ -12,23 +12,15 @@ Kubernetes is preferred. The Mac path serves people moving from OpenClaw or Herm
 
 ## Route and model limits
 
-A route defaults to 100 model steps and 256 capability calls per turn. The script timeout is
-330,000 ms and the turn deadline is 1,800,000 ms. OpenRouter and OpenAI-compatible models default
-`generation.maxOutputTokens` to 32,768.
 For each limit, raise for wiggle room, lower to tighten the leash.
 
-For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`. The default
-`maxTokens` uses the field Ollama accepts.
-
-`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime.
-Nested jobs inherit their root deadline and share its budgets.
+For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`.
 
 ## Configure chat actions
 
 Use the [follow](../examples/slack/follow.md), [gateway actions](../examples/providers/gateway-actions/)
-and [Slack trigger](../examples/slack/message-trigger.md) examples when replacing route switches.
-Cedar owns actions. Automatic transport indicators only change presentation. Slack conversation IDs
-select the parent channel, and a route's conversation carries its threads.
+and [Slack trigger](../examples/slack/message-trigger.md) examples. A route's Slack channel ID
+carries its threads.
 
 ## Files
 
@@ -39,6 +31,21 @@ clear group and world write bits. Local secret maps, credential files and `--env
 `0600`. Directories above the socket, providers and storage must clear group and world write bits
 unless sticky. Directories above `--env-file`
 and `--log-file` must belong to root or the daemon. macOS refuses a socket path of 104 bytes or more.
+
+## When dekopon refuses its settings
+
+A refused start exits 1. A refused reload keeps the running settings. Both log the reason; a refused
+start also prints it. Telemetry gets it too, unless a start couldn't read the settings naming the
+collector. Dekopon needs no telemetry for this and raises no alarms: that's for whoever runs it. Two
+cover this:
+
+- **The process isn't up.** Ask what started it, such as systemd or Kubernetes' available replicas.
+  A broker that never came up can't always say so.
+- **The log says `broker.reload.refused` or `gateway.reload.refused`.** The new settings aren't in
+  effect. `broker.reload.recovered` and `gateway.reload.recovered` end it; the gateway's never
+  reaches telemetry.
+
+Run both `check`s before a deploy to catch most refusals.
 
 ## Kubernetes
 

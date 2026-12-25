@@ -29,12 +29,18 @@ pub(crate) async fn observed<E: std::error::Error + 'static>(
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             const CLASS: &str = "startup-or-serve";
-            if deadline.is_none() {
+            if deadline
+                .as_ref()
+                .and_then(dekopon_brokerd::ShutdownDeadline::get)
+                .is_none()
+            {
                 dekopon_core::error_event!(
                     event: "broker_exit",
                     class: CLASS,
                     error: &error
                 );
+            }
+            if deadline.is_none() {
                 ExitCode::FAILURE
             } else {
                 diagnostic(
